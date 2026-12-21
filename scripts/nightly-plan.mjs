@@ -128,15 +128,18 @@ export function nightlyChannelVersion(repo, gh = ghApi, sleep = sleepSync) {
 
 /** @param {string[]} argv */
 export function parseArgs(argv) {
-  /** @type {{ force: boolean, date?: string, repo: string }} */
-  const options = { force: false, repo: process.env.GH_REPO ?? RELEASE_REPO };
+  const defaultRepo = process.env.GH_REPO ?? RELEASE_REPO;
+  /** @type {{ force: boolean, date?: string, repo: string, sourceRepo: string }} */
+  const options = { force: false, repo: defaultRepo, sourceRepo: process.env.SOURCE_REPO ?? defaultRepo };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--force") options.force = true;
-    else if (arg === "--date" || arg === "--repo") {
+    else if (arg === "--date" || arg === "--repo" || arg === "--source-repo") {
       const value = argv[++i];
       if (!value) throw new Error(`${arg} requires a value`);
-      options[arg === "--date" ? "date" : "repo"] = value;
+      if (arg === "--date") options.date = value;
+      else if (arg === "--repo") options.repo = value;
+      else options.sourceRepo = value;
     } else throw new Error(`unknown argument: ${arg}`);
   }
   return options;
@@ -149,7 +152,8 @@ export function usage() {
     flags: [
       { flag: "--force", description: "cut even when main has not moved since the last nightly" },
       { flag: "--date <YYYYMMDD>", description: "the day to name (default: today, UTC)" },
-      { flag: "--repo <owner/name>", description: "repository for the CI lookup (default GH_REPO)" },
+      { flag: "--repo <owner/name>", description: "release repository for published releases and nightly.json (default GH_REPO)" },
+      { flag: "--source-repo <owner/name>", description: "source repository for the CI lookup (default SOURCE_REPO or --repo)" },
       { flag: "--help, -h", description: "print this message and exit 0" },
     ],
     exits: "0 decided; writes skip, reason, date, version, tag and head to GITHUB_OUTPUT when set · 1 could not decide · 2 bad arguments",
@@ -177,7 +181,7 @@ export function main(argv = process.argv.slice(2)) {
     const published = new Set(listReleases(ghApi, options.repo, sleepSync).filter((release) => release.draft === false && release.prerelease === true).map((release) => release.tag_name));
     const tags = names.filter((tag) => published.has(tag)).map((tag) => ({ tag, parent: run("git", ["rev-parse", `${tag}^{commit}^`]) }));
     const unpublished = names.filter((tag) => !published.has(tag));
-    const decision = planNightly({ head, today, base: String(conf.version), tags, unpublished, ci: ciStateFor(options.repo, head), force: options.force, channelHead: nightlyChannelVersion(options.repo) });
+    const decision = planNightly({ head, today, base: String(conf.version), tags, unpublished, ci: ciStateFor(options.sourceRepo, head), force: options.force, channelHead: nightlyChannelVersion(options.repo) });
     console.log(JSON.stringify(decision, null, 2));
     if (process.env.GITHUB_OUTPUT) {
       appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(decision).map(([key, value]) => `${key}=${String(value)}\n`).join(""));

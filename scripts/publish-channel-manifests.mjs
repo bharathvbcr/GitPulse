@@ -291,7 +291,7 @@ export function validateManifest(doc, repo = RELEASE_REPO) {
 
 /**
  * @typedef {{ status: number, body: string }} GhResponse
- * @typedef {(method: string, endpoint: string, opts?: { input?: string, inputFile?: string, headers?: string[], timeoutMs?: number }) => GhResponse} Gh
+ * @typedef {(method: string, endpoint: string, opts?: { input?: string, inputFile?: string, headers?: string[], timeoutMs?: number, env?: Record<string, string | undefined> }) => GhResponse} Gh
  */
 
 /** One `gh api` call is killed after this long. */
@@ -309,7 +309,7 @@ export function ghApi(method, endpoint, opts = {}) {
   else if (opts.input !== undefined) args.push("--input", "-");
   const result = spawnSync("gh", args, {
     input: opts.input, encoding: "utf8", timeout: opts.timeoutMs ?? GH_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024,
-    env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+    env: { ...process.env, ...(opts.env ?? {}), GH_PROMPT_DISABLED: "1" },
   });
   const out = result.stdout ?? "";
   const status = Number(/^HTTP\/[\d.]+ (\d{3})\b/.exec(out)?.[1] ?? 0);

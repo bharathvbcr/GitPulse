@@ -79,16 +79,18 @@ export function checkRemoteTag(tag, commit, git) {
 
 /**
  * @param {{
- *   tag: string, version: string, commit: string, dir: string, repo?: string, gh?: Gh,
+ *   tag: string, version: string, commit: string, dir: string, repo?: string, sourceRepo?: string, gh?: Gh,
  *   git?: (program: string, args: string[]) => { status: number | null, stdout: string },
  *   sleep?: (ms: number) => void,
  * }} options
  */
-export function publishNightly({ tag, version, commit, dir, repo = RELEASE_REPO, gh = ghApi, git = gitRunner(), sleep = sleepSync }) {
+export function publishNightly({ tag, version, commit, dir, repo = RELEASE_REPO, sourceRepo = repo, gh = ghApi, git = gitRunner(), sleep = sleepSync }) {
   if (channelOf(version) !== "nightly") throw new Error(`${JSON.stringify(version)} is not a nightly version`);
   if (tagForVersion(version) !== tag) throw new Error(`tag ${JSON.stringify(tag)} is not the tag of ${version}`);
   if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("commit must be a full SHA");
   if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new Error("invalid repository");
+  if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(sourceRepo)) throw new Error("invalid source repository");
+  const isCrossRepo = repo !== sourceRepo;
   checkRemoteTag(tag, commit, git);
 
   const wanted = expectedUploadNames(version);
@@ -106,7 +108,7 @@ export function publishNightly({ tag, version, commit, dir, repo = RELEASE_REPO,
   /** @type {Release} */
   const draft = existing[0] ?? JSON.parse(withRetry(() => gh("POST", `repos/${repo}/releases`, {
     input: JSON.stringify({
-      tag_name: tag, target_commitish: commit, name: `Waylode nightly ${tag.slice("nightly-".length)}`, draft: true, prerelease: true, make_latest: "false",
+      tag_name: tag, ...(isCrossRepo ? {} : { target_commitish: commit }), name: `Waylode nightly ${tag.slice("nightly-".length)}`, draft: true, prerelease: true, make_latest: "false",
       body: nightlyNotes(version),
     }),
   }), { what: `create the draft for ${tag}`, sleep }).body);
@@ -190,10 +192,10 @@ function deleteTagRef(gh, repo, tag, sleep) {
  * `nightly-YYYYMMDD` is accepted, and a published release is left alone (the
  * run got as far as shipping; deleting it would pull a live nightly).
  *
- * @param {{ tag: string, repo?: string, gh?: Gh, sleep?: (ms: number) => void }} options
+ * @param {{ tag: string, repo?: string, sourceRepo?: string, gh?: Gh, sourceGh?: Gh, sleep?: (ms: number) => void }} options
  * @returns {{ tag: string, published: boolean, deletedDrafts: number[], deletedTag: boolean }}
  */
-export function cleanupNightly({ tag, repo = RELEASE_REPO, gh = ghApi, sleep = sleepSync }) {
+export function cleanupNightly({ tag, repo = RELEASE_REPO, sourceRepo = repo, gh = ghApi, sourceGh = gh, sleep = sleepSync }) {
   if (!parseNightlyTag(tag).ok) throw new Error(`not a nightly tag: ${JSON.stringify(tag)}`);
   const releases = listReleases(gh, repo, sleep).filter((release) => release.tag_name === tag);
   if (releases.some((release) => release.draft !== true)) return { tag, published: true, deletedDrafts: [], deletedTag: false };
@@ -203,6 +205,7 @@ export function cleanupNightly({ tag, repo = RELEASE_REPO, gh = ghApi, sleep = s
     deletedDrafts.push(release.id);
   }
   deleteTagRef(gh, repo, tag, sleep);
+  if (sourceRepo !== repo) deleteTagRef(sourceGh, sourceRepo, tag, sleep);
   return { tag, published: false, deletedDrafts, deletedTag: true };
 }
 
@@ -211,10 +214,10 @@ export function cleanupNightly({ tag, repo = RELEASE_REPO, gh = ghApi, sleep = s
  * release whose tag is exactly `nightly-YYYYMMDD` and which is a prerelease can
  * be touched, so no stable, beta or rolling release is ever in reach.
  *
- * @param {{ keep: number, repo?: string, gh?: Gh, sleep?: (ms: number) => void }} options
+ * @param {{ keep: number, repo?: string, sourceRepo?: string, gh?: Gh, sourceGh?: Gh, sleep?: (ms: number) => void }} options
  * @returns {{ kept: string[], deleted: string[], orphans: string[] }}
  */
-export function pruneNightlies({ keep, repo = RELEASE_REPO, gh = ghApi, sleep = sleepSync }) {
+export function pruneNightlies({ keep, repo = RELEASE_REPO, sourceRepo = repo, gh = ghApi, sourceGh = gh, sleep = sleepSync }) {
   if (!Number.isSafeInteger(keep) || keep < 1) throw new Error("--keep must be a positive integer");
   const all = listReleases(gh, repo, sleep).filter((release) => parseNightlyTag(release.tag_name).ok && release.prerelease === true);
   const nightlies = all.filter((release) => release.draft === false).sort((a, b) => (a.tag_name < b.tag_name ? 1 : -1));
@@ -224,6 +227,7 @@ export function pruneNightlies({ keep, repo = RELEASE_REPO, gh = ghApi, sleep = 
     withRetry(() => gh("DELETE", `repos/${repo}/releases/${release.id}`), { what: `delete release ${release.tag_name}`, ok: [204], sleep });
     // Deleting a release leaves its tag.
     deleteTagRef(gh, repo, release.tag_name, sleep);
+    if (sourceRepo !== repo) deleteTagRef(sourceGh, sourceRepo, release.tag_name, sleep);
     deleted.push(release.tag_name);
   }
   // Orphans: a nightly tag (or draft) with no published release, older than the
@@ -232,13 +236,16 @@ export function pruneNightlies({ keep, repo = RELEASE_REPO, gh = ghApi, sleep = 
   const newest = nightlies[0]?.tag_name;
   if (newest) {
     const publishedTags = new Set(nightlies.map((release) => release.tag_name));
-    const names = new Set([...listNightlyTags(gh, repo, sleep), ...all.filter((release) => release.draft === true).map((release) => release.tag_name)]);
+    const repoTags = listNightlyTags(gh, repo, sleep);
+    const sourceTags = sourceRepo !== repo ? listNightlyTags(sourceGh, sourceRepo, sleep) : [];
+    const names = new Set([...repoTags, ...sourceTags, ...all.filter((release) => release.draft === true).map((release) => release.tag_name)]);
     for (const name of [...names].sort()) {
       if (publishedTags.has(name) || name >= newest) continue;
       for (const draft of all.filter((release) => release.draft === true && release.tag_name === name)) {
         withRetry(() => gh("DELETE", `repos/${repo}/releases/${draft.id}`), { what: `delete draft ${name}`, ok: [204, 404], sleep });
       }
       deleteTagRef(gh, repo, name, sleep);
+      if (sourceRepo !== repo) deleteTagRef(sourceGh, sourceRepo, name, sleep);
       orphans.push(name);
     }
   }
@@ -300,9 +307,14 @@ export function main(argv = process.argv.slice(2)) {
   }
   try {
     const repo = process.env.GH_REPO ?? RELEASE_REPO;
-    const result = options.command === "publish" ? publishNightly({ ...options, repo })
-      : options.command === "cleanup" ? cleanupNightly({ tag: options.tag, repo })
-        : pruneNightlies({ keep: options.keep, repo });
+    const sourceRepo = process.env.SOURCE_REPO ?? repo;
+    /** @type {Gh} */
+    const sourceGh = process.env.SOURCE_GH_TOKEN
+      ? (method, endpoint, opts = {}) => ghApi(method, endpoint, { ...opts, env: { ...opts.env, GH_TOKEN: process.env.SOURCE_GH_TOKEN } })
+      : ghApi;
+    const result = options.command === "publish" ? publishNightly({ ...options, repo, sourceRepo })
+      : options.command === "cleanup" ? cleanupNightly({ tag: options.tag, repo, sourceRepo, sourceGh })
+        : pruneNightlies({ keep: options.keep, repo, sourceRepo, sourceGh });
     console.log(JSON.stringify(result, null, 2));
     return 0;
   } catch (err) {

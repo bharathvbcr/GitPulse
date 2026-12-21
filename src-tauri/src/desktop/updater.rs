@@ -5038,6 +5038,28 @@ mod tests {
     }
 
     #[test]
+    fn installer_persisted_oss_channels_parse_to_open_source_track() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("channel.json");
+
+        for (raw, expected) in [
+            ("oss-stable", ReleaseChannel::OssStable),
+            ("oss-beta", ReleaseChannel::OssBeta),
+        ] {
+            let parsed = ReleaseChannel::parse(raw).expect("canonical OSS channel should parse");
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.track(), ReleaseTrack::Oss);
+            assert!(!parsed.requires_labs_entitlement());
+
+            std::fs::write(&path, format!("{{\"channel\":\"{raw}\"}}\n")).unwrap();
+            let loaded = load_channel_from(&path).expect("persisted channel.json should load");
+            assert_eq!(loaded, expected);
+            assert_eq!(loaded.track(), ReleaseTrack::Oss);
+            assert!(!loaded.requires_labs_entitlement());
+        }
+    }
+
+    #[test]
     fn validates_signed_https_manifest_and_rejects_tampering_downgrades_and_http() {
         let (signing, verifying) = test_keypair();
         let manifest = signed_manifest(

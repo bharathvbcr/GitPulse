@@ -775,6 +775,72 @@ describe("remote release lifecycle", () => {
     }))).toEqual({repo: "ci/owner", commit: "b".repeat(40), tag: "v9.9.9"});
   });
 
+  it("resolves SOURCE_REPO separately from GH_REPO when set", () => {
+    const env = {
+      GH_REPO: "bharathvbcr/waylode-releases",
+      SOURCE_REPO: "bharathvbcr/GitPulse",
+      RELEASE_COMMIT: "b".repeat(40),
+      RELEASE_TAG: "v9.9.9",
+    };
+    expect(resolveReleaseContext(env, gitRun({}))).toEqual({
+      repo: "bharathvbcr/waylode-releases",
+      sourceRepo: "bharathvbcr/GitPulse",
+      commit: "b".repeat(40),
+      tag: "v9.9.9",
+    });
+  });
+
+  it("queries CI workflows on sourceRepo while creating draft releases on repo when split", () => {
+    const seen: string[] = [];
+    const createdBodies: Record<string, unknown>[] = [];
+    const run: Runner = (program, args, input) => {
+      if (program === "git") {
+        return {status: 0, failed: false, stdout: args[0] === "rev-parse" ? commit : `${commit}\trefs/tags/${tag}\n`};
+      }
+      const method = args[3];
+      const endpoint = args[4];
+      seen.push(`${method} ${endpoint}`);
+      if (endpoint.includes("/actions/workflows/ci.yml/runs")) {
+        return {status: 0, failed: false, stdout: `HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n${JSON.stringify({workflow_runs: [{id: 11, head_sha: commit, event: "push", status: "completed", conclusion: "success"}]})}`};
+      }
+      if (endpoint.includes("/actions/workflows/coverage.yml/runs")) {
+        return {status: 0, failed: false, stdout: `HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n${JSON.stringify({workflow_runs: [{id: 12, head_sha: commit, event: "push", status: "completed", conclusion: "success"}]})}`};
+      }
+      if (endpoint.includes("/actions/runs/11/jobs")) {
+        const jobs = REQUIRED_WORKFLOW_JOBS["ci.yml"].map((name, i) => ({id: i + 1, name, status: "completed", conclusion: "success", head_sha: commit}));
+        return {status: 0, failed: false, stdout: `HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n${JSON.stringify({total_count: jobs.length, jobs})}`};
+      }
+      if (endpoint.includes("/actions/runs/12/jobs")) {
+        const jobs = REQUIRED_WORKFLOW_JOBS["coverage.yml"].map((name, i) => ({id: i + 100, name, status: "completed", conclusion: "success", head_sha: commit}));
+        return {status: 0, failed: false, stdout: `HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n${JSON.stringify({total_count: jobs.length, jobs})}`};
+      }
+      if (method === "GET" && endpoint.endsWith(`/releases/tags/${tag}`)) {
+        return {status: 1, failed: false, stdout: "HTTP/2.0 404 Not Found\nContent-Type: application/json\r\n\r\n{}"};
+      }
+      if (method === "GET" && endpoint.endsWith("/releases?per_page=100")) {
+        return {status: 0, failed: false, stdout: "HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n[]"};
+      }
+      if (method === "POST" && endpoint.endsWith("/releases")) {
+        const parsed = JSON.parse(input ?? "{}");
+        createdBodies.push(parsed);
+        return {status: 0, failed: false, stdout: `HTTP/2.0 201 Created\nContent-Type: application/json\r\n\r\n${JSON.stringify({id: 77, tag_name: tag, name: `Waylode ${tag}`, target_commitish: "main", draft: true, prerelease: false, immutable: false, published_at: null, assets: []})}`};
+      }
+      throw new Error(`unexpected call ${method} ${endpoint}`);
+    };
+    const result = runReleaseStage({
+      stage: "prepare",
+      repo: "bharathvbcr/waylode-releases",
+      sourceRepo: "bharathvbcr/GitPulse",
+      tag,
+      commit,
+    }, run);
+    expect(result.release_id).toBe("77");
+    expect(seen.some((c) => c.startsWith("GET repos/bharathvbcr/GitPulse/actions/workflows/ci.yml/runs"))).toBe(true);
+    expect(seen.some((c) => c.startsWith("GET repos/bharathvbcr/GitPulse/actions/workflows/coverage.yml/runs"))).toBe(true);
+    expect(seen.some((c) => c === "POST repos/bharathvbcr/waylode-releases/releases")).toBe(true);
+    expect(createdBodies[0]).not.toHaveProperty("target_commitish");
+  });
+
   it("falls back to the package version when HEAD carries no release tag", () => {
     const resolved = resolveReleaseContext({}, gitRun({
       [ORIGIN]: "https://github.com/owner/repo.git\n",

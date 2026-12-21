@@ -113,7 +113,12 @@ describe("ciStateFor", () => {
 describe("arguments", () => {
   it("parses flags and refuses the unknown", () => {
     expect(parseArgs(["--force", "--date", "20261202"])).toMatchObject({ force: true, date: "20261202" });
+    expect(parseArgs(["--repo", "bharathvbcr/waylode-releases", "--source-repo", "bharathvbcr/GitPulse"])).toMatchObject({
+      repo: "bharathvbcr/waylode-releases",
+      sourceRepo: "bharathvbcr/GitPulse",
+    });
     expect(() => parseArgs(["--date"])).toThrow(/requires a value/);
+    expect(() => parseArgs(["--source-repo"])).toThrow(/requires a value/);
     expect(() => parseArgs(["--bogus"])).toThrow(/unknown argument/);
   });
 });

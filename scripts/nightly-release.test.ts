@@ -241,6 +241,22 @@ describe("cleanupNightly", () => {
     expect(() => cleanupNightly({ tag: bad, gh: g.gh, sleep: noSleep })).toThrow(/not a nightly tag/);
     expect(g.calls).toEqual([]);
   });
+
+  it("cleans up tags in sourceRepo as well as drafts in repo when split", () => {
+    const releaseRepo = fakeGitHub({ preload: [{ id: 9, tag_name: tag, draft: true, prerelease: true, assets: [] }] });
+    const sourceRepo = fakeGitHub({ tags: [tag] });
+    const result = cleanupNightly({
+      tag,
+      repo: RELEASE_REPO,
+      sourceRepo: "bharathvbcr/GitPulse",
+      gh: releaseRepo.gh,
+      sourceGh: sourceRepo.gh,
+      sleep: noSleep,
+    });
+    expect(result).toMatchObject({ published: false, deletedDrafts: [9], deletedTag: true });
+    expect(releaseRepo.deletedTags).toEqual([tag]);
+    expect(sourceRepo.deletedTags).toEqual([tag]);
+  });
 });
 
 describe("arguments", () => {

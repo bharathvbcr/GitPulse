@@ -36,13 +36,22 @@ $ErrorActionPreference = "Stop"
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
 
-$Repo = if ($env:WAYLODE_REPO) { $env:WAYLODE_REPO } else { "bharathvbcr/GitPulse" }
+$Repo = if ($env:WAYLODE_REPO) { $env:WAYLODE_REPO } else { "bharathvbcr/waylode-releases" }
 if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' -or $Repo -match '\.\.') {
     throw "Invalid WAYLODE_REPO '$Repo'. Expected owner/repo."
 }
-$AllowedRepos = @("bharathvbcr/GitPulse", "bharathvbcr/GitPulse-labs")
+$AllowedRepos = @("bharathvbcr/waylode-releases", "bharathvbcr/GitPulse", "bharathvbcr/GitPulse-labs")
 if (-not $env:WAYLODE_REPO -and ($AllowedRepos -notcontains $Repo)) {
     throw "Refusing unallowlisted default repository '$Repo'."
+}
+
+$SignerRepo = if ($env:WAYLODE_SIGNER_REPO) { $env:WAYLODE_SIGNER_REPO } else { "bharathvbcr/GitPulse" }
+if ($SignerRepo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' -or $SignerRepo -match '\.\.') {
+    throw "Invalid WAYLODE_SIGNER_REPO '$SignerRepo'. Expected owner/repo."
+}
+$AllowedSignerRepos = @("bharathvbcr/GitPulse", "bharathvbcr/GitPulse-labs")
+if (-not $env:WAYLODE_SIGNER_REPO -and ($AllowedSignerRepos -notcontains $SignerRepo)) {
+    throw "Refusing unallowlisted default signer repository '$SignerRepo'."
 }
 
 $LockIsLocal = $false
@@ -136,7 +145,7 @@ $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
 $LockUrl = if ($Lockfile) { $Lockfile } else { "$BaseUrl/$LockName" }
 $BundleUrl = if ($LockfileBundle) { $LockfileBundle } else { "$LockUrl.sigstore.json" }
 $OidcIssuer = "https://token.actions.githubusercontent.com"
-$WorkflowPath = "$Repo/.github/workflows/release.yml"
+$WorkflowPath = "$SignerRepo/.github/workflows/release.yml"
 $WorkflowUri = "https://github.com/$WorkflowPath@refs/tags/$Version"
 $BinDir = Join-Path $InstallDir "bin"
 
@@ -218,7 +227,7 @@ try {
         Write-Host "Verified $LockName signature with cosign."
     } elseif ($GhCmd) {
         & $GhCmd.Source attestation verify $LockPath `
-            --repo $Repo `
+            --repo $SignerRepo `
             --signer-workflow $WorkflowPath `
             --cert-oidc-issuer $OidcIssuer | Out-Null
         if ($LASTEXITCODE -ne 0) {
@@ -319,13 +328,14 @@ try {
         Move-Item -Path $TmpDest -Destination $FinalDest -Force
     }
 
+    $PersistedChannel = if ($Channel -eq "preview") { "oss-beta" } else { "oss-stable" }
     $ConfigDir = if ($env:WAYLODE_CONFIG_DIR) {
         $env:WAYLODE_CONFIG_DIR
     } else {
         Join-Path $env:USERPROFILE ".config\waylode"
     }
     New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
-    $ChannelJson = "{`"channel`":`"$Channel`"}`n"
+    $ChannelJson = "{`"channel`":`"$PersistedChannel`"}`n"
     Set-Content -Path (Join-Path $ConfigDir "channel.json") -Value $ChannelJson -Encoding UTF8
 
     Write-Host "Installed $($SuiteBinaries.Count) Waylode suite binaries into $BinDir (Sigstore + SHA-256 verified)."

@@ -82,7 +82,7 @@ function makeFakeEnv(options: {
   });
 
   const lock = buildSuiteLock({
-    repo: "bharathvbcr/GitPulse",
+    repo: "bharathvbcr/waylode-releases",
     tag: options.version,
     assets,
     schemas: readSuiteSchemas(REPO_ROOT),
@@ -185,8 +185,8 @@ describe("distribution/install.sh (lockfile suite meta-installer)", () => {
 
     const dryRun = spawnSync("sh", [installShPath, "--version", "v1.2.3", "--dry-run"], { encoding: "utf8" });
     expect(dryRun.status, dryRun.stderr).toBe(0);
-    expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/GitPulse/releases/download/v1.2.3/suite-lock.json");
-    expect(dryRun.stdout).toContain("bundle_url:   https://github.com/bharathvbcr/GitPulse/releases/download/v1.2.3/suite-lock.json.sigstore.json");
+    expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/waylode-releases/releases/download/v1.2.3/suite-lock.json");
+    expect(dryRun.stdout).toContain("bundle_url:   https://github.com/bharathvbcr/waylode-releases/releases/download/v1.2.3/suite-lock.json.sigstore.json");
     expect(dryRun.stdout).toContain("oidc_issuer:  https://token.actions.githubusercontent.com");
     expect(dryRun.stdout).toContain("workflow_uri: https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v1.2.3");
   });
@@ -212,6 +212,7 @@ describe("distribution/install.sh (lockfile suite meta-installer)", () => {
       expect(args).toContain("verify-blob");
       expect(args).toContain("--certificate-identity https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v1.2.3");
       expect(args).toContain("--certificate-oidc-issuer https://token.actions.githubusercontent.com");
+      expect(JSON.parse(readFileSync(path.join(env.cfgDir, "channel.json"), "utf8"))).toEqual({ channel: "oss-stable" });
     } finally {
       rmSync(env.root, { recursive: true, force: true });
     }
@@ -227,7 +228,7 @@ describe("distribution/install.sh (lockfile suite meta-installer)", () => {
           notes: 'Release notes mentioning {"version":"9.9.9","halted":true}',
           pub_date: "2026-04-01T00:00:00Z",
           platforms: {
-            "darwin-aarch64-app": { signature: "sig", url: "https://github.com/bharathvbcr/GitPulse/releases/download/v1.4.0/app.tar.gz" },
+            "darwin-aarch64-app": { signature: "sig", url: "https://github.com/bharathvbcr/waylode-releases/releases/download/v1.4.0/app.tar.gz" },
           },
           waylode: {
             schema: 1,
@@ -247,7 +248,7 @@ describe("distribution/install.sh (lockfile suite meta-installer)", () => {
       expect(dryRun.status, dryRun.stdout + dryRun.stderr).toBe(0);
       expect(dryRun.stdout).toContain("channel:      stable");
       expect(dryRun.stdout).toContain("version:      v1.4.0");
-      expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/GitPulse/releases/download/v1.4.0/suite-lock.json");
+      expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/waylode-releases/releases/download/v1.4.0/suite-lock.json");
       expect(dryRun.stdout).toContain("workflow_uri: https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v1.4.0");
 
       const installed = spawnSync("/bin/sh", [installShPath, "--prefix", env.prefixDir], {
@@ -256,9 +257,10 @@ describe("distribution/install.sh (lockfile suite meta-installer)", () => {
       });
       expect(installed.status, installed.stdout + installed.stderr).toBe(0);
       expect(readFileSync(env.manifestLog, "utf8")).toContain(
-        "https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/stable.json",
+        "https://github.com/bharathvbcr/waylode-releases/releases/download/update-channels/stable.json",
       );
       expect(readFileSync(env.verifierLog, "utf8")).toContain("@refs/tags/v1.4.0");
+      expect(JSON.parse(readFileSync(path.join(env.cfgDir, "channel.json"), "utf8"))).toEqual({ channel: "oss-stable" });
       for (const bin of SUITE_BINARIES) {
         expect(existsSync(path.join(env.prefixDir, "bin", bin)), `missing ${bin}`).toBe(true);
       }
@@ -295,11 +297,18 @@ describe("distribution/install.sh (lockfile suite meta-installer)", () => {
       expect(dryRun.status, dryRun.stdout + dryRun.stderr).toBe(0);
       expect(dryRun.stdout).toContain("channel:      preview");
       expect(dryRun.stdout).toContain("version:      v1.5.0-beta.2");
-      expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/GitPulse/releases/download/v1.5.0-beta.2/suite-lock.json");
+      expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/waylode-releases/releases/download/v1.5.0-beta.2/suite-lock.json");
       expect(dryRun.stdout).toContain("workflow_uri: https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v1.5.0-beta.2");
       expect(readFileSync(env.manifestLog, "utf8")).toContain(
-        "https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/beta.json",
+        "https://github.com/bharathvbcr/waylode-releases/releases/download/update-channels/beta.json",
       );
+
+      const installed = spawnSync("/bin/sh", [installShPath, "--channel", "preview", "--prefix", env.prefixDir], {
+        encoding: "utf8",
+        env: { PATH: env.binDir, HOME: env.root, WAYLODE_CONFIG_DIR: env.cfgDir, TMPDIR: env.root },
+      });
+      expect(installed.status, installed.stdout + installed.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(path.join(env.cfgDir, "channel.json"), "utf8"))).toEqual({ channel: "oss-beta" });
     } finally {
       rmSync(env.root, { recursive: true, force: true });
     }
@@ -473,6 +482,7 @@ describe("distribution/install.sh (lockfile suite meta-installer)", () => {
       }
       const args = readFileSync(env.verifierLog, "utf8");
       expect(args).toContain("attestation verify");
+      expect(args).toContain("--repo bharathvbcr/GitPulse");
       expect(args).toContain("--signer-workflow bharathvbcr/GitPulse/.github/workflows/release.yml");
       expect(args).toContain("--cert-oidc-issuer https://token.actions.githubusercontent.com");
     } finally {
@@ -524,15 +534,21 @@ describe("distribution/install.ps1 (lockfile suite meta-installer)", () => {
   });
 
   it("verifies the lockfile with pinned cosign or gh before trusting SHA-256 hashes and fails closed by default", () => {
+    expect(ps1).toContain('$Repo = if ($env:WAYLODE_REPO) { $env:WAYLODE_REPO } else { "bharathvbcr/waylode-releases" }');
+    expect(ps1).toContain('$AllowedRepos = @("bharathvbcr/waylode-releases", "bharathvbcr/GitPulse", "bharathvbcr/GitPulse-labs")');
+    expect(ps1).toContain('$SignerRepo = if ($env:WAYLODE_SIGNER_REPO) { $env:WAYLODE_SIGNER_REPO } else { "bharathvbcr/GitPulse" }');
     expect(ps1).toContain('$OidcIssuer = "https://token.actions.githubusercontent.com"');
-    expect(ps1).toContain('$WorkflowPath = "$Repo/.github/workflows/release.yml"');
+    expect(ps1).toContain('$WorkflowPath = "$SignerRepo/.github/workflows/release.yml"');
     expect(ps1).toContain('$WorkflowUri = "https://github.com/$WorkflowPath@refs/tags/$Version"');
     expect(ps1).toContain("--certificate-identity $WorkflowUri");
     expect(ps1).toContain("--certificate-oidc-issuer $OidcIssuer");
+    expect(ps1).toContain("--repo $SignerRepo");
     expect(ps1).toContain("--signer-workflow $WorkflowPath");
     expect(ps1).toContain("--cert-oidc-issuer $OidcIssuer");
     expect(ps1).toContain("[switch]$AllowUnverifiedChecksums");
     expect(ps1).toContain("refusing to trust unverified $LockName");
+    expect(ps1).toContain('$PersistedChannel = if ($Channel -eq "preview") { "oss-beta" } else { "oss-stable" }');
+    expect(ps1).toContain('$ChannelJson = "{`"channel`":`"$PersistedChannel`"}`n"');
   });
 
   it("stages and installs all 14 suite binaries atomically from unified targets", () => {

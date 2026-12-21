@@ -85,7 +85,8 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
+          GH_REPO: bharathvbcr/waylode-releases
+          SOURCE_REPO: ${{ github.repository }}
           FORCE: ${{ inputs.force }}
         shell: bash
         run: |
@@ -193,7 +194,8 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_REPO: ${{ github.repository }}
+      GH_REPO: bharathvbcr/waylode-releases
+      SOURCE_REPO: ${{ github.repository }}
     steps:
       - name: Checkout Built Commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -237,7 +239,7 @@ jobs:
 
       - name: Publish The Nightly Prerelease
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.WAYLODE_RELEASES_TOKEN }}
           NIGHTLY_TAG: ${{ needs.plan.outputs.tag }}
           NIGHTLY_VERSION: ${{ needs.plan.outputs.version }}
           NIGHTLY_COMMIT: ${{ needs.tag.outputs.commit }}
@@ -267,7 +269,8 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_REPO: ${{ github.repository }}
+      GH_REPO: bharathvbcr/waylode-releases
+      SOURCE_REPO: ${{ github.repository }}
       NIGHTLY_TAG: ${{ needs.plan.outputs.tag }}
     steps:
       - name: Checkout Default Branch
@@ -283,7 +286,8 @@ jobs:
 
       - name: Delete This Run's Tag And Draft
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.WAYLODE_RELEASES_TOKEN }}
+          SOURCE_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/nightly-release.mjs cleanup --tag "$NIGHTLY_TAG"
 
   prune:
@@ -294,7 +298,8 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_REPO: ${{ github.repository }}
+      GH_REPO: bharathvbcr/waylode-releases
+      SOURCE_REPO: ${{ github.repository }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -308,5 +313,6 @@ jobs:
 
       - name: Keep The Last Seven Nightlies
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.WAYLODE_RELEASES_TOKEN }}
+          SOURCE_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/nightly-release.mjs prune --keep 7

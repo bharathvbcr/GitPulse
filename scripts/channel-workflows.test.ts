@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { releaseArtifactNames } from "./check-release-assets.mjs";
-import { ACTIONS } from "./publish-channel-manifests.mjs";
+import { ACTIONS, RELEASE_REPO } from "./publish-channel-manifests.mjs";
 import { checkoutsPersistingCredentials, unpinnedActions, workflowsMissingPermissions } from "./check-workflows.mjs";
 
 /**
@@ -264,5 +264,50 @@ describe("the artifact handoff", () => {
 
   it("uploads the update metadata with the signatures, from the one job that signs", () => {
     expect(job(sign, "sign")).toMatch(/path: \|\n\s+\$\{\{ runner\.temp \}\}\/release-assets\/\*\.sig\n\s+\$\{\{ runner\.temp \}\}\/release-assets\/Waylode_\*_update-meta\.json/);
+  });
+});
+
+describe("waylode-releases cross-component parity", () => {
+  const EXPECTED_RELEASE_REPO = "bharathvbcr/waylode-releases";
+
+  it("targets bharathvbcr/waylode-releases across release.yml, nightly.yml, channel-manifests.yml, publish-channel-manifests.mjs, tauri.conf.json, and updater.rs", () => {
+    // release.yml: all five release jobs target bharathvbcr/waylode-releases with WAYLODE_RELEASES_TOKEN on release API calls.
+    for (const id of ["prepare", "publish", "attest", "sign-manifests", "verify"]) {
+      const block = job(release, id);
+      expect(block, `release.yml job ${id}`).toContain(`GH_REPO: ${EXPECTED_RELEASE_REPO}`);
+    }
+    for (const id of ["prepare", "publish", "attest", "verify"]) {
+      const block = job(release, id);
+      expect(block, `release.yml job ${id}`).toContain("SOURCE_REPO: ${{ github.repository }}");
+      expect(block, `release.yml job ${id}`).toContain("secrets.WAYLODE_RELEASES_TOKEN");
+    }
+
+    // nightly.yml: plan, publish, cleanup, and prune target bharathvbcr/waylode-releases while keeping SOURCE_REPO on GitPulse.
+    for (const id of ["plan", "publish", "cleanup", "prune"]) {
+      const block = job(nightly, id);
+      expect(block, `nightly.yml job ${id}`).toContain(`GH_REPO: ${EXPECTED_RELEASE_REPO}`);
+      expect(block, `nightly.yml job ${id}`).toContain("SOURCE_REPO: ${{ github.repository }}");
+    }
+    for (const id of ["publish", "cleanup", "prune"]) {
+      expect(job(nightly, id), `nightly.yml job ${id}`).toContain("secrets.WAYLODE_RELEASES_TOKEN");
+    }
+
+    // channel-manifests.yml and scripts/publish-channel-manifests.mjs
+    expect(manifests).toContain(`default: ${EXPECTED_RELEASE_REPO}`);
+    expect(manifests).toContain(`GH_REPO: \${{ inputs.repo || '${EXPECTED_RELEASE_REPO}' }}`);
+    expect(manifests).toContain("secrets.WAYLODE_RELEASES_TOKEN");
+    expect(RELEASE_REPO).toBe(EXPECTED_RELEASE_REPO);
+
+    // src-tauri/tauri.conf.json updater endpoints
+    const tauriConf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+    const endpoints: string[] = tauriConf.plugins.updater.endpoints;
+    expect(endpoints.length).toBeGreaterThan(0);
+    for (const endpoint of endpoints) {
+      expect(endpoint).toMatch(new RegExp(`^https://github\\.com/${EXPECTED_RELEASE_REPO}/releases/download/update-channels/`));
+    }
+
+    // src-tauri/src/desktop/updater.rs REPOSITORY_URL
+    const updaterRs = readFileSync(new URL("../src-tauri/src/desktop/updater.rs", import.meta.url), "utf8");
+    expect(updaterRs).toContain(`pub const REPOSITORY_URL: &str = "https://github.com/${EXPECTED_RELEASE_REPO}";`);
   });
 });

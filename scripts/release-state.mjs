@@ -17,15 +17,15 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-/** @typedef {(program: string, args: string[], input?: string) => {status: number | null, stdout: string, failed: boolean}} Runner */
+/** @typedef {(program: string, args: string[], input?: string, envOverrides?: Record<string, string | undefined>) => {status: number | null, stdout: string, failed: boolean}} Runner */
 /** Every `gh` and `git` call a stage makes through `runCommand` is killed after this long. */
 export const COMMAND_TIMEOUT_MS = 60_000;
 
 /** @type {Runner} */
-export function runCommand(program, args, input) {
+export function runCommand(program, args, input, envOverrides) {
   const result = spawnSync(program, args, {
     input, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024,
-    env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" },
+    env: { ...process.env, ...(envOverrides ?? {}), GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" },
   });
   return { status: result.status, stdout: result.stdout ?? "", failed: !!result.error || !!result.signal };
 }
@@ -402,16 +402,19 @@ function record(value) {
  * and `inspect` are the download and the inspection, injectable so a test needs
  * neither the network nor 7-Zip.
  *
- * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
+ * @param {{stage: string, repo: string, sourceRepo?: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
  *   downloadDir?: string, checksumsDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
  *   signBlob?: BlobSigner, attestSubjectsPath?: string,
  *   now?: () => number, bundleBudgetMs?: number}} options
  * @param {Runner} [run]
  */
 export function runReleaseStage(options, run = runCommand) {
-  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, checksumsDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, signBlob = signReleaseBlob, attestSubjectsPath, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
+  const { stage, repo, sourceRepo, tag, commit, releaseId, notes, sboms, downloadDir, checksumsDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, signBlob = signReleaseBlob, attestSubjectsPath, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
   if (!["prepare", "check", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, attest, finalize, or ready");
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(repo)) throw new Error("Invalid repository");
+  const effectiveSourceRepo = sourceRepo ?? repo;
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(effectiveSourceRepo)) throw new Error("Invalid source repository");
+  const isCrossRepo = repo !== effectiveSourceRepo;
   const parsed = parseTag(tag);
   if (!parsed.ok) throw new Error(parsed.reason);
   const releaseVersion = parsed.version;
@@ -425,10 +428,18 @@ export function runReleaseStage(options, run = runCommand) {
   if (stage === "finalize" && (!Array.isArray(binaries) || binaries.length === 0)) throw new Error("finalize needs the declared [[bin]] names to look for");
   if (stage === "attest") validateSbomDocuments(sboms);
   const base = `repos/${repo}`;
+  const sourceBase = `repos/${effectiveSourceRepo}`;
   /** @param {string} endpoint @param {string} [method] @param {Record<string, unknown>} [body] @param {boolean} [allowMissing] */
   function api(endpoint, method = "GET", body, allowMissing = false) {
     const result = run("gh", ["api", "--include", "--method", method, `${base}/${endpoint}`,
       ...(body ? ["--input", "-"] : [])], body ? JSON.stringify(body) : undefined);
+    return response(result, method, endpoint, allowMissing);
+  }
+  /** @param {string} endpoint @param {string} [method] @param {Record<string, unknown>} [body] @param {boolean} [allowMissing] */
+  function sourceApi(endpoint, method = "GET", body, allowMissing = false) {
+    const envOverrides = process.env.SOURCE_GH_TOKEN ? { GH_TOKEN: process.env.SOURCE_GH_TOKEN } : undefined;
+    const result = run("gh", ["api", "--include", "--method", method, `${sourceBase}/${endpoint}`,
+      ...(body ? ["--input", "-"] : [])], body ? JSON.stringify(body) : undefined, envOverrides);
     return response(result, method, endpoint, allowMissing);
   }
   /**
@@ -536,7 +547,7 @@ export function runReleaseStage(options, run = runCommand) {
    * @param {string} workflow
    */
   function requireSuccessfulPushRun(workflow) {
-    const runs = record(api(`actions/workflows/${workflow}/runs?head_sha=${commit}&event=push&per_page=1`));
+    const runs = record(sourceApi(`actions/workflows/${workflow}/runs?head_sha=${commit}&event=push&per_page=1`));
     const entries = runs.workflow_runs;
     if (!Array.isArray(entries) || entries.length === 0) {
       throw new Error(`${workflow} has no push run for the preflight commit`);
@@ -571,7 +582,7 @@ export function runReleaseStage(options, run = runCommand) {
       const query = page === 1
         ? `actions/runs/${runId}/jobs?filter=latest&per_page=100`
         : `actions/runs/${runId}/jobs?filter=latest&per_page=100&page=${page}`;
-      const jobsPage = record(api(query));
+      const jobsPage = record(sourceApi(query));
       const pageJobs = jobsPage.jobs;
       if (!Array.isArray(pageJobs)) {
         throw new Error(`${workflow} run ${runId} returned a malformed job list`);
@@ -868,7 +879,15 @@ export function runReleaseStage(options, run = runCommand) {
     if (!release) {
       // Do not automatically retry a POST whose outcome is unknown. A rerun
       // reads the existing draft before deciding whether creation is necessary.
-      release = record(api("releases", "POST", { tag_name: tag, target_commitish: commit, name: `Waylode ${tag}`, draft: true, prerelease, body: "Draft — platform builds and verification are pending." }));
+      const createPayload = {
+        tag_name: tag,
+        ...(isCrossRepo ? {} : { target_commitish: commit }),
+        name: `Waylode ${tag}`,
+        draft: true,
+        prerelease,
+        body: "Draft — platform builds and verification are pending.",
+      };
+      release = record(api("releases", "POST", createPayload));
     } else {
       // Identity first. `/releases/tags/{tag}` can still return a published
       // release; wiping its installers would delete the last successful set.
@@ -905,7 +924,12 @@ export function runReleaseStage(options, run = runCommand) {
       const untagged = typeof release.tag_name === "string" && /^untagged-[0-9a-f]+$/i.test(release.tag_name);
       const nameMismatch = release.name !== `Waylode ${tag}`;
       if (untagged || shaMismatch || nameMismatch) {
-        release = record(api(`releases/${release.id}`, "PATCH", { tag_name: tag, target_commitish: commit, name: `Waylode ${tag}` }));
+        const patchPayload = {
+          tag_name: tag,
+          ...(isCrossRepo ? {} : { target_commitish: commit }),
+          name: `Waylode ${tag}`,
+        };
+        release = record(api(`releases/${release.id}`, "PATCH", patchPayload));
       }
     }
   } else {
@@ -1082,7 +1106,7 @@ export function runReleaseStage(options, run = runCommand) {
  *
  * @param {Record<string, string | undefined>} [env]
  * @param {Runner} [run]
- * @returns {{repo: string, commit: string, tag: string}}
+ * @returns {{repo: string, sourceRepo?: string, commit: string, tag: string}}
  */
 export function resolveReleaseContext(env = process.env, run = runCommand) {
   let repo = env.GH_REPO ?? "";
@@ -1091,6 +1115,7 @@ export function resolveReleaseContext(env = process.env, run = runCommand) {
     const match = /(?:github\.com[:/])([^/]+)\/([^/.]+?)(?:\.git)?$/.exec(origin);
     if (match) repo = `${match[1]}/${match[2]}`;
   }
+  const sourceRepo = env.SOURCE_REPO ?? "";
   let commit = env.RELEASE_COMMIT ?? "";
   if (!commit) {
     commit = run("git", ["rev-parse", "HEAD"]).stdout.trim();
@@ -1115,7 +1140,7 @@ export function resolveReleaseContext(env = process.env, run = runCommand) {
       }
     }
   }
-  return {repo, commit, tag};
+  return sourceRepo ? {repo, sourceRepo, commit, tag} : {repo, commit, tag};
 }
 
 /** @param {string[]} [argv] */
@@ -1128,7 +1153,7 @@ export function main(argv = process.argv.slice(2)) {
   }
   try {
     if (argv.length !== 1) throw new Error("Usage: release-state.mjs prepare|check|attest|finalize|ready (RELEASE_TAG, RELEASE_COMMIT, GH_REPO, RELEASE_ID)");
-    const {repo, commit, tag} = resolveReleaseContext();
+    const {repo, sourceRepo, commit, tag} = resolveReleaseContext();
     let notes;
     if (argv[0] === "finalize") {
       const section = extractNotes(readFileSync(path.join(REPO_ROOT, "CHANGELOG.md"), "utf8"), tag);
@@ -1146,7 +1171,7 @@ export function main(argv = process.argv.slice(2)) {
       if (!spdx || !cargo) throw new Error("attest needs RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO");
       sboms = {spdx: readFileSync(spdx, "utf8"), cargo: readFileSync(cargo, "utf8")};
     }
-    const result = runReleaseStage({stage: argv[0], repo, tag,
+    const result = runReleaseStage({stage: argv[0], repo, sourceRepo, tag,
       commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR,
       checksumsDir: process.env.RELEASE_CHECKSUMS_DIR, attestSubjectsPath: process.env.RELEASE_ATTEST_SUBJECTS_PATH});
     if (process.env.GITHUB_OUTPUT && result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);

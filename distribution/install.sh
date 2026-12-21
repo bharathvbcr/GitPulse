@@ -18,7 +18,8 @@
 # - Never invokes sudo, never modifies ~/.ssh, and never mutates shell rc files.
 set -eu
 
-REPO="${WAYLODE_REPO:-bharathvbcr/GitPulse}"
+REPO="${WAYLODE_REPO:-bharathvbcr/waylode-releases}"
+SIGNER_REPO="${WAYLODE_SIGNER_REPO:-bharathvbcr/GitPulse}"
 CHANNEL="stable"
 VERSION=""
 PREFIX="${WAYLODE_PREFIX:-$HOME/.local}"
@@ -115,8 +116,25 @@ case "$REPO" in
 esac
 if [ -z "${WAYLODE_REPO:-}" ]; then
   case "$REPO" in
-    bharathvbcr/GitPulse|bharathvbcr/GitPulse-labs) ;;
+    bharathvbcr/waylode-releases|bharathvbcr/GitPulse|bharathvbcr/GitPulse-labs) ;;
     *) die "refusing unallowlisted default repository '$REPO'" ;;
+  esac
+fi
+
+# Validate signer repo slug to prevent path or URL injection.
+case "$SIGNER_REPO" in
+  */*/*|/*|*/|*..*|""|*[!A-Za-z0-9._/-]*)
+    die "WAYLODE_SIGNER_REPO must be in owner/repo format (got '$SIGNER_REPO')"
+    ;;
+  */*) ;;
+  *)
+    die "WAYLODE_SIGNER_REPO must be in owner/repo format (got '$SIGNER_REPO')"
+    ;;
+esac
+if [ -z "${WAYLODE_SIGNER_REPO:-}" ]; then
+  case "$SIGNER_REPO" in
+    bharathvbcr/GitPulse|bharathvbcr/GitPulse-labs) ;;
+    *) die "refusing unallowlisted default signer repository '$SIGNER_REPO'" ;;
   esac
 fi
 
@@ -384,7 +402,7 @@ else
 fi
 
 OIDC_ISSUER="https://token.actions.githubusercontent.com"
-WORKFLOW_PATH="${REPO}/.github/workflows/release.yml"
+WORKFLOW_PATH="${SIGNER_REPO}/.github/workflows/release.yml"
 WORKFLOW_URI="https://github.com/${WORKFLOW_PATH}@refs/tags/${VERSION}"
 BIN_DIR="${PREFIX}/bin"
 
@@ -458,7 +476,7 @@ if command -v cosign >/dev/null 2>&1; then
   printf 'Verified %s signature with cosign.\n' "$LOCK_NAME"
 elif command -v gh >/dev/null 2>&1 && gh attestation verify --help >/dev/null 2>&1; then
   gh attestation verify "$LOCK_PATH" \
-    --repo "$REPO" \
+    --repo "$SIGNER_REPO" \
     --signer-workflow "$WORKFLOW_PATH" \
     --cert-oidc-issuer "$OIDC_ISSUER" >/dev/null 2>&1 \
     || die "GitHub attestation verification failed for ${LOCK_NAME}; refusing to trust suite lockfile"
@@ -785,11 +803,16 @@ for bin in $SUITE_BINARIES; do
 done
 
 # Record selected release channel (0600, atomic replace) without touching Tier-B policy.
+case "$CHANNEL" in
+  stable)  PERSISTED_CHANNEL="oss-stable" ;;
+  preview) PERSISTED_CHANNEL="oss-beta" ;;
+  *)       die "unsupported channel '$CHANNEL' (expected stable or preview)" ;;
+esac
 CFG_DIR="${WAYLODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/waylode}"
 mkdir -p "$CFG_DIR"
 CHANNEL_TMP="${CFG_DIR}/.channel.json.tmp.$$"
 umask 077
-printf '{"channel":"%s"}\n' "$CHANNEL" > "$CHANNEL_TMP"
+printf '{"channel":"%s"}\n' "$PERSISTED_CHANNEL" > "$CHANNEL_TMP"
 mv "$CHANNEL_TMP" "${CFG_DIR}/channel.json"
 
 printf 'Installed %d Waylode suite binaries into %s (Sigstore + SHA-256 verified).\n' "$STAGED_COUNT" "$BIN_DIR"
