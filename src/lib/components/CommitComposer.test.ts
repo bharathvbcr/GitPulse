@@ -4,9 +4,13 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import CommitComposer from "./CommitComposer.svelte";
+import { preloadMountForTests } from "./LazyMount.svelte";
+import { loadAgentCommitMenu } from "./lazyLoaders";
+
+beforeAll(() => preloadMountForTests(loadAgentCommitMenu));
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "CommitComposer.svelte"),
@@ -203,7 +207,8 @@ describe("CommitComposer", () => {
 
     const footer = source.slice(source.indexOf("<!-- The two toggles"));
     expect(footer).toContain("void handleCommit()");
-    expect(footer).toMatch(/<AgentCommitMenu segment\b/);
+    expect(footer).toContain("load={loadAgentCommitMenu}");
+    expect(footer).toMatch(/props=\{\{[^}]*segment:\s*true/);
     expect(footer).not.toContain("compact={true}");
 
     const menuSource = readFileSync(

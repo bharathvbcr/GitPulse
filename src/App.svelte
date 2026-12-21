@@ -50,7 +50,6 @@
   import { createLazyMenuCommands } from "./lib/desktop/menuCommandsLazy";
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
   import Logo from "./lib/components/Logo.svelte";
-  import HarnessBadge from "./lib/components/HarnessBadge.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import RepoPaneRecovery from "./lib/components/RepoPaneRecovery.svelte";
   import {
@@ -72,7 +71,6 @@
   import ToastContainer from "./lib/components/ToastContainer.svelte";
   import NativeNotificationBridge from "./lib/components/NativeNotificationBridge.svelte";
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
-  import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
   import CoachMark from "./lib/components/CoachMark.svelte";
   // The gate loads the tour's component only while the tour is open.
@@ -117,7 +115,15 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
+  import {
+    loadCrashReportDialog,
+    loadHarnessBadge,
+    loadInterruptedAgentsNotice,
+    loadMaviBridge,
+    loadSlotHost,
+    loadWorkspacePresetPicker,
+    warmLazyChunks,
+  } from "./lib/components/lazyLoaders";
   import { crashDeps } from "./lib/diagnostics/crashIpc";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
@@ -213,10 +219,6 @@
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
   import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
-  import { showMaviSession } from "./lib/mavi/navigate";
-  import { maviStore } from "./lib/mavi/store.svelte";
-  import { nextNeedsYouThread } from "./lib/mavi/triageJump";
-  import { showMaviThread } from "./lib/mavi/navigate";
   import { dirtyReviewQueue, stepReviewQueue } from "./lib/worktrees/reviewQueue";
   import type { WorktreeInfo } from "./lib/branches/types";
   import {
@@ -540,15 +542,19 @@
   }
 
   const loadQuitCode = () =>
-    Promise.all([import("./lib/terminal/quitChoice"), import("./lib/terminal/quitGuard"), import("./lib/mavi/quit")]).then(
-      ([choice, guard, mavi]) => ({
-        decideQuitManagedRuns: choice.decideQuitManagedRuns,
-        decideQuitTerminals: choice.decideQuitTerminals,
-        readTerminalBackend: choice.readTerminalBackend,
-        quitRisks: guard.quitRisks,
-        maviQuitRisks: mavi.maviQuitRisks,
-      }),
-    );
+    Promise.all([
+      import("./lib/terminal/quitChoice"),
+      import("./lib/terminal/quitGuard"),
+      import("./lib/mavi/quit"),
+      import("./lib/mavi/store.svelte"),
+    ]).then(([choice, guard, mavi, maviState]) => ({
+      decideQuitManagedRuns: choice.decideQuitManagedRuns,
+      decideQuitTerminals: choice.decideQuitTerminals,
+      readTerminalBackend: choice.readTerminalBackend,
+      quitRisks: guard.quitRisks,
+      maviQuitRisks: mavi.maviQuitRisks,
+      maviStore: maviState.maviStore,
+    }));
   let exitRequestPending = false;
   let exitApproved = false;
 
@@ -611,9 +617,9 @@
     });
     // Mavi agents end with the app whatever the terminal backend keeps.
     const maviAgents = quitCode.maviQuitRisks(
-      maviStore.records,
-      (record) => maviStore.summaryOf(record),
-      (record) => maviStore.queues[record.key]?.length ?? 0,
+      quitCode.maviStore.records,
+      (record) => quitCode.maviStore.summaryOf(record),
+      (record) => quitCode.maviStore.queues[record.key]?.length ?? 0,
     );
     const agents = [...terminalAgents, ...maviAgents];
     if (agents.length > 0) {
@@ -900,15 +906,25 @@
     window.addEventListener("gitpulse:escape-browser", escapeBrowserFocus);
     track(() => window.removeEventListener("gitpulse:escape-browser", escapeBrowserFocus));
 
-    const jumpMaviWaiting = (delta: 1 | -1) => {
-      const target = nextNeedsYouThread(
-        maviStore.records,
-        (record) => maviStore.status(record),
-        maviStore.openKey,
-        delta,
-      );
-      if (target) void showMaviThread(target.key);
-      else toastStore.info("No Mavi approvals or questions waiting.");
+    const jumpMaviWaiting = async (delta: 1 | -1) => {
+      try {
+        const [{ maviStore }, { nextNeedsYouThread }, { showMaviThread }] = await Promise.all([
+          import("./lib/mavi/store.svelte"),
+          import("./lib/mavi/triageJump"),
+          import("./lib/mavi/navigate"),
+        ]);
+        const target = nextNeedsYouThread(
+          maviStore.records,
+          (record) => maviStore.status(record),
+          maviStore.openKey,
+          delta,
+        );
+        if (target) void showMaviThread(target.key);
+        else toastStore.info("No Mavi approvals or questions waiting.");
+      } catch (error) {
+        diagnostics.error("mavi:triage-jump", error);
+        toastStore.error("Could not jump to Mavi threads: part of the app failed to load.");
+      }
     };
 
     const stepWorktreeReviewFallback = async (delta: 1 | -1) => {
@@ -939,21 +955,33 @@
           return true;
         case "agent.next":
         case "agent.prev": {
-          const nextKey = stepMaviThreadKey(
-            maviStore.records,
-            maviStore.openKey,
-            action === "agent.next" ? 1 : -1,
+          const delta = action === "agent.next" ? 1 : -1;
+          void Promise.all([
+            import("./lib/mavi/store.svelte"),
+            import("./lib/mavi/navigate"),
+          ]).then(
+            ([{ maviStore }, { showMaviThread }]) => {
+              const nextKey = stepMaviThreadKey(
+                maviStore.records,
+                maviStore.openKey,
+                delta,
+              );
+              if (nextKey) void showMaviThread(nextKey);
+              else toastStore.info("No agent threads open yet.");
+            },
+            (error) => {
+              diagnostics.error("mavi:step-thread", error);
+              toastStore.error("Could not switch agent threads: part of the app failed to load.");
+            },
           );
-          if (nextKey) void showMaviThread(nextKey);
-          else toastStore.info("No agent threads open yet.");
           return true;
         }
         case "agent.next_urgent":
         case "mavi.next_waiting":
-          jumpMaviWaiting(1);
+          void jumpMaviWaiting(1);
           return true;
         case "mavi.prev_waiting":
-          jumpMaviWaiting(-1);
+          void jumpMaviWaiting(-1);
           return true;
         case "worktree.next_review":
         case "worktree.prev_review":
@@ -1201,6 +1229,7 @@
       if (id.startsWith("term:")) {
         const sessionId = id.slice("term:".length);
         // A Mavi thread asking for the reader is listed by its agent session.
+        const { showMaviSession } = await import("./lib/mavi/navigate");
         if (await showMaviSession(sessionId)) return;
         const record = sessionByNativeId(get(terminalSessions), sessionId);
         if (record) {
@@ -1701,7 +1730,7 @@
       <ExtensionSlot slot="app:titlebar-right" props={{ repoPath: $currentRepoPath }} />
       {#if !elementHidden("manvi", $featureStore.disabled)}
         {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
-          <HarnessBadge variant="compact" />
+          <LazyMount load={loadHarnessBadge} name="Manvi status" props={{ variant: "compact" }} />
         {/if}
       {/if}
       <!-- "When recorded" hides this only while the log is genuinely empty,
@@ -1758,7 +1787,7 @@
   {/if}
   <NativeNotificationBridge />
   <SessionNotificationBridge />
-  <MaviBridge />
+  <LazyMount load={loadMaviBridge} name="Mavi bridge" />
 
   <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
   <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>
