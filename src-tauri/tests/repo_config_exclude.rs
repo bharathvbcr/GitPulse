@@ -12,12 +12,13 @@ use std::process::Command;
 use std::time::Instant;
 use waylode_lib::engine::git_reader::ConfigScope;
 use waylode_lib::engine::GitWriter;
+use waylode_lib::procguard::LockedSpawn;
 
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
-        .output()
+        .output_locked()
         .expect("spawn git");
     assert!(
         out.status.success(),
