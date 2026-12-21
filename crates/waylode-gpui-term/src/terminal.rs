@@ -526,12 +526,42 @@ pub struct BackgroundRun {
     pub color: RgbColor,
 }
 
+/// Kind of a column-anchored text run within a [`StyledRow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextRunKind {
+    /// Contiguous single-width cells (width 1, no zero-width combining marks).
+    /// Shaped in a single `shape_line` call with `force_width: Some(px(cell_w))`.
+    SingleWidth,
+    /// A single cell containing a `WIDE_CHAR` (2 columns) or zero-width combining
+    /// cluster (1 or 2 columns), painted at its exact grid column origin.
+    AnchoredCluster,
+}
+
+/// A column-anchored text run within a [`StyledRow`] that preserves exact grid
+/// column offsets across `WIDE_CHAR_SPACER` cells and zero-width clusters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchoredTextRun {
+    /// Starting 0-based grid column where this run must be painted.
+    pub start_col: usize,
+    /// Number of grid columns spanned by this run (`2` for wide glyphs, `1` for
+    /// single-width combining clusters, or the number of cells for `SingleWidth`).
+    pub col_len: usize,
+    /// UTF-8 text for this run.
+    pub text: String,
+    /// Contiguous same-style spans with byte ranges relative to `self.text`.
+    pub spans: Vec<StyledSpan>,
+    /// Shaping mode for this run.
+    pub kind: TextRunKind,
+}
+
 /// One visible viewport row in a unified styled snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StyledRow {
     pub text: String,
     pub spans: Vec<StyledSpan>,
     pub bg_runs: Vec<BackgroundRun>,
+    /// Column-anchored text runs preserving `WIDE_CHAR_SPACER` column offsets.
+    pub runs: Vec<AnchoredTextRun>,
 }
 
 /// Semantic kind of a highlight overlay rectangle.
@@ -590,12 +620,27 @@ pub struct TerminalPaneState {
     pub ime: ImeCompositionState,
     scanner: ReplyScanner,
     pub frame_probe: FrameProbe,
-    pub cell_width_px: u32,
-    pub cell_height_px: u32,
+    /// Measured monospace cell width in logical pixels (updated in `prepaint`).
+    pub cell_width_px: f32,
+    /// Measured monospace cell line height in logical pixels (updated in `prepaint`).
+    pub cell_height_px: f32,
     /// Optional status banner (e.g. attach output-loss or session-ended notice).
     pub session_status: Option<String>,
     /// True once the attached daemon session has ended or disconnected.
     pub session_ended: bool,
+}
+
+/// Default fallback cell width in logical pixels before GPUI `TextSystem` measurement.
+pub const DEFAULT_CELL_WIDTH_PX: f32 = 8.0;
+/// Default fallback cell height in logical pixels before GPUI `TextSystem` measurement.
+pub const DEFAULT_CELL_HEIGHT_PX: f32 = 16.0;
+
+fn rounded_cell_px(value: f32, fallback: u32) -> u32 {
+    if value.is_finite() && value > 0.0 {
+        (value.round() as u32).max(1)
+    } else {
+        fallback.max(1)
+    }
 }
 
 impl TerminalPaneState {
@@ -617,10 +662,23 @@ impl TerminalPaneState {
             ime: ImeCompositionState::default(),
             scanner: ReplyScanner::default(),
             frame_probe: FrameProbe::default(),
-            cell_width_px: 8,
-            cell_height_px: 16,
+            cell_width_px: DEFAULT_CELL_WIDTH_PX,
+            cell_height_px: DEFAULT_CELL_HEIGHT_PX,
             session_status: None,
             session_ended: false,
+        }
+    }
+
+    /// Updates the measured floating-point cell dimensions if both values are
+    /// finite and strictly positive.
+    pub fn set_cell_metrics(&mut self, cell_width_px: f32, cell_height_px: f32) {
+        if cell_width_px.is_finite()
+            && cell_width_px > 0.0
+            && cell_height_px.is_finite()
+            && cell_height_px > 0.0
+        {
+            self.cell_width_px = cell_width_px;
+            self.cell_height_px = cell_height_px;
         }
     }
 
@@ -857,6 +915,9 @@ impl TerminalPaneState {
     }
 
     /// Returns the 1-based cursor, dimensions, and theme colors for PTY query replies.
+    ///
+    /// Rounds floating-point measured cell dimensions to positive integers so
+    /// XTWINOPS `CSI 14 t` and `CSI 16 t` replies report accurate pixel sizes.
     pub fn query_context(&self) -> QueryContext {
         let (row, col) = self.cursor_point();
         QueryContext {
@@ -864,8 +925,8 @@ impl TerminalPaneState {
             cursor_col_1based: col + 1,
             rows: self.rows(),
             cols: self.cols(),
-            cell_width_px: self.cell_width_px,
-            cell_height_px: self.cell_height_px,
+            cell_width_px: rounded_cell_px(self.cell_width_px, DEFAULT_CELL_WIDTH_PX as u32),
+            cell_height_px: rounded_cell_px(self.cell_height_px, DEFAULT_CELL_HEIGHT_PX as u32),
             ..QueryContext::default()
         }
     }
@@ -1356,9 +1417,12 @@ impl TerminalPaneState {
                 }
             }
 
-            // 2. Build UTF-8 row text and contiguous same-style spans up to last_text_col.
+            // 2. Build UTF-8 row text, contiguous same-style spans, and column-anchored
+            //    runs up to last_text_col. `WIDE_CHAR_SPACER` cells are omitted from text
+            //    and `a11y_lines` while their column offsets are preserved in `runs`.
             let mut text = String::new();
             let mut spans: Vec<StyledSpan> = Vec::new();
+            let mut runs: Vec<AnchoredTextRun> = Vec::new();
             if let Some(end_col) = last_text_col {
                 for col in 0..=end_col {
                     let cell = &row[Column(col)];
@@ -1372,23 +1436,90 @@ impl TerminalPaneState {
                     }
 
                     let (style, _bg) = resolve_cell_colors_and_style(cell);
+                    let ch = if cell.c == '\t' { ' ' } else { cell.c };
+                    let extra = cell.zerowidth();
+
                     let start_byte = text.len();
-                    text.push(if cell.c == '\t' { ' ' } else { cell.c });
-                    if let Some(extra) = cell.zerowidth() {
-                        text.extend(extra.iter());
+                    text.push(ch);
+                    if let Some(zw) = extra {
+                        text.extend(zw.iter());
                     }
                     let end_byte = text.len();
 
                     if let Some(last) = spans.last_mut() {
                         if last.style == style && last.byte_range.end == start_byte {
                             last.byte_range.end = end_byte;
-                            continue;
+                        } else {
+                            spans.push(StyledSpan {
+                                byte_range: start_byte..end_byte,
+                                style,
+                            });
                         }
+                    } else {
+                        spans.push(StyledSpan {
+                            byte_range: start_byte..end_byte,
+                            style,
+                        });
                     }
-                    spans.push(StyledSpan {
-                        byte_range: start_byte..end_byte,
-                        style,
-                    });
+
+                    let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+                    let has_zw = extra.is_some_and(|zw| !zw.is_empty());
+                    if is_wide || has_zw {
+                        let mut cluster_text = String::with_capacity(end_byte - start_byte);
+                        cluster_text.push(ch);
+                        if let Some(zw) = extra {
+                            cluster_text.extend(zw.iter());
+                        }
+                        let cluster_len = cluster_text.len();
+                        runs.push(AnchoredTextRun {
+                            start_col: col,
+                            col_len: if is_wide { 2 } else { 1 },
+                            text: cluster_text,
+                            spans: vec![StyledSpan {
+                                byte_range: 0..cluster_len,
+                                style,
+                            }],
+                            kind: TextRunKind::AnchoredCluster,
+                        });
+                    } else if let Some(last_run) = runs.last_mut().filter(|run| {
+                        run.kind == TextRunKind::SingleWidth && run.start_col + run.col_len == col
+                    }) {
+                        let run_start_byte = last_run.text.len();
+                        last_run.text.push(ch);
+                        let run_end_byte = last_run.text.len();
+                        last_run.col_len += 1;
+                        if let Some(last_span) = last_run.spans.last_mut() {
+                            if last_span.style == style
+                                && last_span.byte_range.end == run_start_byte
+                            {
+                                last_span.byte_range.end = run_end_byte;
+                            } else {
+                                last_run.spans.push(StyledSpan {
+                                    byte_range: run_start_byte..run_end_byte,
+                                    style,
+                                });
+                            }
+                        } else {
+                            last_run.spans.push(StyledSpan {
+                                byte_range: run_start_byte..run_end_byte,
+                                style,
+                            });
+                        }
+                    } else {
+                        let mut run_text = String::new();
+                        run_text.push(ch);
+                        let run_len = run_text.len();
+                        runs.push(AnchoredTextRun {
+                            start_col: col,
+                            col_len: 1,
+                            text: run_text,
+                            spans: vec![StyledSpan {
+                                byte_range: 0..run_len,
+                                style,
+                            }],
+                            kind: TextRunKind::SingleWidth,
+                        });
+                    }
                 }
             }
 
@@ -1397,6 +1528,7 @@ impl TerminalPaneState {
                 text,
                 spans,
                 bg_runs,
+                runs,
             });
         }
 
@@ -1934,5 +2066,109 @@ mod tests {
         assert_eq!(plain_range.start, GridPoint { line: 2, col: 0 });
         assert_eq!(plain_range.end, GridPoint { line: 2, col: 11 });
         assert_eq!(pane.extract_selection(plain_range), "plain line");
+    }
+
+    #[test]
+    fn fractional_cell_metrics_round_to_positive_integers_for_xtwinops_replies() {
+        let mut pane = TerminalPaneState::new(24, 80, false, Some(200));
+        pane.set_cell_metrics(7.6, 15.4);
+        assert_eq!(pane.cell_width_px, 7.6);
+        assert_eq!(pane.cell_height_px, 15.4);
+
+        let ctx = pane.query_context();
+        assert_eq!(ctx.cell_width_px, 8);
+        assert_eq!(ctx.cell_height_px, 15);
+
+        let replies = pane.feed(b"\x1b[16t\x1b[14t");
+        assert_eq!(
+            replies,
+            vec![b"\x1b[6;15;8t".to_vec(), b"\x1b[4;360;640t".to_vec(),]
+        );
+
+        // Very small positive fractional dimensions clamp to 1px in integer replies.
+        pane.set_cell_metrics(0.4, 0.49);
+        let tiny_ctx = pane.query_context();
+        assert_eq!(tiny_ctx.cell_width_px, 1);
+        assert_eq!(tiny_ctx.cell_height_px, 1);
+
+        // Non-finite or non-positive updates are ignored.
+        pane.set_cell_metrics(f32::NAN, 18.0);
+        pane.set_cell_metrics(9.0, 0.0);
+        pane.set_cell_metrics(-4.0, 18.0);
+        assert_eq!(pane.cell_width_px, 0.4);
+        assert_eq!(pane.cell_height_px, 0.49);
+    }
+
+    #[test]
+    fn styled_row_runs_preserve_wide_char_spacer_columns_and_clean_a11y_lines() {
+        let mut pane = TerminalPaneState::new(4, 30, false, Some(200));
+        // Row 0: pure single-width ASCII + box-drawing across multiple SGR colors -> 1 batched run.
+        pane.feed("\x1b[31m┌──\x1b[32mOK──┐\x1b[0m\r\n".as_bytes());
+        // Row 1: mixed ASCII, CJK, emoji, and combining mark:
+        // col 0: 'a'
+        // col 1..3: '世' (WIDE_CHAR + WIDE_CHAR_SPACER)
+        // col 3: 'b'
+        // col 4..6: '🚀' (WIDE_CHAR + WIDE_CHAR_SPACER)
+        // col 6: 'e\u{0301}' (zero-width combining cluster)
+        // col 7..9: "xy"
+        pane.feed("a世b🚀e\u{0301}xy".as_bytes());
+
+        let snap = pane.styled_viewport_snapshot();
+
+        // Row 0 stays batched in one SingleWidth run with two styled spans.
+        let r0 = &snap.rows[0];
+        assert_eq!(r0.runs.len(), 1);
+        assert_eq!(r0.runs[0].kind, TextRunKind::SingleWidth);
+        assert_eq!(r0.runs[0].start_col, 0);
+        assert_eq!(r0.runs[0].col_len, 8);
+        assert_eq!(r0.runs[0].text, "┌──OK──┐");
+        assert_eq!(r0.runs[0].spans.len(), 2);
+        assert_eq!(
+            &r0.runs[0].text[r0.runs[0].spans[0].byte_range.clone()],
+            "┌──"
+        );
+        assert_eq!(
+            &r0.runs[0].text[r0.runs[0].spans[1].byte_range.clone()],
+            "OK──┐"
+        );
+
+        // Row 1 splits cleanly around WIDE_CHAR_SPACER and zero-width clusters.
+        let r1 = &snap.rows[1];
+        assert_eq!(r1.runs.len(), 6);
+
+        assert_eq!(r1.runs[0].kind, TextRunKind::SingleWidth);
+        assert_eq!(r1.runs[0].start_col, 0);
+        assert_eq!(r1.runs[0].col_len, 1);
+        assert_eq!(r1.runs[0].text, "a");
+
+        assert_eq!(r1.runs[1].kind, TextRunKind::AnchoredCluster);
+        assert_eq!(r1.runs[1].start_col, 1);
+        assert_eq!(r1.runs[1].col_len, 2);
+        assert_eq!(r1.runs[1].text, "世");
+
+        assert_eq!(r1.runs[2].kind, TextRunKind::SingleWidth);
+        assert_eq!(r1.runs[2].start_col, 3);
+        assert_eq!(r1.runs[2].col_len, 1);
+        assert_eq!(r1.runs[2].text, "b");
+
+        assert_eq!(r1.runs[3].kind, TextRunKind::AnchoredCluster);
+        assert_eq!(r1.runs[3].start_col, 4);
+        assert_eq!(r1.runs[3].col_len, 2);
+        assert_eq!(r1.runs[3].text, "🚀");
+
+        assert_eq!(r1.runs[4].kind, TextRunKind::AnchoredCluster);
+        assert_eq!(r1.runs[4].start_col, 6);
+        assert_eq!(r1.runs[4].col_len, 1);
+        assert_eq!(r1.runs[4].text, "e\u{0301}");
+
+        assert_eq!(r1.runs[5].kind, TextRunKind::SingleWidth);
+        assert_eq!(r1.runs[5].start_col, 7);
+        assert_eq!(r1.runs[5].col_len, 2);
+        assert_eq!(r1.runs[5].text, "xy");
+
+        // Accessibility snapshot remains free of synthetic spacer padding.
+        let a11y_lines: Vec<&str> = snap.a11y.visible_text.lines().collect();
+        assert_eq!(a11y_lines[0], "┌──OK──┐");
+        assert_eq!(a11y_lines[1], "a世b🚀e\u{0301}xy");
     }
 }
