@@ -222,6 +222,12 @@ SUBCOMMANDS:
 
     ref-inventory        Read-only inventory of non-standard ref namespaces (refs/backup, refs/gitpulse, etc.)
       --repo <path>      Repository checkout path (required)
+
+    hygiene              Inspect or configure default worktree cache hygiene and manual-only opt-out
+      --register-root <p> Register a managed repository root for safe default worktree_caches hygiene
+      --manual-only      Opt out of automatic unpreviewed worktree_caches reclamation (manual-only cleanup)
+      --no-auto-worktree-caches Alias for --manual-only
+      --auto-worktree-caches Re-enable automatic worktree_caches reclamation on managed roots
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,6 +479,10 @@ enum Subcommand {
     },
     RefInventory {
         repo: String,
+    },
+    Hygiene {
+        register_root: Option<String>,
+        auto_worktree_caches: Option<bool>,
     },
 }
 
@@ -1343,6 +1353,30 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 repo: require_flag(repo, "--repo", "ref-inventory").map_err(map_err)?,
             }
         }
+        "hygiene" => {
+            let mut register_root = None;
+            let mut auto_worktree_caches = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--register-root" => {
+                        register_root =
+                            Some(take_val(rest, &mut i, "--register-root").map_err(map_err)?)
+                    }
+                    "--manual-only" | "--no-auto-worktree-caches" => {
+                        auto_worktree_caches = Some(false)
+                    }
+                    "--auto-worktree-caches" => auto_worktree_caches = Some(true),
+                    "--status" => {}
+                    other => return Err((json_mode, format!("unknown flag for hygiene: {other}"))),
+                }
+                i += 1;
+            }
+            Subcommand::Hygiene {
+                register_root,
+                auto_worktree_caches,
+            }
+        }
         other => {
             return Err((
                 json_mode,
@@ -1448,7 +1482,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                         ));
                     }
                     Ok(family) => {
-                        let selection = CacheSelection::default();
+                        let selection = CacheSelection::for_new_worktree();
                         let (_, dev_res) = std::thread::scope(|scope| {
                             let c =
                                 scope.spawn(waylode_lib::engine::process::carry_admission(|| {
@@ -1496,7 +1530,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 // a worktree without one is cold-built by DevMap's own hook
                 // (`add_worktree_extended` seeds none, so `--share-cache`
                 // used to leave every such worktree unseeded).
-                let selection = CacheSelection::default();
+                let selection = CacheSelection::for_new_worktree();
                 let engine_mode = effective_mode.to_engine_mode();
                 let created = add_worktree_with_devmap(
                     &repo,
@@ -1546,12 +1580,19 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 let mut guard_argv = vec![prog];
                 guard_argv.extend_from_slice(&prog_args);
                 waylode_lib::harness::guard_command(&worktree_path, &guard_argv)?;
+                let cache_env_pairs = waylode_lib::terminal::resolve_shared_build_cache_env(
+                    Path::new(&worktree_path),
+                );
+                let cache_env_refs: Vec<(&str, &str)> = cache_env_pairs
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect();
                 let output = capture_command(
                     prog,
                     &prog_args,
                     Some(Path::new(&worktree_path)),
                     Duration::from_secs(60),
-                    &[],
+                    &cache_env_refs,
                 )
                 .map_err(CommandError::into_message)?;
                 let mut combined = output.stdout_text();
@@ -1621,7 +1662,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 let argv = add_worktree_argv(target_str, Some(&branch), base.as_deref(), false);
                 let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
                 waylode_lib::harness::guard_command(&repo, &argv_refs)?;
-                let selection = CacheSelection::default();
+                let selection = CacheSelection::for_new_worktree();
                 let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
                 let created = add_worktree_with_devmap(
                     &repo,
@@ -1663,7 +1704,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             waylode_lib::harness::guard_command(&repo, &["git", "worktree", "list"])?;
             let selection = CacheSelection {
                 include_virtualenvs: include_venv,
-                ..Default::default()
+                ..CacheSelection::for_new_worktree()
             };
             let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
             let anchor = &family.anchor;
@@ -2109,6 +2150,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 .to_str()
                 .ok_or_else(|| "build cache path is not valid UTF-8".to_string())?;
 
+            let explicit_wrapper = rustc_wrapper.is_some();
             let wrapper_path = match rustc_wrapper {
                 Some(explicit) => PathBuf::from(explicit),
                 None => resolve_waylode_rustc_bin()?,
@@ -2126,14 +2168,18 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             let before = inspect_or_prune_cache(&cache_dir, false, None)?;
 
             let cargo_arg_refs: Vec<&str> = cargo_args.iter().map(String::as_str).collect();
-            let mut env_pairs: Vec<(&str, String)> = vec![
-                ("RUSTC_WRAPPER", wrapper_str.to_string()),
-                (ENV_BUILD_CACHE_DIR, cache_dir_str.to_string()),
-                (LEGACY_ENV_BUILD_CACHE_DIR, cache_dir_str.to_string()),
-                (ENV_WORKTREE_ROOT, wt_str.to_string()),
-                (LEGACY_ENV_WORKTREE_ROOT, wt_str.to_string()),
-                ("CARGO_INCREMENTAL", "0".to_string()),
-            ];
+            let pnpm_store_dir =
+                waylode_lib::storage::hygiene::resolve_shared_tool_cache_dir("pnpm");
+            let uv_cache_dir = waylode_lib::storage::hygiene::resolve_shared_tool_cache_dir("uv");
+            let mut env_pairs = build_command_env(
+                |key| std::env::var(key).ok(),
+                &family.worktree,
+                &wrapper_path,
+                explicit_wrapper,
+                &cache_dir,
+                pnpm_store_dir.as_deref(),
+                uv_cache_dir.as_deref(),
+            );
             for inherited_key in [
                 "RUSTUP_HOME",
                 "CARGO_HOME",
@@ -2723,7 +2769,90 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "inventory": inventory,
             }))
         }
+        Subcommand::Hygiene {
+            register_root,
+            auto_worktree_caches,
+        } => {
+            let cleaner = waylode_lib::storage::hygiene::global::service()
+                .map_err(CommandError::into_message)?;
+            if let Some(enabled) = auto_worktree_caches {
+                cleaner
+                    .set_auto_worktree_caches(enabled)
+                    .map_err(CommandError::into_message)?;
+            }
+            if let Some(root) = register_root {
+                let now = waylode_lib::storage::hygiene::global::current_time();
+                cleaner
+                    .ensure_managed_root(Path::new(&root), now)
+                    .map_err(CommandError::into_message)?;
+            }
+            let state = cleaner.state().map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "enabled": state.config.enabled,
+                "auto_worktree_caches": state.config.auto_worktree_caches,
+                "roots": state.config.roots,
+                "scopes": state.config.scopes,
+                "clone_budget": state.config.clone_budget,
+            }))
+        }
     }
+}
+
+/// Builds the shared build-cache environment map for `waylode-worktree build`
+/// using [`waylode_lib::terminal::agent_build_cache_env`].
+///
+/// Explicit environment overrides (`RUSTC_WRAPPER`, `WAYLODE_BUILD_CACHE_DIR`,
+/// `WAYLODE_WORKTREE_ROOT`, `CARGO_INCREMENTAL`, `PNPM_STORE_DIR`,
+/// `UV_CACHE_DIR`) are preserved unless the caller explicitly passed
+/// `--rustc-wrapper` on the command line.
+fn build_command_env(
+    env_lookup: impl Fn(&str) -> Option<String>,
+    worktree_root: &Path,
+    wrapper_path: &Path,
+    explicit_wrapper_flag: bool,
+    cache_dir: &Path,
+    pnpm_store_dir: Option<&Path>,
+    uv_cache_dir: Option<&Path>,
+) -> Vec<(&'static str, String)> {
+    let is_set = |key: &str| {
+        env_lookup(key)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    };
+    let mut env_pairs = waylode_lib::terminal::agent_build_cache_env(
+        &env_lookup,
+        worktree_root,
+        Some(wrapper_path),
+        Some(cache_dir),
+        pnpm_store_dir,
+        uv_cache_dir,
+    );
+    if explicit_wrapper_flag {
+        let wrapper_val = wrapper_path.to_string_lossy().into_owned();
+        if let Some(entry) = env_pairs.iter_mut().find(|(k, _)| *k == "RUSTC_WRAPPER") {
+            entry.1 = wrapper_val;
+        } else {
+            env_pairs.push(("RUSTC_WRAPPER", wrapper_val));
+        }
+        if !is_set("CARGO_INCREMENTAL") && !env_pairs.iter().any(|(k, _)| *k == "CARGO_INCREMENTAL")
+        {
+            env_pairs.push(("CARGO_INCREMENTAL", "0".to_string()));
+        }
+    }
+    if !is_set(ENV_BUILD_CACHE_DIR) && !is_set(LEGACY_ENV_BUILD_CACHE_DIR) {
+        env_pairs.push((
+            LEGACY_ENV_BUILD_CACHE_DIR,
+            cache_dir.to_string_lossy().into_owned(),
+        ));
+    }
+    if !is_set(ENV_WORKTREE_ROOT) && !is_set(LEGACY_ENV_WORKTREE_ROOT) {
+        env_pairs.push((
+            LEGACY_ENV_WORKTREE_ROOT,
+            worktree_root.to_string_lossy().into_owned(),
+        ));
+    }
+    env_pairs
 }
 
 /// What `refresh_seeded_worktree` amounted to, for a command's answer.
@@ -4255,6 +4384,185 @@ mod tests {
         assert_eq!(claim_radar["ok"], json!(false));
         assert_eq!(exit_code_for_value(true, &claim_radar), EXIT_COLLISION);
         assert_eq!(claim_radar["failed_layers"], json!(["claim"]));
+    }
+
+    #[test]
+    fn build_command_env_populates_shared_caches_and_preserves_overrides() {
+        let wt = PathBuf::from("/tmp/wt-a");
+        let wrapper = PathBuf::from("/usr/local/bin/waylode-rustc");
+        let cache_dir = PathBuf::from("/tmp/repo/.git/gitpulse/build-cache");
+        let pnpm = PathBuf::from("/tmp/shared/pnpm-store");
+        let uv = PathBuf::from("/tmp/shared/uv-cache");
+
+        // 1. Unset environment: all 6 shared build-cache vars are populated.
+        let unset = build_command_env(
+            |_| None,
+            &wt,
+            &wrapper,
+            false,
+            &cache_dir,
+            Some(&pnpm),
+            Some(&uv),
+        );
+        let map: std::collections::BTreeMap<&str, String> = unset.into_iter().collect();
+        assert_eq!(
+            map.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("/usr/local/bin/waylode-rustc")
+        );
+        assert_eq!(
+            map.get(ENV_BUILD_CACHE_DIR).map(String::as_str),
+            Some("/tmp/repo/.git/gitpulse/build-cache")
+        );
+        assert_eq!(
+            map.get(ENV_WORKTREE_ROOT).map(String::as_str),
+            Some("/tmp/wt-a")
+        );
+        assert_eq!(map.get("CARGO_INCREMENTAL").map(String::as_str), Some("0"));
+        assert_eq!(
+            map.get("PNPM_STORE_DIR").map(String::as_str),
+            Some("/tmp/shared/pnpm-store")
+        );
+        assert_eq!(
+            map.get("UV_CACHE_DIR").map(String::as_str),
+            Some("/tmp/shared/uv-cache")
+        );
+
+        // 2. Explicit user overrides in environment are never overwritten.
+        let overridden = build_command_env(
+            |key| match key {
+                "RUSTC_WRAPPER" => Some("/custom/sccache".to_string()),
+                "WAYLODE_BUILD_CACHE_DIR" => Some("/custom/cache".to_string()),
+                "WAYLODE_WORKTREE_ROOT" => Some("/custom/root".to_string()),
+                "CARGO_INCREMENTAL" => Some("1".to_string()),
+                "PNPM_STORE_DIR" => Some("/custom/pnpm".to_string()),
+                "UV_CACHE_DIR" => Some("/custom/uv".to_string()),
+                _ => None,
+            },
+            &wt,
+            &wrapper,
+            false,
+            &cache_dir,
+            Some(&pnpm),
+            Some(&uv),
+        );
+        assert!(
+            overridden.is_empty(),
+            "explicit user overrides must not be overwritten: {overridden:?}"
+        );
+
+        // 3. Explicit --rustc-wrapper CLI flag overrides RUSTC_WRAPPER while still respecting CARGO_INCREMENTAL.
+        let cli_flag = build_command_env(
+            |key| match key {
+                "RUSTC_WRAPPER" => Some("/env/sccache".to_string()),
+                "CARGO_INCREMENTAL" => Some("1".to_string()),
+                _ => None,
+            },
+            &wt,
+            &wrapper,
+            true,
+            &cache_dir,
+            Some(&pnpm),
+            Some(&uv),
+        );
+        let cli_map: std::collections::BTreeMap<&str, String> = cli_flag.into_iter().collect();
+        assert_eq!(
+            cli_map.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("/usr/local/bin/waylode-rustc")
+        );
+        assert!(
+            !cli_map.contains_key("CARGO_INCREMENTAL"),
+            "explicit CARGO_INCREMENTAL=1 must be preserved"
+        );
+    }
+
+    #[test]
+    fn hygiene_cli_parses_manual_only_and_auto_flags() {
+        let manual =
+            parse_cli(&vec_str(&["hygiene", "--manual-only"])).expect("parse --manual-only");
+        assert_eq!(
+            manual,
+            Invocation::Command {
+                json: false,
+                cmd: Subcommand::Hygiene {
+                    register_root: None,
+                    auto_worktree_caches: Some(false),
+                },
+            }
+        );
+
+        let no_auto = parse_cli(&vec_str(&[
+            "hygiene",
+            "--no-auto-worktree-caches",
+            "--json",
+        ]))
+        .expect("parse --no-auto-worktree-caches");
+        assert_eq!(
+            no_auto,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Hygiene {
+                    register_root: None,
+                    auto_worktree_caches: Some(false),
+                },
+            }
+        );
+
+        let register = parse_cli(&vec_str(&[
+            "hygiene",
+            "--register-root",
+            "/tmp/managed-repo",
+            "--auto-worktree-caches",
+        ]))
+        .expect("parse --register-root");
+        assert_eq!(
+            register,
+            Invocation::Command {
+                json: false,
+                cmd: Subcommand::Hygiene {
+                    register_root: Some("/tmp/managed-repo".to_string()),
+                    auto_worktree_caches: Some(true),
+                },
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_exec_injects_shared_build_cache_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let repo_str = repo.to_string_lossy().into_owned();
+        let _trust = SessionTrustGuard::grant(&repo_str);
+        let wt_target = dir.path().join("wt-exec");
+
+        let out = execute_subcommand(Subcommand::Create {
+            repo: repo_str,
+            branch: "feat/exec-env".to_string(),
+            base: Some("main".to_string()),
+            target: Some(wt_target.to_string_lossy().into_owned()),
+            sparse: Vec::new(),
+            zero_copy: false,
+            devmap_mode: Some(CliDevmapMode::None),
+            share_cache: false,
+            exec: Some(
+                "printf 'PNPM=%s\\nUV=%s\\n' \"$PNPM_STORE_DIR\" \"$UV_CACHE_DIR\"".to_string(),
+            ),
+            agent: None,
+        })
+        .expect("create --exec");
+        let cmd_out = out["command_output"].as_str().unwrap_or("");
+        assert!(
+            cmd_out.contains("PNPM=/") && cmd_out.contains("UV=/"),
+            "expected PNPM_STORE_DIR and UV_CACHE_DIR in create --exec env, got: {cmd_out:?}"
+        );
     }
 
     #[test]

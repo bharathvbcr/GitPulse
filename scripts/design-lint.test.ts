@@ -53,7 +53,7 @@ function hits(rule: number, name: string, as?: string): Violation[] {
 const pad = (n: number) => String(n).padStart(2, "0");
 
 /** rule -> [positive count, svelte negative file exists] */
-const SVELTE_RULES: Record<number, number> = { 1: 6, 2: 5, 3: 7, 4: 6, 5: 3, 6: 4, 7: 5, 8: 4, 9: 6, 10: 6, 11: 4, 12: 5, 13: 5, 14: 12, 16: 3, 19: 5 };
+const SVELTE_RULES: Record<number, number> = { 1: 6, 2: 5, 3: 7, 4: 6, 5: 3, 6: 4, 7: 5, 8: 4, 9: 6, 10: 6, 11: 4, 12: 5, 13: 5, 14: 12, 16: 3, 19: 5, 21: 5, 22: 3, 23: 4 };
 
 describe("design-lint rules: one positive and one negative fixture each", () => {
   for (const [rule, expected] of Object.entries(SVELTE_RULES)) {
@@ -142,6 +142,35 @@ describe("design-lint rules: one positive and one negative fixture each", () => 
   it("TypeScript files run no rule but 1, 3, 9, 10 and 14 (strings only)", () => {
     const ts = lintSource("src/lib/x.ts", 'export const c = "text-[10px] border-t z-50 rounded-3xl text-amber-400 uppercase tracking-wide";\n');
     expect([...new Set(ts.map((v) => v.rule))]).toEqual([1, 3]);
+  });
+
+  it("rule 21 distinguishes icon/symbol-only buttons from labelled, dynamic, snippet, and spread buttons", () => {
+    const r21 = (src: string) => lintSource("src/lib/x.svelte", src).filter((v) => v.rule === 21);
+    expect(r21('<button type="button" title="Refresh"><RefreshCw size={14} /></button>')).toHaveLength(1);
+    expect(r21('<button type="button">−</button>')).toHaveLength(1);
+    expect(r21('<button type="button" aria-label="Refresh"><RefreshCw size={14} /></button>')).toEqual([]);
+    expect(r21('<button type="button" aria-labelledby="lbl"><RefreshCw size={14} /></button>')).toEqual([]);
+    expect(r21('<button type="button">{@render icon()}</button>')).toEqual([]);
+    expect(r21('<button type="button" {...btnProps}><RefreshCw size={14} /></button>')).toEqual([]);
+  });
+
+  it("rule 22 requires both tabindex and onkeydown on clickable <tr> without inner interactive controls", () => {
+    const r22 = (src: string) => lintSource("src/lib/x.svelte", src).filter((v) => v.rule === 22);
+    expect(r22('<table><tbody><tr onclick={open}><td>file.ts</td></tr></tbody></table>')).toHaveLength(1);
+    expect(r22('<table><tbody><tr tabindex="0" onclick={open}><td>file.ts</td></tr></tbody></table>')).toHaveLength(1);
+    expect(r22('<table><tbody><tr onkeydown={onKey} onclick={open}><td>file.ts</td></tr></tbody></table>')).toHaveLength(1);
+    expect(r22('<table><tbody><tr tabindex="0" onclick={open} onkeydown={onKey}><td>file.ts</td></tr></tbody></table>')).toEqual([]);
+    expect(r22('<table><tbody><tr onclick={open}><td><button type="button">Open</button></td></tr></tbody></table>')).toEqual([]);
+  });
+
+  it("rule 23 flags silent danger notices and error-conditional blocks while allowing role, aria-live, and ancestor live regions", () => {
+    const r23 = (src: string) => lintSource("src/lib/x.svelte", src).filter((v) => v.rule === 23);
+    expect(r23('<div class="gp-notice" data-tone="danger">Failed</div>')).toHaveLength(1);
+    expect(r23('{#if err}<p class="text-danger">{err}</p>{/if}')).toHaveLength(1);
+    expect(r23('<div class="gp-notice" data-tone="danger" role="alert">Failed</div>')).toEqual([]);
+    expect(r23('<div class="gp-notice" data-tone="danger" role={err ? "alert" : "status"}>{msg}</div>')).toEqual([]);
+    expect(r23('{#if err}<p class="text-danger" aria-live="off">{err}</p>{/if}')).toEqual([]);
+    expect(r23('<div role="alert">{#if err}<p class="text-danger">{err}</p>{/if}</div>')).toEqual([]);
   });
 });
 
@@ -426,8 +455,8 @@ describe("design-lint precision: the tricky negatives, one by one", () => {
 });
 
 describe("design-lint registry", () => {
-  it("has one entry per rule 1-20, rule 14 being the single banned-terms entry", () => {
-    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+  it("has one entry per rule 1-23, rule 14 being the single banned-terms entry", () => {
+    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]);
     for (const r of RULES) expect(Boolean(r.run) !== Boolean(r.runRepo), `rule ${r.id} has exactly one of run and runRepo`).toBe(true);
     expect(new Set(RULES.map((r) => r.name)).size).toBe(RULES.length);
     for (const r of RULES) expect(r.summary).not.toBe("");

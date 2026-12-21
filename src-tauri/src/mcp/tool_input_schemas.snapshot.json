@@ -2971,6 +2971,10 @@
         "description": "Fetch Check Run annotations via gh api for failing checks (default false)",
         "type": "boolean"
       },
+      "include_logs": {
+        "description": "Fetch cached Actions job logs and failed step summaries for failing checks (default false)",
+        "type": "boolean"
+      },
       "number": {
         "description": "Pull request number",
         "maximum": 4294967295,
@@ -2987,6 +2991,36 @@
     "required": [
       "repo_path",
       "number"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_cluster": {
+    "additionalProperties": false,
+    "properties": {
+      "base_ref": {
+        "description": "Optional base branch ref override (defaults to repository default branch) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "locked_branches": {
+        "description": "Optional extra branch names treated as locked-in (each item at most 256 bytes, UTF-8)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
     ],
     "type": "object"
   },
@@ -3008,6 +3042,15 @@
         "description": "Create as a draft pull request (default false)",
         "type": "boolean"
       },
+      "override_preflight": {
+        "description": "Explicitly bypass fail-closed local preflight gate (default false)",
+        "type": "boolean"
+      },
+      "override_reason": {
+        "description": "Optional justification recorded when override_preflight is true (at most 512 characters)",
+        "maxLength": 512,
+        "type": "string"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
@@ -3025,6 +3068,103 @@
       "repo_path",
       "title",
       "base"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_execute_plan": {
+    "additionalProperties": false,
+    "properties": {
+      "admin": {
+        "description": "Always rejected if true; --admin bypass is forbidden for PR orchestration",
+        "type": "boolean"
+      },
+      "approval_receipt": {
+        "description": "Explicit human approval receipt naming the plan it approves: it must contain the first 12 characters of plan_hash (required; omitting returns missing_approval_receipt, not naming the plan returns invalid_approval_receipt) (at most 256 characters)",
+        "maxLength": 256,
+        "type": "string"
+      },
+      "approved_by": {
+        "description": "Optional reviewer or operator name recorded with the approval receipt (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "base_ref": {
+        "description": "Optional base branch ref override (defaults to repository default branch) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "delete_branch": {
+        "description": "Delete non-locked head branches after merging (default false; locked branches are never deleted)",
+        "type": "boolean"
+      },
+      "expected_head_shas": {
+        "description": "Pinned PR head SHAs verified in addition to plan_hash; every PR the plan merges or closes must be pinned to its reviewed head (an unpinned one returns an unpinned_head_sha refusal)",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "head_sha": {
+              "description": "Expected full 40- or 64-character hex head commit SHA (at most 64 bytes, UTF-8)",
+              "maxLength": 64,
+              "minLength": 40,
+              "type": "string"
+            },
+            "pr_number": {
+              "description": "Pull request number",
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "pr_number",
+            "head_sha"
+          ],
+          "type": "object"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "locked_branches": {
+        "description": "Optional extra branch names treated as locked-in and protected from deletion (each item at most 256 bytes, UTF-8)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
+      "merge_method": {
+        "description": "Merge strategy: 'squash' (default), 'merge', or 'rebase'",
+        "enum": [
+          "squash",
+          "merge",
+          "rebase"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "plan_hash": {
+        "description": "SHA-256 plan_hash returned by waylode_pr_plan_dry_run (required; omitting returns a typed missing_plan_hash refusal) (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "type": "string"
+      },
+      "rate_limit_delay_ms": {
+        "description": "Optional spacing between remote mutations in milliseconds (default 500)",
+        "maximum": 60000,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
     ],
     "type": "object"
   },
@@ -3052,6 +3192,36 @@
           "all"
         ],
         "maxLength": 32,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_list_refs": {
+    "additionalProperties": false,
+    "properties": {
+      "base_ref": {
+        "description": "Optional base branch ref override (defaults to repository default branch) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "locked_branches": {
+        "description": "Optional extra branch names treated as locked-in (each item at most 256 bytes, UTF-8)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
         "type": "string"
       }
     },
@@ -3093,6 +3263,11 @@
         "description": "Explicitly bypass fail-closed local preflight conflict/stale-head check (default false)",
         "type": "boolean"
       },
+      "override_reason": {
+        "description": "Optional justification recorded when override_preflight is true (at most 512 characters)",
+        "maxLength": 512,
+        "type": "string"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
@@ -3118,6 +3293,50 @@
         },
         "maxItems": 32,
         "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_plan_dry_run": {
+    "additionalProperties": false,
+    "properties": {
+      "base_ref": {
+        "description": "Optional base branch ref override (defaults to repository default branch) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "delete_branch": {
+        "description": "Schedule non-locked head branch deletion after merge (default false)",
+        "type": "boolean"
+      },
+      "locked_branches": {
+        "description": "Optional extra branch names treated as locked-in and protected from deletion (each item at most 256 bytes, UTF-8)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
+      "merge_method": {
+        "description": "Merge strategy: 'squash' (default), 'merge', or 'rebase'",
+        "enum": [
+          "squash",
+          "merge",
+          "rebase"
+        ],
+        "maxLength": 32,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -3193,6 +3412,40 @@
       "repo_path",
       "number",
       "verdict"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_sync": {
+    "additionalProperties": false,
+    "properties": {
+      "offline": {
+        "description": "Skip network fetch and report already-fetched local PR refs only (default false)",
+        "type": "boolean"
+      },
+      "pr_numbers": {
+        "description": "Optional subset of pull request numbers as decimal strings to fetch (each item at most 32 bytes, UTF-8)",
+        "items": {
+          "maxLength": 32,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "remote": {
+        "description": "Optional Git remote name to fetch PR refs from (default: origin) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
     ],
     "type": "object"
   },

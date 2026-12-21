@@ -207,7 +207,25 @@ use super::*;
 /// 36: JS/TS value-position string-literal receivers (`"..."`, `'...'`,
 /// `` `...` ``) classify as `UnresolvedClass::Builtin` strictly by receiver
 /// literal syntax, so stored JS/TS unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "36";
+/// 37: Unified TypeScript module export graph (`ts_export_graph`), multi-hop
+/// namespace path-walking, multi-step TypeScript fluent expression evaluator
+/// (`evaluate_ts_fluent_chain`), and callable `$constructor(...)` factory
+/// bindings (extraction v145), so stored JS/TS edges and unresolved classes
+/// are stale.
+/// 38: with no `go.mod` supplied, the resolver infers a synthetic root
+/// `GoModule` from shared intra-repository import prefixes (using only
+/// persisted extraction data, never `source_code`), so Go imports of local
+/// packages bind to them identically on cold, warm, and snapshot-delta builds
+/// and stored Go edges and unresolved classes are stale.
+/// 39: Rust numeric tuple-struct field projections (`self.0`, `x.1`, against
+/// extraction v146), crate-scoped split-file `impl` lookup in `type_elsewhere`
+/// (parent module then same-crate before corpus-wide uniqueness, abstaining on
+/// intra-crate ambiguity), `UnresolvedClass::Builtin` classification for Rust
+/// string and numeric literal receivers, and `unresolved_member` noise
+/// exclusion for derived `Clone::clone`/`clone_from` and external crate types
+/// inherited via `use super::*` or Cargo external roots; stored Rust edges and
+/// unresolved classes are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "39";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -1574,6 +1592,7 @@ impl Resolver {
             // declares, derefs to, inherits and is blanket-supplied no
             // member of this name (set by the typed-receiver rung).
             let mut rust_member_miss = false;
+            let mut rust_derived_clone = false;
             let mut typed_member_absent = false;
             // A Rust call the receiver's wrapper answers itself
             // (`Arc::clone`): the module declaring that wrapper.
@@ -1849,7 +1868,17 @@ impl Resolver {
                             receiver_mod_qualifier,
                         )
                     {
-                        rust_member_miss = true;
+                        if matches!(call.callee_name.as_str(), "clone" | "clone_from") {
+                            rust_derived_clone = true;
+                            resolution = Some(Arc::new(Resolution::Unresolved {
+                                reason: format!(
+                                    "the receiver is a {class_type}, whose Clone::{} has no explicit indexed impl",
+                                    call.callee_name
+                                ),
+                            }));
+                        } else {
+                            rust_member_miss = true;
+                        }
                     }
                     if let Some((target_f, target_symbol)) = blanket {
                         resolution = Some(Arc::new(Resolution::UniqueGlobal {
@@ -2460,10 +2489,11 @@ impl Resolver {
                     )
                 {
                     {
+                        let recv_scope = read_scope(call.caller_symbol.as_deref(), &call.span);
                         if let Some((target_f, imported)) = self.import_binding_for_site(
                             family,
                             &ext.file_path,
-                            read_scope(call.caller_symbol.as_deref(), &call.span).as_deref(),
+                            recv_scope.as_deref(),
                             &recv,
                             Site::of(call.span.start_byte),
                         ) {
@@ -2571,6 +2601,26 @@ impl Resolver {
                                         "the receiver is an imported value whose type is not known"
                                             .to_string(),
                                 }));
+                            }
+                        }
+                        if resolution.is_none() && family == LangFamily::JsTs && recv.contains('.')
+                        {
+                            let root = Self::path_root(&recv);
+                            if ext.local_binding_at(call.span.start_byte, root).is_none() {
+                                if let Some((resolved_file, resolved_sym)) = self
+                                    .ts_export_graph_resolve_receiver_member(
+                                        &ext.file_path,
+                                        recv_scope.as_deref(),
+                                        &recv,
+                                        &method,
+                                    )
+                                {
+                                    resolution = Some(Arc::new(Resolution::ImportScoped {
+                                        target_symbol: resolved_sym,
+                                        target_file: resolved_file,
+                                        imported_from: recv.clone(),
+                                    }));
+                                }
                             }
                         }
                     }
@@ -3646,6 +3696,8 @@ impl Resolver {
                     UnresolvedClass::External {
                         module: module.to_string(),
                     }
+                } else if rust_derived_clone {
+                    UnresolvedClass::Builtin
                 } else if typed_member_absent {
                     UnresolvedClass::UnresolvedMember
                 } else if local_binding_miss {

@@ -1190,7 +1190,7 @@
             <span>Loading file contents…</span>
           </div>
         {:else if fileError}
-          <div class="flex-1 flex flex-col items-center justify-center text-danger text-xs p-6 text-center">
+          <div role="alert" class="flex-1 flex flex-col items-center justify-center text-danger text-xs p-6 text-center">
             <ShieldAlert size={28} class="mb-2 text-danger" />
             <span class="font-semibold text-sm text-danger mb-1">Couldn't read this file.</span>
             <span class="max-w-md font-mono text-meta">{fileError}</span>

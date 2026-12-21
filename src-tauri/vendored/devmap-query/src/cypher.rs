@@ -887,6 +887,10 @@ fn persisted_edge_kind_to_label(stored: &str) -> &'static str {
 
 fn format_cypher_result(pattern: &Pattern, limit: usize, rows: Vec<Value>, total: usize) -> Value {
     let mut result = Map::new();
+    result.insert(
+        "index_state".into(),
+        json!(devmap_store::IndexState::Ready.as_str()),
+    );
     result.insert("ok".into(), json!(true));
     result.insert("shown".into(), json!(rows.len()));
     result.insert("total".into(), json!(total));
