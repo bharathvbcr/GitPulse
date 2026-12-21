@@ -17,10 +17,10 @@
     "@bharathvbcr/devcouncil-contracts": {
       "owner": "DevCouncil",
       "version": "0.2.5",
-      "commit": "2be542037f2aa3629d2cced1b972247fe07fd477",
+      "commit": "9124980221b4e123a26fc268066bf34e4835de88",
       "tarball": "devcouncil-contracts-0.2.5.tgz",
-      "tarball_sha256": "715a093111907675ee82595c82e6383e248cf3bdaa816f1cb488eca3018f50fa",
-      "checksums_sha256": "8d07c36e7a7ef004de75f25a73b441066aaa53ee945932e854a8bf5a2ab6727c",
+      "tarball_sha256": "17bccb6af7e9be88463cd25d8fb276f68d2277c604966aff1ee70a9198081056",
+      "checksums_sha256": "8121aa8afe9d0be2310cb21150103de5d102f9b31bfbbaf0d464027e2a58ed62",
       "files": {
         "contracts/README.md": {
           "sha256": "f15ee514463a4c7a59ec1d82a4ed57d06d280b8b114754a2ff663f89874a9c8a",
@@ -31,7 +31,7 @@
           "consumer_path": "contracts/dcgrep.schema.json"
         },
         "contracts/devmap.mcp.schema.json": {
-          "sha256": "355f89e1d572095ae3b4849c36a7334240ced24df09451c3e35511a952847049",
+          "sha256": "f9ab0b7af9c281dcc56205c9bbfacae79d1c1d30780f1bb709560f14a8de7db4",
           "consumer_path": "contracts/devmap.mcp.schema.json"
         },
         "contracts/lease.schema.md": {
