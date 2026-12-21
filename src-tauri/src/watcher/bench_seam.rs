@@ -33,6 +33,7 @@ use super::common_dir_hub::{
     CommonDirHub, HubEntry, RefInterest, SubscriberPriority, SubscriberSink,
 };
 use super::filter::EventFilter;
+use super::linux_budget::plan_linux_common_dir_watches;
 use super::multiplexer::{WorktreeWatchMultiplexer, DEFAULT_LINUX_INOTIFY_BUDGET};
 use super::{
     parse_ignored_directories, record_event_signal, start_watch_observed, ChangeAccumulator,
@@ -296,5 +297,26 @@ impl CommonDirFanoutBench {
             out.parked_scan_wakeups += stats.parked_scan_delivered;
         }
         out
+    }
+}
+
+/// Summary of planning Linux `inotify` watches for a Git `<common_dir>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxCommonDirPlanOutcome {
+    pub descriptors_needed: usize,
+    pub excluded_dirs: usize,
+    pub registered_paths: usize,
+    pub budget_exceeded: bool,
+}
+
+/// Plans Linux `inotify` watch registrations for `common_dir` under `budget`
+/// using the production shared planner.
+pub fn plan_linux_common_dir_bench(common_dir: &Path, budget: usize) -> LinuxCommonDirPlanOutcome {
+    let plan = plan_linux_common_dir_watches(common_dir, budget);
+    LinuxCommonDirPlanOutcome {
+        descriptors_needed: plan.descriptors_needed,
+        excluded_dirs: plan.excluded_dirs,
+        registered_paths: plan.paths.len(),
+        budget_exceeded: plan.budget_exceeded,
     }
 }
