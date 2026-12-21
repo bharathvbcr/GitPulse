@@ -919,10 +919,7 @@ fn prepare_pooled_worktree(
         }
     }
 
-    let selection = CacheSelection {
-        free_space,
-        ..CacheSelection::default()
-    };
+    let selection = CacheSelection::for_new_worktree().with_free_space(free_space);
     match clone_ignored_caches(repo, checkout_dir, &selection) {
         Ok(report) => {
             if let Some(err) = report.error() {
@@ -1952,4 +1949,43 @@ pub(crate) fn land_verified(
         },
         green_ref_note,
     })
+}
+
+#[cfg(test)]
+mod cache_policy_tests {
+    use super::*;
+
+    #[test]
+    fn prepare_pooled_worktree_uses_for_new_worktree_cache_budget() {
+        fn stub_free(_: &Path) -> crate::sysload::Reading<u64> {
+            crate::sysload::Reading::Value(128 * 1024 * 1024 * 1024)
+        }
+
+        let sel = CacheSelection::for_new_worktree().with_free_space(stub_free);
+        assert_eq!(
+            sel.max_private_bytes,
+            crate::storage::hygiene::global::DEFAULT_MAX_WORKTREE_PRIVATE_BYTES
+        );
+        assert!(sel.evict_lru, "pooled worktree must keep LRU eviction on");
+        assert_eq!(
+            (sel.free_space)(Path::new(".")),
+            crate::sysload::Reading::Value(128 * 1024 * 1024 * 1024)
+        );
+
+        // Guard against regressing prepare_pooled_worktree back to an unbounded selection.
+        let src = include_str!("merge_tree.rs");
+        let fn_body = src
+            .split("fn prepare_pooled_worktree(")
+            .nth(1)
+            .and_then(|s| s.split("fn reset_pooled_worktree(").next())
+            .expect("prepare_pooled_worktree body");
+        assert!(
+            fn_body.contains("CacheSelection::for_new_worktree().with_free_space(free_space)"),
+            "prepare_pooled_worktree must build its CacheSelection via CacheSelection::for_new_worktree().with_free_space(free_space)"
+        );
+        assert!(
+            !fn_body.contains("unbounded_for_tests"),
+            "prepare_pooled_worktree must not opt out of the cache budget"
+        );
+    }
 }

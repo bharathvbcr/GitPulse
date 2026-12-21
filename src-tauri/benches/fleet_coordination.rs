@@ -331,7 +331,7 @@ fn build_waylode_fixture(branches: usize) -> FleetArmFixture {
         .expect("create waylode fleet temp dir");
     let (main, branch_names, tip_shas, base_sha) = init_anchor_repo(&tmp, branches, true);
     let repo_str = main.to_str().expect("utf-8 repo path");
-    let cache_selection = CacheSelection::default();
+    let cache_selection = CacheSelection::unbounded_for_tests();
 
     let mut worktrees = Vec::with_capacity(branches);
     let mut setup_steps = 0u64;

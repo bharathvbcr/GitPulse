@@ -134,7 +134,7 @@ fn main() {
     let (anchor50, wts50) = setup_fleet(&temp.path().join("f50"), 50);
     let (anchor100, wts100) = setup_fleet(&temp.path().join("f100"), 100);
 
-    let baseline_sel = CacheSelection::default();
+    let baseline_sel = CacheSelection::unbounded_for_tests();
     let mut budgeted_sel = CacheSelection::for_new_worktree();
     budgeted_sel.max_private_bytes = TEST_PRIVATE_BYTE_CAP;
     budgeted_sel.evict_lru = true;

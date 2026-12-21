@@ -6518,6 +6518,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         };
         #[cfg(not(unix))]
         let enabled = false;
+        crate::sysload::sampler::notify_launch_burst();
         let config = crate::path_layout::state_dir();
         for (name, value) in
             crate::sysload::lease::launch_env(config.as_deref(), existing.as_deref(), enabled)
