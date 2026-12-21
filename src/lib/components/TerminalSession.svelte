@@ -1710,6 +1710,14 @@
       if (handleViewChord(event)) return false;
       return !onChord(event);
     });
+    // Fired for the keys xterm writes to the PTY. In screen reader mode it
+    // leaves the keydown uncancelled, so Shift+Tab would also move focus out of
+    // the terminal and every written key would reach the window shortcuts.
+    created.onKey(({ domEvent }) => {
+      if (created.options.screenReaderMode !== true) return;
+      domEvent.stopPropagation();
+      if (domEvent.key === "Tab") domEvent.preventDefault();
+    });
     created.onSelectionChange(() => {
       hasActiveSelection = created.hasSelection();
       selectToCopy.onSelectionChange();

@@ -95,3 +95,12 @@ describe("Mavi review of a pending question", () => {
     expect(pane).toContain("querySelectorAll<HTMLElement>(PENDING_PROMPT)) observer.observe(el)");
   });
 });
+
+describe("screen reader mode terminal keys", () => {
+  it("keeps a written Shift+Tab inside the terminal", () => {
+    const session = read("TerminalSession.svelte");
+    const hook = between(session, "created.onKey(", "created.on");
+    expect(hook).toContain("screenReaderMode !== true) return;");
+    expect(hook).toContain('if (domEvent.key === "Tab") domEvent.preventDefault();');
+  });
+});
