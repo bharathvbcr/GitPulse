@@ -21,6 +21,7 @@ import { configureReadCancellation, configureSharedReads, configureTransportInvo
 import { createTransportInvoke } from "./lib/ipc/gpuiBridge";
 import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./lib/ipc/sharedReads";
 import { registerBootListenersPromise } from "./lib/runtime/bootListeners";
+import { parseStage1BenchParams } from "./lib/terminal/stage1Bench";
 
 applyPlatformClass();
 
@@ -102,13 +103,25 @@ import.meta.hot?.dispose(() => {
   navigation.stop();
 });
 
-const app = mount(App, {
-  target: document.getElementById("app")!,
-});
+const stage1Bench = parseStage1BenchParams(window.location.search);
+
+const app = stage1Bench
+  ? (() => {
+      void import("./lib/components/Stage1BenchPane.svelte").then(({ default: Stage1BenchPane }) => {
+        mount(Stage1BenchPane, {
+          target: document.getElementById("app")!,
+          props: { sessionId: stage1Bench.sessionId },
+        });
+      });
+      return null;
+    })()
+  : mount(App, {
+      target: document.getElementById("app")!,
+    });
 
 // Browser sessions an agent asks for (`gitpulse_browser_open`), heard from the
 // start so a request does not wait for a dock to be opened first.
-if (isTauri()) {
+if (isTauri() && !stage1Bench) {
   const stopBrowseRequests = installBrowseRequests().catch((error: unknown) => {
     console.warn("[browser] agent browser session requests are not being heard:", error);
     return null;

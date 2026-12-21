@@ -181,11 +181,21 @@
     clusterResult?.clusters.filter((c) => c.duplicate_prs.length > 0) ?? [],
   );
   const advisoryClusters = $derived(clusterResult?.advisory_clusters ?? []);
+  /**
+   * The plan-hash prefix an approval receipt must name. The backend refuses a
+   * receipt that does not, so the receipt says which plan was approved.
+   * Mirrors `APPROVAL_RECEIPT_PLAN_PREFIX` in src-tauri/src/github/orchestrate.rs.
+   */
+  const receiptPlanPrefix = $derived(dryRunPlan ? shortHash(dryRunPlan.plan_hash, 12) : "");
+  const receiptNamesPlan = $derived(
+    receiptPlanPrefix.length > 0 &&
+      approvalReceipt.trim().toLowerCase().includes(receiptPlanPrefix.toLowerCase()),
+  );
   const canExecute = $derived(
     Boolean(
       dryRunPlan &&
         executeConfirmed &&
-        approvalReceipt.trim().length > 0 &&
+        receiptNamesPlan &&
         !executeLoading &&
         (dryRunPlan.ready_to_merge > 0 || dryRunPlan.duplicate_closures > 0),
     ),
@@ -371,7 +381,7 @@
             <input
               type="text"
               class="gp-field flex-1 min-w-40"
-              placeholder="Approval receipt ID (required)"
+              placeholder={`Approval receipt naming plan ${receiptPlanPrefix} (required)`}
               aria-label="Approval receipt ID"
               bind:value={approvalReceipt}
               disabled={executeLoading}

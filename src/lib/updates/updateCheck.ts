@@ -213,6 +213,13 @@ export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | 
           ? `Download ${asset}, verify its SHA-256 checksum, run chmod +x "${asset}", and replace your existing AppImage.`
           : "Download the matching .AppImage from GitHub Releases, verify its SHA-256 checksum, mark it executable, and replace your existing AppImage.",
       };
+    case "linux_headless_suite":
+      return {
+        title: "Upgrade headless Linux suite",
+        steps: asset
+          ? `Run \`wl update apply\` to verify and atomically swap ${asset} in place with automatic rollback on health-check failure.`
+          : "Run `wl update apply` to verify the signed channel manifest and atomically swap the Waylode suite binaries in place.",
+      };
     case "linux_deb":
       return {
         title: "Upgrade Debian / Ubuntu package",

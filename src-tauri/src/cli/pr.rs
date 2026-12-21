@@ -40,9 +40,9 @@ OPTIONS:
     --delete-branch            Delete non-locked head branches after merge
     --lock <branch>            Extra branch name to treat as locked-in (repeatable)
     --plan-hash <sha256>       Expected SHA-256 plan_hash from `wl pr plan`
-    --approval-receipt <id>    Explicit human approval receipt for `execute`
+    --approval-receipt <id>    Human approval receipt for `execute`; must name the plan (first 12 chars of plan_hash)
     --approved-by <name>       Optional approver identity recorded with the receipt
-    --expect-head <n=sha>      Pinned head SHA for PR #<n> (repeatable)
+    --expect-head <n=sha>      Pinned head SHA for PR #<n> (repeatable; required for every PR merged or closed)
     --rate-limit-ms <ms>       Spacing between remote mutations in milliseconds (default: 500)
     --admin                    Always refused; --admin bypass is forbidden
     --json                     Emit machine-readable JSON

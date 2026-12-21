@@ -3079,7 +3079,7 @@
         "type": "boolean"
       },
       "approval_receipt": {
-        "description": "Explicit human approval receipt identifier (required; omitting returns a typed missing_approval_receipt refusal) (at most 256 characters)",
+        "description": "Explicit human approval receipt naming the plan it approves: it must contain the first 12 characters of plan_hash (required; omitting returns missing_approval_receipt, not naming the plan returns invalid_approval_receipt) (at most 256 characters)",
         "maxLength": 256,
         "type": "string"
       },
@@ -3100,7 +3100,7 @@
         "type": "boolean"
       },
       "expected_head_shas": {
-        "description": "Optional pinned PR head SHAs to verify in addition to plan_hash before executing remote mutations",
+        "description": "Pinned PR head SHAs verified in addition to plan_hash; every PR the plan merges or closes must be pinned to its reviewed head (an unpinned one returns an unpinned_head_sha refusal)",
         "items": {
           "additionalProperties": false,
           "properties": {
