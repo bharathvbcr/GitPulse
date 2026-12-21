@@ -23,6 +23,10 @@ name: Sign Installers
 
 on:
   workflow_call:
+    outputs:
+      windows_authenticode:
+        description: 'Windows signing mode resolved from the release-signing environment variable WINDOWS_AUTHENTICODE: empty (installers Authenticode-signed and verified) or "unsigned" (declared unsigned and verified to carry no signature).'
+        value: ${{ jobs.sign-windows.outputs.windows_authenticode }}
     inputs:
       commit:
         description: 'Full SHA of the built commit (the pinned Tauri CLI is installed from it)'
@@ -72,6 +76,11 @@ jobs:
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_INSTALLER_IDENTITY: ${{ secrets.APPLE_INSTALLER_IDENTITY }}
+          APPLE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+          APPLE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -80,31 +89,79 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
             if [ -z "${!var:-}" ]; then
               echo "::error::Missing required release-signing secret: $var"
               exit 1
             fi
           done
 
+          # A second identity file is optional: the Developer ID Application and
+          # Installer identities have separate private keys and may be exported as two .p12 files.
+          if [ -n "${APPLE_INSTALLER_CERTIFICATE:-}" ] && [ -z "${APPLE_INSTALLER_CERTIFICATE_PASSWORD:-}" ]; then
+            echo "::error::APPLE_INSTALLER_CERTIFICATE is set but APPLE_INSTALLER_CERTIFICATE_PASSWORD is missing"
+            exit 1
+          fi
+
+          # Notarization auth: an App Store Connect API key when its whole set is present,
+          # otherwise the Apple ID set. A partial API set fails closed, never falls back.
+          api_set=0
+          for var in APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            if [ -n "${!var:-}" ]; then api_set=$((api_set + 1)); fi
+          done
+          id_set=0
+          for var in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -n "${!var:-}" ]; then id_set=$((id_set + 1)); fi
+          done
+          if [ "$api_set" -eq 3 ]; then
+            NOTARY_MODE=api
+          elif [ "$api_set" -gt 0 ]; then
+            echo "::error::Partial App Store Connect API key set: APPLE_API_KEY, APPLE_API_KEY_ID and APPLE_API_ISSUER must all be set (or none, to use APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID)"
+            exit 1
+          elif [ "$id_set" -eq 3 ]; then
+            NOTARY_MODE=apple-id
+          else
+            echo "::error::No complete notarization credentials: set APPLE_API_KEY + APPLE_API_KEY_ID + APPLE_API_ISSUER, or APPLE_ID + APPLE_PASSWORD + APPLE_TEAM_ID"
+            exit 1
+          fi
+
           KEYCHAIN_PATH="$RUNNER_TEMP/waylode-signing.keychain-db"
           KEYCHAIN_PASS=$(openssl rand -base64 32)
           CERT_P12="$RUNNER_TEMP/waylode-devid.p12"
+          INSTALLER_P12="$RUNNER_TEMP/waylode-devid-installer.p12"
+          API_KEY_PATH="$RUNNER_TEMP/waylode-notary-key.p8"
           WORK_DIR="$RUNNER_TEMP/macos-work"
           OUT_DIR="$RUNNER_TEMP/macos-signed"
           mkdir -p "$WORK_DIR" "$OUT_DIR"
 
           cleanup() {
-            rm -f "$CERT_P12"
+            rm -f "$CERT_P12" "$INSTALLER_P12" "$API_KEY_PATH"
             security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
           }
           trap cleanup EXIT
+
+          if [ "$NOTARY_MODE" = "api" ]; then
+            (umask 077; printf '%s\n' "$APPLE_API_KEY" > "$API_KEY_PATH")
+          fi
+
+          # One notarytool invocation for every artifact, whichever credentials are in use.
+          notarize() {
+            if [ "$NOTARY_MODE" = "api" ]; then
+              xcrun notarytool submit "$1" --key "$API_KEY_PATH" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait
+            else
+              xcrun notarytool submit "$1" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+            fi
+          }
 
           printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_P12"
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security import "$CERT_P12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          if [ -n "${APPLE_INSTALLER_CERTIFICATE:-}" ]; then
+            printf '%s' "$APPLE_INSTALLER_CERTIFICATE" | base64 --decode > "$INSTALLER_P12"
+            security import "$INSTALLER_P12" -P "$APPLE_INSTALLER_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          fi
           security list-keychain -d user -s "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
 
@@ -129,11 +186,7 @@ jobs:
           # Notarize and staple the .app before archiving it for the updater.
           APP_ZIP="$WORK_DIR/Waylode.app.zip"
           ditto -c -k --keepParent "$APP_PATH" "$APP_ZIP"
-          xcrun notarytool submit "$APP_ZIP" \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait
+          notarize "$APP_ZIP"
           xcrun stapler staple "$APP_PATH"
           tar -czf "$OUT_DIR/$TAR_NAME" -C "$WORK_DIR" "Waylode.app"
 
@@ -144,11 +197,7 @@ jobs:
           ln -s /Applications "$DMG_STAGING/Applications"
           hdiutil create -volname "Waylode" -srcfolder "$DMG_STAGING" -ov -format UDZO "$OUT_DIR/$DMG_NAME"
           codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$OUT_DIR/$DMG_NAME"
-          xcrun notarytool submit "$OUT_DIR/$DMG_NAME" \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait
+          notarize "$OUT_DIR/$DMG_NAME"
           xcrun stapler staple "$OUT_DIR/$DMG_NAME"
 
           # Build, sign, notarize, and staple the MDM-deployable .pkg for stable and beta releases.
@@ -162,11 +211,7 @@ jobs:
               --sign "$APPLE_INSTALLER_IDENTITY" \
               --timestamp \
               "$OUT_DIR/$PKG_NAME"
-            xcrun notarytool submit "$OUT_DIR/$PKG_NAME" \
-              --apple-id "$APPLE_ID" \
-              --password "$APPLE_PASSWORD" \
-              --team-id "$APPLE_TEAM_ID" \
-              --wait
+            notarize "$OUT_DIR/$PKG_NAME"
             xcrun stapler staple "$OUT_DIR/$PKG_NAME"
           fi
 
@@ -190,6 +235,8 @@ jobs:
     environment: release-signing
     permissions:
       contents: read
+    outputs:
+      windows_authenticode: ${{ steps.mode.outputs.mode }}
     steps:
       - name: Checkout Built Commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -201,6 +248,29 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
+
+      # The release-signing environment variable WINDOWS_AUTHENTICODE: unset signs with
+      # the pfx and requires Authenticode; "unsigned" is the owner's explicit declaration
+      # that Windows installers ship unsigned (verified to carry no signature); any other
+      # value fails closed. The resolved mode is a workflow output for the later jobs.
+      - name: Resolve Windows Signing Mode
+        id: mode
+        env:
+          WINDOWS_AUTHENTICODE: ${{ vars.WINDOWS_AUTHENTICODE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${WINDOWS_AUTHENTICODE:-}" in
+            "") echo "mode=" >> "$GITHUB_OUTPUT" ;;
+            unsigned)
+              echo "mode=unsigned" >> "$GITHUB_OUTPUT"
+              echo "::warning::Windows installers are declared unsigned (WINDOWS_AUTHENTICODE=unsigned); they ship without Authenticode and SmartScreen will warn"
+              ;;
+            *)
+              echo "::error::WINDOWS_AUTHENTICODE must be unset or 'unsigned', got '$WINDOWS_AUTHENTICODE'"
+              exit 1
+              ;;
+          esac
 
       - name: Download Built Windows x64 Installers
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -215,6 +285,7 @@ jobs:
           path: ${{ runner.temp }}\windows-signed
 
       - name: Authenticode Sign Windows Installers
+        if: ${{ steps.mode.outputs.mode != 'unsigned' }}
         env:
           WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
           WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
@@ -248,7 +319,15 @@ jobs:
             if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
           }
 
+      - name: Verify Windows Installers Carry No Signature (Declared Unsigned)
+        if: ${{ steps.mode.outputs.mode == 'unsigned' }}
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/windows-signed" --tag "$RELEASE_TAG" --scope windows --windows-declared-unsigned
+
       - name: Verify Signed Windows Installers
+        if: ${{ steps.mode.outputs.mode != 'unsigned' }}
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         shell: pwsh
@@ -378,7 +457,15 @@ jobs:
       - name: Verify All Staged OS Signatures
         env:
           RELEASE_TAG: ${{ inputs.tag }}
-        run: node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$RELEASE_TAG" --require-authenticode
+          WINDOWS_AUTHENTICODE: ${{ needs.sign-windows.outputs.windows_authenticode }}
+        run: |
+          set -euo pipefail
+          case "${WINDOWS_AUTHENTICODE:-}" in
+            "") windows_flag=--require-authenticode ;;
+            unsigned) windows_flag=--windows-declared-unsigned ;;
+            *) echo "::error::Unknown Windows signing mode '$WINDOWS_AUTHENTICODE'"; exit 1 ;;
+          esac
+          node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$RELEASE_TAG" "$windows_flag"
 
       - name: Upload Signatures And Update Metadata
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

@@ -1118,6 +1118,23 @@ export function resolveReleaseContext(env = process.env, run = runCommand) {
   return {repo, commit, tag};
 }
 
+/** Appended to the published release body when Windows signing is declared off. */
+export const WINDOWS_UNSIGNED_NOTICE = "Windows installers in this release are not Authenticode-signed; Windows SmartScreen will warn.";
+
+/**
+ * The release body for a Windows signing mode (the sign workflow's
+ * `windows_authenticode` output): unchanged when empty (signed), with the
+ * unsigned notice when "unsigned", and a refusal for any other value.
+ *
+ * @param {string} notes
+ * @param {string | undefined} mode
+ */
+export function withSigningNotice(notes, mode) {
+  if (mode === undefined || mode === "") return notes;
+  if (mode === "unsigned") return `${notes.trimEnd()}\n\n> ${WINDOWS_UNSIGNED_NOTICE}\n`;
+  throw new Error(`Unknown Windows signing mode ${JSON.stringify(mode)}; expected "unsigned" or unset`);
+}
+
 /** @param {string[]} [argv] */
 export function main(argv = process.argv.slice(2)) {
   if (wantsHelp(argv)) {
@@ -1133,7 +1150,7 @@ export function main(argv = process.argv.slice(2)) {
     if (argv[0] === "finalize") {
       const section = extractNotes(readFileSync(path.join(REPO_ROOT, "CHANGELOG.md"), "utf8"), tag);
       if (!section.found) throw new Error("Changelog has no notes for release tag");
-      notes = section.body;
+      notes = withSigningNotice(section.body, process.env.RELEASE_WINDOWS_AUTHENTICODE);
     }
     let binaries;
     if (argv[0] === "finalize") {
