@@ -67,6 +67,7 @@ const TAG_RE = /^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$/;
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const HEX_DIGITS = "0123456789abcdef";
 
+/** @param {unknown} value */
 function isPositiveInt(value) {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
@@ -87,6 +88,7 @@ export function isSyntheticSha256(hex) {
   if (/([0-9a-f])\1{11,}/.test(hex)) return true;
   // Reject short periodic repeats (periods 1, 2, 4, 8, 16, 32).
   for (const period of [1, 2, 4, 8, 16, 32]) {
+    /** @type {string} */
     const unit = hex.slice(0, period);
     if (unit.repeat(64 / period) === hex) return true;
   }
@@ -153,7 +155,7 @@ export function readSuiteSchemas(repoRoot = REPO_ROOT) {
  * Reads the shared companion pin manifest (`sidecar-pins.json`).
  *
  * @param {string} [repoRoot]
- * @returns {{ devmap_rev: string, manvi_rev: string }}
+ * @returns {{ devmap_rev: string, dc_compat_rev: string, manvi_rev: string }}
  */
 export function readSidecarPins(repoRoot = REPO_ROOT) {
   const raw = readFileSync(path.join(repoRoot, "sidecar-pins.json"), "utf8");
@@ -183,7 +185,7 @@ export function readSidecarPins(repoRoot = REPO_ROOT) {
  * @param {{
  *   repo: string,
  *   tag: string,
- *   version: string,
+ *   version?: string,
  *   assets: Array<{ name: string, digest: string }>,
  *   schemas: { devmap_store_schema: number, dc_store_schema: number, workbench_schema: number },
  *   pins: { devmap_rev: string, manvi_rev: string },
@@ -427,6 +429,13 @@ export function validateSuiteLock(lock) {
  *   synthetic digest rejection.
  *
  * @param {string} [repoRoot]
+ * @returns {{ ok: false, errors: string[] } | {
+ *   ok: true,
+ *   errors?: undefined,
+ *   version: string,
+ *   schemas: ReturnType<typeof readSuiteSchemas>,
+ *   pins: ReturnType<typeof readSidecarPins>,
+ * }}
  */
 export function checkRepositorySuiteLock(repoRoot = REPO_ROOT) {
   const committedLockPath = path.join(repoRoot, "distribution", "suite-lock.json");
