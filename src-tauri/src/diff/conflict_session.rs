@@ -1184,6 +1184,97 @@ pub fn save_with_gate(
 
 // ── ODB Proposal Session Bridge ──────────────────────────────────────────────
 
+/// What a proposal holds for one conflicted file.
+///
+/// "Holds no markers" says nothing about whether anyone resolved the file or
+/// could read it, so a client may preselect [`Self::Resolved`] only. The other
+/// acceptable states need an explicit choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProposedFileState {
+    /// Marker-free text that differs from what Git left behind, sent in full.
+    Resolved,
+    /// Text that still contains conflict markers. It cannot be accepted.
+    HasMarkers,
+    /// Exactly the version `git merge-tree` left in place when it could not
+    /// merge: one side of a binary, link or modify/delete conflict. Accepting it
+    /// drops the other side.
+    LeftByGit,
+    /// Content that cannot be shown as text: binary, a link, or too large.
+    NotShown,
+    /// The proposal has no entry for this path.
+    Absent,
+}
+
+/// Largest stage or proposed text sent to a client.
+const MAX_SHOWN_TEXT_BYTES: usize = 128 * 1024;
+
+/// The state of one proposed file, whether its text was checked and holds no
+/// markers, and that text when it can be shown.
+fn classify_proposed_file(
+    proposed: Option<&land_proposals::ProposedFileEntry>,
+    conflict: &land_proposals::ExtractedConflictFile,
+    marker_size: usize,
+) -> (ProposedFileState, bool, Option<String>) {
+    let Some(file) = proposed else {
+        return (ProposedFileState::Absent, false, None);
+    };
+    let text = (matches!(file.mode.as_str(), "100644" | "100755") && !file.bytes.contains(&0))
+        .then(|| std::str::from_utf8(&file.bytes).ok())
+        .flatten();
+    let shown = text
+        .filter(|text| text.len() <= MAX_SHOWN_TEXT_BYTES)
+        .map(str::to_string);
+    if text.is_some_and(|text| ConflictResolver::validate_marker_free(text, marker_size).is_err()) {
+        return (ProposedFileState::HasMarkers, false, shown);
+    }
+    let left_by_git = conflict.conflict_blob_bytes.as_deref() == Some(file.bytes.as_slice())
+        && conflict
+            .conflict_blob_mode
+            .as_deref()
+            .is_none_or(|mode| mode == file.mode);
+    let state = if left_by_git {
+        ProposedFileState::LeftByGit
+    } else if shown.is_some() {
+        ProposedFileState::Resolved
+    } else {
+        ProposedFileState::NotShown
+    };
+    (state, text.is_some(), shown)
+}
+
+/// The mode for a resolution written as text (`Chunks` or `Content`).
+///
+/// Text can only replace a regular file. Written at a submodule's mode it
+/// becomes a gitlink naming a blob, and at a link's mode the whole text becomes
+/// the target; both pass `git diff --check`, so they are refused here, before
+/// any object is written. Matches what [`desired`] refuses in a working tree.
+fn text_resolution_mode(
+    path: &str,
+    stages: &[ConflictStage],
+    conflict_mode: Option<&str>,
+) -> Result<String, CommandError> {
+    let sides = stages
+        .iter()
+        .filter(|stage| stage.stage != 1)
+        .map(|stage| stage.mode.as_str());
+    for mode in sides.chain(conflict_mode) {
+        let kind = match mode {
+            "100644" | "100755" => continue,
+            "160000" => "a submodule",
+            "120000" => "a symbolic link",
+            _ => "not a regular file",
+        };
+        return Err(format!(
+            "{path} is {kind} (Git mode {mode}) and cannot be resolved with text; choose Ours or Theirs"
+        )
+        .into());
+    }
+    Ok(merged_regular_mode(stages)
+        .or(conflict_mode)
+        .unwrap_or("100644")
+        .to_string())
+}
+
 /// Per-file view of an ODB conflict proposal opened for resolution without
 /// mutating the user's working tree or `.git/index`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1194,7 +1285,10 @@ pub struct ProposalSessionFile {
     pub proposed_mode: Option<String>,
     pub proposed_oid: Option<String>,
     pub proposed_text: Option<String>,
+    /// Text that was checked and holds no markers. `false` for content that
+    /// could not be checked as text; see `proposed_state` for what it is.
     pub proposed_marker_free: bool,
+    pub proposed_state: ProposedFileState,
 }
 
 /// Snapshot of a persisted ODB proposal ref (`refs/gitpulse/proposals/...`)
@@ -1378,26 +1472,9 @@ pub fn load_proposal_for_session(
         let proposed = pkg.files.iter().find(|f| f.path == conflict.key.path);
         let proposed_mode = proposed.map(|f| f.mode.clone());
         let proposed_oid = proposed.map(|f| f.blob_oid.clone());
-        let proposed_text = proposed.and_then(|f| {
-            if f.bytes.len() <= 128 * 1024 && !f.bytes.contains(&0) {
-                std::str::from_utf8(&f.bytes).ok().map(str::to_string)
-            } else {
-                None
-            }
-        });
-        let proposed_marker_free = match proposed {
-            Some(f) if f.mode != "120000" && !f.bytes.contains(&0) => {
-                match std::str::from_utf8(&f.bytes) {
-                    Ok(text) => {
-                        let marker_size = conflict_marker_size(&repo, &conflict.key.path)?;
-                        ConflictResolver::validate_marker_free(text, marker_size).is_ok()
-                    }
-                    Err(_) => true,
-                }
-            }
-            Some(_) => true,
-            None => false,
-        };
+        let marker_size = conflict_marker_size(&repo, &conflict.key.path)?;
+        let (proposed_state, proposed_marker_free, proposed_text) =
+            classify_proposed_file(proposed, conflict, marker_size);
 
         let rev = proposal_file_revision(
             &repo,
@@ -1425,6 +1502,7 @@ pub fn load_proposal_for_session(
             proposed_oid,
             proposed_text,
             proposed_marker_free,
+            proposed_state,
         });
     }
 
@@ -1647,10 +1725,9 @@ pub fn build_resolved_proposal_tree(
                         chunk.resolution = choices[chunk.chunk_index].clone();
                     }
                 }
+                let mode =
+                    text_resolution_mode(path, &stages, conflict.conflict_blob_mode.as_deref())?;
                 let bytes = ConflictResolver::render_resolved(&doc)?.into_bytes();
-                let mode = merged_regular_mode(&stages)
-                    .unwrap_or(blob_mode)
-                    .to_string();
                 PreparedResolution {
                     path: path.clone(),
                     mode: mode.clone(),
@@ -1661,11 +1738,9 @@ pub fn build_resolved_proposal_tree(
                 if text.len() > MAX_BYTES {
                     return Err("Resolved content exceeds the 16 MiB resolution limit".into());
                 }
+                let mode =
+                    text_resolution_mode(path, &stages, conflict.conflict_blob_mode.as_deref())?;
                 ConflictResolver::validate_marker_free(text, conflict_marker_size(&repo, path)?)?;
-                let blob_mode = conflict.conflict_blob_mode.as_deref().unwrap_or("100644");
-                let mode = merged_regular_mode(&stages)
-                    .unwrap_or(blob_mode)
-                    .to_string();
                 PreparedResolution {
                     path: path.clone(),
                     mode: mode.clone(),
@@ -2533,6 +2608,219 @@ mod tests {
         assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index_before);
 
         assert!(drop_proposal(&repo, "main", &feat_oid).unwrap());
+    }
+
+    /// A repository whose merge of `feat` into `main` conflicts in one file of
+    /// each kind, parked the way the land queue parks it: Git's own version of
+    /// every file it could not merge.
+    fn special_file_conflicts() -> (tempfile::TempDir, PathBuf, String, String) {
+        fn put(repo: &Path, side: &str, gitlink: &str) {
+            fs::write(repo.join("logo.bin"), [0u8, side.as_bytes()[0]]).unwrap();
+            fs::write(repo.join("text.txt"), format!("{side}\n")).unwrap();
+            fs::write(repo.join("big.txt"), format!("{side}\n").repeat(40_000)).unwrap();
+            let _ = fs::remove_file(repo.join("link"));
+            std::os::unix::fs::symlink(format!("target-{side}"), repo.join("link")).unwrap();
+            let cache = format!("160000,{},sub", gitlink.repeat(40));
+            crate::test_support::git_in(
+                repo,
+                &["add", "logo.bin", "text.txt", "big.txt", "link", "kept.txt"],
+            );
+            crate::test_support::git_in(repo, &["update-index", "--add", "--cacheinfo", &cache]);
+            crate::test_support::git_in(repo, &["commit", "-m", side]);
+        }
+        let head = |repo: &Path| {
+            git_text(repo, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        for (key, value) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            crate::test_support::git_in(&repo, &["config", key, value]);
+        }
+        crate::test_support::trust_repo(&repo);
+        fs::write(repo.join("kept.txt"), "old\n").unwrap();
+        put(&repo, "base", "a");
+        crate::test_support::git_in(&repo, &["checkout", "-b", "feat"]);
+        fs::write(repo.join("kept.txt"), "changed by theirs\n").unwrap();
+        put(&repo, "theirs!", "b");
+        let feat = head(&repo);
+        crate::test_support::git_in(&repo, &["checkout", "-f", "main"]);
+        crate::test_support::git_in(&repo, &["rm", "-q", "kept.txt"]);
+        fs::write(repo.join("kept.txt"), "").unwrap();
+        crate::test_support::git_in(&repo, &["add", "kept.txt"]);
+        put(&repo, "ours", "c");
+        crate::test_support::git_in(&repo, &["rm", "-q", "kept.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "delete kept"]);
+        let tip = head(&repo);
+        (temp, repo, tip, feat)
+    }
+
+    fn park(
+        repo: &Path,
+        tip: &str,
+        feat: &str,
+        resolved: &[(&str, &[u8])],
+    ) -> land_proposals::ProposalSummary {
+        let inspection =
+            land_proposals::inspect_merge_conflicts_quarantined(repo, tip, feat).unwrap();
+        let files = inspection
+            .conflicts
+            .into_iter()
+            .filter_map(|conflict| {
+                let bytes = resolved
+                    .iter()
+                    .find(|(path, _)| *path == conflict.key.path)
+                    .map(|(_, bytes)| bytes.to_vec())
+                    .or(conflict.conflict_blob_bytes)?;
+                Some(land_proposals::ProposedFileInput {
+                    path: conflict.key.path,
+                    mode: conflict.conflict_blob_mode?,
+                    bytes,
+                })
+            })
+            .collect();
+        land_proposals::create_proposal(
+            repo,
+            &land_proposals::CreateProposalRequest {
+                branch: "main".into(),
+                tip_oid: tip.into(),
+                source_commit_oid: feat.into(),
+                resolver: "land-queue".into(),
+                requested_by: "test".into(),
+                files,
+                expected_old_oid: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_proposed_file_nobody_resolved_or_could_read_is_not_reported_as_resolved() {
+        let (_temp, repo, tip, feat) = special_file_conflicts();
+        let big = "resolved\n".repeat(20_000);
+        let summary = park(
+            &repo,
+            &tip,
+            &feat,
+            &[("text.txt", b"merged\n"), ("big.txt", big.as_bytes())],
+        );
+        let session = load_proposal_for_session(repo.to_str().unwrap(), &summary.ref_name).unwrap();
+        let file = |path: &str| {
+            session
+                .files
+                .iter()
+                .find(|file| file.file_path == path)
+                .unwrap_or_else(|| panic!("{path} is not in the proposal"))
+        };
+        // Not text, so "no markers found" was never established.
+        assert!(!file("logo.bin").proposed_marker_free);
+        assert!(!file("link").proposed_marker_free);
+        assert!(!file("sub").proposed_marker_free);
+        assert!(file("text.txt").proposed_marker_free);
+
+        let state = |path: &str| file(path).proposed_state;
+        assert_eq!(state("text.txt"), ProposedFileState::Resolved);
+        assert_eq!(state("logo.bin"), ProposedFileState::LeftByGit);
+        assert_eq!(state("link"), ProposedFileState::LeftByGit);
+        assert_eq!(state("kept.txt"), ProposedFileState::LeftByGit);
+        assert_eq!(state("big.txt"), ProposedFileState::NotShown);
+        assert_eq!(state("sub"), ProposedFileState::Absent);
+        for path in ["logo.bin", "link", "big.txt", "sub"] {
+            assert_eq!(file(path).proposed_text, None, "{path}");
+        }
+        // The surviving side of a modify/delete is readable, just not decided.
+        assert_eq!(
+            file("kept.txt").proposed_text.as_deref(),
+            Some("changed by theirs\n")
+        );
+    }
+
+    #[test]
+    fn a_text_resolution_never_lands_at_a_submodule_or_link_mode() {
+        let (_temp, repo, tip, feat) = special_file_conflicts();
+        let summary = park(&repo, &tip, &feat, &[]);
+        let build = |special: &str, choice: ConflictFileChoice| {
+            let resolutions = ["big.txt", "kept.txt", "link", "logo.bin", "sub", "text.txt"]
+                .into_iter()
+                .map(|path| ProposalFileResolution {
+                    file_path: path.into(),
+                    revision: None,
+                    choice: ProposalResolutionChoice::SessionChoice(if path == special {
+                        choice.clone()
+                    } else {
+                        ConflictFileChoice::Theirs
+                    }),
+                })
+                .collect();
+            build_resolved_proposal_tree(
+                repo.to_str().unwrap(),
+                &BuildProposalTreeRequest {
+                    proposal_ref: summary.ref_name.clone(),
+                    expected_proposal_commit_oid: None,
+                    target_tip_oid: None,
+                    resolutions,
+                },
+            )
+        };
+        let entry = |tree: &str, path: &str| git_text(&repo, &["ls-tree", tree, path]).unwrap();
+
+        for path in ["sub", "link"] {
+            for choice in [
+                ConflictFileChoice::Content("typed text\n".into()),
+                ConflictFileChoice::Chunks(vec![ConflictResolutionChoice::AcceptOurs]),
+            ] {
+                let built = build(path, choice.clone());
+                assert!(
+                    built.is_err(),
+                    "{choice:?} on {path} built {}",
+                    entry(&built.unwrap().tree_oid, path)
+                );
+            }
+        }
+        // Whole sides keep the object and its mode.
+        let ours = build("sub", ConflictFileChoice::Ours).unwrap();
+        assert!(
+            entry(&ours.tree_oid, "sub").starts_with(&format!("160000 commit {}", "c".repeat(40)))
+        );
+        assert!(entry(&ours.tree_oid, "link").starts_with("120000 blob"));
+        // Text still resolves a file one side deleted.
+        let typed = build("kept.txt", ConflictFileChoice::Content("typed\n".into())).unwrap();
+        assert!(entry(&typed.tree_oid, "kept.txt").starts_with("100644 blob"));
+    }
+
+    #[test]
+    fn text_resolution_mode_refuses_every_mix_with_a_submodule_or_link() {
+        let stage = |number: u8, mode: &str| ConflictStage {
+            stage: number,
+            mode: mode.into(),
+            oid: String::new(),
+            size: 0,
+            text: None,
+        };
+        let mode = |stages: &[ConflictStage], conflict: Option<&str>| {
+            text_resolution_mode("path", stages, conflict).ok()
+        };
+        for special in ["160000", "120000"] {
+            // `merged_regular_mode` alone answers with the regular side here.
+            assert_eq!(mode(&[stage(2, special), stage(3, "100755")], None), None);
+            assert_eq!(mode(&[stage(2, "100644"), stage(3, special)], None), None);
+            assert_eq!(mode(&[stage(2, special)], Some(special)), None);
+            assert_eq!(mode(&[], Some(special)), None);
+            // Only the base was special: both sides are files now.
+            assert_eq!(
+                mode(&[stage(1, special), stage(3, "100755")], Some("100755")).as_deref(),
+                Some("100755")
+            );
+        }
+        assert_eq!(mode(&[], None).as_deref(), Some("100644"));
     }
 
     #[test]
