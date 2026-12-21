@@ -25,7 +25,7 @@
 //!     [`crate::diff::conflict::ConflictResolver::validate_marker_free`].
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use devmap_extract::model::Span;
@@ -1097,6 +1097,60 @@ fn validate_isolated_rel_path(rel_path: &str) -> Option<String> {
     Some(norm)
 }
 
+/// Isolated, private temporary directory for bounded on-demand `devmap` CLI
+/// base extraction, removed on every exit path via [`Drop`].
+///
+/// Implemented directly over `std::env::temp_dir()` and `getrandom` so
+/// production library builds do not depend on dev-only `tempfile`.
+struct IsolatedBaseExtractDir {
+    path: PathBuf,
+}
+
+impl IsolatedBaseExtractDir {
+    fn create() -> Option<Self> {
+        const MAX_ATTEMPTS: usize = 8;
+        let base = std::env::temp_dir();
+        for _ in 0..MAX_ATTEMPTS {
+            let mut random = [0u8; 8];
+            getrandom::fill(&mut random).ok()?;
+            let mut suffix = String::with_capacity(random.len() * 2);
+            for byte in random {
+                use std::fmt::Write as _;
+                let _ = write!(&mut suffix, "{byte:02x}");
+            }
+            let path = base.join(format!("waylode-base-extract-{suffix}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                            .is_err()
+                        {
+                            let _ = std::fs::remove_dir_all(&path);
+                            return None;
+                        }
+                    }
+                    return Some(Self { path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for IsolatedBaseExtractDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// Bounded fallback that invokes the local `devmap` CLI inside an isolated
 /// temporary directory holding only `base_text` at `rel_path`.
 ///
@@ -1108,10 +1162,7 @@ fn extract_base_top_level_spans_via_devmap_cli(
     base_hash: u64,
 ) -> Option<Vec<TopLevelSymbol>> {
     let norm_path = validate_isolated_rel_path(rel_path)?;
-    let tmp_dir = tempfile::Builder::new()
-        .prefix("waylode-base-extract-")
-        .tempdir()
-        .ok()?;
+    let tmp_dir = IsolatedBaseExtractDir::create()?;
     let target_file = tmp_dir.path().join(&norm_path);
     if let Some(parent) = target_file.parent() {
         std::fs::create_dir_all(parent).ok()?;
