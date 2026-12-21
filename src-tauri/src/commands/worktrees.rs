@@ -1000,7 +1000,7 @@ pub async fn cmd_worktree_cow_sync(
         crate::engine::cow_clone::reflink_ignored_caches(
             &repo,
             &family.worktree,
-            &crate::engine::cow_clone::CacheSelection::default(),
+            &crate::engine::cow_clone::CacheSelection::for_new_worktree(),
         )
     })
     .await

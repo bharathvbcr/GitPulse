@@ -383,9 +383,18 @@ impl Resolver {
                     }
                 }
             } else {
-                let base_type = self.receiver_type_for(file, scope, receiver, None)?;
-                let key = (family, base_type, function.to_string());
-                self.type_methods.get(&key)?.first().cloned()
+                if let Some(base_type) = self.receiver_type_for(file, scope, receiver, None) {
+                    let key = (family, base_type, function.to_string());
+                    if let Some(hit) = self.type_methods.get(&key).and_then(|v| v.first()).cloned()
+                    {
+                        return Some(hit);
+                    }
+                }
+                if family == LangFamily::JsTs && !shadowed {
+                    return self
+                        .ts_export_graph_resolve_receiver_member(file, scope, receiver, function);
+                }
+                None
             }
         } else {
             if !Self::is_plain_ident(shape)

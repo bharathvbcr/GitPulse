@@ -212,6 +212,34 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
     if family == LangFamily::JsTs {
         deps::fingerprint_debug(&ext.structural_shapes, &mut h);
         deps::fingerprint_debug(&ext.svelte_store_payloads, &mut h);
+        // Local exports (`export { ns }`, `export { a as b }`) can republish
+        // imported bindings into `ts_export_graph`; hash matching imports so
+        // editing an import specifier behind a re-export triggers fallback.
+        let local_exported: BTreeSet<&str> = ext
+            .exports
+            .iter()
+            .filter(|e| e.module_specifier.is_none())
+            .filter_map(|e| e.local_name.as_deref())
+            .filter(|n| !n.is_empty() && *n != "default")
+            .collect();
+        if !local_exported.is_empty() {
+            for imp in &ext.imports {
+                let touches = imp
+                    .alias
+                    .as_deref()
+                    .is_some_and(|a| local_exported.contains(a))
+                    || imp
+                        .local_names
+                        .iter()
+                        .any(|l| local_exported.contains(l.as_str()));
+                if touches {
+                    imp.module_specifier.fingerprint(&mut h);
+                    imp.imported_names.fingerprint(&mut h);
+                    imp.local_names.fingerprint(&mut h);
+                    imp.alias.fingerprint(&mut h);
+                }
+            }
+        }
     }
 
     h.finish_non_zero()

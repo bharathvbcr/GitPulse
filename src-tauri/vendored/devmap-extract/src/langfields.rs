@@ -78,6 +78,9 @@ pub(crate) fn extract_field_type(
     file_symbol_name: &str,
     references: &mut Vec<ExtractedReference>,
 ) -> Option<()> {
+    if lang == "rust" && node.kind() == "ordered_field_declaration_list" {
+        return extract_rust_tuple_struct_fields(node, source, file_symbol_name, references);
+    }
     let field = field_of(lang, node, source)?;
     if field.name.is_empty() {
         return None;
@@ -256,6 +259,105 @@ pub(crate) fn extract_field_type(
     Some(())
 }
 
+/// Emit `Type` references with numeric field names (`"0"`, `"1"`, ...) for a
+/// Rust tuple struct's `ordered_field_declaration_list`.
+///
+/// Only runs when the direct parent is `struct_item`, so enum tuple variants
+/// (`enum E { A(Inner) }`) never emit fields onto the enclosing `enum_item`.
+fn extract_rust_tuple_struct_fields(
+    node: Node,
+    source: &str,
+    file_symbol_name: &str,
+    references: &mut Vec<ExtractedReference>,
+) -> Option<()> {
+    if !bounded_parent(node).is_some_and(|parent| parent.kind() == "struct_item") {
+        return None;
+    }
+    let owner = owning_type_name(node, source)?;
+    let enclosing = format!("{file_symbol_name}::{owner}");
+    let mut cursor = node.walk();
+    let mut field_index = 0usize;
+    for child in node.named_children(&mut cursor) {
+        if child.is_extra() || matches!(child.kind(), "attribute_item" | "visibility_modifier") {
+            continue;
+        }
+        let field_name = field_index.to_string();
+        field_index += 1;
+        let span = node_span(child);
+        let raw_ty = get_node_text(child, source);
+        if let Some(elem) = crate::rustsig::peel_collection_element(&raw_ty) {
+            references.push(ExtractedReference {
+                name: elem.to_string(),
+                kind: ReferenceKind::Type,
+                span: span.clone(),
+                enclosing_symbol: Some(enclosing.clone()),
+                assigned_to: Some(format!("{field_name}{}", crate::model::RUST_ELEMENT_SLOT)),
+                receiver_expr: None,
+                access_mode: None,
+            });
+        }
+        let Some(type_name) = crate::treesitter::rust_type_name(child, source, 0)
+            .filter(|name| !crate::treesitter::is_rust_primitive_or_slice_type(name))
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let qualifier =
+            crate::treesitter::rust_type_qualifier(child, source, 0).filter(|q| !q.is_empty());
+        let has_qualifier = qualifier.is_some();
+        if let Some(qualifier) = qualifier {
+            references.push(ExtractedReference {
+                name: qualifier,
+                kind: ReferenceKind::TypeQualifier,
+                span: span.clone(),
+                enclosing_symbol: Some(enclosing.clone()),
+                assigned_to: Some(field_name.clone()),
+                receiver_expr: None,
+                access_mode: None,
+            });
+        }
+        if let Some(wrapper) = crate::treesitter::rust_holding_wrapper(child, source) {
+            references.push(ExtractedReference {
+                name: wrapper,
+                kind: ReferenceKind::Type,
+                span: span.clone(),
+                enclosing_symbol: Some(enclosing.clone()),
+                assigned_to: Some(format!("{field_name}{}", crate::model::RUST_HELD_BY)),
+                receiver_expr: None,
+                access_mode: None,
+            });
+        }
+        if let Some(target) = crate::treesitter::rust_weak_target(child, source).filter(|target| {
+            !crate::treesitter::rust_is_enclosing_type_parameter(node, source, target)
+        }) {
+            references.push(ExtractedReference {
+                name: target,
+                kind: ReferenceKind::Type,
+                span: span.clone(),
+                enclosing_symbol: Some(enclosing.clone()),
+                assigned_to: Some(format!("{field_name}{}", crate::model::RUST_UPGRADE_SLOT)),
+                receiver_expr: None,
+                access_mode: None,
+            });
+        }
+        if !has_qualifier
+            && crate::treesitter::rust_is_enclosing_type_parameter(node, source, &type_name)
+        {
+            continue;
+        }
+        references.push(ExtractedReference {
+            name: type_name,
+            kind: ReferenceKind::Type,
+            span,
+            enclosing_symbol: Some(enclosing.clone()),
+            assigned_to: Some(field_name),
+            receiver_expr: None,
+            access_mode: None,
+        });
+    }
+    Some(())
+}
+
 /// Whether this build reads field types for `lang`, asked of the dispatcher.
 ///
 /// The derivation, in `langimports`' sense: `FIELD_TYPE_LANGUAGES` is checked
@@ -317,7 +419,8 @@ pub(crate) fn field_node_kinds(lang: &str) -> Option<&'static [&'static str]> {
         // Metal borrows the `cpp` grammar and arrives here as `cpp`, exactly as
         // it does in `langimports`.
         "c" | "cpp" | "cuda" => &["field_declaration", "declaration"],
-        "go" | "rust" => &["field_declaration"],
+        "go" => &["field_declaration"],
+        "rust" => &["field_declaration", "ordered_field_declaration_list"],
         // A Java binding is typed where it is written: a field, a method
         // parameter (which is also a record component when it sits in a record
         // header), a typed local, a loop variable and a type pattern.

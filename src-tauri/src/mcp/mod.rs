@@ -2709,6 +2709,9 @@ tool_args! {
         include_annotations: Option<bool> = Spec::flag(
             "Fetch Check Run annotations via gh api for failing checks (default false)",
         ),
+        include_logs: Option<bool> = Spec::flag(
+            "Fetch cached Actions job logs and failed step summaries for failing checks (default false)",
+        ),
     }
 }
 
@@ -2779,6 +2782,14 @@ tool_args! {
         body: Option<String> = Spec::chars("Pull request description body", 0, 65536),
         base: String = path_spec("Target base branch on GitHub"),
         draft: Option<bool> = Spec::flag("Create as a draft pull request (default false)"),
+        override_preflight: Option<bool> = Spec::flag(
+            "Explicitly bypass fail-closed local preflight gate (default false)",
+        ),
+        override_reason: Option<String> = Spec::chars(
+            "Optional justification recorded when override_preflight is true",
+            0,
+            512,
+        ),
     }
 }
 
@@ -2816,6 +2827,11 @@ tool_args! {
         ),
         override_preflight: Option<bool> = Spec::flag(
             "Explicitly bypass fail-closed local preflight conflict/stale-head check (default false)",
+        ),
+        override_reason: Option<String> = Spec::chars(
+            "Optional justification recorded when override_preflight is true",
+            0,
+            512,
         ),
     }
 }
@@ -6916,7 +6932,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .map(|_| ())
                     .map_err(CommandError::plain)
             };
-            let selection = crate::engine::cow_clone::CacheSelection::default();
+            let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
             let (worktree_path, devmap, sparse_cone, cache_error, low_disk, hook_error) =
                 if let Some(ref sparse) = a.sparse_paths.filter(|p| !p.is_empty()) {
                     let created = match layout {
@@ -6987,12 +7003,19 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let mut command_exit_code = None;
             let mut command_error = None;
             if let Some(argv) = command_argv.as_deref() {
+                let cache_env_pairs = crate::terminal::resolve_shared_build_cache_env(
+                    std::path::Path::new(&worktree_path),
+                );
+                let cache_env_refs: Vec<(&str, &str)> = cache_env_pairs
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect();
                 match crate::engine::process::capture_command(
                     argv[0],
                     &argv[1..],
                     Some(std::path::Path::new(&worktree_path)),
                     std::time::Duration::from_secs(60),
-                    &[],
+                    &cache_env_refs,
                 ) {
                     Ok(output) => {
                         let mut combined = output.stdout_text();
@@ -7115,7 +7138,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     &a.repo_path,
                 ))
                 .map_err(CommandError::into_message)?;
-                let selection = crate::engine::cow_clone::CacheSelection::default();
+                let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
                 let created = crate::engine::worktree::add_worktree_with_devmap(
                     &a.repo_path,
                     target_str,
@@ -8398,12 +8421,35 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     }
                 }
             }
+            let mut logs = Vec::new();
+            if a.include_logs.unwrap_or(false) {
+                let coordinator = crate::github::PrCoordinator::for_repo(&a.repo_path);
+                for check in detail.checks.iter().filter(|c| c.bucket == "fail").take(10) {
+                    if let Some(check_run_id) = check.check_run_id {
+                        logs.push(coordinator.fetch_check_run_logs(
+                            &a.repo_path,
+                            check_run_id,
+                            &detail.head_oid,
+                        ));
+                    } else {
+                        logs.push(crate::github::CheckRunLogsReport::unavailable(
+                            0,
+                            &detail.head_oid,
+                            format!(
+                                "Check '{}' has no GitHub Actions job ID for log retrieval",
+                                check.name
+                            ),
+                        ));
+                    }
+                }
+            }
             Ok(json!({
                 "number": detail.number,
                 "head_oid": detail.head_oid,
                 "ci_status": detail.ci_status,
                 "checks": detail.checks,
-                "annotations": annotations
+                "annotations": annotations,
+                "logs": logs
             }))
         }
         "waylode_pr_preflight" => {
@@ -8525,13 +8571,28 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .ok_or_else(|| "No GitHub remote configured".to_string())?;
             let head = crate::engine::git_reader::GitReader::current_branch(&a.repo_path)
                 .map_err(CommandError::into_message)?;
+            let draft = a.draft.unwrap_or(false);
+            let override_preflight = a.override_preflight.unwrap_or(false);
+            let override_reason = a.override_reason.clone();
             let action = crate::github::PrAction::Create {
                 title: a.title,
                 body: a.body.unwrap_or_default(),
-                base: a.base,
-                draft: a.draft.unwrap_or(false),
+                base: a.base.clone(),
+                draft,
+                override_preflight,
+                override_reason: override_reason.clone(),
             };
             let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())
+                .map_err(CommandError::into_message)?;
+            let coordinator = crate::github::PrCoordinator::for_repo(&a.repo_path);
+            let (_preflight, gate) = coordinator
+                .enforce_create_gate(
+                    &a.repo_path,
+                    &a.base,
+                    draft,
+                    override_preflight,
+                    override_reason.as_deref(),
+                )
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
@@ -8540,7 +8601,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             Ok(json!({
                 "ok": true,
                 "output": output,
-                "policy": policy
+                "policy": policy,
+                "preflight_gate": gate
             }))
         }
         "waylode_pr_review" => {
@@ -8588,23 +8650,27 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 other => return Err(format!("unsupported merge method: {other}")),
             };
             let override_preflight = a.override_preflight.unwrap_or(false);
+            let override_reason = a.override_reason.clone();
             let action = crate::github::PrAction::Merge {
                 number: a.number,
                 method,
                 delete_branch: a.delete_branch.unwrap_or(false),
                 head_oid: a.head_oid.clone(),
                 override_preflight,
+                override_reason: override_reason.clone(),
             };
             let argv = crate::github::pr_action_argv(&remote, &action, None)
                 .map_err(CommandError::into_message)?;
-            if !override_preflight {
-                crate::github::pr_preflight::verify_merge_preflight(
+            let coordinator = crate::github::PrCoordinator::for_repo(&a.repo_path);
+            let (_preflight, gate) = coordinator
+                .enforce_merge_gate(
                     &a.repo_path,
                     a.number,
                     &a.head_oid,
+                    override_preflight,
+                    override_reason.as_deref(),
                 )
                 .map_err(CommandError::into_message)?;
-            }
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
             let output = crate::github::run_pr_action(&a.repo_path, &argv)
@@ -8613,7 +8679,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             Ok(json!({
                 "ok": true,
                 "output": output,
-                "policy": policy
+                "policy": policy,
+                "preflight_gate": gate
             }))
         }
         "waylode_pr_sync" => {

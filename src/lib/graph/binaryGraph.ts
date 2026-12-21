@@ -20,7 +20,12 @@ import type {
   SupernodeMetadata,
   VisualCommitRow,
 } from "../canvas/GraphRenderer";
-import type { CommitGraphPayload, RefDecoration } from "../stores/graphStore";
+import type {
+  CommitGraphPayload,
+  CommitGraphSlice,
+  CrossingEdge,
+  RefDecoration,
+} from "../stores/graphStore";
 
 const MAGIC = 0x47425047; // "GPBG" in little-endian
 const VERSION = 1;
@@ -322,15 +327,24 @@ interface BinaryMetaTail {
   handle?: string | null;
   total_rows?: number | null;
   max_lane?: number | null;
+  start_row?: number | null;
+  boundary_active_lanes?: number[];
+  boundary_active_lane_colors?: number[];
+  crossing_edges?: CrossingEdge[];
   supernodes?: Array<[number, SupernodeMetadata]>;
   collapsed_runs?: Array<[number, CollapsedLinearRun]>;
 }
 
-/**
- * Decodes a `GPBG` v1 binary commit-graph frame into a `CommitGraphPayload`
- * with lazy row accessors and a zero-duplication `LaneSegmentTable`.
- */
-export function decodeCommitGraphBinary(input: ArrayBuffer | Uint8Array): CommitGraphPayload {
+interface DecodedGpbgFrame {
+  rows: VisualCommitRow[];
+  meta: BinaryMetaTail;
+  hasMore: boolean;
+  unchanged: boolean;
+  windowUnchanged: boolean;
+  maxOccupiedLane: number;
+}
+
+function decodeGpbgFrame(input: ArrayBuffer | Uint8Array): DecodedGpbgFrame {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   if (bytes.byteLength < HEADER_BYTES) {
     throw new Error(
@@ -742,6 +756,22 @@ export function decodeCommitGraphBinary(input: ArrayBuffer | Uint8Array): Commit
   segmentTables.set(rows, segTable);
   binaryRowSignatures.set(rows, computeBinarySignature(bytes, rowsDataEnd));
 
+  return {
+    rows,
+    meta,
+    hasMore,
+    unchanged,
+    windowUnchanged,
+    maxOccupiedLane,
+  };
+}
+
+/**
+ * Decodes a `GPBG` v1 binary commit-graph frame into a `CommitGraphPayload`
+ * with lazy row accessors and a zero-duplication `LaneSegmentTable`.
+ */
+export function decodeCommitGraphBinary(input: ArrayBuffer | Uint8Array): CommitGraphPayload {
+  const { rows, meta, hasMore, unchanged, windowUnchanged } = decodeGpbgFrame(input);
   const payload: CommitGraphPayload = {
     rows,
     head_id: meta.head_id ?? null,
@@ -765,4 +795,26 @@ export function decodeCommitGraphBinary(input: ArrayBuffer | Uint8Array): Commit
     payload.max_lane = meta.max_lane;
   }
   return payload;
+}
+
+/**
+ * Decodes a `GPBG` v1 binary viewport slice frame returned by
+ * `cmd_get_commit_graph_slice` into a `CommitGraphSlice`, registering its
+ * `LaneSegmentTable` in `segmentTables` so `GraphRenderer.render` stays on its
+ * segment fast path past row 250.
+ */
+export function decodeBinaryCommitGraphSlice(
+  input: ArrayBuffer | Uint8Array,
+): CommitGraphSlice {
+  const { rows, meta, maxOccupiedLane } = decodeGpbgFrame(input);
+  return {
+    handle: meta.handle ?? "",
+    start_row: meta.start_row ?? 0,
+    total_rows: meta.total_rows ?? rows.length,
+    max_lane: meta.max_lane ?? maxOccupiedLane,
+    rows,
+    boundary_active_lanes: meta.boundary_active_lanes ?? [],
+    boundary_active_lane_colors: meta.boundary_active_lane_colors ?? [],
+    crossing_edges: meta.crossing_edges ?? [],
+  };
 }
