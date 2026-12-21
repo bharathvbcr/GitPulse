@@ -664,7 +664,9 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         }
     }
 
-    let reconciled = agent_bus::list_reconciled_peers(&a.repo_path).unwrap_or_default();
+    let listing = agent_bus::list_reconciled_peers(&a.repo_path);
+    let unlisted = listing.as_ref().err().map(|e| e.message().to_owned());
+    let reconciled = listing.unwrap_or_default();
     let proven_sid = proven_caller_session(&caller, &reconciled);
     let inferred_from_id = peer_id.as_deref().and_then(|id| {
         id.split_once(':')
@@ -820,6 +822,18 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         artifact_dir: None,
     };
 
+    if let Some(why) = unlisted {
+        return Err(format!(
+            "cannot register: the peers already here could not be read, so whether this would replace one is unknown: {why}"
+        ));
+    }
+    refuse_peer_takeover(
+        &caller,
+        &reconciled,
+        &rich.base,
+        a.claimed_files.is_some() || a.claimed_symbols.is_some(),
+    )?;
+
     let has_bindings = provider_session_id.is_some()
         || terminal_session_id.is_some()
         || a.run_id.is_some()
@@ -877,6 +891,72 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         "peer": peer,
         "claim_conflicts": claim_conflicts,
     }))
+}
+
+/// Refuses a registration that would rename or rebind the record of a peer that is running and
+/// is not the caller, or claim files as it. Without it, registering a live peer's id with one's
+/// own pid makes the caller pass as that peer everywhere else.
+///
+/// A record nobody is running in may be replaced, the caller's own may be changed, and sending
+/// the bindings a record already holds changes nobody's identity: that is how an agent whose
+/// process cannot be matched refreshes itself. `unknown` counts as running: only a record
+/// known to be idle or gone is free to take. The records are the ones the upsert would match.
+fn refuse_peer_takeover(
+    caller: &CallerIdentity,
+    reconciled: &[agent_bus::ReconciledPeer],
+    update: &PeerUpsert,
+    claims: bool,
+) -> Result<(), String> {
+    let given = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let sid = given(&update.provider_session_id).map(|s| s.to_ascii_lowercase());
+    let tid = given(&update.terminal_session_id);
+    let provider = agent_bus::canonical_provider(&update.provider);
+    let peer_id = given(&update.peer_id)
+        .or_else(|| sid.as_ref().map(|s| format!("{provider}:{s}")))
+        .or_else(|| tid.as_ref().map(|t| format!("{provider}:{t}")))
+        .or_else(|| update.pid.map(|pid| format!("{provider}:pid-{pid}")));
+    let proven_sid = proven_caller_session(caller, reconciled);
+    let keeps = |new: &Option<String>, held: &Option<String>| {
+        new.is_none() || new.as_deref() == held.as_deref()
+    };
+    for peer in reconciled {
+        let held = &peer.record;
+        let matched = Some(held.peer_id.as_str()) == peer_id.as_deref()
+            || (sid.is_some() && held.provider_session_id == sid)
+            || (tid.is_some()
+                && sid.is_none()
+                && held.terminal_session_id == tid
+                && agent_bus::providers_match(&held.provider, &provider));
+        let bound = held.provider_session_id.is_some() || held.pid.is_some();
+        if !matched || !bound || !matches!(peer.liveness.as_str(), "live" | "unknown") {
+            continue;
+        }
+        if caller_is_peer_process(caller, peer)
+            || (proven_sid.is_some() && held.provider_session_id == proven_sid)
+        {
+            continue;
+        }
+        let renames = (update.peer_id.is_some() || sid.is_some())
+            && Some(held.peer_id.as_str()) != peer_id.as_deref();
+        let unchanged = !renames
+            && keeps(&sid, &held.provider_session_id)
+            && keeps(&tid, &held.terminal_session_id)
+            && keeps(&given(&update.run_id), &held.run_id)
+            && (update.pid.is_none() || update.pid == held.pid);
+        if claims || !unchanged {
+            return Err(format!(
+                "peer_takeover_refused: '{}' is a running peer and the caller does not prove to be it; register under another peer_id or role",
+                held.peer_id
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Why the default peer listing leaves a peer out.
@@ -4232,6 +4312,84 @@ mod unit_tests {
         })
         .expect("unbound peer may deregister");
         assert_eq!(res["removed"], true);
+    }
+
+    #[test]
+    fn a_running_peer_is_not_taken_over_by_registering_its_name() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let stamp = crate::workbench::process_birth::started_unix_nanos;
+        let victim_sid = "55555555-5555-4555-8555-555555555501";
+        let register = |extra: Value| {
+            let mut args = json!({ "repo_path": repo_str, "provider": "claude" });
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            super::super::handle_tool_call("waylode_agent_register", &args)
+        };
+        let record = |peer_id: &str| {
+            agent_bus::list_stored_peers(&repo_str)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.peer_id == peer_id)
+        };
+
+        let victim = StandInProcess::spawn();
+        let intruder = StandInProcess::spawn();
+        register_test_peer(
+            &repo_str,
+            "claude:victim",
+            Some(victim_sid),
+            victim.pid(),
+            stamp(victim.pid()),
+        );
+        let before = record("claude:victim").unwrap();
+
+        // Whether the intruder's own process is found or not, and whichever key names the
+        // victim, the record stays the victim's.
+        let anonymous = [
+            json!({ "peer_id": "claude:victim", "pid": intruder.pid() }),
+            json!({ "peer_id": "claude:mine", "provider_session_id": victim_sid, "pid": intruder.pid() }),
+            json!({ "peer_id": "claude:victim", "terminal_session_id": "term-1-1" }),
+            json!({ "peer_id": "claude:victim", "run_id": "run-1" }),
+            json!({ "peer_id": "claude:victim", "provider_session_id": victim_sid, "claimed_files": ["src/a.rs"] }),
+        ];
+        for bound in [false, true] {
+            let _ancestor = bound.then(|| TestAncestor::bind(intruder.pid()));
+            for attempt in &anonymous {
+                let err = register(attempt.clone()).expect_err("a live peer must keep its record");
+                assert!(err.contains("peer_takeover_refused"), "{attempt}: {err}");
+                assert_eq!(record("claude:victim").as_ref(), Some(&before), "{attempt}");
+            }
+            let err = require_caller_is(&repo_str, "claude:victim")
+                .expect_err("the intruder is still not the victim");
+            assert!(err.contains("sender_spoof_refused"), "{err}");
+        }
+
+        // The same bindings again change nobody's identity.
+        register(json!({ "peer_id": "claude:victim", "provider_session_id": victim_sid }))
+            .expect("a refresh with the bindings already held");
+        // A first registration, then the same proven caller again, with a new terminal.
+        let first = json!({ "peer_id": "claude:new", "pid": intruder.pid(),
+            "provider_session_id": "55555555-5555-4555-8555-555555555502" });
+        register(first.clone()).expect("a first registration");
+        {
+            let _ancestor = TestAncestor::bind(intruder.pid());
+            let mut again = first;
+            again["terminal_session_id"] = json!("term-2-2");
+            register(again).expect("the same proven caller may change its own record");
+        }
+        assert_eq!(
+            record("claude:new").unwrap().terminal_session_id.as_deref(),
+            Some("term-2-2")
+        );
+        // A peer whose process ended gives its name up.
+        drop(victim);
+        register(json!({ "peer_id": "claude:victim", "pid": intruder.pid(),
+            "provider_session_id": "55555555-5555-4555-8555-555555555503" }))
+        .expect("a dead peer may be replaced");
+        assert_eq!(record("claude:victim").unwrap().pid, Some(intruder.pid()));
     }
 
     #[test]
