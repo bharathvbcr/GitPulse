@@ -30,6 +30,7 @@
     runInstall,
     runInstallStack,
   } from "../../tools/onboardingStore";
+  import type { DevcouncilInAppPreset } from "../../tools/externalTools";
   import {
     AGENT_TOOL_HIGHLIGHTS,
     powerTips,
@@ -137,19 +138,29 @@
   const installProgress = onboardingStore.progressLine;
   const stackState = onboardingStore.stackInstall;
 
+  const coreDevcouncilReady = $derived(Boolean($toolStatus?.devmap?.installed));
+  const manviReady = $derived(Boolean($toolStatus?.manvi?.installed));
+  const coreStackReady = $derived(coreDevcouncilReady && manviReady);
   const analysisComponents = $derived(
     $suiteReport?.suite.components.filter((c) => ["devmap", "dcstore", "dcverify", "dcgrep"].includes(c.id)) ?? [],
   );
   const analysisReadyCount = $derived(analysisComponents.filter((c) => c.installed).length);
-  const devcouncilReady = $derived(
+  const analysisComplete = $derived(
     $suiteReport
       ? analysisComponents.length === 4 && analysisReadyCount === 4
-      : Boolean($toolStatus?.devmap?.installed),
+      : coreDevcouncilReady,
   );
-  const manviReady = $derived(Boolean($toolStatus?.manvi?.installed));
-  const stackReady = $derived(devcouncilReady && manviReady);
+  const analysisInstallReady = $derived(Boolean($toolStatus?.devmap?.analysis_install_ready));
+  const analysisInstallBlock = $derived($toolStatus?.devmap?.analysis_install_block ?? null);
+  const quickInstallPreset = $derived<DevcouncilInAppPreset>(
+    analysisInstallReady ? "analysis" : "devmap",
+  );
+  const stackReady = $derived(
+    analysisInstallReady ? coreStackReady && analysisComplete : coreStackReady,
+  );
   const anyInstallable = $derived(
-    (!devcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)) ||
+    (!coreDevcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)) ||
+      (analysisInstallReady && !analysisComplete) ||
       (!manviReady && ($toolStatus?.manvi?.install_ready ?? true)),
   );
 
@@ -635,13 +646,14 @@
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="text-xs font-semibold text-textPrimary">Install DevCouncil &amp; Manvi</span>
               <div class="flex items-center gap-1.5">
-                {#if $suiteReport}
-                  <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
-                    DevCouncil {analysisReadyCount}/4
+                {#if $toolStatus}
+                  <span class="gp-chip text-micro" data-tone={coreDevcouncilReady ? "ok" : "warn"}>
+                    DevMap {coreDevcouncilReady ? "Ready" : "Missing"}
                   </span>
-                {:else if $toolStatus}
-                  <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
-                    DevMap {devcouncilReady ? "Ready" : "Missing"}
+                {/if}
+                {#if $suiteReport}
+                  <span class="gp-chip text-micro" data-tone={analysisComplete ? "ok" : "neutral"}>
+                    Analysis {analysisReadyCount}/4
                   </span>
                 {/if}
                 {#if $toolStatus}
@@ -663,7 +675,9 @@
               {/if}
             {:else if stackReady}
               <p role="status" class="tour-success text-xs">
-                <Check size={15} /> DevCouncil and Manvi are installed and ready.
+                <Check size={15} /> {analysisComplete
+                  ? "DevCouncil Analysis suite and Manvi are installed and ready."
+                  : "DevMap and Manvi are installed and ready."}
               </p>
             {:else}
               <div class="flex flex-wrap items-center gap-2">
@@ -671,31 +685,47 @@
                   type="button"
                   class="gp-btn gp-btn-primary"
                   disabled={$stackState.active || $installingTool !== null || !anyInstallable}
-                  onclick={() => void runInstallStack({ devcouncilPreset: "analysis" })}
+                  onclick={() => void runInstallStack({ devcouncilPreset: quickInstallPreset })}
                 >
                   <Download size={14} /> Install DevCouncil &amp; Manvi
                 </button>
                 <button type="button" class="gp-btn" onclick={onTools}>Set up optional tools</button>
               </div>
             {/if}
-            {#if $stackState.failed}
-              <p role="alert" class="text-xs text-warn leading-snug">{$stackState.failed.reason}</p>
+            {#if !analysisComplete && !analysisInstallReady}
+              <p class="text-micro text-textMuted leading-snug" data-testid="tour-analysis-prereq-note">
+                Optional analysis suite: <span class="font-mono">dcstore</span> enables Manvi workbench runs and requires Cargo plus a local checkout until prebuilt analysis bundles ship.{#if analysisInstallBlock} ({analysisInstallBlock}){/if}
+              </p>
+            {/if}
+            {#if $stackState.failures.length > 0}
+              <div class="space-y-1">
+                {#if $stackState.completed.length > 0}
+                  <p role="status" class="text-xs text-ok leading-snug">
+                    Installed {$stackState.completed.join(", ")}.
+                  </p>
+                {/if}
+                {#each $stackState.failures as failure (failure.tool)}
+                  <p role="alert" class="text-xs text-warn leading-snug">
+                    <span class="font-mono">{failure.tool}</span>: {failure.reason}
+                  </p>
+                {/each}
+              </div>
             {/if}
           </div>
           <div class="space-y-2">
             {#each AGENT_TOOL_HIGHLIGHTS as tool (tool.id)}
               {@const isDevcouncil = tool.id === "devmap"}
               {@const isManvi = tool.id === "manvi"}
-              {@const isReady = isDevcouncil ? devcouncilReady : isManvi ? manviReady : false}
+              {@const isReady = isDevcouncil ? coreDevcouncilReady : isManvi ? manviReady : false}
               {@const statusEntry = isDevcouncil ? $toolStatus?.devmap : isManvi ? $toolStatus?.manvi : null}
               {@const canInstallSingle = isDevcouncil
-                ? !devcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)
+                ? !coreDevcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)
                 : isManvi
                   ? !manviReady && ($toolStatus?.manvi?.install_ready ?? true)
                   : false}
               {@const blockedSingle =
                 $toolStatus &&
-                ((isDevcouncil && !devcouncilReady && !$toolStatus.devmap.install_ready) ||
+                ((isDevcouncil && !coreDevcouncilReady && !$toolStatus.devmap.install_ready) ||
                   (isManvi && !manviReady && !$toolStatus.manvi.install_ready))}
               {@const missingCheckout = Boolean(blockedSingle && !statusEntry?.source_checkout)}
               <div class="tour-tile">
@@ -716,9 +746,23 @@
                         class="gp-btn"
                         data-size="sm"
                         disabled={$stackState.active || $installingTool !== null || !canInstallSingle}
-                        onclick={() => void (isDevcouncil ? runInstall("devmap", null, "analysis") : runInstall("manvi"))}
+                        onclick={() => void (isDevcouncil ? runInstall("devmap", null, "devmap") : runInstall("manvi"))}
                       >
-                        Install
+                        {isDevcouncil ? "Install DevMap" : "Install"}
+                      </button>
+                    {/if}
+                    {#if isDevcouncil && !analysisComplete}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={$stackState.active || $installingTool !== null || !analysisInstallReady}
+                        title={!analysisInstallReady
+                          ? (analysisInstallBlock ?? "Requires Cargo and a local DevCouncil checkout")
+                          : undefined}
+                        onclick={() => void runInstall("devmap", null, "analysis")}
+                      >
+                        Install suite
                       </button>
                     {/if}
                   </div>
@@ -731,6 +775,10 @@
                     {:else}
                       {isDevcouncil ? "Needs Rust/Cargo — open Set up optional tools to review prerequisites." : "Needs Go — open Set up optional tools to review prerequisites."}
                     {/if}
+                  </p>
+                {:else if isDevcouncil && !analysisComplete && !analysisInstallReady}
+                  <p class="text-meta text-textMuted mt-1">
+                    <span class="font-mono">dcstore</span> enables Manvi workbench runs and requires Cargo plus a local checkout until prebuilt analysis bundles ship.
                   </p>
                 {/if}
               </div>
