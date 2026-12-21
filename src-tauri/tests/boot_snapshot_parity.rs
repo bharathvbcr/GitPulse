@@ -244,4 +244,9 @@ fn startup_ordering_defers_mods_agy_and_trust_migration_until_post_window() {
     assert!(startup_rs.contains("populate_from_disk()"));
     assert!(startup_rs.contains("ModWatcher::start"));
     assert!(startup_rs.contains("repository_trust::run_async_migration"));
+    assert!(
+        !lib_rs.contains("bridge_migration::run_bridge_handoff_default"),
+        "lib.rs must not run bridge_migration::run_bridge_handoff_default synchronously in setup"
+    );
+    assert!(startup_rs.contains("bridge_migration::run_bridge_handoff_default"));
 }

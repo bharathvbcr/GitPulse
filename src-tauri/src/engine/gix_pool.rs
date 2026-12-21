@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use gix::bstr::ByteSlice;
@@ -38,6 +38,16 @@ const MAX_AHEAD_BEHIND_WALK: usize = 50_000;
 
 static ACTIVE_WORKTREES_HIGHWATER: AtomicUsize = AtomicUsize::new(MIN_POOLED_REPOS);
 static WATCHED_WORKTREES: AtomicUsize = AtomicUsize::new(0);
+static POOL_HITS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+type CaptureHook = Box<dyn Fn(&Path, &Path) + Send + Sync>;
+
+#[cfg(test)]
+fn config_stamp_capture_hook() -> &'static Mutex<Option<CaptureHook>> {
+    static HOOK: OnceLock<Mutex<Option<CaptureHook>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConfigStamp {
@@ -46,6 +56,16 @@ struct ConfigStamp {
 
 impl ConfigStamp {
     fn capture(common_dir: &Path, git_dir: &Path) -> Self {
+        #[cfg(test)]
+        {
+            if let Some(hook) = config_stamp_capture_hook()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                hook(common_dir, git_dir);
+            }
+        }
         let mut entries = Vec::with_capacity(12);
         let mut paths = Vec::with_capacity(3);
         paths.push(common_dir.join("config"));
@@ -71,13 +91,14 @@ struct PooledRepo {
     git_dir: PathBuf,
     config_stamp: ConfigStamp,
     last_used_seq: u64,
+    generation: u64,
 }
 
 #[derive(Default)]
 struct PoolState {
     entries: HashMap<PathBuf, PooledRepo>,
     seq: u64,
-    hits: u64,
+    next_generation: u64,
     misses: u64,
     evictions: u64,
 }
@@ -143,24 +164,43 @@ pub(crate) fn open_repo(
     crate::engine::process::check_in_process_admission(admission_label)?;
 
     let key = canonical_key(dir);
-    {
+    let candidate = {
         let mut state = pool().lock().unwrap_or_else(PoisonError::into_inner);
-        let stale = if let Some(entry) = state.entries.get(&key) {
-            entry.common_dir.join("reftable").exists()
-                || ConfigStamp::capture(&entry.common_dir, &entry.git_dir) != entry.config_stamp
-        } else {
-            false
-        };
-        if stale {
-            state.entries.remove(&key);
-        } else if state.entries.contains_key(&key) {
+        if state.entries.contains_key(&key) {
             state.seq = state.seq.wrapping_add(1);
             let next_seq = state.seq;
-            state.hits = state.hits.saturating_add(1);
-            if let Some(entry) = state.entries.get_mut(&key) {
+            state.entries.get_mut(&key).map(|entry| {
                 entry.last_used_seq = next_seq;
-                return Ok(Some(entry.repo.to_thread_local()));
-            }
+                (
+                    entry.generation,
+                    entry.repo.clone(),
+                    entry.common_dir.clone(),
+                    entry.git_dir.clone(),
+                    entry.config_stamp.clone(),
+                )
+            })
+        } else {
+            None
+        }
+    };
+
+    if let Some((generation, repo, common_dir, git_dir, config_stamp)) = candidate {
+        let is_reftable = common_dir.join("reftable").exists();
+        let stale = is_reftable || ConfigStamp::capture(&common_dir, &git_dir) != config_stamp;
+        if !stale {
+            POOL_HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(repo.to_thread_local()));
+        }
+        let mut state = pool().lock().unwrap_or_else(PoisonError::into_inner);
+        if state
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            state.entries.remove(&key);
+        }
+        if is_reftable {
+            return Ok(None);
         }
     }
 
@@ -194,6 +234,8 @@ pub(crate) fn open_repo(
     }
     state.seq = state.seq.wrapping_add(1);
     let next_seq = state.seq;
+    state.next_generation = state.next_generation.wrapping_add(1);
+    let generation = state.next_generation;
     state.entries.insert(
         key,
         PooledRepo {
@@ -202,6 +244,7 @@ pub(crate) fn open_repo(
             git_dir,
             config_stamp,
             last_used_seq: next_seq,
+            generation,
         },
     );
     Ok(Some(local))
@@ -361,6 +404,186 @@ pub(crate) fn ahead_behind_revs(
     Ok(ahead_behind(&repo, tip, base, &mut cache))
 }
 
+/// Returns the subset of `tips` that can reach at least one commit in `targets`
+/// without traversing through `stop_rev` (matching `git rev-list <stop>..<tip>`).
+///
+/// Returns `Ok(None)` when `gix` cannot open the repo, history has alterations,
+/// any OID cannot be resolved, or the walk exceeds [`MAX_AHEAD_BEHIND_WALK`], so
+/// callers can fall back to `git_cli`.
+pub(crate) fn reachable_targets_from_tips(
+    repo_path: &Path,
+    tips: &[&str],
+    stop_rev: &str,
+    targets: &[&str],
+) -> Result<Option<HashSet<String>>, CommandError> {
+    #[cfg(test)]
+    if crate::engine::process::forced_failure_matches_arg("rev-list") {
+        return Ok(None);
+    }
+    let Some(repo) = open_repo(repo_path, "gix rev-list")? else {
+        return Ok(None);
+    };
+    if has_history_alterations(&repo) {
+        return Ok(None);
+    }
+    let Some(stop_oid) = resolve_rev_oid(&repo, stop_rev) else {
+        return Ok(None);
+    };
+    let mut target_oids: HashSet<gix::ObjectId> = HashSet::with_capacity(targets.len());
+    for target in targets {
+        let Some(oid) = resolve_rev_oid(&repo, target) else {
+            return Ok(None);
+        };
+        target_oids.insert(oid);
+    }
+    if target_oids.is_empty() {
+        return Ok(Some(HashSet::new()));
+    }
+
+    let mut cache = CommitGraphCache::default();
+    let Some(stop_ancestors) = collect_ancestors(&repo, stop_oid, &mut cache) else {
+        return Ok(None);
+    };
+
+    let mut matched = HashSet::new();
+    for &tip_rev in tips {
+        let Some(tip_oid) = resolve_rev_oid(&repo, tip_rev) else {
+            return Ok(None);
+        };
+        if stop_ancestors.contains(&tip_oid) {
+            continue;
+        }
+        if target_oids.contains(&tip_oid) {
+            matched.insert(tip_rev.to_string());
+            continue;
+        }
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(tip_oid);
+        queue.push_back(tip_oid);
+        let mut found = false;
+        while let Some(current) = queue.pop_front() {
+            let Some(parents) = cache.parents_of(&repo, current).map(|p| p.to_vec()) else {
+                return Ok(None);
+            };
+            for parent in parents {
+                if stop_ancestors.contains(&parent) {
+                    continue;
+                }
+                if target_oids.contains(&parent) {
+                    found = true;
+                    break;
+                }
+                if visited.insert(parent) {
+                    if visited.len() > MAX_AHEAD_BEHIND_WALK {
+                        return Ok(None);
+                    }
+                    queue.push_back(parent);
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        if found {
+            matched.insert(tip_rev.to_string());
+        }
+    }
+    Ok(Some(matched))
+}
+
+/// Computes merge-bases of `here_rev` against each unique OID in `sibling_revs`
+/// in process using a single shared [`CommitGraphCache`].
+///
+/// For each resolved sibling OID:
+/// - `Some(Some(base_hex))` means `base_hex` is the unique maximal common ancestor.
+/// - `Some(None)` means the histories are unrelated (no common ancestor).
+/// - Omitted keys (for criss-cross merges with multiple maximal bases or walks
+///   exceeding [`MAX_AHEAD_BEHIND_WALK`]) signal the caller to fall back to
+///   `git merge-base` for that specific sibling only.
+///
+/// Returns `Ok(None)` when `gix` cannot open the repo, history is altered, or
+/// `here_rev`'s ancestry walk exceeds [`MAX_AHEAD_BEHIND_WALK`].
+pub(crate) fn merge_bases_against(
+    repo_path: &Path,
+    here_rev: &str,
+    sibling_revs: &[&str],
+) -> Result<Option<HashMap<String, Option<String>>>, CommandError> {
+    #[cfg(test)]
+    if crate::engine::process::forced_failure_matches_arg("merge-base") {
+        return Ok(None);
+    }
+    let Some(repo) = open_repo(repo_path, "gix merge-base")? else {
+        return Ok(None);
+    };
+    if has_history_alterations(&repo) {
+        return Ok(None);
+    }
+    let Some(here_oid) = resolve_rev_oid(&repo, here_rev) else {
+        return Ok(None);
+    };
+    let mut cache = CommitGraphCache::default();
+    let Some(here_ancestors) = collect_ancestors(&repo, here_oid, &mut cache) else {
+        return Ok(None);
+    };
+
+    let mut out: HashMap<String, Option<String>> = HashMap::with_capacity(sibling_revs.len());
+    for &sib_rev in sibling_revs {
+        if out.contains_key(sib_rev) {
+            continue;
+        }
+        let Some(sib_oid) = resolve_rev_oid(&repo, sib_rev) else {
+            continue;
+        };
+        if sib_oid == here_oid || here_ancestors.contains(&sib_oid) {
+            out.insert(sib_rev.to_string(), Some(sib_oid.to_hex().to_string()));
+            continue;
+        }
+        let Some(sib_ancestors) = collect_ancestors(&repo, sib_oid, &mut cache) else {
+            continue;
+        };
+        if sib_ancestors.contains(&here_oid) {
+            out.insert(sib_rev.to_string(), Some(here_oid.to_hex().to_string()));
+            continue;
+        }
+        let common: HashSet<gix::ObjectId> = sib_ancestors
+            .iter()
+            .copied()
+            .filter(|oid| here_ancestors.contains(oid))
+            .collect();
+        if common.is_empty() {
+            out.insert(sib_rev.to_string(), None);
+            continue;
+        }
+        let mut non_maximal: HashSet<gix::ObjectId> = HashSet::new();
+        let mut ok = true;
+        for &oid in &common {
+            let Some(parents) = cache.parents_of(&repo, oid) else {
+                ok = false;
+                break;
+            };
+            for &parent in parents {
+                if common.contains(&parent) {
+                    non_maximal.insert(parent);
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let mut maximal = common
+            .iter()
+            .copied()
+            .filter(|oid| !non_maximal.contains(oid));
+        let first = maximal.next();
+        let second = maximal.next();
+        if let (Some(base), None) = (first, second) {
+            out.insert(sib_rev.to_string(), Some(base.to_hex().to_string()));
+        }
+    }
+    Ok(Some(out))
+}
+
 /// In-process equivalent of `git config --list -z` parsed into a last-value-wins
 /// map keyed by lowercased `section[.subsection].key` (preserving subsection case).
 pub(crate) fn config_snapshot(
@@ -476,7 +699,7 @@ pub(crate) fn pool_stats() -> GixPoolStats {
     GixPoolStats {
         len: state.entries.len(),
         capacity: effective_capacity(),
-        hits: state.hits,
+        hits: POOL_HITS.load(Ordering::Relaxed),
         misses: state.misses,
         evictions: state.evictions,
     }
@@ -487,9 +710,10 @@ pub(crate) fn reset_for_tests() {
     let mut state = pool().lock().unwrap_or_else(PoisonError::into_inner);
     state.entries.clear();
     state.seq = 0;
-    state.hits = 0;
+    state.next_generation = 0;
     state.misses = 0;
     state.evictions = 0;
+    POOL_HITS.store(0, Ordering::Relaxed);
     ACTIVE_WORKTREES_HIGHWATER.store(MIN_POOLED_REPOS, Ordering::Relaxed);
     WATCHED_WORKTREES.store(0, Ordering::Relaxed);
 }
@@ -564,5 +788,94 @@ mod tests {
         assert!(contains_worktree(&repo));
         assert!(trim_idle() >= 1);
         assert!(!contains_worktree(&repo));
+    }
+
+    #[test]
+    fn open_repo_does_not_hold_pool_mutex_during_config_stamp_capture_and_invalidates() {
+        use std::sync::{Arc, Barrier};
+
+        let _guard = crate::test_support::env::env_serial();
+        reset_for_tests();
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "user.name", "Before"]);
+        git_in(&repo, &["config", "user.email", "test@example.com"]);
+        write(&repo, "a.txt", "base\n");
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "base"]);
+
+        // Prime the pool so the next open_repo takes the cache-hit validation path.
+        let first = open_repo(&repo, "test prime")
+            .expect("prime")
+            .expect("repo");
+        drop(first);
+        assert!(contains_worktree(&repo));
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let entered_hook = Arc::clone(&entered);
+        let release_hook = Arc::clone(&release);
+        let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_fired_clone = Arc::clone(&hook_fired);
+
+        *config_stamp_capture_hook()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move |_common, _git| {
+            if !hook_fired_clone.swap(true, Ordering::SeqCst) {
+                assert!(
+                    pool().try_lock().is_ok(),
+                    "pool mutex must not be held during ConfigStamp::capture"
+                );
+                entered_hook.wait();
+                release_hook.wait();
+            }
+        }));
+
+        let repo_thread = repo.clone();
+        let handle = std::thread::spawn(move || open_repo(&repo_thread, "test hit"));
+
+        // Wait until thread 1 is paused inside ConfigStamp::capture, then verify
+        // another thread can acquire the pool mutex without blocking.
+        entered.wait();
+        assert!(
+            pool().try_lock().is_ok(),
+            "pool mutex remained locked while another thread ran ConfigStamp::capture"
+        );
+        assert!(contains_worktree(&repo));
+        release.wait();
+
+        let second = handle.join().expect("join").expect("open_repo");
+        assert!(second.is_some());
+
+        // Clear the hook before testing invalidation.
+        *config_stamp_capture_hook()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+
+        // Mutating .git/config must invalidate the cached entry and pick up the new value.
+        let before_misses = pool_stats().misses;
+        git_in(&repo, &["config", "user.name", "After"]);
+        let cfg = config_snapshot(&repo).expect("cfg").expect("some");
+        assert_eq!(cfg.get("user.name").map(String::as_str), Some("After"));
+        assert!(
+            pool_stats().misses > before_misses,
+            "config edit should have invalidated the cached pool entry"
+        );
+
+        // Creating a reftable directory must evict the cached entry and return Ok(None).
+        let reftable_dir = repo.join(".git").join("reftable");
+        std::fs::create_dir_all(&reftable_dir).unwrap();
+        let after_reftable = open_repo(&repo, "test reftable").expect("reftable");
+        assert!(
+            after_reftable.is_none(),
+            "reftable repository must fall back to git_cli"
+        );
+        assert!(
+            !contains_worktree(&repo),
+            "reftable invalidation must evict the stale entry"
+        );
     }
 }

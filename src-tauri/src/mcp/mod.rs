@@ -2541,6 +2541,24 @@ tool_args! {
         allow_secrets: Option<bool> = Spec::flag(
             "Reserved flag; secret-scan overrides require explicit human confirmation in the Waylode desktop UI and are refused over MCP (default false)",
         ),
+        session_id: Option<String> = Spec::bytes(
+            "Optional Waylode session ID to record in refs/notes/gitpulse/sessions for deterministic commit provenance",
+            1,
+            256,
+        ),
+        actor_kind: Option<String> = Spec::bytes(
+            "Optional actor kind for session provenance (e.g. 'agent', 'human'; defaults to 'agent' when session_id is provided)",
+            1,
+            64,
+        ),
+        transcript_path: Option<String> = path_spec(
+            "Optional transcript file path associated with the committing session",
+        ),
+        summary: Option<String> = Spec::chars(
+            "Optional short summary of the session episode recorded on the commit note",
+            1,
+            512,
+        ),
     }
 }
 
@@ -2691,6 +2709,9 @@ tool_args! {
         include_annotations: Option<bool> = Spec::flag(
             "Fetch Check Run annotations via gh api for failing checks (default false)",
         ),
+        include_logs: Option<bool> = Spec::flag(
+            "Fetch cached Actions job logs and failed step summaries for failing checks (default false)",
+        ),
     }
 }
 
@@ -2761,6 +2782,14 @@ tool_args! {
         body: Option<String> = Spec::chars("Pull request description body", 0, 65536),
         base: String = path_spec("Target base branch on GitHub"),
         draft: Option<bool> = Spec::flag("Create as a draft pull request (default false)"),
+        override_preflight: Option<bool> = Spec::flag(
+            "Explicitly bypass fail-closed local preflight gate (default false)",
+        ),
+        override_reason: Option<String> = Spec::chars(
+            "Optional justification recorded when override_preflight is true",
+            0,
+            512,
+        ),
     }
 }
 
@@ -2798,6 +2827,11 @@ tool_args! {
         ),
         override_preflight: Option<bool> = Spec::flag(
             "Explicitly bypass fail-closed local preflight conflict/stale-head check (default false)",
+        ),
+        override_reason: Option<String> = Spec::chars(
+            "Optional justification recorded when override_preflight is true",
+            0,
+            512,
         ),
     }
 }
@@ -6698,7 +6732,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .map(|_| ())
                     .map_err(CommandError::plain)
             };
-            let selection = crate::engine::cow_clone::CacheSelection::default();
+            let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
             let (worktree_path, devmap, sparse_cone, cache_error, low_disk, hook_error) =
                 if let Some(ref sparse) = a.sparse_paths.filter(|p| !p.is_empty()) {
                     let created = match layout {
@@ -6769,12 +6803,19 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let mut command_exit_code = None;
             let mut command_error = None;
             if let Some(argv) = command_argv.as_deref() {
+                let cache_env_pairs = crate::terminal::resolve_shared_build_cache_env(
+                    std::path::Path::new(&worktree_path),
+                );
+                let cache_env_refs: Vec<(&str, &str)> = cache_env_pairs
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect();
                 match crate::engine::process::capture_command(
                     argv[0],
                     &argv[1..],
                     Some(std::path::Path::new(&worktree_path)),
                     std::time::Duration::from_secs(60),
-                    &[],
+                    &cache_env_refs,
                 ) {
                     Ok(output) => {
                         let mut combined = output.stdout_text();
@@ -6897,7 +6938,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     &a.repo_path,
                 ))
                 .map_err(CommandError::into_message)?;
-                let selection = crate::engine::cow_clone::CacheSelection::default();
+                let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
                 let created = crate::engine::worktree::add_worktree_with_devmap(
                     &a.repo_path,
                     target_str,
@@ -8157,12 +8198,35 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     }
                 }
             }
+            let mut logs = Vec::new();
+            if a.include_logs.unwrap_or(false) {
+                let coordinator = crate::github::PrCoordinator::for_repo(&a.repo_path);
+                for check in detail.checks.iter().filter(|c| c.bucket == "fail").take(10) {
+                    if let Some(check_run_id) = check.check_run_id {
+                        logs.push(coordinator.fetch_check_run_logs(
+                            &a.repo_path,
+                            check_run_id,
+                            &detail.head_oid,
+                        ));
+                    } else {
+                        logs.push(crate::github::CheckRunLogsReport::unavailable(
+                            0,
+                            &detail.head_oid,
+                            format!(
+                                "Check '{}' has no GitHub Actions job ID for log retrieval",
+                                check.name
+                            ),
+                        ));
+                    }
+                }
+            }
             Ok(json!({
                 "number": detail.number,
                 "head_oid": detail.head_oid,
                 "ci_status": detail.ci_status,
                 "checks": detail.checks,
-                "annotations": annotations
+                "annotations": annotations,
+                "logs": logs
             }))
         }
         "waylode_pr_preflight" => {
@@ -8230,6 +8294,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                         }
                         inputs
                     } else {
+                        // Discovery walks every local PR ref, so it keeps the
+                        // approved-repository admission rather than the inert
+                        // one single mode uses.
                         let repo = crate::engine::git_cli::validate_repo(&a.repo_path)
                             .map_err(CommandError::into_message)?;
                         let local_refs = crate::github::orchestrate::discover_local_pr_refs(&repo)
@@ -8281,13 +8348,28 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .ok_or_else(|| "No GitHub remote configured".to_string())?;
             let head = crate::engine::git_reader::GitReader::current_branch(&a.repo_path)
                 .map_err(CommandError::into_message)?;
+            let draft = a.draft.unwrap_or(false);
+            let override_preflight = a.override_preflight.unwrap_or(false);
+            let override_reason = a.override_reason.clone();
             let action = crate::github::PrAction::Create {
                 title: a.title,
                 body: a.body.unwrap_or_default(),
-                base: a.base,
-                draft: a.draft.unwrap_or(false),
+                base: a.base.clone(),
+                draft,
+                override_preflight,
+                override_reason: override_reason.clone(),
             };
             let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())
+                .map_err(CommandError::into_message)?;
+            let coordinator = crate::github::PrCoordinator::for_repo(&a.repo_path);
+            let (_preflight, gate) = coordinator
+                .enforce_create_gate(
+                    &a.repo_path,
+                    &a.base,
+                    draft,
+                    override_preflight,
+                    override_reason.as_deref(),
+                )
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
@@ -8296,7 +8378,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             Ok(json!({
                 "ok": true,
                 "output": output,
-                "policy": policy
+                "policy": policy,
+                "preflight_gate": gate
             }))
         }
         "waylode_pr_review" => {
@@ -8344,23 +8427,27 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 other => return Err(format!("unsupported merge method: {other}")),
             };
             let override_preflight = a.override_preflight.unwrap_or(false);
+            let override_reason = a.override_reason.clone();
             let action = crate::github::PrAction::Merge {
                 number: a.number,
                 method,
                 delete_branch: a.delete_branch.unwrap_or(false),
                 head_oid: a.head_oid.clone(),
                 override_preflight,
+                override_reason: override_reason.clone(),
             };
             let argv = crate::github::pr_action_argv(&remote, &action, None)
                 .map_err(CommandError::into_message)?;
-            if !override_preflight {
-                crate::github::pr_preflight::verify_merge_preflight(
+            let coordinator = crate::github::PrCoordinator::for_repo(&a.repo_path);
+            let (_preflight, gate) = coordinator
+                .enforce_merge_gate(
                     &a.repo_path,
                     a.number,
                     &a.head_oid,
+                    override_preflight,
+                    override_reason.as_deref(),
                 )
                 .map_err(CommandError::into_message)?;
-            }
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
             let output = crate::github::run_pr_action(&a.repo_path, &argv)
@@ -8369,7 +8456,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             Ok(json!({
                 "ok": true,
                 "output": output,
-                "policy": policy
+                "policy": policy,
+                "preflight_gate": gate
             }))
         }
         _ => Err(format!("Unknown tool: {requested}")),
@@ -9230,62 +9318,6 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
 }
 
 fn handle_merge_queue_plan(a: MergeQueuePlanArgs) -> Result<Value, String> {
-    let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
-        .map_err(CommandError::into_message)?;
-    let base_ref = match a
-        .target_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(name) => {
-            crate::engine::git_writer::validate_ref_name(name)
-                .map_err(CommandError::into_message)?;
-            Some(name.to_string())
-        }
-        None => crate::engine::git_reader::compute_default_base(&repo)
-            .checked()
-            .ok()
-            .and_then(|d| d.base.map(|(n, _)| n)),
-    };
-
-    let base_head_sha = base_ref
-        .as_deref()
-        .and_then(|b| {
-            crate::engine::git_cli::git_text(
-                &repo,
-                &["rev-parse", "--verify", &format!("{b}^{{commit}}")],
-            )
-            .ok()
-        })
-        .or_else(|| {
-            crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", "HEAD"]).ok()
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let db_path = crate::codeintel::devmap_db_path(&repo.to_string_lossy());
-    if !db_path.is_file() {
-        let report = devmap_query::MergeQueuePlanReport::degraded(
-            &a.targets,
-            base_head_sha,
-            "DevMap SQLite store is missing; run devmap index to enable semantic merge-queue planning",
-        );
-        return serde_json::to_value(report).map_err(|e| e.to_string());
-    }
-
-    let store = match devmap_store::Store::open_read_only(&db_path) {
-        Ok(store) => store,
-        Err(err) => {
-            let report = devmap_query::MergeQueuePlanReport::degraded(
-                &a.targets,
-                base_head_sha,
-                format!("DevMap store unavailable: {err}"),
-            );
-            return serde_json::to_value(report).map_err(|e| e.to_string());
-        }
-    };
-
     let external_conflicts = a
         .external_conflicts
         .unwrap_or_default()
@@ -9304,46 +9336,14 @@ fn handle_merge_queue_plan(a: MergeQueuePlanArgs) -> Result<Value, String> {
         })
         .collect();
 
-    let options = devmap_query::MergeQueuePlanOptions {
-        base_ref,
-        budget_ms: a.budget_ms.unwrap_or(2_000),
+    let report = crate::engine::land_queue::plan_merge_queue_report(
+        &a.repo_path,
+        a.target_branch.as_deref(),
+        &a.targets,
         external_conflicts,
-        ..devmap_query::MergeQueuePlanOptions::default()
-    };
-
-    let mut report = match devmap_query::plan_merge_queue(&repo, &store, &a.targets, &options) {
-        Ok(report) => report,
-        Err(err) => devmap_query::MergeQueuePlanReport::degraded(
-            &a.targets,
-            base_head_sha,
-            format!("merge-queue planning failed: {err}"),
-        ),
-    };
-    if report.experimental_semantic_conflict_status.as_deref() == Some("degraded_no_parse")
-        && options.external_conflicts.is_empty()
-    {
-        match crate::devmap::serve::plan_merge_queue_via_mcp(
-            &repo,
-            &a.targets,
-            options.base_ref.as_deref(),
-            options.limit,
-            options.max_targets,
-            std::time::Duration::from_millis(options.budget_ms),
-        ) {
-            Ok(remote_report) => {
-                report = remote_report;
-            }
-            Err(err) => {
-                let base_reason = report.degraded_reason.unwrap_or_else(|| {
-                    "semantic conflict detection requires tree-sitter parse support".to_string()
-                });
-                report.degraded_reason = Some(format!(
-                    "{base_reason}; devmap-serve MCP delegation failed ({})",
-                    err.into_message()
-                ));
-            }
-        }
-    }
+        a.budget_ms,
+    )
+    .map_err(CommandError::into_message)?;
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
@@ -9941,12 +9941,37 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
         );
     }
     let secret_policy = crate::engine::git_writer::SecretPolicy::Enforce;
+    let session_ctx = a
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(
+            |session_id| crate::engine::git_writer::CommitSessionContext {
+                session_id: session_id.to_string(),
+                actor_kind: a
+                    .actor_kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("agent")
+                    .to_string(),
+                transcript_path: a.transcript_path.clone(),
+                summary: a.summary.clone(),
+            },
+        );
 
     let output = if stage_all && !amend {
         crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
         crate::harness::guard_command(wt_str, &["git", "commit", "-m", &a.message])?;
-        crate::engine::GitWriter::quick_commit_with_policy(wt_str, &a.message, secret_policy, false)
-            .map_err(CommandError::into_message)?
+        crate::engine::GitWriter::quick_commit_with_session(
+            wt_str,
+            &a.message,
+            secret_policy,
+            false,
+            session_ctx.as_ref(),
+        )
+        .map_err(CommandError::into_message)?
     } else {
         if stage_all {
             crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
@@ -9968,12 +9993,13 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             commit_argv.push("--amend");
         }
         crate::harness::guard_command(wt_str, &commit_argv)?;
-        crate::engine::GitWriter::commit_with_policy(
+        crate::engine::GitWriter::commit_with_session(
             wt_str,
             &a.message,
             amend,
             secret_policy,
             false,
+            session_ctx.as_ref(),
         )
         .map_err(CommandError::into_message)?
     };
@@ -10536,20 +10562,66 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        let mut dispatched: std::collections::BTreeSet<String> = source
-            .lines()
-            .filter_map(|line| {
-                let t = line.trim();
-                let rest = t.strip_prefix('"')?;
-                let (name, tail) = rest.split_once('"')?;
-                if !tail.trim_start().starts_with("=>")
-                    || !(name.starts_with("waylode_") || name.starts_with("devmap_"))
+        // An arm behind `#[cfg(feature = ..)]` is an opt-in tool: the catalog
+        // never lists it, and `tools()` appends its own definition only when the
+        // feature is built and its runtime flag is set. It is checked against
+        // that definition below, not against the catalog.
+        let mut dispatched = std::collections::BTreeSet::new();
+        let mut feature_gated = std::collections::BTreeSet::new();
+        // Names that a feature-gated `fn ..() -> Value { tool("name", ..`
+        // definition declares, read from source so the pairing holds in every
+        // build, not only the one that compiles the feature in.
+        let mut gated_definitions = std::collections::BTreeSet::new();
+        let mut recent: [&str; 3] = ["", "", ""];
+        let mut previous = "";
+        for line in source.lines() {
+            let t = line.trim();
+            if recent[2] == "tool(" && recent[0].starts_with("#[cfg(feature =") {
+                if let Some(name) = t
+                    .strip_prefix('"')
+                    .and_then(|rest| rest.strip_suffix("\","))
                 {
-                    return None;
+                    gated_definitions.insert(name.to_string());
                 }
-                Some(name.to_string())
-            })
-            .collect();
+            }
+            let arm = t.strip_prefix('"').and_then(|rest| {
+                let (name, tail) = rest.split_once('"')?;
+                (tail.trim_start().starts_with("=>")
+                    && (name.starts_with("waylode_") || name.starts_with("devmap_")))
+                .then(|| name.to_string())
+            });
+            if let Some(name) = arm {
+                if previous.starts_with("#[cfg(feature =") {
+                    feature_gated.insert(name);
+                } else {
+                    dispatched.insert(name);
+                }
+            }
+            if !t.is_empty() {
+                previous = t;
+                recent = [recent[1], recent[2], t];
+            }
+        }
+        assert_eq!(
+            feature_gated, gated_definitions,
+            "every feature-gated dispatch arm needs a feature-gated tool definition of the same name, and the reverse"
+        );
+        #[allow(unused_mut)]
+        let mut opt_in_definitions = std::collections::BTreeSet::new();
+        #[cfg(feature = "research-watchdog")]
+        opt_in_definitions.insert(
+            watchdog_status_tool_definition()["name"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        if cfg!(feature = "research-watchdog") {
+            assert_eq!(feature_gated, opt_in_definitions);
+        }
+        assert!(
+            feature_gated.is_disjoint(&advertised),
+            "an opt-in tool is in the always-on catalog: {feature_gated:?}"
+        );
         // DevMap-parity tools share one prefix arm; count them as dispatched.
         if source.contains("name if name.starts_with(\"devmap_\")") {
             for name in devmap_parity::TOOL_NAMES {
@@ -20204,6 +20276,40 @@ mod deferral_retry_tests {
         assert_eq!(with_paths["diff"]["source"], "pr_paths", "{with_paths}");
         assert_eq!(with_paths["diff"]["file_count"], 1, "{with_paths}");
         assert_eq!(with_paths["deterministic_risk"], "low", "{with_paths}");
+    }
+
+    /// Single mode reads an unapproved inert repository; batch discovery walks
+    /// every local PR ref and still demands a person's approval. Once the
+    /// repository names a program, both modes refuse it.
+    #[test]
+    fn waylode_pr_triage_batch_discovery_requires_approval() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Not `git_in(.., ["init", ..])`, which approves the fixture: this one
+        // must stay unapproved, so only its inertness can admit it.
+        crate::test_support::git_in(dir.path(), &["--no-pager", "init", "-q", "-b", "main"]);
+        let repo_path = dir.path().to_str().unwrap();
+        let single = json!({ "repo_path": repo_path, "paths": ["src/main.rs"] });
+        let batch = json!({ "repo_path": repo_path, "batch": true });
+
+        let read = handle_tool_call("waylode_pr_triage", &single)
+            .expect("single mode reads an inert repository");
+        assert_eq!(read["mode"], "single", "{read}");
+        let refused = handle_tool_call("waylode_pr_triage", &batch)
+            .expect_err("batch discovery refuses an unapproved repository");
+        assert!(
+            refused.contains("REPOSITORY_TRUST_REQUIRED"),
+            "batch: {refused}"
+        );
+
+        crate::test_support::name_a_program(dir.path());
+        for (mode, args) in [("single", &single), ("batch", &batch)] {
+            let refused = handle_tool_call("waylode_pr_triage", args)
+                .expect_err("an unapproved repository that names a program is refused");
+            assert!(
+                refused.contains("REPOSITORY_TRUST_REQUIRED"),
+                "{mode}: {refused}"
+            );
+        }
     }
 }
 

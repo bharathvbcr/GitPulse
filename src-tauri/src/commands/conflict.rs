@@ -78,10 +78,8 @@ pub async fn cmd_launch_mergetool(
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         crate::engine::process::mark_user_action(&repo_path);
-        let policy = guard(
-            &repo_path,
-            &["git", "mergetool", "--no-prompt", "--", &file_path],
-        )?;
+        let argv = GitWriter::launch_mergetool_argv(&file_path);
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
         let output = GitWriter::launch_mergetool(&repo_path, &file_path)?;
         Ok(Guarded { policy, output })
     })
@@ -113,6 +111,365 @@ pub async fn cmd_bulk_resolve_conflicts(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoResolveFilePreview {
+    pub file_path: String,
+    pub revision: String,
+    pub resolved: bool,
+    pub tier: Option<crate::engine::conflict_resolver::ResolutionTier>,
+    pub reason: Option<String>,
+    pub resolved_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoResolveBatchFileInput {
+    pub file_path: String,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoResolveAllRequest {
+    pub apply: bool,
+    #[serde(default)]
+    pub expected_revisions: Vec<AutoResolveBatchFileInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoResolveFileOutcome {
+    pub file_path: String,
+    pub revision: String,
+    pub resolved: bool,
+    pub applied: bool,
+    pub staged: bool,
+    pub tier: Option<crate::engine::conflict_resolver::ResolutionTier>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoResolveAllOutcome {
+    pub apply: bool,
+    pub total_conflicted: usize,
+    pub resolved_count: usize,
+    pub applied_count: usize,
+    pub unresolved_count: usize,
+    pub stopped_on_error: Option<String>,
+    pub policy: Option<crate::harness::PolicyVerdict>,
+    pub files: Vec<AutoResolveFileOutcome>,
+}
+
+fn evaluate_auto_resolve_file(
+    repo_path: &str,
+    repo: &std::path::Path,
+    file_path: &str,
+) -> Result<(AutoResolveFilePreview, Option<String>), CommandError> {
+    let snap = conflict_session::snapshot(repo_path, file_path)?;
+    let (key, base_bytes, ours_bytes, theirs_bytes) =
+        conflict_session::extract_stage_blobs(repo_path, &snap)?;
+    let (res, reason) = crate::engine::conflict_resolver::resolve_conflict_file_with_reason(
+        repo,
+        &key,
+        base_bytes.as_deref(),
+        ours_bytes.as_deref(),
+        theirs_bytes.as_deref(),
+    );
+    if res.verdict.is_resolved_by_rule() {
+        if let Some(bytes) = res.verdict.resolved_bytes {
+            if let Ok(text) = String::from_utf8(bytes) {
+                return Ok((
+                    AutoResolveFilePreview {
+                        file_path: snap.file_path,
+                        revision: snap.revision,
+                        resolved: true,
+                        tier: res.tier,
+                        reason: None,
+                        resolved_text: Some(text.clone()),
+                    },
+                    Some(text),
+                ));
+            }
+        }
+    }
+    Ok((
+        AutoResolveFilePreview {
+            file_path: snap.file_path,
+            revision: snap.revision,
+            resolved: false,
+            tier: None,
+            reason: reason.or_else(|| {
+                Some("Deterministic auto-resolution could not safely merge this file".into())
+            }),
+            resolved_text: None,
+        },
+        None,
+    ))
+}
+
+/// Deterministically previews Tier 1 / Tier 2 auto-resolution for one conflicted
+/// file without modifying the working tree or index.
+#[tauri::command(async)]
+pub async fn cmd_auto_resolve_conflict(
+    repo_path: String,
+    file_path: String,
+) -> Result<AutoResolveFilePreview, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let (preview, _) = evaluate_auto_resolve_file(&repo_path, &repo, &file_path)?;
+        Ok(preview)
+    })
+    .await
+}
+
+/// Previews or applies deterministic Tier 1 / Tier 2 auto-resolution across all
+/// conflicted files in a repository.
+///
+/// When `request.apply` is `true`, validates every eligible file's revision
+/// token before writing and routes every file write and index stage through
+/// [`save_conflict_folded`] so harness policy verdicts and revision checks apply
+/// to every modified path.
+#[tauri::command(async)]
+pub async fn cmd_auto_resolve_all_conflicts(
+    repo_path: String,
+    request: AutoResolveAllRequest,
+) -> Result<AutoResolveAllOutcome, IpcError> {
+    off_thread(move || {
+        auto_resolve_all_conflicts_with_gate(
+            &repo_path,
+            &request,
+            |file, op| guard_file(&repo_path, file, op),
+            |argv| guard(&repo_path, argv),
+        )
+    })
+    .await
+}
+
+pub(super) fn auto_resolve_all_conflicts_with_gate(
+    repo_path: &str,
+    request: &AutoResolveAllRequest,
+    judge_file: impl Fn(&str, &str) -> Result<crate::harness::PolicyVerdict, String>,
+    judge_command: impl Fn(&[&str]) -> Result<crate::harness::PolicyVerdict, String>,
+) -> Result<AutoResolveAllOutcome, CommandError> {
+    use std::collections::HashMap;
+
+    let repo = crate::engine::git_cli::validate_repo(repo_path)?;
+    let conflicted_paths = conflict_session::list_conflicted_paths(repo_path)?;
+
+    let mut evaluated: Vec<(AutoResolveFilePreview, Option<String>)> =
+        Vec::with_capacity(conflicted_paths.len());
+    for path in &conflicted_paths {
+        evaluated.push(evaluate_auto_resolve_file(repo_path, &repo, path)?);
+    }
+
+    if !request.apply {
+        let mut resolved_count = 0usize;
+        let mut unresolved_count = 0usize;
+        let files = evaluated
+            .into_iter()
+            .map(|(preview, _)| {
+                if preview.resolved {
+                    resolved_count += 1;
+                } else {
+                    unresolved_count += 1;
+                }
+                AutoResolveFileOutcome {
+                    file_path: preview.file_path,
+                    revision: preview.revision,
+                    resolved: preview.resolved,
+                    applied: false,
+                    staged: false,
+                    tier: preview.tier,
+                    reason: preview.reason,
+                }
+            })
+            .collect();
+        return Ok(AutoResolveAllOutcome {
+            apply: false,
+            total_conflicted: conflicted_paths.len(),
+            resolved_count,
+            applied_count: 0,
+            unresolved_count,
+            stopped_on_error: None,
+            policy: None,
+            files,
+        });
+    }
+
+    // Apply mode: validate every eligible file's revision token before writing
+    // any file so stale previews fail closed cleanly.
+    let expected_by_path: HashMap<&str, &str> = request
+        .expected_revisions
+        .iter()
+        .map(|entry| (entry.file_path.as_str(), entry.revision.as_str()))
+        .collect();
+
+    let mut revision_mismatch: Option<String> = None;
+    for (preview, _) in &evaluated {
+        if !preview.resolved {
+            continue;
+        }
+        match expected_by_path.get(preview.file_path.as_str()) {
+            Some(expected) if *expected == preview.revision => {}
+            Some(_) => {
+                revision_mismatch = Some(format!(
+                    "Revision token changed for {} since preview; refresh before applying",
+                    preview.file_path
+                ));
+                break;
+            }
+            None => {
+                revision_mismatch = Some(format!(
+                    "Missing preview revision token for {}; preview all conflicts before applying",
+                    preview.file_path
+                ));
+                break;
+            }
+        }
+    }
+
+    if let Some(err_msg) = revision_mismatch {
+        let mut resolved_count = 0usize;
+        let mut unresolved_count = 0usize;
+        let files = evaluated
+            .into_iter()
+            .map(|(preview, _)| {
+                let reason = if preview.resolved {
+                    resolved_count += 1;
+                    match expected_by_path.get(preview.file_path.as_str()) {
+                        Some(expected) if *expected == preview.revision => None,
+                        Some(_) => Some("Revision changed since preview".into()),
+                        None => Some("Missing expected revision token".into()),
+                    }
+                } else {
+                    unresolved_count += 1;
+                    preview.reason
+                };
+                AutoResolveFileOutcome {
+                    file_path: preview.file_path,
+                    revision: preview.revision,
+                    resolved: preview.resolved,
+                    applied: false,
+                    staged: false,
+                    tier: preview.tier,
+                    reason,
+                }
+            })
+            .collect();
+        return Ok(AutoResolveAllOutcome {
+            apply: true,
+            total_conflicted: conflicted_paths.len(),
+            resolved_count,
+            applied_count: 0,
+            unresolved_count,
+            stopped_on_error: Some(err_msg),
+            policy: None,
+            files,
+        });
+    }
+
+    let fold = VerdictFold::default();
+    let mut resolved_count = 0usize;
+    let mut applied_count = 0usize;
+    let mut unresolved_count = 0usize;
+    let mut stopped_on_error: Option<String> = None;
+    let mut files = Vec::with_capacity(evaluated.len());
+
+    for (preview, merged_opt) in evaluated {
+        if !preview.resolved {
+            unresolved_count += 1;
+            files.push(AutoResolveFileOutcome {
+                file_path: preview.file_path,
+                revision: preview.revision,
+                resolved: false,
+                applied: false,
+                staged: false,
+                tier: None,
+                reason: preview.reason,
+            });
+            continue;
+        }
+        resolved_count += 1;
+        if stopped_on_error.is_some() {
+            files.push(AutoResolveFileOutcome {
+                file_path: preview.file_path,
+                revision: preview.revision,
+                resolved: true,
+                applied: false,
+                staged: false,
+                tier: preview.tier,
+                reason: Some("Skipped because an earlier file failed to apply".into()),
+            });
+            continue;
+        }
+        let Some(merged_text) = merged_opt else {
+            stopped_on_error = Some(format!(
+                "Missing synthesized text for {}",
+                preview.file_path
+            ));
+            files.push(AutoResolveFileOutcome {
+                file_path: preview.file_path,
+                revision: preview.revision,
+                resolved: true,
+                applied: false,
+                staged: false,
+                tier: preview.tier,
+                reason: Some("Missing synthesized text".into()),
+            });
+            continue;
+        };
+
+        let save_req = ConflictSaveRequest {
+            file_path: preview.file_path.clone(),
+            revision: preview.revision.clone(),
+            choice: conflict_session::ConflictFileChoice::Content(merged_text),
+        };
+        match save_conflict_folded(repo_path, &save_req, &judge_file, &judge_command) {
+            Ok(guarded) => {
+                fold.record(guarded.policy);
+                let staged = guarded.output.staged;
+                let written = guarded.output.written;
+                if staged {
+                    applied_count += 1;
+                } else {
+                    stopped_on_error =
+                        Some(format!("{}: {}", preview.file_path, guarded.output.message));
+                }
+                files.push(AutoResolveFileOutcome {
+                    file_path: preview.file_path,
+                    revision: preview.revision,
+                    resolved: true,
+                    applied: written,
+                    staged,
+                    tier: preview.tier,
+                    reason: (!staged).then_some(guarded.output.message),
+                });
+            }
+            Err(err) => {
+                let msg = err.into_message();
+                stopped_on_error = Some(format!("{}: {msg}", preview.file_path));
+                files.push(AutoResolveFileOutcome {
+                    file_path: preview.file_path,
+                    revision: preview.revision,
+                    resolved: true,
+                    applied: false,
+                    staged: false,
+                    tier: preview.tier,
+                    reason: Some(msg),
+                });
+            }
+        }
+    }
+
+    Ok(AutoResolveAllOutcome {
+        apply: true,
+        total_conflicted: conflicted_paths.len(),
+        resolved_count,
+        applied_count,
+        unresolved_count,
+        stopped_on_error,
+        policy: fold.finish(),
+        files,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ProposalResolutionChoiceInput {
     AcceptProposal,
     SessionChoice(crate::diff::conflict_session::ConflictFileChoice),
@@ -140,6 +497,24 @@ pub struct BuildProposalTreeInput {
     pub expected_proposal_commit_oid: Option<String>,
     pub target_tip_oid: Option<String>,
     pub resolutions: Vec<ProposalFileResolutionInput>,
+}
+
+/// Lists all valid parked ODB conflict proposals under `refs/gitpulse/proposals/`
+/// (or scoped to `branch`), sorted newest first without diagnostic inventory truncation.
+#[tauri::command(async)]
+pub async fn cmd_list_conflict_proposals(
+    repo_path: String,
+    branch: Option<String>,
+) -> Result<crate::engine::land_proposals::ProposalListReport, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let branch_filter = branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(name) = branch_filter {
+            validate_ref_name(name)?;
+        }
+        crate::engine::land_proposals::list_proposals_report(&repo, branch_filter)
+    })
+    .await
 }
 
 #[tauri::command(async)]

@@ -7,15 +7,22 @@ use super::*;
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
-pub async fn cmd_ai_status(base_url: Option<String>, model: Option<String>) -> crate::ai::AiStatus {
+pub async fn cmd_ai_status(
+    base_url: Option<String>,
+    model: Option<String>,
+    harness: Option<crate::harness::HarnessStatus>,
+    force_refresh: Option<bool>,
+) -> crate::ai::AiStatus {
     // Asking Manvi what it runs on spawns it, and endpoint discovery probes
     // local HTTP servers with real timeouts.
     off_thread(move || {
         let manvi = crate::harness::manvi_use::read();
-        Ok::<_, String>(crate::ai::status(
+        Ok::<_, String>(crate::ai::status_with_options(
             base_url.as_deref(),
             model.as_deref(),
             manvi,
+            harness,
+            force_refresh.unwrap_or(false),
         ))
         .map_err(CommandError::from)
     })

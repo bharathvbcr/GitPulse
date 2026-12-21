@@ -50,6 +50,7 @@ pub const CALM_ACTIVE_CADENCE_MS: u64 = 6_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SleepMode {
     Normal,
+    VisibleIdle,
     CalmActive,
     HibernatedIdle,
 }
@@ -63,7 +64,7 @@ impl SleepMode {
     ) -> Duration {
         match self {
             Self::Normal => normal,
-            Self::CalmActive => calm_active,
+            Self::VisibleIdle | Self::CalmActive => calm_active,
             Self::HibernatedIdle => hibernated_idle,
         }
     }
@@ -75,8 +76,14 @@ fn sleep_mode(
     awake_active: bool,
     governor_clear: bool,
 ) -> SleepMode {
-    if !hibernated_requested || awake_active || !governor_clear {
+    if awake_active || !governor_clear {
         SleepMode::Normal
+    } else if !hibernated_requested {
+        if active_work {
+            SleepMode::Normal
+        } else {
+            SleepMode::VisibleIdle
+        }
     } else if active_work {
         SleepMode::CalmActive
     } else {
@@ -91,7 +98,7 @@ fn wake_signal() -> &'static (Mutex<u64>, Condvar) {
     SIGNAL.get_or_init(|| (Mutex::new(0), Condvar::new()))
 }
 
-fn notify_wake() {
+pub(crate) fn notify_wake() {
     let (lock, cvar) = wake_signal();
     let mut gen = lock.lock().unwrap_or_else(PoisonError::into_inner);
     *gen = gen.wrapping_add(1);
@@ -930,7 +937,15 @@ fn run(shared: &Shared, options: &SamplerOptions) {
     let identity = own_identity();
     let cadence = options.cadence.max(Duration::from_millis(10));
     let hibernated_cadence = options.hibernated_cadence.max(cadence);
-    let calm_active_cadence = options.calm_active_cadence.max(cadence);
+    let default_cadence = Duration::from_millis(CADENCE_MS);
+    let default_calm = Duration::from_millis(CALM_ACTIVE_CADENCE_MS);
+    let calm_active_cadence =
+        if cadence < default_cadence && options.calm_active_cadence == default_calm {
+            let ratio = u32::try_from((CALM_ACTIVE_CADENCE_MS / CADENCE_MS).max(1)).unwrap_or(3);
+            cadence.saturating_mul(ratio)
+        } else {
+            options.calm_active_cadence.max(cadence)
+        };
     let mut origin = Instant::now();
     let cpu_origin = super::probe::thread_cpu_ns();
     let mut slot: u64 = 0;
@@ -957,6 +972,10 @@ fn run(shared: &Shared, options: &SamplerOptions) {
 
     while !shared.stop.load(Ordering::Acquire) {
         let began = Instant::now();
+        let wake_gen = *wake_signal()
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut tick_problems = problems.clone();
         let enabled = (options.enabled)();
         let awake_active = (options.awake_active)();
@@ -1254,7 +1273,8 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             let (lock, cvar) = wake_signal();
             let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
             while !shared.stop.load(Ordering::Acquire)
-                && (options.hibernated)()
+                && *guard == wake_gen
+                && (post_mode == SleepMode::VisibleIdle || (options.hibernated)())
                 && !(options.awake_active)()
             {
                 let now = Instant::now();
@@ -2581,15 +2601,19 @@ mod tests {
             );
         };
 
-        wait_for("initial activity and ticks", &|| {
-            live.load(Ordering::SeqCst) == 1 && sampler.status().is_some_and(|s| s.tick.ticks >= 2)
+        wait_for("initial activity and visible-idle ticks", &|| {
+            live.load(Ordering::SeqCst) == 1
+                && sampler
+                    .status()
+                    .and_then(|s| s.snapshot)
+                    .is_some_and(|s| s.cadence_ms == calm_active_cadence_ms)
         });
         assert_eq!(
             sampler
                 .status()
                 .and_then(|s| s.snapshot)
                 .map(|s| s.cadence_ms),
-            Some(250)
+            Some(calm_active_cadence_ms)
         );
         let missed_before_hibernate = sampler.status().unwrap().tick.missed;
 
@@ -2622,7 +2646,7 @@ mod tests {
             live.load(Ordering::SeqCst) == 1
                 && sampler
                     .status()
-                    .is_some_and(|s| s.tick.ticks >= ticks_while_hibernated + 2)
+                    .is_some_and(|s| s.tick.ticks > ticks_while_hibernated)
         });
         assert!(
             wake_start.elapsed() < wake_limit,
@@ -2900,5 +2924,96 @@ mod tests {
         );
         sampler.stop();
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn visible_idle_uses_calm_cadence_fresh_and_wakes_immediately_on_active_work() {
+        assert_eq!(
+            sleep_mode(false, false, false, true),
+            SleepMode::VisibleIdle
+        );
+        assert_eq!(
+            SleepMode::VisibleIdle.cadence(
+                Duration::from_millis(CADENCE_MS),
+                Duration::from_millis(CALM_ACTIVE_CADENCE_MS),
+                Duration::from_millis(HIBERNATED_CADENCE_MS),
+            ),
+            Duration::from_millis(CALM_ACTIVE_CADENCE_MS)
+        );
+        const {
+            assert!(CALM_ACTIVE_CADENCE_MS == 6_000);
+            assert!(CALM_ACTIVE_CADENCE_MS < super::super::FRESH_MS);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let active_work = Arc::new(AtomicBool::new(false));
+        let mut options = SamplerOptions::new(dir.path().to_path_buf());
+        options.cadence = Duration::from_millis(CADENCE_MS);
+        options.calm_active_cadence = Duration::from_millis(CALM_ACTIVE_CADENCE_MS);
+        options.hibernated_cadence = Duration::from_millis(HIBERNATED_CADENCE_MS);
+        options.hibernated = Box::new(|| false);
+        options.awake_active = Box::new(|| false);
+        let active_read = active_work.clone();
+        options.active_work = Box::new(move |_| active_read.load(Ordering::Acquire));
+        options.thresholds = Box::new(|| {
+            use super::super::thresholds::{InputMode, Thresholds};
+            let mut t = Thresholds::default();
+            t.swap.mode = InputMode::Off;
+            t.compressor_segments.mode = InputMode::Off;
+            t.load.mode = InputMode::Off;
+            t.thermal.mode = InputMode::Off;
+            t.battery.mode = InputMode::Off;
+            t.disk.mode = InputMode::Off;
+            t.disk_guard.fill.mode = InputMode::Off;
+            t.disk_guard.coverage.mode = InputMode::Off;
+            t
+        });
+        options.sensor_factory = Some(Box::new(|_| {
+            Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                pressure: Reading::Value(Level::Normal),
+                ..HostSample::default()
+            }]))
+        }));
+
+        let sampler = start(options).unwrap();
+        let reached_visible_idle = crate::test_support::wait_until(Duration::from_secs(10), || {
+            sampler.status().is_some_and(|s| {
+                s.sensor.state == SensorState::Fresh
+                    && s.snapshot
+                        .as_ref()
+                        .is_some_and(|sn| sn.cadence_ms == CALM_ACTIVE_CADENCE_MS as u32)
+            })
+        });
+        assert!(
+            reached_visible_idle,
+            "visible 0-agent sampler must relax to 6000 ms while remaining SensorState::Fresh: {:?}",
+            sampler
+                .status()
+                .map(|s| (s.sensor.state, s.snapshot.map(|sn| sn.cadence_ms)))
+        );
+
+        // Starting active work and firing notify_wake() must break out of the
+        // 6000 ms VisibleIdle sleep immediately and restore 2000 ms cadence.
+        let wake_start = Instant::now();
+        active_work.store(true, Ordering::Release);
+        notify_wake();
+        let woke_fast = crate::test_support::wait_until(Duration::from_secs(3), || {
+            sampler
+                .status()
+                .and_then(|s| s.snapshot)
+                .is_some_and(|sn| sn.cadence_ms == CADENCE_MS as u32)
+        });
+        assert!(
+            woke_fast,
+            "notify_wake() with active work must immediately restore 2000 ms cadence"
+        );
+        assert!(
+            wake_start.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(3)),
+            "wake took {:?}, expected immediate wake well below 6000 ms",
+            wake_start.elapsed()
+        );
+
+        sampler.stop();
     }
 }

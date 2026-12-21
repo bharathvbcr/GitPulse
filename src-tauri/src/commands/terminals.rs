@@ -93,13 +93,16 @@ pub async fn cmd_terminal_spawn(
             }
             return Err(error);
         }
-        if let Some(provider) = program.as_deref() {
-            let _ = crate::workbench::terminal_command::apply_provider_collision_gate(
+        let env = if let Some(provider) = program.as_deref() {
+            let collision_env = crate::workbench::terminal_command::apply_provider_collision_gate(
                 provider.trim(),
                 &checkout_for_resume,
                 collision_hook.binary(),
             );
-        }
+            crate::workbench::terminal_command::merge_env_overrides(env, collision_env)
+        } else {
+            env
+        };
         let is_fork = resume.as_ref().is_some_and(|r| r.fork);
         let args = match crate::workbench::terminal_command::interactive_args(
             program.as_deref(),

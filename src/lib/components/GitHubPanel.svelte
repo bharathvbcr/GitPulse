@@ -67,6 +67,8 @@
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
+    PrOrderEntry,
+    PrOrderReport,
   } from "../github/types";
   import {
     canCancelRun,
@@ -317,6 +319,67 @@
       : filteredPrs,
   );
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
+
+  // Shared backend-cached cross-PR merge order & conflict report.
+  let prOrder = $state<PrOrderReport | null>(null);
+  let prOrderLoading = $state(false);
+  let prOrderError = $state<string | null>(null);
+  let prOrderGuard: AsyncGuard | null = null;
+  let lastPrOrderSig = "";
+
+  const orderByPr = $derived(
+    new Map<number, PrOrderEntry>((prOrder?.order ?? []).map((entry) => [entry.number, entry])),
+  );
+
+  async function loadPrOrder(): Promise<PrOrderReport | null> {
+    const repoPath = $repoStore.currentPath;
+    if (!repoPath || !ctx || ctx.pull_requests.length === 0) {
+      prOrder = null;
+      prOrderError = null;
+      return null;
+    }
+    prOrderGuard?.cancel();
+    const guard = createAsyncGuard();
+    prOrderGuard = guard;
+    prOrderLoading = true;
+    prOrderError = null;
+    try {
+      const next = await invoke<PrOrderReport>("cmd_github_pr_order", {
+        repoPath,
+        prNumbers: null,
+      });
+      if (guard.isLive()) {
+        prOrder = next;
+        return next;
+      }
+      return null;
+    } catch (err) {
+      if (guard.isLive()) {
+        prOrderError = err instanceof Error ? err.message : String(err);
+      }
+      return null;
+    } finally {
+      if (guard.isLive()) prOrderLoading = false;
+    }
+  }
+
+  $effect(() => {
+    const repoPath = $repoStore.currentPath;
+    const prs = ctx?.pull_requests ?? [];
+    if (!repoPath || prs.length === 0) {
+      lastPrOrderSig = "";
+      prOrder = null;
+      prOrderError = null;
+      return;
+    }
+    const sig = `${repoPath}|${prs.map((p) => `${p.number}:${p.updated_at}`).join(",")}`;
+    if (sig === lastPrOrderSig) return;
+    lastPrOrderSig = sig;
+    void loadPrOrder();
+    return () => {
+      prOrderGuard?.cancel();
+    };
+  });
   /**
    * The canonical run list for everything on screen.
    *
@@ -1365,6 +1428,7 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
+                  {@const orderEntry = orderByPr.get(pr.number) ?? null}
                   {@const rowTriage = cachedTriageFor($repoStore.currentPath, pr)}
                   {@const rowRisk = rowTriage?.deterministic_risk ?? "unknown"}
                   <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
@@ -1392,6 +1456,39 @@
                           </span>
                         {/if}
                         <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
+                        {#if orderEntry}
+                          <span
+                            class="gp-chip"
+                            data-tone={orderEntry.conflicts_with.length > 0 || orderEntry.in_cycle ? "warn" : "neutral"}
+                            data-testid="pr-order-rank"
+                            title="Recommended merge queue position #{orderEntry.rank} of {prOrder?.order.length ?? 0}"
+                          >
+                            queue #{orderEntry.rank}
+                          </span>
+                          {#if orderEntry.depends_on.length > 0}
+                            <span
+                              class="gp-chip"
+                              data-tone="warn"
+                              data-testid="pr-order-deps"
+                              title="Depends on upstream PR(s) {orderEntry.depends_on.map((n) => `#${n}`).join(', ')}"
+                            >
+                              after {orderEntry.depends_on.map((n) => `#${n}`).join(", ")}
+                            </span>
+                          {/if}
+                          {#if orderEntry.conflicts_with.length > 0}
+                            <span
+                              class="gp-chip"
+                              data-tone="danger"
+                              data-testid="pr-order-conflicts"
+                              title="File-level conflict with PR(s) {orderEntry.conflicts_with.map((n) => `#${n}`).join(', ')}"
+                            >
+                              conflicts {orderEntry.conflicts_with.map((n) => `#${n}`).join(", ")}
+                            </span>
+                          {/if}
+                          {#if orderEntry.in_cycle}
+                            <span class="gp-chip" data-tone="danger" data-testid="pr-order-cycle">cycle</span>
+                          {/if}
+                        {/if}
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
                         {/if}
@@ -1459,6 +1556,10 @@
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
                       locked={prActionsLocked}
+                      sharedPrOrder={prOrder}
+                      sharedPrOrderLoading={prOrderLoading}
+                      sharedPrOrderError={prOrderError}
+                      onRefreshPrOrder={loadPrOrder}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
                       onWorktreeOpened={(message) => openedInWorktree(message)}

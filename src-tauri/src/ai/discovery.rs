@@ -13,7 +13,10 @@
 //! dropped, because "nothing found" and "something is there and it is not a
 //! model server" send an operator to two different places.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -177,12 +180,92 @@ fn list_models_at(endpoint: &Endpoint) -> DiscoveredEndpoint {
     }
 }
 
-/// Sweeps the candidate ports, plus any endpoint the caller names.
+/// How long a cached localhost port sweep remains fresh for back-to-back
+/// status checks. Explicit user refresh/reconnect bypasses this cache.
+const SWEEP_CACHE_TTL: Duration = Duration::from_secs(15);
+
+/// Upper bound on distinct `explicit_base_url` sweep cache entries.
+const SWEEP_CACHE_MAX_ENTRIES: usize = 16;
+
+type SweepCacheMap = HashMap<Option<String>, (Instant, Vec<DiscoveredEndpoint>)>;
+
+static SWEEP_CACHE: LazyLock<Mutex<SweepCacheMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static LIVE_SWEEP_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Total number of live (uncached) `discovery::sweep()` runs in this process.
+pub fn live_sweep_count() -> u64 {
+    LIVE_SWEEP_COUNT.load(Ordering::Relaxed)
+}
+
+/// Clears the in-process `discovery::sweep()` cache.
+pub fn clear_sweep_cache() {
+    if let Ok(mut cache) = SWEEP_CACHE.lock() {
+        cache.clear();
+    }
+}
+
+fn sweep_cache_key(explicit: Option<&str>) -> Option<String> {
+    explicit
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+}
+
+/// Sweeps the candidate ports, plus any endpoint the caller names, reusing a
+/// short-TTL in-process cache keyed by `explicit` so back-to-back status checks
+/// do not repeatedly spawn 5-6 probe threads.
 ///
 /// Every candidate is reported, reachable or not; a caller that only wants the
 /// live ones filters on `reachable`, and one that wants to explain an empty
 /// result has the reasons.
 pub fn sweep(explicit: Option<&str>) -> Vec<DiscoveredEndpoint> {
+    sweep_with_options(explicit, false)
+}
+
+/// Sweeps the candidate ports unconditionally, bypassing any cached entry and
+/// refreshing the cache with the new result. Used by explicit user refresh and
+/// reconnect actions.
+pub fn sweep_fresh(explicit: Option<&str>) -> Vec<DiscoveredEndpoint> {
+    sweep_with_options(explicit, true)
+}
+
+fn sweep_with_options(explicit: Option<&str>, force_refresh: bool) -> Vec<DiscoveredEndpoint> {
+    let key = sweep_cache_key(explicit);
+    let now = Instant::now();
+
+    if !force_refresh {
+        if let Ok(cache) = SWEEP_CACHE.lock() {
+            if let Some((cached_at, endpoints)) = cache.get(&key) {
+                if now.saturating_duration_since(*cached_at) < SWEEP_CACHE_TTL {
+                    return endpoints.clone();
+                }
+            }
+        }
+    }
+
+    let endpoints = run_live_sweep(key.as_deref());
+
+    if let Ok(mut cache) = SWEEP_CACHE.lock() {
+        let recorded_at = Instant::now();
+        cache.retain(|_, (ts, _)| recorded_at.saturating_duration_since(*ts) < SWEEP_CACHE_TTL);
+        if cache.len() >= SWEEP_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(key, (recorded_at, endpoints.clone()));
+    }
+
+    endpoints
+}
+
+fn run_live_sweep(explicit: Option<&str>) -> Vec<DiscoveredEndpoint> {
+    LIVE_SWEEP_COUNT.fetch_add(1, Ordering::Relaxed);
     let mut candidates: Vec<String> = Vec::new();
     if let Some(url) = explicit {
         if !url.trim().is_empty() {
@@ -307,5 +390,29 @@ mod tests {
             "{}",
             result.detail
         );
+    }
+
+    #[test]
+    fn sweep_caches_within_ttl_and_bypasses_on_fresh_refresh() {
+        let _serial = crate::test_support::env::env_serial();
+        clear_sweep_cache();
+        let before = live_sweep_count();
+
+        let first = sweep(Some("http://127.0.0.1:1/v1"));
+        let second = sweep(Some("http://127.0.0.1:1/v1"));
+        assert_eq!(
+            live_sweep_count() - before,
+            1,
+            "back-to-back sweep with identical explicit_base_url must hit the short-TTL cache"
+        );
+        assert_eq!(first.len(), second.len());
+
+        let _fresh = sweep_fresh(Some("http://127.0.0.1:1/v1"));
+        assert_eq!(
+            live_sweep_count() - before,
+            2,
+            "sweep_fresh must bypass the cache for explicit refresh/reconnect"
+        );
+        clear_sweep_cache();
     }
 }

@@ -2038,24 +2038,34 @@ fn a_version_1_all_off_preview_does_not_approve_the_new_default_on_set() {
     assert!(defaults.any());
     let used = defaults.effective(saved.previewed_scopes, saved.previewed_at, now);
     assert!(
-        !used.any(),
-        "an old all-off preview approved a scope it never showed: {used:?}"
+        used.worktree_caches
+            && !used.agent_scratch_builds
+            && !used.prune_worktrees
+            && !used.per_tree_vetoes,
+        "only safe repository-scoped worktree_caches may run without a matching preview: {used:?}"
     );
     // And a version 1 file that omitted `previewed_scopes` entirely is the same.
     write_version_1_state(&cleaner, None, None, 0);
     let saved = cleaner.read().unwrap();
     assert_eq!(saved.config.scopes, super::ReclaimScopes::default());
-    assert!(!defaults.effective(saved.previewed_scopes, 0, now).any());
+    let used_none = defaults.effective(saved.previewed_scopes, 0, now);
+    assert!(
+        used_none.worktree_caches && !used_none.agent_scratch_builds && !used_none.prune_worktrees
+    );
     // Rewritten, the state is version 2, the scopes sit at the defaults (so
-    // are omitted) and there is still no approval.
+    // are omitted) and out-of-repo scopes still lack approval.
     cleaner.update(|_| Ok(())).unwrap();
     let again = cleaner.read().unwrap();
     assert_eq!(again.config.scopes, super::ReclaimScopes::default());
-    assert!(!again
+    let used_again = again
         .config
         .scopes
-        .effective(again.previewed_scopes, 0, now)
-        .any());
+        .effective(again.previewed_scopes, 0, now);
+    assert!(
+        used_again.worktree_caches
+            && !used_again.agent_scratch_builds
+            && !used_again.prune_worktrees
+    );
     let file: serde_json::Value =
         serde_json::from_slice(&fs::read(cleaner.dir.join("state.json")).unwrap()).unwrap();
     assert_eq!(file["config"]["version"], u64::from(VERSION));
@@ -2086,7 +2096,10 @@ fn a_version_1_preview_that_omitted_the_agent_scope_needs_a_fresh_inspect() {
         .config
         .scopes
         .effective(saved.previewed_scopes, 0, super::current_time());
-    assert!(!used.any(), "an unseen scope was approved: {used:?}");
+    assert!(
+        used.worktree_caches && !used.agent_scratch_builds && !used.prune_worktrees,
+        "an unseen agent_scratch_builds scope must remain unapproved while safe worktree_caches stays active: {used:?}"
+    );
 }
 
 /// A version 1 file that wrote every scope field explicitly keeps its approval.
@@ -2203,15 +2216,15 @@ fn a_new_install_has_default_on_scopes_and_no_preview() {
     assert!(!state.scopes_previewed);
     let saved = cleaner.read().unwrap();
     assert_eq!(saved.previewed_scopes, None);
-    assert!(!state
-        .config
-        .scopes
-        .effective(
-            saved.previewed_scopes,
-            saved.previewed_at,
-            super::current_time()
-        )
-        .any());
+    let eff = state.config.scopes.effective(
+        saved.previewed_scopes,
+        saved.previewed_at,
+        super::current_time(),
+    );
+    assert!(
+        eff.worktree_caches && !eff.agent_scratch_builds && !eff.prune_worktrees && !eff.per_tree_vetoes,
+        "new install enables safe worktree_caches without preview while gating other scopes: {eff:?}"
+    );
 }
 
 #[cfg(unix)]
@@ -2346,6 +2359,8 @@ fn a_worktree_cache_is_reclaimed_only_after_its_scope_was_previewed() {
     };
     let mut c = config(&cleaner, &root);
     c.scopes = scopes;
+    // Explicit manual-only opt-out gates worktree_caches on preview too.
+    c.auto_worktree_caches = false;
     // Logical 4 MiB, cloned: it fits a 1 MiB budget only by private bytes.
     c.max_run_bytes = if cfg!(target_os = "macos") {
         1024 * 1024
@@ -2949,18 +2964,107 @@ fn the_agent_scratch_scope_ships_on_and_a_run_uses_it_only_when_previewed() {
         ..defaults
     };
     let now = 1_000_000_000;
-    // No preview, or a preview of a different set: nothing is used.
-    assert!(!defaults.effective(None, now, now).any());
-    assert!(!defaults.effective(Some(off), now, now).any());
-    assert!(!defaults
-        .effective(Some(super::ReclaimScopes::none()), now, now)
-        .any());
+    // No preview, or a preview of a different set: safe repository-scoped
+    // worktree_caches stays on by default while agent_scratch_builds,
+    // prune_worktrees, and per_tree_vetoes stay off.
+    for preview in [None, Some(off), Some(super::ReclaimScopes::none())] {
+        let eff = defaults.effective(preview, now, now);
+        assert!(eff.worktree_caches);
+        assert!(!eff.agent_scratch_builds);
+        assert!(!eff.prune_worktrees);
+        assert!(!eff.per_tree_vetoes);
+    }
     // The exact set, previewed just now, is used; with the agent preview
     // lapsed, only the agent scope drops out.
     let used = defaults.effective(Some(defaults), now, now);
     assert!(used.worktree_caches && used.agent_scratch_builds);
     let lapsed = defaults.effective(Some(defaults), 0, now);
     assert!(lapsed.worktree_caches && !lapsed.agent_scratch_builds);
+}
+
+#[test]
+fn default_cleaner_config_and_effective_scopes_allow_worktree_caches_without_preview() {
+    let (_temp, cleaner, root) = fixture();
+    let now = 1_800_000_000u64;
+    let managed = CleanerConfig::for_managed_roots(vec![root.to_string_lossy().into_owned()], now);
+    assert!(managed.enabled);
+    assert!(managed.auto_worktree_caches);
+    assert!(managed.scopes.worktree_caches);
+    assert!(!managed.scopes.prune_worktrees);
+    assert!(managed.validate().is_ok());
+
+    let eff = managed.effective_scopes(None, 0, now);
+    assert!(
+        eff.worktree_caches,
+        "idle worktree_caches must run without desktop preview"
+    );
+    assert!(
+        !eff.prune_worktrees,
+        "prune_worktrees must stay off by default"
+    );
+    assert!(
+        !eff.agent_scratch_builds,
+        "agent_scratch_builds must still require a preview"
+    );
+
+    // Explicit opt-out disables automatic unpreviewed worktree_caches reclamation.
+    let mut manual_only = managed.clone();
+    manual_only.auto_worktree_caches = false;
+    let eff_manual = manual_only.effective_scopes(None, 0, now);
+    assert!(
+        !eff_manual.worktree_caches,
+        "manual-only opt-out must block unpreviewed worktree_caches"
+    );
+    let eff_previewed = manual_only.effective_scopes(Some(manual_only.scopes), now, now);
+    assert!(
+        eff_previewed.worktree_caches,
+        "manual-only still allows explicitly previewed runs"
+    );
+
+    // Cleaner::ensure_managed_root and set_auto_worktree_caches persist cleanly.
+    let state = cleaner.ensure_managed_root(&root, now).unwrap();
+    assert!(state.config.enabled);
+    assert!(state.config.auto_worktree_caches);
+    assert_eq!(state.config.roots.len(), 1);
+    let opted_out = cleaner.set_auto_worktree_caches(false).unwrap();
+    assert!(!opted_out.config.auto_worktree_caches);
+    let json = serde_json::to_value(&opted_out.config).unwrap();
+    assert_eq!(json["auto_worktree_caches"], serde_json::Value::Bool(false));
+    let opted_in = cleaner.set_auto_worktree_caches(true).unwrap();
+    assert!(opted_in.config.auto_worktree_caches);
+    let json_default = serde_json::to_value(&opted_in.config).unwrap();
+    assert!(json_default.get("auto_worktree_caches").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn idle_worktree_caches_are_reclaimed_without_desktop_preview_on_managed_roots() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("state"),
+    );
+    service.activity_override = Some(|_| Ok(()));
+    let cleaner = Arc::new(service);
+    let (_repo, wt) = worktree_with_cargo_target(&root);
+
+    let mut c = config(&cleaner, &root);
+    c.scopes = super::ReclaimScopes::default();
+    c.max_run_bytes = 64 * 1024 * 1024;
+    let saved = cleaner.save(c).unwrap().config;
+    assert!(!cleaner.state().unwrap().scopes_previewed);
+
+    let run = run_now(&cleaner, &saved, "default-auto-run");
+    assert!(
+        !wt.join("target").exists(),
+        "idle worktree target/ must be reclaimed without desktop preview: {run:?}"
+    );
+    assert!(
+        wt.join("Cargo.toml").is_file(),
+        "worktree itself must remain intact"
+    );
 }
 
 /// What an older build (one whose state reader refuses unknown fields) reads.

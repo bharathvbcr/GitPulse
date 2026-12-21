@@ -4220,6 +4220,18 @@ fn spawn_child_internal(
         Duration::from_millis(500),
     )?;
 
+    let child_env = if launcher != "shell" {
+        let collision_hook = crate::workbench::claude_hook::for_collision_guard(&launcher);
+        let collision_env = crate::workbench::terminal_command::apply_provider_collision_gate(
+            &launcher,
+            &target_wt_root,
+            collision_hook.binary(),
+        );
+        crate::workbench::terminal_command::merge_env_overrides(None, collision_env)
+    } else {
+        None
+    };
+
     let spawned = spawn_at_with_isolation(
         state,
         Place::Repo {
@@ -4230,7 +4242,7 @@ fn spawn_child_internal(
         pty_cols,
         program,
         args,
-        None,
+        child_env,
         discard_sink(),
         events,
         None,
