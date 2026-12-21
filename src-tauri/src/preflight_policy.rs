@@ -111,8 +111,8 @@ pub struct PreflightOverrideAuditRecord {
 /// Per-repository preflight gate policy governing agent launches.
 ///
 /// Defaults are strictly fail-closed on conflicts, degraded radar scans,
-/// unscoped isolated worktree launches, and evaluation errors. Conflict blocks
-/// remain mandatory even if a workspace customizes degraded-scan handling.
+/// unscoped isolated worktree launches, and evaluation errors. A repository's
+/// policy file can only keep or tighten them ([`load_launch_gate_policy`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LaunchGatePolicy {
     /// Mandatory: block launches on Layer 1/2/3 conflict hits.
@@ -132,6 +132,20 @@ pub struct LaunchGatePolicy {
     pub block_on_errors: bool,
 }
 
+impl LaunchGatePolicy {
+    /// `self` made at least as strict as `other`, field by field: a `true`
+    /// (blocking) on either side wins.
+    pub fn tightened_by(&self, other: &Self) -> Self {
+        Self {
+            block_on_conflicts: self.block_on_conflicts || other.block_on_conflicts,
+            block_on_degraded: self.block_on_degraded || other.block_on_degraded,
+            block_on_unscoped_isolated: self.block_on_unscoped_isolated
+                || other.block_on_unscoped_isolated,
+            block_on_errors: self.block_on_errors || other.block_on_errors,
+        }
+    }
+}
+
 impl Default for LaunchGatePolicy {
     fn default() -> Self {
         Self {
@@ -145,7 +159,13 @@ impl Default for LaunchGatePolicy {
 
 /// Loads optional per-repo [`LaunchGatePolicy`] from `.gitpulse/preflight-policy.json`
 /// or `.waylode/preflight-policy.json`. Falls back to fail-closed defaults when
-/// absent, oversized, or unparseable, and always keeps `block_on_conflicts = true`.
+/// absent, oversized, or unparseable.
+///
+/// The file lives in the checkout, where the agents this gate judges can write
+/// it, so it may only tighten: each field is the stricter of the file's value
+/// and the default ([`LaunchGatePolicy::tightened_by`]). No repository can make
+/// a conflict, a degraded scan, an unscoped isolated launch or an evaluation
+/// error advisory; only an explicit, audited override admits those.
 pub fn load_launch_gate_policy(repo: &Path) -> LaunchGatePolicy {
     for rel in [
         ".gitpulse/preflight-policy.json",
@@ -159,10 +179,8 @@ pub fn load_launch_gate_policy(repo: &Path) -> LaunchGatePolicy {
             continue;
         }
         if let Ok(bytes) = fs::read(&path) {
-            if let Ok(mut policy) = serde_json::from_slice::<LaunchGatePolicy>(&bytes) {
-                // Conflict blocks are mandatory across all workspaces.
-                policy.block_on_conflicts = true;
-                return policy;
+            if let Ok(policy) = serde_json::from_slice::<LaunchGatePolicy>(&bytes) {
+                return LaunchGatePolicy::default().tightened_by(&policy);
             }
         }
     }
@@ -294,6 +312,11 @@ pub struct LaunchGateRefusal {
     pub inferred_scope: InferredLaunchScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<LaunchPreflightVerdict>,
+    /// The evaluation failure behind a `preflight_error` refusal, kept whole
+    /// so a caller can still answer with the kind its producer gave it (a
+    /// repository that is not trusted stays `RepositoryTrustRequired`).
+    #[serde(skip)]
+    pub error: Option<CommandError>,
 }
 
 /// Evaluates a launch preflight result against [`LaunchGatePolicy`] without
@@ -305,13 +328,13 @@ pub fn evaluate_launch_gate_policy(
     policy: &LaunchGatePolicy,
     override_conflicts: bool,
     override_reason: Option<&str>,
-) -> Result<LaunchGateOutcome, LaunchGateRefusal> {
+) -> Result<LaunchGateOutcome, Box<LaunchGateRefusal>> {
     let clean_reason = sanitize_override_reason(override_reason);
     let override_hint = "Resolve the preflight issue or pass override_conflicts=true / force=true.";
 
     match verdict_result {
         Err(err) => {
-            let err_msg = err.into_message();
+            let err_msg = err.message().to_owned();
             let mut blockers = Vec::new();
             let mut warnings = Vec::new();
             let msg = format!("Launch preflight evaluation failed: {err_msg}");
@@ -338,7 +361,7 @@ pub fn evaluate_launch_gate_policy(
                     verdict: None,
                 })
             } else {
-                Err(LaunchGateRefusal {
+                Err(Box::new(LaunchGateRefusal {
                     code: outcome
                         .code
                         .clone()
@@ -347,7 +370,8 @@ pub fn evaluate_launch_gate_policy(
                     policy: outcome,
                     inferred_scope,
                     verdict: None,
-                })
+                    error: Some(err),
+                }))
             }
         }
         Ok(mut verdict) => {
@@ -435,13 +459,14 @@ pub fn evaluate_launch_gate_policy(
                     verdict: Some(verdict),
                 })
             } else {
-                Err(LaunchGateRefusal {
+                Err(Box::new(LaunchGateRefusal {
                     code: outcome.code.clone().unwrap_or_else(|| code.to_string()),
                     reason: refusal_reason,
                     policy: outcome,
                     inferred_scope,
                     verdict: Some(verdict),
-                })
+                    error: None,
+                }))
             }
         }
     }
@@ -545,7 +570,7 @@ impl LaunchCoordinator {
     pub fn enforce_launch_gate(
         &self,
         mut req: LaunchGateRequest,
-    ) -> Result<LaunchGateOutcome, LaunchGateRefusal> {
+    ) -> Result<LaunchGateOutcome, Box<LaunchGateRefusal>> {
         let scope = self.infer_scope(&req);
         req.preflight.candidate_files = scope.files.clone();
         req.preflight.candidate_symbols = scope.symbols.clone();
@@ -812,5 +837,62 @@ mod tests {
         .unwrap();
         assert!(eval_override.policy.allowed);
         assert!(eval_override.policy.overridden);
+    }
+
+    /// A repository's own `preflight-policy.json` is written by whoever can
+    /// write the checkout, the gated agents included, so it may only tighten
+    /// the gate. Every relaxing value is ignored, in both locations, and an
+    /// evaluation error stays a blocking refusal.
+    #[test]
+    fn repo_policy_file_cannot_loosen_the_launch_gate() {
+        let relaxing = r#"{"block_on_conflicts":false,"block_on_degraded":false,"block_on_unscoped_isolated":false,"block_on_errors":false}"#;
+        for rel in [".gitpulse", ".waylode"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir_all(dir.path().join(rel)).unwrap();
+            fs::write(dir.path().join(rel).join("preflight-policy.json"), relaxing).unwrap();
+            let policy = load_launch_gate_policy(dir.path());
+            assert_eq!(policy, LaunchGatePolicy::default(), "{rel}");
+
+            let scoped = InferredLaunchScope {
+                source: PreflightScopeSource::Explicit,
+                files: vec!["src/lib.rs".into()],
+                symbols: Vec::new(),
+                sources: vec!["explicit".into()],
+            };
+            let refusal = evaluate_launch_gate_policy(
+                Err(CommandError::plain("radar scan failed")),
+                scoped.clone(),
+                false,
+                &policy,
+                false,
+                None,
+            )
+            .expect_err("an evaluation error must refuse the launch");
+            assert_eq!(refusal.code, "preflight_error", "{rel}");
+            assert_eq!(
+                refusal.policy.decision,
+                PreflightGateDecision::RequireOverride,
+                "{rel}"
+            );
+
+            let mut degraded = clean_verdict();
+            degraded.degraded = true;
+            degraded.truncated = true;
+            let refusal =
+                evaluate_launch_gate_policy(Ok(degraded), scoped, true, &policy, false, None)
+                    .expect_err("a degraded scan must refuse the launch");
+            assert_eq!(refusal.code, "preflight_degraded", "{rel}");
+
+            let refusal = evaluate_launch_gate_policy(
+                Ok(clean_verdict()),
+                InferredLaunchScope::default(),
+                true,
+                &policy,
+                false,
+                None,
+            )
+            .expect_err("an unscoped isolated launch must refuse");
+            assert_eq!(refusal.code, "preflight_degraded", "{rel}");
+        }
     }
 }

@@ -377,11 +377,22 @@ fn check_launch_preflight(
     input: &Preparation,
     repo_root: &str,
 ) -> Result<(), WorkbenchError> {
-    let Ok(resolved) = resolve_repo(repo_root) else {
-        return Ok(());
-    };
+    // `checkout()` vetted this root moments ago, but the gate must not pass a
+    // root it cannot judge as though it had judged it: a root that no longer
+    // resolves, or resolves bare, refuses here, override or not.
+    let resolved = resolve_repo(repo_root).map_err(|e| {
+        WorkbenchError::new(
+            "preflight_error",
+            format!(
+                "Launch preflight could not resolve the repository at {repo_root} ({}), so the launch cannot be checked.",
+                e.into_message()
+            ),
+        )
+    })?;
     if resolved.is_bare {
-        return Ok(());
+        return Err(unavailable(
+            "A terminal task requires a working checkout; this repository is bare.",
+        ));
     }
 
     let task_record = state
@@ -1083,8 +1094,13 @@ mod tests {
         state
             .register(root.to_str().unwrap(), "repo", "register")
             .unwrap();
-        state.request("items.put", &json!({"id":"task","request_id":"task","expected_revision":0,"title":"Preserve E42","description":"Exact saved instructions","repository_ids":["repo"],"primary_repository_id":"repo"}).to_string()).unwrap();
+        state.request("items.put", &json!({"id":"task","request_id":"task","expected_revision":0,"title":"Preserve E42","description":SEED_DESCRIPTION,"repository_ids":["repo"],"primary_repository_id":"repo"}).to_string()).unwrap();
     }
+
+    /// The seeded task's instructions. They name a symbol, so the launch gate
+    /// infers a scope from them and an isolated launch of this task is judged
+    /// rather than refused as unscoped (`preflight_degraded`).
+    const SEED_DESCRIPTION: &str = "Exact saved instructions for `preserve_e42`";
 
     #[test]
     fn preparing_a_run_records_declared_claims_for_planned_files() {
@@ -1234,7 +1250,7 @@ mod tests {
         let restored = host(&db).request("runs.get", r#"{"id":"run"}"#).unwrap();
         assert_eq!(
             restored["item"]["brief"]["task"]["description"],
-            "Exact saved instructions"
+            SEED_DESCRIPTION
         );
     }
 
@@ -1533,9 +1549,6 @@ mod tests {
         input["id"] = json!(id);
         input["request_id"] = json!(format!("prepare-{id}"));
         input["worktree"] = json!(true);
-        // Lifecycle fixtures use the unscoped `seed()` task; opt in explicitly
-        // so worktree lifecycle tests exercise provisioning/reconciliation.
-        input["override_conflicts"] = json!(true);
         input
     }
 
@@ -3090,14 +3103,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         init(&root);
+        commit(&root);
         let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
+        // Instructions that name no file or symbol, so nothing can be inferred.
+        state
+            .request(
+                "items.put",
+                &json!({"id":"task","request_id":"unscope","expected_revision":1,"title":"Preserve E42","description":"Exact saved instructions","repository_ids":["repo"],"primary_repository_id":"repo"})
+                    .to_string(),
+            )
+            .unwrap();
 
         // 1. Unscoped isolated launch on a clean repo (no sibling claims) refuses with
         //    `preflight_degraded`, and explicit override succeeds.
         let mut unscoped = prepare(&root);
         unscoped["id"] = json!("run-unscoped");
         unscoped["request_id"] = json!("req-unscoped");
+        unscoped["source_revision"] = json!(2);
         unscoped["worktree"] = json!(true);
         let degraded_err = state
             .request("runs.prepare_terminal", &unscoped.to_string())
@@ -3119,5 +3142,54 @@ mod tests {
             .request("runs.prepare_terminal", &bad.to_string())
             .unwrap_err();
         assert_eq!(bad_err.code, "repository_unavailable");
+    }
+
+    /// The launch gate itself refuses a root it cannot resolve as a working
+    /// repository, rather than reporting what a gate that ran and passed
+    /// reports. `checkout()` refuses these earlier on the request path, so the
+    /// gate is called directly: the checkout can change between the two.
+    #[test]
+    fn launch_preflight_fails_closed_when_the_root_is_not_a_working_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = host(&dir.path().join("profile.sqlite"));
+
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let input = super::parse(&prepare(&plain).to_string()).unwrap();
+        let err = super::check_launch_preflight(&state, &input, plain.to_str().unwrap())
+            .expect_err("a directory that is not a repository must refuse");
+        assert_eq!(err.code, "preflight_error", "{}", err.message);
+
+        let bare = dir.path().join("bare.git");
+        git_global(&["init", "--bare", bare.to_str().unwrap()]).unwrap();
+        crate::test_support::trust_repo(&bare);
+        let input = super::parse(&prepare(&bare).to_string()).unwrap();
+        let err = super::check_launch_preflight(&state, &input, bare.to_str().unwrap())
+            .expect_err("a bare repository must refuse");
+        assert_eq!(err.code, "repository_unavailable", "{}", err.message);
+    }
+
+    /// The worktree lifecycle fixture reaches provisioning through the real
+    /// launch gate: its task carries scope, so no override is needed and none
+    /// is recorded.
+    #[test]
+    fn worktree_lifecycle_fixture_passes_the_launch_gate_without_an_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+
+        let input = with_worktree(&root, "f00dcafe-9");
+        let prepared = state
+            .request("runs.prepare_terminal", &input.to_string())
+            .unwrap();
+        assert_eq!(prepared["item"]["state"], "prepared");
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        let audits =
+            crate::preflight_policy::LaunchCoordinator::for_repo(canonical.to_str().unwrap())
+                .override_audit_records();
+        assert!(audits.is_empty(), "no override may be recorded: {audits:?}");
     }
 }
