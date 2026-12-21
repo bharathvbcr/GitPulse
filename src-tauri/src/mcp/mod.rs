@@ -10352,7 +10352,8 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
         std::path::Path::new(wt_path),
         &full_ref,
         a.force.unwrap_or(false),
-    )?;
+    )
+    .map_err(crate::ipc_error::CommandError::into_message)?;
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { get, writable } from "svelte/store";
-import { invoke } from "../ipc/invoke";
+import { invoke, ipcErrorKind } from "../ipc/invoke";
 import { formatError, formatErrorRaw } from "../ui/formatError";
 import { diagnostics, type DiagnosticsStore } from "../diagnostics/diagnostics";
 import type { VisualCommitRow, LaneConnection } from "../canvas/GraphRenderer";
@@ -359,12 +359,7 @@ const SLICE_OVERSCAN_ROWS = 64;
 const SPARSE_WINDOW_MAX_ROWS = 1_200;
 
 function isSessionEvictedError(err: unknown): boolean {
-  const msg = formatErrorRaw(err).toLowerCase();
-  return (
-    msg.includes("evicted") ||
-    msg.includes("handle") && msg.includes("not found") ||
-    msg.includes("expired")
-  );
+  return ipcErrorKind(err) === "graph_session_evicted";
 }
 
 function maxLaneOfRows(rows: readonly VisualCommitRow[]): number {
