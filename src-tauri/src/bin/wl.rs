@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Dedicated headless `wl` CLI binary (`status`, `doctor`, `open`, `worktree`, `daemon`).
+//! Dedicated headless `wl` CLI binary (`status`, `doctor`, `open`, `worktree`, `daemon`, `update`).
 //!
 //! Compiles with `--no-default-features` (no `gui`, Tauri, GTK, or WebKit2GTK)
 //! so headless Linux servers, containers, and remote SSH hosts can run the full
@@ -19,6 +19,8 @@ USAGE:\n\
 SUBCOMMANDS:\n\
     status [--repo <path>] [--json]          Show Waylode, sandbox, harness, and repo status\n\
     doctor [--fix] [--json]                  Check binaries, stale MCP PIDs, duplicates, and sandbox\n\
+    update check [--json]                    Verify signed release manifest for suite updates\n\
+    update apply [--yes] [--json]            Atomically apply verified headless suite updates\n\
     open <path>                              Open a repository in the Waylode desktop app\n\
     worktree <args...>                       Delegate to the waylode-worktree engine\n\
     pr <sync|list|cluster|plan|execute>      Orchestrate PR refs, AST dedup, dry-run plans, and landing\n\
