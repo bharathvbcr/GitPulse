@@ -549,6 +549,7 @@ pub fn encode_commit_graph_payload(payload: &CommitGraphPayload) -> Vec<u8> {
         handle: payload.handle.clone(),
         total_rows: payload.total_rows,
         max_lane: payload.max_lane,
+        ..Default::default()
     };
     encode_graph_binary(&payload.rows, &meta)
 }
@@ -570,6 +571,7 @@ pub fn encode_solved_commit_graph_payload(payload: &SolvedCommitGraphPayload) ->
         handle: payload.handle.clone(),
         total_rows: payload.total_rows,
         max_lane: payload.max_lane,
+        ..Default::default()
     };
     encode_solved_graph_binary(&payload.graph, &meta)
 }

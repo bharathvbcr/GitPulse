@@ -316,6 +316,32 @@ fn launch_with(
     launch_with_policy(state, input, isolation_policy, call, observe)
 }
 
+/// Applies provider collision-gate setup (resolving `waylode-hook` and
+/// materializing `<git-common-dir>/waylode-hooks` when required by the
+/// provider) for a managed run row before `work.runs.managed.prepare`.
+pub(crate) fn apply_managed_collision_gate(item: &Value) -> Vec<(String, String)> {
+    let Some(provider) = item["provider"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    let Some(cwd) = item["cwd"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    let collision_hook = super::claude_hook::for_collision_guard(provider);
+    super::terminal_command::apply_provider_collision_gate(
+        provider,
+        std::path::Path::new(cwd),
+        collision_hook.binary(),
+    )
+}
+
 fn launch_with_policy(
     state: &WorkbenchState,
     input: &str,
@@ -338,6 +364,7 @@ fn launch_with_policy(
     let delegated_isolation = (isolation_policy.posture
         != crate::isolation::policy::IsolationPosture::Native)
         .then_some(&isolation_policy);
+    let _collision_env = apply_managed_collision_gate(&row["item"]);
     // Stable for this attempt across UI reloads. The store forbids repeating a
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(
@@ -2553,5 +2580,62 @@ rl.on("line", (line) => {
                 "{label}: failed receipt must stop prepared process"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_managed_collision_gate_materializes_shim_for_codex_without_dirtying_tracked_hooks() {
+        let repo = crate::test_support::git_repo();
+        let root = repo.path();
+        std::fs::create_dir_all(root.join(".githooks")).unwrap();
+        let tracked = root.join(".githooks/pre-push");
+        let original = "#!/usr/bin/env bash\nexit 0\n";
+        std::fs::write(&tracked, original).unwrap();
+        crate::test_support::git_in(root, &["add", ".githooks"]);
+        crate::test_support::git_in(root, &["commit", "-m", "add hooks"]);
+        crate::test_support::git_in(root, &["config", "core.hooksPath", ".githooks"]);
+
+        let stub_dir = tempfile::tempdir().unwrap();
+        let stub_hook = stub_dir.path().join("waylode-hook");
+        std::fs::write(&stub_hook, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&stub_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Exercise the exact managed-run helper with an explicit hook path.
+        let prev = std::env::var_os("WAYLODE_HOOK_PATH");
+        std::env::set_var("WAYLODE_HOOK_PATH", &stub_hook);
+        let item = json!({
+            "id": "run_managed_codex",
+            "kind": "managed",
+            "provider": "codex",
+            "cwd": root.to_string_lossy(),
+        });
+        let env = apply_managed_collision_gate(&item);
+        match prev {
+            Some(v) => std::env::set_var("WAYLODE_HOOK_PATH", v),
+            None => std::env::remove_var("WAYLODE_HOOK_PATH"),
+        }
+
+        assert!(
+            env.iter().any(|(k, v)| k == "WAYLODE_HOOK_PATH" && v == stub_hook.to_string_lossy().as_ref()),
+            "{env:?}"
+        );
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "WAYLODE_COLLISION_GUARD_MODE" && v == "pre-push"),
+            "{env:?}"
+        );
+        let shim_dir = crate::hooks::pre_push::shim_hooks_dir(root).unwrap();
+        assert!(
+            env.iter().any(|(k, v)| k
+                == crate::workbench::terminal_command::COLLISION_HOOKS_PATH_ENV
+                && v == shim_dir.to_string_lossy().as_ref()),
+            "{env:?}"
+        );
+        assert!(shim_dir.join("pre-push").is_file());
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), original);
     }
 }

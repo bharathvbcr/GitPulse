@@ -18,16 +18,18 @@ pub struct PreWebViewCounters {
     pub trust_migrated_sync: usize,
     pub agy_plugin_applied_sync: usize,
     pub mod_watcher_started_sync: usize,
+    pub bridge_handoff_sync: usize,
 }
 
 /// Injectable hooks for testing and benchmarking the pre-WebView vs
 /// post-WebView startup split without requiring a live Tauri event loop.
-pub struct StartupPhases<FMods, FTrustArm, FTrustMigrate, FAgy, FWatcher, FWindow> {
+pub struct StartupPhases<FMods, FTrustArm, FTrustMigrate, FAgy, FWatcher, FBridge, FWindow> {
     pub load_mods: FMods,
     pub arm_trust_barrier: FTrustArm,
     pub migrate_trust: FTrustMigrate,
     pub apply_agy_plugin: FAgy,
     pub start_mod_watcher: FWatcher,
+    pub run_bridge_handoff: FBridge,
     pub build_main_window: FWindow,
 }
 
@@ -35,9 +37,9 @@ pub struct StartupPhases<FMods, FTrustArm, FTrustMigrate, FAgy, FWatcher, FWindo
 /// 1. Arm the in-memory trust migration barrier (zero disk I/O).
 /// 2. Build the main WebView window immediately (0 synchronous non-window disk tasks).
 /// 3. Spawn background tasks (`mods-load`, `trust-store-migrate`, `agy-plugin-sync`,
-///    and `mod-watcher`) via `supervisor::spawn_once`.
-pub fn run_deferred_startup<FMods, FTrustArm, FTrustMigrate, FAgy, FWatcher, FWindow>(
-    phases: StartupPhases<FMods, FTrustArm, FTrustMigrate, FAgy, FWatcher, FWindow>,
+///    `mod-watcher`, and `bridge-handoff`) via `supervisor::spawn_once`.
+pub fn run_deferred_startup<FMods, FTrustArm, FTrustMigrate, FAgy, FWatcher, FBridge, FWindow>(
+    phases: StartupPhases<FMods, FTrustArm, FTrustMigrate, FAgy, FWatcher, FBridge, FWindow>,
 ) -> PreWebViewCounters
 where
     FMods: FnOnce() + Send + 'static,
@@ -45,6 +47,7 @@ where
     FTrustMigrate: FnOnce() + Send + 'static,
     FAgy: FnOnce() + Send + 'static,
     FWatcher: FnOnce() + Send + 'static,
+    FBridge: FnOnce() + Send + 'static,
     FWindow: FnOnce(),
 {
     let StartupPhases {
@@ -53,6 +56,7 @@ where
         migrate_trust,
         apply_agy_plugin,
         start_mod_watcher,
+        run_bridge_handoff,
         build_main_window,
     } = phases;
 
@@ -81,6 +85,13 @@ where
         apply_agy_plugin,
     ) {
         log::warn!(target: "setup", "antigravity plugin sync did not spawn: {error}");
+    }
+    if let Err(error) = crate::supervisor::spawn_once(
+        "bridge-handoff",
+        "bridge migration handoff",
+        run_bridge_handoff,
+    ) {
+        log::warn!(target: "setup", "bridge migration handoff did not spawn: {error}");
     }
 
     pre_counters
@@ -134,6 +145,33 @@ pub(crate) fn spawn_post_webview_tasks(app: &tauri::AppHandle) {
     ) {
         log::warn!(target: "setup", "antigravity plugin sync did not start: {error}");
     }
+
+    // 4. Bridge migration receipt handoff (~/.config/waylode/migration-state.json).
+    // Runs off the setup thread so cold/warm startup never blocks the event loop
+    // on codesign, keychain probes, SHA-256 config hashing, or fsync.
+    if let Err(error) = crate::supervisor::spawn_once(
+        "bridge-handoff",
+        "bridge migration handoff",
+        || match crate::desktop::bridge_migration::run_bridge_handoff_default() {
+            Ok(receipt) => {
+                log::info!(
+                    target: "setup",
+                    "bridge migration receipt ready: signing_mode={} configs={} keychain_services={}",
+                    receipt.source_signing_mode,
+                    receipt.config_checksums.len(),
+                    receipt.keychain_services.len()
+                );
+            }
+            Err(error) => {
+                log::warn!(
+                    target: "setup",
+                    "bridge migration receipt skipped: {error}"
+                );
+            }
+        },
+    ) {
+        log::warn!(target: "setup", "bridge migration handoff did not start: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -148,6 +186,7 @@ mod tests {
         let trust_ran = Arc::new(AtomicUsize::new(0));
         let agy_ran = Arc::new(AtomicUsize::new(0));
         let watcher_ran = Arc::new(AtomicUsize::new(0));
+        let bridge_ran = Arc::new(AtomicUsize::new(0));
         let window_built = Arc::new(AtomicBool::new(false));
         let done = Arc::new((Mutex::new(0usize), Condvar::new()));
 
@@ -162,11 +201,13 @@ mod tests {
         let t_c = Arc::clone(&trust_ran);
         let a_c = Arc::clone(&agy_ran);
         let w_c = Arc::clone(&watcher_ran);
+        let b_c = Arc::clone(&bridge_ran);
         let win_c = Arc::clone(&window_built);
         let d1 = Arc::clone(&done);
         let d2 = Arc::clone(&done);
         let d3 = Arc::clone(&done);
         let d4 = Arc::clone(&done);
+        let d5 = Arc::clone(&done);
 
         let mut observed_at_window_build = PreWebViewCounters::default();
         let pre = run_deferred_startup(StartupPhases {
@@ -187,12 +228,17 @@ mod tests {
                 w_c.fetch_add(1, Ordering::SeqCst);
                 mark_done(&d4);
             },
+            run_bridge_handoff: move || {
+                b_c.fetch_add(1, Ordering::SeqCst);
+                mark_done(&d5);
+            },
             build_main_window: || {
                 observed_at_window_build = PreWebViewCounters {
                     mods_loaded_sync: mods_ran.load(Ordering::SeqCst),
                     trust_migrated_sync: trust_ran.load(Ordering::SeqCst),
                     agy_plugin_applied_sync: agy_ran.load(Ordering::SeqCst),
                     mod_watcher_started_sync: watcher_ran.load(Ordering::SeqCst),
+                    bridge_handoff_sync: bridge_ran.load(Ordering::SeqCst),
                 };
                 win_c.store(true, Ordering::SeqCst);
             },
@@ -200,18 +246,21 @@ mod tests {
 
         assert!(window_built.load(Ordering::SeqCst));
         assert_eq!(pre, PreWebViewCounters::default());
+        assert_eq!(pre.bridge_handoff_sync, 0);
         assert_eq!(observed_at_window_build, PreWebViewCounters::default());
+        assert_eq!(observed_at_window_build.bridge_handoff_sync, 0);
 
-        // Wait via Condvar (no sleep) for all 4 background tasks to finish.
+        // Wait via Condvar (no sleep) for all 5 background tasks to finish.
         let (lock, cvar) = &*done;
         let mut count = lock.lock().unwrap();
-        while *count < 4 {
+        while *count < 5 {
             count = cvar.wait(count).unwrap();
         }
         assert_eq!(mods_ran.load(Ordering::SeqCst), 1);
         assert_eq!(trust_ran.load(Ordering::SeqCst), 1);
         assert_eq!(agy_ran.load(Ordering::SeqCst), 1);
         assert_eq!(watcher_ran.load(Ordering::SeqCst), 1);
+        assert_eq!(bridge_ran.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -303,6 +352,10 @@ mod tests {
         assert!(
             !pre_window.contains("ModWatcher::start"),
             "ModWatcher::start must not run synchronously before window creation"
+        );
+        assert!(
+            !lib_rs.contains("bridge_migration::run_bridge_handoff_default"),
+            "bridge_migration::run_bridge_handoff_default must run in startup::spawn_post_webview_tasks, not synchronously in lib.rs setup"
         );
     }
 }

@@ -29,12 +29,10 @@ export function createWorkRefresh(deps = { load: loadWork, collisions: getCollis
       pending = null;
       running = job;
       let error: string | null = null;
-      try {
-        const result = await withDeadline(() => deps.load(job.repo, { signal: job.controller.signal, forceGitHub: job.force }), WORK_TIMEOUT_MS, { signal: job.controller.signal, message: WORK_DEADLINE_MESSAGE });
-        if (!job.controller.signal.aborted) {
-          job.observer.projection(result, Date.now());
-          // Finish this scan even when status notifications queued another load.
-          // Otherwise steady file changes could starve overlap detection forever.
+      let collisionTask: Promise<void> | null = null;
+      const startCollisions = (): Promise<void> => {
+        if (collisionTask) return collisionTask;
+        collisionTask = (async () => {
           try {
             const risk = await withDeadline(() => deps.collisions(job.repo), WORK_TIMEOUT_MS, { signal: job.controller.signal, message: WORK_DEADLINE_MESSAGE });
             validateWorkResponse("cmd_collision_risk", risk);
@@ -42,6 +40,30 @@ export function createWorkRefresh(deps = { load: loadWork, collisions: getCollis
           } catch (failure) {
             if (!job.controller.signal.aborted) job.observer.collisions(null, formatError(failure));
           }
+        })();
+        return collisionTask;
+      };
+      try {
+        const result = await withDeadline(
+          () => deps.load(job.repo, {
+            signal: job.controller.signal,
+            forceGitHub: job.force,
+            onLocal: (local) => {
+              if (job.controller.signal.aborted) return;
+              job.observer.projection(local, Date.now());
+              // Start the overlap scan as soon as local rows have painted, in
+              // parallel with the asynchronous GitHub overlay.
+              void startCollisions();
+            },
+          }),
+          WORK_TIMEOUT_MS,
+          { signal: job.controller.signal, message: WORK_DEADLINE_MESSAGE },
+        );
+        if (!job.controller.signal.aborted) {
+          job.observer.projection(result, Date.now());
+          // Finish this scan even when status notifications queued another load.
+          // Otherwise steady file changes could starve overlap detection forever.
+          await startCollisions();
         }
       } catch (failure) { error = formatError(failure); }
       if (!job.controller.signal.aborted) job.observer.finished(error);

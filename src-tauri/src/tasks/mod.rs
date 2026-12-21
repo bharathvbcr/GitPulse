@@ -53,6 +53,12 @@ pub struct TaskScope {
     /// worker authorised for itself. Merging them is what makes a self-granted
     /// widening read as an ordinary planned write.
     pub agent_appended_files: Vec<String>,
+    /// Symbols the plan authorises, kept apart from `agent_appended_symbols`.
+    #[serde(default)]
+    pub planned_symbols: Vec<String>,
+    /// Symbols an executor added to its own scope while working.
+    #[serde(default)]
+    pub agent_appended_symbols: Vec<String>,
     pub forbidden_changes: Vec<String>,
     pub allowed_commands: Vec<String>,
 }
@@ -214,6 +220,26 @@ fn parse_planned(column: &str, json: &str) -> Result<Vec<String>, String> {
         format!("task scope column {column} is not a readable planned-file list: {e}")
     })?;
     Ok(paths)
+}
+
+/// Parses a symbol-list JSON array column into trimmed non-empty symbol names.
+fn parse_symbols(column: &str, json: &str) -> Result<Vec<String>, String> {
+    let value = serde_json::from_str::<serde_json::Value>(json)
+        .map_err(|e| format!("task scope column {column} is not valid JSON: {e}"))?;
+    let items = value
+        .as_array()
+        .ok_or_else(|| format!("task scope column {column} is not a JSON array"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let raw = item
+            .as_str()
+            .ok_or_else(|| format!("task scope column {column} entry {i} is not a string"))?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// Opens the store for `repo_path` for reading only, or reports why not.
@@ -420,6 +446,11 @@ fn scope_in(store: &dc_store::Store, task_id: &str) -> Result<Option<TaskScope>,
             "agent_appended_planned_files_json",
             &task.agent_appended_planned_files_json,
         )?,
+        planned_symbols: parse_symbols("planned_symbols_json", &task.planned_symbols_json)?,
+        agent_appended_symbols: parse_symbols(
+            "agent_appended_symbols_json",
+            &task.agent_appended_symbols_json,
+        )?,
         forbidden_changes: parse_paths("forbidden_changes_json", &task.forbidden_changes_json)?,
         allowed_commands: parse_paths("allowed_commands_json", &task.allowed_commands_json)?,
     }))
@@ -481,10 +512,130 @@ mod tests {
         assert_eq!(s.forbidden_changes, vec!["src/secret.rs"]);
         assert_eq!(s.allowed_commands, vec!["cargo test*"]);
         assert!(s.agent_appended_files.is_empty());
+        assert!(s.planned_symbols.is_empty());
+        assert!(s.agent_appended_symbols.is_empty());
 
         let v = view(repo);
         assert!(v.available, "the store exists: {}", v.error);
         assert!(v.error.is_empty());
+    }
+
+    #[test]
+    fn reads_planned_and_agent_appended_symbols_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let db = store_path(repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+
+        let store = dc_store::Store::open(&db).unwrap();
+        plant(
+            &store,
+            "TASK-SYM",
+            "ready",
+            r#"{"planned_files":[{"path":"src/a.rs","allowed_change":"modify"}],
+                "planned_symbols":["alpha::run","beta::check"]}"#,
+        );
+        let lease = store
+            .acquire(&dc_store::AcquireRequest {
+                task_id: "TASK-SYM".into(),
+                owner: "agent-1".into(),
+                ttl_seconds: Some(60),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .set_agent_appended_symbols("TASK-SYM", &lease.token, "[]", r#"["gamma::helper"]"#)
+            .unwrap();
+        drop(store);
+
+        let s = scope(repo, "TASK-SYM").unwrap().expect("task");
+        assert_eq!(s.planned_symbols, vec!["alpha::run", "beta::check"]);
+        assert_eq!(s.agent_appended_symbols, vec!["gamma::helper"]);
+    }
+
+    #[test]
+    fn task_scope_defaults_symbols_on_legacy_store_and_json() {
+        // Legacy JSON without symbol fields deserializes with empty vectors.
+        let legacy: TaskScope = serde_json::from_str(
+            r#"{"id":"T1","title":"Legacy","status":"ready","planned_files":["a.rs"],"agent_appended_files":[],"forbidden_changes":[],"allowed_commands":[]}"#,
+        )
+        .expect("deserialize legacy TaskScope");
+        assert!(legacy.planned_symbols.is_empty());
+        assert!(legacy.agent_appended_symbols.is_empty());
+
+        // Legacy SQLite store lacking task_scope_appends.planned_symbols_json reads cleanly read-only.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let db = store_path(repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        {
+            let store = dc_store::Store::open(&db).unwrap();
+            plant(
+                &store,
+                "TASK-LEGACY",
+                "ready",
+                r#"{"planned_files":[{"path":"src/old.rs","allowed_change":"modify"}]}"#,
+            );
+            store
+                .connection()
+                .execute_batch(
+                    "DROP TABLE task_scope_appends;
+                     CREATE TABLE task_scope_appends (
+                         task_id VARCHAR NOT NULL,
+                         planned_files_json VARCHAR NOT NULL DEFAULT '[]',
+                         allowed_commands_json VARCHAR NOT NULL DEFAULT '[]',
+                         expected_tests_json VARCHAR NOT NULL DEFAULT '[]',
+                         PRIMARY KEY (task_id)
+                     );",
+                )
+                .unwrap();
+        }
+        let s = scope(repo, "TASK-LEGACY").unwrap().expect("legacy task");
+        assert_eq!(s.planned_files, vec!["src/old.rs"]);
+        assert!(s.planned_symbols.is_empty());
+        assert!(s.agent_appended_symbols.is_empty());
+    }
+
+    /// A store written before `task_scope_appends.planned_symbols_json`
+    /// existed gains the column the first time a writer opens it, so
+    /// appending symbols to a leased task works instead of failing on a
+    /// missing column.
+    #[test]
+    fn opening_a_legacy_store_for_writing_adds_the_appended_symbols_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let db = store_path(repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        {
+            let store = dc_store::Store::open(&db).unwrap();
+            plant(
+                &store,
+                "TASK-OLD",
+                "ready",
+                r#"{"planned_files":[{"path":"src/old.rs","allowed_change":"modify"}]}"#,
+            );
+            store
+                .connection()
+                .execute_batch("ALTER TABLE task_scope_appends DROP COLUMN planned_symbols_json;")
+                .unwrap();
+        }
+
+        let store = dc_store::Store::open_existing(&db).unwrap();
+        let lease = store
+            .acquire(&dc_store::AcquireRequest {
+                task_id: "TASK-OLD".into(),
+                owner: "agent-1".into(),
+                ttl_seconds: Some(60),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .set_agent_appended_symbols("TASK-OLD", &lease.token, "[]", r#"["old::helper"]"#)
+            .expect("the writer's open added the column");
+        drop(store);
+
+        let s = scope(repo, "TASK-OLD").unwrap().expect("task");
+        assert_eq!(s.agent_appended_symbols, vec!["old::helper"]);
     }
 
     #[test]

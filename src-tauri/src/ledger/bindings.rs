@@ -693,6 +693,31 @@ pub(crate) fn binding_at(address: &BindingAddress) -> Result<Option<ResolvedBind
     }))
 }
 
+/// Resolves task bindings for multiple worktrees against an anchor that
+/// [`repository_address`] has already authenticated and consolidated.
+///
+/// Costs zero extra Git processes and one SQLite connection pass for the whole
+/// batch. Unbound worktrees are omitted from the returned map.
+pub(crate) fn resolve_bindings_at_anchor(
+    anchor: &str,
+    worktree_paths: &[String],
+) -> Result<std::collections::HashMap<String, String>, LedgerError> {
+    if worktree_paths.is_empty() || !super::is_initialised(anchor) {
+        return Ok(std::collections::HashMap::new());
+    }
+    let batch: Vec<(String, String, String)> = worktree_paths
+        .iter()
+        .map(|path| {
+            let canonical = std::fs::canonicalize(path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| path.clone());
+            let stored = super::redact::text(&canonical);
+            (path.clone(), canonical, stored)
+        })
+        .collect();
+    super::latest_bindings_batch(anchor, &batch)
+}
+
 /// What held for a worktree at a moment, as far as the ledger can say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskAtTime {

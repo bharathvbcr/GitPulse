@@ -836,7 +836,7 @@ mod tests {
         let mut commits = Vec::with_capacity(600);
         let mut next = 600usize;
         while next > 0 && commits.len() < 600 {
-            if next > 5 && next % 8 == 0 {
+            if next > 5 && next.is_multiple_of(8) {
                 commits.push(make_raw(
                     next,
                     vec![format!("{:040x}", next - 4), format!("{:040x}", next - 1)],

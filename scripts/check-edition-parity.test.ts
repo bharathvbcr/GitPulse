@@ -18,6 +18,7 @@ import {
   checkSharedSvelteParity,
   checkSiblingContractParity,
   checkSiblingDcStoreParity,
+  checkSiblingInstallerParity,
   collect,
   computeLabsOnlyPaths,
   parseArgs,
@@ -305,19 +306,49 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     expect(denied).not.toContain("src-tauri/src/commands/labs.rs");
     const isCovered = (rel: string) => denied.some((entry) => rel === entry || rel.startsWith(`${entry}/`));
     for (const sample of [
-      "crates/waylode-mobile-ssh",
-      "crates/waylode-ptyd-client",
-      "crates/waylode-ptyd-proto",
-      "src-tauri/src/team",
-      "src-tauri/src/vault",
-      "src-tauri/src/commands/vault.rs",
-      "src-tauri/src/commands/mobile_pair.rs",
-      "src-tauri/src/remote/session_relay.rs",
-      "src/lib/team",
-      "src/lib/components/PhonePairingCard.svelte",
+      "labs/crates/waylode-mobile-ssh",
+      "labs/crates/waylode-ptyd-client",
+      "labs/crates/waylode-ptyd-proto",
+      "labs/src-tauri/src/team",
+      "labs/src-tauri/src/vault",
+      "labs/src-tauri/src/commands/vault.rs",
+      "labs/src-tauri/src/commands/mobile_pair.rs",
+      "labs/src-tauri/src/remote/session_relay.rs",
+      "labs/src-tauri/src/remote/tunnel.rs",
+      "labs/src/lib/team",
+      "labs/src/lib/components/PhonePairingCard.svelte",
+      "LICENSES/LicenseRef-Waylode-Proprietary.txt",
     ]) {
       expect(isCovered(sample), `expected ${sample} to be covered by denylist`).toBe(true);
     }
+  });
+
+  it("fails closed when a new Labs-only source file or crate is placed outside labs/ even if listed in denylist", () => {
+    const primary = makeTempDir("iso-primary-");
+    const labs = makeTempDir("iso-labs-");
+    writeFile(primary, "src-tauri/src/remote/config.rs", "pub struct Config;\n");
+    writeFile(primary, "src-tauri/src/commands/mod.rs", "pub mod shared;\n");
+    writeFile(primary, "crates/waylode-worktree/Cargo.toml", '[package]\nname = "waylode-worktree"\n');
+    writeFile(labs, "src-tauri/src/remote/config.rs", "pub struct Config;\n");
+    writeFile(labs, "src-tauri/src/commands/mod.rs", "pub mod shared;\n");
+    writeFile(labs, "crates/waylode-worktree/Cargo.toml", '[package]\nname = "waylode-worktree"\n');
+    writeFile(labs, "labs/src-tauri/src/remote/tunnel.rs", "// properly isolated\n");
+    writeFile(labs, "src-tauri/src/remote/leaked_remote.rs", "// should live under labs/\n");
+    writeFile(labs, "crates/waylode-secret-crate/Cargo.toml", '[package]\nname = "waylode-secret-crate"\n');
+    writeFile(
+      labs,
+      "contracts/public-boundary-denylist.json",
+      JSON.stringify({
+        schema_version: 1,
+        denied_paths: ["crates/waylode-secret-crate", "labs", "src-tauri/src/remote/leaked_remote.rs"],
+      }),
+    );
+
+    const row = checkLabsDenylistCoverage(labs, primary, { requireSibling: true });
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("Labs-only source files outside labs/");
+    expect(row.detail).toContain("src-tauri/src/remote/leaked_remote.rs");
+    expect(row.detail).toContain("crates/waylode-secret-crate");
   });
 
   it("fails checkPrimaryLabsSymbolScan on leaked Labs crates, Tauri commands, and internal domains while ignoring fixtures", () => {
@@ -475,5 +506,54 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     const verMismatch = checkSiblingDcStoreParity(oss, labs);
     expect(verMismatch.verdict).toBe("stale");
     expect(verMismatch.detail).toContain("version mismatch");
+  });
+
+  it("enforces byte-for-byte sibling parity for distribution/install.sh and distribution/install.ps1", () => {
+    const oss = makeTempDir("installer-oss-");
+    const labs = makeTempDir("installer-labs-");
+    const shContent = '#!/bin/sh\nVERSION=""\n';
+    const ps1Content = 'param([string]$Version = "")\r\n';
+
+    writeFile(oss, "distribution/install.sh", shContent);
+    writeFile(oss, "distribution/install.ps1", ps1Content);
+    writeFile(labs, "distribution/install.sh", shContent);
+    writeFile(labs, "distribution/install.ps1", ps1Content);
+
+    // Matching installers report match.
+    const matchRow = checkSiblingInstallerParity(oss, labs, { requireSibling: true });
+    expect(matchRow.verdict).toBe("match");
+
+    // Differing install.sh reports stale.
+    writeFile(labs, "distribution/install.sh", '#!/bin/sh\nVERSION="v0.2.0-beta.2"\n');
+    const shDrift = checkSiblingInstallerParity(oss, labs, { requireSibling: true });
+    expect(shDrift.verdict).toBe("stale");
+    expect(shDrift.detail).toContain("distribution/install.sh");
+
+    // Differing install.ps1 reports stale.
+    writeFile(labs, "distribution/install.sh", shContent);
+    writeFile(labs, "distribution/install.ps1", 'param([string]$Version = "v0.2.0-beta.2")\r\n');
+    const ps1Drift = checkSiblingInstallerParity(oss, labs, { requireSibling: true });
+    expect(ps1Drift.verdict).toBe("stale");
+    expect(ps1Drift.detail).toContain("distribution/install.ps1");
+
+    // Missing installer file fails closed as unverifiable.
+    rmSync(path.join(labs, "distribution/install.ps1"));
+    const missingFile = checkSiblingInstallerParity(oss, labs, { requireSibling: true });
+    expect(missingFile.verdict).toBe("unverifiable");
+    expect(missingFile.detail).toContain("distribution/install.ps1");
+
+    // Missing sibling checkout fails closed with --require-sibling, absent otherwise.
+    expect(checkSiblingInstallerParity(oss, null, { requireSibling: true }).verdict).toBe("unverifiable");
+    expect(checkSiblingInstallerParity(oss, null, { requireSibling: false }).verdict).toBe("absent");
+
+    // Wired into collect() for both --mode labs and --mode primary when sibling is supplied.
+    writeFile(labs, "distribution/install.ps1", ps1Content);
+    const primaryResult = collect({ repoRoot: oss, mode: "primary", sibling: labs, requireSibling: true });
+    const primaryInstallerRow = primaryResult.rows.find((r) => r.reader === "Sibling distribution/install.{sh,ps1}");
+    expect(primaryInstallerRow?.verdict).toBe("match");
+
+    const labsResult = collect({ repoRoot: labs, mode: "labs", sibling: oss, requireSibling: true });
+    const labsInstallerRow = labsResult.rows.find((r) => r.reader === "Sibling distribution/install.{sh,ps1}");
+    expect(labsInstallerRow?.verdict).toBe("match");
   });
 });

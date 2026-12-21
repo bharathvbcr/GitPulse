@@ -32,6 +32,7 @@
   import { getNotificationSettings } from "../../workbench/client";
   import { agentEvents } from "../../terminal/agentEvents";
   import { terminalAttendance } from "../../stores/sessionAlertsStore";
+  import { deferUntilMainReadyIdle } from "../../boot/postReady";
 
   let ready = $state(false);
   // The whole store publishes on every poll; a derived of the one field read
@@ -62,25 +63,27 @@
   }
 
   onMount(() => {
-    void loadSessionAlerts().catch(() => {});
-    void getNotificationSettings()
-      .then((settings) => {
-        profileMutedRepos = settings.muted_repository_ids;
-      })
-      .catch(() => {});
-    // After first paint: starting Mavi must never delay opening a repository.
-    const start = () => {
+    let disposed = false;
+    const cancel = deferUntilMainReadyIdle(() => {
+      if (disposed) return;
+      void loadSessionAlerts().catch(() => {});
+      void getNotificationSettings()
+        .then((settings) => {
+          if (!disposed) profileMutedRepos = settings.muted_repository_ids;
+        })
+        .catch(() => {});
+      // After cmd_main_ready + idle: starting Mavi must never delay opening a repository.
       void maviStore
         .init()
         .catch(() => {})
-        .finally(() => (ready = true));
+        .finally(() => {
+          if (!disposed) ready = true;
+        });
+    });
+    return () => {
+      disposed = true;
+      cancel();
     };
-    if (typeof requestIdleCallback === "function") {
-      const handle = requestIdleCallback(start, { timeout: 2000 });
-      return () => cancelIdleCallback(handle);
-    }
-    const timer = setTimeout(start, 300);
-    return () => clearTimeout(timer);
   });
 
   // Files a Mavi agent changes reach the dock the way a terminal agent's do:
@@ -95,8 +98,10 @@
   // A terminal tab the agent started that needs the person, finished or ended:
   // a card in its thread (MaviChildTabs) and, off screen, a toast.
   onMount(() => {
-    void childTabs.start().catch(() => {});
-    return childTabs.onChange(({ threadKey, card, announce }) => {
+    const cancelStart = deferUntilMainReadyIdle(() => {
+      void childTabs.start().catch(() => {});
+    });
+    const stopOnChange = childTabs.onChange(({ threadKey, card, announce }) => {
       if (!announce || onScreen(threadKey)) return;
       const record = maviStore.record(threadKey);
       if (!record) return;
@@ -112,6 +117,10 @@
         toastStore.add({ kind: "warning", severity, message: childTabNotice(card, record.title), action: open });
       }
     });
+    return () => {
+      cancelStart();
+      stopOnChange();
+    };
   });
 
   function onScreen(key: string): boolean {

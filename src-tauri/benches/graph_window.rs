@@ -51,11 +51,12 @@ use waylode_lib::analyzer::CommitFilter;
 use waylode_lib::graph::{
     assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_full_solved,
     assemble_commit_graph_with_coarsening, assemble_commit_graph_with_options,
-    decode_commit_graph_payload, decode_graph_binary, encode_commit_graph_payload,
-    encode_solved_commit_graph_payload, CoarsenMode, CoarsenOptions, CommitGraphPayload,
-    CommitGraphSlice, GraphNotes, LaneHint, LaneSolver, LinearRunCollapseOptions, MainlineHint,
-    RawCommitNode, RefDecoration, RefKind, SessionKey, SolvedCommitGraphPayload,
-    SolvedGraphSession, VisualCommitRow, DEFAULT_REF_CAP, DEFAULT_VIEWPORT_SLICE_ROWS,
+    decode_commit_graph_payload, decode_commit_graph_slice, decode_graph_binary,
+    encode_commit_graph_payload, encode_commit_graph_slice, encode_solved_commit_graph_payload,
+    CoarsenMode, CoarsenOptions, CommitGraphPayload, CommitGraphSlice, GraphNotes, LaneHint,
+    LaneSolver, LinearRunCollapseOptions, MainlineHint, RawCommitNode, RefDecoration, RefKind,
+    SessionKey, SolvedCommitGraphPayload, SolvedGraphSession, VisualCommitRow, DEFAULT_REF_CAP,
+    DEFAULT_VIEWPORT_SLICE_ROWS,
 };
 
 const SIZES: [(&str, usize); 3] = [("5k", 5_000), ("30k", 30_000), ("100k", 100_000)];
@@ -339,10 +340,15 @@ fn main() {
         .iter()
         .map(|s| s.slice(s.rows.len() / 2, DEFAULT_VIEWPORT_SLICE_ROWS))
         .collect();
-    let slice_encoded: Vec<Vec<u8>> = slices
+    let slice_json_encoded: Vec<Vec<u8>> = slices
         .iter()
-        .map(|s| serde_json::to_vec(s).expect("serialize viewport slice"))
+        .map(|s| serde_json::to_vec(s).expect("serialize viewport slice json"))
         .collect();
+    let slice_binary_encoded: Vec<Vec<u8>> = slices.iter().map(encode_commit_graph_slice).collect();
+    // Sanity-check GPBG binary viewport slice parity once before timing.
+    let decoded_slice_check =
+        decode_commit_graph_slice(&slice_binary_encoded[0]).expect("decode binary slice parity");
+    assert_eq!(decoded_slice_check, slices[0]);
     let coarsened_100k_commits = &fixtures[2].1;
     let coarsened_100k_payload = assemble(coarsened_100k_commits, CoarsenMode::Auto);
     let coarsened_100k_bytes = encode_commit_graph_payload(&coarsened_100k_payload);
@@ -411,7 +417,8 @@ fn main() {
         let bytes = &encoded[index];
         let session = &sessions[index];
         let saved_dense_lane_bytes = dense_row_lane_bytes[index];
-        let slice_bytes = &slice_encoded[index];
+        let slice_json_bytes = &slice_json_encoded[index];
+        let slice_binary_bytes = &slice_binary_encoded[index];
         let mid_start = session.rows.len() / 2;
         cases.push(Case::new(format!("solve_dense {label}"), move || {
             let owned = commits.to_vec();
@@ -502,7 +509,7 @@ fn main() {
             format!("viewport_slice serialize {label} (250 rows)"),
             move || {
                 let slice = session.slice(mid_start, DEFAULT_VIEWPORT_SLICE_ROWS);
-                let out = serde_json::to_vec(&slice).expect("serialize slice");
+                let out = encode_commit_graph_slice(&slice);
                 std::hint::black_box(&out);
                 Sample::default()
                     .counter("rows", slice.rows.len() as u64)
@@ -518,12 +525,34 @@ fn main() {
         cases.push(Case::new(
             format!("viewport_slice decode {label} (250 rows)"),
             move || {
+                let decoded = decode_graph_binary(slice_binary_bytes).expect("decode binary slice");
+                std::hint::black_box(&decoded);
+                Sample::default()
+                    .counter("rows", decoded.row_count as u64)
+                    .counter("payload_bytes", slice_binary_bytes.len() as u64)
+            },
+        ));
+        cases.push(Case::new(
+            format!("viewport_slice json serialize {label} (250 rows)"),
+            move || {
+                let slice = session.slice(mid_start, DEFAULT_VIEWPORT_SLICE_ROWS);
+                let out = serde_json::to_vec(&slice).expect("serialize slice json");
+                std::hint::black_box(&out);
+                Sample::default()
+                    .counter("rows", slice.rows.len() as u64)
+                    .counter("crossing_edges", slice.crossing_edges.len() as u64)
+                    .counter("payload_bytes", out.len() as u64)
+            },
+        ));
+        cases.push(Case::new(
+            format!("viewport_slice json decode {label} (250 rows)"),
+            move || {
                 let value: serde_json::Value =
-                    serde_json::from_slice(slice_bytes).expect("decode slice");
+                    serde_json::from_slice(slice_json_bytes).expect("decode slice json");
                 std::hint::black_box(&value);
                 Sample::default()
                     .counter("rows", DEFAULT_VIEWPORT_SLICE_ROWS as u64)
-                    .counter("payload_bytes", slice_bytes.len() as u64)
+                    .counter("payload_bytes", slice_json_bytes.len() as u64)
             },
         ));
     }

@@ -457,10 +457,34 @@ fn test_probe_override(base_url: &str, model: &str) -> Option<Result<ProbeResult
 /// When Manvi is on its local mode with a server GitPulse can use, that server
 /// and model are what discovery checks (Manvi's choice replaces the caller's),
 /// so the readiness shown is the readiness of what Manvi would actually use.
+///
+/// Callers that already probed [`HarnessStatus`] (e.g. `harnessStore.refresh()`
+/// and `reconnect()`) pass `pre_probed_harness: Some(status)` to avoid running
+/// a duplicate `HarnessStatus::probe()` round-trip; direct callers pass `None`
+/// to fall back to probing here.
 pub fn status(
     explicit_base_url: Option<&str>,
     preferred_model: Option<&str>,
     manvi: crate::harness::manvi_use::ManviStatus,
+    pre_probed_harness: Option<HarnessStatus>,
+) -> AiStatus {
+    status_with_options(
+        explicit_base_url,
+        preferred_model,
+        manvi,
+        pre_probed_harness,
+        false,
+    )
+}
+
+/// Like [`status`], with an explicit `force_refresh` flag to bypass the
+/// short-TTL `discovery::sweep` cache on user-initiated refresh or reconnect.
+pub fn status_with_options(
+    explicit_base_url: Option<&str>,
+    preferred_model: Option<&str>,
+    manvi: crate::harness::manvi_use::ManviStatus,
+    pre_probed_harness: Option<HarnessStatus>,
+    force_refresh: bool,
 ) -> AiStatus {
     let manvi_local = manvi
         .selection
@@ -476,8 +500,12 @@ pub fn status(
         Some((base_url, model)) => (Some(base_url.as_str()), Some(model.as_str())),
         None => (explicit_base_url, preferred_model),
     };
-    let harness = HarnessStatus::probe();
-    let endpoints = discovery::sweep(explicit_base_url);
+    let harness = pre_probed_harness.unwrap_or_else(HarnessStatus::probe);
+    let endpoints = if force_refresh {
+        discovery::sweep_fresh(explicit_base_url)
+    } else {
+        discovery::sweep(explicit_base_url)
+    };
     let chosen = discovery::choose(&endpoints, preferred_model);
 
     let (selected, model_info, model_detail) = match chosen {
@@ -2953,5 +2981,40 @@ mod tests {
                 .count(),
             121
         );
+    }
+
+    #[test]
+    fn status_reuses_pre_probed_harness_without_reprobing() {
+        let _serial = crate::test_support::env::env_serial();
+        discovery::clear_sweep_cache();
+
+        let before_reused = HarnessStatus::probe_call_count();
+        let probed = HarnessStatus::probe();
+        let manvi = crate::harness::manvi_use::ManviStatus::default();
+        let reused = status(None, None, manvi.clone(), Some(probed.clone()));
+        let after_reused = HarnessStatus::probe_call_count();
+        assert_eq!(
+            after_reused - before_reused,
+            1,
+            "passing pre-probed HarnessStatus must execute HarnessStatus::probe() exactly once across a refresh flow"
+        );
+
+        let before_fallback = HarnessStatus::probe_call_count();
+        let fallback = status(None, None, manvi, None);
+        let after_fallback = HarnessStatus::probe_call_count();
+        assert_eq!(
+            after_fallback - before_fallback,
+            1,
+            "omitting pre-probed HarnessStatus must fall back to HarnessStatus::probe()"
+        );
+
+        assert_eq!(reused.harness.available, fallback.harness.available);
+        assert_eq!(reused.harness.binary, fallback.harness.binary);
+        assert_eq!(reused.harness.protocol, fallback.harness.protocol);
+        assert_eq!(reused.harness.posture, fallback.harness.posture);
+        assert_eq!(reused.harness.ops, fallback.harness.ops);
+        assert_eq!(reused.ready, fallback.ready);
+        assert_eq!(reused.endpoints.len(), fallback.endpoints.len());
+        discovery::clear_sweep_cache();
     }
 }

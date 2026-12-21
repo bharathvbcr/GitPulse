@@ -429,6 +429,26 @@ pub async fn cmd_launch_preflight(
     .await
 }
 
+/// Computes a deterministic conflict-graph wave batch schedule over up to 20
+/// queued candidates using file overlap, symbol overlap, and 1-hop local
+/// DevMap CSR caller/callee links.
+#[tauri::command(async)]
+pub async fn cmd_plan_wave_batch(
+    repo_path: String,
+    max_batch_size: usize,
+    candidates: Vec<crate::engine::agent_bus::WaveBatchCandidate>,
+) -> Result<crate::engine::agent_bus::WaveBatchPlanResult, IpcError> {
+    off_thread(move || {
+        let req = crate::engine::agent_bus::WaveBatchPlanRequest {
+            repo_path,
+            max_batch_size,
+            candidates,
+        };
+        crate::engine::agent_bus::plan_wave_batch(&req)
+    })
+    .await
+}
+
 /// The cheap facet for a whole workspace of repositories, in one round trip.
 ///
 /// Two `git` spawns per repository plus a read-only look at each repository's

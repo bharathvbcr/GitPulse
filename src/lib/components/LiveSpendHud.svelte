@@ -6,15 +6,17 @@
   import { AlertTriangle, Coins } from "@lucide/svelte";
   import {
     computeLiveSpendHud,
+    fetchSpendSummaryWhenReady,
     formatCompactTokens,
     formatUsd,
-    spendApi,
     type SpendSummary,
   } from "../insights/spendHud";
   import type { TokenTotals } from "../ledger/runTimeline";
   import { maviStore } from "../mavi/store.svelte";
   import type { MaviSummary } from "../mavi/types";
   import { isTauri } from "../platform";
+  import { isMainReady } from "../boot/bootReady";
+  import { deferUntilMainReadyIdle } from "../boot/postReady";
 
   let {
     variant = "statusbar",
@@ -35,8 +37,8 @@
     if (!isTauri() || !repo) return;
     const mine = ++fetchSeq;
     try {
-      const next = await spendApi.summary(repo);
-      if (mine === fetchSeq) summary = next;
+      const next = await fetchSpendSummaryWhenReady(repo, () => mine === fetchSeq);
+      if (next !== null && mine === fetchSeq) summary = next;
     } catch {
       // Backend spend endpoint may be unavailable or pending Wave-2 integration;
       // live Mavi + RunTimeline metrics still render cleanly.
@@ -46,12 +48,25 @@
   $effect(() => {
     const repo = repoPath;
     if (!repo) {
+      ++fetchSeq;
       summary = null;
       return;
     }
-    untrack(() => {
+    if (isMainReady()) {
+      untrack(() => {
+        void refreshSpend(repo);
+      });
+      return () => {
+        ++fetchSeq;
+      };
+    }
+    const cancelIdle = deferUntilMainReadyIdle(() => {
       void refreshSpend(repo);
     });
+    return () => {
+      ++fetchSeq;
+      cancelIdle();
+    };
   });
 
   const maviSummaries = $derived(

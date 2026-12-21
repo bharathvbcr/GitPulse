@@ -221,5 +221,197 @@
       { "relative_path": "Lappi/caller-records", "allowed": false },
       { "relative_path": "Lappi/training/caller-records", "allowed": false }
     ]
+  },
+  "task_registry": {
+    "registry_version": 1,
+    "tasks": {
+      "code.defect_class": {
+        "schema_version": 1,
+        "task": "code.defect_class",
+        "question": "What kind of change is this diff, and which lines does it touch?",
+        "route": "generic",
+        "slots": [
+          {
+            "name": "defect_class",
+            "type": "choice",
+            "options": ["stub", "logic", "cosmetic", "clean"]
+          },
+          {
+            "name": "defect_span",
+            "type": "span"
+          }
+        ],
+        "clean_option": "clean"
+      },
+      "pr.triage.v1": {
+        "schema_version": 1,
+        "task": "pr.triage.v1",
+        "question": "Can this pull request diff fast-pass without full multi-persona review, or must it escalate?",
+        "route": "generic",
+        "slots": [
+          {
+            "name": "triage_decision",
+            "type": "choice",
+            "options": ["pass", "escalate"]
+          }
+        ],
+        "pass_option": "pass",
+        "escalate_option": "escalate"
+      }
+    }
+  },
+  "pr_triage_vectors": {
+    "request_vectors": [
+      {
+        "name": "pr_triage_v1_minimal_diff",
+        "record_id": "0123456789abcdef0123456789abcdef",
+        "context_utf8": "repository: owner/repo\npull_number: 42\ntitle: Fix typo\n\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-Helo\n+Hello\n",
+        "expected_request": {
+          "schema_version": 1,
+          "task": "pr.triage.v1",
+          "context_b64": "cmVwb3NpdG9yeTogb3duZXIvcmVwbwpwdWxsX251bWJlcjogNDIKdGl0bGU6IEZpeCB0eXBvCgotLS0gYS9SRUFETUUubWQKKysrIGIvUkVBRE1FLm1kCkBAIC0xICsxIEBACi1IZWxvCitIZWxsbwo=",
+          "context_len": 113,
+          "question": "Can this pull request diff fast-pass without full multi-persona review, or must it escalate?",
+          "slots": [
+            {
+              "name": "triage_decision",
+              "type": "choice",
+              "options": ["pass", "escalate"]
+            }
+          ],
+          "route": "generic",
+          "example_id": "devcouncil:pr.triage.v1:0123456789abcdef0123456789abcdef",
+          "metadata": {}
+        }
+      }
+    ],
+    "reply_vectors": [
+      {
+        "name": "pr_triage_pass",
+        "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"qd-metal/lappi-pr-v1\",\"degraded\":false,\"slots\":{\"triage_decision\":{\"value\":\"pass\",\"conformal_set\":[\"pass\"],\"score\":0.94,\"noul\":false,\"degraded\":false}}}",
+        "expected_outcome": "model_answered",
+        "expected_decision": "pass",
+        "expected_pass": true,
+        "expected_escalate": false,
+        "expected_reason": ""
+      },
+      {
+        "name": "pr_triage_escalate",
+        "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"qd-metal/lappi-pr-v1\",\"degraded\":false,\"slots\":{\"triage_decision\":{\"value\":\"escalate\",\"conformal_set\":[\"escalate\"],\"score\":0.82,\"noul\":false,\"degraded\":false}}}",
+        "expected_outcome": "model_answered",
+        "expected_decision": "escalate",
+        "expected_pass": false,
+        "expected_escalate": true,
+        "expected_reason": "model_escalated"
+      },
+      {
+        "name": "pr_triage_abstained",
+        "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"qd-metal/lappi-pr-v1\",\"degraded\":false,\"slots\":{\"triage_decision\":{\"value\":null,\"conformal_set\":null,\"score\":0.12,\"noul\":true,\"degraded\":false}}}",
+        "expected_outcome": "model_abstained",
+        "expected_decision": "escalate",
+        "expected_pass": false,
+        "expected_escalate": true,
+        "expected_reason": "model_abstained"
+      },
+      {
+        "name": "pr_triage_degraded_backend",
+        "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"reference-deterministic-v1\",\"degraded\":true,\"slots\":{\"triage_decision\":{\"value\":\"pass\",\"conformal_set\":[\"pass\"],\"score\":0.99,\"noul\":false,\"degraded\":true}}}",
+        "expected_outcome": "model_abstained",
+        "expected_decision": "escalate",
+        "expected_pass": false,
+        "expected_escalate": true,
+        "expected_reason": "model_abstained"
+      },
+      {
+        "name": "pr_triage_refused_uncalibrated",
+        "raw_reply": "{\"status\":\"refused\",\"schema_version\":1,\"refusal\":{\"kind\":\"calibration_entry_missing\"},\"message\":\"not calibrated\"}",
+        "expected_outcome": "request_refused",
+        "expected_decision": "escalate",
+        "expected_pass": false,
+        "expected_escalate": true,
+        "expected_reason": "request_refused:calibration_entry_missing"
+      },
+      {
+        "name": "pr_triage_backend_failed",
+        "raw_reply": "{\"status\":\"error\",\"schema_version\":1,\"error\":{\"kind\":\"overloaded\"},\"message\":\"busy\"}",
+        "expected_outcome": "backend_failed",
+        "expected_decision": "escalate",
+        "expected_pass": false,
+        "expected_escalate": true,
+        "expected_reason": "backend_failed:overloaded"
+      },
+      {
+        "name": "pr_triage_unparseable_reply",
+        "raw_reply": "{\"status\":\"ok\",\"schema_version\":99}",
+        "expected_outcome": "unavailable",
+        "expected_decision": "escalate",
+        "expected_pass": false,
+        "expected_escalate": true,
+        "expected_reason": "unavailable:reply_unparseable"
+      }
+    ],
+    "caller_record_vectors": [
+      {
+        "name": "pr_triage_decision_record",
+        "record": {
+          "record": "lappi.caller_record",
+          "record_version": 1,
+          "kind": "decision",
+          "record_id": "0123456789abcdef0123456789abcdef",
+          "app": "devcouncil",
+          "app_version": "0.2.5",
+          "decision_point": "pr.triage.v1",
+          "created_at": "2026-10-06T12:00:00Z",
+          "admission": "not_admitted",
+          "facts": {
+            "files_changed": 1,
+            "gate_outcome": "success"
+          },
+          "app_choice": {
+            "route": "fast_pass"
+          },
+          "lappi": {
+            "asked": true,
+            "task": "pr.triage.v1",
+            "reading": "model_answered",
+            "kind": null,
+            "backend": "qd-metal/lappi-pr-v1",
+            "slots": {
+              "triage_decision": {
+                "value": "pass",
+                "score": 0.94
+              }
+            },
+            "latency_ms": 18
+          },
+          "redaction": {
+            "policy": "dcredact+credentials",
+            "fields_redacted": 0
+          }
+        }
+      },
+      {
+        "name": "pr_triage_outcome_record",
+        "record": {
+          "record": "lappi.caller_record",
+          "record_version": 1,
+          "kind": "outcome",
+          "record_id": "0123456789abcdef0123456789abcdef",
+          "app": "devcouncil",
+          "app_version": "0.2.5",
+          "decision_point": "pr.triage.v1",
+          "created_at": "2026-10-06T12:01:00Z",
+          "admission": "not_admitted",
+          "observed": {
+            "full_review_findings": 0,
+            "missed_finding": false
+          },
+          "redaction": {
+            "policy": "dcredact+credentials",
+            "fields_redacted": 0
+          }
+        }
+      }
+    ]
   }
 }

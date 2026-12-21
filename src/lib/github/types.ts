@@ -205,6 +205,8 @@ export interface PullRequestInfo {
   is_cross_repository?: boolean;
   /** Login of the head repository's owner; empty when gh did not report it. */
   head_owner?: string;
+  /** Head commit OID reported by `gh pr list --json headRefOid`; empty when unavailable. */
+  head_oid?: string;
 }
 
 /** Mirrors `PullRequestCheckRun` in src-tauri/src/github/mod.rs. */
@@ -237,6 +239,25 @@ export interface CheckRunAnnotationsReport {
   error: string | null;
 }
 
+/** Mirrors `FailedCheckStep` in src-tauri/src/github/pr_coordinator.rs. */
+export interface FailedCheckStep {
+  name: string;
+  error_lines: string[];
+}
+
+/** Mirrors `CheckRunLogsReport` in src-tauri/src/github/pr_coordinator.rs. */
+export interface CheckRunLogsReport {
+  available: boolean;
+  check_run_id: number;
+  head_oid: string;
+  cached: boolean;
+  failed_steps: FailedCheckStep[];
+  log_tail: string;
+  truncated: boolean;
+  total_bytes: number;
+  error: string | null;
+}
+
 /** Mirrors `PrPreflightCiNote` in src-tauri/src/github/pr_preflight.rs. */
 export interface PrPreflightCiNote {
   status: string;
@@ -254,6 +275,27 @@ export interface PrPreflightMergeability {
   reason: string | null;
 }
 
+/** Mirrors `PrPreflightCollisionRadar` in src-tauri/src/github/pr_preflight.rs. */
+export interface PrPreflightCollisionRadar {
+  state: string;
+  odb_conflicts: number;
+  claim_conflicts: number;
+  semantic_conflicts: number;
+  conflict_paths: string[];
+  truncated: boolean;
+  reason: string | null;
+}
+
+/** Mirrors `PrPreflightDevmapBlast` in src-tauri/src/github/pr_preflight.rs. */
+export interface PrPreflightDevmapBlast {
+  available: boolean;
+  changed_files_count: number;
+  total_impacted: number;
+  affected_tests_count: number;
+  truncated: boolean;
+  reason: string | null;
+}
+
 /** Mirrors `PrPreflightReport` in src-tauri/src/github/pr_preflight.rs. */
 export interface PrPreflightReport {
   verdict: string;
@@ -266,6 +308,8 @@ export interface PrPreflightReport {
   dirty_files_count: number;
   ci_note: PrPreflightCiNote;
   mergeability: PrPreflightMergeability;
+  collision_radar: PrPreflightCollisionRadar;
+  devmap_blast: PrPreflightDevmapBlast;
   ci_status: string;
   failing_checks: PullRequestCheckRun[];
   pending_checks: PullRequestCheckRun[];
@@ -326,6 +370,7 @@ export interface PrOrderReport {
   cycles: number[][];
   unindexed_files: string[];
   warnings: string[];
+  from_cache: boolean;
 }
 
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
@@ -366,7 +411,15 @@ export type PrMergeMethod = "merge" | "squash" | "rebase";
 
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
-  | { kind: "create"; title: string; body: string; base: string; draft: boolean }
+  | {
+      kind: "create";
+      title: string;
+      body: string;
+      base: string;
+      draft: boolean;
+      override_preflight?: boolean;
+      override_reason?: string;
+    }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
   | {
       kind: "merge";
@@ -375,6 +428,7 @@ export type PrAction =
       delete_branch: boolean;
       head_oid: string;
       override_preflight?: boolean;
+      override_reason?: string;
     };
 
 /**
