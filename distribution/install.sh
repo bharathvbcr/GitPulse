@@ -141,6 +141,7 @@ case "$OS" in
       arm64|aarch64) TARGET="aarch64-unknown-linux-musl" ;;
       *) die "unsupported Linux architecture: $ARCH" ;;
     esac
+    SUITE_BINARIES="${SUITE_BINARIES} manvi-proxy-bridge"
     ;;
   *)
     die "unsupported OS '$OS'; on Windows use distribution/install.ps1 or winget install vbcr.Waylode"

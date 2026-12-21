@@ -696,13 +696,56 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(yaml).not.toMatch(/ghp_|sk-ant-|AKIA/);
   });
 
-  it("Containerfile.headless packages all 10 headless binaries without GUI/display deps", () => {
+  it("bootstrap.sh downloads, SHA-256 verifies, and installs manvi-proxy-bridge beside manvi", () => {
+    const s = sandbox();
+    const binDir = path.join(s.dir, "out-bin");
+    const mockAssets = path.join(s.dir, "mock-assets");
+    mkdirSync(mockAssets, { recursive: true });
+    const arch = process.arch === "arm64" ? "arm64" : "amd64";
+    const manviAsset = `manvi-linux-${arch}`;
+    const bridgeAsset = `manvi-proxy-bridge-linux-${arch}`;
+    writeFileSync(path.join(mockAssets, manviAsset), "#!/bin/sh\necho manvi\n", { mode: 0o755 });
+    writeFileSync(path.join(mockAssets, bridgeAsset), "#!/bin/sh\necho bridge\n", { mode: 0o755 });
+
+    const sha = (p: string) =>
+      spawnSync("/bin/sh", ["-c", `sha256sum "${p}" | awk '{print $1}'`], { encoding: "utf8" }).stdout.trim();
+    const sums = `${sha(path.join(mockAssets, manviAsset))}  ${manviAsset}\n${sha(path.join(mockAssets, bridgeAsset))}  ${bridgeAsset}\n`;
+    writeFileSync(path.join(mockAssets, "SHA256SUMS.txt"), sums, "utf8");
+
+    s.stub(
+      "curl",
+      `OUT=""\nURL=""\nwhile [ "$#" -gt 0 ]; do\n  case "$1" in\n    -o) OUT="$2"; shift 2 ;;\n    --max-time) shift 2 ;;\n    https://*) URL="$1"; shift ;;\n    *) shift ;;\n  esac\ndone\ncp "${mockAssets}/$(basename "$URL")" "$OUT"`,
+    );
+
+    const res = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", binDir, "--skip-waylode", "--skip-devmap"],
+      { encoding: "utf8", env: { PATH: `${s.stubs}:/usr/bin:/bin`, HOME: s.home } },
+    );
+    expect(res.status, res.stdout + res.stderr).toBe(0);
+    expect(existsSync(path.join(binDir, "manvi"))).toBe(true);
+    expect(existsSync(path.join(binDir, "manvi-proxy-bridge"))).toBe(true);
+  });
+
+  it("Containerfile.headless packages all 11 headless binaries including manvi-proxy-bridge without GUI/display deps", () => {
     const df = readFileSync(containerfile, "utf8");
     const nonComments = df
       .split("\n")
       .filter((line) => !line.trimStart().startsWith("#"))
       .join("\n");
-    for (const bin of ["git", "wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "devmap", "dcstore", "dcverify", "dcgrep", "manvi"]) {
+    for (const bin of [
+      "git",
+      "wayloded",
+      "waylode-mcp",
+      "waylode-hook",
+      "waylode-ptyd",
+      "devmap",
+      "dcstore",
+      "dcverify",
+      "dcgrep",
+      "manvi",
+      "manvi-proxy-bridge",
+    ]) {
       expect(nonComments, bin).toContain(bin);
     }
     expect(nonComments).toContain("--no-default-features");

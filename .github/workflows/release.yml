@@ -676,6 +676,9 @@ jobs:
           # Note: on Windows, gusset (O_NOFOLLOW) is Unix-only so manvi.exe builds with CGO_ENABLED=0.
           (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi${EXT}" ./cmd/manvi)
           (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/anthropic-account${EXT}" ./cmd/anthropic-account)
+          if [ "$GOOS" = "linux" ]; then
+            (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi-proxy-bridge" ./cmd/manvi-proxy-bridge)
+          fi
           cargo build --manifest-path _suite_deps/Manvi/native/Cargo.toml --locked --release --target "$TARGET" -p manvi-desktop --bin manvi-desktop
 
       - name: Stage Unified Headless Suite Archive
@@ -708,8 +711,14 @@ jobs:
           cp "${RUNNER_TEMP}/manvi${EXT}" "${STAGE_DIR}/manvi${EXT}"
           cp "${RUNNER_TEMP}/anthropic-account${EXT}" "${STAGE_DIR}/anthropic-account${EXT}"
           cp "_suite_deps/Manvi/native/target/${TARGET}/release/manvi-desktop${EXT}" "${STAGE_DIR}/manvi-desktop${EXT}"
+          if [ "$GOOS" = "linux" ]; then
+            cp "${RUNNER_TEMP}/manvi-proxy-bridge" "${STAGE_DIR}/manvi-proxy-bridge"
+          fi
 
           expected=(wl wayloded waylode-mcp waylode-hook waylode-ptyd devcouncil devmap dcstore dcverify dcgrep dcredact manvi manvi-desktop anthropic-account)
+          if [ "$GOOS" = "linux" ]; then
+            expected+=(manvi-proxy-bridge)
+          fi
           for bin in "${expected[@]}"; do
             test -f "${STAGE_DIR}/${bin}${EXT}" || { echo "::error::Missing suite binary ${bin}${EXT}"; exit 1; }
           done

@@ -9,6 +9,7 @@ import {
   REQUIRED_TARGETS,
   SUITE_BINARIES,
   buildSuiteLock,
+  expectedSuiteBinaries,
   readSidecarPins,
   readSuiteSchemas,
   suiteArchiveName,
@@ -54,14 +55,15 @@ function makeFakeEnv(options: {
 
   const cleanVersion = options.version.replace(/^v/, "");
   const target = currentTarget();
+  const targetBinaries = expectedSuiteBinaries(target);
 
-  // Build unified 14-binary waylode-suite archive for the current host target.
-  for (const bin of SUITE_BINARIES) {
+  // Build unified waylode-suite archive for the current host target (15 binaries on Linux, 14 on macOS).
+  for (const bin of targetBinaries) {
     writeFileSync(path.join(suiteSrc, bin), `#!/bin/sh\necho ${bin}\n`, { mode: 0o755 });
   }
   const suiteArchive = suiteArchiveName(cleanVersion, target);
   const suiteArchivePath = path.join(serverDir, suiteArchive);
-  const tarRes = spawnSync("tar", ["-czf", suiteArchivePath, "-C", suiteSrc, ...SUITE_BINARIES], { encoding: "utf8" });
+  const tarRes = spawnSync("tar", ["-czf", suiteArchivePath, "-C", suiteSrc, ...targetBinaries], { encoding: "utf8" });
   if (tarRes.status !== 0) throw new Error(`tar unified suite failed: ${tarRes.stderr}`);
 
   const suiteSha = sha256(suiteArchivePath);
@@ -193,7 +195,7 @@ describe("distribution/install.sh (lockfile suite meta-installer)", () => {
         env: { PATH: env.binDir, HOME: env.root, WAYLODE_CONFIG_DIR: env.cfgDir, TMPDIR: env.root },
       });
       expect(res.status, res.stdout + res.stderr).toBe(0);
-      for (const bin of SUITE_BINARIES) {
+      for (const bin of expectedSuiteBinaries(currentTarget())) {
         const installed = path.join(env.prefixDir, "bin", bin);
         expect(existsSync(installed), `missing installed binary ${bin}`).toBe(true);
       }

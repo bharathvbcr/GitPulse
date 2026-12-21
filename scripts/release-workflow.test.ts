@@ -299,9 +299,14 @@ describe("release workflow contracts", () => {
     expect(buildManvi).toContain(
       'cargo build --manifest-path _suite_deps/Manvi/native/Cargo.toml --locked --release --target "$TARGET" -p manvi-desktop --bin manvi-desktop',
     );
+    expect(buildManvi).toContain(
+      'CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi-proxy-bridge" ./cmd/manvi-proxy-bridge',
+    );
     expect(stageSuite).toContain(
       'cp "_suite_deps/Manvi/native/target/${TARGET}/release/manvi-desktop${EXT}" "${STAGE_DIR}/manvi-desktop${EXT}"',
     );
+    expect(stageSuite).toContain('cp "${RUNNER_TEMP}/manvi-proxy-bridge" "${STAGE_DIR}/manvi-proxy-bridge"');
+    expect(stageSuite).toContain("expected+=(manvi-proxy-bridge)");
     expect(headlessSuite).not.toContain("_suite_deps/Manvi/crates/manvi-desktop");
   });
 
