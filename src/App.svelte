@@ -2001,7 +2001,7 @@
         {#if agentsShed}
           <Skeleton variant="pane-shell" />
         {:else}
-          <LazyView load={loadAgentsView} name="Agents" />
+          <LazyView load={loadAgentsView} name="Agents" props={{ active: $interfaceStore.globalSurface === "agents" }} />
         {/if}
       </div>
     </svelte:boundary>
