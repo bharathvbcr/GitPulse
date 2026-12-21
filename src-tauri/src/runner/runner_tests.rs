@@ -2113,6 +2113,7 @@ fn a_registry_entry_is_what_the_view_shows() {
         label: "Mini".into(),
         added_at: NOW_MS,
         origin: Origin::Provisioned,
+        transport: super::registry::RunnerTransport::Ssh,
         ssh: SshRef {
             config: None,
             config_file: Some("/a/ssh_config".into()),
@@ -3303,6 +3304,7 @@ fn a_key_that_differs_from_one_on_record_is_refused_without_asking() {
         label: "other".into(),
         added_at: 1,
         origin: Origin::User,
+        transport: super::registry::RunnerTransport::Ssh,
         ssh: SshRef {
             config: Some("user".into()),
             config_file: None,
@@ -3458,6 +3460,7 @@ fn remove_refuses_provisioned_cloud_vm_without_teardown() {
             label: "Cloud VM 1".into(),
             added_at: NOW_MS,
             origin: Origin::Provisioned,
+            transport: super::registry::RunnerTransport::Ssh,
             ssh: SshRef {
                 config: None,
                 config_file: Some(
@@ -3939,6 +3942,7 @@ fn a_registration_cannot_carry_a_host_ca() {
         host: "10.0.0.1".into(),
         identity_file: "/Users/a/.ssh/id_ed25519".into(),
         host_public_key: key.into(),
+        transport: super::provision::RunnerTransport::Ssh,
     };
     assert!(registration(HOST_KEY).validate().is_ok());
     let ca = format!("@cert-authority 10.0.0.1 ssh-ed25519 {}", key_b64(HOST_KEY));

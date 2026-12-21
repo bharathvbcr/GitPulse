@@ -826,7 +826,8 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     let err = ssh_driver.provision(&req()).unwrap_err();
     assert!(err.contains("first connection"), "{err}");
 
-    // 3. cloud_init dispatches and renders secret-free user-data.
+    // 3. cloud_init dispatches, stages user-data + meta-data with embedded bootstrap.sh,
+    //    and never embeds secrets.
     let mut ci_cfg = ssh_cfg.clone();
     ci_cfg.provider = PROVIDER_CLOUD_INIT.into();
     save_config(&config_path(&fx.state), &ci_cfg).unwrap();
@@ -834,6 +835,16 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     assert_eq!(ci_driver.kind(), PROVIDER_CLOUD_INIT);
     let ci_out = ci_driver.provision(&req()).unwrap();
     assert!(ci_out.resource_id.starts_with("cloud-init/"));
+    let staged_dir = fx.dir.path().join("cloud-init").join(&req().alias);
+    let staged_user_data = std::fs::read_to_string(staged_dir.join("user-data")).unwrap();
+    let staged_meta_data = std::fs::read_to_string(staged_dir.join("meta-data")).unwrap();
+    assert!(staged_user_data.starts_with("#cloud-config"));
+    assert!(staged_user_data.contains("write_files:"));
+    assert!(staged_user_data.contains("/usr/local/share/waylode/bootstrap.sh"));
+    assert!(staged_user_data.contains("encoding: b64"));
+    assert!(!staged_user_data.contains("PRIVATE-KEY"));
+    assert!(staged_meta_data.contains("instance-id:"));
+    assert!(staged_meta_data.contains("local-hostname: gp-cloud-1"));
     assert_eq!(ci_driver.teardown(&ci_out.resource_id), Teardown::Destroyed);
 
     let userdata = render_cloud_init_user_data(
@@ -843,6 +854,7 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     )
     .unwrap();
     assert!(userdata.starts_with("#cloud-config"));
+    assert!(userdata.contains("/usr/local/share/waylode/bootstrap.sh"));
     assert!(userdata.contains("--trust-folder '/workspace'"));
     assert!(!userdata.contains("PRIVATE KEY"));
     assert!(render_cloud_init_user_data("root", "ssh-ed25519 AAAA", None).is_err());
@@ -851,11 +863,65 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
             .is_err()
     );
 
-    // 4. oci_local and oci_remote dispatch cleanly and validate runtime/image.
+    // 4. oci_local and oci_remote execute podman/docker/ssh lifecycle commands,
+    //    return OciExec transport for oci_local, and map missing containers to AlreadyGone.
+    let bin_dir = fx.dir.path().join("mock-bin");
+    let containers_dir = fx.dir.path().join("mock-containers");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&containers_dir).unwrap();
+    let podman_log = fx.dir.path().join("podman.log");
+    let ssh_log = fx.dir.path().join("ssh.log");
+
+    let podman_script = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> '{}'\n\
+         sub=\"$1\"; shift\n\
+         if [ \"$sub\" = \"run\" ]; then\n\
+           name=\"\"\n\
+           while [ $# -gt 0 ]; do\n\
+             if [ \"$1\" = \"--name\" ]; then name=\"$2\"; shift 2; continue; fi\n\
+             shift\n\
+           done\n\
+           touch '{}/'\"$name\"\n\
+           echo \"cid-$name\"\n\
+           exit 0\n\
+         elif [ \"$sub\" = \"rm\" ]; then\n\
+           for arg in \"$@\"; do name=\"$arg\"; done\n\
+           if [ -f '{}/'\"$name\" ]; then\n\
+             rm -f '{}/'\"$name\"\n\
+             exit 0\n\
+           else\n\
+             echo \"Error: no container with name or ID $name found: no such container\" >&2\n\
+             exit 125\n\
+           fi\n\
+         fi\n\
+         exit 0\n",
+        podman_log.display(),
+        containers_dir.display(),
+        containers_dir.display(),
+        containers_dir.display(),
+    );
+    crate::test_support::write_path_stub(&bin_dir, "podman", &podman_script, "");
+
+    let ssh_script = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> '{}'\n\
+         exit 0\n",
+        ssh_log.display(),
+    );
+    crate::test_support::write_path_stub(&bin_dir, "ssh", &ssh_script, "");
+
+    let serial = crate::test_support::env::env_serial();
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let env_bind = crate::test_support::env::bind_env(&serial)
+        .set("PATH", format!("{}:{orig_path}", bin_dir.display()));
+
     let mut oci_local_cfg = ssh_cfg.clone();
     oci_local_cfg.provider = PROVIDER_OCI_LOCAL.into();
     oci_local_cfg.region = "local".into();
     oci_local_cfg.endpoint = None;
+    oci_local_cfg.identity_file = None;
+    oci_local_cfg.host_public_key = None;
     oci_local_cfg.oci_runtime = Some("podman".into());
     oci_local_cfg.oci_image = Some("ghcr.io/bharathvbcr/waylode-headless:v0.2.0".into());
     save_config(&config_path(&fx.state), &oci_local_cfg).unwrap();
@@ -864,26 +930,179 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     let oci_local_out = oci_local.provision(&req()).unwrap();
     assert_eq!(oci_local_out.registration.host, "127.0.0.1");
     assert_eq!(
+        oci_local_out.registration.transport,
+        RunnerTransport::OciExec {
+            runtime: "podman".into(),
+            container: "waylode-gp-cloud-1".into(),
+            user: Some("waylode".into()),
+            workdir: Some("/home/waylode/workspace".into()),
+        }
+    );
+    let podman_calls = std::fs::read_to_string(&podman_log).unwrap();
+    assert!(podman_calls.contains("run -d --name waylode-gp-cloud-1"));
+    assert!(podman_calls.contains(":/home/waylode/workspace"));
+    assert!(podman_calls.contains("sleep infinity"));
+    assert_eq!(
         oci_local.teardown(&oci_local_out.resource_id),
         Teardown::Destroyed
     );
+    // Second teardown of the already-removed container maps to AlreadyGone.
+    assert_eq!(
+        oci_local.teardown(&oci_local_out.resource_id),
+        Teardown::AlreadyGone
+    );
 
-    let mut oci_remote_cfg = oci_local_cfg.clone();
+    let mut oci_remote_cfg = ssh_cfg.clone();
     oci_remote_cfg.provider = PROVIDER_OCI_REMOTE.into();
+    oci_remote_cfg.region = "local".into();
     oci_remote_cfg.endpoint = Some("oci-host.internal".into());
     oci_remote_cfg.oci_runtime = Some("docker".into());
+    oci_remote_cfg.oci_image = Some("ghcr.io/bharathvbcr/waylode-headless:v0.2.0".into());
     save_config(&config_path(&fx.state), &oci_remote_cfg).unwrap();
     let oci_remote = configured(Some(&fx.state), None).unwrap();
     assert_eq!(oci_remote.kind(), PROVIDER_OCI_REMOTE);
     let oci_remote_out = oci_remote.provision(&req()).unwrap();
     assert_eq!(oci_remote_out.registration.host, "oci-host.internal");
+    assert_eq!(oci_remote_out.registration.transport, RunnerTransport::Ssh);
     assert_eq!(
         oci_remote.teardown(&oci_remote_out.resource_id),
         Teardown::Destroyed
     );
+    let ssh_calls = std::fs::read_to_string(&ssh_log).unwrap();
+    assert!(ssh_calls.contains("StrictHostKeyChecking=yes"));
+    assert!(ssh_calls.contains("waylode@oci-host.internal"));
+    assert!(ssh_calls.contains("docker"));
+
+    drop(env_bind);
+    drop(serial);
 
     // Reject unallowlisted OCI runtime.
     let mut bad_rt = oci_local_cfg;
     bad_rt.oci_runtime = Some("runc;rm".into());
     assert!(bad_rt.validate().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn oci_local_runner_probes_over_exec_pipe_without_ssh_config_or_known_hosts() {
+    let fx = Fx::new();
+    let bin_dir = fx.dir.path().join("mock-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let exec_log = fx.dir.path().join("podman-exec.log");
+
+    // Mock podman that handles `run`, `exec` (answering the probe script), and `rm`.
+    let podman_script = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> '{}'\n\
+         sub=\"$1\"; shift\n\
+         if [ \"$sub\" = \"run\" ]; then\n\
+           echo \"cid-local\"\n\
+           exit 0\n\
+         elif [ \"$sub\" = \"exec\" ]; then\n\
+           # Consume stdin (probe script) and emit the expected probe marker output.\n\
+           cat >/dev/null\n\
+           printf 'WAYLODE-PROBE-BEGIN v1\\n'\n\
+           printf 'os=Linux\\n'\n\
+           printf 'arch=x86_64\\n'\n\
+           printf 'login_path=/usr/local/bin:/usr/bin:/bin\\n'\n\
+           printf 'login_path_helpers=ok\\n'\n\
+           printf 'git_path=/usr/bin/git\\n'\n\
+           printf 'git_version=git version 2.43.0\\n'\n\
+           printf 'git_receive_pack=/usr/lib/git-core/git-receive-pack\\n'\n\
+           printf 'git_upload_pack=/usr/lib/git-core/git-upload-pack\\n'\n\
+           printf 'tmux_path=/usr/bin/tmux\\n'\n\
+           printf 'tmux_version=tmux 3.4\\n'\n\
+           printf 'waylode_ptyd_path=/usr/local/bin/waylode-ptyd\\n'\n\
+           printf 'waylode_ptyd_version=0.2.0\\n'\n\
+           printf 'waylode_ptyd_connect=yes\\n'\n\
+           printf 'claude_path=/usr/local/bin/claude\\n'\n\
+           printf 'claude_version=1.0.0\\n'\n\
+           printf 'free_kib=52428800\\n'\n\
+           printf 'runner_dir=ok\\n'\n\
+           printf 'WAYLODE-PROBE-END\\n'\n\
+           exit 0\n\
+         elif [ \"$sub\" = \"rm\" ]; then\n\
+           exit 0\n\
+         fi\n\
+         exit 0\n",
+        exec_log.display(),
+    );
+    crate::test_support::write_path_stub(&bin_dir, "podman", &podman_script, "");
+
+    let serial = crate::test_support::env::env_serial();
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let env_bind = crate::test_support::env::bind_env(&serial)
+        .set("PATH", format!("{}:{orig_path}", bin_dir.display()));
+
+    let oci_local_cfg = CloudConfig {
+        version: 1,
+        provider: PROVIDER_OCI_LOCAL.into(),
+        region: "local".into(),
+        profile: None,
+        owner_tag: "bharath".into(),
+        monthly_budget_cap_cents: 0,
+        identity_file: None,
+        user: Some("waylode".into()),
+        arch: Some("x86_64".into()),
+        subnet_id: None,
+        security_group_ids: vec![],
+        instance_type: None,
+        idle_destroy_after_s: Some(1800),
+        max_lifetime_s: None,
+        endpoint: None,
+        host_public_key: None,
+        oci_image: Some("ghcr.io/bharathvbcr/waylode-headless:v0.2.0".into()),
+        oci_runtime: Some("podman".into()),
+    };
+    save_config(&config_path(&fx.state), &oci_local_cfg).unwrap();
+    let driver = configured(Some(&fx.state), None).unwrap();
+
+    // RunnerService has ssh=/usr/bin/false and NO ssh_config or known_hosts_file.
+    let svc = RunnerService::new(Deps {
+        state_path: Some(fx.state.clone()),
+        ssh: SshEnv {
+            ssh: PathBuf::from("/usr/bin/false"),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        },
+        multiplexing_note: None,
+        confirm: Arc::new(|_, _| true),
+        clock: Arc::new(|| 1_700_000_000_000),
+        max_bundle_bytes: 1024 * 1024,
+        provisioner: Some(driver),
+        tokens: Arc::new(crate::runner::mac_signin::NoTokens),
+    });
+
+    let vm = svc.provision_vm(req()).unwrap();
+    let saved = registry::load(Some(&fx.state)).unwrap();
+    assert_eq!(saved.runners[0].ssh.config_file, None);
+    assert_eq!(saved.runners[0].ssh.known_hosts_file, None);
+    assert!(matches!(
+        saved.runners[0].transport,
+        RunnerTransport::OciExec { .. }
+    ));
+
+    let probe = svc.probe(&vm.id).unwrap();
+    assert!(
+        probe.ready,
+        "probe should succeed over podman exec: {probe:?}"
+    );
+    let after_probe = registry::load(Some(&fx.state)).unwrap();
+    assert_eq!(
+        after_probe.runners[0]
+            .tools
+            .as_ref()
+            .and_then(|t| t.waylode_ptyd.as_deref()),
+        Some("/usr/local/bin/waylode-ptyd")
+    );
+
+    let log = std::fs::read_to_string(&exec_log).unwrap();
+    assert!(log.contains("exec -i -u waylode -w /home/waylode/workspace waylode-gp-cloud-1"));
+
+    let torn = svc.teardown_vm(&vm.id, true).unwrap();
+    assert_eq!(torn.result, "destroyed");
+
+    drop(env_bind);
+    drop(serial);
 }

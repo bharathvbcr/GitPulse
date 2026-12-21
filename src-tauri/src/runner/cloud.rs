@@ -37,13 +37,14 @@
 use super::provision::{
     is_aws_provider, is_supported_provider, is_valid_generic_region, looks_like_credential,
     validate_host_public_key, ProvisionOutcome, ProvisionRequest, Provisioner, ProvisionerRegistry,
-    Registration, Teardown, PROVIDER_AWS, PROVIDER_AWS_EC2, PROVIDER_CLOUD_INIT,
+    Registration, RunnerTransport, Teardown, PROVIDER_AWS, PROVIDER_AWS_EC2, PROVIDER_CLOUD_INIT,
     PROVIDER_OCI_LOCAL, PROVIDER_OCI_REMOTE, PROVIDER_SSH_GENERIC,
 };
 use super::registry;
 use super::service::plain;
-use super::ssh::{is_recorded_path, validate_alias};
+use super::ssh::{is_recorded_path, stderr_tail, validate_alias};
 use crate::engine::process::run_bounded_capped;
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -890,6 +891,7 @@ impl Provisioner for CloudProvisioner {
                 host,
                 identity_file: identity_file.to_string(),
                 host_public_key: key,
+                transport: RunnerTransport::Ssh,
             },
             hourly_cost_cents: result
                 .get("hourly_cost_cents")
@@ -990,6 +992,7 @@ impl Provisioner for SshGenericProvisioner {
             host: endpoint.to_string(),
             identity_file: identity_file.to_string(),
             host_public_key: host_public_key.to_string(),
+            transport: RunnerTransport::Ssh,
         };
         registration.validate()?;
         Ok(ProvisionOutcome {
@@ -1010,6 +1013,10 @@ impl Provisioner for SshGenericProvisioner {
         }
     }
 }
+
+/// Embedded POSIX bootstrap script delivered via cloud-init `write_files` so
+/// rendered `user-data` bundles are completely self-contained.
+const BOOTSTRAP_SCRIPT: &str = include_str!("../../../scripts/cloud/bootstrap.sh");
 
 /// Renders a declarative `cloud-init` user-data payload for any cloud or
 /// hypervisor (Hetzner, GCP, Libvirt, etc.). Security invariant: only the
@@ -1048,6 +1055,7 @@ pub fn render_cloud_init_user_data(
         }
         None => String::new(),
     };
+    let bootstrap_b64 = base64::engine::general_purpose::STANDARD.encode(BOOTSTRAP_SCRIPT);
     Ok(format!(
         "#cloud-config\n\
          package_update: true\n\
@@ -1056,20 +1064,57 @@ pub fn render_cloud_init_user_data(
            - curl\n\
            - git\n\
            - openssh-server\n\
+           - tar\n\
          users:\n\
            - name: {user}\n\
              shell: /bin/sh\n\
              sudo: false\n\
              ssh_authorized_keys:\n\
                - {pubkey}\n\
+         write_files:\n\
+           - path: /usr/local/share/waylode/bootstrap.sh\n\
+             permissions: '0755'\n\
+             owner: root:root\n\
+             encoding: b64\n\
+             content: {bootstrap_b64}\n\
          runcmd:\n\
            - [sh, -c, \"su - {user} -c '/usr/local/share/waylode/bootstrap.sh{trust_cmd}'\"]\n"
     ))
 }
 
+/// Renders a portable `NoCloud` `meta-data` payload for `alias`.
+pub fn render_cloud_init_meta_data(alias: &str) -> Result<String, String> {
+    validate_alias(alias).map_err(|e| e.message)?;
+    Ok(format!(
+        "instance-id: waylode-{alias}\nlocal-hostname: {alias}\n"
+    ))
+}
+
+fn write_private_file(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create directory {}: {e}", parent.display()))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    file.write_all(content)
+        .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("Could not flush {}: {e}", path.display()))?;
+    Ok(())
+}
+
 /// Declarative `cloud-init` provisioner (`cloud_init`): validates the
-/// out-of-band pinned host public key and renders secret-free `cloud-init`
-/// user-data alongside the runner registration.
+/// out-of-band pinned host public key and stages secret-free `user-data` and
+/// `meta-data` files in the state directory alongside the runner registration.
 pub struct CloudInitProvisioner {
     state_path: PathBuf,
 }
@@ -1081,6 +1126,12 @@ impl CloudInitProvisioner {
 
     fn config(&self) -> Result<CloudConfig, String> {
         load_config(&config_path(&self.state_path))
+    }
+
+    /// Directory where `user-data` and `meta-data` are staged for `alias`.
+    pub fn seed_dir(&self, alias: &str) -> PathBuf {
+        let base = self.state_path.parent().unwrap_or_else(|| Path::new("."));
+        base.join("cloud-init").join(alias)
     }
 }
 
@@ -1121,14 +1172,23 @@ impl Provisioner for CloudInitProvisioner {
                 "The registration has no pinned host key, so it was refused: Waylode never trusts a server on its first connection."
                     .to_string()
             })?;
+        let pubkey = read_public_key(identity_file)?;
+        let user_data = render_cloud_init_user_data(cfg.user(), &pubkey, None)?;
+        let meta_data = render_cloud_init_meta_data(&req.alias)?;
         let registration = Registration {
             alias: req.alias.clone(),
             user: cfg.user().to_string(),
             host: endpoint.to_string(),
             identity_file: identity_file.to_string(),
             host_public_key: host_public_key.to_string(),
+            transport: RunnerTransport::Ssh,
         };
         registration.validate()?;
+
+        let seed = self.seed_dir(&req.alias);
+        write_private_file(&seed.join("user-data"), user_data.as_bytes())?;
+        write_private_file(&seed.join("meta-data"), meta_data.as_bytes())?;
+
         Ok(ProvisionOutcome {
             resource_id: format!("cloud-init/{}/{}", cfg.region, req.alias),
             registration,
@@ -1137,19 +1197,29 @@ impl Provisioner for CloudInitProvisioner {
     }
 
     fn teardown(&self, resource_id: &str) -> Teardown {
-        if resource_id.starts_with("cloud-init/") {
-            Teardown::Destroyed
-        } else {
-            Teardown::Failed(format!(
+        let Some(rest) = resource_id.strip_prefix("cloud-init/") else {
+            return Teardown::Failed(format!(
                 "'{}' is not a cloud_init resource id.",
                 plain(resource_id, 80)
-            ))
+            ));
+        };
+        if let Some((_, alias)) = rest.split_once('/') {
+            if validate_alias(alias).is_ok() {
+                let seed = self.seed_dir(alias);
+                if seed.exists() {
+                    let _ = std::fs::remove_dir_all(&seed);
+                }
+            }
         }
+        Teardown::Destroyed
     }
 }
 
 /// Default minimal headless OCI image reference for `oci_local` and `oci_remote`.
 pub const DEFAULT_OCI_IMAGE: &str = "ghcr.io/bharathvbcr/waylode-headless:latest";
+
+/// Default workspace mount point inside local headless OCI containers.
+pub const DEFAULT_OCI_WORKSPACE: &str = "/home/waylode/workspace";
 
 /// Local or remote OCI container provisioner (`oci_local`, `oci_remote`) using
 /// `podman` or `docker` with the minimal headless OCI image.
@@ -1167,23 +1237,171 @@ impl OciProvisioner {
         load_config(&config_path(&self.state_path))
     }
 
-    /// Builds a validated argv for launching the headless OCI container
-    /// (no shell interpolation, strict runtime allowlist).
-    pub fn run_argv(&self, cfg: &CloudConfig, container_name: &str) -> Result<Vec<String>, String> {
+    /// Host workspace directory bind-mounted into a local OCI container.
+    pub fn workspace_dir(&self, container_name: &str) -> PathBuf {
+        let base = self.state_path.parent().unwrap_or_else(|| Path::new("."));
+        base.join("oci-workspaces").join(container_name)
+    }
+
+    fn oci_runtime<'a>(cfg: &'a CloudConfig) -> Result<&'a str, String> {
         let runtime = cfg.oci_runtime.as_deref().unwrap_or("podman");
         if !matches!(runtime, "podman" | "docker") {
             return Err("oci_runtime must be 'podman' or 'docker'.".to_string());
         }
-        let image = cfg.oci_image.as_deref().unwrap_or(DEFAULT_OCI_IMAGE);
-        Ok(vec![
+        Ok(runtime)
+    }
+
+    /// Builds a validated argv for launching the headless OCI container
+    /// (no shell interpolation, strict runtime allowlist, no published TCP
+    /// ports, explicit workspace mount for `oci_local`, long-lived process).
+    pub fn run_argv(&self, cfg: &CloudConfig, container_name: &str) -> Result<Vec<String>, String> {
+        let runtime = Self::oci_runtime(cfg)?;
+        let image = cfg.oci_image.as_deref().unwrap_or(DEFAULT_OCI_IMAGE).trim();
+        if image.is_empty()
+            || image.starts_with('-')
+            || image.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(
+                "oci_image must be a valid image reference without whitespace.".to_string(),
+            );
+        }
+        let mut argv = vec![
             runtime.to_string(),
             "run".to_string(),
             "-d".to_string(),
-            "--rm".to_string(),
             "--name".to_string(),
             container_name.to_string(),
-            image.to_string(),
+        ];
+        if !self.remote {
+            let ws = self.workspace_dir(container_name);
+            let ws_str = ws
+                .to_str()
+                .ok_or_else(|| "OCI workspace path is not valid UTF-8.".to_string())?;
+            argv.push("-v".to_string());
+            argv.push(format!("{ws_str}:{DEFAULT_OCI_WORKSPACE}"));
+        }
+        argv.push(image.to_string());
+        argv.push("sleep".to_string());
+        argv.push("infinity".to_string());
+        Ok(argv)
+    }
+
+    /// Builds a validated argv for stopping and removing an OCI container.
+    pub fn rm_argv(cfg: &CloudConfig, container_name: &str) -> Result<Vec<String>, String> {
+        let runtime = Self::oci_runtime(cfg)?;
+        Ok(vec![
+            runtime.to_string(),
+            "rm".to_string(),
+            "-f".to_string(),
+            container_name.to_string(),
         ])
+    }
+
+    fn run_local_command(argv: &[String], timeout: Duration) -> Result<(i32, String), String> {
+        let Some((program, args)) = argv.split_first() else {
+            return Err("OCI command argv cannot be empty.".to_string());
+        };
+        let path_var = std::env::var_os("PATH");
+        let home = std::env::var_os("HOME");
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut cmd = crate::engine::process::build_capture_command(
+            program,
+            &arg_refs,
+            None,
+            &[],
+            path_var.as_deref(),
+            home.as_deref(),
+        );
+        super::transport::apply_no_window(&mut cmd);
+        for (name, _) in std::env::vars_os() {
+            let key = name.to_string_lossy();
+            if key.starts_with("GITPULSE_") || key.starts_with("WAYLODE_") {
+                cmd.env_remove(&name);
+            }
+        }
+        let out = run_bounded_capped(cmd, program, timeout, None, MAX_RESPONSE_BYTES)
+            .map_err(|err| format!("{program} did not finish: {}", plain(err.message(), 240)))?;
+        if let Some(reason) = out.incomplete {
+            return Err(format!("{program} output {}.", reason.describe()));
+        }
+        Ok((out.status_code, stderr_tail(&out.stderr)))
+    }
+
+    fn run_remote_command(
+        cfg: &CloudConfig,
+        endpoint: &str,
+        identity_file: &str,
+        host_public_key: &str,
+        remote_argv: &[String],
+        timeout: Duration,
+    ) -> Result<(i32, String), String> {
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let (key_type, key_b64) = validate_host_public_key(host_public_key)?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let kh_path =
+            std::env::temp_dir().join(format!("waylode-oci-kh-{}-{nonce:x}", std::process::id()));
+        let _guard = TempFileGuard(kh_path.clone());
+        let line = super::hostkey::host_key_line(endpoint, "22", &key_type, &key_b64);
+        write_private_file(&kh_path, format!("{line}\n").as_bytes())?;
+
+        let mut ssh_args = super::transport::build_common_options(None, Some(&kh_path), None, 0)
+            .map_err(|e| e.message)?;
+        ssh_args.push("-i".to_string());
+        ssh_args.push(identity_file.to_string());
+        ssh_args.push("-o".to_string());
+        ssh_args.push("BatchMode=yes".to_string());
+        ssh_args.push("-o".to_string());
+        ssh_args.push("IdentitiesOnly=yes".to_string());
+        ssh_args.push("-T".to_string());
+        ssh_args.push("--".to_string());
+        ssh_args.push(format!("{}@{endpoint}", cfg.user()));
+        ssh_args.push(super::transport::via::posix_exec_string(remote_argv));
+
+        let mut full = Vec::with_capacity(ssh_args.len() + 1);
+        full.push("ssh".to_string());
+        full.extend(ssh_args);
+        Self::run_local_command(&full, timeout)
+    }
+
+    fn is_missing_container(stderr: &str) -> bool {
+        let lower = stderr.to_ascii_lowercase();
+        lower.contains("no such container")
+            || lower.contains("no container with name or id")
+            || lower.contains("unable to find container")
+            || lower.contains("not found")
+    }
+
+    fn parse_alias_from_resource_id<'a>(&self, resource_id: &'a str) -> Result<&'a str, String> {
+        let expected_prefix = if self.remote {
+            "oci-remote/"
+        } else {
+            "oci-local/"
+        };
+        let Some(rest) = resource_id.strip_prefix(expected_prefix) else {
+            return Err(format!(
+                "'{}' is not a {} resource id.",
+                plain(resource_id, 80),
+                self.kind()
+            ));
+        };
+        let Some((_, alias)) = rest.split_once('/') else {
+            return Err(format!(
+                "'{}' is not a valid {} resource id.",
+                plain(resource_id, 80),
+                self.kind()
+            ));
+        };
+        validate_alias(alias).map_err(|e| e.message)?;
+        Ok(alias)
     }
 }
 
@@ -1203,31 +1421,58 @@ impl Provisioner for OciProvisioner {
     fn provision(&self, req: &ProvisionRequest) -> Result<ProvisionOutcome, String> {
         let cfg = self.config()?;
         validate_alias(&req.alias).map_err(|e| e.message)?;
-        let host = if self.remote {
-            cfg.endpoint
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    "Configure an endpoint hostname or IP in cloud-vms.json for oci_remote."
-                        .to_string()
-                })?
-                .to_string()
-        } else {
-            cfg.endpoint
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("127.0.0.1")
-                .to_string()
-        };
+        let runtime = Self::oci_runtime(&cfg)?;
+        let container_name = format!("waylode-{}", req.alias);
+        let argv = self.run_argv(&cfg, &container_name)?;
+
+        if !self.remote {
+            let ws = self.workspace_dir(&container_name);
+            std::fs::create_dir_all(&ws)
+                .map_err(|e| format!("Could not create OCI workspace {}: {e}", ws.display()))?;
+            let (status, stderr) =
+                Self::run_local_command(&argv, Duration::from_secs(QUICK_TIMEOUT_S))?;
+            if status != 0 {
+                return Err(format!(
+                    "Local {runtime} container launch failed (exit {status}): {}",
+                    plain(&stderr, 240)
+                ));
+            }
+            let registration = Registration {
+                alias: req.alias.clone(),
+                user: cfg.user().to_string(),
+                host: "127.0.0.1".to_string(),
+                identity_file: String::new(),
+                host_public_key: String::new(),
+                transport: RunnerTransport::OciExec {
+                    runtime: runtime.to_string(),
+                    container: container_name,
+                    user: Some(cfg.user().to_string()),
+                    workdir: Some(DEFAULT_OCI_WORKSPACE.to_string()),
+                },
+            };
+            registration.validate()?;
+            return Ok(ProvisionOutcome {
+                resource_id: format!("oci-local/{}/{}", cfg.region, req.alias),
+                registration,
+                hourly_cost_cents: req.estimated_hourly_cents,
+            });
+        }
+
+        let endpoint = cfg
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "Configure an endpoint hostname or IP in cloud-vms.json for oci_remote.".to_string()
+            })?;
         let identity_file = cfg
             .identity_file
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                "Configure an SSH identity_file in cloud-vms.json for OCI provisioning.".to_string()
+                "Configure an SSH identity_file in cloud-vms.json for oci_remote.".to_string()
             })?;
         let host_public_key = cfg
             .host_public_key
@@ -1238,41 +1483,104 @@ impl Provisioner for OciProvisioner {
                 "The registration has no pinned host key, so it was refused: Waylode never trusts a server on its first connection."
                     .to_string()
             })?;
-        let _argv = self.run_argv(&cfg, &format!("waylode-{}", req.alias))?;
+        let (status, stderr) = Self::run_remote_command(
+            &cfg,
+            endpoint,
+            identity_file,
+            host_public_key,
+            &argv,
+            Duration::from_secs(QUICK_TIMEOUT_S),
+        )?;
+        if status != 0 {
+            return Err(format!(
+                "Remote {runtime} container launch failed (exit {status}): {}",
+                plain(&stderr, 240)
+            ));
+        }
         let registration = Registration {
             alias: req.alias.clone(),
             user: cfg.user().to_string(),
-            host,
+            host: endpoint.to_string(),
             identity_file: identity_file.to_string(),
             host_public_key: host_public_key.to_string(),
+            transport: RunnerTransport::Ssh,
         };
         registration.validate()?;
-        let prefix = if self.remote {
-            "oci-remote"
-        } else {
-            "oci-local"
-        };
         Ok(ProvisionOutcome {
-            resource_id: format!("{prefix}/{}/{}", cfg.region, req.alias),
+            resource_id: format!("oci-remote/{}/{}", cfg.region, req.alias),
             registration,
             hourly_cost_cents: req.estimated_hourly_cents,
         })
     }
 
     fn teardown(&self, resource_id: &str) -> Teardown {
-        let expected_prefix = if self.remote {
-            "oci-remote/"
-        } else {
-            "oci-local/"
+        let alias = match self.parse_alias_from_resource_id(resource_id) {
+            Ok(alias) => alias,
+            Err(msg) => return Teardown::Failed(msg),
         };
-        if resource_id.starts_with(expected_prefix) {
-            Teardown::Destroyed
+        let cfg = match self.config() {
+            Ok(cfg) => cfg,
+            Err(why) => return Teardown::Failed(why),
+        };
+        let container_name = format!("waylode-{alias}");
+        let argv = match Self::rm_argv(&cfg, &container_name) {
+            Ok(argv) => argv,
+            Err(why) => return Teardown::Failed(why),
+        };
+
+        let result = if !self.remote {
+            Self::run_local_command(&argv, Duration::from_secs(QUICK_TIMEOUT_S))
         } else {
-            Teardown::Failed(format!(
-                "'{}' is not a {} resource id.",
-                plain(resource_id, 80),
-                self.kind()
-            ))
+            let Some(endpoint) = cfg
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Teardown::Failed(
+                    "Configure an endpoint hostname or IP in cloud-vms.json for oci_remote."
+                        .to_string(),
+                );
+            };
+            let Some(identity_file) = cfg
+                .identity_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Teardown::Failed(
+                    "Configure an SSH identity_file in cloud-vms.json for oci_remote.".to_string(),
+                );
+            };
+            let Some(host_public_key) = cfg
+                .host_public_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Teardown::Failed(
+                    "The registration has no pinned host key, so it was refused: Waylode never trusts a server on its first connection."
+                        .to_string(),
+                );
+            };
+            Self::run_remote_command(
+                &cfg,
+                endpoint,
+                identity_file,
+                host_public_key,
+                &argv,
+                Duration::from_secs(QUICK_TIMEOUT_S),
+            )
+        };
+
+        match result {
+            Ok((0, _)) => Teardown::Destroyed,
+            Ok((_, stderr)) if Self::is_missing_container(&stderr) => Teardown::AlreadyGone,
+            Ok((code, stderr)) => Teardown::Failed(format!(
+                "Container teardown failed (exit {code}): {}",
+                plain(&stderr, 240)
+            )),
+            Err(why) => Teardown::Failed(why),
         }
     }
 }

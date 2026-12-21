@@ -9,16 +9,24 @@
 #   docker buildx build --platform linux/amd64,linux/arm64 \
 #     -f Containerfile.headless -t ghcr.io/bharathvbcr/waylode-headless:latest .
 
-FROM --platform=$BUILDPLATFORM rust:1.85-bookworm AS waylode-builder
+FROM --platform=$BUILDPLATFORM rust:1.100-bookworm AS waylode-builder
 ARG TARGETARCH
 WORKDIR /src
 
 COPY src-tauri/Cargo.toml src-tauri/Cargo.lock ./src-tauri/
 COPY src-tauri/src ./src-tauri/src
 COPY src-tauri/build.rs ./src-tauri/build.rs
+COPY src-tauri/build_support ./src-tauri/build_support
+COPY src-tauri/crates ./src-tauri/crates
+COPY src-tauri/vendored ./src-tauri/vendored
+COPY src-tauri/framework ./src-tauri/framework
 COPY src-tauri/tauri.conf.json ./src-tauri/tauri.conf.json
 COPY src-tauri/capabilities ./src-tauri/capabilities
 COPY src-tauri/icons ./src-tauri/icons
+COPY src-tauri/tests.manifest ./src-tauri/tests.manifest
+COPY packages/shared-contracts ./packages/shared-contracts
+COPY sidecar-pins.json waylode-dist-manifest.json ./
+COPY scripts/cloud/bootstrap.sh ./scripts/cloud/bootstrap.sh
 
 RUN set -eu; \
     case "${TARGETARCH}" in \
@@ -60,32 +68,33 @@ ARG DEVMAP_RELEASE_BASE=https://github.com/bharathvbcr/DevCouncil/releases/downl
 ARG MANVI_RELEASE_BASE=https://github.com/bharathvbcr/Manvi/releases/download
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl tar xz-utils \
+    && apt-get install -y --no-install-recommends ca-certificates curl tar \
     && rm -rf /var/lib/apt/lists/*
 
 RUN set -eu; \
     case "${TARGETARCH}" in \
-      amd64) RUST_TRIPLE="x86_64-unknown-linux-gnu"; MANVI_ARCH="amd64" ;; \
-      arm64) RUST_TRIPLE="aarch64-unknown-linux-gnu"; MANVI_ARCH="arm64" ;; \
+      amd64) ARCH="amd64"; MANVI_ARCH="amd64" ;; \
+      arm64) ARCH="arm64"; MANVI_ARCH="arm64" ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     mkdir -p /tmp/fetch /out; \
     cd /tmp/fetch; \
     # DevCouncil release archive (devmap, dcstore, dcverify, dcgrep) verified via SHA-256
-    DEVMAP_ARCHIVE="devmap-${RUST_TRIPLE}.tar.xz"; \
+    DEVMAP_ARCHIVE="devcouncil_${DEVMAP_VERSION}_linux_${ARCH}.tar.gz"; \
     curl -fsSL "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${DEVMAP_ARCHIVE}" -o "${DEVMAP_ARCHIVE}"; \
     curl -fsSL "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${DEVMAP_ARCHIVE}.sha256" -o "${DEVMAP_ARCHIVE}.sha256"; \
+    test -s "${DEVMAP_ARCHIVE}.sha256"; \
     sha256sum -c "${DEVMAP_ARCHIVE}.sha256"; \
     mkdir -p devmap-extract; \
-    tar -xJf "${DEVMAP_ARCHIVE}" -C devmap-extract --strip-components=1; \
+    tar -xzf "${DEVMAP_ARCHIVE}" -C devmap-extract; \
     for bin in devmap dcstore dcverify dcgrep; do \
       install -m 0755 "devmap-extract/${bin}" "/out/${bin}"; \
     done; \
     # Manvi static binary verified via SHA-256
-    MANVI_ASSET="manvi-linux-${MANVI_ARCH}"; \
+    MANVI_ASSET="manvi-${MANVI_VERSION}-linux-${MANVI_ARCH}"; \
     curl -fsSL "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/${MANVI_ASSET}" -o "${MANVI_ASSET}"; \
-    curl -fsSL "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/SHA256SUMS.txt" -o MANVI_SHA256SUMS.txt; \
-    grep " ${MANVI_ASSET}\$" MANVI_SHA256SUMS.txt > manvi.sha256; \
+    curl -fsSL "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/SHA256SUMS" -o MANVI_SHA256SUMS; \
+    grep "[[:space:]]${MANVI_ASSET}\$" MANVI_SHA256SUMS > manvi.sha256; \
     test -s manvi.sha256; \
     sha256sum -c manvi.sha256; \
     install -m 0755 "${MANVI_ASSET}" "/out/manvi"; \
@@ -99,7 +108,9 @@ RUN apt-get update \
         git \
         openssh-client \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --shell /bin/sh waylode
+    && useradd --create-home --shell /bin/sh waylode \
+    && mkdir -p /home/waylode/workspace \
+    && chown waylode:waylode /home/waylode/workspace
 
 COPY --from=waylode-builder /out/wayloded /usr/local/bin/wayloded
 COPY --from=waylode-builder /out/waylode-mcp /usr/local/bin/waylode-mcp
@@ -115,5 +126,4 @@ USER waylode
 WORKDIR /home/waylode
 ENV PATH="/usr/local/bin:/usr/bin:/bin"
 
-ENTRYPOINT ["waylode-ptyd"]
-CMD ["--help"]
+CMD ["sleep", "infinity"]

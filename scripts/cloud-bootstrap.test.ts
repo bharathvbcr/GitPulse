@@ -686,27 +686,168 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(refused.stderr).toMatch(/refusing to seed repository trust inside an agent session/);
   });
 
-  it("cloud-init.yaml installs git and openssh-server without tmux or embedded secrets", () => {
+  it("cloud-init.yaml embeds bootstrap.sh via write_files and installs git and openssh-server without tmux or embedded secrets", () => {
     const yaml = readFileSync(cloudInit, "utf8");
     expect(yaml.startsWith("#cloud-config")).toBe(true);
     expect(yaml).toContain("git");
     expect(yaml).toContain("openssh-server");
+    expect(yaml).toContain("write_files:");
+    expect(yaml).toContain("path: /usr/local/share/waylode/bootstrap.sh");
+    expect(yaml).toContain("permissions: '0755'");
+    expect(yaml).toContain("owner: root:root");
+    expect(yaml).toContain("/usr/local/share/waylode/bootstrap.sh --bin-dir /usr/local/bin");
     expect(yaml).not.toMatch(/^\s*-\s*tmux\b/m);
     expect(yaml).not.toMatch(/BEGIN (OPENSSH|RSA|EC) PRIVATE KEY/);
     expect(yaml).not.toMatch(/ghp_|sk-ant-|AKIA/);
   });
 
-  it("Containerfile.headless packages all 10 headless binaries without GUI/display deps", () => {
+  it("bootstrap.sh downloads aligned DevCouncil/Manvi assets with fail-closed SHA-256 verification", () => {
+    const s = sandbox();
+    const arch = process.arch === "arm64" ? "arm64" : "amd64";
+    const devmapVer = "v0.3.2";
+    const manviVer = "v0.2.0";
+    const devmapArchive = `devcouncil_${devmapVer}_linux_${arch}.tar.gz`;
+    const manviAsset = `manvi-${manviVer}-linux-${arch}`;
+
+    const feedDir = path.join(s.dir, "feed");
+    const flatPkg = path.join(s.dir, "flat-devcouncil");
+    mkdirSync(feedDir, { recursive: true });
+    mkdirSync(flatPkg, { recursive: true });
+    for (const bin of ["devmap", "dcstore", "dcverify", "dcgrep"]) {
+      const p = path.join(flatPkg, bin);
+      writeFileSync(p, `#!/bin/sh\necho "${bin} ok"\n`);
+      chmodSync(p, 0o755);
+    }
+    const tarRes = spawnSync("tar", ["-C", flatPkg, "-czf", path.join(feedDir, devmapArchive), "devmap", "dcstore", "dcverify", "dcgrep"], {
+      encoding: "utf8",
+    });
+    expect(tarRes.status).toBe(0);
+    const devSha = spawnSync("sha256sum", [devmapArchive], { cwd: feedDir, encoding: "utf8" });
+    expect(devSha.status).toBe(0);
+    writeFileSync(path.join(feedDir, `${devmapArchive}.sha256`), devSha.stdout);
+
+    const manviPath = path.join(feedDir, manviAsset);
+    writeFileSync(manviPath, "#!/bin/sh\necho manvi ok\n");
+    chmodSync(manviPath, 0o755);
+    const manviSha = spawnSync("sha256sum", [manviAsset], { cwd: feedDir, encoding: "utf8" });
+    expect(manviSha.status).toBe(0);
+    writeFileSync(path.join(feedDir, "SHA256SUMS"), manviSha.stdout);
+
+    s.stub(
+      "curl",
+      `out=""\nurl=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; --max-time) shift 2;; -*) shift;; *) url="$1"; shift;; esac; done\nbase="$(basename "$url")"\ncp "${feedDir}/$base" "$out"`,
+    );
+
+    const binDir = path.join(s.dir, "out-bin");
+    const ok = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", binDir, "--skip-waylode", "--devmap-version", devmapVer, "--manvi-version", manviVer],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: `${s.stubs}:/usr/bin:/bin`,
+          HOME: s.home,
+          DEVMAP_RELEASE_BASE: "https://example.invalid/devcouncil",
+          MANVI_RELEASE_BASE: "https://example.invalid/manvi",
+        },
+      },
+    );
+    expect(ok.status, ok.stderr).toBe(0);
+    for (const bin of ["devmap", "dcstore", "dcverify", "dcgrep", "manvi"]) {
+      expect(existsSync(path.join(binDir, bin)), bin).toBe(true);
+    }
+
+    // Tampered Manvi SHA256SUMS must fail closed and not install manvi.
+    writeFileSync(path.join(feedDir, "SHA256SUMS"), `${"0".repeat(64)}  ${manviAsset}\n`);
+    const badDir = path.join(s.dir, "bad-bin");
+    const bad = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", badDir, "--skip-waylode", "--skip-devmap", "--manvi-version", manviVer],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: `${s.stubs}:/usr/bin:/bin`,
+          HOME: s.home,
+          MANVI_RELEASE_BASE: "https://example.invalid/manvi",
+        },
+      },
+    );
+    expect(bad.status).not.toBe(0);
+    expect(existsSync(path.join(badDir, "manvi"))).toBe(false);
+  });
+
+  it("bootstrap.sh --from-source builds all 9 headless binaries", () => {
+    const s = sandbox();
+    const cargoLog = path.join(s.dir, "cargo.log");
+    const goLog = path.join(s.dir, "go.log");
+    const srcWaylode = path.join(s.dir, "src-waylode");
+    const srcDevmap = path.join(s.dir, "src-devmap");
+    const srcManvi = path.join(s.dir, "src-manvi/manvi");
+    mkdirSync(path.join(srcWaylode, "src-tauri"), { recursive: true });
+    mkdirSync(srcDevmap, { recursive: true });
+    mkdirSync(srcManvi, { recursive: true });
+    writeFileSync(path.join(srcManvi, "go.mod"), "module example.com/manvi\n");
+
+    s.stub(
+      "cargo",
+      `echo "$*" >> "${cargoLog}"\ntarget_dir=""\nbins=""\nwhile [ $# -gt 0 ]; do case "$1" in --target-dir) target_dir="$2"; shift 2;; --bin) bins="$bins $2"; shift 2;; *) shift;; esac; done\nmkdir -p "$target_dir/release"\nfor b in $bins; do printf '#!/bin/sh\\necho %s\\n' "$b" > "$target_dir/release/$b"; chmod +x "$target_dir/release/$b"; done`,
+    );
+    s.stub(
+      "go",
+      `echo "$*" >> "${goLog}"\nout=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; *) shift;; esac; done\nprintf '#!/bin/sh\\necho manvi\\n' > "$out"\nchmod +x "$out"`,
+    );
+
+    const binDir = path.join(s.dir, "from-source-bin");
+    const res = spawnSync("/bin/sh", [bootstrap, "--from-source", "--bin-dir", binDir], {
+      encoding: "utf8",
+      env: {
+        PATH: `${s.stubs}:/usr/bin:/bin`,
+        HOME: s.home,
+        WAYLODE_SOURCE_DIR: srcWaylode,
+        DEVMAP_SOURCE_DIR: srcDevmap,
+        MANVI_SOURCE_DIR: path.join(s.dir, "src-manvi"),
+      },
+    });
+    expect(res.status, res.stderr).toBe(0);
+    for (const bin of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "devmap", "dcstore", "dcverify", "dcgrep", "manvi"]) {
+      expect(existsSync(path.join(binDir, bin)), bin).toBe(true);
+    }
+    const cargoCalls = readFileSync(cargoLog, "utf8");
+    expect(cargoCalls).toContain("--no-default-features");
+    expect(cargoCalls).toContain("--bin wayloded");
+    expect(cargoCalls).toContain("--bin devmap");
+    expect(readFileSync(goLog, "utf8")).toContain("./cmd/manvi");
+  });
+
+  it("Containerfile.headless uses rust:1.100, copies workspace dirs, omits openssh-server, and runs long-lived sleep infinity", () => {
     const df = readFileSync(containerfile, "utf8");
     const nonComments = df
       .split("\n")
       .filter((line) => !line.trimStart().startsWith("#"))
       .join("\n");
+    expect(nonComments).toContain("rust:1.100-bookworm");
+    for (const dir of ["src-tauri/crates", "src-tauri/vendored", "src-tauri/framework", "src-tauri/build_support"]) {
+      expect(nonComments, dir).toContain(dir);
+    }
     for (const bin of ["git", "wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "devmap", "dcstore", "dcverify", "dcgrep", "manvi"]) {
       expect(nonComments, bin).toContain(bin);
     }
+    expect(nonComments).toContain("devcouncil_${DEVMAP_VERSION}_linux_${ARCH}.tar.gz");
+    expect(nonComments).toContain("manvi-${MANVI_VERSION}-linux-${MANVI_ARCH}");
+    expect(nonComments).not.toContain("SHA256SUMS.txt");
     expect(nonComments).toContain("--no-default-features");
-    expect(nonComments).not.toMatch(/webkit2gtk|libgtk-3|xvfb|weston/i);
+    expect(nonComments).not.toMatch(/webkit2gtk|libgtk-3|xvfb|weston|openssh-server/i);
+    expect(nonComments).toContain('CMD ["sleep", "infinity"]');
+    expect(nonComments).not.toContain('CMD ["--help"]');
+  });
+
+  it("headless-release.yml validates multi-arch Containerfile.headless on PRs and publishes to GHCR on v* tags", () => {
+    const wf = readFileSync(path.join(root, ".github/workflows/headless-release.yml"), "utf8");
+    expect(wf).toContain("file: Containerfile.headless");
+    expect(wf).toContain("platforms: linux/amd64,linux/arm64");
+    expect(wf).toContain("ghcr.io/bharathvbcr/waylode-headless");
+    expect(wf).toContain("packages: write");
+    expect(wf).toContain("startsWith(github.ref, 'refs/tags/v')");
   });
 });
 

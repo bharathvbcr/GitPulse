@@ -49,43 +49,117 @@ pub(crate) fn validate_host_public_key(raw: &str) -> Result<(String, String), St
     Ok((parts[0].to_string(), parts[1].to_string()))
 }
 
-/// What a provisioner hands over when a server is ready.
+/// How Waylode communicates with a runner.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunnerTransport {
+    /// Pinned OpenSSH transport (default for legacy `runners.json` entries and
+    /// remote hosts/VMs such as `aws_ec2`, `ssh_generic`, `cloud_init`, `oci_remote`).
+    #[default]
+    Ssh,
+    /// Local OCI container reached directly over `podman exec -i` or `docker exec -i`
+    /// stdio pipes without an in-container SSH daemon or published TCP ports.
+    OciExec {
+        /// Container runtime (`"podman"` or `"docker"`).
+        runtime: String,
+        /// Container name or ID.
+        container: String,
+        /// Optional unprivileged user inside the container.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+        /// Optional working directory inside the container.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workdir: Option<String>,
+    },
+}
+
+impl RunnerTransport {
+    /// Returns `true` when this runner uses pinned OpenSSH transport.
+    pub fn is_ssh(&self) -> bool {
+        matches!(self, Self::Ssh)
+    }
+
+    /// Converts an `OciExec` transport into a validated [`super::transport::via::ViaTransport`].
+    pub fn to_via_transport(&self) -> Result<Option<super::transport::via::ViaTransport>, String> {
+        match self {
+            Self::Ssh => Ok(None),
+            Self::OciExec {
+                runtime,
+                container,
+                user,
+                workdir,
+            } => super::transport::via::ViaTransport::oci_exec(
+                runtime,
+                container.clone(),
+                user.clone(),
+                workdir.clone(),
+            )
+            .map(Some)
+            .map_err(|err| err.message),
+        }
+    }
+}
+
+/// What a provisioner hands over when a server or container is ready.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registration {
-    /// The `Host` alias GitPulse will write into its own `ssh_config`.
+    /// The `Host` alias GitPulse will write into its own `ssh_config` (or the
+    /// runner alias for exec-backed local containers).
     pub alias: String,
     pub user: String,
-    /// The server's address.
+    /// The server's address (unused for local `OciExec` containers).
     pub host: String,
-    /// A private key under `~/.ssh` that the server accepts.
+    /// A private key under `~/.ssh` that the server accepts (empty for `OciExec`).
     pub identity_file: String,
-    /// The server's public host key, in `known_hosts` form, pinned out of band.
+    /// The server's public host key, in `known_hosts` form, pinned out of band
+    /// (empty for `OciExec`).
     pub host_public_key: String,
+    /// Transport used to execute commands on this runner.
+    #[serde(default)]
+    pub transport: RunnerTransport,
 }
 
 impl Registration {
-    /// Whether the registration can be accepted: a valid alias and a host key
-    /// that was pinned. Never a registration that would rely on trusting the
-    /// first connection.
+    /// Whether the registration can be accepted: a valid alias and either a
+    /// pinned SSH host key (never trust-on-first-use) or a validated local OCI
+    /// exec target.
     pub fn validate(&self) -> Result<(), String> {
         super::ssh::validate_alias(&self.alias).map_err(|error| error.message)?;
-        validate_host_public_key(&self.host_public_key)?;
-        if self.user.is_empty() || self.host.is_empty() || self.identity_file.is_empty() {
-            return Err("The registration is missing its user, host or identity file.".to_string());
+        match &self.transport {
+            RunnerTransport::Ssh => {
+                validate_host_public_key(&self.host_public_key)?;
+                if self.user.is_empty() || self.host.is_empty() || self.identity_file.is_empty() {
+                    return Err(
+                        "The registration is missing its user, host or identity file.".to_string(),
+                    );
+                }
+                if self
+                    .user
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+                    || self
+                        .host
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+                    || self.identity_file.chars().any(char::is_control)
+                {
+                    return Err("The registration contains invalid characters.".to_string());
+                }
+                Ok(())
+            }
+            RunnerTransport::OciExec { .. } => {
+                self.transport.to_via_transport()?;
+                if !self.user.is_empty()
+                    && self
+                        .user
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err("The registration contains invalid characters.".to_string());
+                }
+                Ok(())
+            }
         }
-        if self
-            .user
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-            || self
-                .host
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
-            || self.identity_file.chars().any(char::is_control)
-        {
-            return Err("The registration contains invalid characters.".to_string());
-        }
-        Ok(())
     }
 }
 
@@ -893,6 +967,7 @@ mod tests {
             host: "203.0.113.7".into(),
             identity_file: "/Users/a/.ssh/id_ed25519".into(),
             host_public_key: key.into(),
+            transport: RunnerTransport::Ssh,
         }
     }
 
@@ -977,6 +1052,7 @@ mod tests {
                     host: "203.0.113.42".into(),
                     identity_file: "/Users/a/.ssh/id_ed25519".into(),
                     host_public_key: self.pinned_key.clone(),
+                    transport: RunnerTransport::Ssh,
                 },
                 hourly_cost_cents: req.estimated_hourly_cents,
             })

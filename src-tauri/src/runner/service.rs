@@ -20,7 +20,8 @@ use super::mac_signin;
 use super::probe;
 use super::provision;
 use super::registry::{
-    self, Origin, ProvisionerRecord, Runner, RunnersFile, Session, SessionState, SshRef, Tools,
+    self, Origin, ProvisionerRecord, Runner, RunnerTransport, RunnersFile, Session, SessionState,
+    SshRef, Tools,
 };
 use super::ssh::{self, sh_quote, Run, SshEnv};
 use super::types::{
@@ -723,13 +724,32 @@ impl RunnerService {
     /// Runs a fixed script on the runner: the script on stdin to `sh -s -- <args>`.
     fn run_script(
         &self,
-        env: &SshEnv,
-        alias: &str,
+        runner: &Runner,
         what: &str,
         script: &str,
         args: &[&str],
         timeout: Duration,
     ) -> Result<Run, RunnerRefusal> {
+        if let Some(via) = runner
+            .transport
+            .to_via_transport()
+            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
+        {
+            let mut remote_argv = vec!["sh".to_string(), "-s".to_string()];
+            if !args.is_empty() {
+                remote_argv.push("--".to_string());
+                remote_argv.extend(args.iter().map(|a| (*a).to_string()));
+            }
+            let spec = via.build_pipe_command(&remote_argv)?;
+            return ssh::run_transport_spec(
+                &spec,
+                Some(script.as_bytes()),
+                timeout,
+                ssh::MAX_OUTPUT,
+            )?
+            .check(what);
+        }
+        let env = self.env_for(runner);
         let mut remote = String::from("sh -s");
         if !args.is_empty() {
             remote.push_str(" --");
@@ -738,9 +758,9 @@ impl RunnerService {
                 remote.push_str(&sh_quote(arg)?);
             }
         }
-        let argv = ssh::batch_argv(env, alias, &remote)?;
+        let argv = ssh::batch_argv(&env, &runner.alias, &remote)?;
         ssh::run(
-            env,
+            &env,
             &argv,
             Some(script.as_bytes()),
             timeout,
@@ -752,40 +772,62 @@ impl RunnerService {
     /// Writes `data` to `<home>/.waylode-runner/sessions/<sid>/<name>` (private).
     fn put_session_file(
         &self,
-        env: &SshEnv,
-        alias: &str,
+        runner: &Runner,
         sid: &str,
         name: &str,
         data: &[u8],
     ) -> Result<(), RunnerRefusal> {
-        let remote = format!(
-            "/bin/sh -c 'umask 077 && mkdir -p {dir} && cat > {dir}/{name}'",
-            dir = wire::session_dir(sid)
-        );
         // `sid` and `name` are fixed alphabets here; check rather than trust.
         if !is_session_id(sid) || !matches!(name, "lane.bundle" | "start.sh" | "prompt.txt") {
             return Err(refuse(Code::UnknownSession, "That is not a session file."));
         }
-        let argv = ssh::batch_argv(env, alias, &remote)?;
-        ssh::run(env, &argv, Some(data), TRANSFER_TIMEOUT, ssh::MAX_OUTPUT)?
+        let shell_body = format!(
+            "umask 077 && mkdir -p {dir} && cat > {dir}/{name}",
+            dir = wire::session_dir(sid)
+        );
+        if let Some(via) = runner
+            .transport
+            .to_via_transport()
+            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
+        {
+            let spec =
+                via.build_pipe_command(&["/bin/sh".to_string(), "-c".to_string(), shell_body])?;
+            ssh::run_transport_spec(&spec, Some(data), TRANSFER_TIMEOUT, ssh::MAX_OUTPUT)?
+                .check("Uploading to the session folder")?;
+            return Ok(());
+        }
+        let env = self.env_for(runner);
+        let remote = format!("/bin/sh -c '{shell_body}'");
+        let argv = ssh::batch_argv(&env, &runner.alias, &remote)?;
+        ssh::run(&env, &argv, Some(data), TRANSFER_TIMEOUT, ssh::MAX_OUTPUT)?
             .check("Uploading to the session folder")?;
         Ok(())
     }
 
     /// The tmux session names (`gp-<sid>` without the prefix) the runner holds.
-    fn list_tmux(
-        &self,
-        env: &SshEnv,
-        alias: &str,
-        tools: &Tools,
-    ) -> Result<BTreeSet<String>, RunnerRefusal> {
-        let remote = format!(
-            "{} -L {} list-sessions",
-            sh_quote(&tools.tmux)?,
-            wire::TMUX_SOCKET
-        );
-        let argv = ssh::batch_argv(env, alias, &remote)?;
-        let run = ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?;
+    fn list_tmux(&self, runner: &Runner, tools: &Tools) -> Result<BTreeSet<String>, RunnerRefusal> {
+        let run = if let Some(via) = runner
+            .transport
+            .to_via_transport()
+            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
+        {
+            let spec = via.build_pipe_command(&[
+                tools.tmux.clone(),
+                "-L".to_string(),
+                wire::TMUX_SOCKET.to_string(),
+                "list-sessions".to_string(),
+            ])?;
+            ssh::run_transport_spec(&spec, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?
+        } else {
+            let env = self.env_for(runner);
+            let remote = format!(
+                "{} -L {} list-sessions",
+                sh_quote(&tools.tmux)?,
+                wire::TMUX_SOCKET
+            );
+            let argv = ssh::batch_argv(&env, &runner.alias, &remote)?;
+            ssh::run(&env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?
+        };
         match run.status {
             0 => Ok(String::from_utf8_lossy(&run.stdout)
                 .lines()
@@ -804,22 +846,41 @@ impl RunnerService {
 
     fn stop_one(
         &self,
-        env: &SshEnv,
-        alias: &str,
+        runner: &Runner,
         tools: &Tools,
         sid: &str,
     ) -> Result<StopFound, RunnerRefusal> {
-        let remote = format!(
-            "{} -L {} kill-session -t {}",
-            sh_quote(&tools.tmux)?,
-            wire::TMUX_SOCKET,
-            sh_quote(&wire::tmux_session(sid))?
-        );
-        let argv = ssh::batch_argv(env, alias, &remote)?;
-        let run = match ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT) {
-            Ok(run) => run,
-            // ssh could not run or timed out: the runner was not reached.
-            Err(error) => return Ok(StopFound::Unreachable(error.message)),
+        let run = if let Some(via) = runner
+            .transport
+            .to_via_transport()
+            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
+        {
+            let spec = via.build_pipe_command(&[
+                tools.tmux.clone(),
+                "-L".to_string(),
+                wire::TMUX_SOCKET.to_string(),
+                "kill-session".to_string(),
+                "-t".to_string(),
+                wire::tmux_session(sid),
+            ])?;
+            match ssh::run_transport_spec(&spec, None, KILL_TIMEOUT, ssh::MAX_OUTPUT) {
+                Ok(run) => run,
+                Err(error) => return Ok(StopFound::Unreachable(error.message)),
+            }
+        } else {
+            let env = self.env_for(runner);
+            let remote = format!(
+                "{} -L {} kill-session -t {}",
+                sh_quote(&tools.tmux)?,
+                wire::TMUX_SOCKET,
+                sh_quote(&wire::tmux_session(sid))?
+            );
+            let argv = ssh::batch_argv(&env, &runner.alias, &remote)?;
+            match ssh::run(&env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT) {
+                Ok(run) => run,
+                // ssh could not run or timed out: the runner was not reached.
+                Err(error) => return Ok(StopFound::Unreachable(error.message)),
+            }
         };
         match run.status {
             0 => Ok(StopFound::Stopped),
@@ -1116,6 +1177,26 @@ impl RunnerService {
         .check("The probe")?;
         let facts = probe::parse(&run.stdout)?;
         Ok(probe::evaluate(&facts, iso(self.now_ms())))
+    }
+
+    fn probe_runner(&self, runner: &Runner) -> Result<probe::Evaluated, RunnerRefusal> {
+        if let Some(via) = runner
+            .transport
+            .to_via_transport()
+            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
+        {
+            let spec = via.build_pipe_command(&["sh".to_string(), "-s".to_string()])?;
+            let run = ssh::run_transport_spec(
+                &spec,
+                Some(probe::SCRIPT.as_bytes()),
+                PROBE_TIMEOUT,
+                ssh::MAX_OUTPUT,
+            )?
+            .check("The probe")?;
+            let facts = probe::parse(&run.stdout)?;
+            return Ok(probe::evaluate(&facts, iso(self.now_ms())));
+        }
+        self.probe_via(&self.env_for(runner), &runner.alias)
     }
 
     /// Writes `line` (one `known_hosts` line from [`super::hostkey`]: a pinned
@@ -1468,31 +1549,73 @@ impl RunnerService {
         let created = outcome.resource_id.clone();
         let abandon =
             |refusal: RunnerRefusal| Self::abandon_provisioned(&*provisioner, &created, refusal);
-        let (key_type, key_b64) = match outcome.registration.validate().and_then(|()| {
-            provision::validate_host_public_key(&outcome.registration.host_public_key)
-        }) {
-            Ok(key) => key,
-            Err(msg) => return Err(abandon(refuse(Code::HostKeyUnknown, msg))),
-        };
+        if let Err(msg) = outcome.registration.validate() {
+            let code = if outcome.registration.transport.is_ssh() {
+                Code::HostKeyUnknown
+            } else {
+                Code::InvalidConfig
+            };
+            return Err(abandon(refuse(code, msg)));
+        }
 
         let id = match random_hex(6) {
             Ok(hex) => format!("r-{hex}"),
             Err(err) => return Err(abandon(err)),
         };
-        let known_hosts_path = match self.write_pinned_known_hosts(
-            &id,
-            &super::hostkey::host_key_line(&outcome.registration.host, "22", &key_type, &key_b64),
-        ) {
-            Ok(path) => path,
-            Err(err) => return Err(abandon(err)),
-        };
-        let ssh_config_path = match self.write_provisioned_ssh_config(&id, &outcome.registration) {
-            Ok(p) => p,
-            Err(err) => {
-                let _ = std::fs::remove_file(&known_hosts_path);
-                return Err(abandon(err));
-            }
-        };
+        let (ssh_ref, known_hosts_path, ssh_config_path, target) =
+            match &outcome.registration.transport {
+                RunnerTransport::Ssh => {
+                    let (key_type, key_b64) = match provision::validate_host_public_key(
+                        &outcome.registration.host_public_key,
+                    ) {
+                        Ok(key) => key,
+                        Err(msg) => return Err(abandon(refuse(Code::HostKeyUnknown, msg))),
+                    };
+                    let known_hosts_path = match self.write_pinned_known_hosts(
+                        &id,
+                        &super::hostkey::host_key_line(
+                            &outcome.registration.host,
+                            "22",
+                            &key_type,
+                            &key_b64,
+                        ),
+                    ) {
+                        Ok(path) => path,
+                        Err(err) => return Err(abandon(err)),
+                    };
+                    let ssh_config_path =
+                        match self.write_provisioned_ssh_config(&id, &outcome.registration) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                let _ = std::fs::remove_file(&known_hosts_path);
+                                return Err(abandon(err));
+                            }
+                        };
+                    let ssh_ref = SshRef {
+                        config: None,
+                        config_file: ssh_config_path.to_str().map(str::to_string),
+                        known_hosts_file: known_hosts_path.to_str().map(str::to_string),
+                    };
+                    let target = format!(
+                        "{}@{}:22",
+                        outcome.registration.user, outcome.registration.host
+                    );
+                    (
+                        ssh_ref,
+                        Some(known_hosts_path),
+                        Some(ssh_config_path),
+                        target,
+                    )
+                }
+                RunnerTransport::OciExec {
+                    runtime, container, ..
+                } => (
+                    SshRef::none(),
+                    None,
+                    None,
+                    format!("{runtime}://{container}"),
+                ),
+            };
 
         let now = self.now_ms();
         let runner = Runner {
@@ -1501,15 +1624,9 @@ impl RunnerService {
             label: req.label.trim().to_string(),
             added_at: now,
             origin: Origin::Provisioned,
-            ssh: SshRef {
-                config: None,
-                config_file: ssh_config_path.to_str().map(str::to_string),
-                known_hosts_file: known_hosts_path.to_str().map(str::to_string),
-            },
-            target: format!(
-                "{}@{}:22",
-                outcome.registration.user, outcome.registration.host
-            ),
+            transport: outcome.registration.transport.clone(),
+            ssh: ssh_ref,
+            target,
             provisioner: Some(ProvisionerRecord {
                 kind: provisioner.kind().to_string(),
                 resource_id: outcome.resource_id,
@@ -1563,8 +1680,12 @@ impl RunnerService {
             file.runners.push(runner);
             Ok(())
         }) {
-            let _ = std::fs::remove_file(&known_hosts_path);
-            let _ = std::fs::remove_file(&ssh_config_path);
+            if let Some(path) = &known_hosts_path {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Some(path) = &ssh_config_path {
+                let _ = std::fs::remove_file(path);
+            }
             return Err(abandon(err));
         }
 
@@ -1894,6 +2015,7 @@ impl RunnerService {
             label,
             added_at: now,
             origin: Origin::User,
+            transport: RunnerTransport::Ssh,
             ssh: ssh_ref,
             target,
             provisioner: None,
@@ -1928,10 +2050,14 @@ impl RunnerService {
 
     /// Probes a registered runner again and stores what it found.
     pub fn probe(&self, runner_id: &str) -> Result<RunnerProbe, RunnerError> {
-        self.gate(false)?;
+        self.gate_platform()?;
+        self.gate_features(false)?;
         let file = self.load()?;
         let runner = Self::runner_in(&file, runner_id)?.clone();
-        let evaluated = self.probe_via(&self.env_for(&runner), &runner.alias)?;
+        if runner.transport.is_ssh() {
+            self.gate_ssh()?;
+        }
+        let evaluated = self.probe_runner(&runner)?;
         let mut stored = evaluated.probe.clone();
         // Only the answer carries the label: what is stored is what the host
         // said, and the label follows the switch, which can change at any time.
@@ -1977,7 +2103,7 @@ impl RunnerService {
         if !open {
             return Ok(Some(BTreeSet::new()));
         }
-        let live = match self.list_tmux(&self.env_for(&runner), &runner.alias, &tools) {
+        let live = match self.list_tmux(&runner, &tools) {
             Ok(live) => live,
             Err(_) => return Ok(None),
         };
@@ -2138,7 +2264,6 @@ impl RunnerService {
         tab: TabKind,
         current: Option<&approval::Current>,
     ) -> Result<TabSpec, RunnerRefusal> {
-        let env = self.env_for(runner);
         let remote = match tab {
             TabKind::First => ssh::attach_command(&tools.tmux, &session.id)?,
             TabKind::Later => ssh::reattach_command(&tools.tmux, &session.id)?,
@@ -2150,8 +2275,19 @@ impl RunnerService {
             args.push("-u".into());
             args.push(name);
         }
-        args.push(env.ssh.to_string_lossy().into_owned());
-        args.extend(ssh::tab_argv(&env, &runner.alias, &remote)?);
+        if let Some(via) = runner
+            .transport
+            .to_via_transport()
+            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
+        {
+            let spec = via.build_pipe_command(&["/bin/sh".into(), "-c".into(), remote])?;
+            args.push(spec.program);
+            args.extend(spec.args);
+        } else {
+            let env = self.env_for(runner);
+            args.push(env.ssh.to_string_lossy().into_owned());
+            args.extend(ssh::tab_argv(&env, &runner.alias, &remote)?);
+        }
         // Where the session runs: the host as it is pinned and resolved now, so
         // an identity minted for this tab says which host it was, not which
         // alias it was reached by.
@@ -2211,6 +2347,23 @@ impl RunnerService {
         // list, the approvals list and the sign-in checks. Off platform the
         // host is never asked, so its approvals stay unverified.
         self.gate_platform()?;
+        if let RunnerTransport::OciExec {
+            runtime, container, ..
+        } = &runner.transport
+        {
+            use sha2::Digest as _;
+            let digest = sha2::Sha256::digest(format!("{runtime}://{container}").as_bytes());
+            let mut hex = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            return Ok(approval::Current {
+                host_key_set: Vec::new(),
+                resolved_target_hash: hex,
+                remote: None,
+            });
+        }
         let env = self.env_for(runner);
         let config = ssh::run(
             &env,
@@ -2239,10 +2392,8 @@ impl RunnerService {
         runner: &Runner,
         path: Option<&str>,
     ) -> Result<approval::RemoteStat, RunnerRefusal> {
-        let env = self.env_for(runner);
         let run = self.run_script(
-            &env,
-            &runner.alias,
+            runner,
             "Reading the folder's identity",
             FOLDER_IDENTITY,
             &[path.unwrap_or("-")],
@@ -2763,20 +2914,30 @@ impl RunnerService {
     }
 
     /// Makes the pipe `start.sh` reads the token from, in the session's private folder.
-    fn make_token_pipe(&self, env: &SshEnv, alias: &str, sid: &str) -> Result<(), RunnerRefusal> {
+    fn make_token_pipe(&self, runner: &Runner, sid: &str) -> Result<(), RunnerRefusal> {
         if !is_session_id(sid) {
             return Err(refuse(Code::UnknownSession, "That is not a session id."));
         }
         let dir = wire::session_dir(sid);
-        let remote = format!(
-            "/bin/sh -c {}",
-            sh_quote(&format!(
-                "umask 077 && mkdir -p {dir} && mkfifo {dir}/{}",
-                wire::TOKEN_PIPE
-            ))?
+        let shell_body = format!(
+            "umask 077 && mkdir -p {dir} && mkfifo {dir}/{}",
+            wire::TOKEN_PIPE
         );
-        let argv = ssh::batch_argv(env, alias, &remote)?;
-        ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?
+        if let Some(via) = runner
+            .transport
+            .to_via_transport()
+            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
+        {
+            let spec =
+                via.build_pipe_command(&["/bin/sh".to_string(), "-c".to_string(), shell_body])?;
+            ssh::run_transport_spec(&spec, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?
+                .check("Preparing the session's sign-in")?;
+            return Ok(());
+        }
+        let env = self.env_for(runner);
+        let remote = format!("/bin/sh -c {}", sh_quote(&shell_body)?);
+        let argv = ssh::batch_argv(&env, &runner.alias, &remote)?;
+        ssh::run(&env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?
             .check("Preparing the session's sign-in")?;
         Ok(())
     }
@@ -2790,14 +2951,38 @@ impl RunnerService {
         sid: &str,
         token: &mac_signin::Token,
     ) -> Result<(), RunnerRefusal> {
-        let env = self.env_for(runner);
-        let argv = ssh::batch_argv(&env, &runner.alias, &Self::token_pipe_command(sid, "cat")?)?;
         // Allocated with room for the newline, so the push never reallocates and
         // leaves an unwiped copy behind; the line is wiped when it goes. The
         // bounded runner borrows the slice (Unix) and does not copy it.
         let mut line = zeroize::Zeroizing::new(Vec::with_capacity(token.expose().len() + 1));
         line.extend_from_slice(token.expose().as_bytes());
         line.push(b'\n');
+        if let Some(via) = runner
+            .transport
+            .to_via_transport()
+            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
+        {
+            let remote = Self::token_pipe_command(sid, "cat")?;
+            let spec = via.build_pipe_command(&["/bin/sh".into(), "-c".into(), remote])?;
+            let sent = ssh::run_transport_spec(
+                &spec,
+                Some(&line[..]),
+                MAC_SIGNIN_TIMEOUT,
+                ssh::MAX_OUTPUT,
+            )
+            .and_then(|run| run.check("Handing over the Mac's sign-in"));
+            if sent.is_err() {
+                if let Ok(abort) = Self::abort_command(sid)
+                    .and_then(|r| via.build_pipe_command(&["/bin/sh".into(), "-c".into(), r]))
+                {
+                    let _ =
+                        ssh::run_transport_spec(&abort, None, MAC_SIGNIN_TIMEOUT, ssh::MAX_OUTPUT);
+                }
+            }
+            return sent.map(|_| ());
+        }
+        let env = self.env_for(runner);
+        let argv = ssh::batch_argv(&env, &runner.alias, &Self::token_pipe_command(sid, "cat")?)?;
         let sent = ssh::run(
             &env,
             &argv,
@@ -3359,33 +3544,29 @@ impl RunnerService {
         prompt: Option<&str>,
         sign_in: SignIn,
     ) -> Result<(), RunnerRefusal> {
-        let env = self.env_for(runner);
-        let alias = runner.alias.as_str();
         self.run_script(
-            &env,
-            alias,
+            runner,
             "Preparing the mirror",
             ENSURE_MIRROR,
             &[&tools.git, repo_key],
             SCRIPT_TIMEOUT,
         )?;
         if local.has_remotes {
-            self.push_remotes(repo, &env, alias, tools, repo_key)?;
+            self.push_remotes(repo, runner, tools, repo_key)?;
         }
         if let Some(bytes) = &local.bundle {
-            self.put_session_file(&env, alias, sid, "lane.bundle", bytes)?;
+            self.put_session_file(runner, sid, "lane.bundle", bytes)?;
         }
-        self.put_session_file(&env, alias, sid, "start.sh", local.script.as_bytes())?;
+        self.put_session_file(runner, sid, "start.sh", local.script.as_bytes())?;
         if sign_in == SignIn::MacToken {
-            self.make_token_pipe(&env, alias, sid)?;
+            self.make_token_pipe(runner, sid)?;
         }
         if let Some(prompt) = prompt {
-            self.put_session_file(&env, alias, sid, "prompt.txt", prompt.as_bytes())?;
+            self.put_session_file(runner, sid, "prompt.txt", prompt.as_bytes())?;
         }
         let tip = built.map_or("-", |b| b.commit.as_str());
         let done = self.run_script(
-            &env,
-            alias,
+            runner,
             "Preparing the checkout",
             PREPARE,
             &[&tools.git, repo_key, sid, head, tip],
@@ -3405,13 +3586,26 @@ impl RunnerService {
     fn push_remotes(
         &self,
         repo: &Path,
-        env: &SshEnv,
-        alias: &str,
+        runner: &Runner,
         tools: &Tools,
         repo_key: &str,
     ) -> Result<(), RunnerRefusal> {
-        let url = wire::mirror_url(alias, repo_key);
-        let sshc = format!("core.sshCommand={}", ssh::git_ssh_command(env)?);
+        let url = wire::mirror_url(&runner.alias, repo_key);
+        let (sshc, variant) = if runner.transport.is_ssh() {
+            let env = self.env_for(runner);
+            (
+                format!("core.sshCommand={}", ssh::git_ssh_command(&env)?),
+                "ssh.variant=ssh",
+            )
+        } else {
+            (
+                format!(
+                    "core.sshCommand={}",
+                    ssh::git_exec_command(&runner.transport)?
+                ),
+                "ssh.variant=simple",
+            )
+        };
         // Git hands this string to the remote's shell as the program to run,
         // so a path with a space must arrive as one word.
         let receive = format!("--receive-pack={}", sh_quote(&tools.git_receive_pack)?);
@@ -3421,7 +3615,7 @@ impl RunnerService {
                 "-c",
                 &sshc,
                 "-c",
-                "ssh.variant=ssh",
+                variant,
                 "-c",
                 "protocol.allow=never",
                 "-c",
@@ -3450,10 +3644,8 @@ impl RunnerService {
         repo_key: &str,
         error: RunnerRefusal,
     ) -> RunnerRefusal {
-        let env = self.env_for(runner);
         let cleaned = self.run_script(
-            &env,
-            &runner.alias,
+            runner,
             "Cleaning up",
             CLEANUP,
             &[&tools.git, repo_key, sid],
@@ -3567,17 +3759,15 @@ impl RunnerService {
         // The runner must say the session lives. When it cannot be asked the
         // answer is "unknown", never "go ahead": a tab that attached to nothing
         // would be an error there, but the person is told here, in words.
-        let live = self
-            .list_tmux(&self.env_for(&runner), &runner.alias, &tools)
-            .map_err(|error| {
-                refuse(
-                    Code::RunnerUnreachable,
-                    format!(
-                        "Could not check whether that session still runs, so no tab was opened: {}",
-                        error.message
-                    ),
-                )
-            })?;
+        let live = self.list_tmux(&runner, &tools).map_err(|error| {
+            refuse(
+                Code::RunnerUnreachable,
+                format!(
+                    "Could not check whether that session still runs, so no tab was opened: {}",
+                    error.message
+                ),
+            )
+        })?;
         if !live.contains(&session.id) {
             // One miss, counted like any other: the session is ended only once
             // enough of them say so.
@@ -3649,7 +3839,7 @@ impl RunnerService {
                 "No tool paths are recorded for this runner; probe it again.",
             )
         })?;
-        let outcome = self.stop_one(&self.env_for(&runner), &runner.alias, &tools, &session.id)?;
+        let outcome = self.stop_one(&runner, &tools, &session.id)?;
         self.apply_stop(&runner, &session.id, outcome)
     }
 
@@ -3759,13 +3949,12 @@ impl RunnerService {
                     log::warn!(target: "runner", "could not ask {} about a start that did not finish: {}", runner.alias, error.message);
                 }
             }
-            let env = self.env_for(runner);
             for session in &runner.sessions {
                 let wanted = matches!(session.state, SessionState::StopPending);
-                if !wanted || !self.ssh_usable() {
+                if !wanted || (runner.transport.is_ssh() && !self.ssh_usable()) {
                     continue;
                 }
-                let outcome = match self.stop_one(&env, &runner.alias, tools, &session.id) {
+                let outcome = match self.stop_one(runner, tools, &session.id) {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         log::warn!(target: "runner", "stopping a runner session failed: {}", error.message);
@@ -3847,10 +4036,8 @@ impl RunnerService {
             .into());
         }
 
-        let env = self.env_for(&runner);
         let collected = self.run_script(
-            &env,
-            &runner.alias,
+            &runner,
             "Collecting the checkout",
             COLLECT,
             &[&tools.git, &session.repo_key, &session.id, "snapshot"],
@@ -3873,10 +4060,15 @@ impl RunnerService {
         }
 
         let url = wire::mirror_url(&runner.alias, &session.repo_key);
+        let git_cmd = if runner.transport.is_ssh() {
+            ssh::git_ssh_command(&self.env_for(&runner))?
+        } else {
+            ssh::git_exec_command(&runner.transport)?
+        };
         let fetched = local_bundle::fetch_into_scratch(
             &repo,
             &url,
-            &ssh::git_ssh_command(&env)?,
+            &git_cmd,
             // One shell word: git hands it to the remote's shell as the program.
             &sh_quote(&tools.git_upload_pack)?,
             &wire::out_ref(&session.id),
@@ -3960,7 +4152,6 @@ impl RunnerService {
                 "No tool paths are recorded for this runner; probe it again.",
             )
         })?;
-        let env = self.env_for(&runner);
         if holds(&self.shared.starting, &session.id) {
             return Err(refuse(
                 Code::SessionRunning,
@@ -3969,7 +4160,7 @@ impl RunnerService {
             .into());
         }
         // Cannot tell whether it runs: refuse rather than delete under it.
-        let live = self.list_tmux(&env, &runner.alias, &tools)?;
+        let live = self.list_tmux(&runner, &tools)?;
         if live.contains(&session.id) {
             return Err(refuse(
                 Code::SessionRunning,
@@ -3978,8 +4169,7 @@ impl RunnerService {
             .into());
         }
         let peek = self.run_script(
-            &env,
-            &runner.alias,
+            &runner,
             "Checking the checkout",
             COLLECT,
             &[&tools.git, &session.repo_key, &session.id, "peek"],
@@ -4018,8 +4208,7 @@ impl RunnerService {
             }
         }
         self.run_script(
-            &env,
-            &runner.alias,
+            &runner,
             "Cleaning up",
             CLEANUP,
             &[&tools.git, &session.repo_key, &session.id],

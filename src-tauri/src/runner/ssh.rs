@@ -530,6 +530,99 @@ pub fn run(
     })
 }
 
+/// Runs a validated [`transport::via::TransportCommandSpec`] (such as
+/// `podman exec -i` or `docker exec -i`) through the gated process seam over
+/// clean non-TTY stdio pipes.
+pub fn run_transport_spec(
+    spec: &transport::via::TransportCommandSpec,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    stdout_cap: usize,
+) -> Result<Run, RunnerRefusal> {
+    let limit = crate::engine::process::MAX_OUTPUT_BYTES;
+    if stdin.is_some_and(|bytes| bytes.len() > limit) {
+        return Err(RunnerRefusal::new(
+            Code::SnapshotRefused,
+            format!(
+                "What would be sent is larger than {} MiB, the most Waylode sends to a runner \
+                 in one piece.",
+                limit / (1024 * 1024)
+            ),
+        ));
+    }
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME");
+    let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+    let mut cmd = crate::engine::process::build_capture_command(
+        &spec.program,
+        &arg_refs,
+        None,
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    if spec.windows_no_window {
+        transport::apply_no_window(&mut cmd);
+    }
+    for name in &spec.scrubbed_env {
+        cmd.env_remove(name);
+    }
+    for name in crate::runner::launch::STRIPPED_ENV {
+        cmd.env_remove(name);
+    }
+    let out =
+        run_bounded_capped(cmd, &spec.program, timeout, stdin, stdout_cap).map_err(|error| {
+            RunnerRefusal::new(
+                Code::RunnerUnreachable,
+                format!("{} did not finish: {}", spec.program, error.message()),
+            )
+        })?;
+    if let Some(reason) = out.incomplete {
+        return Err(RunnerRefusal::new(
+            Code::RemoteFailed,
+            format!(
+                "The runner's answer was refused: its output {}.",
+                reason.describe()
+            ),
+        ));
+    }
+    Ok(Run {
+        status: out.status_code,
+        stdout: out.stdout,
+        stderr: stderr_tail(&out.stderr),
+    })
+}
+
+/// Builds a `core.sshCommand` value that routes Git's `ssh://` transport over
+/// a validated local OCI exec pipe (`podman exec -i` / `docker exec -i`).
+///
+/// Git always passes the remote git-upload-pack / git-receive-pack command as
+/// the final argument regardless of `ssh.variant`; shifting to `$1` discards
+/// any leading options and dummy host alias and runs the command inside the
+/// container over clean stdio pipes.
+pub fn git_exec_command(
+    transport: &super::provision::RunnerTransport,
+) -> Result<String, RunnerRefusal> {
+    let via = transport
+        .to_via_transport()
+        .map_err(|msg| RunnerRefusal::new(Code::InvalidConfig, msg))?
+        .ok_or_else(|| {
+            RunnerRefusal::new(
+                Code::InvalidConfig,
+                "git_exec_command requires an OCI exec transport.",
+            )
+        })?;
+    let spec = via.build_pipe_command(&["/bin/sh".into(), "-c".into()])?;
+    let mut inner = String::from("while [ $# -gt 1 ]; do shift; done; exec ");
+    inner.push_str(&sh_quote(&spec.program)?);
+    for arg in &spec.args {
+        inner.push(' ');
+        inner.push_str(&sh_quote(arg)?);
+    }
+    inner.push_str(" \"$1\"");
+    Ok(format!("sh -c {} _", sh_quote(&inner)?))
+}
+
 /// The last [`MAX_STDERR_TAIL`] bytes of `stderr`, as printable text with
 /// credentials masked.
 pub fn stderr_tail(stderr: &[u8]) -> String {
