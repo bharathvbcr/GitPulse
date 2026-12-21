@@ -1129,6 +1129,24 @@ pub fn execute_plan_with<E: RemotePrExecutor, G: PrMutationGates>(
     executor: &mut E,
     gates: &mut G,
 ) -> Result<PrExecuteResult, CommandError> {
+    execute_plan_with_observer(req, executor, gates, &mut |repo_path, observed| {
+        crate::lappi::pr_triage::record_pr_triage_observed_action(repo_path, observed);
+    })
+}
+
+/// Executes an approved PR plan with an explicit PR triage outcome observer
+/// (used by tests to inject a temporary held-out caller-record store).
+pub(crate) fn execute_plan_with_observer<E, G, F>(
+    req: &PrExecuteRequest,
+    executor: &mut E,
+    gates: &mut G,
+    observe_outcome: &mut F,
+) -> Result<PrExecuteResult, CommandError>
+where
+    E: RemotePrExecutor,
+    G: PrMutationGates,
+    F: FnMut(&str, &crate::lappi::record::PrTriageObservedAction),
+{
     // Repository trust: `validate_repo` requires a person's approval.
     let repo = validate_repo(&req.repo_path)?;
     let repo_str = repo.to_string_lossy().to_string();
@@ -1399,6 +1417,36 @@ pub fn execute_plan_with<E: RemotePrExecutor, G: PrMutationGates>(
         .and_then(|()| executor.run_mutation(&repo, action.pr_number, argv));
         match outcome {
             Ok(detail) => {
+                match action.action {
+                    PrPlanActionKind::Merge => {
+                        let method = match action.merge_method {
+                            PrMergeMethod::Merge => crate::github::PrMergeMethod::Merge,
+                            PrMergeMethod::Squash => crate::github::PrMergeMethod::Squash,
+                            PrMergeMethod::Rebase => crate::github::PrMergeMethod::Rebase,
+                        };
+                        observe_outcome(
+                            &repo_str,
+                            &crate::lappi::record::PrTriageObservedAction::Merge {
+                                pr_number: action.pr_number,
+                                method,
+                                delete_branch: action.delete_branch && !action.is_locked_in,
+                                override_preflight: false,
+                            },
+                        );
+                    }
+                    PrPlanActionKind::CloseDuplicate => {
+                        observe_outcome(
+                            &repo_str,
+                            &crate::lappi::record::PrTriageObservedAction::CloseDuplicate {
+                                pr_number: action.pr_number,
+                                duplicate_of: action.duplicate_of,
+                            },
+                        );
+                    }
+                    PrPlanActionKind::SkipConflict
+                    | PrPlanActionKind::SkipEmpty
+                    | PrPlanActionKind::SkipUnknown => {}
+                }
                 executed_count += 1;
                 executed.push(PrExecutedAction {
                     pr_number: action.pr_number,

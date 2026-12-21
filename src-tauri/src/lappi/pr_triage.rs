@@ -20,7 +20,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -32,10 +31,8 @@ use crate::github::PrAction;
 use crate::ipc_error::CommandError;
 
 use super::client::{self, NotAskedReason, Outcome, UnavailableReason};
-use super::record::{Appended, Pending, PrTriageDecisionInput, PrTriageObservedAction, Store};
+use super::record::{Appended, PendingIndex, PrTriageDecisionInput, PrTriageObservedAction, Store};
 use super::{now_rfc3339, record, request, ASK_DEADLINE};
-
-static PR_TRIAGE_PENDING: Mutex<Pending> = Mutex::new(Pending::new());
 
 /// Maximum changed files included in the triage report and advisor context.
 pub const MAX_REPORT_FILES: usize = 64;
@@ -242,21 +239,19 @@ pub fn triage_pr(
                 recording.then(super::default_store).flatten(),
             )
         },
-        &PR_TRIAGE_PENDING,
         ASK_DEADLINE,
     )
 }
 
-/// [`triage_pr`] with settings, `LAPPI_COLLECT=0` override, transport resolver,
-/// and pending map passed in so tests can verify that disabled recording never
-/// opens or looks up the caller-record store.
+/// [`triage_pr`] with settings, `LAPPI_COLLECT=0` override, and transport
+/// resolver passed in so tests can verify that disabled recording never opens
+/// or looks up the caller-record store.
 pub(super) fn triage_pr_gated<'a>(
     repo_path: &str,
     req: &PrTriageRequest<'_>,
     settings: &crate::tool_config::LappiSettings,
     collect_forced_off: bool,
     resolve: impl FnOnce(bool, bool) -> (Option<std::path::PathBuf>, Option<&'a Store>),
-    pending: &Mutex<Pending>,
     deadline: Duration,
 ) -> Result<PrTriageReport, CommandError> {
     let ask = settings.ask_on_pr_triage;
@@ -266,15 +261,7 @@ pub(super) fn triage_pr_gated<'a>(
     } else {
         (None, None)
     };
-    triage_pr_with_store(
-        repo_path,
-        req,
-        ask,
-        socket.as_deref(),
-        deadline,
-        store,
-        pending,
-    )
+    triage_pr_with_store(repo_path, req, ask, socket.as_deref(), deadline, store)
 }
 
 /// Testable entry point with explicit advisor toggle, socket path, and deadline
@@ -286,20 +273,11 @@ pub fn triage_pr_with_options(
     socket: Option<&Path>,
     deadline: Duration,
 ) -> Result<PrTriageReport, CommandError> {
-    let pending = Mutex::new(Pending::new());
-    triage_pr_with_store(
-        repo_path,
-        req,
-        ask_advisor,
-        socket,
-        deadline,
-        None,
-        &pending,
-    )
+    triage_pr_with_store(repo_path, req, ask_advisor, socket, deadline, None)
 }
 
 /// Testable entry point with explicit advisor toggle, socket path, deadline,
-/// optional held-out caller-record store, and pending map.
+/// and optional held-out caller-record store.
 pub(super) fn triage_pr_with_store(
     repo_path: &str,
     req: &PrTriageRequest<'_>,
@@ -307,7 +285,6 @@ pub(super) fn triage_pr_with_store(
     socket: Option<&Path>,
     deadline: Duration,
     store: Option<&Store>,
-    pending: &Mutex<Pending>,
 ) -> Result<PrTriageReport, CommandError> {
     let repo = validate_repo_git_safe(repo_path)?;
     let (diff, base_oid, head_oid) = collect_diff_scope(repo_path, &repo, req)?;
@@ -375,7 +352,6 @@ pub(super) fn triage_pr_with_store(
     if let (Some(store), Some(id)) = (store, record_id.as_deref()) {
         record_pr_triage_decision(
             store,
-            pending,
             repo_path,
             req.pr_number,
             &PrTriageDecisionInput {
@@ -419,11 +395,57 @@ pub fn triage_pr_batch(
 
 /// Testable budgeted batch triage entry point with explicit wall-clock and
 /// DevMap impact query budgets.
+///
+/// Gated by `record_caller_data` and `LAPPI_COLLECT=0`, never consults the
+/// local `qd` Unix socket, and records decision lines plus disk-backed pending
+/// index entries only for items that finish before `wall_budget` expires.
 pub fn triage_pr_batch_with_budget(
     repo_path: &str,
     prs: &[PrTriageBatchItemInput],
     wall_budget: Duration,
     max_impact_queries: usize,
+) -> Result<PrTriageBatchReport, CommandError> {
+    let settings = crate::tool_config::lappi_settings();
+    let forced_off = record::collect_forced_off();
+    triage_pr_batch_gated(
+        repo_path,
+        prs,
+        wall_budget,
+        max_impact_queries,
+        &settings,
+        forced_off,
+        super::default_store,
+    )
+}
+
+/// [`triage_pr_batch_with_budget`] with settings, `LAPPI_COLLECT=0` override,
+/// and store resolver passed in so tests can verify that disabled recording
+/// never opens or writes to the caller-record store.
+pub(super) fn triage_pr_batch_gated<'a>(
+    repo_path: &str,
+    prs: &[PrTriageBatchItemInput],
+    wall_budget: Duration,
+    max_impact_queries: usize,
+    settings: &crate::tool_config::LappiSettings,
+    collect_forced_off: bool,
+    open_store: impl FnOnce() -> Option<&'a Store>,
+) -> Result<PrTriageBatchReport, CommandError> {
+    let store = if settings.record_caller_data && !collect_forced_off {
+        open_store()
+    } else {
+        None
+    };
+    triage_pr_batch_with_store(repo_path, prs, wall_budget, max_impact_queries, store)
+}
+
+/// Testable budgeted batch triage entry point with an explicit optional
+/// held-out caller-record store. Never consults the local `qd` Unix socket.
+pub(super) fn triage_pr_batch_with_store(
+    repo_path: &str,
+    prs: &[PrTriageBatchItemInput],
+    wall_budget: Duration,
+    max_impact_queries: usize,
+    store: Option<&Store>,
 ) -> Result<PrTriageBatchReport, CommandError> {
     let repo = validate_repo_git_safe(repo_path)?;
     let started = Instant::now();
@@ -453,6 +475,10 @@ pub fn triage_pr_batch_with_budget(
     let mut items = Vec::with_capacity(slice.len());
     let mut triaged_count: u32 = 0;
     let mut budget_exhausted = false;
+    let mut pending_to_register: Vec<(String, String)> = Vec::new();
+    let batch_outcome = Outcome::NotAsked {
+        reason: NotAskedReason::Disabled,
+    };
 
     for pr in slice {
         if started.elapsed() >= wall_budget {
@@ -520,6 +546,34 @@ pub fn triage_pr_batch_with_budget(
         };
         let (deterministic_risk, reasons) =
             compute_deterministic_risk(&diff, &collisions, &stack_conflicts, &impact);
+        if let Some(store) = store {
+            match record::new_record_id() {
+                Ok(id) => {
+                    let input = PrTriageDecisionInput {
+                        record_id: &id,
+                        created_at: &generated_at,
+                        deterministic_risk: &deterministic_risk,
+                        advisory_label: None,
+                        stack_conflict_label: None,
+                        reviewer_route_label: None,
+                        diff: &diff,
+                        collisions: &collisions,
+                        stack_conflicts: &stack_conflicts,
+                        impact: &impact,
+                        outcome: &batch_outcome,
+                        latency_ms: None,
+                    };
+                    if let Some(Appended::Written) = append_pr_triage_decision_line(store, &input) {
+                        if pr.number > 0 {
+                            pending_to_register.push((pr_pending_key(repo_path, pr.number), id));
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::warn!(target: "lappi", "no pr_triage record id could be drawn: {error}");
+                }
+            }
+        }
         triaged_count = triaged_count.saturating_add(1);
         items.push(PrTriageBatchEntry {
             number: pr.number,
@@ -542,6 +596,22 @@ pub fn triage_pr_batch_with_budget(
         });
     }
 
+    if let Some(store) = store {
+        if !pending_to_register.is_empty() {
+            match store
+                .pending_index()
+                .remember_many(&pending_to_register, record::now_epoch_secs())
+            {
+                Ok(true) => super::log_failure(
+                    store,
+                    "pr triage pending index was corrupt and has been reset",
+                ),
+                Ok(false) => {}
+                Err(error) => super::log_failure(store, &error.to_string()),
+            }
+        }
+    }
+
     Ok(PrTriageBatchReport {
         items,
         triaged_count,
@@ -556,11 +626,8 @@ fn pr_pending_key(repo_path: &str, pr_number: u64) -> String {
     format!("{}#{pr_number}", super::repo_key(repo_path))
 }
 
-fn record_pr_triage_decision(
+fn append_pr_triage_decision_line(
     store: &Store,
-    pending: &Mutex<Pending>,
-    repo_path: &str,
-    pr_number: Option<u64>,
     input: &PrTriageDecisionInput<'_>,
 ) -> Option<Appended> {
     let line = match record::pr_triage_decision_line(input) {
@@ -570,52 +637,107 @@ fn record_pr_triage_decision(
             return None;
         }
     };
-    let appended = super::append(store, input.created_at, &line)?;
+    super::append(store, input.created_at, &line)
+}
+
+fn record_pr_triage_decision(
+    store: &Store,
+    repo_path: &str,
+    pr_number: Option<u64>,
+    input: &PrTriageDecisionInput<'_>,
+) -> Option<Appended> {
+    let appended = append_pr_triage_decision_line(store, input)?;
     if appended == Appended::Written {
         if let Some(number) = pr_number.filter(|&n| n > 0) {
-            pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remember(
-                    &pr_pending_key(repo_path, number),
-                    input.record_id.to_string(),
-                    Instant::now(),
-                );
+            match store.pending_index().remember(
+                &pr_pending_key(repo_path, number),
+                input.record_id.to_string(),
+                record::now_epoch_secs(),
+            ) {
+                Ok(true) => super::log_failure(
+                    store,
+                    "pr triage pending index was corrupt and has been reset",
+                ),
+                Ok(false) => {}
+                Err(error) => super::log_failure(store, &error.to_string()),
+            }
         }
     }
     Some(appended)
+}
+
+fn observed_from_pr_action(action: &PrAction) -> Option<PrTriageObservedAction> {
+    match action {
+        PrAction::Review {
+            number, verdict, ..
+        } => Some(PrTriageObservedAction::Review {
+            pr_number: *number,
+            verdict: *verdict,
+        }),
+        PrAction::Merge {
+            number,
+            method,
+            delete_branch,
+            override_preflight,
+            ..
+        } => Some(PrTriageObservedAction::Merge {
+            pr_number: *number,
+            method: *method,
+            delete_branch: *delete_branch,
+            override_preflight: *override_preflight,
+        }),
+        PrAction::Create { .. } => None,
+    }
 }
 
 /// Production hook for pull request review/merge outcomes: pairs a completed
 /// `PrAction::Review` or `PrAction::Merge` with its triaged decision record
 /// when caller recording is enabled. Never fails the PR action.
 pub fn record_pr_triage_outcome(repo_path: &str, action: &PrAction) {
+    let Some(observed) = observed_from_pr_action(action) else {
+        return;
+    };
+    record_pr_triage_observed_action(repo_path, &observed);
+}
+
+/// Production hook for structured PR triage outcomes (including bulk plan
+/// merges and duplicate closures): pairs the completed mutation with its
+/// triaged decision record when caller recording is enabled. Never fails the
+/// PR action.
+pub fn record_pr_triage_observed_action(repo_path: &str, observed: &PrTriageObservedAction) {
     record_pr_outcome_gated(
         &crate::tool_config::lappi_settings(),
         record::collect_forced_off(),
         super::default_store,
-        &PR_TRIAGE_PENDING,
+        || Store::default_dir().map(PendingIndex::new),
         repo_path,
-        action,
+        observed,
     );
 }
 
-/// [`record_pr_triage_outcome`] with settings, `LAPPI_COLLECT=0` override,
-/// store lookup, and pending map passed in for testing.
+/// [`record_pr_triage_observed_action`] with settings, `LAPPI_COLLECT=0`
+/// override, store lookup, and pending index resolver passed in for testing.
 pub(super) fn record_pr_outcome_gated<'a>(
     settings: &crate::tool_config::LappiSettings,
     collect_forced_off: bool,
     open_store: impl FnOnce() -> Option<&'a Store>,
-    pending: &Mutex<Pending>,
+    resolve_pending: impl FnOnce() -> Option<PendingIndex>,
     repo_path: &str,
-    action: &PrAction,
+    observed: &PrTriageObservedAction,
 ) -> Option<Appended> {
     let store = if settings.record_caller_data && !collect_forced_off {
         open_store()
     } else {
         None
     };
-    observe_pr_action(store, pending, repo_path, action)
+    let pending = store.map(Store::pending_index).or_else(resolve_pending)?;
+    observe_pr_observed_action(
+        store,
+        &pending,
+        repo_path,
+        observed,
+        record::now_epoch_secs(),
+    )
 }
 
 /// Writes the outcome line for a pull request's pending triage decision, if any.
@@ -624,42 +746,50 @@ pub(super) fn record_pr_outcome_gated<'a>(
 /// cannot pair a future action with a stale triage decision.
 pub(super) fn observe_pr_action(
     store: Option<&Store>,
-    pending: &Mutex<Pending>,
+    pending: &PendingIndex,
     repo_path: &str,
     action: &PrAction,
 ) -> Option<Appended> {
-    let observed = match action {
-        PrAction::Review {
-            number, verdict, ..
-        } => PrTriageObservedAction::Review {
-            pr_number: *number,
-            verdict: *verdict,
-        },
-        PrAction::Merge {
-            number,
-            method,
-            delete_branch,
-            override_preflight,
-            ..
-        } => PrTriageObservedAction::Merge {
-            pr_number: *number,
-            method: *method,
-            delete_branch: *delete_branch,
-            override_preflight: *override_preflight,
-        },
-        PrAction::Create { .. } => return None,
-    };
-    let pr_number = match &observed {
+    let observed = observed_from_pr_action(action)?;
+    observe_pr_observed_action(
+        store,
+        pending,
+        repo_path,
+        &observed,
+        record::now_epoch_secs(),
+    )
+}
+
+/// Writes the outcome line for a structured [`PrTriageObservedAction`] using
+/// the disk-backed pending index, consuming any matching entry even when
+/// recording is off.
+pub(crate) fn observe_pr_observed_action(
+    store: Option<&Store>,
+    pending: &PendingIndex,
+    repo_path: &str,
+    observed: &PrTriageObservedAction,
+    now_epoch_secs: u64,
+) -> Option<Appended> {
+    let pr_number = match observed {
         PrTriageObservedAction::Review { pr_number, .. }
-        | PrTriageObservedAction::Merge { pr_number, .. } => *pr_number,
+        | PrTriageObservedAction::Merge { pr_number, .. }
+        | PrTriageObservedAction::CloseDuplicate { pr_number, .. } => *pr_number,
     };
-    let record_id = pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take(&pr_pending_key(repo_path, pr_number), Instant::now())?;
+    let record_id = match pending.take(&pr_pending_key(repo_path, pr_number), now_epoch_secs) {
+        Ok(Some(id)) => id,
+        Ok(None) => return None,
+        Err(error) => {
+            if let Some(store) = store {
+                super::log_failure(store, &error.to_string());
+            } else {
+                log::warn!(target: "lappi", "pr triage pending index read failed: {error}");
+            }
+            return None;
+        }
+    };
     let store = store?;
     let created_at = now_rfc3339();
-    let line = match record::pr_triage_outcome_line(&record_id, &created_at, &observed) {
+    let line = match record::pr_triage_outcome_line(&record_id, &created_at, observed) {
         Ok(line) => line,
         Err(error) => {
             super::log_failure(store, &error.to_string());
