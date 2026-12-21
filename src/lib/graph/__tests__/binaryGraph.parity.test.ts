@@ -303,4 +303,26 @@ describe("GPBG binary commit-graph Rust-to-TypeScript wire parity", () => {
     expect(binaryOps.length).toBe(legacyOps.length);
     expect([...binaryOps].sort()).toEqual([...legacyOps].sort());
   });
+
+  it("decodes a GPBG binary CommitGraphSlice carrying bottom-exiting crossing edges field-for-field", () => {
+    const entry = fixture.viewport_slice_bottom_exiting;
+    const expected = entry.expected as CommitGraphSlice;
+    const bytes = hexToBytes(entry.binary_hex);
+
+    const sliceEnd = expected.start_row + expected.rows.length;
+    expect(
+      expected.crossing_edges.some(
+        (e) =>
+          e.child_row >= expected.start_row &&
+          e.child_row < sliceEnd &&
+          e.target_row >= sliceEnd,
+      ),
+    ).toBe(true);
+
+    const decoded = decodeBinaryCommitGraphSlice(bytes.buffer);
+    expect({
+      ...decoded,
+      rows: decoded.rows.map(materializeRow),
+    }).toEqual(expected);
+  });
 });
