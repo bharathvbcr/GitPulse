@@ -50,6 +50,12 @@ const ALLOWED: &[(&str, &str)] = &[
         "the git seam (`git_command_with_env`): delegates execution through `engine::process`",
     ),
     (
+        "src/terminal/host/bridge.rs",
+        "waylode-ptyd on a remote runner (`spawn_detached_daemon`): meant to keep its terminals \
+         when the SSH connection that started it drops (owner, 2026-12-22). A timeout would end \
+         them, and its output is discarded. It runs this same binary, not git",
+    ),
+    (
         "src/harness/sidecar.rs",
         "one long-lived sidecar per session; holding a gate permit for its \
          whole life would starve every git call behind it",
@@ -653,6 +659,38 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
         Outside::Detached,
         "Unix only (`setsid` in `pre_exec`): the terminal host, waylode-ptyd, is started once and \
          meant to outlive this app with the terminals it holds, so it is kept out of procguard",
+    ),
+    (
+        "src/terminal/host/bridge.rs",
+        ".spawn_locked(",
+        1,
+        Outside::Detached,
+        "Unix only (`setsid` in `pre_exec`): on a remote runner, waylode-ptyd keeps its terminals \
+         when the SSH connection that started it drops, as the local one does when the app quits \
+         (owner, 2026-12-22)",
+    ),
+    (
+        "src/engine/git_cli.rs",
+        "spawn_detached(",
+        1,
+        Outside::Definition,
+        "the definition of `git_spawn_detached`, for the merge tool below",
+    ),
+    (
+        "src/engine/git_cli.rs",
+        "LockedSpawn::spawn_locked(",
+        1,
+        Outside::Detached,
+        "the body of `git_spawn_detached`: after the git seam's own admission, `git mergetool` is \
+         started for a person and reaped when it ends",
+    ),
+    (
+        "src/engine/git_writer.rs",
+        "spawn_detached(",
+        1,
+        Outside::Detached,
+        "`launch_mergetool`: the merge tool a person opened on a conflict may hold work that is not \
+         saved, so it stays open when Waylode quits (owner, 2026-12-22)",
     ),
     (
         "src/isolation/egress_bridge.rs",

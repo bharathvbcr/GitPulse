@@ -1080,19 +1080,36 @@ pub fn git_text(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
 
 /// Spawns `git` in `repo` non-blocking with null stdio using the resolved `git`
 /// binary and extended `PATH`, returning the child PID immediately.
+///
+/// The child is not registered with procguard, so it stays when the app quits. Only for
+/// a program a person opened and works in (the external merge tool).
 pub fn git_spawn_detached(repo: &Path, args: &[&str]) -> Result<u32, CommandError> {
     let scope = admit(repo, args)?;
     let mut cmd = git_command_for_scope(Some(repo), args, Some(scope));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let child = crate::procguard::LockedSpawn::spawn_locked(&mut cmd).map_err(|e| {
+    let mut child = crate::procguard::LockedSpawn::spawn_locked(&mut cmd).map_err(|e| {
         CommandError::from(format!(
             "Failed to launch git {}: {e}",
             args.first().copied().unwrap_or("")
         ))
     })?;
-    Ok(child.id())
+    let pid = child.id();
+    // Reaped when it ends, so one that is closed while the app runs is not left a zombie.
+    let waited = crate::supervisor::spawn_one_of_many(
+        "git-detached-wait",
+        "detached git wait",
+        move || {
+            if let Err(error) = child.wait() {
+                log::warn!(target: "git", "could not wait for the detached git (pid {pid}): {error}");
+            }
+        },
+    );
+    if let Err(error) = waited {
+        log::warn!(target: "git", "the detached git (pid {pid}) will not be reaped: {error}");
+    }
+    Ok(pid)
 }
 
 /// Like [`git_text`], but an over-cap stream is data rather than an error:
