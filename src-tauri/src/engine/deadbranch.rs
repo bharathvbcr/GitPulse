@@ -2510,33 +2510,38 @@ mod tests {
         }
 
         let spawned = || crate::engine::process::spawn_log::spawns_in(&repo);
+        let listings = || crate::engine::worktree::worktree_list_reads::count(&repo);
+        let default_bases = || crate::engine::git_reader::default_base_computations_in(&repo);
         let before = spawned().len();
+        let (listings_before, default_bases_before) = (listings(), default_bases());
         let result = clean_branches(repo.to_str().unwrap(), &names, false, true);
+        let worktree_lists = listings() - listings_before;
+        let default_lookups = default_bases() - default_bases_before;
         let used: Vec<Vec<String>> = spawned()[before..].to_vec();
         let result = result.unwrap();
         assert_eq!(result.deleted.len(), BRANCHES, "{result:?}");
 
         let count = |pred: &dyn Fn(&Vec<String>) -> bool| used.iter().filter(|a| pred(a)).count();
-        let tail = |a: &Vec<String>, end: &[&str]| {
-            a.iter().rev().zip(end.iter().rev()).all(|(x, y)| x == y) && a.len() >= end.len()
-        };
-        // Two listings, both `-z` now that every reader of the worktree list
-        // goes through `worktree::read_worktree_entries`: the clean's own,
-        // behind its labels and its refusal, and the ledger authenticating the
-        // worktree family for its rows. Still one each, whatever the number of
-        // branches.
-        let worktree_lists = count(&|a| tail(a, &["worktree", "list", "--porcelain", "-z"]));
+        // Two listings, both through `worktree::read_worktree_entries`: the
+        // clean's own, behind its labels and its refusal, and the ledger
+        // authenticating the worktree family for its rows. Still one each,
+        // whatever the number of branches. Both are read in-process, so they
+        // are counted where they are read and start no `git worktree`.
         let any_worktree = count(&|a| a.iter().any(|x| x == "worktree"));
-        let default_lookups = count(&|a| a.iter().any(|x| x == "refs/remotes/origin/HEAD"));
+        let default_symrefs = count(&|a| a.iter().any(|x| x == "refs/remotes/origin/HEAD"));
         let merge_trees = count(&|a| a.iter().any(|x| x == "merge-tree"));
         let deletes = count(&|a| a.iter().any(|x| x == "-D" || x == "-d"));
         assert_eq!(worktree_lists, 2, "worktree listings: {used:#?}");
-        assert_eq!(any_worktree, 2, "no other worktree listing: {used:#?}");
+        assert_eq!(any_worktree, 0, "no worktree listing by child: {used:#?}");
         // Two, whatever the number of branches: the branch list's own
         // (cached) resolution for its labels, and the one fresh read that
         // protects the default branch from the delete. Previously one,
         // shared through the memo; the protection no longer trusts it.
         assert_eq!(default_lookups, 2, "default-branch lookups: {used:#?}");
+        assert_eq!(
+            default_symrefs, 0,
+            "the symref is read in-process: {used:#?}"
+        );
         assert_eq!(merge_trees, 1, "single merge-tree stream: {used:#?}");
         assert_eq!(deletes, BRANCHES);
         // 16 plus the two `git config` reads that tell a partial clone once

@@ -79,11 +79,11 @@ diagnostics:
 - **Developer ID vs. ad-hoc signing TCC behavior:**
   - **Team / Developer ID signed builds** preserve a stable team + bundle identifier across updates
     and rebuilds, so macOS TCC permissions and LaunchAgent pins stay valid.
-  - **Ad-hoc signed beta builds** (`signingIdentity: "-"`, no Developer ID certificate) are sealed
+    Release builds from 0.2.0-beta.2 on are Developer ID signed and notarized by Apple.
+  - **Ad-hoc signed builds** (0.2.0-beta.1, and local builds without a certificate) are sealed
     per build hash. macOS treats a replaced ad-hoc build as a new binary for TCC grants (such as
-    Automation, Full Disk Access, or LaunchAgent pins), and Gatekeeper requires clearing quarantine
-    on `/Applications/Waylode.app` (`xattr -dr com.apple.quarantine /Applications/Waylode.app`) if
-    you choose to trust the downloaded beta.
+    Automation, Full Disk Access, or LaunchAgent pins). Gatekeeper also blocks a downloaded beta.1
+    until you choose to trust it; see [Install](INSTALLATION.md#macos).
 
 ### 2. macOS Permissions Table
 
