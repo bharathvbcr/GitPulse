@@ -49,6 +49,9 @@ pub trait SessionEvents: Send + Sync {
     /// A connection to the terminal host listed its sessions: the one moment a
     /// reconcile that could not ask the host earlier can run. Must not block.
     fn host_adopted(&self) {}
+    /// What the terminal hosts of earlier versions hold is known better than when
+    /// the ledger was last settled. Must not block.
+    fn earlier_hosts_changed(&self) {}
     /// A session was recorded in the durable ledger: the recovery view changed.
     fn session_recorded(&self) {}
 }
@@ -118,6 +121,26 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
         );
         if let Err(error) = spawned {
             log::warn!(target: "terminal", "ledger reconcile retry did not start: {error}");
+        }
+    }
+
+    fn earlier_hosts_changed(&self) {
+        let app = self.app.clone();
+        let spawned = crate::supervisor::spawn_one_of_many(
+            "terminal-ledger-resettle",
+            "terminal session ledger reconcile",
+            move || {
+                use tauri::Manager as _;
+                let Some(terminals) = app.try_state::<super::TerminalSessions>() else {
+                    return;
+                };
+                if terminals.resettle_session_ledger() {
+                    terminals.session_ledger().emit_view(&app);
+                }
+            },
+        );
+        if let Err(error) = spawned {
+            log::warn!(target: "terminal", "the ledger was not settled again: {error}");
         }
     }
 

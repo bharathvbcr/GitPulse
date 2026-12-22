@@ -847,7 +847,7 @@ mod tests {
         let own = crate::terminal::host::default_dir().unwrap();
         let ours = acquire_in(&crate::terminal::host::lock_dirs(&own), "ptyd.lock", "1");
         assert!(matches!(ours, Acquire::Held(_)), "{ours:?}");
-        assert_eq!(crate::terminal::host::earlier_dirs()[0], hosts);
+        assert_eq!(crate::terminal::host::earlier_dirs().dirs[0], hosts);
     }
 
     #[test]
