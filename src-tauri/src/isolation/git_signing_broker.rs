@@ -1321,7 +1321,7 @@ mod tests {
             .expect_err("no signature was made");
         assert!(refused.contains("host gpg did not sign"), "{refused}");
         assert!(
-            asked.elapsed() < Duration::from_secs(120),
+            asked.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(120)),
             "waited {:?} for a signer with a one second deadline",
             asked.elapsed()
         );

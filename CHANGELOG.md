@@ -91,6 +91,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- Clearing up after a landing no longer deletes a branch, or its worktree, that got a new commit since. A commit made while the branch is being deleted is kept and named.
 - **A resolved conflict no longer lands past the repository's commit hooks.** The
   landing queue already refuses to write a merge commit where a commit hook is set
   up, because it would not run. A conflict resolved from a proposal skipped that
