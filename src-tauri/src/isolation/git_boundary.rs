@@ -1864,13 +1864,14 @@ mod tests {
 
         // An existing directory is refused before any git runs, so the user's
         // repository can never be the "clone", by its path or through a link.
-        let mut existing = vec![host_repo.clone()];
+        #[cfg(not(unix))]
+        let existing = [host_repo.clone()];
         #[cfg(unix)]
-        {
+        let existing = {
             let link = tmp.path().join("link-to-host");
             std::os::unix::fs::symlink(&host_repo, &link).unwrap();
-            existing.push(link);
-        }
+            [host_repo.clone(), link]
+        };
         for dir in existing {
             let refused =
                 prepare_isolated_shallow_clone(&host_repo, &dir, "waylode-lane/id-test-2")
