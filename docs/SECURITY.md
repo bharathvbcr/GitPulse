@@ -246,6 +246,30 @@ flowchart TD
   `waylode-mcp trust --folder <parent>` beside the command for the repository.
   Security impact: it fully trusts repositories added to the folder later,
   which is the trade the owner chose and the confirmation names.
+- **Trust stays with the directory that was approved.** A repository that is
+  moved, copied or restored asks again, and so does one that holds another
+  repository's `.git/waylode-repo-id`: that ID joins up ledger, session and
+  DevMap records and is never read as an approval. No archive carries an
+  approval, a trusted folder or an "always ask": `waylode workspace export` and
+  `pack` write none, and `import` and `unpack` ignore any in an older archive.
+  None of the `waylode workspace` commands, `rebind` included, adds, moves or
+  removes a trust record. Approve the repository again in Waylode afterwards.
+- **Looking at a directory changes nothing.** A linked worktree belongs to a
+  repository only when the worktree and the repository's registry already name
+  each other. Waylode does not run `git worktree repair` to make them agree: a
+  registry entry holds a path and nothing else, so a worktree that was moved
+  and a directory made to look like it cannot be told apart. A moved worktree
+  is listed as missing. Run `git worktree repair <path>` in its repository only
+  for a worktree you moved yourself: repairing a directory somebody else put
+  there makes it part of an approved repository.
+  One case remains: a directory placed at the exact path of a worktree that was
+  deleted without telling Git, holding a matching `.git` file, counts as that
+  worktree. `git worktree prune` clears such stale entries.
+- **An archive does not choose where files go.** `import` and `unpack` put each
+  store in its own place and refuse an archive that names another. They follow
+  no symbolic link inside the repository, its Git directory or the profile, and
+  look at every destination before writing the first. A state directory that is
+  itself a link is refused for the same reason.
 - **Granting on a host with no desktop.** `waylode-mcp trust` exists only in
   the headless build (built from source; no Linux build is published): the
   copy inside the desktop app says so and exits 1, and the MCP server never

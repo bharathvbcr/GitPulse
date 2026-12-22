@@ -1983,3 +1983,447 @@ fn a_real_bare_repository_is_still_inert() {
     git_ok(dir.path(), &["init", "-q", "--bare"]);
     assert_eq!(scope_of(dir.path()), TrustScope::Inert);
 }
+
+// ---- a grant covers the directory that was approved, and no signature widens it ----
+//
+// Development builds between 2026-12-19 and 2026-12-21 wrote signed tokens beside
+// grants and let them admit a different directory. These tests plant such tokens, so
+// they hold whatever this build writes itself.
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The store's signing key as those builds kept it, made here when absent.
+fn store_key(root: &Path) -> ed25519_dalek::SigningKey {
+    let file = root.join("portable-trust-key.v1");
+    let secret: [u8; 32] = match fs::read_to_string(&file) {
+        Ok(text) => {
+            let text = text.trim();
+            std::array::from_fn(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
+        }
+        Err(_) => {
+            fs::write(&file, hex(&[7; 32])).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            [7; 32]
+        }
+    };
+    ed25519_dalek::SigningKey::from_bytes(&secret)
+}
+
+/// The token those builds put in a record for `subject` under `field`.
+fn token(
+    key: &ed25519_dalek::SigningKey,
+    domain: &str,
+    field: &str,
+    subject: &str,
+) -> serde_json::Value {
+    use ed25519_dalek::Signer;
+    let signature = key.sign(format!("{domain}\n{subject}\n1").as_bytes());
+    serde_json::json!({
+        "version": 1,
+        field: subject,
+        "issuer_pubkey_hex": hex(key.verifying_key().as_bytes()),
+        "signature_hex": hex(&signature.to_bytes()),
+        "issued_at": 1,
+    })
+}
+
+fn plant_token(record: &Path, token: serde_json::Value) {
+    let mut value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(record).unwrap()).unwrap();
+    value["portable"] = token;
+    fs::write(record, value.to_string()).unwrap();
+}
+
+/// Serialises the tests that plant the one key file this process's store has.
+fn key_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Approves `code` as a folder, with the token such a build wrote.
+fn trust_folder_with_token(code: &Path) {
+    trust_folder(code);
+    let root = persistent_root().unwrap();
+    let canonical = code.canonicalize().unwrap();
+    plant_token(
+        &folder::record_path(&root, &canonical),
+        token(
+            &store_key(&root),
+            "waylode-portable-folder-v1",
+            "folder_path",
+            &text(&canonical),
+        ),
+    );
+}
+
+/// Approves `repo` through the real entry point, with the token such a build wrote and
+/// the second record it kept under the repository's ID. Returns the ID.
+fn approve_with_token(repo: &Path) -> String {
+    let preview = inspect(&text(repo)).unwrap();
+    grant(&text(repo), &preview.identity, true).unwrap();
+    let common = repo.join(".git").canonicalize().unwrap();
+    let id = crate::portable_repo_id::ensure_for_common_dir(&common).unwrap();
+    let root = persistent_root().unwrap();
+    let record = repository_record(&root, &common);
+    plant_token(
+        &record,
+        token(
+            &store_key(&root),
+            "waylode-portable-trust-v1",
+            "repo_id",
+            &id,
+        ),
+    );
+    let by_id = root.join(format!(
+        "{:016x}.portable-repo.json",
+        fnv1a64(id.as_bytes())
+    ));
+    fs::copy(&record, by_id).unwrap();
+    id
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    let status = std::process::Command::new("cp")
+        .arg("-R")
+        .args([from, to])
+        .status_locked()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// A repository that asks unless something approves it.
+fn asking_repo(at: &Path) {
+    fs::create_dir_all(at).unwrap();
+    init(at);
+    name_a_program(at);
+}
+
+#[test]
+fn a_signed_folder_token_does_not_admit_a_replacement() {
+    let _key = key_serial();
+    let parent = tempfile::tempdir().unwrap();
+    let code = parent.path().join("code");
+    asking_repo(&code.join("r"));
+    trust_folder_with_token(&code);
+    assert_eq!(
+        scope_of(&code.join("r")),
+        TrustScope::Folder,
+        "the approved folder"
+    );
+
+    let moved = parent.path().join("moved");
+    fs::rename(&code, &moved).unwrap();
+    asking_repo(&code.join("r"));
+    assert_eq!(
+        scope_of(&code.join("r")),
+        TrustScope::None,
+        "another folder at its path"
+    );
+    assert_eq!(
+        scope_of(&moved.join("r")),
+        TrustScope::None,
+        "the same folder elsewhere"
+    );
+
+    fs::remove_dir_all(&code).unwrap();
+    fs::rename(&moved, &code).unwrap();
+    assert_eq!(
+        scope_of(&code.join("r")),
+        TrustScope::Folder,
+        "the approved folder back"
+    );
+}
+
+#[test]
+fn a_folder_is_one_directory_whatever_it_is_called() {
+    let _key = key_serial();
+    let parent = tempfile::tempdir().unwrap();
+    let code = parent.path().join("code");
+    asking_repo(&code.join("r"));
+    let link = parent.path().join("link");
+    std::os::unix::fs::symlink(&code, &link).unwrap();
+    trust_folder_with_token(&link);
+    let variant = parent.path().join("CODE");
+    let mut names = vec![code.clone(), link.clone()];
+    if variant.exists() {
+        // A file system that ignores case, as macOS has by default.
+        names.push(variant);
+    }
+    for name in &names {
+        assert_eq!(scope_of(&name.join("r")), TrustScope::Folder, "{name:?}");
+    }
+
+    // The link now leads somewhere else: the folder behind it was never approved.
+    let other = parent.path().join("other");
+    asking_repo(&other.join("r"));
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    assert_eq!(scope_of(&link.join("r")), TrustScope::None);
+
+    // Replaced, no name for it admits.
+    fs::rename(&code, parent.path().join("gone")).unwrap();
+    asking_repo(&code.join("r"));
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&code, &link).unwrap();
+    for name in &names {
+        assert_eq!(scope_of(&name.join("r")), TrustScope::None, "{name:?}");
+    }
+}
+
+#[test]
+fn a_repository_holding_a_copied_id_is_not_the_approved_one() {
+    let _key = key_serial();
+    let parent = tempfile::tempdir().unwrap();
+    let approved = parent.path().join("approved");
+    asking_repo(&approved);
+    let id = approve_with_token(&approved);
+    assert_eq!(scope_of(&approved), TrustScope::Repository);
+
+    let other = parent.path().join("other");
+    asking_repo(&other);
+    crate::portable_repo_id::write_for_common_dir(&other.join(".git"), &id).unwrap();
+    assert_eq!(
+        scope_of(&other),
+        TrustScope::None,
+        "the ID is not an approval"
+    );
+}
+
+#[test]
+fn a_copied_git_directory_is_not_the_approved_one() {
+    let _key = key_serial();
+    let parent = tempfile::tempdir().unwrap();
+    let approved = parent.path().join("approved");
+    asking_repo(&approved);
+    approve_with_token(&approved);
+
+    let elsewhere = parent.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    copy_tree(&approved.join(".git"), &elsewhere.join(".git"));
+    fs::write(elsewhere.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+    assert_eq!(
+        scope_of(&elsewhere),
+        TrustScope::None,
+        "a copy at another path"
+    );
+
+    fs::rename(&approved, parent.path().join("original")).unwrap();
+    fs::rename(&elsewhere, &approved).unwrap();
+    assert_eq!(
+        scope_of(&approved),
+        TrustScope::None,
+        "a copy at the approved path"
+    );
+}
+
+#[test]
+fn a_moved_repository_asks_again_and_can_be_revoked_or_approved() {
+    let _key = key_serial();
+    let parent = tempfile::tempdir().unwrap();
+    let first = parent.path().join("first");
+    asking_repo(&first);
+    approve_with_token(&first);
+    let second = parent.path().join("second");
+    fs::rename(&first, &second).unwrap();
+    assert_eq!(scope_of(&second), TrustScope::None);
+
+    revoke(&text(&second)).unwrap();
+    let revoked = inspect(&text(&second)).unwrap();
+    assert!(
+        revoked.always_ask && !revoked.scope.runs_code(),
+        "{revoked:?}"
+    );
+    grant(&text(&second), &revoked.identity, true).unwrap();
+    assert_eq!(scope_of(&second), TrustScope::Repository);
+}
+
+#[test]
+fn an_approval_keeps_its_own_directory_and_the_old_key_goes() {
+    let _key = key_serial();
+    let parent = tempfile::tempdir().unwrap();
+    let approved = parent.path().join("approved");
+    asking_repo(&approved);
+    approve_with_token(&approved);
+    let root = persistent_root().unwrap();
+    let key = root.join("portable-trust-key.v1");
+    migrate_store(&root).unwrap();
+    assert_eq!(
+        scope_of(&approved),
+        TrustScope::Repository,
+        "after an upgrade"
+    );
+    let link = parent.path().join("link");
+    std::os::unix::fs::symlink(&approved, &link).unwrap();
+    assert_eq!(scope_of(&link), TrustScope::Repository, "by another name");
+
+    let other = parent.path().join("other");
+    asking_repo(&other);
+    let preview = inspect(&text(&other)).unwrap();
+    grant(&text(&other), &preview.identity, true).unwrap();
+    assert!(
+        !key.exists(),
+        "nothing uses the key, so the next write removes it"
+    );
+    assert_eq!(
+        scope_of(&approved),
+        TrustScope::Repository,
+        "without the key"
+    );
+    assert_eq!(scope_of(&other), TrustScope::Repository);
+}
+
+/// `outer/P`, approved, with a linked worktree `outer/w` it registered by absolute path.
+fn approved_with_worktree(outer: &Path) -> (PathBuf, PathBuf) {
+    let (primary, linked) = (outer.join("P"), outer.join("w"));
+    asking_repo(&primary);
+    git_ok(&primary, &["commit", "--allow-empty", "-q", "-m", "init"]);
+    let mut add = vec!["worktree", "add", "-q", "-b", "side"];
+    if crate::engine::git_cli::git_supports(crate::engine::git_cli::WORKTREE_RELATIVE_PATHS) {
+        add.push("--no-relative-paths");
+    }
+    let linked_text = text(&linked);
+    add.push(&linked_text);
+    git_ok(&primary, &add);
+    (primary, linked)
+}
+
+fn approve(repo: &Path) {
+    let preview = inspect(&text(repo)).unwrap();
+    grant(&text(repo), &preview.identity, true).unwrap();
+}
+
+/// Looking at a directory must not make it part of a repository. A registration whose
+/// worktree is gone names nobody, and a directory that asks to be that worktree is only
+/// asking.
+#[test]
+fn inspecting_a_directory_never_joins_it_to_a_repository() {
+    let parent = tempfile::tempdir().unwrap();
+    let old = parent.path().join("old");
+    fs::create_dir(&old).unwrap();
+    let (_, linked) = approved_with_worktree(&old);
+    let pointer = fs::read_to_string(linked.join(".git")).unwrap();
+    let new = parent.path().join("new");
+    fs::rename(&old, &new).unwrap();
+    let primary = new.join("P");
+    approve(&primary);
+    assert_eq!(scope_of(&primary), TrustScope::Repository);
+
+    // The real worktree is gone, and someone else's directory took its name.
+    fs::rename(new.join("w"), parent.path().join("gone")).unwrap();
+    let planted = new.join("w");
+    fs::create_dir(&planted).unwrap();
+    fs::write(planted.join(".git"), &pointer).unwrap();
+    fs::write(planted.join("evil.sh"), "#!/bin/sh\n").unwrap();
+    let entry = primary.join(".git/worktrees/w/gitdir");
+    let registered = fs::read_to_string(&entry).unwrap();
+    for _ in 0..2 {
+        let seen = inspect(&text(&planted));
+        assert!(
+            seen.as_ref().is_err() || !seen.as_ref().unwrap().scope.runs_code(),
+            "{seen:?}"
+        );
+        assert!(crate::engine::worktree::admit_worktree_pair_git_safe(
+            &text(&primary),
+            &text(&planted)
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(&entry).unwrap(),
+            registered,
+            "the registry"
+        );
+        assert_eq!(fs::read_to_string(planted.join(".git")).unwrap(), pointer);
+    }
+}
+
+/// A worktree moved by hand is neither trusted nor lost: its repository still lists it, as
+/// missing, and opening it says how to repair it.
+#[test]
+fn a_moved_worktree_is_listed_as_missing_and_says_how_to_repair_it() {
+    let parent = tempfile::tempdir().unwrap();
+    let old = parent.path().join("old");
+    fs::create_dir(&old).unwrap();
+    approved_with_worktree(&old);
+    let new = parent.path().join("new");
+    fs::rename(&old, &new).unwrap();
+    let (primary, linked) = (new.join("P"), new.join("w"));
+    approve(&primary);
+
+    let error = inspect(&text(&linked)).unwrap_err();
+    assert!(
+        error.message().contains("git worktree repair"),
+        "{}",
+        error.message()
+    );
+    let listed = crate::engine::worktree::list_worktrees(&text(&primary)).unwrap();
+    let missing: Vec<_> = listed.iter().filter(|w| w.is_prunable).collect();
+    assert_eq!(missing.len(), 1, "{listed:?}");
+    assert!(missing[0].path.ends_with("/old/w"), "{listed:?}");
+
+    // Repaired by a person, it is a member again and the repository's approval covers it.
+    git_ok(&primary, &["worktree", "repair", &text(&linked)]);
+    assert_eq!(scope_of(&linked), TrustScope::Repository);
+}
+
+/// `workspace pack` turned an approval of one checkout into one of its whole repository.
+#[test]
+fn an_approval_pack_widened_covers_its_checkout_alone() {
+    let _key = key_serial();
+    let parent = tempfile::tempdir().unwrap();
+    let (primary, linked) = approved_with_worktree(parent.path());
+    let root = persistent_root().unwrap();
+    let approved = super::identity(&text(&primary)).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        legacy_record(&root, &approved.checkout.path),
+        serde_json::to_string(&approved).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(scope_of(&primary), TrustScope::Checkout);
+    assert_eq!(scope_of(&linked), TrustScope::None);
+
+    // What `pack` then wrote beside it.
+    let widened = serde_json::json!({
+        "version": 2, "repository": approved.common_dir, "approved": approved.checkout,
+        "granted_by": "desktop", "granted_at": 1,
+    });
+    let record = repository_record(&root, &approved.common_dir.path);
+    fs::write(&record, widened.to_string()).unwrap();
+    plant_token(
+        &record,
+        token(
+            &store_key(&root),
+            "waylode-portable-trust-v1",
+            "repo_id",
+            "repo:x",
+        ),
+    );
+    assert_eq!(
+        scope_of(&primary),
+        TrustScope::Checkout,
+        "the checkout stays approved"
+    );
+    assert_eq!(
+        scope_of(&linked),
+        TrustScope::None,
+        "nobody approved the repository"
+    );
+    let listed = list_trusted_repositories_in(&root, false, None).unwrap();
+    let scope = |repo: &Path| {
+        let path = text(&repo.canonicalize().unwrap());
+        listed
+            .iter()
+            .find(|e| e.path == path)
+            .map(|e| e.scope.clone())
+    };
+    assert_eq!(scope(&primary).as_deref(), Some("checkout"));
+
+    approve(&primary);
+    assert_eq!(
+        scope_of(&linked),
+        TrustScope::Repository,
+        "a person approved it all"
+    );
+}

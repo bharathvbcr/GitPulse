@@ -24,10 +24,12 @@ USAGE:
 
 SUBCOMMANDS:
     pack      Pack a portable offline workspace archive keyed by portable repository ID
-    unpack    Verify and unpack a portable workspace archive into a checkout
-    export    Bundle workbench, ledger, terminal sessions, stack lease, devmap, and trust records
+    unpack    Verify and unpack a portable workspace archive into a checkout (never trusts it)
+    export    Bundle workbench, ledger, terminal sessions, stack lease, and devmap (no approvals)
     import    Verify archive checksums and SQLite integrity, then stage and install offline
-    rebind    Rewrite host paths, recompute fnv1a64 keys, and re-stamp trust & stack leases
+    rebind    Rewrite host paths, recompute fnv1a64 keys, and re-stamp stack leases
+
+Approvals are never moved: after any of these, approve the repository again in Waylode.
 
 OPTIONS:
     --repo <path>        Repository root (defaults to current working directory / git checkout)
@@ -401,6 +403,10 @@ fn emit_error(json: bool, err: &str) -> i32 {
     1
 }
 
+/// Said after an unpack, an import and a rebind alike.
+const APPROVE_AGAIN: &str =
+    "Approvals are not moved. If this repository has not been approved at this path on this computer, approve it in Waylode.";
+
 pub fn run(cmd: WorkspaceCommand) -> i32 {
     match cmd {
         WorkspaceCommand::Help(text) => {
@@ -483,6 +489,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                             report.restored_entries.len(),
                             report.rebound_terminal_rows
                         );
+                        let _ = writeln!(stdout, "{APPROVE_AGAIN}");
                     }
                     0
                 }
@@ -557,7 +564,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                         let mut out = std::io::stdout().lock();
                         let _ = writeln!(
                             out,
-                            "Imported {} entries from {} into {}",
+                            "Imported {} entries from {} into {}\n{APPROVE_AGAIN}",
                             report.entries_imported, report.archive_path, report.repo_root
                         );
                     }
@@ -576,11 +583,12 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                 Ok(p) => p,
                 Err(e) => return emit_error(json, &e),
             };
-            match rebind_workspace(&RebindOptions {
+            let options = RebindOptions {
                 old_root: PathBuf::from(old_root),
                 new_root: PathBuf::from(new_root),
                 config_dir,
-            }) {
+            };
+            match rebind_workspace(&options) {
                 Ok(report) => {
                     if json {
                         let rendered = serde_json::to_string_pretty(&report)
@@ -590,7 +598,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                         let mut out = std::io::stdout().lock();
                         let _ = writeln!(
                             out,
-                            "Rebound workspace {} -> {} (workbench: {}, ledger events: {}, terminal rows: {}, devmap: {}, stack_lease: {}, trust grants: {})",
+                            "Rebound workspace {} -> {} (workbench: {}, ledger events: {}, terminal rows: {}, devmap: {}, stack_lease: {})\n{APPROVE_AGAIN}",
                             report.old_root,
                             report.new_root,
                             report.workbench_rows_updated,
@@ -598,9 +606,6 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                             report.terminal_rows_updated,
                             report.devmap_stores_rebound,
                             report.stack_lease_rebound,
-                            report.trust_repo_grants_restamped
-                                + report.trust_legacy_grants_restamped
-                                + report.trust_folder_grants_restamped
                         );
                     }
                     0
