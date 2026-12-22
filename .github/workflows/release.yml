@@ -96,6 +96,20 @@ jobs:
       - name: Changelog Has Notes For This Tag
         run: bun run release:notes -- --tag "$RELEASE_TAG"
 
+      # Official tagged releases must inject non-empty Ed25519 public verifying
+      # keys at build time so installed Waylode builds trust signed sidecar
+      # manifests. Never pass WAYLODE_RELEASE_MANIFEST_SIGNING_KEY (private key).
+      - name: Require Sidecar Verifying Keys
+        shell: bash
+        env:
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
+            echo "::error::Repository variable WAYLODE_SIDECAR_VERIFYING_KEYS is empty — refusing to build an official release without Ed25519 sidecar verifying keys."
+            exit 1
+          fi
+
   # Every repository gate and the full test suites, on the tagged commit. This
   # job runs beside the platform builds, not in front of them: nothing it checks
   # is an input to a build, the build jobs hold no token and can write nowhere,
@@ -330,6 +344,22 @@ jobs:
         # their deadlines. Four-way fan-out still starves them locally.
         run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1
 
+      # Smoke test proving build.rs parsed vars.WAYLODE_SIDECAR_VERIFYING_KEYS
+      # and compiled a non-empty PRODUCTION_SIDECAR_VERIFYING_KEYS table into
+      # release.rs (closing the build-parity gap between local and release builds).
+      - name: Verify Compiled Sidecar Verifying Keys Smoke Test
+        shell: bash
+        env:
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+          WAYLODE_REQUIRE_SIDECAR_VERIFYING_KEYS: "1"
+        run: |
+          set -euo pipefail
+          if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
+            echo "::error::WAYLODE_SIDECAR_VERIFYING_KEYS is empty."
+            exit 1
+          fi
+          xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --lib tool_install::release::tests::compiled_production_verifying_keys_smoke_test -- --exact --nocapture
+
   prepare:
     name: Prepare Verified Draft
     # The first job that can write to the release. It waits for the tests, and it
@@ -375,6 +405,7 @@ jobs:
     uses: ./.github/workflows/build-installers.yml
     with:
       commit: ${{ needs.preflight.outputs.commit }}
+      require-sidecar-verifying-keys: true
       # A week, not the one day a nightly keeps. When the tests job fails,
       # "Re-run failed jobs" re-runs it and the jobs skipped behind it, and
       # `sign` and `publish` then download these artifacts from the first
@@ -466,8 +497,13 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
         run: |
           set -euo pipefail
+          if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
+            echo "::error::WAYLODE_SIDECAR_VERIFYING_KEYS is empty — refusing headless CLI release build."
+            exit 1
+          fi
           if [[ "$TARGET" == "x86_64-unknown-linux-musl" ]]; then
             export CC_x86_64_unknown_linux_musl=musl-gcc
             export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
@@ -640,8 +676,13 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
         run: |
           set -euo pipefail
+          if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
+            echo "::error::WAYLODE_SIDECAR_VERIFYING_KEYS is empty — refusing headless suite release build."
+            exit 1
+          fi
           if [[ "$TARGET" == *-linux-musl ]]; then
             export CC="musl-gcc"
           fi

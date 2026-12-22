@@ -34,7 +34,8 @@
         "devmap-cli-installer.sh",
         "devmap-cli-installer.ps1",
         "release-compat.json",
-        "SHA256SUMS"
+        "SHA256SUMS",
+        "waylode-sidecar-manifest.json"
       ],
       "required_schemas": {
         "devmap_store_current": 45,
@@ -67,12 +68,13 @@
         "manvi-{tag}-linux-amd64",
         "manvi-desktop-{tag}-darwin-arm64",
         "PROVENANCE.json",
-        "SHA256SUMS"
+        "SHA256SUMS",
+        "waylode-sidecar-manifest.json"
       ],
       "required_schemas": {
         "min_reader_schema_version": 30,
-        "dc_store_schema": 11,
-        "workbench_schema": 19,
+        "dc_store_schema": 12,
+        "workbench_schema": 20,
         "host_contract_version": 4,
         "dc_verify_schema": 2
       },
@@ -111,8 +113,8 @@
       "required_schemas": {
         "devmap_store_current": 45,
         "min_reader_schema_version": 30,
-        "dc_store_schema": 11,
-        "workbench_schema": 19,
+        "dc_store_schema": 12,
+        "workbench_schema": 20,
         "host_contract_version": 4
       },
       "go_mod": null
@@ -133,8 +135,8 @@
       ],
       "required_schemas": {
         "min_reader_schema_version": 30,
-        "dc_store_schema": 11,
-        "workbench_schema": 19,
+        "dc_store_schema": 12,
+        "workbench_schema": 20,
         "host_contract_version": 4
       },
       "go_mod": {
