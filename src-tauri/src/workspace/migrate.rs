@@ -1968,6 +1968,11 @@ fn prepare_rebind_stack_lease(
             fs::set_permissions(&staged_base, fs::Permissions::from_mode(0o600))
                 .map_err(|e| format!("cannot make staged base.sqlite writable: {e}"))?;
         }
+        // Windows copies the read-only attribute along with the bytes, and the copy of a
+        // sealed base is only ever a sealed copy until it is cleared.
+        #[cfg(not(unix))]
+        devmap_store::seed::set_file_writable(&staged_base)
+            .map_err(|e| format!("cannot make staged base.sqlite writable: {e:#}"))?;
         let target_source = PathBuf::from(&lease.source_repo_root);
         let rebind_root = if target_source.exists() {
             target_source
