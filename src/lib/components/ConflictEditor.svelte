@@ -7,6 +7,7 @@
     ConflictDocument,
     ConflictResolutionChoice,
   } from "../diff/conflict";
+  import { writable } from "svelte/store";
   import { recordEditorDrafts } from "../files/editorDraftRegistry";
   import type {
     AutoResolveAllOutcome,
@@ -16,6 +17,7 @@
     ProposalSessionFile,
     ProposalSessionSnapshot,
     ResolutionTier,
+    ResolvedProposalLandOutcome,
   } from "../diff/conflictSession";
 
   export const MAX_CONFLICT_CHUNKS = 2000;
@@ -473,6 +475,12 @@
     return (repo && keptProposals.get(repo)) || null;
   }
 
+  /** The last landing to finish, for an editor that was opened while it ran. */
+  const lastLanding = writable<{
+    states: KeptProposal["fileStates"];
+    outcome: ResolvedProposalLandOutcome;
+  } | null>(null);
+
   /** A write may finalize only if no resolution changed while it was in flight. */
   export function canFinalizeConflictSave(savedRevision: number, currentRevision: number): boolean {
     return savedRevision === currentRevision;
@@ -609,7 +617,6 @@
     type MergetoolConfig,
     type ProposalSummary,
     type ResolutionState,
-    type ResolvedProposalLandOutcome,
     type ResolvedProposalTree,
     type WholeFileChoice,
   } from "../diff/conflictSession";
@@ -1754,6 +1761,7 @@
       });
       if (proposalSnapshot === snap) landedProposal = outcome;
       // Landed, also when the reader has left. Edits made since are not in it.
+      lastLanding.set({ states, outcome });
       if (keptProposalEdits(repo)?.fileStates === states) keepProposalEdits(repo, null);
       await Promise.all([refreshProposalRefs(false), repoStore.refresh(repo)]);
     } catch (e) {
@@ -1763,6 +1771,11 @@
       proposalLanding = false;
     }
   }
+
+  $effect(() => {
+    const landed = $lastLanding;
+    if (landed && landed.states === proposalFileStates) landedProposal = landed.outcome;
+  });
 
   untrack(() => restoreProposalEdits($currentRepoPath));
   repoScope(() => $currentRepoPath, (repo) => {
