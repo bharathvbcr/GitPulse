@@ -340,7 +340,9 @@ fn a_landing_refuses_a_tree_its_resolutions_do_not_build() {
 
 /// Steps run by a landing get no object-directory override, so the commit they
 /// test has to be in the repository. The run's own verification note is read
-/// back the same way.
+/// back the same way. Unix only, for the quoting in its Makefile; the note
+/// itself is checked on every platform by the next test.
+#[cfg(unix)]
 #[test]
 fn a_ci_step_that_runs_git_passes_and_the_landed_commit_keeps_its_verification_note() {
     let dir = tempfile::tempdir().expect("tempdir");

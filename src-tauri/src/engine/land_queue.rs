@@ -1641,7 +1641,9 @@ impl LandQueueRegistry {
         // checkout's HEAD names this commit: while it existed only in the
         // quarantine, every git command in a verification step failed with "bad
         // object HEAD", and a crash left a worktree HEAD that broke `git gc`. A
-        // landing that fails from here on leaves one unreachable pack for gc.
+        // landing that fails from here on leaves one pack behind. The scratch
+        // checkout's HEAD keeps it reachable until that checkout is next used;
+        // after that, gc can remove it.
         quarantine.pack_and_migrate()?;
         drop(quarantine);
 
@@ -11335,19 +11337,45 @@ qa = "require_full_suite"
     }
 
     fn seed_indexed_repo_with_caller_callee_csr() -> tempfile::TempDir {
+        seed_indexed_repo(
+            &[
+                (
+                    "src/caller.rs",
+                    "probe_caller",
+                    "pub fn probe_caller() -> i32 { crate::callee::probe_callee() }\n",
+                ),
+                (
+                    "src/callee.rs",
+                    "probe_callee",
+                    "pub fn probe_callee() -> i32 { 1 }\n",
+                ),
+                (
+                    "src/clean.rs",
+                    "probe_clean",
+                    "pub fn probe_clean() -> i32 { 2 }\n",
+                ),
+            ],
+            &[(0, 1)],
+        )
+    }
+
+    /// A repository whose code map holds one function per `(path, name, source)`
+    /// and a call for each `(caller, callee)` pair of positions in `files`.
+    fn seed_indexed_repo(
+        files: &[(&str, &str, &str)],
+        calls: &[(usize, usize)],
+    ) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         crate::test_support::git_in(repo, &["init", "-q", "-b", "main", "."]);
         git(repo, &["config", "user.email", "test@gitpulse.local"]);
         git(repo, &["config", "user.name", "GitPulse Tester"]);
 
-        std::fs::create_dir_all(repo.join("src")).unwrap();
-        let caller_src = "pub fn probe_caller() -> i32 { crate::callee::probe_callee() }\n";
-        let callee_src = "pub fn probe_callee() -> i32 { 1 }\n";
-        let clean_src = "pub fn probe_clean() -> i32 { 2 }\n";
-        std::fs::write(repo.join("src/caller.rs"), caller_src).unwrap();
-        std::fs::write(repo.join("src/callee.rs"), callee_src).unwrap();
-        std::fs::write(repo.join("src/clean.rs"), clean_src).unwrap();
+        for (path, _, source) in files {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
         std::fs::write(repo.join("notes.txt"), "base line\n").unwrap();
         git(repo, &["add", "."]);
         git(repo, &["commit", "-q", "-m", "initial"]);
@@ -11388,12 +11416,8 @@ qa = "require_full_suite"
         .unwrap();
         crate::test_support::stamp_current_resolver_epoch(&conn);
 
-        let entries = [
-            ("src/caller.rs", "probe_caller", caller_src.len() as i64),
-            ("src/callee.rs", "probe_callee", callee_src.len() as i64),
-            ("src/clean.rs", "probe_clean", clean_src.len() as i64),
-        ];
-        for (idx, (path, sym, span_end)) in entries.iter().enumerate() {
+        for (idx, (path, sym, source)) in files.iter().enumerate() {
+            let span_end = source.len() as i64;
             let id = (idx + 1) as i64;
             let raw_hash = *hashes.get(*path).expect("scanned hash");
             conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, *path))
@@ -11407,7 +11431,7 @@ qa = "require_full_suite"
                     "name": *sym,
                     "qualified_name": format!("{path}::{sym}"),
                     "kind": "Function",
-                    "span": { "start_byte": 0, "end_byte": *span_end as usize },
+                    "span": { "start_byte": 0, "end_byte": source.len() },
                     "is_exported": true
                 }],
                 "imports": [],
@@ -11442,7 +11466,7 @@ qa = "require_full_suite"
                    (payload_id, ord_in_file, name, qualified_name, kind,
                     span_start, span_end, is_exported)
                  VALUES (?1, 0, ?2, ?3, 'Function', 0, ?4, 1)",
-                (id, *sym, &qname, *span_end),
+                (id, *sym, &qname, span_end),
             )
             .unwrap();
             conn.execute(
@@ -11452,16 +11476,23 @@ qa = "require_full_suite"
             )
             .unwrap();
         }
-        // 1-hop edge: probe_caller (file 1) Calls probe_callee (file 2).
-        conn.execute(
-            "INSERT INTO edge_rows
-               (edge_id, source_file_id, target_file_id,
-                source_symbol, target_symbol, edge_kind, confidence,
-                valid_from, valid_to)
-             VALUES (0, 1, 2, 'probe_caller', 'probe_callee', 'Calls', 0.95, 1, NULL)",
-            [],
-        )
-        .unwrap();
+        for (idx, (caller, callee)) in calls.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO edge_rows
+                   (edge_id, source_file_id, target_file_id,
+                    source_symbol, target_symbol, edge_kind, confidence,
+                    valid_from, valid_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'Calls', 0.95, 1, NULL)",
+                (
+                    idx as i64,
+                    (caller + 1) as i64,
+                    (callee + 1) as i64,
+                    files[*caller].1,
+                    files[*callee].1,
+                ),
+            )
+            .unwrap();
+        }
         drop(conn);
 
         let store = devmap_store::Store::open(&db).unwrap();
@@ -11470,6 +11501,67 @@ qa = "require_full_suite"
         edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
         drop(store);
         dir
+    }
+
+    /// Main changed a caller and the branch changes the function it calls. Git
+    /// merges that without a conflict, so the tests of the caller have to run.
+    #[test]
+    fn a_merge_that_changes_a_function_selects_the_tests_of_callers_changed_on_main() {
+        let test_src = "#[test]\nfn probe_test() { assert!(probe_caller() > 0) }\n";
+        let dir = seed_indexed_repo(
+            &[
+                (
+                    "src/caller.rs",
+                    "probe_caller",
+                    "pub fn probe_caller() -> i32 { crate::callee::probe_callee() }\n",
+                ),
+                (
+                    "src/callee.rs",
+                    "probe_callee",
+                    "pub fn probe_callee() -> i32 { 1 }\n",
+                ),
+                ("tests/caller_test.rs", "probe_test", test_src),
+                (
+                    "src/other.rs",
+                    "probe_other",
+                    "pub fn probe_other() -> i32 { 3 }\n",
+                ),
+            ],
+            &[(0, 1), (2, 0)],
+        );
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "main"]);
+        let commit = |branch: &str, path: &str, source: &str| {
+            make_branch_commit(repo, branch, path, source, &base)
+        };
+        let ours = commit(
+            "ours",
+            "src/caller.rs",
+            "pub fn probe_caller() -> i32 { crate::callee::probe_callee() + 10 }\n",
+        );
+        let theirs = commit(
+            "theirs",
+            "src/callee.rs",
+            "pub fn probe_callee() -> i32 { 42 }\n",
+        );
+        git(repo, &["checkout", "-q", "main"]);
+        let tree = git(repo, &["merge-tree", "--write-tree", &ours, &theirs]);
+        let merged = git(
+            repo,
+            &["commit-tree", &tree, "-p", &ours, "-p", &theirs, "-m", "m"],
+        );
+
+        let manifest = pre_resolve_affected_manifest(repo, &ours, &merged, None);
+        assert_eq!(manifest.seeds, ["src/callee.rs"]);
+        assert!(!manifest.affected.fail_closed, "{:?}", manifest.affected);
+        let tests: Vec<&str> = manifest
+            .affected
+            .tests
+            .items
+            .iter()
+            .map(|test| test.path.as_str())
+            .collect();
+        assert_eq!(tests, ["tests/caller_test.rs"]);
     }
 
     #[test]
