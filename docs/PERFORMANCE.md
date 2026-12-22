@@ -1674,8 +1674,9 @@ the repository's other mutations while it does.
 Question: is there a case for a Health hint that tells a user how to turn these
 two git features on? **Owner decision, unchanged by this spike:** Waylode never
 writes repo config and never passes `-c core.untrackedCache` or
-`-c core.fsmonitor`. (The later exceptions, the tuning apply and the two extensions
-git sets itself when it makes a worktree, are listed at the top of
+`-c core.fsmonitor`. (The later exceptions, the tuning apply, the two extensions
+git sets itself when it makes a worktree, and `core.hooksPath` when someone runs
+`waylode-hook install-pre-push`, are listed at the top of
 `tests/git_config_posture.rs`.) Two reasons stand independent of the numbers:
 
 * every git child runs with `GIT_OPTIONAL_LOCKS=0` (`engine/process/env.rs` and `engine/git_cli.rs`), which

@@ -308,7 +308,7 @@ fn resolve_repo_paths_batch_preserves_order_and_classifies_failures() {
 
     // Add a non-inert git config hook to repo_b so trust refusal is exercised.
     let status = std::process::Command::new("git")
-        .args(["config", "core.fsmonitor", "/bin/true"])
+        .args(["config", "core.fsmonitor", "/evil/hook"])
         .current_dir(&repo_b)
         .status_locked()
         .expect("git config core.fsmonitor");

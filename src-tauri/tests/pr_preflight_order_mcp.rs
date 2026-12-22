@@ -241,7 +241,7 @@ fn mcp_pr_preflight_executes_locally_and_pr_merge_refuses_untrusted_repo() {
     let head_oid = git(&repo, &["rev-parse", "HEAD"]);
 
     // Plant a hostile git config hook so repository_trust classifies the repo as untrusted/inert.
-    git(&repo, &["config", "core.fsmonitor", "/bin/true"]);
+    git(&repo, &["config", "core.fsmonitor", "/evil/hook"]);
 
     let responses = call_mcp_stdio(&[
         json!({
@@ -670,7 +670,7 @@ fn pr_coordinator_enforce_create_gate_blocks_conflicting_branch_and_allows_overr
 /// refuse it before it plans, judges or runs anything.
 fn untrusted_repo_with_plan_inputs() -> (tempfile::TempDir, PathBuf, String) {
     let (dir, repo) = init_temp_repo();
-    git(&repo, &["config", "core.fsmonitor", "/bin/true"]);
+    git(&repo, &["config", "core.fsmonitor", "/evil/hook"]);
     // A plan hash and a receipt that names it, so a refusal can only be the
     // repository's, never a missing or mismatched approval.
     (dir, repo, "a".repeat(64))
