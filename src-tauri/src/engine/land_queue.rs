@@ -18498,7 +18498,6 @@ qa = "require_full_suite"
 
     #[test]
     fn governor_clamp_reason_and_post_land_restack_mode_resolution() {
-        use crate::procguard::LockedSpawn;
         let serial = crate::test_support::env::env_serial();
         let _env = crate::test_support::env::bind_env(&serial).set(
             crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,

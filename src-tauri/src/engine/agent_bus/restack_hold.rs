@@ -139,36 +139,47 @@ pub(crate) fn take(
     })
 }
 
+/// Why nothing may start on `branch` or in `worktree`, if one is held.
+fn held(
+    lanes_dir: &Path,
+    branch: Option<&str>,
+    worktree: Option<&str>,
+) -> Result<Option<String>, CommandError> {
+    let state = read_live(lanes_dir)?;
+    let hold = state
+        .holds
+        .iter()
+        .find(|hold| hold.covers(branch, worktree));
+    Ok(hold.map(|hold| {
+        format!(
+            "Waylode is restacking '{}' after its parent landed; try again in a moment",
+            hold.branch
+        )
+    }))
+}
+
 /// Refuses while `branch` or `worktree` is held. Call it with the bus lock taken.
 pub(super) fn refuse_held(
     lanes_dir: &Path,
     branch: Option<&str>,
     worktree: Option<&str>,
 ) -> Result<(), CommandError> {
-    match read_live(lanes_dir)?
-        .holds
-        .iter()
-        .find(|hold| hold.covers(branch, worktree))
-    {
-        Some(hold) => Err(format!(
-            "Waylode is restacking '{}' after its parent landed; try again in a moment",
-            hold.branch
-        )
-        .into()),
+    match held(lanes_dir, branch, worktree)? {
+        Some(why) => Err(why.into()),
         None => Ok(()),
     }
 }
 
-/// [`refuse_held`] for a launch, which writes no claim of its own.
-pub(crate) fn refuse_launch(
+/// Why a launch must wait, if a hold covers it. An error means that it could not
+/// be told, which is not a hold: nothing can take one on a store that cannot be
+/// read, so a person may still override that.
+pub(crate) fn launch_held(
     repo_path: &str,
     branch: Option<&str>,
     worktree: Option<&str>,
-) -> Result<(), CommandError> {
+) -> Result<Option<String>, CommandError> {
     let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
-    with_bus_lock(&lanes_dir, false, || {
-        refuse_held(&lanes_dir, branch, worktree)
-    })
+    with_bus_lock(&lanes_dir, false, || held(&lanes_dir, branch, worktree))
 }
 
 #[cfg(test)]
