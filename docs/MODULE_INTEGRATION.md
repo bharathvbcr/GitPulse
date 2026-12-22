@@ -157,7 +157,7 @@ per line, and negotiate `hello` before using advertised operations:
 Waylode already supports executable overrides:
 
 ```sh
-GITPULSE_DEVMAP_BIN=/absolute/path/devmap GITPULSE_MANVI_BIN=/absolute/path/manvi bun run tauri dev
+WAYLODE_DEVMAP_BIN=/absolute/path/devmap WAYLODE_MANVI_BIN=/absolute/path/manvi bun run tauri dev
 ```
 
 Its saved tool configuration serves GUI launches that do not inherit the

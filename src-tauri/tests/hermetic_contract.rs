@@ -646,6 +646,7 @@ fn every_scoped_name_a_test_reads_survives_the_constructor_or_is_set_for_a_child
 fn an_exported_opt_in_driver_reaches_the_test_process_and_a_session_variable_does_not() {
     use waylode_lib::procguard::LockedSpawn;
     let kept = [
+        "WAYLODE_MANVI_BIN",
         "GITPULSE_MANVI_BIN",
         "GITPULSE_DEVMAP_BIN",
         "GITPULSE_HOST_LOAD_ONCE",

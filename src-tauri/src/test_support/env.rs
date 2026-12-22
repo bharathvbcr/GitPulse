@@ -305,6 +305,19 @@ pub(crate) const GIT_MAINTENANCE_PIN: &str = "[maintenance]\n\tauto = false\n[gc
 pub(crate) const GIT_IDENTITY_PIN: &str =
     "[user]\n\tname = GitPulse\n\temail = gitpulse@test.local\n";
 
+/// The names that point the tests at a Manvi build, in the order production
+/// reads them (`harness::sidecar`): the new one wins.
+pub(crate) const MANVI_UNDER_TEST_ENVS: [&str; 2] = ["WAYLODE_MANVI_BIN", "GITPULSE_MANVI_BIN"];
+
+/// The Manvi build a developer named, and the variable that named it. Like
+/// production, an empty value names nothing.
+pub(crate) fn manvi_under_test() -> Option<(&'static str, String)> {
+    MANVI_UNDER_TEST_ENVS.into_iter().find_map(|name| {
+        let path = std::env::var(name).ok()?;
+        (!path.is_empty()).then_some((name, path))
+    })
+}
+
 /// Writes `path` as a git config holding [`GIT_MAINTENANCE_PIN`] followed by
 /// `extra` (more git config text, or empty).
 pub(crate) fn write_git_config(path: &std::path::Path, extra: &str) -> std::io::Result<()> {
@@ -537,9 +550,13 @@ pub(crate) mod hermetic {
              read by the test itself, not state (it skips when the directory is absent)",
         ),
         (
+            "WAYLODE_MANVI_BIN",
+            "the manvi under test, by the name production prefers; without it a \
+             developer who names a build silently tests the installed one",
+        ),
+        (
             "GITPULSE_MANVI_BIN",
-            "the manvi a developer points `hook_scope_fence` and the real-Manvi \
-             tests at; read by the test itself, not state",
+            "the same under its older name; tests read both through `manvi_under_test`",
         ),
         (
             "GITPULSE_DEVMAP_BIN",

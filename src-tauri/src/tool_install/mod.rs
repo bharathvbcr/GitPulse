@@ -3676,6 +3676,7 @@ mod tests {
     fn explicit_missing_manvi_env_is_refused() {
         let serial = crate::harness::sidecar::test_serial();
         let _env = crate::test_support::env::bind_env(&serial)
+            .remove("WAYLODE_MANVI_BIN")
             .set("GITPULSE_MANVI_BIN", "/no/such/manvi-binary")
             .invalidating(|| tool_capability::invalidate(ExternalTool::Manvi));
         let status = resolve_status(ExternalTool::Manvi);
