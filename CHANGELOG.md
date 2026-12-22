@@ -75,6 +75,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   lanes have uncommitted files. Files that Git ignores are not saved. The refs are never
   pushed or cleaned up by Waylode.
 
+- **Removing a worktree asks Git first.** Whether a worktree has uncommitted files was
+  answered from a faster check inside Waylode, which could miss an untracked file after
+  an ignore rule in an included Git configuration file had changed, and the file was
+  then deleted with the worktree. Git itself is asked now, right before the removal.
+
 - **A handoff no longer blocks its own launch.** After a claim was transferred to the
   agent being kicked off, `waylode_kickoff_agent` refused the launch because of that
   same claim, held as `run:<agent>`. The target's own claim no longer counts; any

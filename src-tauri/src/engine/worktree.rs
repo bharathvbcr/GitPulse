@@ -6586,7 +6586,7 @@ pub(crate) fn merge_and_teardown_configured(
             "The merge of {branch} into {target} is done; the worktree and the branch were kept"
         );
         if worktree_present {
-            let (changed, _) = changed_paths(&worktree_text).map_err(|e| {
+            let (changed, _) = changed_paths_before_removal(&worktree_text).map_err(|e| {
                 e.wrap(|e| format!("{kept}, because the worktree could not be re-checked: {e}"))
             })?;
             if !changed.is_empty() {
@@ -7849,7 +7849,9 @@ fn try_rename_aside_with(
     {
         return Ok(None);
     }
-    if !force && !changed_paths(target_text).is_ok_and(|(changed, _)| changed.is_empty()) {
+    if !force
+        && !changed_paths_before_removal(target_text).is_ok_and(|(changed, _)| changed.is_empty())
+    {
         return Ok(None);
     }
     let Ok(common) = resolve_git_common_dir(repo) else {
@@ -9393,7 +9395,34 @@ pub fn is_runtime_state_artifact_path(rel_path: &str) -> bool {
 /// if the underlying status scan was capped (`truncated`) with no visible user
 /// path, so a capped status sample is never mistaken for a clean checkout.
 pub fn user_changed_paths(worktree_path: &str) -> Result<(Vec<String>, bool), CommandError> {
-    let (raw, truncated) = changed_paths(worktree_path)?;
+    without_runtime_state(worktree_path, changed_paths(worktree_path)?)
+}
+
+/// What removing this worktree would lose, as Git itself sees it: the question to ask
+/// right before a directory is deleted.
+///
+/// [`changed_paths`] may be answered in-process from a repository that was opened
+/// earlier, which can miss a file that only an ignore rule changed since then was hiding.
+/// A list that is briefly out of date is fine to show and not to delete by.
+pub fn changed_paths_before_removal(
+    worktree_path: &str,
+) -> Result<(Vec<String>, bool), CommandError> {
+    let repo = validate_repo_git_safe(worktree_path)?;
+    let raw = git_text(&repo, crate::engine::git_cli::STATUS_ARGV)?;
+    Ok(bounded_status_paths(raw.as_bytes()))
+}
+
+/// [`changed_paths_before_removal`] without the files Waylode and DevMap keep there.
+pub fn user_changed_paths_before_removal(
+    worktree_path: &str,
+) -> Result<(Vec<String>, bool), CommandError> {
+    without_runtime_state(worktree_path, changed_paths_before_removal(worktree_path)?)
+}
+
+fn without_runtime_state(
+    worktree_path: &str,
+    (raw, truncated): (Vec<String>, bool),
+) -> Result<(Vec<String>, bool), CommandError> {
     let filtered: Vec<String> = raw
         .into_iter()
         .filter(|p| !is_runtime_state_artifact_path(p))
@@ -9702,7 +9731,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
             }
             if safe_to_delete_branch {
                 if let Some(ref wt_path) = source_wt_path {
-                    let still_clean = user_changed_paths(wt_path)
+                    let still_clean = user_changed_paths_before_removal(wt_path)
                         .map(|(dirty, _)| dirty.is_empty())
                         .unwrap_or(false);
                     if still_clean {
@@ -16723,6 +16752,61 @@ some-future-field whatever
 
     /// Without `force`, git's own refusal of a worktree with uncommitted work
     /// still applies: nothing is moved and the deleter is not called.
+    #[test]
+    fn a_file_whose_ignore_rule_is_gone_keeps_its_worktree() {
+        let (_tmp, repo, lane) = lane_with_an_included_ignore_rule();
+        let lane_text = lane.to_str().unwrap();
+        // Whatever an earlier look at the worktree keeps is kept now.
+        assert_eq!(changed_paths(lane_text).unwrap().0, Vec::<String>::new());
+        std::fs::write(repo.join("../included"), "").unwrap();
+
+        assert_eq!(
+            changed_paths_before_removal(lane_text).unwrap().0,
+            ["hidden.txt"]
+        );
+        assert_eq!(
+            user_changed_paths_before_removal(lane_text).unwrap().0,
+            ["hidden.txt"]
+        );
+        remove_worktree(repo.to_str().unwrap(), lane_text, false)
+            .expect_err("the file would be gone");
+        assert_eq!(
+            std::fs::read_to_string(lane.join("hidden.txt")).unwrap(),
+            "work\n"
+        );
+    }
+
+    /// A linked worktree with `hidden.txt`, ignored only through a rule in a file that the
+    /// repository's configuration includes.
+    fn lane_with_an_included_ignore_rule() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "T"],
+            &["config", "user.email", "t@example.com"],
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+            &["worktree", "add", "-q", "-b", "lane", "../lane"],
+        ] {
+            crate::test_support::git_in(&repo, args);
+        }
+        let rules = root.join("rules");
+        std::fs::write(&rules, "hidden.txt\n").unwrap();
+        let excludes = format!("[core]\n\texcludesFile = {:?}\n", rules);
+        std::fs::write(root.join("included"), excludes).unwrap();
+        let included = root.join("included");
+        crate::test_support::git_in(
+            &repo,
+            &["config", "include.path", included.to_str().unwrap()],
+        );
+        let lane = root.join("lane");
+        std::fs::write(lane.join("hidden.txt"), "work\n").unwrap();
+        crate::test_support::trust_repo(&repo);
+        (tmp, repo, lane)
+    }
+
     #[test]
     fn panel_remove_without_force_keeps_a_dirty_lane() {
         let (dir, wt) = teardown_fixture(None);
