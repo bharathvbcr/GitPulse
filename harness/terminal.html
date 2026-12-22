@@ -754,7 +754,23 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             check("right-clicking bare badge.svg offers SVG Preview/Split/Code actions even while an HTML path is selected",
               () => hasSvgItems);
 
-            svgCtxMenu?.querySelector('[data-testid="terminal-ctx-svg-split"]')?.click();
+            // The same with the rows between two positions (terminal/scrollFeel.ts): in its upper and lower part the
+            // row under the pointer is the one on screen there, not the one at rest there. The shift is put on by
+            // hand, as this session may have no history to scroll into; scrolling is terminal-shift.html's subject.
+            {
+              const restored = termScreen.style.transform;
+              const offered = [];
+              for (const px of [8, -8]) {
+                termScreen.style.transform = `translate3d(0, ${px}px, 0)`;
+                termScreen.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, ...pointAt("badge.svg", 2) }));
+                await wait(150);
+                offered.push(visible('[data-testid="terminal-viewport-context-menu"]')[0]?.textContent.includes("badge.svg") === true);
+              }
+              termScreen.style.transform = restored;
+              check("right-clicking badge.svg while the rows are between two positions still finds badge.svg", () => offered.every(Boolean));
+            }
+
+            visible('[data-testid="terminal-viewport-context-menu"]')[0]?.querySelector('[data-testid="terminal-ctx-svg-split"]')?.click();
             {
               const deadline = performance.now() + 3000;
               while (performance.now() < deadline) {
