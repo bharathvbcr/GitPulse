@@ -1081,8 +1081,8 @@ pub fn git_text(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
 /// Spawns `git` in `repo` non-blocking with null stdio using the resolved `git`
 /// binary and extended `PATH`, returning the child PID immediately.
 pub fn git_spawn_detached(repo: &Path, args: &[&str]) -> Result<u32, CommandError> {
-    admit(repo, args)?;
-    let mut cmd = git_command(Some(repo), args);
+    let scope = admit(repo, args)?;
+    let mut cmd = git_command_for_scope(Some(repo), args, Some(scope));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
