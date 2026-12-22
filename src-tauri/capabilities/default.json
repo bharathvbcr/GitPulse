@@ -409,6 +409,7 @@
     "allow-cmd-stage-file",
     "allow-cmd-stage-selective-patch",
     "allow-cmd-stash-action",
+    "allow-cmd-stash-clear",
     "allow-cmd-stash-list",
     "allow-cmd-stash-save",
     "allow-cmd-stash-show",

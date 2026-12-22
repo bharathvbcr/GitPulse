@@ -1060,6 +1060,13 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           expectedOid: entry.oid,
         }),
       ),
+    stashClear: async (expectedTopOid: string) =>
+      runMutating("stash-clear", "all stashes", (path) =>
+        invokeFn("cmd_stash_clear", {
+          repoPath: path,
+          expectedTopOid,
+        }),
+      ),
     stashShow: async (oid: string): Promise<DiffPayload> => {
       const session = activeSession();
       if (!session) throw new Error("No repository is open.");

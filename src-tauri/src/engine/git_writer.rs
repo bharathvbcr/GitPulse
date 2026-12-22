@@ -403,6 +403,9 @@ pub enum IndexAction {
 pub struct StashSaveOptions {
     pub include_untracked: bool,
     pub keep_index: bool,
+    /// Stash only changes currently added to the index (`git stash push --staged`).
+    /// Cannot be combined with `include_untracked` or `keep_index`.
+    pub staged_only: bool,
     /// Stash only these repository-relative paths. Empty stashes everything.
     /// Each is passed as a `:(literal)` pathspec, so `*` is a file name.
     pub paths: Vec<String>,
@@ -413,15 +416,37 @@ impl Default for StashSaveOptions {
         Self {
             include_untracked: true,
             keep_index: false,
+            staged_only: false,
             paths: Vec::new(),
         }
     }
 }
 
 impl StashSaveOptions {
+    /// Rejects option combinations that git itself refuses (`--staged` with
+    /// `-u`/`--include-untracked` or `--keep-index`), even when a caller
+    /// bypasses the UI controls.
+    pub fn validate_options(&self) -> Result<(), CommandError> {
+        if self.staged_only && self.include_untracked {
+            return Err(
+                "Cannot combine staged-only stash (--staged) with including untracked files."
+                    .into(),
+            );
+        }
+        if self.staged_only && self.keep_index {
+            return Err(
+                "Cannot combine staged-only stash (--staged) with keeping staged changes.".into(),
+            );
+        }
+        Ok(())
+    }
+
     /// The argv, program included, that the gate judges and the writer runs.
     pub fn argv(&self, message: Option<&str>) -> Vec<String> {
         let mut argv: Vec<String> = vec!["git".into(), "stash".into(), "push".into()];
+        if self.staged_only {
+            argv.push("--staged".into());
+        }
         if self.include_untracked {
             argv.push("-u".into());
         }
@@ -5389,6 +5414,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _wt_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        options.validate_options()?;
         options.validate_paths(&repo)?;
         Self::refuse_if_parked(&repo, "stash")?;
         let argv = options.argv(message);
@@ -13829,6 +13855,90 @@ mod tests {
             err.contains("too long to stash in one command"),
             "{err}",
             err = err.message()
+        );
+    }
+
+    #[test]
+    fn stash_staged_only_sets_aside_only_staged_changes_and_rejects_conflicting_flags() {
+        let dir = init_repo_with_commit();
+        write_commit(&dir, "staged.txt", "base\n", "add staged target");
+        write_commit(&dir, "unstaged.txt", "base\n", "add unstaged target");
+
+        std::fs::write(dir.path().join("staged.txt"), "staged change\n").unwrap();
+        git_ok(dir.path(), &["add", "staged.txt"]);
+        std::fs::write(dir.path().join("unstaged.txt"), "unstaged edit\n").unwrap();
+        std::fs::write(dir.path().join("untracked.txt"), "brand new\n").unwrap();
+
+        let staged_opts = StashSaveOptions {
+            include_untracked: false,
+            keep_index: false,
+            staged_only: true,
+            paths: Vec::new(),
+        };
+        assert_eq!(
+            staged_opts.argv(Some("only staged")),
+            ["git", "stash", "push", "--staged", "-m", "only staged"]
+        );
+
+        // Conflicting flag combinations must be rejected before invoking git.
+        let with_untracked = StashSaveOptions {
+            include_untracked: true,
+            keep_index: false,
+            staged_only: true,
+            paths: Vec::new(),
+        };
+        let err = GitWriter::stash_save_with(&repo_path(&dir), Some("bad"), with_untracked)
+            .expect_err("staged_only + include_untracked must be rejected");
+        assert!(
+            err.message().to_lowercase().contains("staged"),
+            "unexpected error: {}",
+            err.message()
+        );
+
+        let with_keep_index = StashSaveOptions {
+            include_untracked: false,
+            keep_index: true,
+            staged_only: true,
+            paths: Vec::new(),
+        };
+        let err = GitWriter::stash_save_with(&repo_path(&dir), Some("bad"), with_keep_index)
+            .expect_err("staged_only + keep_index must be rejected");
+        assert!(
+            err.message().to_lowercase().contains("staged"),
+            "unexpected error: {}",
+            err.message()
+        );
+
+        // Valid staged-only push stashes only the staged change and leaves
+        // unstaged and untracked files intact in the working tree.
+        GitWriter::stash_save_with(&repo_path(&dir), Some("only staged"), staged_opts)
+            .expect("staged-only stash push should succeed");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("staged.txt")).unwrap(),
+            "base\n",
+            "staged file should be reverted to HEAD after stashing"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("unstaged.txt")).unwrap(),
+            "unstaged edit\n",
+            "unstaged file must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("untracked.txt")).unwrap(),
+            "brand new\n",
+            "untracked file must remain untouched"
+        );
+        assert_eq!(
+            git_text(dir.path(), &["diff", "--cached", "--name-only"])
+                .unwrap()
+                .trim(),
+            "",
+            "index should be clean after staged-only stash"
+        );
+        let stash_list = git_text(dir.path(), &["stash", "list"]).unwrap();
+        assert!(
+            stash_list.contains("only staged"),
+            "expected stash entry with message, got: {stash_list}"
         );
     }
 
