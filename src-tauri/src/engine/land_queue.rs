@@ -11468,7 +11468,7 @@ qa = "require_full_suite"
 
             // The first check of {0, 1} stops until {2, 3} has passed and the
             // test has acted, then ends as `end` says.
-            let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+            let (held_tx, held_rx) = std::sync::mpsc::channel::<bool>();
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let release_rx = Mutex::new(Some(release_rx));
             let later_done = Arc::new((Mutex::new(false), Condvar::new()));
@@ -11487,12 +11487,11 @@ qa = "require_full_suite"
                         return Ok(());
                     };
                     let guard = done.lock().unwrap();
-                    drop(
-                        changed
-                            .wait_timeout_while(guard, SETTLE_LIMIT, |done| !*done)
-                            .unwrap(),
-                    );
-                    held_tx.send(()).unwrap();
+                    let (later_passed, _) = changed
+                        .wait_timeout_while(guard, SETTLE_LIMIT, |done| !*done)
+                        .unwrap();
+                    held_tx.send(*later_passed).unwrap();
+                    drop(later_passed);
                     release.recv_timeout(SETTLE_LIMIT).unwrap();
                     match end {
                         Fails => return Err("the tests failed".into()),
@@ -11520,14 +11519,16 @@ qa = "require_full_suite"
                 rx.recv_timeout(SETTLE_LIMIT)
                     .unwrap_or_else(|err| panic!("{end:?}: a lane got no answer: {err}"))
             };
-            held_rx.recv_timeout(SETTLE_LIMIT).unwrap_or_else(|err| {
+            let later_passed = held_rx.recv_timeout(SETTLE_LIMIT).unwrap_or_else(|err| {
                 let early: Vec<_> = rx.try_iter().collect();
                 panic!("{end:?}: the halves never ran together: {err}; answers so far: {early:?}")
             });
 
             // The later half has passed and the earlier one is still running.
+            assert!(later_passed, "{end:?}: the halves were not checked together");
             let common = resolve_git_common_dir(repo).unwrap();
-            // A slot no check has needed yet has no lock file and is free too.
+            // The earlier half holds one of the two slots, so one must be free. A
+            // slot that was never needed has no lock file yet.
             let slot_is_free = || {
                 ["pool.lock", "pool-1.lock"].iter().any(|name| {
                     let path = common.join("gitpulse/verify-scratch").join(name);
