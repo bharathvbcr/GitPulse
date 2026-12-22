@@ -186,3 +186,13 @@ It serves no MCP requests (that is `waylode-mcp`'s job) and never takes a lease.
 - `waylode_pr_plan_dry_run`: Run a dry-run merge plan across clustered pull requests without mutating the working tree.
 - `waylode_pr_execute_plan`: Execute a verified PR merge plan with preflight guards.
 - `waylode_set_task_symbols`: Persist structured planned symbol scopes for a task in `dc-store`.
+
+### Headless Best-of-N Race Tools (via `wayloded --listen`)
+
+- `waylode_best_of_n_list`: List Best-of-N races for a trusted repository via the headless workspace daemon.
+- `waylode_best_of_n_start`: Start a Best-of-N race across isolated candidate worktrees (`claude` or `codex`, explicit consent required).
+- `waylode_best_of_n_compare`: Compare race candidates using ephemeral quarantined dirty-worktree churn metrics and verification status.
+- `waylode_best_of_n_verify`: Run or re-run the verification command for a race candidate under policy guards.
+- `waylode_best_of_n_promote`: Promote a winning candidate onto the target branch and retire losing candidate worktrees.
+- `waylode_best_of_n_cancel`: Cancel an active race or retry cleanup of unretired losing candidate worktrees.
+- `waylode_best_of_n_record_run`: Record or update an external/managed run result for a candidate.

@@ -434,4 +434,25 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     expect(withBoth.warning).toContain("Worktree locked by another process.");
     expect(withBoth.warning).toContain("Branch could not be deleted.");
   });
+
+  it("forwards optional worktreePath to compare IPCs", async () => {
+    invokeMock.mockResolvedValueOnce({ files: [] });
+    await getBestOfNCandidateCompareFiles("/repo", "abc123", "race/r1/cand-1", "/repo/.wt/cand-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_get_compare_files", {
+      repoPath: "/repo",
+      from: "abc123",
+      to: "race/r1/cand-1",
+      worktreePath: "/repo/.wt/cand-1",
+    });
+
+    invokeMock.mockResolvedValueOnce({ text: "+dirty", truncated: false, truncation_reason: null });
+    await getBestOfNCandidateCompareDiff("/repo", "abc123", "race/r1/cand-1", "src/a.rs", "/repo/.wt/cand-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_get_compare_diff", {
+      repoPath: "/repo",
+      from: "abc123",
+      to: "race/r1/cand-1",
+      filePath: "src/a.rs",
+      worktreePath: "/repo/.wt/cand-1",
+    });
+  });
 });

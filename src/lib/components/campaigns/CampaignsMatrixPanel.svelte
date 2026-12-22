@@ -94,6 +94,7 @@
   let inspectedCandidateLabel = $state<string>("");
   let inspectedBranch = $state<string>("");
   let inspectedBaseOid = $state<string>("");
+  let inspectedWorktreePath = $state<string | null>(null);
   let inspectedFiles = $state<CompareFiles | null>(null);
   let inspectedSelectedFile = $state<string | null>(null);
   let inspectedDiff = $state<DiffPayload | null>(null);
@@ -608,6 +609,7 @@
     inspectedCandidateLabel = "";
     inspectedBranch = "";
     inspectedBaseOid = "";
+    inspectedWorktreePath = null;
     inspectedFiles = null;
     inspectedSelectedFile = null;
     inspectedDiff = null;
@@ -625,11 +627,14 @@
     diffGuard?.cancel();
     const guard = createAsyncGuard();
     diffGuard = guard;
+    const candidate = race.candidates.find((c) => c.id === row.candidate_id);
+    const worktreePath = candidate?.worktree_path || undefined;
     inspectedRaceId = race.id;
     inspectedCandidateId = row.candidate_id;
     inspectedCandidateLabel = row.label;
     inspectedBranch = row.branch;
     inspectedBaseOid = race.base_oid;
+    inspectedWorktreePath = worktreePath ?? null;
     inspectedSelectedFile = null;
     inspectedFiles = null;
     inspectedDiff = null;
@@ -637,8 +642,8 @@
     diffLoading = true;
     try {
       const [files, diff] = await Promise.all([
-        getBestOfNCandidateCompareFiles(repo, race.base_oid, row.branch),
-        getBestOfNCandidateCompareDiff(repo, race.base_oid, row.branch),
+        getBestOfNCandidateCompareFiles(repo, race.base_oid, row.branch, worktreePath),
+        getBestOfNCandidateCompareDiff(repo, race.base_oid, row.branch, undefined, worktreePath),
       ]);
       if (!guard.isLive() || $currentRepoPath !== repo) return;
       inspectedFiles = files;
@@ -671,6 +676,7 @@
         baseOid,
         branch,
         filePath ?? undefined,
+        inspectedWorktreePath ?? undefined,
       );
       if (!guard.isLive() || $currentRepoPath !== repo) return;
       inspectedDiff = diff;

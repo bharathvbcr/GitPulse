@@ -68,18 +68,18 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
         .remove(LEGACY_NO_DEVMAP_ENV);
 
     let names = listed();
-    let expected_canonical = 90 + devmap_parity::TOOL_NAMES.len();
+    let expected_canonical = 97 + devmap_parity::TOOL_NAMES.len();
     assert_eq!(
         names.len(),
         expected_canonical,
-        "expected 90 waylode_* + {} devmap_*",
+        "expected 97 waylode_* + {} devmap_*",
         devmap_parity::TOOL_NAMES.len()
     );
     let own: Vec<&String> = names
         .iter()
         .filter(|n| n.starts_with(TOOL_PREFIX))
         .collect();
-    assert_eq!(own.len(), 90, "expected 90 waylode_* tools");
+    assert_eq!(own.len(), 97, "expected 97 waylode_* tools");
     for name in &names {
         assert!(
             !name.starts_with(TOOL_ALIAS_PREFIX),
@@ -101,7 +101,7 @@ fn expose_legacy_lists_all_75_deprecated_aliases_beside_canonical_87() {
     let _on = guard.set(EXPOSE_LEGACY_ENV, "1");
 
     let names = listed();
-    let expected_canonical = 90 + devmap_parity::TOOL_NAMES.len();
+    let expected_canonical = 97 + devmap_parity::TOOL_NAMES.len();
     assert_eq!(
         names.len(),
         expected_canonical + 90,
@@ -135,7 +135,7 @@ fn no_devmap_env_suppresses_embedded_devmap_tools() {
     assert_eq!(
         names.len(),
         90,
-        "expected 90 waylode_* tools with NO_DEVMAP=1"
+        "expected 97 waylode_* tools with NO_DEVMAP=1"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
     assert!(names.contains(&"waylode_insights".to_string()));

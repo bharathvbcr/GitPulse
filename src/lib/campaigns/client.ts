@@ -503,11 +503,13 @@ export function getBestOfNCandidateCompareFiles(
   repoPath: string,
   from: string,
   to: string,
+  worktreePath?: string,
 ): Promise<CompareFiles> {
   return invoke<CompareFiles>("cmd_get_compare_files", {
     repoPath,
     from,
     to,
+    ...(worktreePath ? { worktreePath } : {}),
   });
 }
 
@@ -516,12 +518,14 @@ export function getBestOfNCandidateCompareDiff(
   from: string,
   to: string,
   filePath?: string,
+  worktreePath?: string,
 ): Promise<DiffPayload> {
   return invoke<DiffPayload>("cmd_get_compare_diff", {
     repoPath,
     from,
     to,
     ...(filePath ? { filePath } : {}),
+    ...(worktreePath ? { worktreePath } : {}),
   });
 }
 

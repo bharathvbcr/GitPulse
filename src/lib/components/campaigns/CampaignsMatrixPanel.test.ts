@@ -591,4 +591,9 @@ describe("CampaignsMatrixPanel", () => {
     expect(updateBody).toContain("pendingPromotion?.raceId === payload.race.id");
     expect(updateBody).toContain("closePromoteDialog(true);");
   });
+
+  it("passes candidate worktree_path into ephemeral compare helpers", () => {
+    expect(source).toContain("getBestOfNCandidateCompareFiles(repo, race.base_oid, row.branch, worktreePath)");
+    expect(source).toContain("getBestOfNCandidateCompareDiff(repo, race.base_oid, row.branch, undefined, worktreePath)");
+  });
 });
