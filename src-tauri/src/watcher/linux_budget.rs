@@ -33,6 +33,10 @@ pub(crate) const DEFAULT_LINUX_INOTIFY_BUDGET: usize = 2048;
 const COMMON_DIR_PRUNED_DIRS: &[&str] =
     &["objects", "worktrees", "logs", "hooks", "info", "modules"];
 
+/// The most descriptors the folders of linked worktrees take, a few for each.
+/// Beyond that, only their coming and going is watched, not their `HEAD`.
+const WORKTREES_WATCH_LIMIT: usize = 256;
+
 /// Thread-safe Linux `inotify` descriptor budget shared across
 /// [`super::multiplexer::WorktreeWatchMultiplexer`] and
 /// [`super::common_dir_hub::CommonDirHub`].
@@ -142,8 +146,8 @@ pub(crate) fn plan_linux_worktree_watches(
 }
 
 /// Plans bounded `inotify` registrations for a Git `<common_dir>` without
-/// registering `objects/`, `worktrees/`, `logs/`, `hooks/`, `info/`, or
-/// `modules/`.
+/// registering `objects/`, `logs/`, `hooks/`, `info/`, or `modules/`. Of
+/// `worktrees/`, as much as fits: all of it, or the folder alone, or nothing.
 ///
 /// `<common_dir>` itself is always registered with `RecursiveMode::NonRecursive`
 /// so future creation of `objects/` or `worktrees/` subdirectories never causes
@@ -151,9 +155,27 @@ pub(crate) fn plan_linux_worktree_watches(
 /// subdirectories are registered with `RecursiveMode::Recursive` and counted
 /// against `budget`.
 pub(crate) fn plan_linux_common_dir_watches(common_dir: &Path, budget: usize) -> LinuxWatchPlan {
-    plan_linux_watches(common_dir, budget, true, &|_name, child_rel| {
+    let mut plan = plan_linux_watches(common_dir, budget, true, &|_name, child_rel| {
         COMMON_DIR_PRUNED_DIRS.contains(&child_rel)
-    })
+    });
+    let worktrees = common_dir.join("worktrees");
+    let left = budget.saturating_sub(plan.descriptors_needed);
+    if !plan.budget_exceeded && left > 0 && worktrees.is_dir() {
+        let all = plan_linux_watches(
+            &worktrees,
+            left.min(WORKTREES_WATCH_LIMIT),
+            false,
+            &|_, _| false,
+        );
+        if all.budget_exceeded {
+            plan.paths.push((worktrees, RecursiveMode::NonRecursive));
+            plan.descriptors_needed += 1;
+        } else {
+            plan.paths.extend(all.paths);
+            plan.descriptors_needed += all.descriptors_needed;
+        }
+    }
+    plan
 }
 
 fn plan_linux_watches(
@@ -316,10 +338,11 @@ mod tests {
 
         // Descriptors needed:
         // .git (1) + refs (1) + heads (1) + team (1) + feature (1)
-        // + logs (under refs/heads, 1) + nested (1) + remotes (1) + origin (1) = 9
+        // + logs (under refs/heads, 1) + nested (1) + remotes (1) + origin (1) = 9,
+        // and worktrees (1) + wt-1 (1) + its logs (1).
         let plan = plan_linux_common_dir_watches(&common, 20);
         assert!(!plan.budget_exceeded);
-        assert_eq!(plan.descriptors_needed, 9);
+        assert_eq!(plan.descriptors_needed, 12);
         assert_eq!(plan.excluded_dirs, 6);
         assert!(
             plan.paths
@@ -335,7 +358,20 @@ mod tests {
             "refs/ subtree must be watched Recursive: {:?}",
             plan.paths
         );
-        for excluded in ["objects", "worktrees", "logs", "hooks", "info", "modules"] {
+        let worktrees = |plan: &LinuxWatchPlan| {
+            plan.paths
+                .iter()
+                .find(|(p, _)| p == &common.join("worktrees"))
+                .map(|(_, mode)| *mode)
+        };
+        assert_eq!(worktrees(&plan), Some(RecursiveMode::Recursive));
+        // Where they do not all fit, the refs come first.
+        for (budget, mode, needed) in [(11, Some(RecursiveMode::NonRecursive), 10), (9, None, 9)] {
+            let plan = plan_linux_common_dir_watches(&common, budget);
+            assert!(!plan.budget_exceeded);
+            assert_eq!((worktrees(&plan), plan.descriptors_needed), (mode, needed));
+        }
+        for excluded in ["objects", "logs", "hooks", "info", "modules"] {
             assert!(
                 plan.paths.iter().all(|(p, _)| p != &common.join(excluded)),
                 "pruned dir {excluded} must never be registered: {:?}",

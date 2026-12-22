@@ -19,11 +19,13 @@
 //! - `refs/remotes/*` (non-lock): routed by branch interest and coalesced.
 //! - `refs/tags/*` (non-lock), `packed-refs*`, `reftable/*` (non-lock):
 //!   coalesced shared ref bursts.
+//! - `refs/stash`, a linked worktree added or removed (`worktrees/<name>`), and
+//!   its `HEAD`: every open worktree shows these.
 //! - `config`, `<common_dir>` root events, `need_rescan()`, backend errors, and
 //!   pathless events: unconditional `FailOpenImmediate` to every live subscriber.
 //! - Every other path under `<common_dir>` (`*.lock` outside `packed-refs.lock`,
-//!   `objects/*`, `logs/*`, `worktrees/*`, `hooks/*`, `info/*`, `modules/*`, and
-//!   unrecognized git metadata): classified as `Ignore` and dropped in `O(1)`
+//!   `objects/*`, `logs/*`, the rest of `worktrees/*`, `hooks/*`, `info/*`,
+//!   `modules/*`, and unrecognized git metadata): classified as `Ignore` and dropped in `O(1)`
 //!   before subscriber delivery.
 //!
 //! Allowlist boundary: any future Git ref backend beyond loose `refs/`,
@@ -39,7 +41,8 @@ use super::linux_budget::{
     plan_linux_common_dir_watches, LinuxInotifyBudget, DEFAULT_LINUX_INOTIFY_BUDGET,
 };
 use crate::supervisor::lock_or_recover;
-use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::event::ModifyKind;
+use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -240,6 +243,7 @@ enum PathClass {
 /// `EventFilter::is_ignorable_common_dir_event` never treats worktree-root
 /// paths as ignorable `<common_dir>` noise.
 fn classify_common_dir_path(
+    kind: &EventKind,
     path: &Path,
     common_dir: &Path,
     common_canonical: Option<&Path>,
@@ -278,7 +282,26 @@ fn classify_common_dir_path(
                 PathClass::Shared(SharedBurstKind::Reftable)
             }
         }
+        // One write per stash command, checkout or `git worktree add`/`remove`.
+        // Every command in a linked worktree touches its folder there too, so
+        // for the folder only coming and going counts.
+        "worktrees"
+            if parts.len() <= 2
+                && matches!(
+                    kind,
+                    EventKind::Any
+                        | EventKind::Create(_)
+                        | EventKind::Remove(_)
+                        | EventKind::Modify(ModifyKind::Name(_))
+                ) =>
+        {
+            PathClass::FailOpenImmediate
+        }
+        "worktrees" if parts.len() == 3 && parts[2] == "HEAD" && !kind.is_access() => {
+            PathClass::FailOpenImmediate
+        }
         "refs" if parts.len() >= 2 => match parts[1] {
+            "stash" if parts.len() == 2 && !kind.is_access() => PathClass::FailOpenImmediate,
             "heads" if parts.len() >= 3 => {
                 let last = *parts.last().unwrap_or(&"");
                 if last.is_empty() || last.ends_with(".lock") {
@@ -342,7 +365,7 @@ pub(crate) fn classify_common_dir_event(
     let mut saw_non_ignore = false;
 
     for path in &event.paths {
-        match classify_common_dir_path(path, common_dir, common_canonical) {
+        match classify_common_dir_path(&event.kind, path, common_dir, common_canonical) {
             PathClass::Ignore => continue,
             PathClass::FailOpenImmediate => return CommonDirEventKind::FailOpenImmediate,
             PathClass::LooseBranch(branch) => {
@@ -1577,7 +1600,12 @@ mod tests {
             "objects/ab/1234567890abcdef",
             "logs/HEAD",
             "logs/refs/heads/branch-a",
+            "worktrees/wt-2",
             "worktrees/wt-2/index",
+            "worktrees/wt-2/HEAD.lock",
+            "worktrees/wt-2/logs/HEAD",
+            "refs/stash.lock",
+            "logs/refs/stash",
             "hooks/post-commit",
             "info/exclude",
             "modules/sub/HEAD",
@@ -1613,6 +1641,40 @@ mod tests {
         // `packed-refs.lock` remains allowlisted under PackedRefs.
         let packed_stats = entry.handle_event_at(write_event(common.join("packed-refs.lock")), t0);
         assert_eq!(packed_stats.delivered, 3);
+    }
+
+    /// As in beta 1: the stash list and the worktree list are on screen in every
+    /// open worktree of the repository.
+    #[test]
+    fn a_stash_and_a_linked_worktree_coming_going_or_switching_reach_everyone() {
+        use notify::event::{CreateKind, RemoveKind, RenameMode};
+        let common = Path::new("/repo/.git");
+        let moved = |kind: EventKind, rel: &str| {
+            classify_common_dir_event(&Event::new(kind).add_path(common.join(rel)), common, None)
+        };
+        let write = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
+        for (kind, rel) in [
+            (write, "refs/stash"),
+            (EventKind::Remove(RemoveKind::File), "refs/stash"),
+            (EventKind::Create(CreateKind::Folder), "worktrees"),
+            (EventKind::Create(CreateKind::Folder), "worktrees/wt-2"),
+            (EventKind::Remove(RemoveKind::Folder), "worktrees/wt-2"),
+            (write, "worktrees/wt-2/HEAD"),
+            (
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+                "worktrees/wt-2/HEAD",
+            ),
+        ] {
+            assert_eq!(
+                moved(kind, rel),
+                CommonDirEventKind::FailOpenImmediate,
+                "{kind:?} {rel}"
+            );
+        }
+        let read = EventKind::Access(notify::event::AccessKind::Any);
+        for rel in ["refs/stash", "worktrees/wt-2", "worktrees/wt-2/HEAD"] {
+            assert_eq!(moved(read, rel), CommonDirEventKind::Ignore, "{rel}");
+        }
     }
 
     #[test]

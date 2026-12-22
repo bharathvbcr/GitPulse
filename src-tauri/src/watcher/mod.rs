@@ -6836,12 +6836,60 @@ mod tests {
             wait_for_a_still_epoch(filter.skip());
             let (epoch, before) = (filter.skip().epoch_now(), reads_of(reads));
             std::fs::write(root.join(".git/index.lock"), "").unwrap();
-            // Longer than any event above took: an edit after it on the same
-            // stream would move the epoch itself.
             thread::sleep(Duration::from_millis(1500));
             assert_eq!(filter.skip().epoch_now(), epoch, "a lock file");
             poll(state, path);
             assert_eq!(reads_of(reads), before, "a lock file reads nothing");
+            // The same stream was alive all along: what comes after is seen.
+            std::fs::write(root.join("after.txt"), "x").unwrap();
+            wait_for("an edit after the lock file", || {
+                filter.skip().epoch_now() != epoch
+            });
+            poll(state, path);
+            assert_eq!(reads_of(reads), before + 1);
+        });
+    }
+
+    /// With real Git: a stash and a linked worktree added, switched and removed
+    /// elsewhere refresh this checkout, and its sibling staging a file does not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stashes_and_linked_worktrees_refresh_and_a_siblings_index_does_not() {
+        watched_repo_counting_status_reads(|state, path, root, _| {
+            std::fs::write(root.join("a.txt"), "one\n").unwrap();
+            git_in(root, &["add", "a.txt"]);
+            git_in(root, &["commit", "-m", "seed"]);
+            let elsewhere = TempDir::new().unwrap();
+            let sibling = elsewhere.path().join("sibling");
+            let named = sibling.to_string_lossy().into_owned();
+            start_watch_inner(state, path.to_string(), |_| {}).unwrap();
+            let filter = skip_of(state, path);
+            let moves = |what: &str, act: &dyn Fn()| {
+                wait_for_a_still_epoch(filter.skip());
+                let epoch = filter.skip().epoch_now();
+                act();
+                wait_for(what, || filter.skip().epoch_now() != epoch);
+            };
+            moves("a worktree added", &|| {
+                git_in(root, &["worktree", "add", "--detach", &named]);
+            });
+            // Made in the sibling, so this checkout's files stay as they are.
+            std::fs::write(sibling.join("a.txt"), "two\n").unwrap();
+            moves("a stash made in the sibling", &|| {
+                git_in(&sibling, &["stash", "push"]);
+            });
+            moves("the sibling's HEAD", &|| {
+                git_in(&sibling, &["checkout", "-b", "topic"]);
+            });
+            wait_for_a_still_epoch(filter.skip());
+            let epoch = filter.skip().epoch_now();
+            std::fs::write(sibling.join("b.txt"), "b\n").unwrap();
+            git_in(&sibling, &["add", "b.txt"]);
+            thread::sleep(Duration::from_millis(1500));
+            assert_eq!(filter.skip().epoch_now(), epoch, "a sibling's index");
+            moves("a worktree removed", &|| {
+                git_in(root, &["worktree", "remove", "--force", &named]);
+            });
         });
     }
 
