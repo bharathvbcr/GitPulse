@@ -35,6 +35,14 @@ pub(super) fn guard(
     crate::harness::guard_command(repo_path, argv)
 }
 
+/// [`guard`] for the words a gate closure was handed.
+pub(super) fn guard_argv(
+    repo_path: &str,
+    argv: &crate::harness::GateArgv<'_>,
+) -> Result<crate::harness::PolicyVerdict, String> {
+    guard(repo_path, &argv.full())
+}
+
 /// [`guard`] for a file write the user clicked: a save, a discard, a conflict
 /// resolution, a move or a cleanup. The harness's file check resolves the
 /// worktree's task binding with git, so the promotion comes first: as a

@@ -34,6 +34,7 @@
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::git_reader::symbolic_ref_target;
 use crate::engine::git_writer::worktree_mutation_lock;
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -874,7 +875,7 @@ pub fn run_action_with<J, V>(
     judge: J,
 ) -> Result<(V, String), CommandError>
 where
-    J: FnOnce(&[&str]) -> Result<V, CommandError>,
+    J: FnOnce(&GateArgv<'_>) -> Result<V, CommandError>,
 {
     let repo = validate_repo(repo_path)?;
     let lock = worktree_mutation_lock(&repo);
@@ -926,7 +927,7 @@ where
     let argv = action_argv(operation.kind, action);
     // Judged inside the lock, from the same rendering that runs below. A
     // refusal returns before anything is executed.
-    let verdict = judge(&argv)?;
+    let verdict = judge(&HostCommand::literals(&argv).line())?;
     if action == OperationAction::Continue {
         // An external editor can `git add` a file that still contains markers:
         // stage zero alone does not establish a finished resolution. Ask Git

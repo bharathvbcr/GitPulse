@@ -20,6 +20,7 @@ use crate::engine::git_cli::{
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
 };
+use crate::harness::HostCommand;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -403,6 +404,14 @@ impl PrivateIndex {
         git_with_index(repo, &self.0, &full, b"")
             .map_err(crate::ipc_error::CommandError::into_message)
     }
+
+    /// Writes what is staged here as a tree and removes the index.
+    fn into_tree(self, repo: &Path) -> Result<String, String> {
+        let tree_out = self.git(repo, &["write-tree"])?;
+        let tree = String::from_utf8_lossy(&tree_out).trim().to_string();
+        oid("tree id", &tree)?;
+        Ok(tree)
+    }
 }
 
 impl Drop for PrivateIndex {
@@ -603,14 +612,38 @@ pub fn snapshot_work(
         args.extend(specs.iter().map(String::as_str));
         index.git(repo, &args)?;
     }
-    let tree_out = index.git(repo, &["write-tree"])?;
-    let tree = String::from_utf8_lossy(&tree_out).trim().to_string();
-    oid("tree id", &tree)?;
-    drop(index);
-
+    let tree = index.into_tree(repo)?;
     let message = format!("waylode handoff {handoff_id}\n\nWaylode-Handoff: {handoff_id}\n");
+    let commit = commit_snapshot_tree(repo, &tree, &base, &message)?;
+
+    let created = git_captured(repo, &create_ref_argv(&reference, &commit).args())
+        .map_err(crate::ipc_error::CommandError::into_message)?;
+    if !created.success {
+        return Err(format!(
+            "cannot create {reference}: {}",
+            String::from_utf8_lossy(&created.stderr)
+                .chars()
+                .take(500)
+                .collect::<String>()
+        ));
+    }
+    Ok(WorkSnapshot {
+        base_oid: base,
+        work_ref: reference,
+        work_oid: commit,
+    })
+}
+
+/// Commits `tree` as a child of `base` under Waylode's own identity, so it needs no `user.name`,
+/// signs nothing and runs no commit hook. No ref holds the commit yet.
+fn commit_snapshot_tree(
+    repo: &Path,
+    tree: &str,
+    base: &str,
+    message: &str,
+) -> Result<String, String> {
     let mut commit_args: Vec<&str> = SNAPSHOT_IDENTITY_ARGS.to_vec();
-    commit_args.extend(["commit-tree", &tree, "-p", &base, "-F", "-"]);
+    commit_args.extend(["commit-tree", tree, "-p", base, "-F", "-"]);
     let commit_run = git_captured_with_stdin(repo, &commit_args, message.as_bytes())
         .map_err(crate::ipc_error::CommandError::into_message)?;
     if !commit_run.success {
@@ -626,31 +659,54 @@ pub fn snapshot_work(
         .trim()
         .to_string();
     oid("commit id", &commit)?;
+    Ok(commit)
+}
 
-    let created = git_captured(
-        repo,
-        &[
-            "update-ref",
-            &reference,
-            &commit,
-            absent_oid_for_len(base.len()),
-        ],
-    )
-    .map_err(crate::ipc_error::CommandError::into_message)?;
-    if !created.success {
-        return Err(format!(
-            "cannot create {reference}: {}",
-            String::from_utf8_lossy(&created.stderr)
-                .chars()
-                .take(500)
-                .collect::<String>()
-        ));
+/// The arguments that create `reference` at `commit`, and fail when it exists already.
+pub(crate) fn create_ref_argv(reference: &str, commit: &str) -> HostCommand {
+    HostCommand::git(["update-ref"])
+        .reference(reference)
+        .oid(commit)
+        .oid(absent_oid_for_len(commit.len()))
+}
+
+/// A snapshot commit that no ref holds yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LooseSnapshot {
+    pub tree_oid: String,
+    pub work_oid: String,
+}
+
+/// Commits the worktree's current state of `paths` on top of `base`, its `HEAD`, without touching
+/// the worktree, its index or its branch. Unlike [`snapshot_work`] it takes exactly the paths it
+/// is given, deleted ones included, and vets nothing: the caller has. A path Git ignores is taken
+/// too, so name only paths `git status` listed. A path Git cannot find fails the whole snapshot.
+pub(crate) fn commit_named_paths(
+    worktree: &Path,
+    base: &str,
+    paths: &[String],
+    message: &str,
+) -> Result<LooseSnapshot, String> {
+    let index = PrivateIndex::new(worktree)?;
+    index.git(worktree, &["read-tree", "HEAD"])?;
+    let mut names = Vec::new();
+    for path in paths {
+        names.extend_from_slice(path.as_bytes());
+        names.push(0);
     }
-    Ok(WorkSnapshot {
-        base_oid: base,
-        work_ref: reference,
-        work_oid: commit,
-    })
+    let mut add: Vec<&str> = STAGING_FLAGS.to_vec();
+    add.extend([
+        "--literal-pathspecs",
+        "add",
+        "--force",
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+    ]);
+    git_with_index(worktree, &index.0, &add, &names)
+        .map_err(crate::ipc_error::CommandError::into_message)?;
+    let tree_oid = index.into_tree(worktree)?;
+    let work_oid = commit_snapshot_tree(worktree, &tree_oid, base, message)?;
+    Ok(LooseSnapshot { tree_oid, work_oid })
 }
 
 /// Drops a handoff ref after a failed post, so no snapshot is kept for a handoff nobody received.

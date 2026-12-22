@@ -14,6 +14,7 @@ use crate::engine::process::{
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
 };
 use crate::engine::provenance::{write_session_note, SessionEpisodeNote};
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
 use crate::leak_scan::staged::guard_commit as guard_staged_secrets;
@@ -1504,7 +1505,7 @@ impl GitWriter {
         mut judge: J,
     ) -> Result<(Vec<V>, usize), CommandError>
     where
-        J: FnMut(&[&str]) -> Result<V, CommandError>,
+        J: FnMut(&GateArgv<'_>) -> Result<V, CommandError>,
     {
         let repo = validate_repo(repo_path)?;
         let paths = literal_paths(&repo, files)?;
@@ -1517,7 +1518,7 @@ impl GitWriter {
         let mut verdicts = Vec::with_capacity(plans.len());
         for plan in &plans {
             let args: Vec<&str> = plan.iter().map(String::as_str).collect();
-            verdicts.push(judge(&args)?);
+            verdicts.push(judge(&GateArgv::plain_line(&args))?);
         }
         // One process for every ASCII path, paths on stdin NUL-separated: git
         // applies the pathspec set to the index under one lock, so a failure
@@ -2023,7 +2024,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     pub(crate) fn rollback_failed_merge_gated(
         repo: &Path,
         merged_tip: &str,
-        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<(), CommandError> {
         Self::rollback_inner(repo, Some(merged_tip), gate)
     }
@@ -2038,11 +2039,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
     fn rollback_inner(
         repo: &Path,
         merged_tip: Option<&str>,
-        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<(), CommandError> {
         use crate::engine::repo_op::{detect_kind, OperationKind};
         let mut run = |args: &[&str]| -> Result<String, CommandError> {
-            gate(args).map_err(|reason| {
+            gate(&GateArgv::plain_args(args)).map_err(|reason| {
                 reason.wrap(|reason| {
                     format!(
                         "the gate refused `git {}`, so it was not run: {reason}",
@@ -4711,7 +4712,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         branch_name: &str,
         mode: MergeMode,
-        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         validate_short_ref_name(branch_name)?;
@@ -4735,7 +4736,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             Self::refuse_fixture_identity(&repo, false)?;
         }
         let argv = Self::merge_argv(branch_name, mode);
-        gate(&argv)?;
+        gate(&GateArgv::plain_args(&argv))?;
         git_text(&repo, &argv)
     }
 
@@ -4746,13 +4747,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
     pub(crate) fn squash_merge_locked(
         repo: &Path,
         branch: &str,
-        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<bool, SquashFailure> {
         // Checked first: once the merge has staged the squash, a missing
         // identity would leave it stranded in the index.
         Self::require_commit_identity(repo).map_err(SquashFailure::Merge)?;
         let merge = Self::merge_argv(branch, MergeMode::Squash);
-        gate(&merge).map_err(SquashFailure::Merge)?;
+        gate(&GateArgv::plain_args(&merge)).map_err(SquashFailure::Merge)?;
         git_text(repo, &merge).map_err(SquashFailure::Conflict)?;
         let staged_note = |e: CommandError| {
             SquashFailure::Commit(e.wrap(|e| {
@@ -4789,7 +4790,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         let commit = Self::squash_commit_argv(branch);
         let commit: Vec<&str> = commit.iter().map(String::as_str).collect();
-        gate(&commit).map_err(staged_note)?;
+        gate(&GateArgv::plain_args(&commit)).map_err(staged_note)?;
         git_text(repo, &commit).map_err(staged_note)?;
         Ok(true)
     }
@@ -8342,7 +8343,11 @@ impl GitWriter {
                 )
                 .into());
             }
-            gate(&["git", "stash", "apply", "--index", stash_oid])?;
+            gate(
+                &HostCommand::git(["stash", "apply", "--index"])
+                    .stash_entry(stash_oid)
+                    .line(),
+            )?;
         }
 
         // Identify branches/tags created after the snapshot (never touching
@@ -8365,7 +8370,7 @@ impl GitWriter {
         }
 
         if !payload.refs.is_empty() || !created_refs.is_empty() {
-            gate(&["git", "update-ref", "--stdin"])?;
+            gate(&HostCommand::git(["update-ref", "--stdin"]).line())?;
             let mut batch = Vec::new();
             batch.extend_from_slice(b"start\0");
             for recorded in &payload.refs {
@@ -8880,7 +8885,7 @@ mod tests {
         let refused = GitWriter::rollback_failed_merge_gated(
             repo,
             &git_stdout(repo, &["rev-parse", "side"]),
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 asked.push(argv.join(" "));
                 Err("policy: no resets".into())
             },
@@ -8912,7 +8917,7 @@ mod tests {
         let foreign = "b".repeat(40);
         let mut asked = Vec::new();
         let refused =
-            GitWriter::rollback_failed_merge_gated(repo, &foreign, &mut |argv: &[&str]| {
+            GitWriter::rollback_failed_merge_gated(repo, &foreign, &mut |argv: &GateArgv<'_>| {
                 asked.push(argv.join(" "));
                 Ok(())
             })
@@ -9047,7 +9052,7 @@ mod tests {
     /// config passed every one.
     #[test]
     fn every_writer_that_records_an_identity_refuses_a_fixture() {
-        let pass = &mut |_: &[&str]| Ok(());
+        let pass = &mut |_: &GateArgv<'_>| Ok(());
         for mode in [MergeMode::Default, MergeMode::NoFf, MergeMode::Squash] {
             let (dir, _) = guarded_checkout_with_a_fixture_identity();
             let before = refs_snapshot(dir.path());
@@ -9132,7 +9137,7 @@ mod tests {
             .expect("--no-commit records nothing");
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
         git_ok(dir.path(), &["switch", "-q", "-c", "behind", "main~1"]);
-        let pass = &mut |_: &[&str]| Ok(());
+        let pass = &mut |_: &GateArgv<'_>| Ok(());
         GitWriter::merge_branch(repo, "main", MergeMode::FfOnly, pass)
             .expect("a fast-forward records nothing");
         assert_eq!(

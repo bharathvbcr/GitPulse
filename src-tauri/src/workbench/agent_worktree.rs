@@ -194,8 +194,7 @@ fn kept_because(path: &Path) -> Option<String> {
 /// anybody. The branch goes with `-d`, which keeps one with commits.
 fn remove_half_made(found: &Provisioned) -> Result<(), CommandError> {
     let remove = crate::engine::worktree::remove_worktree_argv(&found.path, true);
-    let refs: Vec<&str> = remove.iter().map(String::as_str).collect();
-    crate::harness::guard_command(&found.source, &refs)?;
+    crate::harness::guard_argv(&found.source, &remove.line())?;
     let removal = crate::engine::worktree::remove_worktree(&found.source, &found.path, true)?;
     finish_removal(found, &removal)
 }
@@ -699,8 +698,8 @@ pub(super) fn discard(provisioned: &Provisioned) -> Result<(), CommandError> {
                 .map_err(|e| CommandError::plain(e.to_string()))
         })
         .map_err(|e| e.wrap(|why| format!("it could not be marked as kept first: {why}")))?;
-    let undone = undo_new_worktree(&provisioned.source, made, &mut |argv| {
-        crate::harness::guard_command(&provisioned.source, argv).map(drop)
+    let undone = undo_new_worktree(&provisioned.source, made, &mut |command| {
+        crate::harness::guard_argv(&provisioned.source, &command.line()).map(drop)
     });
     match undone {
         Ok(removal) => finish_removal(provisioned, &removal),

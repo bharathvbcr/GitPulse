@@ -23,6 +23,7 @@
 use super::git_cli::{git_captured_inner, git_text};
 use super::process::MAX_OUTPUT_BYTES;
 use super::worktree::{remove_worktree, remove_worktree_argv, WorktreeRemoval};
+use crate::harness::HostCommand;
 use crate::ipc_error::CommandError;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -221,11 +222,10 @@ fn named(files: &[String]) -> String {
 pub(crate) fn undo_new_worktree(
     repo: &str,
     made: &MadeWorktree,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), String>,
+    gate: &mut dyn FnMut(&HostCommand) -> Result<(), String>,
 ) -> Result<WorktreeRemoval, CommandError> {
-    let argv = remove_worktree_argv(&made.path, false);
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    gate(&refs).map_err(|why| CommandError::plain(format!("removing it was refused: {why}")))?;
+    gate(&remove_worktree_argv(&made.path, false))
+        .map_err(|why| CommandError::plain(format!("removing it was refused: {why}")))?;
     let foreign = made.foreign_ignored().map_err(|error| {
         error.wrap(|why| format!("its ignored files could not be listed: {why}"))
     })?;

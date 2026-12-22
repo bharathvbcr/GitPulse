@@ -365,6 +365,53 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     seen.assert_run_as_judged("create orphan branch", 1);
 }
 
+/// `cmd_merge_branch` hands its writer the gate itself, so what it judged and
+/// what git ran are compared here, for every way it merges.
+#[cfg(unix)]
+#[test]
+fn cmd_merge_branch_runs_exactly_the_lines_it_judged() {
+    for (mode, judged) in [
+        (None, 1),
+        (Some(MergeMode::FfOnly), 1),
+        (Some(MergeMode::NoFf), 1),
+        // The merge, then the commit that records it.
+        (Some(MergeMode::Squash), 2),
+    ] {
+        let label = format!("merge {mode:?}");
+        let fixture = Fixture::new(ALLOW);
+        git(fixture.path(), &["switch", "-c", "feat/side"]);
+        std::fs::write(fixture.path().join("side.txt"), "side\n").unwrap();
+        git(fixture.path(), &["add", "side.txt"]);
+        git(fixture.path(), &["commit", "-m", "feat: side"]);
+        git(fixture.path(), &["switch", "main"]);
+        let (result, seen) = fixture.observe(cmd_merge_branch(
+            fixture.repo.clone(),
+            "feat/side".into(),
+            mode,
+        ));
+        result.expect("merge");
+        seen.assert_run_as_judged(&label, judged);
+        assert!(fixture.path().join("side.txt").is_file(), "{label}");
+
+        let refused = Fixture::new(DENY);
+        git(refused.path(), &["branch", "feat/side"]);
+        let (result, seen) = refused.observe(cmd_merge_branch(
+            refused.repo.clone(),
+            "feat/side".into(),
+            mode,
+        ));
+        assert_blocked(result);
+        assert_eq!(seen.judged.len(), 1, "{label}: {:#?}", seen.judged);
+        assert!(
+            seen.spawned
+                .iter()
+                .all(|argv| !matches!(argv.first().map(String::as_str), Some("merge" | "commit"))),
+            "{label}: a refused merge still ran {:#?}",
+            seen.spawned
+        );
+    }
+}
+
 /// A gate that says Blocked stops each command family before anything runs.
 #[cfg(unix)]
 #[test]

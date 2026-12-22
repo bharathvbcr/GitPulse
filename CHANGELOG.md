@@ -65,6 +65,21 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **The work of lanes that lose a best-of-N race is kept.** Promoting a winner or
+  cancelling a race removed the other lanes with their commits and uncommitted files.
+  Waylode now saves both first, under `refs/waylode/retired/<race>/<candidate>/<n>` in
+  the same repository, and shows the `git branch` command that brings them back. A lane
+  that cannot be saved stays, with the reason: a file that looks like a secret, more
+  than 2,048 changed files, more than 256 MiB of them, a repository inside the lane, or
+  a Git hook or policy that refuses the ref. Cancelling asks first and names how many
+  lanes have uncommitted files. Files that Git ignores are not saved. The refs are never
+  pushed or cleaned up by Waylode.
+
+- **Removing a worktree asks Git first.** Whether a worktree has uncommitted files was
+  answered from a faster check inside Waylode, which could miss an untracked file after
+  an ignore rule in an included Git configuration file had changed, and the file was
+  then deleted with the worktree. Git itself is asked now, right before the removal.
+
 - **A handoff no longer blocks its own launch.** After a claim was transferred to the
   agent being kicked off, `waylode_kickoff_agent` refused the launch because of that
   same claim, held as `run:<agent>`. The target's own claim no longer counts; any
@@ -73,6 +88,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **`waylode_merge_queue_plan` obeys the insights switch.** It belonged to no MCP tool
   family, so nothing in `tools.json` could turn it off. Turning `insights` off now
   turns it off too.
+
+- **The land queue no longer leaves out tests of code that is new on the target.** The
+  tests for a landing were picked from the code map of the checkout, which may not be
+  the commit being landed on: a caller added on the target was missed without a word.
+  The map is now used only while its content is that commit's. Otherwise the full suite
+  runs, and its scope says which file differs. This is checked again for every new base
+  in a queue.
+
+- **A lane that skips checks can no longer land content that just failed one.** In a
+  split batch, a lane that opted out of verification could publish the very tree
+  another lane's check had rejected. It now fails, and the message says so.
 
 - **A split batch lands its halves in order.** A failed batch is split and both
   halves are checked at once. Whichever half passed first was published first, so a

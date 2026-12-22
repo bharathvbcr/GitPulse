@@ -361,7 +361,35 @@ pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError>
         Step::Unknown => return unknown("what this command brings into the checkout"),
         Step::Goes { enters, trees } => (enters, trees),
     };
+    if goes_into_submodules(repo, args)? {
+        unknown("which nested repositories a submodule's other commit lists")?;
+    }
     goes_to(repo, &root, &current, enters, &targets)
+}
+
+/// Whether a command that moves the working tree moves the submodules in it as well. Then
+/// it also enters what their other commits list, which only the submodules know.
+fn goes_into_submodules(repo: &Path, args: &[&str]) -> Result<bool, CommandError> {
+    let flag = args
+        .iter()
+        .rev()
+        .find(|arg| arg.contains("recurse-submodules"));
+    if let Some(flag) = flag {
+        return Ok(!flag.starts_with("--no-"));
+    }
+    let run = crate::engine::git_cli::git_captured(
+        repo,
+        &["config", "--type=bool", "--get", "submodule.recurse"],
+    )?;
+    match (run.success, run.status_code) {
+        (true, _) => Ok(String::from_utf8_lossy(&run.stdout).trim() == "true"),
+        (false, 1) => Ok(false),
+        _ => Err(format!(
+            "Cannot read a setting: {}",
+            String::from_utf8_lossy(&run.stderr)
+        )
+        .into()),
+    }
 }
 
 /// Refuses a move of the working tree to `targets` when one of them lists a nested
@@ -415,59 +443,89 @@ fn goes_to(
 }
 
 /// Every commit that giving up `command` can put into the working tree: the one the operation
-/// began at, and the changes Git saved then and brings back. `None` when Git wrote none down
-/// where one has to be, or something that is no commit's name.
+/// began at, and the changes Git saved then and brings back. `None` when that cannot be told
+/// for certain: nothing is written down where something has to be, a file holds something
+/// that is no commit's name, or two operations are under way and Git picks one.
 fn leads_back_to(repo: &Path, command: &str) -> Result<Option<Vec<String>>, CommandError> {
     let folder = crate::engine::git_cli::git_text(repo, &["rev-parse", "--absolute-git-dir"])?;
     let folder = PathBuf::from(folder.trim_end_matches(['\r', '\n']));
-    // `Err` when the file is there and does not name a commit.
-    let named = |file: &str| -> Result<Option<String>, ()> {
-        use std::io::Read;
-        let file = match fs::File::open(folder.join(file)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(()),
-        };
-        let mut text = String::new();
-        file.take(128).read_to_string(&mut text).map_err(|_| ())?;
-        let name = text.trim_end();
-        let is_id = matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit());
-        if is_id {
-            Ok(Some(name.to_string()))
-        } else {
-            Err(())
+    // Anything but "not there" counts as there, so that what cannot be read is refused.
+    let there = |name: &str| {
+        !matches!(fs::symlink_metadata(folder.join(name)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    };
+    let mut trees = vec!["HEAD".to_string()];
+    match command {
+        "rebase" => {
+            let state = match (there("rebase-merge"), there("rebase-apply")) {
+                (true, false) => "rebase-merge",
+                (false, true) => "rebase-apply",
+                _ => return Ok(None),
+            };
+            // Git reads `head`, the older name, when the first is missing.
+            let began = [format!("{state}/orig-head"), format!("{state}/head")];
+            let began: Vec<&String> = began.iter().filter(|file| there(file)).collect();
+            if began.is_empty() {
+                return Ok(None);
+            }
+            for file in began {
+                match commit_named_in(&folder.join(file)) {
+                    Some(commit) => trees.push(commit),
+                    None => return Ok(None),
+                }
+            }
+            let saved = format!("{state}/autostash");
+            if there(&saved) {
+                match commit_named_in(&folder.join(&saved)) {
+                    // What it holds, and the index it was made from.
+                    Some(stash) => trees.extend([format!("{stash}^2"), stash]),
+                    None => return Ok(None),
+                }
+            }
+            return Ok(Some(trees));
         }
-    };
-    let (begins, saved): (&[&str], &[&str]) = match command {
-        "rebase" => (
-            &["rebase-merge/orig-head", "rebase-apply/orig-head"],
-            &["rebase-merge/autostash", "rebase-apply/autostash"],
-        ),
-        "am" => (&["ORIG_HEAD"], &["rebase-apply/autostash"]),
-        "merge" => (&[], &["MERGE_AUTOSTASH"]),
+        "am" => trees.push("ORIG_HEAD".to_string()),
         // One commit alone leaves no file: Git goes back to HEAD.
-        _ => (&["sequencer/head"], &["MERGE_AUTOSTASH"]),
-    };
-    let mut trees = Vec::new();
-    for file in begins {
-        match named(file) {
-            Ok(found) => trees.extend(found),
-            Err(()) => return Ok(None),
+        "cherry-pick" | "revert" if there("sequencer/head") => {
+            match commit_named_in(&folder.join("sequencer/head")) {
+                Some(commit) => trees.push(commit),
+                None => return Ok(None),
+            }
+        }
+        _ => {}
+    }
+    // A mailbox keeps its saved changes where a rebase by patches does.
+    if command == "am" && there("rebase-apply/autostash") {
+        match commit_named_in(&folder.join("rebase-apply/autostash")) {
+            Some(stash) => trees.extend([format!("{stash}^2"), stash]),
+            None => return Ok(None),
         }
     }
-    if trees.is_empty() && matches!(command, "rebase" | "am") {
+    // This one is a ref, which need not be a file of its own.
+    let saved = "MERGE_AUTOSTASH";
+    if !trees_of(repo, saved)?.is_empty() {
+        trees.extend([format!("{saved}^2"), saved.to_string()]);
+    } else if there(saved) {
         return Ok(None);
     }
-    trees.push("HEAD".to_string());
-    for file in saved {
-        match named(file) {
-            // What it holds, and the index it was made from.
-            Ok(Some(stash)) => trees.extend([format!("{stash}^2"), stash]),
-            Ok(None) => {}
-            Err(()) => return Ok(None),
-        }
-    }
     Ok(Some(trees))
+}
+
+/// The commit whose full name is all that `file` holds, but for one line ending. Git reads
+/// the whole file and understands more ways to name a commit, so anything else is refused.
+fn commit_named_in(file: &Path) -> Option<String> {
+    use std::io::Read;
+    const LONGEST: usize = 64 + 2;
+    let mut bytes = Vec::new();
+    fs::File::open(file)
+        .ok()?
+        .take(LONGEST as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let name = line.strip_suffix(b"\r").unwrap_or(line);
+    (matches!(name.len(), 40 | 64) && name.iter().all(u8::is_ascii_hexdigit))
+        .then(|| String::from_utf8_lossy(name).into_owned())
 }
 
 /// [`before_git`] for a program that runs its own `git checkout`: `gh pr checkout`, and `gh
@@ -2108,6 +2166,128 @@ mod tests {
                 let now = fs::read_to_string(git.join("refs/heads/main")).unwrap();
                 assert_eq!(now.trim(), head, "{what}");
             }
+        }
+    }
+
+    /// Git has more than one place for where an operation began and for what it saved, so
+    /// looking at one of them is not enough.
+    #[test]
+    fn giving_up_is_refused_when_git_could_read_another_place() {
+        use crate::engine::git_cli::git_text;
+        type Before = fn(&Path, &str, &str);
+        let ways: [(&str, Before, &[&str]); 7] = [
+            (
+                "two rebases",
+                |git, head, other| {
+                    for (file, commit) in [
+                        ("rebase-merge/orig-head", head),
+                        ("rebase-apply/orig-head", head),
+                        ("rebase-apply/head", other),
+                    ] {
+                        fs::create_dir_all(git.join(file).parent().unwrap()).unwrap();
+                        fs::write(git.join(file), commit).unwrap();
+                    }
+                },
+                &["rebase", "--abort"],
+            ),
+            (
+                "the older name",
+                |git, _, other| {
+                    fs::create_dir_all(git.join("rebase-apply")).unwrap();
+                    fs::write(git.join("rebase-apply/head"), other).unwrap();
+                },
+                &["rebase", "--abort"],
+            ),
+            (
+                "both names",
+                |git, head, other| {
+                    fs::create_dir_all(git.join("rebase-merge")).unwrap();
+                    fs::write(git.join("rebase-merge/orig-head"), head).unwrap();
+                    fs::write(git.join("rebase-merge/head"), other).unwrap();
+                },
+                &["rebase", "--abort"],
+            ),
+            (
+                "more after the name",
+                |git, head, other| more_after_the_name(git, "rebase-merge", head, other),
+                &["rebase", "--abort"],
+            ),
+            (
+                "more after the name, patches",
+                |git, head, other| more_after_the_name(git, "rebase-apply", head, other),
+                &["rebase", "--abort"],
+            ),
+            ("a packed ref", pack_saved, &["merge", "--abort"]),
+            (
+                "a packed ref, pick",
+                pack_saved,
+                &["cherry-pick", "--abort"],
+            ),
+        ];
+        fn more_after_the_name(git: &Path, state: &str, head: &str, _: &str) {
+            let repo = git.parent().unwrap();
+            let (plain, far) = (saved_changes(repo, "main"), saved_changes(repo, "other"));
+            let space = "\u{a0}".repeat(44);
+            fs::create_dir_all(git.join(state)).unwrap();
+            fs::write(git.join(state).join("orig-head"), head).unwrap();
+            let text = format!("{plain}{space}-1-g{far}\n");
+            fs::write(git.join(state).join("autostash"), text).unwrap();
+        }
+        fn pack_saved(git: &Path, _: &str, _: &str) {
+            let saved = saved_changes(git.parent().unwrap(), "other");
+            let packed = git.join("packed-refs");
+            let mut refs = fs::read_to_string(&packed).unwrap_or_default();
+            refs.push_str(&format!("{saved} MERGE_AUTOSTASH\n"));
+            fs::write(packed, refs).unwrap();
+        }
+        for (what, before, command) in ways {
+            let (_tmp, repo, _) = fixture();
+            begin(&repo).unwrap();
+            let ran = plant(&repo, "loose");
+            let head = out(&repo, &["rev-parse", "HEAD"]);
+            let other = out(&repo, &["rev-parse", "other"]);
+            before(&repo.join(".git"), &head, &other);
+            let _ = fs::remove_file(&ran);
+            let error = git_text(&repo, command).expect_err(what);
+            assert!(error.message().contains("loose"), "{what}: {error:?}");
+            assert!(!ran.exists(), "{what}: git went in");
+            let now = fs::read_to_string(repo.join(".git/refs/heads/main")).unwrap();
+            assert_eq!(now.trim(), head, "{what}");
+        }
+    }
+
+    /// When Git moves submodules too, their other commits decide what it enters, and the
+    /// repository's own trees say nothing about those.
+    #[test]
+    fn moving_submodules_too_is_held_to_what_is_on_the_disk() {
+        use crate::engine::git_cli::git_text;
+        let recurse: &[(&[&str], &[&str])] = &[
+            (
+                &["config", "submodule.recurse", "true"],
+                &["switch", "side"],
+            ),
+            (
+                &["config", "submodule.recurse", "true"],
+                &["reset", "--hard", "side"],
+            ),
+            (
+                &["config", "x.y", "z"],
+                &["switch", "--recurse-submodules", "side"],
+            ),
+        ];
+        for (setting, command) in recurse {
+            let (_tmp, repo, linked) = fixture();
+            fs::remove_dir_all(&linked).unwrap();
+            git_in(&repo, &["worktree", "prune"]);
+            begin(&repo).unwrap();
+            nest(&repo.join("old"), "deep");
+            // Without that, only what the two branches list counts.
+            for branch in ["side", "main"] {
+                git_text(&repo, &["switch", branch]).unwrap();
+            }
+            git_in(&repo, setting);
+            let error = git_text(&repo, command).expect_err("the submodule could enter it");
+            assert!(error.message().contains("deep"), "{command:?}: {error:?}");
         }
     }
 

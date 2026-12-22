@@ -96,7 +96,7 @@ use crate::engine::worktree::{
 };
 use crate::engine::worktree_undo::{undo_new_worktree, MadeWorktree};
 use crate::engine::GitWriter;
-use crate::harness::PolicyVerdict;
+use crate::harness::{GateArgv, HostCommand, PolicyVerdict};
 
 /// The subcommand registered for `WorktreeCreate`.
 pub const CREATE: &str = "worktree-create";
@@ -213,7 +213,8 @@ impl Finished {
 
 /// The command gate as these hooks are handed it: the repository and the argv
 /// (program first), answering with the recorded verdict.
-pub(crate) type Gate<'a> = &'a (dyn Fn(&str, &[&str]) -> Result<PolicyVerdict, String> + Sync);
+pub(crate) type Gate<'a> =
+    &'a (dyn Fn(&str, &GateArgv<'_>) -> Result<PolicyVerdict, String> + Sync);
 
 /// Runs `worktree-create` or `worktree-remove` under [`WORKTREE_BUDGET`].
 pub fn run(subcommand: &str, input: &HookInput) -> Finished {
@@ -223,7 +224,7 @@ pub fn run(subcommand: &str, input: &HookInput) -> Finished {
     let subcommand = subcommand.to_string();
     let input = input.clone();
     run_within(budget, &PANIC_EXIT, move |progress| {
-        let gate: Gate<'_> = &crate::harness::judge_command;
+        let gate: Gate<'_> = &|repo, argv| crate::harness::judge_command(repo, &argv.full());
         match subcommand.as_str() {
             CREATE => create(&input, gate, progress),
             REMOVE => remove(&input, gate, progress),
@@ -380,8 +381,7 @@ pub(crate) fn create(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
     };
 
     let argv = add_worktree_argv(&target, Some(&plan.branch), plan.base.as_deref(), false);
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    match gate(&root_text, &refs) {
+    match gate(&root_text, &argv.line()) {
         Ok(verdict) if verdict.blocks() => {
             return Finished::failed(notes, format!("refused by policy: {}", verdict.refusal()))
         }
@@ -728,7 +728,8 @@ fn discard(plan: &CreatePlan, made: &MadeWorktree, gate: Gate<'_>) -> String {
     let Some(root) = plan.root.to_str() else {
         return "it could not be removed (its path is not UTF-8)".into();
     };
-    let mut judge = |argv: &[&str]| refusal(gate(root, argv)).map_or(Ok(()), Err);
+    let mut judge =
+        |command: &HostCommand| refusal(gate(root, &command.line())).map_or(Ok(()), Err);
     if let Err(why) = undo_new_worktree(root, made, &mut judge) {
         return format!(
             "it is left at {} on {}: {}",
@@ -746,7 +747,7 @@ fn discard(plan: &CreatePlan, made: &MadeWorktree, gate: Gate<'_>) -> String {
     match GitWriter::delete_branch_argv(&plan.branch, true) {
         Ok(argv) => {
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            if let Some(refused) = refusal(gate(root, &refs)) {
+            if let Some(refused) = refusal(gate(root, &GateArgv::plain_line(&refs))) {
                 return format!(
                     "the worktree was removed; branch {} is kept: {refused}",
                     plan.branch
@@ -894,8 +895,7 @@ pub(crate) fn remove(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
     }
     let force = input.discard_changes || work.is_some();
     let argv = remove_worktree_argv(worktree_text, force);
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    if let Some(refused) = refusal(gate(main_text, &refs)) {
+    if let Some(refused) = refusal(gate(main_text, &argv.line())) {
         // Unlike a creation, a removal that does not happen loses nothing.
         return Finished::failed(notes, format!("refused: {refused}"));
     }
@@ -1034,7 +1034,7 @@ fn delete_branch(main: &str, branch: &str, force: bool, gate: Gate<'_>) -> Strin
         Err(error) => return format!("branch {branch} is kept: {}", error.into_message()),
     };
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    if let Some(refused) = refusal(gate(main, &refs)) {
+    if let Some(refused) = refusal(gate(main, &GateArgv::plain_line(&refs))) {
         return format!("branch {branch} is kept: {refused}");
     }
     match GitWriter::delete_branch(main, branch, force) {
