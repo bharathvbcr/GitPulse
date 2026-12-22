@@ -79,7 +79,6 @@ mod unix_client {
     use std::process::{Child, ChildStdin};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex, PoisonError};
-    use std::thread;
     use std::time::Duration;
 
     const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -208,9 +207,10 @@ mod unix_client {
 
             if let Some(mut stderr_pipe) = stderr {
                 let inner_err = Arc::clone(&inner);
-                let _ = thread::Builder::new()
-                    .name(format!("ptyd-stderr-{alias}"))
-                    .spawn(move || {
+                let _ = crate::supervisor::spawn_one_of_many(
+                    format!("ptyd-stderr-{alias}"),
+                    "remote terminal host messages",
+                    move || {
                         let mut buf = [0u8; 4096];
                         loop {
                             match stderr_pipe.read(&mut buf) {
@@ -228,7 +228,8 @@ mod unix_client {
                                 }
                             }
                         }
-                    });
+                    },
+                );
             }
 
             Self::start_reader(Arc::clone(&inner), stdout);
@@ -269,7 +270,7 @@ mod unix_client {
 
         fn start_reader<R: Read + Send + 'static>(inner: Arc<Inner>, reader: R) {
             let name = format!("ptyd-reader-{}", inner.alias);
-            let _ = thread::Builder::new().name(name).spawn(move || {
+            let _ = crate::supervisor::spawn_one_of_many(name, "remote terminal host", move || {
                 let mut reader = BufReader::new(reader);
                 loop {
                     match proto::read_frame(&mut reader) {
