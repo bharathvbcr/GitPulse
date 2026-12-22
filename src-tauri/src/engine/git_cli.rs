@@ -950,7 +950,10 @@ fn git_command(repo: Option<&Path>, args: &[&str]) -> Command {
 
 /// What every Git command in a repository passes before it starts: the repository's trust,
 /// and, for a command that moves the working tree, what the tree it goes to would bring in.
-fn admit(repo: &Path, args: &[&str]) -> Result<crate::repository_trust::TrustScope, CommandError> {
+pub(crate) fn admit(
+    repo: &Path,
+    args: &[&str],
+) -> Result<crate::repository_trust::TrustScope, CommandError> {
     let scope = crate::repository_trust::require_git_safe_scope(repo)?;
     crate::repository_trust::contained::before_git(repo, args)?;
     Ok(scope)

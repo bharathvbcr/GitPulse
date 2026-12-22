@@ -111,8 +111,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   or the branch you go to, lists a new or changed one, Waylode does not run Git in that
   checkout until you trust the repository again. The prompt says how many there are and
   where all of them are named. Nothing is deleted. A trusted folder does not cover them.
-  Checking out a pull request with `gh` is refused while the checkout holds a repository
-  that Waylode does not know.
+  Checking out a pull request with `gh`, pulling, and ending or continuing an operation
+  are refused while the checkout holds a repository that Waylode does not know.
 - **Linux needs bubblewrap for a contained session in a repository.** Where only Landlock
   is available the session is refused, and the message says how to allow bwrap.
 - **Waylode does not continue a rebase, pick or revert that would run a command.** It

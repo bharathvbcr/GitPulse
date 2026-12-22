@@ -6,7 +6,7 @@
 //! Git enters a repository inside a checkout when the index lists it and it has a `.git`,
 //! and then uses that repository's own settings, outside any sandbox. A contained session
 //! can write both. So the nested repositories that are there before the first contained
-//! session are saved in the trust store, which no session can write, and every admission
+//! session are saved in the trust store, which a sandbox that limits writes keeps from it, and every admission
 //! ([`super::resolve`]) compares. One that is new or different makes the repository ask, and
 //! the only thing that replaces the list is a person trusting it again.
 //!
@@ -326,20 +326,41 @@ fn list_after_session(root: &Path, current: &Identity) -> Result<Option<Record>,
 /// the index says nothing about them yet. Called by the runner that every Git command of
 /// Waylode passes, after its admission.
 pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError> {
-    let Some((goes_in, targets)) = targets(args) else {
-        return Ok(());
-    };
-    let current = identity(repo.to_str().ok_or("Repository path is not UTF-8")?)?;
-    let root = persistent_root()?;
-    if targets.is_empty() || list_after_session(&root, &current)?.is_none() {
+    let step = targets(args);
+    if step == Step::Stays {
         return Ok(());
     }
+    let current = identity(repo.to_str().ok_or("Repository path is not UTF-8")?)?;
+    let root = persistent_root()?;
+    if list_after_session(&root, &current)?.is_none() {
+        return Ok(());
+    }
+    let unknown = |what: &str| refuse_unknown(&root, &current, what, "");
+    if matches!(step, Step::Commits | Step::Goes { .. })
+        && !trees_of(repo, "MERGE_AUTOSTASH")?.is_empty()
+    {
+        // The commit that ends a merge brings back the changes this names.
+        unknown("what the changes saved in MERGE_AUTOSTASH bring back")?;
+    }
+    let (enters, targets) = match step {
+        Step::Stays | Step::Commits => return Ok(()),
+        Step::BySetting(command) => {
+            return match setting_that_enters(repo, command, args)? {
+                Some(setting) => unknown(&format!(
+                    "which nested repositories this uses, because of {setting}"
+                )),
+                None => Ok(()),
+            }
+        }
+        Step::Unknown => return unknown("what this command brings into the checkout"),
+        Step::Goes { enters, trees } => (enters, trees),
+    };
     let mut links = Vec::new();
     for target in &targets {
         let trees = trees_of(repo, target)?;
         // The others only write files and the index, and the next command looks there.
-        if trees.is_empty() && goes_in {
-            return refuse_unknown(&root, &current, &format!("where `{target}` leads"));
+        if trees.is_empty() && enters {
+            return unknown(&format!("where `{target}` leads"));
         }
         for tree in trees {
             links.extend(links_in(repo, &tree)?);
@@ -376,12 +397,16 @@ pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError>
 }
 
 /// [`before_git`] for a program that runs its own `git checkout`: `gh pr checkout`, and `gh
-/// pr merge` when it deletes the branch. It fetches first, so nobody knows the tree yet.
+/// pr merge` when it deletes the branch. It fetches first, so nobody knows the tree yet. Git
+/// itself has a runner of its own; started here, it is held to the same check.
 pub(crate) fn before_program(
     program: &str,
     args: &[&str],
     dir: Option<&Path>,
 ) -> Result<(), CommandError> {
+    if let Some(dir) = dir.filter(|_| program == "git") {
+        return before_git(dir, args);
+    }
     let moves = program == "gh"
         && (args.starts_with(&["pr", "checkout"])
             || (args.starts_with(&["pr", "merge"])
@@ -394,12 +419,27 @@ pub(crate) fn before_program(
     if list_after_session(&root, &current)?.is_none() {
         return Ok(());
     }
-    refuse_unknown(&root, &current, "which branch `gh` checks out")
+    let merges = args.starts_with(&["pr", "merge"]);
+    refuse_unknown(
+        &root,
+        &current,
+        "which branch `gh` checks out",
+        if merges {
+            " Merging without deleting the branch works here."
+        } else {
+            ""
+        },
+    )
 }
 
 /// Without a tree to look at, what is on the disk decides: any repository in the checkout
 /// that the list does not have could be in that tree.
-fn refuse_unknown(root: &Path, current: &Identity, what: &str) -> Result<(), CommandError> {
+fn refuse_unknown(
+    root: &Path,
+    current: &Identity,
+    what: &str,
+    way_out: &str,
+) -> Result<(), CommandError> {
     let record = list_after_session(root, current)?;
     let known = record.and_then(|mut r| r.nested.remove(&key(&current.checkout.path)));
     let loose = loose_in(current, &known.unwrap_or_default())?;
@@ -409,34 +449,89 @@ fn refuse_unknown(root: &Path, current: &Identity, what: &str) -> Result<(), Com
     Err(format!(
         "A contained session ran in this repository. Waylode cannot tell beforehand {what}, and \
          Git could enter these on the way: {}. Move them out of the checkout, or use a separate \
-         worktree.",
+         worktree. Trusting the repository again does not change this.{way_out}",
         summary(&loose)
     )
     .into())
 }
 
-/// The revisions whose tree a Git command brings into the working tree, and whether the
-/// command goes into nested repositories itself. `None` for any other command.
-fn targets(args: &[&str]) -> Option<(bool, Vec<String>)> {
-    let at = crate::engine::git_cli::subcommand_index(args)?;
-    let (command, rest) = (args[at], &args[at + 1..]);
-    let goes_in = matches!(command, "switch" | "checkout");
-    let moves = match command {
-        "switch" | "checkout" | "merge" | "rebase" | "cherry-pick" | "revert" | "reset"
-        | "restore" => true,
-        "read-tree" => rest.contains(&"-u"),
-        "stash" => matches!(rest.first(), Some(&"apply" | &"pop")),
-        _ => false,
+/// What a Git command can do about nested repositories that the index does not list.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// It reads, or writes without going into one.
+    Stays,
+    /// It goes into them only when a setting says so.
+    BySetting(&'static str),
+    /// Like [`Step::Stays`], but a merge that is under way may have left changes to bring back.
+    Commits,
+    /// It brings these trees into the working tree. `enters` when it goes into what they
+    /// list itself; the others leave that to the next command, which is checked.
+    Goes { enters: bool, trees: Vec<String> },
+    /// Everything else, and what ends or goes on with an operation: where that leads is in
+    /// files that a session may have written.
+    Unknown,
+}
+
+/// Tells the commands apart. One that is not named here is [`Step::Unknown`], so a new one is
+/// refused next to an unknown repository until somebody has looked at it.
+fn targets(args: &[&str]) -> Step {
+    let Some(at) = crate::engine::git_cli::subcommand_index(args) else {
+        return Step::Stays;
     };
-    if !moves {
-        return None;
+    let (command, mut rest) = (args[at], &args[at + 1..]);
+    let ends = |word: &&str| matches!(*word, "--abort" | "--continue" | "--skip" | "--quit");
+    if rest.iter().take_while(|word| **word != "--").any(ends) {
+        return Step::Unknown;
     }
-    let rest = &rest[usize::from(command == "stash")..];
-    let mut found = Vec::new();
+    let first = rest.first().copied().unwrap_or_default();
+    let enters = match command {
+        "diff" => return Step::BySetting("diff"),
+        "log" => return Step::BySetting("log"),
+        "show" => return Step::BySetting("show"),
+        "fetch" => return Step::BySetting("fetch"),
+        "push" => return Step::BySetting("push"),
+        "commit" => return Step::Commits,
+        "switch" | "checkout" | "merge" | "rebase" => true,
+        "cherry-pick" | "revert" | "reset" | "restore" => false,
+        "read-tree" if rest.contains(&"-u") => false,
+        "stash" => match first {
+            "apply" | "pop" => {
+                rest = &rest[1..];
+                true
+            }
+            "show" => return Step::BySetting("show"),
+            "list" | "create" | "store" | "drop" => return Step::Stays,
+            // It puts the last commit back.
+            "" | "push" => {
+                return Step::Goes {
+                    enters: false,
+                    trees: vec!["HEAD".into()],
+                }
+            }
+            _ => return Step::Unknown,
+        },
+        "remote" if first == "update" => return Step::Unknown,
+        // They read, write objects, refs or settings, or write what the index has, which was
+        // looked at already.
+        "add" | "archive" | "blame" | "branch" | "cat-file" | "check-attr" | "check-ignore"
+        | "check-ref-format" | "checkout-index" | "cherry" | "clean" | "commit-graph"
+        | "commit-tree" | "config" | "count-objects" | "describe" | "diff-files" | "diff-index"
+        | "diff-tree" | "for-each-ref" | "format-patch" | "fsck" | "gc" | "grep"
+        | "hash-object" | "hook" | "index-pack" | "init" | "ls-files" | "ls-remote" | "ls-tree"
+        | "maintenance" | "merge-base" | "merge-file" | "merge-tree" | "mktree"
+        | "multi-pack-index" | "name-rev" | "notes" | "pack-objects" | "pack-refs" | "patch-id"
+        | "prune" | "read-tree" | "reflog" | "refs" | "remote" | "repack" | "replay"
+        | "rev-list" | "rev-parse" | "rm" | "shortlog" | "show-ref" | "sparse-checkout"
+        | "status" | "submodule" | "symbolic-ref" | "tag" | "unpack-objects" | "update-index"
+        | "update-ref" | "var" | "verify-commit" | "verify-tag" | "version" | "worktree"
+        | "write-tree" => return Step::Stays,
+        _ => return Step::Unknown,
+    };
+    let mut trees = Vec::new();
     let mut words = rest.iter().take_while(|word| **word != "--");
     while let Some(word) = words.next() {
         match *word {
-            "-" => found.push("@{-1}".to_string()),
+            "-" => trees.push("@{-1}".to_string()),
             "-m" if command == "read-tree" => {}
             // The name of a new branch, a message, a parent or a strategy.
             "-m" | "-b" | "-B" | "-c" | "-C" | "--orphan" | "--create" | "--force-create"
@@ -449,10 +544,10 @@ fn targets(args: &[&str]) -> Option<(bool, Vec<String>)> {
                     .split_once('=')
                     .filter(|(name, _)| matches!(*name, "--source" | "--onto"))
                 {
-                    found.push(value.to_string());
+                    trees.push(value.to_string());
                 }
             }
-            range => found.extend(
+            range => trees.extend(
                 range
                     .split("..")
                     .map(|end| end.trim_start_matches('.'))
@@ -461,10 +556,87 @@ fn targets(args: &[&str]) -> Option<(bool, Vec<String>)> {
             ),
         }
     }
-    if command == "stash" && found.is_empty() {
-        found.push("stash@{0}".to_string());
+    match (command, trees.is_empty()) {
+        ("rebase" | "merge", true) => return Step::Unknown,
+        ("stash", _) => {
+            let stash = trees.pop().unwrap_or_else(|| "stash@{0}".to_string());
+            // What it holds, and the index it was made from.
+            trees = vec![format!("{stash}^2"), stash];
+        }
+        (_, true) => trees.push("HEAD".to_string()),
+        _ => {}
     }
-    Some((goes_in, found))
+    Step::Goes { enters, trees }
+}
+
+/// The setting, if there is one, that makes a command which otherwise stays out go into
+/// nested repositories that other commits list.
+fn setting_that_enters(
+    repo: &Path,
+    command: &str,
+    args: &[&str],
+) -> Result<Option<String>, CommandError> {
+    let read = |how: &[&str]| -> Result<Option<String>, CommandError> {
+        let args = [&["config"], how].concat();
+        let run = crate::engine::git_cli::git_captured(repo, &args)?;
+        match (run.success, run.status_code) {
+            (true, _) => Ok(Some(
+                String::from_utf8_lossy(&run.stdout).trim().to_lowercase(),
+            )),
+            (false, 1) => Ok(None),
+            _ => Err(format!(
+                "Cannot read a setting: {}",
+                String::from_utf8_lossy(&run.stderr)
+            )
+            .into()),
+        }
+    };
+    let off =
+        |value: &Option<String>| matches!(value.as_deref(), Some("no" | "false" | "off" | "0"));
+    let named = |name: &str| Ok(Some(name.to_string()));
+    if command != "fetch" && command != "push" {
+        let flag = args
+            .iter()
+            .rev()
+            .find_map(|arg| arg.strip_prefix("--submodule"));
+        let format = match flag {
+            Some(value) => Some(value.trim_start_matches('=').to_string()),
+            None => read(&["--get", "diff.submodule"])?,
+        };
+        return match format.as_deref() {
+            Some("diff") => named("diff.submodule"),
+            _ => Ok(None),
+        };
+    }
+    if args.contains(&"--no-recurse-submodules") {
+        return Ok(None);
+    }
+    if command == "push" {
+        let own = read(&["--get", "push.recurseSubmodules"])?;
+        if own.is_some() {
+            return if off(&own) {
+                Ok(None)
+            } else {
+                named("push.recurseSubmodules")
+            };
+        }
+        let all = read(&["--type=bool", "--get", "submodule.recurse"])?;
+        return if all.as_deref() == Some("true") {
+            named("submodule.recurse")
+        } else {
+            Ok(None)
+        };
+    }
+    // Fetching goes into the ones that new commits list, for each submodule in use.
+    let in_use = read(&[
+        "--name-only",
+        "--get-regexp",
+        r"^submodule\.(.*\.(url|active)|active)$",
+    ])?;
+    if in_use.is_none() || off(&read(&["--get", "fetch.recurseSubmodules"])?) {
+        return Ok(None);
+    }
+    named("the submodules in use")
 }
 
 /// Every tree `name` could mean. Git asks for a branch where the general rule prefers a tag,
@@ -1585,5 +1757,249 @@ mod tests {
         })
         .unwrap();
         git_runs(&repo).unwrap();
+    }
+
+    fn out(repo: &Path, args: &[&str]) -> String {
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t.invalid"];
+        let text = crate::engine::git_cli::git_text(repo, &[&id, args].concat()).unwrap();
+        text.trim().to_string()
+    }
+
+    /// The other ways into a repository that only another commit lists: ending an operation
+    /// whose files a session wrote, changes that git saved, and settings.
+    #[test]
+    fn a_command_that_can_lead_anywhere_is_held_to_what_is_on_the_disk() {
+        use crate::engine::git_cli::git_text;
+        type Before = fn(&Path);
+        let none: Before = |_| {};
+        let ways: [(&str, Before, &[&str]); 19] = [
+            (
+                "bisect",
+                |repo| {
+                    let git = repo.join(".git");
+                    fs::write(git.join("BISECT_LOG"), "x\n").unwrap();
+                    fs::write(git.join("BISECT_START"), "other\n").unwrap();
+                    fs::write(git.join("BISECT_NAMES"), "\n").unwrap();
+                    fs::write(git.join("BISECT_TERMS"), "bad\ngood\n").unwrap();
+                },
+                &["bisect", "reset"],
+            ),
+            ("rebase abort", none, &["rebase", "--abort"]),
+            ("rebase continue", none, &["rebase", "--continue"]),
+            ("rebase skip", none, &["-c", "a.b=c", "rebase", "--skip"]),
+            ("rebase quit", none, &["rebase", "--quit"]),
+            ("merge abort", none, &["merge", "--abort"]),
+            (
+                "pick continue",
+                none,
+                &["cherry-pick", "--continue", "--no-edit"],
+            ),
+            ("revert skip", none, &["revert", "--skip"]),
+            ("mailbox", none, &["am", "--abort"]),
+            (
+                "pull",
+                |repo| {
+                    git_in(repo, &["config", "merge.autostash", "true"]);
+                    git_in(repo, &["config", "branch.main.remote", "."]);
+                    git_in(repo, &["config", "branch.main.merge", "refs/heads/other"]);
+                    fs::write(repo.join("f"), "changed\n").unwrap();
+                },
+                &["pull", "--no-rebase", "--no-edit"],
+            ),
+            (
+                "saved by a merge",
+                |repo| {
+                    let saved = saved_changes(repo, "other");
+                    fs::write(repo.join(".git/MERGE_AUTOSTASH"), saved + "\n").unwrap();
+                },
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "x",
+                ],
+            ),
+            (
+                "diff",
+                |repo| git_in(repo, &["config", "diff.submodule", "diff"]),
+                &["diff", "main", "other"],
+            ),
+            (
+                "log",
+                |repo| git_in(repo, &["config", "diff.submodule", "diff"]),
+                &["log", "-p", "other"],
+            ),
+            ("show", none, &["show", "--submodule=diff", "other"]),
+            (
+                "push",
+                |repo| git_in(repo, &["config", "push.recurseSubmodules", "on-demand"]),
+                &["push", "o", "other:new"],
+            ),
+            (
+                "push by the general one",
+                |repo| git_in(repo, &["config", "submodule.recurse", "yes"]),
+                &["push", "o", "other:new"],
+            ),
+            (
+                "fetch",
+                |repo| git_in(repo, &["config", "submodule.loose.url", "x"]),
+                &["fetch", "o"],
+            ),
+            ("all remotes", none, &["remote", "update"]),
+            ("nobody looked at it", none, &["quiltimport"]),
+        ];
+        for (what, before, command) in ways {
+            let (_tmp, repo, _) = fixture();
+            begin(&repo).unwrap();
+            let ran = plant(&repo, "loose");
+            before(&repo);
+            let _ = fs::remove_file(&ran);
+            let error = git_text(&repo, command).expect_err(what);
+            for part in [
+                "loose",
+                "Trusting the repository again does not change this",
+            ] {
+                assert!(error.message().contains(part), "{what}: {part}: {error:?}");
+            }
+            assert!(!ran.exists(), "{what}: git went in");
+            // Nothing else is held up, and taking the repository away is the way out.
+            git_runs(&repo).unwrap_or_else(|e| panic!("{what}: {e}"));
+            fs::remove_dir_all(repo.join("loose")).unwrap();
+            if let Err(error) = git_text(&repo, command) {
+                assert!(
+                    !error.message().contains("contained session"),
+                    "{what}: {error:?}"
+                );
+            }
+        }
+    }
+
+    /// A commit in the form of a stash whose index lists what `branch` does.
+    fn saved_changes(repo: &Path, branch: &str) -> String {
+        let head = out(repo, &["rev-parse", "HEAD"]);
+        let listing = format!("{branch}^{{tree}}");
+        let index = out(repo, &["commit-tree", "-p", &head, "-m", "i", &listing]);
+        out(
+            repo,
+            &[
+                "commit-tree",
+                "-p",
+                &head,
+                "-p",
+                &index,
+                "-m",
+                "w",
+                "HEAD^{tree}",
+            ],
+        )
+    }
+
+    #[test]
+    fn the_index_that_a_stash_holds_is_looked_at_too() {
+        let (_tmp, repo, _) = fixture();
+        begin(&repo).unwrap();
+        let ran = plant(&repo, "loose");
+        let stash = saved_changes(&repo, "other");
+        let _ = fs::remove_file(&ran);
+        let error = crate::engine::git_cli::git_text(&repo, &["stash", "apply", "--index", &stash])
+            .unwrap_err();
+        assert!(
+            error.message().contains("loose") && !ran.exists(),
+            "{error:?}"
+        );
+    }
+
+    /// What people do all day, next to a repository that nobody listed, and with settings
+    /// that say to stay out.
+    #[test]
+    fn ordinary_work_after_a_session_notices_nothing() {
+        let (tmp, repo, _) = fixture();
+        begin(&repo).unwrap();
+        plant(&repo, "loose");
+        git_in(&repo, &["config", "diff.submodule", "log"]);
+        git_in(&repo, &["config", "push.recurseSubmodules", "no"]);
+        git_in(&repo, &["config", "submodule.recurse", "true"]);
+        let tree = tmp.path().join("another");
+        let tree = tree.to_str().unwrap();
+        let day: [&[&str]; 20] = [
+            &["status", "--porcelain"],
+            &["add", "f"],
+            &["diff", "--cached"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+            &["log", "-1"],
+            &["show", "HEAD"],
+            &["diff", "main", "other"],
+            &["branch", "mine"],
+            &["switch", "mine"],
+            &["switch", "main"],
+            &["fetch", "o"],
+            &["push", "o", "mine:pushed"],
+            &["worktree", "add", "-q", tree, "mine"],
+            &["worktree", "remove", tree],
+            &["merge", "--no-edit", "mine"],
+            &["rebase", "mine"],
+            &["stash", "list"],
+            &["reset", "--hard"],
+            &["restore", "--", "f"],
+            &["tag", "t"],
+        ];
+        for command in day {
+            crate::engine::git_cli::git_text(&repo, command)
+                .unwrap_or_else(|e| panic!("{command:?}: {e:?}"));
+        }
+        let program = |args: &[&str]| before_program("gh", args, Some(&repo));
+        assert!(before_program("git", &["rev-parse", "HEAD"], Some(&repo)).is_ok());
+        assert!(before_program("git", &["switch", "other"], Some(&repo)).is_err());
+        approve(&repo).unwrap();
+        nest(&repo, "loose-too");
+        let error = program(&["pr", "merge", "7", "--delete-branch"]).unwrap_err();
+        assert!(
+            error.message().contains("without deleting the branch"),
+            "{error:?}"
+        );
+    }
+
+    /// Mavi has a runner of its own.
+    #[test]
+    fn a_diff_for_mavi_passes_the_same_admission() {
+        let (_tmp, repo, _) = fixture();
+        begin(&repo).unwrap();
+        let ran = plant(&repo, "loose");
+        fs::write(repo.join("f"), "changed\n").unwrap();
+        let _ = fs::remove_file(&ran);
+        assert!(crate::mavi::worktree::file_diff(&repo, "f")
+            .unwrap()
+            .0
+            .contains("+changed"));
+        git_in(&repo, &["config", "diff.submodule", "diff"]);
+        let error = crate::mavi::worktree::file_diff(&repo, "f").unwrap_err();
+        assert!(error.contains("loose"), "{error}");
+        git_in(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},loose", out(&repo, &["rev-parse", "HEAD"])),
+            ],
+        );
+        assert!(crate::mavi::worktree::file_diff(&repo, "f")
+            .unwrap_err()
+            .contains("loose"));
+        assert!(!ran.exists());
     }
 }
