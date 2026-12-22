@@ -101,8 +101,6 @@ struct Turn {
     opened: u64,
     /// The newest of them whose earlier hosts were asked.
     asked: u64,
-    /// Looks finished.
-    looks: u64,
 }
 
 /// Told which connection looks, counted from 1, and whether it is its first look.
@@ -188,8 +186,8 @@ impl Earlier {
     }
 
     #[cfg(test)]
-    pub(super) fn wait_for_looks(&self, looks: u64, within: Duration) -> bool {
-        self.wait_until(within, |turn| turn.looks >= looks)
+    pub(super) fn wait_for_first_look_of(&self, opened: u64, within: Duration) -> bool {
+        self.wait_until(within, |turn| turn.asked >= opened)
     }
 
     /// Waits until everything found has been asked or is gone.
@@ -353,8 +351,10 @@ impl Inner {
                 log::warn!(target: "terminal", "{note} ({})", about.display());
             }
         }
-        lock(&self.earlier.turn).looks += 1;
+        // Under the lock, so that no waiter misses it.
+        let turn = lock(&self.earlier.turn);
         self.earlier.turned.notify_all();
+        drop(turn);
         Looked {
             unsettled,
             changed: before.hosts != found.hosts || before.unknown != found.unknown,
@@ -362,22 +362,19 @@ impl Inner {
     }
 
     /// Asks the recorded hosts again now, for a person who is waiting. One that
-    /// exited since leaves the record.
+    /// exited since leaves the record. What a look found that was already under way
+    /// is no answer to this: it may have asked a host before that one changed.
     pub(super) fn rescan(&self) -> Vec<LegacyHostReport> {
-        let looks = lock(&self.earlier.turn).looks;
         let looking = lock(&self.earlier.looking);
         let before = lock(&self.earlier.found).clone();
         if before.unsettled() {
-            // A look that finished while this waited for its turn is the answer.
-            if lock(&self.earlier.turn).looks == looks {
-                let unasked = before.hosts.iter().filter(|h| unasked(&h.status)).count();
-                let each = ASKED_BY_A_PERSON / u32::try_from(unasked.max(1)).unwrap_or(u32::MAX);
-                let patience = Patience {
-                    hello: each,
-                    list: each,
-                };
-                self.tell(self.look_holding(&looking, PROTOCOL, patience));
-            }
+            let unasked = before.hosts.iter().filter(|h| unasked(&h.status)).count();
+            let each = ASKED_BY_A_PERSON / u32::try_from(unasked.max(1)).unwrap_or(u32::MAX);
+            let patience = Patience {
+                hello: each,
+                list: each,
+            };
+            self.tell(self.look_holding(&looking, PROTOCOL, patience));
             return self.earlier.hosts();
         }
         let mut found = before.clone();

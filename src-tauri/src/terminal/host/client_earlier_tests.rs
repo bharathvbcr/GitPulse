@@ -30,39 +30,54 @@ pub(crate) enum Manner {
     /// As [`Manner::Answers`], but its agent has exited.
     AnswersEnded,
     Refuses,
+    /// Hangs: what it was asked waits until it behaves otherwise.
     SaysNothing,
 }
 
-/// A host of [`EARLIER`] that runs [`SESSION`], until it is dropped. Its socket
+/// How often a hanging host looks whether it still hangs.
+const HANGING: Duration = Duration::from_millis(100);
+/// Enough for a question just asked to be waiting for its turn.
+const UNDER_WAY: Duration = Duration::from_millis(300);
+
+/// A host of an earlier protocol that runs [`SESSION`], until it is dropped. Its socket
 /// file stays, as a host that dies leaves it.
 pub(crate) struct EarlierHost {
     socket: PathBuf,
     manner: Arc<Mutex<Manner>>,
     gone: Arc<AtomicBool>,
+    /// Requests received.
+    asked: Arc<AtomicUsize>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl EarlierHost {
     pub(crate) fn start(dir: &Path, manner: Manner) -> Self {
-        let socket = dir.join(crate::terminal::host::socket_name(EARLIER));
+        Self::start_on(EARLIER, dir, manner)
+    }
+
+    fn start_on(protocol: u32, dir: &Path, manner: Manner) -> Self {
+        let socket = dir.join(crate::terminal::host::socket_name(protocol));
         let listener = UnixListener::bind(&socket).unwrap();
         let gone = Arc::new(AtomicBool::new(false));
         let manner = Arc::new(Mutex::new(manner));
-        let (leaving, behaves) = (gone.clone(), manner.clone());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (leaving, behaves, counted) = (gone.clone(), manner.clone(), asked.clone());
         let thread = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if leaving.load(Ordering::Acquire) {
                     return;
                 }
                 let stream = stream.unwrap();
-                let behaves = behaves.clone();
-                std::thread::spawn(move || serve(stream, &behaves));
+                let (behaves, leaving, counted) =
+                    (behaves.clone(), leaving.clone(), counted.clone());
+                std::thread::spawn(move || serve(protocol, stream, &behaves, &leaving, &counted));
             }
         });
         Self {
             socket,
             manner,
             gone,
+            asked,
             thread: Some(thread),
         }
     }
@@ -82,15 +97,30 @@ impl Drop for EarlierHost {
 }
 
 /// Answers one connection until the app closes it.
-fn serve(mut stream: UnixStream, manner: &Mutex<Manner>) {
+fn serve(
+    protocol: u32,
+    mut stream: UnixStream,
+    behaves: &Mutex<Manner>,
+    gone: &AtomicBool,
+    asked: &AtomicUsize,
+) {
     while let Ok(Some((header, _))) = read_frame(&mut stream) {
         let Envelope { id, request } = decode(&header).unwrap();
-        let manner = *lock(manner);
+        asked.fetch_add(1, Ordering::AcqRel);
+        let manner = loop {
+            let manner = *lock(behaves);
+            if manner != Manner::SaysNothing {
+                break manner;
+            }
+            if gone.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(HANGING);
+        };
         let answer = match (manner, request) {
-            (Manner::SaysNothing, _) => continue,
             (Manner::Refuses, _) => Err("Another Waylode window is connected.".to_owned()),
             (_, Request::Hello { .. }) => Ok(serde_json::json!({
-                "protocol": EARLIER, "build": "0.1.0", "pid": 1, "sessions": 1
+                "protocol": protocol, "build": "0.1.0", "pid": 1, "sessions": 1
             })),
             (Manner::AnswersEnded, Request::List) => Ok(serde_json::json!([])),
             (_, Request::List) => Ok(serde_json::json!([{
@@ -317,6 +347,33 @@ fn a_host_that_answers_while_the_person_is_asked_is_not_overruled() {
     assert_eq!(app.reopen(false), Ok(()));
 }
 
+/// One host refuses, the look goes on to another that hangs, and the first would
+/// answer by now. Whoever waits for that look to end is told what the host says
+/// now, not what it said to the look.
+#[test]
+fn the_end_of_a_look_that_was_under_way_is_not_the_answer() {
+    let app = Updated::new();
+    // Asked in this order.
+    let holds = EarlierHost::start_on(4, app.dir(), Manner::Refuses);
+    let hangs = EarlierHost::start_on(EARLIER, app.dir(), Manner::SaysNothing);
+    app.sessions.connect_host().unwrap();
+    app.sessions.reconcile_session_ledger();
+
+    // The first look, then the next one by itself: it has been refused already.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while hangs.asked.load(Ordering::Acquire) < 2 {
+        assert!(Instant::now() < deadline, "no second look");
+        std::thread::sleep(HANGING);
+    }
+    holds.now(Manner::Answers);
+    std::thread::scope(|scope| {
+        let reopening = scope.spawn(|| app.reopen(true));
+        std::thread::sleep(UNDER_WAY);
+        hangs.now(Manner::AnswersEnded);
+        assert_eq!(reopening.join().unwrap(), Err(OLDER_HOST_REASON));
+    });
+}
+
 /// A host that listed its sessions and has gone silent takes longer to give up on
 /// than a window waits. The limit holds, and what is not known by then is unknown.
 #[test]
@@ -412,7 +469,7 @@ fn a_reconnect_during_a_look_is_settled_by_the_look_of_the_new_connection() {
     assert_eq!(began(), 2);
 
     releases[0].send(()).unwrap();
-    assert!(earlier.wait_for_looks(1, Duration::from_secs(20)));
+    assert!(earlier.wait_for_first_look_of(1, Duration::from_secs(20)));
     app.sessions.reconcile_session_ledger_within(Duration::ZERO);
     assert!(app.view().reconcile_pending, "the second is not done");
 
