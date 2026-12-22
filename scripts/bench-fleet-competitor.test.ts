@@ -20,7 +20,9 @@ import {
 
 const scriptPath = fileURLToPath(new URL("./bench-fleet-competitor.mjs", import.meta.url));
 
-describe("bench-fleet-competitor", () => {
+// Each fleet is 10 real worktrees, a git process apiece: over 6 s on a Windows
+// runner, past the 5 s default.
+describe("bench-fleet-competitor", { timeout: 60_000 }, () => {
   it("discovers free local OSS tools with zero paid accounts and marks jj non-plain-Git", () => {
     const tools = discoverFleetOssTools();
     expect(tools.some((t) => t.id === "git" && t.version !== null)).toBe(true);
