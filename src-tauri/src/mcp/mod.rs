@@ -2913,6 +2913,10 @@ tool_args! {
             64,
             256,
         ),
+        dependency_policy: Option<String> = Spec::one_of(
+            "Dependency blocking policy: 'strict' (default; blocks downstream PRs on skipped DevMap/stacked upstreams and cycles) or 'stacked_only' (blocks only on git-ancestry stacked_on parents; changes plan_hash)",
+            &["strict", "stacked_only"],
+        ),
     }
 }
 
@@ -2959,6 +2963,10 @@ tool_args! {
             "Optional extra branch names treated as locked-in and protected from deletion",
             64,
             256,
+        ),
+        dependency_policy: Option<String> = Spec::one_of(
+            "Dependency blocking policy matching the approved dry-run plan: 'strict' (default) or 'stacked_only'",
+            &["strict", "stacked_only"],
         ),
         expected_head_shas: Option<Vec<PrExpectedHeadShaArgs>> = Spec::ObjArray {
             desc: "Pinned PR head SHAs verified in addition to plan_hash; every PR the plan merges or closes must be pinned to its reviewed head (an unpinned one returns an unpinned_head_sha refusal)",
@@ -6102,6 +6110,7 @@ fn build_tools() -> Vec<Value> {
                     "base_ref": { "type": "string" },
                     "base_sha": { "type": "string" },
                     "merge_method": { "type": "string" },
+                    "dependency_policy": { "type": "string" },
                     "plan_hash": { "type": "string" },
                     "total_prs": { "type": "integer" },
                     "ready_to_merge": { "type": "integer" },
@@ -8923,12 +8932,17 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 Some(raw) => crate::github::orchestrate::PrMergeMethod::parse_str(raw)?,
                 None => crate::github::orchestrate::PrMergeMethod::default(),
             };
+            let dependency_policy = match a.dependency_policy.as_deref() {
+                Some(raw) => crate::github::orchestrate::PrDependencyPolicy::parse_str(raw)?,
+                None => crate::github::orchestrate::PrDependencyPolicy::default(),
+            };
             let req = crate::github::orchestrate::PrPlanRequest {
                 repo_path: a.repo_path,
                 base_ref: a.base_ref,
                 merge_method,
                 delete_branch: a.delete_branch.unwrap_or(false),
                 locked_branches: a.locked_branches.unwrap_or_default(),
+                dependency_policy,
             };
             let plan = crate::github::orchestrate::plan_dry_run(&req)
                 .map_err(CommandError::into_message)?;
@@ -8942,6 +8956,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let merge_method = match a.merge_method.as_deref() {
                 Some(raw) => crate::github::orchestrate::PrMergeMethod::parse_str(raw)?,
                 None => crate::github::orchestrate::PrMergeMethod::default(),
+            };
+            let dependency_policy = match a.dependency_policy.as_deref() {
+                Some(raw) => crate::github::orchestrate::PrDependencyPolicy::parse_str(raw)?,
+                None => crate::github::orchestrate::PrDependencyPolicy::default(),
             };
             let mut expected_head_shas = std::collections::BTreeMap::new();
             if let Some(entries) = a.expected_head_shas {
@@ -8958,6 +8976,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 merge_method,
                 delete_branch: a.delete_branch.unwrap_or(false),
                 locked_branches: a.locked_branches.unwrap_or_default(),
+                dependency_policy,
                 expected_head_shas,
                 rate_limit_delay_ms: a.rate_limit_delay_ms,
                 admin: a.admin.unwrap_or(false),
