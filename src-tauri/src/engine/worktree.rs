@@ -7607,17 +7607,24 @@ fn failed_merge_error(
     }
 }
 
-/// A worktree path as git compares it: the directory beside it resolved (a
+/// A worktree path as git compares it: the directory it is in resolved (a
 /// symlinked temp or home directory is written by git in its real form), and
-/// its own name kept, so it can be told apart after the directory is gone.
+/// its own name kept, so it can be told apart after the directory is gone. When
+/// that directory cannot be resolved, the nearest one above it that can is: a
+/// record may name its worktree relative to itself, and that path is only the
+/// same as any other once its `..` are resolved.
 fn lane_identity(path: &Path) -> PathBuf {
-    match (
-        path.parent().and_then(|parent| parent.canonicalize().ok()),
-        path.file_name(),
-    ) {
-        (Some(parent), Some(name)) => parent.join(name),
-        _ => path.to_path_buf(),
+    let mut missing = Vec::new();
+    let mut at = path;
+    while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
+        missing.push(name);
+        if let Ok(mut known) = parent.canonicalize() {
+            known.extend(missing.iter().rev());
+            return known;
+        }
+        at = parent;
     }
+    path.to_path_buf()
 }
 
 /// Whether git still lists `worktree_text` as a worktree of `repo`.
@@ -18286,6 +18293,99 @@ some-future-field whatever
         assert!(lane.join("feature.txt").exists());
         assert!(still_listed(repo, lane_text).unwrap());
         assert!(settle_removals(repo.to_str().unwrap()).is_empty());
+    }
+
+    /// A lane in the repository's own folder, as those of a race are, so its
+    /// record names it relative to itself where Git can do that. A removal of
+    /// it died, and the folder it was in was cleaned up since.
+    #[cfg(unix)]
+    fn dead_removal_without_its_folder() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        let (dir, wt) = teardown_fixture(None);
+        let folder = dir.path().join(".gitpulse").join("races").join("one");
+        std::fs::create_dir_all(&folder).unwrap();
+        let lane = folder.join("lane");
+        let lane_text = lane.to_str().unwrap();
+        add_worktree_extended(
+            dir.path().to_str().unwrap(),
+            lane_text,
+            Some("lane"),
+            None,
+            false,
+            false,
+            false,
+        )
+        .expect("created worktree");
+        let record = find_own_worktree_record(dir.path(), lane_text)
+            .unwrap()
+            .unwrap();
+        let named = std::fs::read_to_string(record.join("gitdir")).unwrap();
+        assert_eq!(
+            Path::new(named.trim()).is_relative(),
+            worktree_relative_paths_supported(),
+            "{named}"
+        );
+        std::fs::write(lane.join("feature.txt"), "work\n").unwrap();
+        die_after_the_move(dir.path(), lane_text);
+        std::fs::remove_dir(&folder).unwrap();
+        (dir, wt, lane)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_with_a_relative_record_is_put_back_also_without_its_folder() {
+        let (dir, _wt, lane) = dead_removal_without_its_folder();
+
+        let back = settle_removals(dir.path().to_str().unwrap());
+
+        assert!(back[0].contains("was put back"), "{back:?}");
+        assert!(lane.join("feature.txt").exists());
+        assert!(still_listed(dir.path(), lane.to_str().unwrap()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prune_puts_a_worktree_with_a_relative_record_back_also_without_its_folder() {
+        let (dir, _wt, lane) = dead_removal_without_its_folder();
+        let repo_text = dir.path().to_str().unwrap();
+
+        // Something that is no folder is where its folder has to be.
+        let folder = lane.parent().unwrap();
+        std::fs::write(folder, "").unwrap();
+        let refused = prune_worktree(repo_text).unwrap_err();
+        assert!(
+            refused.message().contains("could not be made"),
+            "{why}",
+            why = refused.message()
+        );
+        // Asked of the records: Git lists it with an empty path meanwhile.
+        let record = find_own_worktree_record(dir.path(), lane.to_str().unwrap()).unwrap();
+        assert!(record.is_some_and(|record| record.join("HEAD").exists()));
+
+        std::fs::remove_file(folder).unwrap();
+        prune_worktree(repo_text).expect("prune");
+
+        assert!(lane.join("feature.txt").exists());
+        assert!(still_listed(dir.path(), lane.to_str().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn a_path_is_the_same_place_also_when_the_folders_above_it_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        let known = dir.path().canonicalize().unwrap();
+        let around = dir.path().join("a/b/../..");
+
+        for gone in ["lane", "one/lane", "races/one/lane"] {
+            assert_eq!(lane_identity(&around.join(gone)), known.join(gone));
+            assert_eq!(lane_identity(&dir.path().join(gone)), known.join(gone));
+        }
+        assert_ne!(
+            lane_identity(&around.join("one/lane")),
+            lane_identity(&dir.path().join("two/lane"))
+        );
+        // What a `..` after a missing folder means cannot be known.
+        let unknown = dir.path().join("gone/../lane/..");
+        assert_eq!(lane_identity(&unknown), unknown);
     }
 
     /// A marker that names any other folder moves nothing, and nothing is
