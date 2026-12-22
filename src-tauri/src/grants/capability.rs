@@ -460,17 +460,69 @@ const WRITES_ONLY_ITS_ARGUMENTS: &[&str] = &[
     "stat", "tail", "tee", "touch", "wc",
 ];
 
-/// Whether a command that names only places inside `glob` can write nowhere else: it runs in
-/// a folder the glob covers, or its program is known to keep to its arguments.
-fn stays_inside(tokens: &[String], wd_rel: Option<&str>, glob: &str) -> bool {
-    let runs_inside = wd_rel.is_some_and(|wd| {
-        glob_match(glob, &format!("{wd}/_")) && glob_match(glob, &format!("{wd}/_/_"))
-    });
+/// Whether a command that names only places inside `glob` can write nowhere else: its program
+/// is known to keep to its arguments, and no file it makes under one of them is already a
+/// link that leads out. Where the command runs says nothing: a shell or a build may write
+/// anywhere.
+fn stays_inside(repo_root: &Path, tokens: &[String], wd_rel: Option<&str>, glob: &str) -> bool {
     let program = tokens.first().map(String::as_str).unwrap_or_default();
-    runs_inside
-        || WRITES_ONLY_ITS_ARGUMENTS.contains(&program)
-        // `git add` writes the index. Its other subcommands write the checkout.
-        || (program == "git" && tokens.get(1).is_some_and(|sub| sub == "add"))
+    let operands: Vec<&String> = tokens
+        .iter()
+        .skip(1)
+        .filter(|token| !token.starts_with('-'))
+        .collect();
+    if program == "git" {
+        // It writes the index. Without a path it takes the whole repository, a path that
+        // starts with `:` is not a path, and a list of paths in a file is not read here.
+        let words = &operands[operands.len().min(1)..];
+        return tokens.get(1).is_some_and(|sub| sub == "add")
+            && !words.is_empty()
+            && words.iter().all(|path| !path.starts_with(':'))
+            && tokens.iter().all(|token| {
+                !token.starts_with("--pathspec") && token != "--no-literal-pathspecs"
+            });
+    }
+    if !WRITES_ONLY_ITS_ARGUMENTS.contains(&program) {
+        return false;
+    }
+    if !matches!(program, "cp" | "mv") {
+        return true;
+    }
+    // Into a folder, these write a name taken from the other operand.
+    let place = |path: &str| match wd_rel {
+        Some(wd) if !Path::new(path).is_absolute() => format!("{wd}/{path}"),
+        _ => path.to_owned(),
+    };
+    let named: Vec<String> = tokens
+        .iter()
+        .skip(1)
+        .filter_map(|token| match token.split_once('=') {
+            Some((_, value)) if token.starts_with('-') => Some(place(value)),
+            _ if token.starts_with('-') => None,
+            _ => Some(place(token)),
+        })
+        .collect();
+    // These copy folders over folders, or rebuild the source's path under the target.
+    let deep = tokens.iter().any(|token| {
+        matches!(token.as_str(), "--recursive" | "--archive" | "--parents")
+            || (token.starts_with('-')
+                && !token.starts_with("--")
+                && token.contains(['r', 'R', 'a']))
+    });
+    let folders = named.iter().filter(|path| repo_root.join(path).is_dir());
+    folders.into_iter().all(|folder| {
+        named.iter().filter(|path| *path != folder).all(|source| {
+            let Some(name) = Path::new(source).file_name() else {
+                return false;
+            };
+            let target = format!("{folder}/{}", name.to_string_lossy());
+            let there = std::fs::symlink_metadata(repo_root.join(&target)).is_ok();
+            if there && deep {
+                return false;
+            }
+            to_repo_relative(repo_root, &target).is_some_and(|real| glob_match(glob, &real))
+        })
+    })
 }
 
 fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
@@ -951,7 +1003,7 @@ pub(crate) fn check_grant_match_at(
             && !grant
                 .path_globs
                 .iter()
-                .any(|glob| stays_inside(&cmd_tokens, wd_rel.as_deref(), glob))
+                .any(|glob| stays_inside(&repo_root, &cmd_tokens, wd_rel.as_deref(), glob))
         {
             continue;
         }
@@ -1023,7 +1075,7 @@ mod tests {
             repo_str,
             CreateGrantRequest {
                 ttl_secs: 60,
-                path_globs: vec!["src/**".into()],
+                path_globs: vec!["**".into()],
                 argv_prefixes: vec!["cargo test".into()],
                 reason: "run unit tests".into(),
                 granted_by: Some("alice".into()),
@@ -1470,6 +1522,7 @@ mod tests {
     }
 
     /// A grant for a folder covers a command only when every place it writes is known.
+    #[cfg(unix)]
     #[test]
     fn a_folder_grant_does_not_cover_a_command_that_may_write_elsewhere() {
         let repo = temp_repo();
@@ -1497,7 +1550,15 @@ mod tests {
                 .unwrap()
                 .is_some()
         };
-        let folder = grant(&["src/**"], &[]);
+        std::fs::create_dir_all(root.join("src/tree")).unwrap();
+        std::fs::create_dir_all(root.join("src/sub/tree")).unwrap();
+        for (name, to) in [("out", "../../docs/x"), ("new", "../../docs/not-yet")] {
+            std::os::unix::fs::symlink(to, root.join("src/sub").join(name)).unwrap();
+        }
+        for file in ["src/out", "src/a", "src/a.rs", "docs/x"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let folder = grant(&["src/**", "src"], &[]);
         for (command, dir) in [
             ("rm src/{x,../docs/f}", None),
             ("touch src/a{,/../../docs/b}", None),
@@ -1524,6 +1585,23 @@ mod tests {
             ("src/x.sh", None),
             ("ln -s ../docs src/l", None),
             ("unzip ../src/a.zip", Some("docs")),
+            // Running inside the folder does not keep a program there.
+            ("unzip a.zip", Some("src")),
+            ("sh -c x", Some("src")),
+            ("python3 x.py", Some("src/sub")),
+            ("git push", Some("src")),
+            // The name it writes is there already and leads out of the folder.
+            ("cp src/out src/sub", None),
+            ("cp out sub", Some("src")),
+            ("mv src/out src/sub/", None),
+            ("cp -t src/sub src/out", None),
+            ("cp --target-directory=src/sub src/out", None),
+            ("cp -r src/tree src/sub", None),
+            ("cp --parents src/out src/sub", None),
+            ("cp src/a src/sub/out", None),
+            ("touch src/sub/out", None),
+            ("touch src/sub/new", None),
+            ("tee src/sub/out", None),
             // Another person's home folder.
             ("touch ~root/x", Some("src")),
             ("touch src/a ~root", None),
@@ -1539,9 +1617,10 @@ mod tests {
             ("cp --target-directory=src/sub src/a.rs", None),
             ("touch new.rs", Some("src")),
             ("touch ../src/a.rs", Some("docs")),
-            ("unzip a.zip", Some("src")),
-            ("sh x.sh", Some("src/sub")),
             ("touch src/a~", None),
+            ("cp src/a.rs src/sub", None),
+            ("cp -r src/tree src/new", None),
+            ("mv src/a.rs src/sub/b.rs", None),
         ] {
             assert!(granted(command, dir), "{command} in {dir:?}");
         }
@@ -1549,10 +1628,30 @@ mod tests {
 
         // The words a grant names are the ones a person read, so they are not operands.
         let named = grant(&["src/**"], &["rm -rf", "cargo test", "git add", "tar -xf"]);
-        assert!(granted("git add src/a.rs", None));
+        for (command, dir) in [
+            ("git add src/a.rs", None),
+            ("git add -A -- src", None),
+            ("git add .", Some("src/sub")),
+        ] {
+            assert!(granted(command, dir), "{command} in {dir:?}");
+        }
+        for (command, dir) in [
+            ("git add", Some("src")),
+            ("git add -A", Some("src")),
+            ("git add :/", Some("src")),
+            ("git add ':(top)docs'", Some("src")),
+            ("git add --pathspec-from-file=src/list", None),
+            ("git add --pathspec-from-file src/list", None),
+            ("git add docs/a", None),
+        ] {
+            assert!(!granted(command, dir), "{command} in {dir:?}");
+        }
         assert!(!granted("tar -xf src/a.tar", None));
         assert!(granted("rm -rf src/sub", None));
-        assert!(granted("cargo test --lib", Some("src")));
+        assert!(
+            !granted("cargo test --lib", Some("src")),
+            "a build writes elsewhere"
+        );
         assert!(!granted("rm -rf src/sub docs", None));
         revoke_grant(repo_str, &named.id).unwrap();
 
