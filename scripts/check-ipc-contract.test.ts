@@ -436,8 +436,13 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 524 with cmd_resolve_repo_paths_batch (the boot coordinator's one-call path resolution).
     // 525 with cmd_research_runtime_status (unified research runtime status snapshot).
     // 525 with cmd_set_task_planned_symbols (structured dc-store planned_symbols write endpoint).
+    // 536 with in-process campaign runner commands: cmd_campaign_start,
+    // cmd_campaign_cancel, and cmd_campaign_land (plus 7 prior commands on main).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(526);
+    expect(found.size).toBe(536);
+    expect(found.has("cmd_campaign_start")).toBe(true);
+    expect(found.has("cmd_campaign_cancel")).toBe(true);
+    expect(found.has("cmd_campaign_land")).toBe(true);
     expect(found.has("cmd_research_runtime_status")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);

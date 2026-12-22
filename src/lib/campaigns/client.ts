@@ -46,6 +46,8 @@ export interface CampaignNodeView {
   role: NodeRole;
   status: NodeStatus;
   error: string | null;
+  branch?: string | null;
+  worktree_path?: string | null;
 }
 
 export interface CampaignDagView {
@@ -183,6 +185,14 @@ export const MIN_RACE_CANDIDATES = 2;
 export const MAX_RACE_CANDIDATES = 8;
 /** Mirrors Rust engine::best_of_n::BEST_OF_N_UPDATED_EVENT. */
 export const BEST_OF_N_UPDATED_EVENT = "best-of-n-updated";
+/** Mirrors Rust campaigns::runner::CAMPAIGN_UPDATED_EVENT. */
+export const CAMPAIGN_UPDATED_EVENT = "campaign-updated";
+
+/** Mirrors Rust campaigns::runner::CampaignUpdatedEvent. */
+export interface CampaignUpdatedEvent {
+  repo_path: string;
+  campaign: CampaignDagView;
+}
 
 /** Mirrors Rust engine::best_of_n::BestOfNUpdatedEvent. */
 export interface BestOfNUpdatedEvent {
@@ -234,6 +244,46 @@ export function createCampaign(
     title,
     maxParallel,
     nodes,
+  });
+}
+
+/**
+ * Starts a persisted Campaign DAG in-process. Every node runs preapproved, so
+ * the backend refuses unless `acknowledged` is the user's explicit consent.
+ */
+export function startCampaign(
+  repoPath: string,
+  campaignId: string,
+  acknowledged: boolean,
+): Promise<CampaignDagView> {
+  return invoke<CampaignDagView>("cmd_campaign_start", {
+    repoPath,
+    campaignId,
+    acknowledged,
+  });
+}
+
+export function cancelCampaign(
+  repoPath: string,
+  campaignId: string,
+  nodeId?: string | null,
+): Promise<CampaignDagView> {
+  return invoke<CampaignDagView>("cmd_campaign_cancel", {
+    repoPath,
+    campaignId,
+    ...(nodeId ? { nodeId } : {}),
+  });
+}
+
+export function landCampaign(
+  repoPath: string,
+  campaignId: string,
+  targetBranch?: string | null,
+): Promise<CampaignDagView> {
+  return invoke<CampaignDagView>("cmd_campaign_land", {
+    repoPath,
+    campaignId,
+    ...(targetBranch ? { targetBranch } : {}),
   });
 }
 
@@ -438,6 +488,23 @@ export function normalizeCandidateSpecs(
       model: trimmedModel.length > 0 ? trimmedModel : null,
     };
   });
+}
+
+/**
+ * Applies a pushed `CampaignDagView` update to the current campaign list in
+ * place, or prepends the campaign if it was not yet present.
+ */
+export function applyCampaignUpdate(
+  campaigns: readonly CampaignDagView[],
+  updated: CampaignDagView,
+): CampaignDagView[] {
+  let matched = false;
+  const next = campaigns.map((campaign) => {
+    if (campaign.id !== updated.id) return campaign;
+    matched = true;
+    return updated;
+  });
+  return matched ? next : [updated, ...next];
 }
 
 /**
