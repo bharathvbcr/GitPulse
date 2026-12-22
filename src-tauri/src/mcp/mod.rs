@@ -4311,7 +4311,12 @@ fn build_tools() -> Vec<Value> {
                     "refused": { "type": "boolean" },
                     "code": { "type": "string" },
                     "reason": { "type": "string" },
-                    "preflight": { "type": "object" }
+                    "preflight": {
+                        "type": "object",
+                        "properties": {
+                            "claim_hits": { "type": "array", "items": { "type": "object" } }
+                        }
+                    }
                 },
                 "required": ["ok"]
             }),
@@ -12452,10 +12457,6 @@ mod tests {
         ("waylode_delete_task", "one deletion receipt, no list"),
         ("waylode_browser_open", "one request receipt, no list"),
         (
-            "waylode_terminal_spawn",
-            "one child session spawn receipt, no list",
-        ),
-        (
             "waylode_terminal_exec",
             "one shell command execution outcome, no list",
         ),
@@ -12528,6 +12529,10 @@ mod tests {
         (
             "waylode_terminal_adopt_pool",
             "terminal orchestration is macOS only for now, so off macOS there is no adopted_session_ids list",
+        ),
+        (
+            "waylode_terminal_spawn",
+            "terminal orchestration is macOS only for now, so off macOS no launch is held and there is no claim_hits list",
         ),
     ];
 
