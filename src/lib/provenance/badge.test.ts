@@ -9,6 +9,7 @@ import {
   isNoteworthy,
   NARROWED_VERDICTS,
   PASS_VERDICTS,
+  sessionBadge,
   type FreshnessKind,
 } from "./badge";
 import type { ProvenanceFreshness, SessionEpisodeNote, VerificationNote } from "./types";
@@ -315,5 +316,77 @@ describe("isNoteworthy", () => {
     ]) {
       expect(isNoteworthy(freshnessBadge(f)), freshnessBadge(f).kind).toBe(true);
     }
+  });
+});
+
+describe("sessionBadge", () => {
+  it("returns null when no session is attached or notes are unreadable", () => {
+    expect(sessionBadge(fresh())).toBeNull();
+    expect(sessionBadge(fresh({ verification: note("passed") }))).toBeNull();
+    expect(
+      sessionBadge(fresh({ notes_readable: false, session: session() })),
+    ).toBeNull();
+  });
+
+  it("returns orthogonal agent attribution when both verification and session are present", () => {
+    const f = fresh({
+      verification: note("passed"),
+      session: {
+        ...session(),
+        session_id: "ses_94a1f",
+        actor_kind: "claude-code",
+        summary: null,
+        attribution: "recorded_trailer",
+      },
+      session_basis: "recorded_trailer",
+    });
+
+    // Existing freshnessBadge verdict contract is completely unchanged.
+    const v = freshnessBadge(f);
+    expect(v.kind).toBe("fresh");
+    expect(v.label).toBe("verified");
+
+    // Orthogonal sessionBadge surfaces agent attribution even with summary: null.
+    const s = sessionBadge(f);
+    expect(s).not.toBeNull();
+    expect(s!.label).toBe("agent · claude-code");
+    expect(s!.attribution).toBe("recorded_trailer");
+    expect(s!.actorKind).toBe("claude-code");
+    expect(s!.sessionId).toBe("ses_94a1f");
+    expect(s!.detail).toContain("recorded via commit trailer");
+    expect(s!.detail).toContain("ses_94a1f");
+    expect(s!.detail).toContain("claude-code");
+  });
+
+  it("formats recorded, inferred, and generic agent actor kinds", () => {
+    const recorded = sessionBadge(
+      fresh({
+        verification: note("failed"),
+        session: { ...session(), actor_kind: "agent", attribution: null },
+      }),
+    );
+    expect(recorded?.label).toBe("agent");
+    expect(recorded?.attribution).toBe("recorded");
+    expect(recorded?.detail).toContain("written in agent session S1");
+    expect(recorded?.detail).toContain("wrote the batch path");
+
+    const inferred = sessionBadge(
+      fresh({
+        verification: note("passed"),
+        distance: 2,
+        is_fresh: false,
+        session: {
+          ...session(),
+          actor_kind: "codex",
+          attribution: "inferred",
+          window_ms: 45_000,
+          summary: null,
+        },
+      }),
+    );
+    expect(inferred?.label).toBe("agent · codex (inferred)");
+    expect(inferred?.attribution).toBe("inferred");
+    expect(inferred?.detail).toContain("within 45s");
+    expect(inferred?.detail).toContain("codex");
   });
 });

@@ -700,9 +700,11 @@
             <FreshnessBadge freshness={cardFreshness} />
             <span class="min-w-0 flex-1 text-textMuted">{provenanceDetail(cardFreshness)}</span>
           </div>
-          {#if cardFreshness.session?.summary}
-            <p class="mt-1 text-textMuted">
-              Session ({cardFreshness.session.actor_kind}): {cardFreshness.session.summary}
+          {#if cardFreshness.session}
+            {@const sess = cardFreshness.session}
+            {@const attr = sess.attribution?.trim() || "recorded"}
+            <p class="mt-1 text-textMuted font-mono text-micro" data-card-session>
+              Session ({sess.actor_kind?.trim() || "agent"}): <span class="text-textPrimary">{sess.session_id}</span> · <span class="text-accent">{attr}</span>{#if sess.summary} — <span class="font-sans">{sess.summary}</span>{/if}
             </p>
           {/if}
         {/if}

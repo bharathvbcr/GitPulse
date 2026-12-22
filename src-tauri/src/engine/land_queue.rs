@@ -5606,6 +5606,7 @@ fn resolve_request_session(repo: &Path, req: &LandRequest) -> Option<CommitSessi
     read_session_note(&repo_str, &req.source_oid)
         .ok()
         .flatten()
+        .or_else(|| crate::engine::provenance::read_commit_trailer_session(repo, &req.source_oid))
         .and_then(|note| {
             let sid = note.session_id.trim();
             if sid.is_empty() {
@@ -17365,5 +17366,45 @@ qa = "require_full_suite"
             (1..=3).contains(&calls),
             "{calls} extractions ran for {FILES} files against a budget of two deadlines"
         );
+    }
+
+    #[test]
+    fn resolve_request_session_falls_back_to_commit_trailer_before_hydration() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.name", "Test"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::trust_repo(repo);
+
+        std::fs::write(repo.join("f.txt"), "hello\n").unwrap();
+        git(repo, &["add", "f.txt"]);
+        git(
+            repo,
+            &[
+                "commit",
+                "-m",
+                "feat: trailer only\n\nWaylode-Session: ses_trailer_lq\nWaylode-Actor: claude-code",
+            ],
+        );
+        let oid = git(repo, &["rev-parse", "HEAD"]);
+
+        let req = LandRequest {
+            request_id: "req-1".to_string(),
+            source_oid: oid,
+            source_branch: Some("feat/trailer".to_string()),
+            source_worktree: None,
+            actor: "agent".to_string(),
+            mode: LandMode::Merge,
+            verify_command: None,
+            session: None,
+            enqueued_at: 0,
+        };
+
+        let resolved = resolve_request_session(repo, &req)
+            .expect("resolve_request_session must fall back to Waylode-Session trailer");
+        assert_eq!(resolved.session_id, "ses_trailer_lq");
+        assert_eq!(resolved.actor_kind, "claude-code");
+        assert_eq!(resolved.summary, None);
     }
 }

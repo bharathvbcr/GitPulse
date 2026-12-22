@@ -43,6 +43,26 @@ export interface FreshnessBadge {
   detail: string;
 }
 
+/** Normalized provenance attribution source for an agent session. */
+export type SessionAttribution = "recorded" | "recorded_trailer" | "inferred";
+
+/**
+ * Orthogonal agent attribution badge derived from `ProvenanceFreshness.session`
+ * independently of `verification`.
+ */
+export interface SessionBadge {
+  /** Short enough for a chip beside the verification badge, e.g. `agent · claude-code`. */
+  label: string;
+  /** Full sentence for a tooltip, `title`, or `aria-label`. */
+  detail: string;
+  /** How the session was tied to the commit. */
+  attribution: SessionAttribution;
+  /** Normalized actor kind (e.g. `claude-code`, `gemini`, `agent`). */
+  actorKind: string;
+  /** Session identifier recorded on the commit or inferred from transcripts. */
+  sessionId: string;
+}
+
 /**
  * Verdict strings this build understands as a pass.
  *
@@ -239,6 +259,59 @@ export function freshnessBadge(f: ProvenanceFreshness): FreshnessBadge {
     tone: "muted",
     label: "unverified",
     detail: `no verification has been recorded for this commit${sessionNote(f)}`,
+  };
+}
+
+/**
+ * Formats orthogonal agent attribution from `ProvenanceFreshness.session`
+ * independently of `verification`.
+ *
+ * Returns `null` when provenance notes could not be read or no session is
+ * attached to the commit. Never mutates or replaces `freshnessBadge(f)`.
+ */
+export function sessionBadge(f: ProvenanceFreshness): SessionBadge | null {
+  if (!f.notes_readable || !f.session) {
+    return null;
+  }
+
+  const rawActor = f.session.actor_kind?.trim() ?? "";
+  const actorKind = rawActor || "agent";
+  const sessionId = f.session.session_id?.trim() || "unknown";
+  const rawAttr = f.session.attribution?.trim() ?? "";
+  const attribution: SessionAttribution =
+    rawAttr === "inferred"
+      ? "inferred"
+      : rawAttr === "recorded_trailer"
+        ? "recorded_trailer"
+        : "recorded";
+
+  const baseLabel =
+    actorKind.toLowerCase() === "agent" ? "agent" : `agent · ${actorKind}`;
+  const label =
+    attribution === "inferred" ? `${baseLabel} (inferred)` : baseLabel;
+
+  const summary = f.session.summary?.trim();
+  const summaryTail = summary ? ` (${summary})` : "";
+  const windowSeconds =
+    f.session.window_ms === null ? null : Math.round(f.session.window_ms / 1000);
+
+  let detail: string;
+  if (attribution === "inferred") {
+    detail =
+      `inferred from agent session ${sessionId} (${actorKind}): its git command ran ` +
+      `${windowSeconds === null ? "shortly" : `within ${windowSeconds}s`} before this commit was made${summaryTail}`;
+  } else if (attribution === "recorded_trailer") {
+    detail = `recorded via commit trailer for agent session ${sessionId} (${actorKind})${summaryTail}`;
+  } else {
+    detail = `written in agent session ${sessionId} (${actorKind})${summaryTail}`;
+  }
+
+  return {
+    label,
+    detail,
+    attribution,
+    actorKind,
+    sessionId,
   };
 }
 
