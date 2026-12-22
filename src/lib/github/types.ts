@@ -421,11 +421,16 @@ export interface ForgeRepoRef {
   full_path: string;
 }
 
+/** Mirrors `PrDependencyPolicy` in src-tauri/src/github/orchestrate.rs. */
+export type PrDependencyPolicy = "strict" | "stacked_only";
+
 /** Mirrors `PrPlanActionKind` in src-tauri/src/github/orchestrate.rs. */
 export type PrPlanActionKind =
   | "merge"
   | "close_duplicate"
   | "skip_conflict"
+  | "skip_dependency"
+  | "skip_cycle"
   | "skip_empty"
   | "skip_unknown";
 
@@ -437,6 +442,7 @@ export type PrRefusalCode =
   | "plan_hash_mismatch"
   | "stale_head_sha"
   | "unpinned_head_sha"
+  | "dependency_order_violation"
   | "command_gate_refused"
   | "preflight_gate_refused"
   | "admin_bypass_forbidden"
@@ -549,6 +555,7 @@ export interface PrPlanAction {
   depends_on: number[];
   conflicts_with: number[];
   in_cycle: boolean;
+  blocked_by: number[];
 }
 
 /** Mirrors `PrDryRunPlan` in src-tauri/src/github/orchestrate.rs. */
@@ -558,6 +565,7 @@ export interface PrDryRunPlan {
   base_ref: string;
   base_sha: string;
   merge_method: PrMergeMethod;
+  dependency_policy: PrDependencyPolicy;
   plan_hash: string;
   total_prs: number;
   ready_to_merge: number;

@@ -3099,6 +3099,15 @@
         "description": "Delete non-locked head branches after merging (default false; locked branches are never deleted)",
         "type": "boolean"
       },
+      "dependency_policy": {
+        "description": "Dependency blocking policy matching the approved dry-run plan: 'strict' (default) or 'stacked_only'",
+        "enum": [
+          "strict",
+          "stacked_only"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
       "expected_head_shas": {
         "description": "Pinned PR head SHAs verified in addition to plan_hash; every PR the plan merges or closes must be pinned to its reviewed head (an unpinned one returns an unpinned_head_sha refusal)",
         "items": {
@@ -3318,6 +3327,15 @@
       "delete_branch": {
         "description": "Schedule non-locked head branch deletion after merge (default false)",
         "type": "boolean"
+      },
+      "dependency_policy": {
+        "description": "Dependency blocking policy: 'strict' (default; blocks downstream PRs on skipped DevMap/stacked upstreams and cycles) or 'stacked_only' (blocks only on git-ancestry stacked_on parents; changes plan_hash)",
+        "enum": [
+          "strict",
+          "stacked_only"
+        ],
+        "maxLength": 32,
+        "type": "string"
       },
       "locked_branches": {
         "description": "Optional extra branch names treated as locked-in and protected from deletion (each item at most 256 bytes, UTF-8)",
