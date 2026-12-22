@@ -306,4 +306,69 @@ describe("entry-chunk budget: deferred boot and CSS partitioning", () => {
       });
     expect(offenders).toEqual([]);
   });
+
+  it("keeps VSIX, presets, procedural backdrops, wallpaper store, and motion off the eager startup path", () => {
+    const interfaceStore = readFileSync(join(src, "lib/stores/interfaceStore.ts"), "utf8");
+    const apply = readFileSync(join(src, "lib/ui/appearance/apply.ts"), "utf8");
+    for (const mod of [
+      "appearance/vscodeTheme",
+      "appearance/themeFile",
+      "appearance/presets",
+      "appearance/backdrops",
+      "appearance/wallpaperStore",
+      "appearance/wallpaperMotion",
+    ]) {
+      const staticImport = new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*?from\\s+["'][^"']*${mod}["']`, "m");
+      expect(interfaceStore, `interfaceStore.ts statically imports ${mod}`).not.toMatch(staticImport);
+      expect(apply, `apply.ts statically imports ${mod}`).not.toMatch(staticImport);
+    }
+    expect(apply).not.toMatch(/^\s*import\s+(?!type\b)[^;]*?from\s+["']\.\/backdrops["']/m);
+    expect(apply).toContain('import("./backdrops")');
+
+    const lazyWallpaper = readFileSync(join(src, "lib/ui/appearance/lazyWallpaper.ts"), "utf8");
+    expect(lazyWallpaper).not.toMatch(/^\s*import\s+(?!type\b)[^;]*?from\s+["']\.\/(?:wallpaperStore|wallpaperMotion)["']/m);
+    expect(lazyWallpaper).toContain('import("./wallpaperStore")');
+    expect(lazyWallpaper).toContain('import("./wallpaperMotion")');
+
+    // Only modules behind lazy SettingsModal (or other deferred appearance
+    // modules) may statically import these optional appearance subsystems.
+    const rules: readonly { readonly module: string; readonly allowed: ReadonlySet<string> }[] = [
+      {
+        module: "vscodeTheme",
+        allowed: new Set(["lib/ui/appearance/themeFile.ts", "lib/components/ThemeFileSettings.svelte"]),
+      },
+      {
+        module: "themeFile",
+        allowed: new Set(["lib/components/ThemeFileSettings.svelte"]),
+      },
+      {
+        module: "presets",
+        allowed: new Set(["lib/components/ThemeGallery.svelte", "lib/components/ThemeTile.svelte"]),
+      },
+      {
+        module: "backdrops",
+        allowed: new Set([
+          "lib/components/ThemeGallery.svelte",
+          "lib/components/WallpaperSettings.svelte",
+          "lib/ui/appearance/wallpaperMotion.ts",
+        ]),
+      },
+      {
+        module: "wallpaperStore",
+        allowed: new Set(["lib/components/ThemeGallery.svelte", "lib/components/WallpaperSettings.svelte"]),
+      },
+      {
+        module: "wallpaperMotion",
+        allowed: new Set(["lib/components/WallpaperSettings.svelte"]),
+      },
+    ];
+
+    for (const { module: mod, allowed } of rules) {
+      const staticImport = new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*?from\\s+["'][^"']*/${mod}["']`, "m");
+      const offenders = files
+        .map((file) => file.path.slice(src.length + 1).replace(/\\/g, "/"))
+        .filter((path, index) => staticImport.test(files[index].text) && !allowed.has(path));
+      expect(offenders, `unexpected static importer(s) of ${mod}`).toEqual([]);
+    }
+  });
 });
