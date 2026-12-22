@@ -4,7 +4,8 @@
 //! Offline workspace archive export, import, and host-path rebinding.
 //!
 //! Enables migrating Waylode VM state (`workbench.sqlite`, `ledger.sqlite`,
-//! `terminal-sessions.v1.jsonl`, `stack_lease.json` + its base snapshot,
+//! `terminal-sessions.v1.sqlite` / legacy `terminal-sessions.v1.jsonl`,
+//! `stack_lease.json` + its base snapshot,
 //! and `devmap.sqlite`) across VM rebuilds or
 //! root-path moves completely offline with zero network calls and zero Labs
 //! entitlement checks.
@@ -122,6 +123,7 @@ pub struct RebindReport {
 pub enum StoreKind {
     WorkbenchSqlite,
     LedgerSqlite,
+    TerminalSessionsSqlite,
     TerminalSessionsJsonl,
     StackLeaseJson,
     StackBaseSqlite,
@@ -276,14 +278,36 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
         included_stores.push("ledger.sqlite".to_string());
     }
 
-    // 3. terminal-sessions.v1.jsonl
-    let term_src = opts
+    // 3. terminal-sessions.v1.sqlite (or legacy terminal-sessions.v1.jsonl)
+    let term_db_src = opts
+        .config_dir
+        .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+    let term_jsonl_src = opts
         .config_dir
         .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
-    if term_src.is_file() {
-        let staged = staging.path().join("terminal-sessions.v1.jsonl");
-        fs::copy(&term_src, &staged)
-            .map_err(|e| format!("cannot copy {}: {e}", term_src.display()))?;
+    if term_db_src.is_file() {
+        let staged = staging
+            .path()
+            .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+        snapshot_sqlite(&term_db_src, &staged)?;
+        verify_sqlite_integrity(&staged)?;
+        crate::terminal::session_ledger::validate_sqlite_session_ledger(&staged)?;
+        manifest.schema_versions.terminal_sessions = Some(EXPECTED_TERMINAL_LEDGER_VERSION);
+        let (size_bytes, sha256) = hash_file(&staged)?;
+        manifest.entries.push(ManifestEntry {
+            archive_path: "profile/terminal-sessions.v1.sqlite".to_string(),
+            kind: StoreKind::TerminalSessionsSqlite,
+            size_bytes,
+            sha256,
+        });
+        staged_files.push(("profile/terminal-sessions.v1.sqlite".to_string(), staged));
+        included_stores.push(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE.to_string());
+    } else if term_jsonl_src.is_file() {
+        let staged = staging
+            .path()
+            .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
+        fs::copy(&term_jsonl_src, &staged)
+            .map_err(|e| format!("cannot copy {}: {e}", term_jsonl_src.display()))?;
         validate_terminal_sessions_jsonl(&staged)?;
         manifest.schema_versions.terminal_sessions = Some(EXPECTED_TERMINAL_LEDGER_VERSION);
         let (size_bytes, sha256) = hash_file(&staged)?;
@@ -294,7 +318,7 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
             sha256,
         });
         staged_files.push(("profile/terminal-sessions.v1.jsonl".to_string(), staged));
-        included_stores.push("terminal-sessions.v1.jsonl".to_string());
+        included_stores.push(crate::terminal::session_ledger::SESSION_LEDGER_FILE.to_string());
     }
 
     // 4. stack_lease.json + its base (base.sqlite, the CSR sidecar when the lease
@@ -578,6 +602,16 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
                 install_plan.push((staged_path.clone(), dst, None, true));
                 restored_stores.push("ledger.sqlite".to_string());
             }
+            StoreKind::TerminalSessionsSqlite => {
+                verify_sqlite_integrity(staged_path)?;
+                crate::terminal::session_ledger::validate_sqlite_session_ledger(staged_path)?;
+                let dst = opts
+                    .config_dir
+                    .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+                install_plan.push((staged_path.clone(), dst, Some(0o600), true));
+                restored_stores
+                    .push(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE.to_string());
+            }
             StoreKind::TerminalSessionsJsonl => {
                 validate_terminal_sessions_jsonl(staged_path)?;
                 let dst = opts
@@ -748,14 +782,30 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
         staged_swaps.push((staged, ledger_live, None, true));
     }
 
-    // 3. terminal-sessions.v1.jsonl
+    // 3. terminal-sessions.v1.sqlite (and legacy terminal-sessions.v1.jsonl if present)
+    let term_db_live = opts
+        .config_dir
+        .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+    if term_db_live.exists() {
+        let staged = staging
+            .path()
+            .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+        snapshot_sqlite(&term_db_live, &staged)?;
+        verify_sqlite_integrity(&staged)?;
+        crate::terminal::session_ledger::validate_sqlite_session_ledger(&staged)?;
+        let updated =
+            crate::terminal::session_ledger::rebind_sqlite_prefixes(&staged, &old_root, &new_root)?;
+        verify_sqlite_integrity(&staged)?;
+        report.terminal_rows_updated += updated;
+        staged_swaps.push((staged, term_db_live, Some(0o600), true));
+    }
     let term_live = opts
         .config_dir
         .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
     if term_live.exists() {
         let staged = staging.path().join("terminal-sessions.v1.jsonl");
         let updated = rebind_terminal_sessions_staged(&term_live, &staged, &old_root, &new_root)?;
-        report.terminal_rows_updated = updated;
+        report.terminal_rows_updated += updated;
         staged_swaps.push((staged, term_live, Some(0o600), false));
     }
 
