@@ -5406,35 +5406,41 @@ impl LandQueueRegistry {
     }
 }
 
+/// [`resolve_request_session`] reading the note through the batch's
+/// in-process reader when it can answer, and through git when it cannot.
 fn resolve_request_session_in_quarantine(
     repo: &Path,
     quarantine: &QuarantineSession,
     req: &LandRequest,
 ) -> Option<CommitSessionContext> {
-    if let Some(ref ctx) = req.session {
-        if !ctx.session_id.trim().is_empty() {
-            return Some(ctx.clone());
-        }
+    if let Some(ctx) = explicit_request_session(req) {
+        return Some(ctx);
     }
-    let note = match quarantine.read_session_note(&req.source_oid) {
-        Some(opt) => opt,
-        None => {
-            let repo_str = repo.to_string_lossy();
-            read_session_note(&repo_str, &req.source_oid).ok().flatten()
-        }
-    };
-    note.and_then(|note| {
-        let sid = note.session_id.trim();
-        if sid.is_empty() {
-            None
-        } else {
-            Some(CommitSessionContext {
-                session_id: sid.to_string(),
-                actor_kind: note.actor_kind,
-                transcript_path: note.transcript_path,
-                summary: note.summary,
-            })
-        }
+    match quarantine.read_session_note(&req.source_oid) {
+        Some(note) => note.and_then(session_context_from_note),
+        None => resolve_request_session(repo, req),
+    }
+}
+
+/// `req.session` when it names a session.
+fn explicit_request_session(req: &LandRequest) -> Option<CommitSessionContext> {
+    req.session
+        .as_ref()
+        .filter(|ctx| !ctx.session_id.trim().is_empty())
+        .cloned()
+}
+
+/// The commit provenance a `SessionEpisodeNote` records, if it names a session.
+fn session_context_from_note(note: SessionEpisodeNote) -> Option<CommitSessionContext> {
+    let sid = note.session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    Some(CommitSessionContext {
+        session_id: sid.to_string(),
+        actor_kind: note.actor_kind,
+        transcript_path: note.transcript_path,
+        summary: note.summary,
     })
 }
 
@@ -5519,30 +5525,15 @@ fn resolve_proposal_session(
 /// recorded `SessionEpisodeNote` on `req.source_oid` so commits authored via
 /// `waylode_worktree_commit` retain deterministic attribution across merge and
 /// squash landings (never copying `VerificationNote` per owner decision 10).
-#[allow(dead_code)]
 fn resolve_request_session(repo: &Path, req: &LandRequest) -> Option<CommitSessionContext> {
-    if let Some(ref ctx) = req.session {
-        if !ctx.session_id.trim().is_empty() {
-            return Some(ctx.clone());
-        }
+    if let Some(ctx) = explicit_request_session(req) {
+        return Some(ctx);
     }
     let repo_str = repo.to_string_lossy();
     read_session_note(&repo_str, &req.source_oid)
         .ok()
         .flatten()
-        .and_then(|note| {
-            let sid = note.session_id.trim();
-            if sid.is_empty() {
-                None
-            } else {
-                Some(CommitSessionContext {
-                    session_id: sid.to_string(),
-                    actor_kind: note.actor_kind,
-                    transcript_path: note.transcript_path,
-                    summary: note.summary,
-                })
-            }
-        })
+        .and_then(session_context_from_note)
 }
 
 struct AttemptState {
@@ -6910,7 +6901,17 @@ struct QuarantineGix {
     can_write_commits: bool,
     ident: Option<ResolvedCommitIdent>,
     provenance_trailers: bool,
-    session_notes_tree: Option<gix::ObjectId>,
+    session_notes: SessionNotes,
+}
+
+/// What the in-process reader knows about the session notes ref: absent (so
+/// no commit has a note), its tree, or present but unreadable here, in which
+/// case every note read is left to git.
+#[derive(Clone, Copy, Debug)]
+enum SessionNotes {
+    Absent,
+    Tree(gix::ObjectId),
+    Unreadable,
 }
 
 impl QuarantineGix {
@@ -6959,12 +6960,15 @@ impl QuarantineGix {
         let provenance_trailers = snapshot
             .boolean("waylode.provenanceTrailers")
             .unwrap_or(false);
-        let session_notes_tree = repo
-            .try_find_reference(SESSION_NOTES_REF)
-            .ok()
-            .flatten()
-            .and_then(|mut r| r.peel_to_commit().ok())
-            .and_then(|c| c.tree_id().ok().map(|id| id.detach()));
+        let session_notes = match repo.try_find_reference(SESSION_NOTES_REF) {
+            Ok(None) => SessionNotes::Absent,
+            Ok(Some(mut reference)) => reference
+                .peel_to_commit()
+                .ok()
+                .and_then(|commit| commit.tree_id().ok().map(|id| id.detach()))
+                .map_or(SessionNotes::Unreadable, SessionNotes::Tree),
+            Err(_) => SessionNotes::Unreadable,
+        };
 
         Ok(Some(Self {
             repo,
@@ -6974,7 +6978,7 @@ impl QuarantineGix {
             can_write_commits,
             ident,
             provenance_trailers,
-            session_notes_tree,
+            session_notes,
         }))
     }
 
@@ -6987,7 +6991,7 @@ impl QuarantineGix {
         }
         use gix::objs::Find;
         let mut buf = Vec::new();
-        if let Ok(Some(data)) = self.quarantine_odb.try_find(&oid, &mut buf) {
+        if let Some(data) = self.quarantine_odb.try_find(&oid, &mut buf).ok()? {
             if data.kind == gix::object::Kind::Commit {
                 let commit =
                     gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
@@ -6999,7 +7003,7 @@ impl QuarantineGix {
             }
             return None;
         }
-        if let Ok(Some(obj)) = self.repo.try_find_object(oid) {
+        if let Some(obj) = self.repo.try_find_object(oid).ok()? {
             if obj.kind == gix::object::Kind::Commit {
                 let commit = obj.try_into_commit().ok()?;
                 let tree = commit.tree_id().ok()?.detach();
@@ -7024,7 +7028,7 @@ impl QuarantineGix {
         }
         use gix::objs::Find;
         let mut buf = Vec::new();
-        if let Ok(Some(data)) = self.quarantine_odb.try_find(&oid, &mut buf) {
+        if let Some(data) = self.quarantine_odb.try_find(&oid, &mut buf).ok()? {
             return match data.kind {
                 gix::object::Kind::Commit => {
                     if let Ok(commit) =
@@ -7133,6 +7137,18 @@ impl QuarantineGix {
             },
             None => None,
         };
+        // `git commit-tree` refuses a NUL in the message, a tree that is not a
+        // tree and a parent that is not a commit; leave each of those, and any
+        // object this reader cannot find, to git so it answers as it always has.
+        if message.contains('\0') || self.object_kind(tree_oid) != Some(gix::object::Kind::Tree) {
+            return Ok(None);
+        }
+        if std::iter::once(p1_oid)
+            .chain(p2_oid)
+            .any(|parent| self.load_commit_meta(parent).is_none())
+        {
+            return Ok(None);
+        }
         let now = gix::date::Time::now_local_or_utc();
         let Some(author_time) = resolve_env_git_time("GIT_AUTHOR_DATE", now) else {
             return Ok(None);
@@ -7142,9 +7158,9 @@ impl QuarantineGix {
         };
 
         let mut body = Vec::with_capacity(256 + message.len());
-        let _ = writeln!(body, "tree {tree}");
-        let _ = writeln!(body, "parent {first_parent}");
-        if let Some(second) = second_parent {
+        let _ = writeln!(body, "tree {tree_oid}");
+        let _ = writeln!(body, "parent {p1_oid}");
+        if let Some(second) = p2_oid {
             let _ = writeln!(body, "parent {second}");
         }
         let _ = writeln!(
@@ -7199,9 +7215,25 @@ impl QuarantineGix {
         Ok(Some(oid_hex))
     }
 
+    /// The kind of `oid` in the quarantine or the repository; `None` when it
+    /// is in neither or could not be read.
+    fn object_kind(&self, oid: gix::ObjectId) -> Option<gix::object::Kind> {
+        use gix::objs::Find;
+        let mut buf = Vec::new();
+        if let Some(data) = self.quarantine_odb.try_find(&oid, &mut buf).ok()? {
+            return Some(data.kind);
+        }
+        self.repo
+            .try_find_object(oid)
+            .ok()?
+            .map(|object| object.kind)
+    }
+
     fn read_session_note(&self, commit_oid: &str) -> Option<Option<SessionEpisodeNote>> {
-        let Some(tree_oid) = self.session_notes_tree else {
-            return Some(None);
+        let tree_oid = match self.session_notes {
+            SessionNotes::Absent => return Some(None),
+            SessionNotes::Unreadable => return None,
+            SessionNotes::Tree(tree_oid) => tree_oid,
         };
         if commit_oid.len() != 40 {
             return None;
@@ -7235,26 +7267,134 @@ impl QuarantineGix {
     }
 }
 
+/// Process environment names that can make the in-process reader see a
+/// different repository, config, object set or history than the git children
+/// it stands in for: git children have the location, config and shallow names
+/// stripped (`engine::process::env`) while this process might honour them, and
+/// git honours the replace and graft switches this reader does not model.
+/// `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` are judged by what they name,
+/// in [`process_git_env_diverges_from_git_children`].
+const GIX_DIVERGENT_GIT_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_SHALLOW_FILE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_GRAFT_FILE",
+];
+const GIX_DIVERGENT_GIT_ENV_PREFIXES: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
+
+/// Whether this process's environment could make the in-process reader see
+/// other config, objects or history than a git child (which runs with the
+/// injected names stripped) would. Anything it cannot settle counts.
+fn process_git_env_diverges_from_git_children() -> bool {
+    if std::env::vars_os().any(|(name, _)| {
+        let name = name.to_string_lossy().to_ascii_uppercase();
+        GIX_DIVERGENT_GIT_ENV.contains(&name.as_str())
+            || GIX_DIVERGENT_GIT_ENV_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+    }) {
+        return true;
+    }
+    // A git child reads the system config unless `GIT_CONFIG_NOSYSTEM` (which
+    // it keeps) says not to, so a system override matters only without it.
+    let nosystem = std::env::var("GIT_CONFIG_NOSYSTEM").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if std::env::var_os("GIT_CONFIG_SYSTEM").is_some() && !nosystem {
+        return true;
+    }
+    match std::env::var_os("GIT_CONFIG_GLOBAL") {
+        None => false,
+        Some(global) => !global_config_override_matches_git_children(Path::new(&global)),
+    }
+}
+
+/// A git child, with `GIT_CONFIG_GLOBAL` stripped, reads the XDG git config
+/// and `$HOME/.gitconfig`; the in-process reader reads only `global`. They
+/// agree when there is no XDG git config and the two files hold the same
+/// bytes with no include (whose relative paths resolve against the file).
+fn global_config_override_matches_git_children(global: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+    else {
+        return false;
+    };
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| home.join(".config"), PathBuf::from)
+        .join("git")
+        .join("config");
+    match std::fs::symlink_metadata(&xdg) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    let read = |path: &Path| match std::fs::read(path) {
+        Ok(bytes) => Some(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    };
+    match (read(global), read(&home.join(".gitconfig"))) {
+        (Some(ours), Some(theirs)) => {
+            ours == theirs
+                && ours.as_deref().is_none_or(|bytes| {
+                    !bytes
+                        .to_ascii_lowercase()
+                        .windows(b"[include".len())
+                        .any(|w| w == b"[include")
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether the in-process reader could answer differently from git here, so
+/// the whole session goes to git. Anything it cannot read counts as a blocker.
 fn has_quarantine_gix_blockers(repo: &gix::Repository, common_dir: &Path) -> bool {
     if repo.object_hash() != gix::hash::Kind::Sha1 {
         return true;
     }
-    if common_dir.join("shallow").exists() || common_dir.join("info").join("grafts").exists() {
+    if process_git_env_diverges_from_git_children() {
         return true;
     }
-    if std::fs::read_dir(common_dir.join("refs").join("replace"))
-        .is_ok_and(|mut entries| entries.next().is_some())
+    let present_or_unreadable = |path: PathBuf| match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    };
+    if present_or_unreadable(common_dir.join("shallow"))
+        || present_or_unreadable(common_dir.join("info").join("grafts"))
     {
         return true;
     }
-    if let Ok(refs) = repo.references() {
-        if let Ok(mut iter) = refs.prefixed("refs/replace/") {
-            if iter.next().is_some() {
+    match std::fs::read_dir(common_dir.join("refs").join("replace")) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
                 return true;
             }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
     }
-    false
+    let Ok(refs) = repo.references() else {
+        return true;
+    };
+    let Ok(mut replace_refs) = refs.prefixed("refs/replace/") else {
+        return true;
+    };
+    replace_refs.next().is_some()
 }
 
 fn is_clean_git_ident_part(s: &str) -> bool {
@@ -16114,6 +16254,264 @@ qa = "require_full_suite"
             fsck.success,
             "git fsck --strict failed: {}",
             String::from_utf8_lossy(&fsck.stderr)
+        );
+    }
+
+    fn common_dir_of(repo: &Path) -> PathBuf {
+        PathBuf::from(git(
+            repo,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ))
+    }
+
+    /// A ref store that cannot be read may hide replace refs, so the
+    /// in-process reader must step aside for git rather than read it as "no
+    /// replacements".
+    #[test]
+    fn quarantine_gix_blockers_fail_closed_when_refs_cannot_be_read() {
+        let _serial = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        let common = common_dir_of(repo);
+        let gix_repo = gix::open(repo).expect("gix opens the repository");
+        assert!(
+            !has_quarantine_gix_blockers(&gix_repo, &common),
+            "a plain repository must leave the in-process reader on"
+        );
+
+        std::fs::create_dir_all(common.join("packed-refs")).unwrap();
+        let gix_repo = gix::open(repo).expect("gix opens the repository");
+        assert!(
+            has_quarantine_gix_blockers(&gix_repo, &common),
+            "an unreadable packed-refs must count as a blocker"
+        );
+        std::fs::remove_dir_all(common.join("packed-refs")).unwrap();
+
+        std::fs::write(common.join("refs").join("replace"), "not a directory\n").unwrap();
+        let gix_repo = gix::open(repo).expect("gix opens the repository");
+        assert!(
+            has_quarantine_gix_blockers(&gix_repo, &common),
+            "a refs/replace that cannot be listed must count as a blocker"
+        );
+    }
+
+    /// git honours `GIT_REPLACE_REF_BASE` (it is not stripped from git
+    /// children), so replacements under another base change what git reads;
+    /// the in-process reader, which only looks under `refs/replace/`, must not
+    /// answer for it.
+    #[test]
+    fn quarantine_gix_steps_aside_for_a_relocated_replace_ref_base() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let other = make_branch_commit(repo, "rr-other", "rr.txt", "rr\n", &base);
+        git(
+            repo,
+            &["update-ref", &format!("refs/alt-replace/{base}"), &other],
+        );
+        let plain =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(
+            plain.uses_gix_reads(),
+            "without the switch the in-process reader stays on"
+        );
+        drop(plain);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GIT_REPLACE_REF_BASE", "refs/alt-replace/");
+        let session =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(
+            !session.uses_gix_reads(),
+            "replacements under GIT_REPLACE_REF_BASE must send reads to git"
+        );
+    }
+
+    /// git children never see `GIT_CONFIG_*` (they are stripped), so git signs
+    /// here per the repository's `commit.gpgsign`; an override the in-process
+    /// reader might honour must not let it write the commit unsigned.
+    #[test]
+    fn quarantine_gix_leaves_commits_to_git_when_the_process_env_carries_config() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        git(repo, &["config", "commit.gpgsign", "true"]);
+        let plain =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(
+            plain.uses_gix_reads() && !plain.uses_gix_commit_write(),
+            "without an override the reader stays on and the signed repository commits through git"
+        );
+        drop(plain);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GIT_CONFIG_COUNT", "1")
+            .set("GIT_CONFIG_KEY_0", "commit.gpgsign")
+            .set("GIT_CONFIG_VALUE_0", "false");
+        let session =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(
+            !session.uses_gix_commit_write() && !session.uses_gix_reads(),
+            "a process-env config override git never sees must not unlock in-process commit writes"
+        );
+    }
+
+    /// The names this reader treats as divergent because git children never
+    /// see them must be names the child environment actually strips, and the
+    /// two config-file overrides judged by what they name must be stripped
+    /// too; a name dropped from or added to `engine::process::env` shows here.
+    #[test]
+    fn gix_divergent_git_env_names_are_the_ones_git_children_lose() {
+        for name in GIX_DIVERGENT_GIT_ENV {
+            let replace_or_graft = matches!(
+                *name,
+                "GIT_REPLACE_REF_BASE" | "GIT_NO_REPLACE_OBJECTS" | "GIT_GRAFT_FILE"
+            );
+            assert_eq!(
+                crate::engine::process::is_injected_git_env(name),
+                !replace_or_graft,
+                "{name}"
+            );
+        }
+        for prefix in GIX_DIVERGENT_GIT_ENV_PREFIXES {
+            assert!(
+                crate::engine::process::is_injected_git_env(&format!("{prefix}0")),
+                "{prefix}"
+            );
+        }
+        for name in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
+            assert!(crate::engine::process::is_injected_git_env(name), "{name}");
+        }
+        assert!(!crate::engine::process::is_injected_git_env(
+            "GIT_CONFIG_NOSYSTEM"
+        ));
+    }
+
+    /// `GIT_CONFIG_GLOBAL` is stripped from git children, which read
+    /// `$HOME/.gitconfig` instead: an override naming a file with the same
+    /// bytes (as the test harness sets up) leaves the in-process reader on, and
+    /// one naming a different config turns it off.
+    #[test]
+    fn quarantine_gix_follows_git_when_a_global_config_override_differs() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let same = dir.path().join("same-global.gitconfig");
+        std::fs::copy(home.join(".gitconfig"), &same).expect("copy $HOME/.gitconfig");
+        let other = dir.path().join("other-global.gitconfig");
+        std::fs::write(&other, "[commit]\n\tgpgsign = false\n").unwrap();
+        {
+            let _env = crate::test_support::env::bind_env(&serial).set("GIT_CONFIG_GLOBAL", &same);
+            let session =
+                QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+            assert!(
+                session.uses_gix_reads(),
+                "an override with git's own global config bytes changes nothing"
+            );
+        }
+        {
+            let _env = crate::test_support::env::bind_env(&serial).set("GIT_CONFIG_GLOBAL", &other);
+            let session =
+                QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+            assert!(
+                !session.uses_gix_reads(),
+                "a global config git children never read must send the session to git"
+            );
+        }
+    }
+
+    /// What `git commit-tree` refuses (a NUL in the message, a tree that is not
+    /// a tree, a parent that is not a commit, a missing object) must not be
+    /// written in-process; hex in either case is accepted and written as git
+    /// writes it; and the commit stays in the quarantine until migration.
+    #[test]
+    fn in_process_commit_tree_refuses_what_git_refuses_and_writes_what_git_writes() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .set("GIT_COMMITTER_DATE", "1700000000 +0000");
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let tree = git(repo, &["rev-parse", "refs/heads/main^{tree}"]);
+        let blob = git(repo, &["rev-parse", "refs/heads/main:shared.txt"]);
+        let missing = "1".repeat(40);
+
+        let mut session =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(session.uses_gix_commit_write());
+
+        let nul = session.commit_tree(&tree, &base, None, "line one\0line two");
+        assert!(nul.is_err(), "a NUL in the message: {nul:?}");
+        let blob_tree = session.commit_tree(&blob, &base, None, "blob as tree");
+        assert!(blob_tree.is_err(), "a blob as the tree: {blob_tree:?}");
+        let tree_parent = session.commit_tree(&tree, &tree, None, "tree as parent");
+        assert!(tree_parent.is_err(), "a tree as a parent: {tree_parent:?}");
+        let missing_tree = session.commit_tree(&missing, &base, None, "missing tree");
+        assert!(missing_tree.is_err(), "a missing tree: {missing_tree:?}");
+        let missing_parent = session.commit_tree(&tree, &base, Some(&missing), "missing parent");
+        assert!(
+            missing_parent.is_err(),
+            "a missing second parent: {missing_parent:?}"
+        );
+
+        let expected = git(repo, &["commit-tree", &tree, "-p", &base, "-m", "upper"]);
+        let written = session
+            .commit_tree(
+                &tree.to_ascii_uppercase(),
+                &base.to_ascii_uppercase(),
+                None,
+                "upper",
+            )
+            .unwrap();
+        assert_eq!(written, expected, "uppercase hex must write git's commit");
+
+        let lower = session
+            .commit_tree(&tree, &base, None, "quarantined only")
+            .unwrap();
+        let probe = git_captured(repo, &["cat-file", "-e", &lower]).unwrap();
+        assert!(
+            !probe.success,
+            "a quarantined commit must not reach the repository before migration"
+        );
+        session.pack_and_migrate().unwrap();
+        drop(session);
+        let probe = git_captured(repo, &["cat-file", "-e", &lower]).unwrap();
+        assert!(probe.success, "migration installs the commit");
+        let fsck = git_captured(repo, &["fsck", "--strict"]).unwrap();
+        assert!(
+            fsck.success,
+            "git fsck --strict: {}",
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+    }
+
+    /// A notes ref that is present but cannot be read in-process is not "no
+    /// note": the read is left to git.
+    #[test]
+    fn quarantine_session_note_is_unknown_when_the_notes_ref_is_unreadable() {
+        let _serial = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let blob = git(repo, &["rev-parse", "refs/heads/main:shared.txt"]);
+
+        let absent =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(absent.uses_gix_reads());
+        assert!(
+            matches!(absent.read_session_note(&base), Some(None)),
+            "an absent notes ref is a definite 'no note'"
+        );
+        drop(absent);
+
+        git(repo, &["update-ref", SESSION_NOTES_REF, &blob]);
+        let unreadable =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(unreadable.uses_gix_reads());
+        assert!(
+            unreadable.read_session_note(&base).is_none(),
+            "a notes ref gix cannot peel must be read by git, not taken as 'no note'"
         );
     }
 

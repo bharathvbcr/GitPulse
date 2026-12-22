@@ -3292,6 +3292,27 @@ mod tests {
             .to_string()
     }
 
+    /// The in-process "absent" shortcut must still see a proposal ref once
+    /// it is packed, through a pooled handle that read it while it was loose,
+    /// and must see it gone once it is deleted from packed-refs.
+    #[test]
+    fn exact_proposal_ref_is_read_the_same_loose_packed_and_deleted() {
+        let (_dir, repo) = init_test_repo();
+        let oid = commit_file(&repo, "a.txt", "a\n", "a");
+        let ref_name = format!("{PROPOSAL_REF_PREFIX}0123456789abcdef/{oid}");
+        crate::test_support::git_in(&repo, &["update-ref", &ref_name, &oid]);
+
+        let loose = read_exact_proposal_ref(&repo, &ref_name).unwrap();
+        assert_eq!(loose.as_ref().map(|(o, _)| o.as_str()), Some(oid.as_str()));
+
+        crate::test_support::git_in(&repo, &["pack-refs", "--all"]);
+        let packed = read_exact_proposal_ref(&repo, &ref_name).unwrap();
+        assert_eq!(packed, loose, "a packed proposal ref must still be found");
+
+        crate::test_support::git_in(&repo, &["update-ref", "-d", &ref_name]);
+        assert_eq!(read_exact_proposal_ref(&repo, &ref_name).unwrap(), None);
+    }
+
     fn setup_conflict_pair(repo: &Path) -> (String, String, String) {
         let base = commit_file(repo, "shared.txt", "line1\nbase\nline3\n", "base");
         crate::test_support::git_in(repo, &["checkout", "-b", "feat"]);
