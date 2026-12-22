@@ -824,11 +824,19 @@ pub(crate) fn worktree_merge_batch_guarded(
 
                     if remove_worktrees {
                         let mut safe_to_delete_branch = true;
+                        if let Err(moved) = GitWriter::landed_branch_unmoved(
+                            &repo,
+                            &landed.branch,
+                            &landed.source_oid,
+                        ) {
+                            branch_error = Some(moved.into_message());
+                            safe_to_delete_branch = false;
+                        }
                         if let Some(wt_path) = lane
                             .worktree_path
                             .as_deref()
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| safe_to_delete_branch && !s.is_empty())
                         {
                             let clean = crate::engine::worktree::user_changed_paths(wt_path)
                                 .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
@@ -872,12 +880,16 @@ pub(crate) fn worktree_merge_batch_guarded(
                                     match judge(repo_path, &GateArgv::plain_line(&del_refs)) {
                                         Ok(v) => {
                                             fold.record(v);
-                                            match GitWriter::delete_branch(
+                                            match GitWriter::delete_landed_branch(
                                                 repo_path,
                                                 &landed.branch,
                                                 force_del,
+                                                &landed.source_oid,
                                             ) {
-                                                Ok(_) => branch_deleted = true,
+                                                Ok(later) => {
+                                                    branch_deleted = true;
+                                                    branch_error = later;
+                                                }
                                                 Err(err) => {
                                                     branch_error = Some(err.message().to_string());
                                                 }

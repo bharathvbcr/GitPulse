@@ -10391,7 +10391,14 @@ pub(crate) fn merge_worktree_pipeline_verified(
                     )
                     .is_ok()
                 {
-                    let _ = git_text(&anchor, &["branch", del_flag, source_branch]);
+                    if let Ok(Some(later)) = GitWriter::delete_landed_branch(
+                        anchor_str,
+                        source_branch,
+                        squash,
+                        &source_sha,
+                    ) {
+                        kept_reason = Some(later);
+                    }
                 }
             }
             if wt_removed || safe_to_delete_branch {
