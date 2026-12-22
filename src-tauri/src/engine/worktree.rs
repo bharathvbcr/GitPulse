@@ -841,23 +841,22 @@ pub(crate) struct ParsedWorktree {
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
     #[cfg(test)]
-    listing_log::record(repo);
+    worktree_list_reads::record(repo);
     if let Some(entries) = read_worktree_entries_in_process(repo)? {
         return Ok(entries);
     }
     read_worktree_entries_cli(repo)
 }
 
-/// How often each repository's worktree list was read, whichever route
-/// [`read_worktree_entries`] took: the in-process one leaves nothing in the
-/// process spawn log.
+/// Test seam: how many times [`read_worktree_entries`] read each repository's
+/// list. An in-process read starts no child, so the spawn log cannot count it.
 #[cfg(test)]
-mod listing_log {
+pub(crate) mod worktree_list_reads {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::{LazyLock, Mutex, PoisonError};
 
-    static READS: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+    static READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Mutex::default);
 
     fn key(repo: &Path) -> PathBuf {
         crate::engine::process::canonicalize_plain(repo).unwrap_or_else(|_| repo.to_path_buf())
@@ -865,16 +864,12 @@ mod listing_log {
 
     pub(super) fn record(repo: &Path) {
         let mut reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
-        *reads.get_or_insert_default().entry(key(repo)).or_default() += 1;
+        *reads.entry(key(repo)).or_default() += 1;
     }
 
-    pub(super) fn reads_of(repo: &Path) -> usize {
+    pub(crate) fn count(repo: &Path) -> usize {
         let reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
-        reads
-            .as_ref()
-            .and_then(|reads| reads.get(&key(repo)))
-            .copied()
-            .unwrap_or(0)
+        reads.get(&key(repo)).copied().unwrap_or(0)
     }
 }
 
@@ -14889,7 +14884,7 @@ some-future-field whatever
 
     /// Reads of `root`'s worktree list so far, in-process or by `git`.
     fn listings_in(root: &Path) -> usize {
-        listing_log::reads_of(root)
+        worktree_list_reads::count(root)
     }
 
     /// The counter the sharing tests rely on moves by one for either route.
