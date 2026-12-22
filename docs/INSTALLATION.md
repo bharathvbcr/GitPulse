@@ -394,9 +394,9 @@ Updates are manual downloads. **Settings → Updates** provides:
 - **Check now**, which makes one check on demand.
 - A link to the release page when an update is found.
 
-The check reads public tags using `git ls-remote`, at most once a day for the
-periodic path. The channel only filters the tags after they arrive; it is not
-sent anywhere. It does not download or install a binary. A failed check reports
+The check fetches the signed manifest of the update channel from GitHub over
+HTTPS, at most once a day for the periodic path. The address names the channel
+(stable or beta); no token is sent. It does not download or install a binary. A failed check reports
 that it could not check, rather than claiming the app is up to date.
 
 **Upgrading a profile that has opened a newer task store.** The DevCouncil task
