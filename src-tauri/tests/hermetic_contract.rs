@@ -221,6 +221,10 @@ fn integration_tests_resolve_state_under_the_per_process_root() {
 /// or it is listed here with a reason.
 const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
     (
+        "GITHUB_STEP_SUMMARY",
+        "written to, never read from: a sandbox test that could not run says NOT CHECKED in the CI summary, where a passing test's output is not shown; no result depends on it",
+    ),
+    (
         "HOME",
         "rewritten to the per-process root by the constructor",
     ),

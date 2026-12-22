@@ -4012,6 +4012,11 @@ print("PROXIED_ALLOWED_OK")
             "{line}"
         );
         let _ = std::io::stderr().write_all(line.as_bytes());
+        if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(summary) {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
     }
 
     /// The same through real bubblewrap. Where that cannot run it says so instead of passing
