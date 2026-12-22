@@ -2281,6 +2281,8 @@ fn a_scheduled_run_keeps_to_the_limits_a_beta_1_profile_set() {
 
     let mut cleaner = Cleaner::with_earlier(current.clone(), super::earlier_policy_dirs(&current));
     cleaner.activity_override = Some(|_| Ok(()));
+    // This thread holds the environment lock until the worker is done.
+    cleaner.gate_override = Some(|_, _, _| Ok(()));
     let cleaner = Arc::new(cleaner);
     let shown = cleaner.state().unwrap().config;
     assert!(shown.enabled);

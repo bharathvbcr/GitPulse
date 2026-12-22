@@ -18522,12 +18522,16 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         let repo = dir.path().canonicalize().unwrap();
         let expected = compute_default_base(&repo);
         let before = adv_lookups(&repo);
+        // One table, as in production: a thread that starts late finds the
+        // answer kept instead of computing its own.
+        let answers = ref_cache::KeptAnswers::of_this_thread();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
         let handles: Vec<_> = (0..16)
             .map(|_| {
                 let repo = repo.clone();
                 let barrier = std::sync::Arc::clone(&barrier);
                 std::thread::spawn(move || {
+                    answers.share();
                     barrier.wait();
                     // Not `eager_unhurried`: its environment lock would run
                     // the sixteen one after another, and the test is about
@@ -20487,6 +20491,8 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
         #[test]
         fn sixteen_threads_one_lookup_while_a_neighbour_rebinds_home() {
             let _kept = ref_cache::retention();
+            // One table, as in production (see the sixteen threads test).
+            let answers = ref_cache::KeptAnswers::of_this_thread();
             let stop = std::sync::atomic::AtomicBool::new(false);
             let extra = std::thread::scope(|scope| {
                 let binder = scope.spawn(|| rebind_home_until(&stop));
@@ -20504,6 +20510,7 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                             let repo = repo.clone();
                             let barrier = std::sync::Arc::clone(&barrier);
                             std::thread::spawn(move || {
+                                answers.share();
                                 barrier.wait();
                                 ref_cache::eager(|| unbounded(|| default_base(&repo)))
                             })

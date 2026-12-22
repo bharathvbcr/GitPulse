@@ -647,14 +647,14 @@ fn merge_added_imports<'a>(
             last == ours[ours.len() - i] && last == theirs[theirs.len() - i]
         })
         .count();
-    let changed = |side: &[&'a str]| side[prefix..side.len() - suffix].to_vec();
+    let changed = |side: &[&'a str]| side.split_at(side.len() - suffix).0[prefix..].to_vec();
     let (base_changed, ours_changed, theirs_changed) =
         (changed(base), changed(ours), changed(theirs));
     if ours_changed == base_changed || theirs_changed == base_changed {
         return None;
     }
 
-    let (above, below) = (&base[..prefix], &base[base.len() - suffix..]);
+    let (above, below) = (&base[..prefix], base.split_at(base.len() - suffix).1);
     let open_go_block = above
         .iter()
         .rposition(|line| line.trim() == "import (")
@@ -855,7 +855,7 @@ fn parse_exact_json(text: &str) -> Option<OrderedJson> {
 /// The whitespace in front of the first indented line.
 fn json_indent(text: &str) -> &str {
     text.lines()
-        .map(|line| &line[..line.len() - line.trim_start().len()])
+        .filter_map(|line| line.strip_suffix(line.trim_start()))
         .find(|indent| !indent.is_empty())
         .unwrap_or("  ")
 }

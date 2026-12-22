@@ -597,6 +597,31 @@ pub fn new_shared_telemetry() -> SharedSessionTelemetry {
     ))
 }
 
+/// The pipes that attach a sandboxed session's network. Only Linux has them.
+#[cfg(target_os = "linux")]
+type SandboxPipes = crate::isolation::os_sandbox::BwrapSlirpPipes;
+#[cfg(not(target_os = "linux"))]
+type SandboxPipes = std::convert::Infallible;
+
+/// Runs `spawn` with the child's ends of `pipes` inheritable, and closes our
+/// copies whatever came of it. Called under the inheritance lock, so no other
+/// child can take them.
+fn offer<T>(
+    pipes: Option<&mut SandboxPipes>,
+    spawn: impl FnOnce() -> T,
+) -> Result<T, CommandError> {
+    #[cfg(target_os = "linux")]
+    if let Some(pipes) = pipes {
+        let offered = pipes.make_child_ends_inheritable();
+        let spawned = offered.map(|()| spawn()).map_err(CommandError::plain);
+        pipes.close_child_ends();
+        return spawned;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pipes;
+    Ok(spawn())
+}
+
 /// A session's PTY master. `None` once its console was closed because the
 /// shell had exited (Windows: see `close_console_when_the_shell_exits`); a
 /// resize or a size read then answers that the terminal has closed. On Unix it
@@ -6686,25 +6711,16 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // substituted, and the inheritance lock is what keeps a concurrent spawn
     // from stealing this child's pipe ends while `FD_CLOEXEC` is still being
     // set in two non-atomic `fcntl` calls.
+    #[cfg(target_os = "linux")]
+    let ends = slirp_pending.as_mut().map(|(pipes, _)| pipes);
+    #[cfg(not(target_os = "linux"))]
+    let ends = None;
     let spawn_result =
         crate::repository_trust::require_unsubstitutable_dir(&repo).and_then(|_anchored| {
-            crate::procguard::with_inheritance_lock(|| {
-                #[cfg(target_os = "linux")]
-                if let Some((ref pipes, _)) = slirp_pending {
-                    if let Err(err) = pipes.make_child_ends_inheritable() {
-                        return Err(CommandError::plain(err));
-                    }
-                }
-                let res = pair
-                    .slave
-                    .spawn_command(cmd)
-                    .map_err(|error| format!("Failed to spawn process '{shell}': {error}"))
-                    .map_err(CommandError::from);
-                #[cfg(target_os = "linux")]
-                if let Some((ref mut pipes, _)) = slirp_pending {
-                    pipes.close_child_ends();
-                }
-                res
+            use crate::procguard::with_inheritance_lock;
+            let spawned = with_inheritance_lock(|| offer(ends, || pair.slave.spawn_command(cmd)))?;
+            spawned.map_err(|error| {
+                CommandError::from(format!("Failed to spawn process '{shell}': {error}"))
             })
         });
     #[cfg(target_os = "linux")]
