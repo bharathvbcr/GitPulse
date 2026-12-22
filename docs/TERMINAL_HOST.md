@@ -282,20 +282,45 @@ text is known to be incomplete and says so.
 
 **Redacted before it is saved.** The writer passes each session's output through
 a `StreamRedactor` (`terminal/host/transcripts/stream_redact.rs`) on its way to
-the file: the ledger's credential patterns, session capability tokens, and
-private keys, which become `<private key redacted>`. A secret can be cut anywhere
-by the program's writes, so an unfinished line is held in memory until it ends,
-the session closes, a gap marker is due or the host stops. A read of a running
-session includes the held line, redacted, so a prompt is not missing from it. A
-line over 16 KiB is saved in pieces that overlap by 4 KiB; a single secret longer
-than that overlap in such a line can be cut in two and missed. A private key's
-opening line with no closing line within 32 KiB is replaced, and saving resumes
-after it. `total_bytes` counts what the session printed, not what was saved, so
-readers can still line it up with the live stream. A host that is killed loses
-the held line. A mask can land inside an escape sequence, and bytes that are not
-UTF-8 are saved as U+FFFD, so a saved transcript is no longer byte-exact. A
-secret the patterns do not know is saved. Transcripts an older host wrote are not
-rewritten: they stay as printed until they age out.
+the file, with the ledger's credential patterns, dc-redact's token shapes and
+session capability tokens. It lowers how much a saved transcript can give away;
+it does not make one safe to share.
+
+* **It reads what is printed, not the bytes.** The rules see the text without its
+  escape sequences, so a colour before, after or inside a secret does not hide
+  it. Only the secret's own characters are taken out, with `<redacted>` where it
+  began. Every escape sequence stays, and bytes that are not UTF-8 are kept.
+* **A secret ends where the cursor moves.** The text is cut at each line's end,
+  cursor move and erase, and a rule sees one piece at a time, so a mask cannot
+  take the rest of a screen with it. (An erase to the end of the line directly
+  after a colour is not a cut: `grep` prints one inside every match.)
+* **An unfinished piece is held in memory** until it ends, the session closes, a
+  gap marker is due or the host stops, because a program's writes can cut a secret
+  anywhere. A read of a running session includes it, redacted. A host that is
+  killed loses it. A piece over 16 KiB is saved in parts, cut so that nothing the
+  rules match is split; a secret longer than that is taken out to its end.
+* **A private key** is taken out from its first line on, for as long as lines that
+  end in 16 or more characters of base64 follow, up to its last line. Four other
+  lines in a row end it, so a first line printed alone hides nothing after it.
+* **Titles, links and the clipboard.** The text of a title or link sequence is
+  redacted on its own. What a program puts on the clipboard (OSC 52) is taken out
+  whole.
+* **`total_bytes` counts what was printed**, not what was saved, so readers can
+  line it up with the live stream. A saved tail with a mask in it is not the last
+  bytes printed; the app rebuilds a screen from such a tail instead of adding to it.
+
+What it can miss, because it does not know the screen the bytes draw:
+
+* a secret, or a name and its value, drawn in parts with cursor moves between
+  them: some full-screen programs, and a line edited key by key;
+* a secret a program wraps onto another line itself;
+* a secret in another form (base64, a picture), or a private key's lines printed
+  without its first line;
+* a secret with no telling name beside it and no shape the rules know.
+
+It can also take out text that is not secret, such as a word after `token:`.
+Transcripts an older host wrote are not rewritten: they stay as printed until
+they age out. A masking read applies the same rules to them.
 
 **Encrypted at rest.** The host writes every segment encrypted
 (`terminal/host/transcripts/seal.rs`), after redaction: a header (`WLDTLOG1` and
@@ -303,26 +328,46 @@ a random salt), then ChaCha20-Poly1305 frames, each under the segment's own key
 (HKDF-SHA256 of the host's key and the salt), numbered, and bound to the header.
 A frame that was changed, moved, repeated or taken from another segment makes the
 read `unreadable`, with the reason and none of the output. A frame cut off by the
-end of the file is what a crash leaves, so the read stops before it. Whole frames
-cut off the end look like a crash too, and read as a transcript that was not
-closed. The names of the files, their sizes and times, the run id in `.log.meta`
+end of the file is what a crash leaves, so the read stops before it; a frame
+length that was raised looks the same. Where no crash can explain it (the older
+segment, or one with its end marker) the read says in `recording_error` that
+output is missing, and shows the authentic part. Whole frames cut off the newest
+segment read as a transcript that was not closed; cut off the older one, they are
+not noticed. The names of the files, their sizes and times, the run id in `.log.meta`
 and the reason in `.log.err` are not encrypted.
 
-* **Where the key is.** In a build signed by a team, on macOS, in the login
-  keychain (`dev.vbcr.waylode.terminal-transcripts`). Everywhere else in
-  `<host dir>/transcript.key`, `0600`: on Linux, in a host with a directory of
-  its own, when the keychain is locked or does not answer within 3 s, and in
-  **ad-hoc signed builds, which the betas are**. macOS lets only the build that
-  made a keychain item read it, and each ad-hoc build is a new identity, so a key
-  kept there would be lost with every update. A key file beside the transcripts
-  protects a transcript copied, synced or backed up without it. It does not
-  protect against a program running as you, or a backup that has both.
+* **Where the key is.** In a macOS build signed by a team, in the login keychain
+  (`dev.vbcr.waylode.terminal-transcripts`). Release builds are, from 0.2.0-beta.2
+  on. Everywhere else it is in `<host dir>/transcript.key`, `0600`: on Linux, in a
+  host with a directory of its own, when the keychain is locked or does not answer
+  within 3 s, and in **ad-hoc signed builds, which local and development builds
+  are**. macOS lets only the build that made a keychain item read it, and each
+  ad-hoc build is a new identity, so a key kept there would be lost with every
+  rebuild. A key file beside the transcripts protects a transcript copied, synced
+  or backed up without it. It does not protect against a program running as you, or
+  a backup that has both.
+* **Moving between an ad-hoc build and a signed one.** On the same host directory:
+
+  | build | writes under | reads what was written under |
+  |---|---|---|
+  | ad-hoc | the key file | the key file only |
+  | signed | the keychain's key | both |
+
+  So going to a signed build loses nothing. Going back to an ad-hoc one, **output
+  a signed build saved cannot be read there**: the read says that the keychain was
+  not used and why. It is kept, and reads again in a signed build of the same team,
+  unless it has aged out by then.
+* **A locked or slow keychain.** The host starts with the key file, and output
+  never waits. It asks the keychain again, on a thread of its own and at most every
+  10 s, when a new segment starts or a read finds output it has no key for (that
+  read waits up to 2 s for the answer). Once it answers, the host reads under both
+  keys and writes new segments under the keychain's.
 * **It is never replaced.** A stored key that cannot be read is reported and left
-  alone. When the keychain cannot be used, the key file is, and a later host with
-  the keychain reads what was written under either. Deleting `transcript.key`
-  makes what was written under it unreadable for good.
+  alone. Deleting `transcript.key` makes what was written under it unreadable for
+  good.
 * **The key never holds anything up.** The writer's thread loads it, with keychain
-  prompts turned off for the host's process.
+  prompts turned off for the host's process. A read copies the file between two of
+  the writer's steps, and looks for a key and decrypts afterwards.
 * **No key, no transcript.** If no key can be read or made, the session runs, its
   output is not saved, and a read is `unreadable` with the reason. Nothing is
   written in the clear instead. The host tries again for the next session.
@@ -335,11 +380,72 @@ and the reason in `.log.err` are not encrypted.
   to an older build, output saved by a newer one cannot be read there. It reads
   again after updating, if it has not aged out and its key is still there. What
   the older build records is in the clear and not redacted.
+* **An older host that is still running.** After an update, a host with sessions
+  keeps running until they end, and a host from before 0.2.0-beta.2 goes on
+  saving what they print in the clear. The notice about it says so. Ending those
+  sessions replaces it. Hosts are told apart by version alone: one built as
+  0.2.0-beta.2 before this change is not noticed. It is replaced once it has had
+  no app and no session for 30 s.
 * **No other copy.** The app gets decrypted output only through the host's socket
   and keeps it in memory. The provenance search index
   (`.devcouncil/transcript_fts.sqlite`) does not read these files; it holds
   redacted text from the agents' own transcripts, the ledger and checkpoints, in
   the clear.
+
+**Checking a signed build by hand.** Unit tests never use the keychain, so a
+signed draft needs this once. Use a test account, or a Mac with no Waylode
+transcripts to lose, and the installed app, not one run from the disk image.
+`$H` is `~/Library/Application Support/Waylode/pty-host`. The app has no view of a
+finished terminal's saved output, so read it through the host, with Waylode open.
+The session's id is the name of its `.log` file:
+
+```sh
+export H="$HOME/Library/Application Support/Waylode/pty-host"
+saved() { python3 -c '
+import base64, json, os, socket, struct, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(os.environ["H"] + "/ptyd-v6.sock")
+f = s.makefile("rb")
+def call(n, **request):
+    header = json.dumps({"id": n, **request}).encode()
+    s.sendall(struct.pack(">I", len(header)) + header + struct.pack(">I", 0))
+    while True:
+        reply = json.loads(f.read(struct.unpack(">I", f.read(4))[0]))
+        f.read(struct.unpack(">I", f.read(4))[0])
+        if reply.get("id") == n:
+            return reply.get("ok") or reply
+call(1, op="hello", protocol=6, build="manual check")
+got = call(2, op="transcript", session=sys.argv[1], max_bytes=65536)
+print(base64.b64decode(got.pop("data_b64", "")).decode(errors="replace"), got)
+' "$1"; }
+```
+
+1. *Signed.* `codesign -dvv /Applications/Waylode.app/Contents/MacOS/waylode-ptyd`
+   shows the team's `TeamIdentifier`.
+2. *Made without a prompt.* Quit Waylode and wait 40 s (`pgrep -fl waylode-ptyd`
+   prints nothing). Open it, open a terminal and run `echo before-restart`. No
+   keychain dialog appears.
+   `security find-generic-password -s dev.vbcr.waylode.terminal-transcripts`
+   finds the item (do not add `-g` or `-w`, which ask to read it).
+   `$H/transcript.key` does not exist, unless an ad-hoc build ran here before.
+   `ls -t "$H"/transcripts | head -1` names the new session's file, and
+   `head -c 8` of it prints `WLDTLOG1`.
+3. *Readable after a restart.* Close that terminal, quit, wait 40 s, open the app
+   and one terminal, which starts the host, and run `saved <id>` in another
+   program: `before-restart` is there, `state` is `found`, and nothing prompted.
+4. *Locked.* Quit and wait 40 s. Run `security lock-keychain`, open the app and run
+   `echo while-locked` in a new terminal. No dialog appears from `waylode-ptyd`
+   (another program may ask for the keychain: cancel it), and
+   `$H/transcript.key` now exists. `saved <id of step 2>` answers `unreadable`
+   and says that the keychain was not used. Run `security unlock-keychain`, wait
+   10 s and run it again: it reads, and so does the new session.
+5. *Another build of the same team.* Quit and wait 40 s. Replace the app with
+   another release-signed build, open it and a terminal, and run `saved` for the
+   sessions of steps 2 and 4: both read, with no prompt.
+6. *An update with a session running.* Leave `sleep 600` running, replace the app
+   and open it. The notice names the older host, and the session goes on. End it,
+   quit, wait 40 s and open the app: earlier output still reads. (The notice needs
+   an older version than the new app's.)
 
 **Bounds** (`Limits`):
 
@@ -451,7 +557,7 @@ with the key, so a transcript is still private.
   checks, so a link planted in place of a transcript is reported, never followed.
 * The only way to it through Waylode is the host socket, which refuses any peer
   that is not the host's own user. It is never sent anywhere.
-* `redact: true` runs the tail through `ledger::redact::text` in the host, before
+* `redact: true` runs the tail through the same redactor in the host, before
   the bytes leave it, and is what any surface beyond the local user (an export, a
   ledger entry, a shared report) must use. A masking read looks 64 KiB further
   back than the window it returns, masks, then clips to the window, so a name

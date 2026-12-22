@@ -470,7 +470,7 @@ mod macos {
     mod tests {
         use super::*;
 
-        /// Test binaries are ad-hoc signed, as the betas are. Decided from the
+        /// Test binaries are ad-hoc signed, as local builds are. Decided from the
         /// signature alone: no keychain is asked.
         #[test]
         fn a_build_with_no_signing_team_is_refused_a_keychain_it_would_lose() {
