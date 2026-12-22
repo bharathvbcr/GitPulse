@@ -339,13 +339,17 @@ fn a_branch_that_may_not_be_rewritten_is_untouched() {
     for (what, expected, why, arrange) in cases {
         let repo = Repo::new();
         repo.child("feat/child", "feat/parent");
+        // The merge is part of what the grandchild is cut from. Everything else
+        // happens to a stack that has already been read.
+        let merged = what == "merge commit";
+        if merged {
+            arrange(&repo);
+        }
         repo.child("feat/grandchild", "feat/child");
         let stack = repo.stack();
-        arrange(&repo);
-        let stack = match what {
-            "merge commit" => repo.stack(),
-            _ => stack,
-        };
+        if !merged {
+            arrange(&repo);
+        }
         // The target moves without a checkout, so any branch can be checked out.
         repo.git(&["update-ref", "refs/heads/main", "feat/parent"]);
         let before = (what != "moved").then(|| (repo.tip("feat/child"), repo.files("feat/child")));
