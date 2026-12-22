@@ -140,6 +140,7 @@ impl StreamRedactor {
 
     /// What is held, as it would be saved if the output ended here. The
     /// redactor itself is left as it is.
+    #[cfg(test)]
     pub(super) fn held(&self) -> Vec<u8> {
         self.clone().finish()
     }

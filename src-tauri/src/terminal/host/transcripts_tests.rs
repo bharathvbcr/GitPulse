@@ -892,9 +892,9 @@ fn a_rotation_between_the_two_opens_of_a_read_does_not_drop_a_segment_from_the_m
     tap.chunk(&lines(0, 80));
     assert!(store.flush(Duration::from_secs(5)));
     let mut rotated_once = false;
-    let read = store
+    let files = store
         .inner
-        .read_tail_between("term-1-1", 4096, &mut || {
+        .read_files("term-1-1", &mut || {
             if !rotated_once {
                 rotated_once = true;
                 // What the writer does with the next full segment, while the
@@ -903,8 +903,8 @@ fn a_rotation_between_the_two_opens_of_a_read_does_not_drop_a_segment_from_the_m
                 assert!(store.flush(Duration::from_secs(5)));
             }
         })
-        .unwrap()
         .unwrap();
+    let read = store.inner.tail_of(files, 4096).unwrap().unwrap();
     assert!(rotated_once);
     let text = String::from_utf8(read.bytes).unwrap();
     let numbers: Vec<usize> = text
@@ -1243,14 +1243,20 @@ const SECRET: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyzA";
 /// Everything the transcript directory holds, decrypted: what someone with the
 /// key could read out of it.
 fn saved(dir: &TempDir) -> String {
-    let keys = Arc::new(seal::host_keys(dir.path()).unwrap());
     names(&files(dir))
         .iter()
         .map(|name| {
-            let segment = Segment::open(&files(dir).join(name), &|| Ok(keys.clone()));
-            String::from_utf8_lossy(&segment.unwrap().unwrap().text).into_owned()
+            let text = saved_in(dir, &files(dir).join(name));
+            String::from_utf8_lossy(&text).into_owned()
         })
         .collect()
+}
+
+/// What one sealed file holds, decrypted.
+fn saved_in(dir: &TempDir, path: &Path) -> Vec<u8> {
+    let keys = seal::host_keys(dir.path(), Duration::from_secs(5)).unwrap();
+    let raw = std::fs::read(path).unwrap();
+    seal::open_segment(&raw, &keys).unwrap().output
 }
 
 #[test]
@@ -1382,11 +1388,8 @@ fn a_plain_segment_followed_by_a_sealed_one_reads_in_order() {
     record(&store, "term-1-1", &printed, 4096);
     assert!(store.flush(Duration::from_secs(5)));
     let older = files(&dir).join("term-1-1.log.1");
-    let keys = Arc::new(seal::host_keys(dir.path()).unwrap());
-    let opened = Segment::open(&older, &|| Ok(keys.clone()))
-        .unwrap()
-        .unwrap();
-    std::fs::write(&older, &opened.text).unwrap();
+    let text = saved_in(&dir, &older);
+    std::fs::write(&older, text).unwrap();
     let (got, read) = tail(store.read("term-1-1", 4096, false, None));
     assert_eq!(got, printed);
     assert!(!read.truncated);
@@ -1407,6 +1410,173 @@ fn a_tampered_transcript_is_unreadable_and_gives_none_of_its_output() {
     assert!(reason.contains("not authentic"), "{reason}");
 }
 
+/// A length raised past the end of the file hides every frame from there on,
+/// which is also what a crash looks like. Where no crash can have been, a read
+/// says that something is missing, and still shows what is authentic.
+#[test]
+fn a_finished_segment_that_stops_early_is_reported() {
+    let raise = |path: &Path, frame: usize| {
+        let mut raw = std::fs::read(path).unwrap();
+        let mut at = 24;
+        for _ in 0..frame {
+            let length = u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+            at += 4 + length as usize;
+        }
+        raw[at + 1] |= 0x80;
+        std::fs::write(path, raw).unwrap();
+    };
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    // The older of two segments, in a finished session and a running one.
+    let live = store.arm("term-1-2", None).unwrap();
+    for line in lines(0, 60).chunks(12) {
+        live.chunk(line);
+        assert!(store.flush(Duration::from_secs(5)));
+    }
+    let tap = store.arm("term-1-1", None).unwrap();
+    for line in lines(0, 60).chunks(12) {
+        tap.chunk(line);
+        assert!(store.flush(Duration::from_secs(5)));
+    }
+    drop(tap);
+    assert!(store.flush(Duration::from_secs(5)));
+    for session in ["term-1-1", "term-1-2"] {
+        let (whole, read) = tail(store.read(session, 4096, false, None));
+        assert_eq!(read.recording_error, None, "{session}");
+        raise(&files(&dir).join(format!("{session}.log.1")), 2);
+        let (got, read) = tail(store.read(session, 4096, false, None));
+        let why = read.recording_error.expect(session);
+        assert!(why.contains("missing from the middle"), "{why}");
+        assert!(!got.is_empty() && got.len() < whole.len(), "{session}");
+        assert!(got.ends_with(b"line 00059\r\n"), "{session}");
+    }
+    // The newest one, the end marker gone with the rest.
+    let tap = store.arm("term-1-3", None).unwrap();
+    for line in [b"one\r\n", b"two\r\n"] {
+        tap.chunk(line);
+        assert!(store.flush(Duration::from_secs(5)));
+    }
+    drop(tap);
+    assert!(store.flush(Duration::from_secs(5)));
+    raise(&files(&dir).join("term-1-3.log"), 1);
+    let (got, read) = tail(store.read("term-1-3", 4096, false, None));
+    assert_eq!(got, b"one\r\n");
+    assert!(read.recording_error.is_some());
+}
+
+/// The host starts with the keychain locked, and saves under the key file's key.
+/// Once it is unlocked, what earlier hosts saved under the keychain's key reads,
+/// what was saved meanwhile still does, and no output waited for any of it.
+#[test]
+fn a_keychain_that_can_be_used_later_makes_earlier_output_readable() {
+    let dir = private_tempdir();
+    let keychain = Arc::new(crate::secitem::MemGenericPasswords::default());
+    let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let start = || {
+        let (host, keychain, unlocked) =
+            (dir.path().to_owned(), keychain.clone(), unlocked.clone());
+        let keys = KeyRing::retrying(
+            Arc::new(move |within| {
+                let locked = !unlocked.load(std::sync::atomic::Ordering::SeqCst);
+                seal::keys_with(&host, keychain.clone(), locked, within)
+            }),
+            Duration::ZERO,
+        );
+        Transcripts::open_with_keys(files(&dir), small(), keys).unwrap()
+    };
+    record(&start(), "term-1-1", b"under the keychain's\r\n", 64);
+    unlocked.store(false, std::sync::atomic::Ordering::SeqCst);
+    let store = start();
+    record(&store, "term-1-2", b"under the file's\r\n", 64);
+    let reason = unreadable(store.read("term-1-1", 4096, false, None));
+    assert!(reason.contains("locked"), "{reason}");
+    unlocked.store(true, std::sync::atomic::Ordering::SeqCst);
+    for (session, expected) in [
+        ("term-1-1", &b"under the keychain's\r\n"[..]),
+        ("term-1-2", b"under the file's\r\n"),
+    ] {
+        let (got, _) = tail(store.read(session, 4096, false, None));
+        assert_eq!(got, expected, "{session}");
+    }
+    // From here on the keychain's is the one written under.
+    record(&store, "term-1-3", b"after\r\n", 64);
+    assert!(store.flush(Duration::from_secs(5)));
+    std::fs::remove_file(dir.path().join(seal::KEY_FILE)).unwrap();
+    let (got, _) = tail(start().read("term-1-3", 4096, false, None));
+    assert_eq!(got, b"after\r\n");
+}
+
+/// A keychain that never answers is asked again once, not once a session, and
+/// holds up neither the writer nor a read that has its key.
+#[test]
+fn a_keychain_that_never_answers_a_later_try_holds_nothing_up() {
+    let dir = private_tempdir();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (host, counted) = (dir.path().to_owned(), tries.clone());
+    let keychain = Arc::new(crate::secitem::MemGenericPasswords::default());
+    let keys = KeyRing::retrying(
+        Arc::new(move |within| {
+            if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                let _ = lock(&held).recv();
+            }
+            seal::keys_with(&host, keychain.clone(), true, within)
+        }),
+        Duration::ZERO,
+    );
+    let store = Transcripts::open_with_keys(files(&dir), small(), keys).unwrap();
+    for n in 1..6 {
+        let session = format!("term-1-{n}");
+        record(&store, &session, b"printed\r\n", 64);
+        let (got, _) = tail(store.read(&session, 4096, false, None));
+        assert_eq!(got, b"printed\r\n");
+    }
+    assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
+    drop(release);
+}
+
+/// Output that waited together is written together, in order, each session's in
+/// its own file, and counted once.
+#[test]
+fn output_that_waited_is_joined_in_order_and_per_session() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    let (a, b) = (
+        store.arm("term-1-1", None).unwrap(),
+        store.arm("term-1-2", None).unwrap(),
+    );
+    assert!(store.flush(Duration::from_secs(5)));
+    let printed = lines(0, 30);
+    {
+        let _stalled = lock(&store.inner.step);
+        for (n, piece) in printed.chunks(7).enumerate() {
+            a.chunk(piece);
+            if n % 5 == 0 {
+                b.chunk(piece);
+            }
+        }
+    }
+    for (session, expected) in [
+        ("term-1-1", printed.clone()),
+        (
+            "term-1-2",
+            printed.chunks(7).step_by(5).collect::<Vec<_>>().concat(),
+        ),
+    ] {
+        let (got, read) = tail(store.read(session, 4096, false, None));
+        assert_eq!(got, expected, "{session}");
+        assert_eq!(read.total_bytes, expected.len() as u64, "{session}");
+    }
+    let raw = std::fs::read(files(&dir).join("term-1-1.log")).unwrap();
+    assert!(
+        raw.len() < printed.len() + 200,
+        "{} bytes for {} printed",
+        raw.len(),
+        printed.len()
+    );
+}
+
 /// The host is killed part-way through writing a frame.
 #[test]
 fn a_transcript_cut_off_by_a_crash_reads_up_to_its_last_whole_frame() {
@@ -1415,6 +1585,7 @@ fn a_transcript_cut_off_by_a_crash_reads_up_to_its_last_whole_frame() {
         let store = store(&dir, small());
         let tap = store.arm("term-1-1", None).unwrap();
         tap.chunk(b"one\r\n");
+        assert!(store.flush(Duration::from_secs(5)));
         tap.chunk(b"two\r\n");
         store.shutdown();
         drop(tap);
@@ -1464,12 +1635,12 @@ fn without_a_key_nothing_is_saved_and_a_read_says_why() {
         let store = Transcripts::open_with_keys(
             files(&dir),
             small(),
-            Box::new(move || {
+            KeyRing::new(Arc::new(move |within| {
                 if still.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err("the key is out of reach".to_owned());
                 }
-                seal::host_keys(&host)
-            }),
+                seal::host_keys(&host, within)
+            })),
         )
         .unwrap();
         record(&store, "term-1-1", b"must not be saved\r\n", 64);
@@ -1499,10 +1670,10 @@ fn a_slow_key_holds_up_neither_the_host_nor_a_session() {
     let store = Transcripts::open_with_keys(
         files(&dir),
         small(),
-        Box::new(move || {
+        KeyRing::new(Arc::new(move |within| {
             let _ = lock(&held).recv();
-            seal::host_keys(&host)
-        }),
+            seal::host_keys(&host, within)
+        })),
     )
     .unwrap();
     let tap = store.arm("term-1-1", None).unwrap();

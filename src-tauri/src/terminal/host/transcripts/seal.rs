@@ -15,10 +15,10 @@
 //! moved, repeated, dropped from the middle or taken from another segment does
 //! not authenticate, and a reader returns no bytes from it.
 //!
-//! Not detected: whole frames cut off the end of a segment, because a crash
-//! looks the same. The end marker of a closed session is inside the encrypted
-//! stream, so a finished session cut short is reported as one that was not
-//! closed.
+//! Not told from a crash: a segment that stops early, whether whole frames were
+//! cut off its end or the last one's length was raised past it. The reader says
+//! which bytes it could not use, and the end marker of a closed session is inside
+//! the encrypted stream, so a finished segment that stops early is reported.
 //!
 //! What is sealed here has been through the stream redactor: encryption comes
 //! after redaction, never instead of it.
@@ -98,6 +98,8 @@ pub(super) struct Keys {
     also: Option<TranscriptKey>,
     /// A place that has, or may have, a key this host could not read.
     missing: Option<String>,
+    /// That place may give it later: a keychain that was locked, or slow.
+    retry: bool,
 }
 
 fn nonce(index: u64) -> Nonce {
@@ -185,13 +187,40 @@ impl SealedWriter {
     }
 }
 
+/// The output in an encrypted segment.
+#[derive(Debug, PartialEq)]
+pub(super) struct Opened {
+    pub output: Vec<u8>,
+    /// Every byte of the file was used. Otherwise it stops inside a frame.
+    pub whole: bool,
+}
+
+#[derive(Debug)]
+pub(super) enum Refused {
+    /// No key this host has opens the first frame.
+    UnknownKey(String),
+    /// Something in it is not what a host wrote.
+    Changed(String),
+}
+
+impl Refused {
+    pub(super) fn why(self) -> String {
+        match self {
+            Self::UnknownKey(why) | Self::Changed(why) => why,
+        }
+    }
+}
+
 /// The output in an encrypted segment, given its whole file. A frame that does
 /// not authenticate, or a length that cannot be one, is an error. A frame cut off
-/// by the end of the file is not: it is a write in progress or a crash, and is
-/// left out.
-pub(super) fn open_segment(bytes: &[u8], keys: &Keys) -> Result<Vec<u8>, String> {
+/// by the end of the file is not: it is a write in progress, a crash, or a length
+/// that was changed. It is left out, and [`Opened::whole`] says so.
+pub(super) fn open_segment(bytes: &[u8], keys: &Keys) -> Result<Opened, Refused> {
     let Some((header, mut rest)) = bytes.split_at_checked(HEADER_LEN) else {
-        return Ok(Vec::new());
+        return Ok(Opened {
+            output: Vec::new(),
+            whole: false,
+        });
     };
     let salt = &header[MAGIC.len()..];
     let mut candidates = std::iter::once(&keys.write).chain(&keys.also);
@@ -201,9 +230,9 @@ pub(super) fn open_segment(bytes: &[u8], keys: &Keys) -> Result<Vec<u8>, String>
     while let Some((prefix, after)) = rest.split_first_chunk::<4>() {
         let length = u32::from_le_bytes(*prefix) as usize;
         if !(TAG_LEN + 1..=FRAME_PLAIN_MAX + TAG_LEN).contains(&length) {
-            return Err(format!(
+            return Err(Refused::Changed(format!(
                 "the file was changed: frame {index} has an impossible length ({length})"
-            ));
+            )));
         }
         let Some((ciphertext, after)) = after.split_at_checked(length) else {
             break;
@@ -222,7 +251,7 @@ pub(super) fn open_segment(bytes: &[u8], keys: &Keys) -> Result<Vec<u8>, String>
                 let Some(key) = candidates.next() else {
                     break None;
                 };
-                let candidate = key.segment_cipher(salt)?;
+                let candidate = key.segment_cipher(salt).map_err(Refused::Changed)?;
                 if let Some(frame) = open(&candidate) {
                     cipher = Some(candidate);
                     break Some(frame);
@@ -231,18 +260,26 @@ pub(super) fn open_segment(bytes: &[u8], keys: &Keys) -> Result<Vec<u8>, String>
         };
         let Some(frame) = frame else {
             return Err(match (&cipher, &keys.missing) {
-                (Some(_), _) => format!("the file was changed: frame {index} is not authentic"),
-                (None, None) => "it was written with a key this host does not have, or the file was changed".to_owned(),
-                (None, Some(missing)) => format!(
-                    "it was written with a key this host does not have, or the file was changed ({missing})"
+                (Some(_), _) => Refused::Changed(format!(
+                    "the file was changed: frame {index} is not authentic"
+                )),
+                (None, None) => Refused::UnknownKey(
+                    "it was written with a key this host does not have, or the file was changed"
+                        .to_owned(),
                 ),
+                (None, Some(missing)) => Refused::UnknownKey(format!(
+                    "it was written with a key this host does not have, or the file was changed ({missing})"
+                )),
             });
         };
         plain.extend_from_slice(&frame);
         rest = after;
         index += 1;
     }
-    Ok(plain)
+    Ok(Opened {
+        output: plain,
+        whole: rest.is_empty(),
+    })
 }
 
 // -- where the key is kept ----------------------------------------------------
@@ -257,49 +294,156 @@ const KEYCHAIN_SERVICE: &str = "dev.vbcr.waylode.terminal-transcripts";
 const KEYCHAIN_ACCOUNT: &str = "transcript-key";
 /// How long the keychain may take before the key file is used instead.
 const KEYCHAIN_DEADLINE: Duration = Duration::from_secs(3);
+/// The least time between two later tries at a keychain that could not be used.
+const RETRY_EVERY: Duration = Duration::from_secs(10);
 
-pub(super) type KeySource = Box<dyn Fn() -> Result<Keys, String> + Send + Sync>;
+/// Loads the keys, giving a keychain that long to answer.
+pub(super) type KeySource = Arc<dyn Fn(Duration) -> Result<Keys, String> + Send + Sync>;
 type SharedKeychain = Arc<dyn GenericPasswords>;
 
 /// Loads the host's keys, on the writer's thread: neither the host's start nor a
 /// session's output waits for a keychain. A failure is kept, and what it cost is
 /// said, until the writer asks again for the next session.
+///
+/// A keychain that was locked or slow when the host started may not be later.
+/// So keys got without it are used at once and looked for again, on a thread of
+/// their own, when a segment is started or a read needs another key: never more
+/// than one such try at a time, or more often than `every`.
 pub(super) struct KeyRing {
     source: KeySource,
-    state: Mutex<Option<Result<Arc<Keys>, String>>>,
+    shared: Arc<Shared>,
+    every: Duration,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<Ring>,
     loaded: Condvar,
+}
+
+#[derive(Default)]
+struct Ring {
+    keys: Option<Result<Arc<Keys>, String>>,
+    /// When the keychain was last asked, and whether a later try is still out.
+    asked: Option<Instant>,
+    asking: bool,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Ring> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl KeyRing {
     pub(super) fn new(source: KeySource) -> Self {
+        Self::retrying(source, RETRY_EVERY)
+    }
+
+    pub(super) fn retrying(source: KeySource, every: Duration) -> Self {
         Self {
             source,
-            state: Mutex::default(),
-            loaded: Condvar::new(),
+            shared: Arc::default(),
+            every,
         }
     }
 
     /// The keys to write with, loaded now when they have not been. For the
     /// writer alone.
     pub(super) fn load(&self) -> Result<Arc<Keys>, String> {
-        if let Some(Ok(keys)) = &*self.state.lock().unwrap_or_else(PoisonError::into_inner) {
-            return Ok(keys.clone());
+        {
+            let mut ring = self.shared.lock();
+            if let Some(Ok(keys)) = &ring.keys {
+                let keys = keys.clone();
+                self.ask_again(&mut ring, &keys);
+                return Ok(keys);
+            }
         }
-        let keys = (self.source)().map(Arc::new).map_err(|why| {
+        let keys = (self.source)(KEYCHAIN_DEADLINE).map(Arc::new).map_err(|why| {
             format!("saved output is only ever written encrypted, and the host has no key to encrypt it with: {why}")
         });
-        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = Some(keys.clone());
-        self.loaded.notify_all();
+        let mut ring = self.shared.lock();
+        ring.keys = Some(keys.clone());
+        ring.asked = Some(Instant::now());
+        drop(ring);
+        self.shared.loaded.notify_all();
         keys
+    }
+
+    /// Starts a try at the keychain `keys` were got without, when one is due.
+    /// It is given all the time the keychain takes, so one that never answers
+    /// costs one thread, not one for every try.
+    fn ask_again(&self, ring: &mut Ring, keys: &Keys) {
+        let due = ring.asked.is_none_or(|at| at.elapsed() >= self.every);
+        if !keys.retry || ring.asking || !due {
+            return;
+        }
+        ring.asked = Some(Instant::now());
+        let (source, shared) = (self.source.clone(), self.shared.clone());
+        let asking = crate::supervisor::spawn_one_of_many(
+            "terminal-transcript-key-retry",
+            "terminal transcript key retry",
+            move || {
+                // Released however this ends.
+                let _done = Asked(shared.clone());
+                match source(Duration::MAX) {
+                    Ok(keys) if !keys.retry => {
+                        log::info!(target: "terminal_host", "the keychain now has the transcript key");
+                        shared.lock().keys = Some(Ok(Arc::new(keys)));
+                    }
+                    Ok(_) => {}
+                    Err(why) => {
+                        log::info!(target: "terminal_host", "the transcript key could not be looked for again: {why}")
+                    }
+                }
+            },
+        );
+        match asking {
+            Ok(_) => ring.asking = true,
+            Err(error) => {
+                log::warn!(target: "terminal_host", "the keychain could not be asked again: {error}")
+            }
+        }
+    }
+
+    /// Keys got since `had`, which did not open something: the keychain's, when
+    /// it can be used now. Waits at most `within` for it to say.
+    pub(super) fn newer(&self, had: &Arc<Keys>, within: Duration) -> Option<Arc<Keys>> {
+        let deadline = Instant::now() + within;
+        let mut ring = self.shared.lock();
+        let mut asked = false;
+        loop {
+            let now = match &ring.keys {
+                Some(Ok(keys)) => keys.clone(),
+                _ => return None,
+            };
+            if !Arc::ptr_eq(&now, had) {
+                return Some(now);
+            }
+            if !asked {
+                self.ask_again(&mut ring, &now);
+                asked = true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if !ring.asking || left.is_zero() {
+                return None;
+            }
+            ring = self
+                .shared
+                .loaded
+                .wait_timeout(ring, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 
     /// The keys to read with, waiting at most `within` for the writer to have
     /// loaded them.
     pub(super) fn get(&self, within: Duration) -> Result<Arc<Keys>, String> {
         let deadline = Instant::now() + within;
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut ring = self.shared.lock();
         loop {
-            match &*state {
+            match &ring.keys {
                 Some(Ok(keys)) => return Ok(keys.clone()),
                 Some(Err(why)) => return Err(why.clone()),
                 None => {}
@@ -308,21 +452,61 @@ impl KeyRing {
             if left.is_zero() {
                 return Err("the host is still loading its transcript key; try again".to_owned());
             }
-            state = self
+            ring = self
+                .shared
                 .loaded
-                .wait_timeout(state, left)
+                .wait_timeout(ring, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
     }
 }
 
-/// The keys of the host whose directory is `dir`.
-pub(super) fn host_keys(dir: &Path) -> Result<Keys, String> {
-    load_keys(dir, system_keychain(dir), KEYCHAIN_DEADLINE)
+/// Ends a later try at the keychain, whatever became of it.
+struct Asked(Arc<Shared>);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.0.lock().asking = false;
+        self.0.loaded.notify_all();
+    }
 }
 
-/// The user's keychain, or why this host does not use it. Only the user's own
+/// The keys of the host whose directory is `dir`, giving the keychain `within`
+/// to answer.
+pub(super) fn host_keys(dir: &Path, within: Duration) -> Result<Keys, String> {
+    load_keys(dir, system_keychain(dir), within)
+}
+
+/// [`host_keys`] with a keychain a test made, `locked` or not.
+#[cfg(test)]
+pub(super) fn keys_with(
+    dir: &Path,
+    items: Arc<crate::secitem::MemGenericPasswords>,
+    locked: bool,
+    within: Duration,
+) -> Result<Keys, String> {
+    struct Locked;
+    impl GenericPasswords for Locked {
+        fn read(&self, _: &str, _: &str) -> Result<Option<Vec<u8>>, String> {
+            Err("it is locked".to_owned())
+        }
+        fn exists(&self, _: &str, _: &str) -> Result<bool, String> {
+            Err("it is locked".to_owned())
+        }
+        fn add(&self, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
+            Err("it is locked".to_owned())
+        }
+        fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("it is locked".to_owned())
+        }
+    }
+    let keychain: SharedKeychain = if locked { Arc::new(Locked) } else { items };
+    load_keys(dir, Ok(keychain), within)
+}
+
+/// The user's keychain, or why this host does not use it, which does not change
+/// while it runs. Only the user's own
 /// host does: one started on another directory, or under an isolated
 /// configuration (a test, a probe), keeps its key in its directory. So does one
 /// whose build has no signing team: the keychain ties an item to the build that
@@ -362,6 +546,7 @@ fn load_keys(
 ) -> Result<Keys, String> {
     let path = dir.join(KEY_FILE);
     let from_file = read_key_file(&path);
+    let retry = keychain.is_ok();
     match keychain.and_then(|keychain| ask_keychain(keychain, within)) {
         Ok(write) => {
             let (also, missing) = match from_file {
@@ -372,6 +557,7 @@ fn load_keys(
                 write,
                 also,
                 missing,
+                retry: false,
             })
         }
         Err(why) => {
@@ -386,6 +572,7 @@ fn load_keys(
                 write,
                 also: None,
                 missing: Some(format!("the keychain was not used: {why}")),
+                retry,
             })
         }
     }
