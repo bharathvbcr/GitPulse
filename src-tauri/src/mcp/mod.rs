@@ -12485,6 +12485,7 @@ mod tests {
         ),
         ("waylode_provenance", "one provenance record, no list"),
         ("waylode_landed", "one landing record, no list"),
+        ("waylode_pr_review", "one review receipt, no list"),
         ("devmap_status", "one status envelope, no list"),
         ("devmap_preview", "one preview verdict, no list"),
     ];
@@ -12586,6 +12587,14 @@ mod tests {
         (
             "waylode_import_tasks",
             "no briefs to import, so no imported list",
+        ),
+        (
+            "waylode_merge_queue_plan",
+            "no fixture repository has both a DevMap store and the branches to plan, so the plan is degraded and empty",
+        ),
+        (
+            "waylode_pr_execute_plan",
+            "asked without the plan it needs, so it refuses before any merge or close; what an approved plan runs is held by the orchestrate tests",
         ),
         (
             "waylode_list_tasks",
@@ -13127,6 +13136,9 @@ mod tests {
                     "repo_path": wt_repo,
                     "launcher": "shell",
                     "title": "mcp-schema-child",
+                    // The claims this test made above overlap a launch, and
+                    // the launch check refuses that unless the caller says so.
+                    "force": true,
                     "split": true,
                     "caller_session_id": parent_id,
                     "caller_token": parent_token,
@@ -13136,7 +13148,7 @@ mod tests {
             .expect("waylode_terminal_spawn succeeds");
             let child_id = spawned_child["child_session_id"]
                 .as_str()
-                .expect("child_session_id")
+                .unwrap_or_else(|| panic!("no child was started: {spawned_child}"))
                 .to_string();
 
             call_writer(
@@ -13224,6 +13236,7 @@ mod tests {
                     "repo_path": wt_repo,
                     "launcher": "shell",
                     "title": "mcp-schema-pool-child",
+                    "force": true,
                     "split": false,
                     "outlive_parent": true,
                     "pool_id": "mcp-schema-pool",
@@ -13658,6 +13671,121 @@ mod tests {
             &mut validated,
         );
 
+        // The pull request tools ask `gh`, so they get one that answers for a
+        // repository with one pull request and nobody's sign-in.
+        {
+            let gh = tempfile::tempdir().expect("tempdir");
+            let pull_request = json!({
+                "number": 7, "title": "T", "body": "B", "state": "OPEN", "isDraft": false,
+                "url": "https://github.com/acme/r/pull/7", "author": { "login": "ada" },
+                "headRefName": "feat/schema-stack", "baseRefName": "main",
+                "headRefOid": "b".repeat(40), "additions": 3, "deletions": 1, "changedFiles": 2,
+                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": null,
+                "statusCheckRollup": [
+                    { "name": "test", "conclusion": "SUCCESS", "status": "COMPLETED" }
+                ],
+            });
+            let view = gh.path().join("view.json");
+            let list = gh.path().join("list.json");
+            std::fs::write(&view, pull_request.to_string()).expect("view answer");
+            std::fs::write(&list, json!([pull_request]).to_string()).expect("list answer");
+            let quoted = crate::test_support::sh_quote;
+            let bin = gh.path().join("bin");
+            crate::test_support::write_path_stub(
+                &bin,
+                "gh",
+                &format!(
+                    "#!/bin/sh\n\
+                     case \"$1 $2\" in\n\
+                     --version*) echo 'gh version 2.102.0';;\n\
+                     'pr view') cat {};;\n\
+                     'pr list') cat {};;\n\
+                     *) echo https://github.com/acme/r/pull/7;;\n\
+                     esac\n",
+                    quoted(&view),
+                    quoted(&list)
+                ),
+                &format!(
+                    "@echo off\r\n\
+                     if \"%~1\"==\"--version\" (echo gh version 2.102.0& exit /b 0)\r\n\
+                     if \"%~2\"==\"view\" (type \"{}\"& exit /b 0)\r\n\
+                     if \"%~2\"==\"list\" (type \"{}\"& exit /b 0)\r\n\
+                     echo https://github.com/acme/r/pull/7\r\n",
+                    view.display(),
+                    list.display()
+                ),
+            );
+            let serial = crate::test_support::env::env_serial();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("PATH", crate::test_support::prepend_path_dir(&bin));
+            git(&[
+                "-C",
+                &wt_repo,
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/r.git",
+            ]);
+            // The pull request as a sync would have fetched it.
+            git(&[
+                "-C",
+                &wt_repo,
+                "update-ref",
+                "refs/waylode/pr/7/head",
+                "feat/schema-stack",
+            ]);
+            for (name, arguments) in [
+                ("waylode_pr_list", json!({ "repo_path": wt_repo })),
+                (
+                    "waylode_pr_view",
+                    json!({ "repo_path": wt_repo, "number": 7 }),
+                ),
+                (
+                    "waylode_pr_checks",
+                    json!({ "repo_path": wt_repo, "number": 7 }),
+                ),
+                (
+                    "waylode_pr_create",
+                    json!({
+                        "repo_path": wt_repo,
+                        "title": "T",
+                        "base": "release",
+                        "override_preflight": true,
+                        "override_reason": "schema fixture",
+                    }),
+                ),
+                (
+                    "waylode_pr_review",
+                    json!({
+                        "repo_path": wt_repo,
+                        "number": 7,
+                        "verdict": "comment",
+                        "body": "B",
+                    }),
+                ),
+                (
+                    "waylode_pr_merge",
+                    json!({
+                        "repo_path": wt_repo,
+                        "number": 7,
+                        "head_oid": "b".repeat(40),
+                        "override_preflight": true,
+                        "override_reason": "schema fixture",
+                    }),
+                ),
+                (
+                    "waylode_pr_sync",
+                    json!({ "repo_path": wt_repo, "offline": true }),
+                ),
+                ("waylode_pr_list_refs", json!({ "repo_path": wt_repo })),
+                ("waylode_pr_cluster", json!({ "repo_path": wt_repo })),
+                ("waylode_pr_execute_plan", json!({ "repo_path": wt_repo })),
+            ] {
+                call_writer(name, arguments, &mut validated);
+            }
+            git(&["-C", &wt_repo, "remote", "remove", "origin"]);
+        }
+
         // And the readers that depend on those tasks or agent lanes existing.
         for name in ["waylode_list_tasks", "waylode_get_task"] {
             let tool = tools()
@@ -13772,8 +13900,10 @@ mod tests {
                     && (!in_list(PROBED_ON_MACOS_ONLY) || has_array);
                 (probed.contains(name) == listed || !reason_holds).then(|| {
                     format!(
-                        "{name} (probed={}, listed={listed}, schema declares an array={has_array})",
-                        probed.contains(name)
+                        "{name} (probed={}, listed={listed}, schema declares an array={has_array}, validated={}, last error: {:?})",
+                        probed.contains(name),
+                        validated.contains(name),
+                        errors.get(name).and_then(|all| all.last())
                     )
                 })
             })
