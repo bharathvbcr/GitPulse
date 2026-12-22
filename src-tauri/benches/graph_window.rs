@@ -106,6 +106,33 @@ fn history(count: usize) -> Vec<RawCommitNode> {
     commits
 }
 
+/// Synthetic wide history with `concurrent_branches` active side branches
+/// alongside mainline (`concurrent_branches + 1` concurrent lanes) so
+/// `LaneSolver::new(12)` saturates its palette.
+fn wide_history(count: usize, concurrent_branches: usize) -> Vec<RawCommitNode> {
+    assert!(count > concurrent_branches * 3 + 20);
+    let id_for = |row: usize| format!("{:040x}", count - row);
+    let mut commits = Vec::with_capacity(count);
+    let first_main_after_tips = 1 + concurrent_branches * 2;
+    commits.push(node(count, vec![id_for(first_main_after_tips)]));
+    for b in 0..concurrent_branches {
+        let tip_row = 1 + b * 2;
+        let mid_row = tip_row + 1;
+        let fork_row = first_main_after_tips + 2 + b;
+        commits.push(node(count - tip_row, vec![id_for(mid_row)]));
+        commits.push(node(count - mid_row, vec![id_for(fork_row)]));
+    }
+    for row in first_main_after_tips..count {
+        let parents = if row + 1 < count {
+            vec![id_for(row + 1)]
+        } else {
+            Vec::new()
+        };
+        commits.push(node(count - row, parents));
+    }
+    commits
+}
+
 fn assemble_owned(commits: Vec<RawCommitNode>, mode: CoarsenMode) -> CommitGraphPayload {
     let max_commits = commits.len();
     let head_id = commits.first().map(|c| c.id.clone());
@@ -408,6 +435,63 @@ fn main() {
         fallback_tip: None,
     };
     let (next_commits_100k, lane_hints_100k) = &incremented[2];
+
+    // 16-lane 100k-commit saturated-palette fixture with `LaneSolver::new(12)`
+    // (mainline + 15 concurrent active side branches) paired against full
+    // `solve_with_row_hints` and a windowed 100k-commit session slice.
+    let commits_100k_16lane = wide_history(100_000, 15);
+    let base_hint_100k_16lane = MainlineHint {
+        branch_tips: vec![commits_100k_16lane[0].id.clone()],
+        fallback_tip: None,
+    };
+    let (base_rows_100k_16lane, base_frontier_100k_16lane) = LaneSolver::new(12)
+        .solve_with_hints_and_frontier(
+            commits_100k_16lane.clone(),
+            &base_hint_100k_16lane,
+            &HashMap::new(),
+        );
+    let old_mainline_id_100k_16lane = commits_100k_16lane[0].id.as_str();
+    let base_session_100k_16lane = SolvedGraphSession::with_metadata(
+        "gh-bench-100k-16lane-base".to_string(),
+        SessionKey {
+            repo_path: "/bench/repo-100k-16lane".to_string(),
+            view_key: 100_016,
+            graph_token: Some("tok-bench-100k-16lane".to_string()),
+        },
+        base_rows_100k_16lane,
+        SessionMetadata {
+            frontier: Some(base_frontier_100k_16lane),
+            ..SessionMetadata::default()
+        },
+    );
+    assert!(
+        base_session_100k_16lane.max_lane >= 15,
+        "16-lane 100k fixture must saturate 12-color palette (got max_lane={})",
+        base_session_100k_16lane.max_lane
+    );
+    assert!(
+        base_session_100k_16lane.approx_bytes <= MAX_CACHED_GRAPH_BYTES,
+        "16-lane 100k session ({} bytes) exceeds MAX_CACHED_GRAPH_BYTES ({MAX_CACHED_GRAPH_BYTES})",
+        base_session_100k_16lane.approx_bytes
+    );
+    let base_session_100k_16lane_bytes = base_session_100k_16lane.approx_bytes as u64;
+    let single_tip_100k_16lane = node(
+        commits_100k_16lane.len() + 1,
+        vec![commits_100k_16lane[0].id.clone()],
+    );
+    let single_prefix_100k_16lane = vec![single_tip_100k_16lane.clone()];
+    let single_hint_100k_16lane = MainlineHint {
+        branch_tips: vec![single_tip_100k_16lane.id.clone()],
+        fallback_tip: None,
+    };
+    let mut next_commits_100k_16lane = Vec::with_capacity(commits_100k_16lane.len());
+    next_commits_100k_16lane.push(single_tip_100k_16lane);
+    next_commits_100k_16lane.extend(
+        commits_100k_16lane
+            .iter()
+            .take(commits_100k_16lane.len() - 1)
+            .cloned(),
+    );
 
     let bounded_linear_100k = assemble_bounded_linear(commits_100k);
     let bounded_linear_100k_bytes = encode_commit_graph_payload(&bounded_linear_100k);
@@ -894,6 +978,106 @@ fn main() {
             .counter("converged_at", converged_at)
             .counter("session_bytes", approx_bytes)
     }));
+    let session_100k_16lane_ref = &base_session_100k_16lane;
+    let single_prefix_16lane_ref = &single_prefix_100k_16lane;
+    let single_hint_16lane_ref = &single_hint_100k_16lane;
+    let next_commits_16lane_ref = &next_commits_100k_16lane;
+    let row_hints_100k_16lane: Vec<SolvedCommitRow> =
+        session_100k_16lane_ref.iter_rows().cloned().collect();
+    let base_session_100k_16lane_arc = Arc::new(session_100k_16lane_ref.clone());
+    cases.push(Case::new(
+        "ab 100k 16-lane full solve_with_row_hints (palette=12)",
+        move || {
+            let owned = next_commits_16lane_ref.clone();
+            let started = Instant::now();
+            let (rows, _) = LaneSolver::new(12).solve_with_row_hints(
+                owned,
+                single_hint_16lane_ref,
+                &row_hints_100k_16lane,
+            );
+            let elapsed = started.elapsed();
+            std::hint::black_box(&rows);
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", rows.len() as u64)
+                .counter("session_bytes", base_session_100k_16lane_bytes)
+        },
+    ));
+    let base_for_16lane = Arc::clone(&base_session_100k_16lane_arc);
+    let commits_100k_16lane_len = commits_100k_16lane.len();
+    cases.push(Case::new(
+        "ab 100k 16-lane prefix-only single-tip (palette=12)",
+        move || {
+            let prior = Arc::clone(&base_for_16lane);
+            let started = Instant::now();
+            let solved = LaneSolver::new(12)
+                .solve_incremental_prefix_session(
+                    single_prefix_16lane_ref,
+                    &prior,
+                    commits_100k_16lane_len,
+                    single_hint_16lane_ref,
+                    Some(old_mainline_id_100k_16lane),
+                    prior.metadata.frontier.as_ref(),
+                )
+                .expect("16-lane 100k prefix solve must converge under palette saturation");
+            let converged_at = solved.converged_at_old_row as u64;
+            let updated = SolvedGraphSession::apply_incremental_prefix(
+                prior,
+                "gh-bench-100k-16lane-inc".to_string(),
+                session_100k_16lane_ref.key.clone(),
+                solved,
+                SessionMetadata::default(),
+            )
+            .unwrap_or_else(|_| panic!("16-lane apply_incremental_prefix"));
+            let viewport = updated.slice(0, DEFAULT_VIEWPORT_SLICE_ROWS);
+            let elapsed = started.elapsed();
+            let approx_bytes = updated.approx_bytes as u64;
+            std::hint::black_box((&updated, &viewport));
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", updated.len() as u64)
+                .counter("viewport_rows", viewport.rows.len() as u64)
+                .counter("converged_at", converged_at)
+                .counter("session_bytes", approx_bytes)
+        },
+    ));
+    let base_for_windowed_100k = Arc::clone(&base_session_100k_arc);
+    cases.push(Case::new(
+        "ab 100k windowed prefix-only + viewport slice (250 rows)",
+        move || {
+            let prior = Arc::clone(&base_for_windowed_100k);
+            let started = Instant::now();
+            let solved = LaneSolver::new(8)
+                .solve_incremental_prefix_session(
+                    single_prefix_ref,
+                    &prior,
+                    commits_100k.len(),
+                    single_hint_ref,
+                    Some(old_mainline_id_100k),
+                    prior.metadata.frontier.as_ref(),
+                )
+                .expect("windowed 100k prefix solve converges");
+            let converged_at = solved.converged_at_old_row as u64;
+            let updated = SolvedGraphSession::apply_incremental_prefix(
+                prior,
+                "gh-bench-100k-windowed".to_string(),
+                session_100k_ref.key.clone(),
+                solved,
+                SessionMetadata::default(),
+            )
+            .unwrap_or_else(|_| panic!("windowed 100k apply_incremental_prefix"));
+            let viewport = updated.slice(0, DEFAULT_VIEWPORT_SLICE_ROWS);
+            let elapsed = started.elapsed();
+            let approx_bytes = updated.approx_bytes as u64;
+            std::hint::black_box((&updated, &viewport));
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", updated.len() as u64)
+                .counter("viewport_rows", viewport.rows.len() as u64)
+                .counter("converged_at", converged_at)
+                .counter("session_bytes", approx_bytes)
+        },
+    ));
     for null_label in ["ab 100k prefix-only null-a", "ab 100k prefix-only null-b"] {
         cases.push(Case::new(null_label, move || {
             let started = Instant::now();
