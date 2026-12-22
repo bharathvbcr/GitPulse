@@ -472,30 +472,57 @@ fn verdicts(repo: &Path, pairs: &[(&str, &str)], overall: Instant) -> Vec<MergeC
 struct MergeSettings {
     /// Of the settings, and of every attributes file a merge reads.
     digest: String,
-    /// Whether a merge driver is set. Its program may change, so nothing it had a
-    /// say in is remembered.
-    has_driver: bool,
+    /// Whether a merge driver is set, or files are rewritten before they are merged.
+    /// The programs that do it may change, so nothing they may have had a say in is
+    /// remembered.
+    runs_programs: bool,
+    /// Whether each tree met so far has a submodule anywhere below it.
+    submodules: std::cell::RefCell<HashMap<gix::ObjectId, bool>>,
     repo: gix::Repository,
 }
 
 impl MergeSettings {
     /// Whether what git says of a pair it merged whole can be remembered. Not when a
-    /// driver may have run, nor when a side has submodules, whose merge hangs on
+    /// program may have run, nor when a side has submodules, whose merge hangs on
     /// which of their commits have been fetched. The pairs
     /// [`super::merge_matrix`] answers involve neither.
     fn keeps_whole_merge(&self, (a, b): (&str, &str)) -> bool {
-        !self.has_driver && !self.may_have_submodules(a) && !self.may_have_submodules(b)
+        !self.runs_programs && !self.may_have_submodules(a) && !self.may_have_submodules(b)
     }
 
-    /// Whether a commit lists submodules, or cannot be read.
+    /// Whether a commit has a submodule, or cannot be read.
     fn may_have_submodules(&self, commit: &str) -> bool {
-        let find = || {
+        let root = || {
             let id = gix::ObjectId::from_hex(commit.as_bytes()).ok()?;
-            let tree = self.repo.find_commit(id).ok()?.tree().ok()?;
-            let found = tree.find_entry(".gitmodules").is_some();
-            Some(found)
+            let commit = self.repo.find_commit(id).ok()?;
+            Some(commit.tree_id().ok()?.detach())
         };
-        find().unwrap_or(true)
+        root().is_none_or(|root| self.tree_may_have_submodules(root, 0))
+    }
+
+    fn tree_may_have_submodules(&self, id: gix::ObjectId, depth: usize) -> bool {
+        const MAX_DEPTH: usize = 512;
+        if let Some(known) = self.submodules.borrow().get(&id) {
+            return *known;
+        }
+        let look = || {
+            let tree = self.repo.find_tree(id).ok()?;
+            let mut below = Vec::new();
+            for entry in tree.iter() {
+                let entry = entry.ok()?;
+                if entry.mode().is_commit() {
+                    return Some(true);
+                }
+                if entry.mode().is_tree() {
+                    below.push(entry.oid().to_owned());
+                }
+            }
+            let found = |id| self.tree_may_have_submodules(id, depth + 1);
+            Some(below.into_iter().any(found))
+        };
+        let found = depth > MAX_DEPTH || look().unwrap_or(true);
+        self.submodules.borrow_mut().insert(id, found);
+        found
     }
 }
 
@@ -505,9 +532,7 @@ impl MergeSettings {
 /// attributes. Attributes are looked for beside every file in the index. A file of
 /// them in a directory the index does not have, which was never added, is missed.
 fn merge_settings(repo: &Path, overall: Instant) -> Option<MergeSettings> {
-    use super::merge_matrix::{setting, settings};
-    use std::path::PathBuf;
-
+    use super::merge_matrix::{renormalizes, setting, settings};
     let git = crate::engine::gix_pool::open_repo(repo, "gix merge settings").ok()??;
     if git.workdir().is_none() || crate::engine::gix_pool::has_replacements(&git) {
         return None;
@@ -524,6 +549,7 @@ fn merge_settings(repo: &Path, overall: Instant) -> Option<MergeSettings> {
         let name = entry.split(|b| *b == b'\n').next().unwrap_or_default();
         name.starts_with(b"merge.") && (name.ends_with(b".driver") || name == b"merge.default")
     });
+    let runs_programs = has_driver || renormalizes(&bytes);
     let attributes_tree = match setting(&bytes, "attr.tree") {
         Some(name) => {
             let name = format!("{}^{{tree}}", std::str::from_utf8(name).ok()?);
@@ -546,8 +572,9 @@ fn merge_settings(repo: &Path, overall: Instant) -> Option<MergeSettings> {
             .rev()
             .find_map(|line| line.strip_prefix(name))
     };
-    files.push(PathBuf::from(place("GIT_ATTR_GLOBAL=")?));
-    files.extend(place("GIT_ATTR_SYSTEM=").map(PathBuf::from));
+    // A relative one is git's to find from the repository.
+    files.push(repo.join(place("GIT_ATTR_GLOBAL=")?));
+    files.extend(place("GIT_ATTR_SYSTEM=").map(|path| repo.join(path)));
 
     let listing = ask(&["ls-files", "-z"])?;
     let mut directories = std::collections::BTreeSet::from([""]);
@@ -583,7 +610,8 @@ fn merge_settings(repo: &Path, overall: Instant) -> Option<MergeSettings> {
     let digest = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes);
     Some(MergeSettings {
         digest: digest.ok()?.to_string(),
-        has_driver,
+        runs_programs,
+        submodules: std::cell::RefCell::default(),
         repo: git,
     })
 }
@@ -617,7 +645,12 @@ fn merge_with_streams(
     let merged: Mutex<Vec<Option<MergeCandidate>>> = Mutex::new(vec![None; open.len()]);
     let work = || {
         let mut held: Option<MergeTreeStream> = None;
-        while next.load(Ordering::Relaxed) < open.len() && Instant::now() < overall {
+        let cancelled = || {
+            let request = crate::engine::process::read_cancel::current();
+            request.is_some_and(|request| request.is_cancelled())
+        };
+        while next.load(Ordering::Relaxed) < open.len() && Instant::now() < overall && !cancelled()
+        {
             let mut stream = match held.take().map_or_else(open_stream, Ok) {
                 Ok(stream) => stream,
                 Err(reason) => {

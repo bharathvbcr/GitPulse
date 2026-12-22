@@ -16,7 +16,7 @@
 //! - A path only one side changed takes that side. No content is read.
 //! - Renames matter only where a side lost a file the other side changed or
 //!   also lost, or lost a directory the other side added to. Everywhere else
-//!   git skips rename detection, and so does the plan.
+//!   a rename changes nothing, and none is looked for.
 //! - Where they could matter, and a file that side gained is anything like the
 //!   lost one, the pair is git's. Which file git would pair with which hangs on
 //!   names, copies, ties and the order it meets files in, all over the tree, and
@@ -102,7 +102,8 @@ struct Walk {
     mode_conflict: Vec<Vec<u8>>,
     /// Per side: directories it no longer has, in which the other added a file.
     gone_dirs: [Vec<Vec<u8>>; 2],
-    needs_git: Option<&'static str>,
+    /// Something in it only a merge of the whole pair settles.
+    needs_git: bool,
 }
 
 /// Files one tree lacks and gained relative to another, by path.
@@ -130,8 +131,8 @@ pub(super) enum Plan {
         conflicts: Vec<Vec<u8>>,
         content: Vec<usize>,
     },
-    /// Only a merge of the whole pair answers it, and why.
-    Git(&'static str),
+    /// Only a merge of the whole pair answers it.
+    Git,
 }
 
 /// Plans pairs over one repository. Trees, walks, moves and similarities are
@@ -192,11 +193,8 @@ impl Planner {
     /// Plans the merge of roots `a` and `b` over the root `base`.
     pub(super) fn plan(&mut self, base: Oid, a: Oid, b: Oid) -> Result<Plan, String> {
         let walk = self.walk([Some(base), Some(a), Some(b)], 0)?;
-        if let Some(reason) = walk.needs_git {
-            return Ok(Plan::Git(reason));
-        }
-        if self.rename_possible(&walk, base, a, b)? {
-            return Ok(Plan::Git("a rename is possible"));
+        if walk.needs_git || self.rename_possible(&walk, base, a, b)? {
+            return Ok(Plan::Git);
         }
         let mut content = Vec::with_capacity(walk.content.len());
         for mut found in walk.content.iter().cloned() {
@@ -233,7 +231,7 @@ impl Planner {
         resolve: &mut dyn FnMut(&[Content]) -> Result<Vec<Option<Oid>>, String>,
     ) -> Result<Option<Oid>, String> {
         let walk = self.walk([Some(base), Some(m), Some(n)], 0)?;
-        if walk.needs_git.is_some()
+        if walk.needs_git
             || !walk.mode_conflict.is_empty()
             || self.rename_possible(&walk, base, m, n)?
         {
@@ -353,8 +351,8 @@ impl Planner {
                 continue;
             }
             if base.is_some_and(|e| self.undecided.contains(&e.oid)) && (a != b || a.is_none()) {
-                walk.needs_git
-                    .get_or_insert("its merge bases conflict where it differs");
+                // The merge bases conflict where the pair differs.
+                walk.needs_git = true;
                 continue;
             }
             if a == b {
@@ -373,7 +371,7 @@ impl Planner {
             let sides = [base, a, b];
             if sides.iter().any(|e| subtree(*e).is_some()) {
                 if sides.iter().any(|e| leaf(*e).is_some()) {
-                    walk.needs_git.get_or_insert("a file against a directory");
+                    walk.needs_git = true;
                     continue;
                 }
                 let below = self.walk(sides.map(subtree), depth + 1)?;
@@ -391,7 +389,10 @@ impl Planner {
             walk.file(name, base, a, b);
         }
         let walk = Rc::new(walk);
-        self.walks.insert(roots, walk.clone());
+        // The walk of two whole trees is this pair's alone.
+        if depth > 0 {
+            self.walks.insert(roots, walk.clone());
+        }
         Ok(walk)
     }
 
@@ -516,8 +517,9 @@ impl Planner {
             return Ok(false);
         }
         if self.made.contains(&lost.oid) {
-            // It cannot be compared, so any new file will do.
-            return Ok(!gained.by_size.is_empty());
+            // It cannot be compared, and a link or a submodule may be behind it, so
+            // anything new will do.
+            return Ok(!gained.identities.is_empty());
         }
         let key = (base, side, path.to_vec());
         if let Some(known) = self.resembled.get(&key) {
@@ -671,10 +673,8 @@ impl Walk {
                     }
                 }
             }
-            _ => {
-                self.needs_git
-                    .get_or_insert("a symlink or submodule both sides changed");
-            }
+            // A symlink or submodule both sides changed.
+            _ => self.needs_git = true,
         }
     }
 
@@ -694,7 +694,7 @@ impl Walk {
         for (mine, theirs) in self.gone_dirs.iter_mut().zip(&below.gone_dirs) {
             mine.extend(theirs.iter().map(|p| join(name, p)));
         }
-        self.needs_git = self.needs_git.or(below.needs_git);
+        self.needs_git |= below.needs_git;
     }
 }
 
@@ -846,7 +846,7 @@ fn join(directory: &[u8], path: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Indexes of the gained files git would compare with a lost file of `size`:
+/// The gained files git would compare with a lost file of `size`:
 /// it passes over a file less than half, or more than twice, as large.
 fn like_sized(sizes: &[(u64, Oid)], size: u64) -> Vec<Oid> {
     let from = sizes.partition_point(|(gained, _)| gained.saturating_mul(2) < size);

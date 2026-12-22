@@ -131,13 +131,8 @@ impl<'r> Call<'r> {
             return Err("a bare repository keeps its attributes somewhere else".into());
         }
         let cache_scope = settings(repo, deadline)?;
-        if let Some(value) = setting(&cache_scope, "merge.renormalize") {
-            if !matches!(
-                &value.to_ascii_lowercase()[..],
-                b"false" | b"no" | b"off" | b"0" | b""
-            ) {
-                return Err("merge.renormalize rewrites files before they are compared".into());
-            }
+        if renormalizes(&cache_scope) {
+            return Err("merge.renormalize rewrites files before they are compared".into());
         }
         if setting(&cache_scope, "merge.default").is_some() {
             return Err("merge.default names a driver, which may read the path".into());
@@ -270,7 +265,7 @@ impl<'r> Call<'r> {
             self.planner.root(self.head_ids[b])?,
         );
         Ok(match self.planner.plan(base, a, b)? {
-            Plan::Git(_reason) => None,
+            Plan::Git => None,
             Plan::Parts { conflicts, content } => Some(Planned::Parts { conflicts, content }),
         })
     }
@@ -535,7 +530,8 @@ fn collision_key(scope: &[u8], content: &Content) -> Result<Oid, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Every setting that can change what a merge does, as `git config -z` lists them.
+/// The settings that can change what a merge does, as `git config -z` lists them.
+/// While one of them [`renormalizes`], others can as well.
 /// Git is asked, and not this process's own reader: a git may be built to keep the
 /// system's settings in a place of its own.
 pub(super) fn settings(repo: &Path, deadline: Instant) -> Result<Vec<u8>, String> {
@@ -551,6 +547,15 @@ pub(super) fn settings(repo: &Path, deadline: Instant) -> Result<Vec<u8>, String
         0 | 1 => Ok(run.stdout),
         code => Err(format!("git config ended with {code}")),
     }
+}
+
+/// Whether a merge first rewrites files as a checkout and a commit would. What comes
+/// of that hangs on more settings, and on programs they name.
+pub(super) fn renormalizes(settings: &[u8]) -> bool {
+    setting(settings, "merge.renormalize").is_some_and(|value| {
+        let value = value.to_ascii_lowercase();
+        !matches!(&value[..], b"false" | b"no" | b"off" | b"0" | b"")
+    })
 }
 
 /// The value in force of the setting `name`, in lower case, among [`settings`].

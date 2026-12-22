@@ -371,6 +371,14 @@ fn a_changed_merge_attribute_is_not_answered_from_memory() {
     git_in(&root, &["config", "core.ignorecase", "true"]);
     assert_eq!(merge_conflicts(path).clean, 1, "case does not count");
 
+    // The user's own, by a path that starts at the repository.
+    std::fs::remove_file(&beside).unwrap();
+    std::fs::write(root.join("mine"), "seed.txt merge=union\n").unwrap();
+    git_in(&root, &["config", "core.attributesFile", "mine"]);
+    assert_eq!(merge_conflicts(path).clean, 1, "a relative path");
+    std::fs::write(root.join("mine"), "").unwrap();
+    assert_eq!(merge_conflicts(path).conflict, 1, "a relative path");
+
     // Attributes that come from a tree.
     std::fs::write(&beside, "seed.txt merge=union\n").unwrap();
     git_in(&root, &["add", ".gitattributes"]);
@@ -441,7 +449,7 @@ fn a_pair_turned_round_is_another_question() {
 }
 
 #[test]
-fn a_merge_beside_submodules_or_a_driver_is_not_kept() {
+fn a_merge_beside_submodules_or_programs_is_not_kept() {
     let main = crate::test_support::git_repo();
     let root = main.path().canonicalize().unwrap();
     let commit = |path: &str, content: &str| -> String {
@@ -452,13 +460,25 @@ fn a_merge_beside_submodules_or_a_driver_is_not_kept() {
         head.trim().to_string()
     };
     let plain = commit("plain", "p\n");
-    let listed = commit(".gitmodules", "[submodule \"sub\"]\n\tpath = sub\n");
+    // As `git add` records a repository inside this one: with no `.gitmodules`.
+    let entry = format!("160000,{plain},deep/down/sub");
+    git_in(&root, &["update-index", "--add", "--cacheinfo", &entry]);
+    git_in(&root, &["commit", "-qm", "a submodule"]);
+    let with = crate::test_support::git_stdout(&root, &["rev-parse", "HEAD"]);
+    let with = with.trim();
     let deadline = Instant::now() + Duration::from_secs(60);
     let settings = merge_settings(&root, deadline).expect("settings");
     assert!(settings.keeps_whole_merge((&plain, &plain)));
-    assert!(!settings.keeps_whole_merge((&plain, &listed)));
-    assert!(!settings.keeps_whole_merge((&listed, &plain)));
+    assert!(!settings.keeps_whole_merge((&plain, with)));
+    assert!(!settings.keeps_whole_merge((with, &plain)));
     assert!(!settings.keeps_whole_merge((&plain, "not a commit")));
+
+    git_in(&root, &["config", "merge.renormalize", "true"]);
+    let settings = merge_settings(&root, deadline).expect("settings");
+    assert!(!settings.keeps_whole_merge((&plain, &plain)));
+    git_in(&root, &["config", "merge.renormalize", "false"]);
+    let settings = merge_settings(&root, deadline).expect("settings");
+    assert!(settings.keeps_whole_merge((&plain, &plain)));
 
     git_in(&root, &["config", "merge.program.driver", "true"]);
     let settings = merge_settings(&root, deadline).expect("settings");

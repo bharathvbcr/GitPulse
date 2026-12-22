@@ -377,12 +377,12 @@ fn a_file_changed_here_and_deleted_there_conflicts_unless_it_may_be_renamed() {
     // Nobody else touched it, so where it went is of no matter.
     assert!(is_clean(&lab.one(
         &base,
-        &base_and(&base, "more"),
+        &files_with(&base, "more"),
         &renamed
     )));
 }
 
-fn base_and(base: &Files, path: &str) -> Files {
+fn files_with(base: &Files, path: &str) -> Files {
     let mut files = base.clone();
     files.insert(path.into(), (FILE, b"more\n".to_vec()));
     files
@@ -922,6 +922,84 @@ fn two_merge_bases_are_merged_first_and_more_are_left_to_git() {
     assert_eq!(lab.answers(&[(a, b)]), [None]);
 }
 
+/// The two merge bases left something different of `d/p`, and neither side has it.
+/// Git keeps the original in the base it makes, and finds it renamed.
+#[test]
+fn what_two_merge_bases_disagree_on_may_have_been_renamed() {
+    for mode in [SYMLINK, SUBMODULE] {
+        let mut lab = Lab::new();
+        let with = |some: &[(&str, &str)]| {
+            let mut files = files(&[("keep", "k\n")]);
+            for (path, content) in some {
+                files.insert(path.to_string(), (mode, content.as_bytes().to_vec()));
+            }
+            files
+        };
+        let root = lab.commit(&with(&[("d/p", "one")]), &[]);
+        let changed = lab.commit(&with(&[("d/p", "two")]), &[&root]);
+        let deleted = lab.commit(&with(&[]), &[&root]);
+        let a = lab.commit(&with(&[("q", "one")]), &[&changed, &deleted]);
+        let b = lab.commit(&with(&[]), &[&changed, &deleted]);
+        let pairs = [(a.clone(), b.clone()), (b, a)];
+        assert_eq!(
+            lab.check(&pairs, "disagreeing bases"),
+            [0, 0, 2, 0],
+            "{mode:o}"
+        );
+    }
+}
+
+/// Random histories in which two merge bases disagree on one entry, and the sides
+/// drop it, restore it, or have something like it elsewhere.
+fn fuzz_disagreeing_bases(seed: u64, count: usize) -> [usize; 4] {
+    let mut random = Random::new(seed);
+    let mut lab = Lab::new();
+    let origin = lab.commit(&Files::new(), &[]);
+    let mut pairs = Vec::new();
+    for _ in 0..count {
+        let mode = [FILE, SYMLINK, SUBMODULE][random.below(3)];
+        let version = |at: usize| (mode, lines("p", 12, &[(at, "own")]).into_bytes());
+        let plain = files(&[("keep", "k\n")]);
+        let with = |path: &str, at: usize| {
+            let mut files = plain.clone();
+            files.insert(path.into(), version(at));
+            files
+        };
+        let root = lab.commit(&with("d/p", 0), &[&origin]);
+        let one = lab.commit(&with("d/p", 1), &[&root]);
+        let other = match random.below(3) {
+            0 => with("d/p", 2),
+            _ => plain.clone(),
+        };
+        let two = lab.commit(&other, &[&root]);
+        let mut side = |lab: &mut Lab, parents: &[&str]| {
+            let mut files = match random.below(4) {
+                0 => with("d/p", random.below(3)),
+                1 => files_with(&plain, "d/other"),
+                _ => plain.clone(),
+            };
+            if random.below(2) == 0 {
+                let path = random.pick(&["q", "e/q", "d/q"]);
+                files.insert(path.into(), version(random.below(4)));
+            }
+            lab.commit(&files, parents)
+        };
+        let a = side(&mut lab, &[&one, &two]);
+        let b = side(&mut lab, &[&two, &one]);
+        pairs.push((a, b));
+    }
+    lab.check(&pairs, &format!("seed {seed}, disagreeing bases"))
+}
+
+#[test]
+fn disagreeing_merge_bases_get_the_verdict_git_gives_or_none() {
+    let [clean, conflicting, left, _] = fuzz_disagreeing_bases(5, 200);
+    assert!(
+        clean + conflicting > 20 && left > 20,
+        "{clean} {conflicting} {left}"
+    );
+}
+
 #[test]
 fn merge_bases_are_the_ones_git_finds() {
     let mut random = Random::new(7);
@@ -1241,6 +1319,7 @@ fn many_random_merges_get_the_verdict_git_gives() {
     let from = std::env::var("MERGE_FUZZ_SEED").map_or(100, |seed| seed.parse().unwrap());
     for seed in from..from + 4 {
         fuzz_relatives(seed, 150);
+        fuzz_disagreeing_bases(seed, 1000);
         fuzz(seed, 100, true, true);
         fuzz(seed, 1000, false, false);
         fuzz(seed, 1000, true, false);
