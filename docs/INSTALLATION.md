@@ -195,6 +195,13 @@ renamed app as a new app, so it asks again for notifications and for access to
 Desktop, Documents and Downloads, and a Full Disk Access grant has to be given
 again.
 
+The profile comes over once, by copying; the `GitPulse` folder is never changed.
+Approvals of repositories and hooks come only on that first run, into a profile
+Waylode has not used. When the profile was not brought over, or Waylode's own
+was already in use, Waylode asks for them again. The build cleaner's settings are
+the exception: whenever Waylode has none, it takes those in `GitPulse/hygiene`.
+Where nobody can be asked, `WAYLODE_GITPULSE_PROFILE=bring` or `keep` answers.
+
 #### Quitting
 
 Cmd-Q, Dock → Quit, the status menu's Quit item, and a Quit Apple event

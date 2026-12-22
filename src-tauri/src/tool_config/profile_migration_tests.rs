@@ -214,7 +214,12 @@ fn an_unclear_profile_is_asked_about_once_and_approvals_never_come() {
         for approvals in APPROVALS {
             assert!(!machine.new_profile().join(approvals).exists());
         }
-        assert!(machine.notice().unwrap().contains("repository-trust-v1"));
+        let said = machine.notice().unwrap();
+        assert!(said.contains("repository-trust-v1"), "{said}");
+        assert!(
+            said.contains("You'll be asked to approve your repositories again."),
+            "{said}"
+        );
         machine.settle(None, never).unwrap();
     }
 }
@@ -421,5 +426,25 @@ fn the_space_a_copy_needs_depends_on_what_the_file_system_shares() {
     {
         // A file system without clones never counts as sharing.
         assert!(!copies_share_blocks(dir.path(), Path::new("/dev")));
+    }
+}
+
+/// Whatever is answered, approvals the new profile already has stay as they are.
+#[test]
+fn approvals_waylode_already_has_are_never_touched() {
+    for (proof, answer) in [
+        (None, MigrationAnswer::BringOver),
+        (None, MigrationAnswer::Keep),
+        (Some("agent-session-state.json"), MigrationAnswer::Quit),
+    ] {
+        let machine = Machine::with_beta_1();
+        let store = machine.new_profile().join("repository-trust-v1");
+        put(&store, "mine.repository.json", "given in Waylode");
+        if let Some(proof) = proof {
+            put(&machine.new_profile(), proof, "{}");
+        }
+        let before = Machine::contents(&store);
+        machine.settle(None, |_| answer).unwrap();
+        assert_eq!(Machine::contents(&store), before, "{answer:?}");
     }
 }

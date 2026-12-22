@@ -3821,7 +3821,7 @@ pub fn take_migration_notice(target_dir: &Path) -> Option<String> {
         record.from.display(),
         record.left.join(", "),
         if approvals {
-            "\n\nApprovals of repositories and hooks were not copied."
+            "\n\nYou'll be asked to approve your repositories again."
         } else {
             ""
         },

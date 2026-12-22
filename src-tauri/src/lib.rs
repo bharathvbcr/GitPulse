@@ -270,7 +270,7 @@ fn ask_about_profile_migration(
 ) -> tool_config::MigrationAnswer {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
     use tool_config::{MigrationAnswer, MigrationProblem};
-    const WITHOUT: &str = "\n\nOr continue without it: Waylode then starts with new settings, leaves your tasks behind too, does not ask again, and does not change the GitPulse folder.";
+    const WITHOUT: &str = "\n\nOr continue without it: Waylode then starts with new settings, leaves your tasks behind too, does not offer this again, and does not change the GitPulse folder. You'll be asked to approve your repositories again.";
     let again = ("Try Again", MigrationAnswer::Retry);
     let (title, message, yes, keep) = match problem {
         MigrationProblem::Blocked(reason) => (
@@ -287,7 +287,7 @@ fn ask_about_profile_migration(
         ),
         MigrationProblem::Unclear(profile) => (
             "Waylode — Use Your GitPulse Settings?",
-            format!("Waylode found your GitPulse settings and sessions, but its own folder already holds some data:\n\n{}\n\nBringing them over adds only what is missing there and replaces nothing. Approvals of repositories and hooks are not copied. The GitPulse folder is not changed, and Waylode asks this only once.\n\nYour tasks come over either way, unless Waylode already has some.", profile.display()),
+            format!("Waylode found your GitPulse settings and sessions, but its own folder already holds some data:\n\n{}\n\nBringing them over adds only what is missing there and replaces nothing. The GitPulse folder is not changed, and Waylode asks this only once.\n\nYou'll be asked to approve your repositories again.\n\nYour tasks come over either way, unless Waylode already has some.", profile.display()),
             ("Bring Over", MigrationAnswer::BringOver),
             "Keep What's Here",
         ),

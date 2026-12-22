@@ -671,13 +671,15 @@ fn status_read_does_not_execute_an_untrusted_repository_fsmonitor() {
 /// asserted to have taken effect, so a drift in that layout fails loudly here
 /// rather than leaving this test passing over a record nothing ever read.
 fn trust_store(home: &Path) -> std::path::PathBuf {
+    trust_store_of(home, "Waylode")
+}
+
+/// The same for the profile called `name`: this build's, or GitPulse's.
+fn trust_store_of(home: &Path, name: &str) -> std::path::PathBuf {
     #[cfg(target_os = "macos")]
-    let base = home
-        .join("Library")
-        .join("Application Support")
-        .join("Waylode");
+    let base = home.join("Library").join("Application Support").join(name);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let base = home.join(".config").join("waylode");
+    let base = home.join(".config").join(name.to_lowercase());
     base.join("repository-trust-v1")
 }
 
@@ -1148,4 +1150,84 @@ fn an_inert_repository_answers_git_and_reads_and_is_refused_everything_else() {
         added.message()
     );
     assert!(!linked.exists(), "nothing was created or copied");
+}
+
+/// Approvals an old GitPulse profile holds apply only when the first-run
+/// migration copied them. Driven in a subprocess for its own profile, as above.
+#[test]
+fn approvals_left_in_the_gitpulse_profile_admit_nothing() {
+    let (old, new) = (hostile_fixture(), hostile_fixture());
+    for repo in [&old, &new] {
+        commit(repo.path());
+    }
+    // Before the question is answered, while a move is unfinished, and after it
+    // was settled without the approvals: copied by nobody, they do not count.
+    for record in ["", "moving", "done", "skipped"] {
+        let home = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "approvals_left_in_the_gitpulse_profile_subprocess",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_STATE_HOME", home.path().join(".config"))
+            .env("WAYLODE_E2E_OLD", old.path())
+            .env("WAYLODE_E2E_NEW", new.path())
+            .env("WAYLODE_E2E_RECORD", record)
+            .status_locked()
+            .unwrap();
+        assert!(status.success(), "record {record:?}");
+    }
+}
+
+#[test]
+#[ignore = "driven by approvals_left_in_the_gitpulse_profile_admit_nothing"]
+fn approvals_left_in_the_gitpulse_profile_subprocess() {
+    use repository_trust::TrustScope;
+    let old = std::env::var("WAYLODE_E2E_OLD").expect("old repository");
+    let new = std::env::var("WAYLODE_E2E_NEW").expect("new repository");
+    let record = std::env::var("WAYLODE_E2E_RECORD").unwrap();
+    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+    let (store, gitpulse) = (trust_store(&home), trust_store_of(&home, "GitPulse"));
+    let approve = |repo: &str| {
+        let identity = repository_trust::inspect(repo).unwrap().identity;
+        repository_trust::grant(repo, &identity, true).unwrap();
+    };
+    let scope = |repo: &str| repository_trust::inspect(repo).unwrap().scope;
+
+    // A real approval, and then where GitPulse kept it.
+    approve(&old);
+    assert_eq!(scope(&old), TrustScope::Repository);
+    std::fs::create_dir_all(gitpulse.parent().unwrap()).unwrap();
+    std::fs::rename(&store, &gitpulse).unwrap();
+    if !record.is_empty() {
+        std::fs::write(
+            store.with_file_name("profile-migration.json"),
+            format!(r#"{{"state":"{record}","from":"/"}}"#),
+        )
+        .unwrap();
+    }
+
+    assert_eq!(scope(&old), TrustScope::None);
+    repository_trust::require(Path::new(&old)).unwrap_err();
+    assert!(repository_trust::list_grants().unwrap().grants.is_empty());
+    assert!(!store.exists(), "asking writes nothing");
+
+    // Neither a first grant nor a first revoke brings the others along.
+    approve(&new);
+    assert_eq!(scope(&new), TrustScope::Repository);
+    assert_eq!(scope(&old), TrustScope::None);
+    assert_eq!(repository_trust::list_grants().unwrap().grants.len(), 1);
+    std::fs::remove_dir_all(&store).unwrap();
+    repository_trust::revoke(&new).unwrap();
+    assert_eq!(scope(&old), TrustScope::None);
+    assert!(repository_trust::list_grants().unwrap().grants.is_empty());
+
+    // What the first-run migration copies counts as before.
+    let _ = std::fs::remove_dir_all(&store);
+    std::fs::rename(&gitpulse, &store).unwrap();
+    assert_eq!(scope(&old), TrustScope::Repository);
 }
