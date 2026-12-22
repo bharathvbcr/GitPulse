@@ -192,7 +192,7 @@ impl Row {
         Duration::from_nanos(*self.ns.last().expect("a row has samples"))
     }
 
-    fn to_json(&self) -> Value {
+    pub fn to_json(&self) -> Value {
         let min_ns = self.ns[0];
         let p50_ns = percentile(&self.ns, 0.50);
         let p95_ns = percentile(&self.ns, 0.95);
@@ -465,6 +465,25 @@ pub fn process_rss_kib() -> f64 {
     }
 }
 
+/// Recursively computes total file bytes under `path`.
+pub fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
 // ---------------------------------------------------------------------------
 // Degraded answers
 
@@ -522,7 +541,7 @@ pub fn require_no_failed_facets(what: &str, payload: &Value) -> u64 {
 
 /// The host-wide readings the repo's own sampler takes, as JSON. `null` on a
 /// platform with no sampler, which is stated rather than dressed up as calm.
-fn host_snapshot() -> Value {
+pub fn host_snapshot() -> Value {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use waylode_lib::sysload::{OsSensor, Sensor};

@@ -24,7 +24,8 @@
  *
  * Usage:
  *   node scripts/bench-compare.mjs --results <dir> --baseline <file>
- *        [--ratio 1.5] [--floor-us 50] [--strict-new]
+ *        [--ratio 1.5] [--floor-us 50] [--resource-ratio 1.5]
+ *        [--cpu-ratio 1.4] [--rss-ratio 1.5] [--disk-ratio 1.25] [--strict-new]
  *   node scripts/bench-compare.mjs --results <dir> --write-baseline <file>
  *
  * Exit codes: 0 no regression · 1 a regression · 2 the comparison could not run
@@ -229,7 +230,15 @@ function extractNoiseFloorNs(report) {
 }
 
 /**
- * @typedef {{ ratio?: number, floorUs?: number, strictNew?: boolean, resourceRatio?: number }} Options
+ * @typedef {{
+ *   ratio?: number,
+ *   floorUs?: number,
+ *   strictNew?: boolean,
+ *   resourceRatio?: number,
+ *   cpuRatio?: number,
+ *   rssRatio?: number,
+ *   diskRatio?: number,
+ * }} Options
  * @typedef {{
  *   where: string,
  *   metric: string,
@@ -258,7 +267,12 @@ function extractNoiseFloorNs(report) {
 export function compare(baseline, results, options = {}) {
   const ratio = options.ratio ?? DEFAULT_RATIO;
   const floorNs = (options.floorUs ?? DEFAULT_FLOOR_US) * 1000;
-  const resourceRatio = options.resourceRatio;
+  /** @type {Record<(typeof RESOURCE_METRIC_KEYS)[number], number | undefined>} */
+  const metricLimits = {
+    cpu_ms: options.cpuRatio ?? options.resourceRatio,
+    rss_kib: options.rssRatio ?? options.resourceRatio,
+    disk_bytes: options.diskRatio ?? options.resourceRatio,
+  };
   /** @type {string[]} */
   const failures = [];
   /** @type {string[]} */
@@ -385,15 +399,13 @@ export function compare(baseline, results, options = {}) {
             });
             const pctStr = curRatio !== null ? `${curRatio.toFixed(2)}x` : "n/a";
             deltaParts.push(`${key} ${fmtMetric(key, baseVal)} -> ${fmtMetric(key, curVal)} (${pctStr})`);
-            if (
-              resourceRatio !== undefined &&
-              RESOURCE_METRIC_KEYS.includes(/** @type {any} */ (key)) &&
-              baseVal > 0 &&
-              curVal > baseVal * resourceRatio
-            ) {
+            const limit = RESOURCE_METRIC_KEYS.includes(/** @type {any} */ (key))
+              ? metricLimits[/** @type {(typeof RESOURCE_METRIC_KEYS)[number]} */ (key)]
+              : undefined;
+            if (limit !== undefined && baseVal > 0 && curVal > baseVal * limit) {
               failures.push(
                 `${where}: resource ${key} ${fmtMetric(key, curVal)} vs baseline ${fmtMetric(key, baseVal)} ` +
-                  `(${(curVal / baseVal).toFixed(2)}x, limit ${resourceRatio}x)`,
+                  `(${(curVal / baseVal).toFixed(2)}x, limit ${limit}x)`,
               );
             }
           }
@@ -416,6 +428,24 @@ export function compare(baseline, results, options = {}) {
       const line = `${bench}: ran but has no baseline`;
       if (options.strictNew) failures.push(line);
       else notes.push(line);
+    }
+    const report = results[bench];
+    if (report.competitor_rows !== undefined) {
+      if (!report.competitor_rows || typeof report.competitor_rows !== "object" || Array.isArray(report.competitor_rows)) {
+        failures.push(`${bench}: competitor_rows must be an object when present`);
+      } else {
+        for (const [compName, compRow] of Object.entries(report.competitor_rows)) {
+          const metrics = /** @type {any} */ (compRow)?.metrics;
+          for (const key of PERSISTED_METRIC_KEYS) {
+            const val = metrics?.[key];
+            if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) {
+              failures.push(
+                `${bench} / competitor_rows / ${compName}: missing or non-positive metric ${key} (${val ?? "absent"})`,
+              );
+            }
+          }
+        }
+      }
     }
   }
   return { code: failures.length > 0 ? 1 : 0, failures, notes, summary };
@@ -443,7 +473,7 @@ function fmtMetric(key, value) {
 
 /** @param {string[]} argv */
 export function parseArgs(argv) {
-  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, resourceRatio?: number, strictNew: boolean, counterOnly: boolean }} */
+  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, resourceRatio?: number, cpuRatio?: number, rssRatio?: number, diskRatio?: number, strictNew: boolean, counterOnly: boolean }} */
   const out = { strictNew: false, counterOnly: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -458,6 +488,9 @@ export function parseArgs(argv) {
     else if (arg === "--ratio") out.ratio = Number(value());
     else if (arg === "--floor-us") out.floorUs = Number(value());
     else if (arg === "--resource-ratio") out.resourceRatio = Number(value());
+    else if (arg === "--cpu-ratio") out.cpuRatio = Number(value());
+    else if (arg === "--rss-ratio") out.rssRatio = Number(value());
+    else if (arg === "--disk-ratio") out.diskRatio = Number(value());
     else if (arg === "--strict-new") out.strictNew = true;
     else if (arg === "--counter-only") out.counterOnly = true;
     else throw new Error(`unknown argument ${arg}`);
@@ -470,9 +503,21 @@ export function parseArgs(argv) {
     ratio: "ratio",
     floorUs: "floor-us",
     resourceRatio: "resource-ratio",
+    cpuRatio: "cpu-ratio",
+    rssRatio: "rss-ratio",
+    diskRatio: "disk-ratio",
   });
-  for (const key of /** @type {const} */ (["ratio", "floorUs", "resourceRatio"])) {
-    if (out[key] !== undefined && !(out[key] > 0)) throw new Error(`--${flagNames[key]} must be positive`);
+  for (const key of /** @type {const} */ ([
+    "ratio",
+    "floorUs",
+    "resourceRatio",
+    "cpuRatio",
+    "rssRatio",
+    "diskRatio",
+  ])) {
+    if (out[key] !== undefined && !(Number.isFinite(out[key]) && out[key] > 0)) {
+      throw new Error(`--${flagNames[key]} must be positive`);
+    }
   }
   return out;
 }
@@ -547,6 +592,9 @@ export function main(argv) {
     ratio: args.ratio,
     floorUs: args.floorUs,
     resourceRatio: args.resourceRatio,
+    cpuRatio: args.cpuRatio,
+    rssRatio: args.rssRatio,
+    diskRatio: args.diskRatio,
     strictNew: args.strictNew,
   });
   for (const note of verdict.notes) console.log(`note: ${note}`);
