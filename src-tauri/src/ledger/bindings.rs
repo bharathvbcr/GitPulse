@@ -1122,9 +1122,10 @@ mod tests {
     #[test]
     fn the_hooks_scope_lookup_still_sees_a_failure_it_does_not_special_case() {
         let (_dir, path) = repo();
-        // Only a checkout whose repository holds a ledger reaches
-        // `git worktree list`; without one the lookup answers "unbound" from
-        // metadata and never spawns Git, which is not what this pins.
+        // Only a checkout whose repository holds a ledger reaches the
+        // worktree listing (read in-process, behind the same gate as a spawn);
+        // without one the lookup answers "unbound" from metadata, which is not
+        // what this pins.
         bind(&path, &path, "TASK-1").unwrap();
         let (_linked_parent, linked) = linked_worktree(std::path::Path::new(&path));
         let error =
@@ -1136,7 +1137,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("git worktree deferred under load"),
+                .contains("gix worktree list deferred under load"),
             "the text the hook shows still carries the gate's own sentence: {error}"
         );
 
@@ -2151,7 +2152,7 @@ mod readonly_tests {
 
     /// The shortcut is a necessary condition, never a verdict on its own: a
     /// ledger anywhere in the family — here only in a linked sibling — sends
-    /// the lookup on to Git.
+    /// the lookup on to the authenticated worktree listing.
     #[test]
     fn a_ledger_in_any_checkout_is_not_shortcut() {
         let dir = fresh_repo();
@@ -2159,12 +2160,15 @@ mod readonly_tests {
         let (_parent, worktree) = linked(dir.path());
         record(&worktree);
 
-        let (_, spawned) = spawned_by(&repo, || resolve_binding_readonly(&repo, &repo));
+        // The authenticated listing, by either route: it is read in-process,
+        // so it leaves nothing in the spawn log.
+        use crate::engine::worktree::read_log;
+        let listings = || read_log::reads_of(read_log::Kind::Listing, std::path::Path::new(&repo));
+        let before = listings();
+        let _ = resolve_binding_readonly(&repo, &repo);
         assert!(
-            spawned
-                .iter()
-                .any(|argv| argv.iter().any(|arg| arg == "worktree")),
-            "a sibling's ledger must not be answered from metadata: {spawned:?}"
+            listings() > before,
+            "a sibling's ledger must not be answered from metadata"
         );
     }
 

@@ -1458,8 +1458,15 @@ mod tests {
             "tag listing"
         );
         assert_eq!(count("%gd%x00"), 1, "stash listing");
-        // Named and All differ in their ref patterns, so each is one listing.
-        assert_eq!(count("%(objecttype)"), 2, "graph decorations");
+        // Named and All differ in their ref patterns, so each is one listing,
+        // read in-process and kept like any other.
+        assert_eq!(count("%(objecttype)"), 0, "graph decorations by child");
+        use crate::engine::worktree::read_log;
+        assert_eq!(
+            read_log::reads_of(read_log::Kind::RefDecorations, &fx.main),
+            2,
+            "graph decorations"
+        );
         // One walk per scope, however often the graph reloads.
         assert_eq!(count("--topo-order"), 2, "history walks");
         let exact = |args: &[&str]| {

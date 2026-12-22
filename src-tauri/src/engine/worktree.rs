@@ -816,11 +816,13 @@ pub(crate) struct ParsedWorktree {
 /// second read as an unknown line, or as a bogus entry), and a trailing space
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
-    #[cfg(test)]
-    read_log::record(read_log::Kind::Listing, repo);
     if let Some(entries) = read_worktree_entries_in_process(repo)? {
+        #[cfg(test)]
+        read_log::record(read_log::Kind::Listing, repo, read_log::Route::InProcess);
         return Ok(entries);
     }
+    #[cfg(test)]
+    read_log::record(read_log::Kind::Listing, repo, read_log::Route::Git);
     read_worktree_entries_cli(repo)
 }
 
@@ -828,6 +830,7 @@ pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, 
 /// in-process one leaves nothing in the process spawn log.
 #[cfg(test)]
 pub(crate) mod read_log {
+    use crate::engine::process::{current_admission, Admission};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, PoisonError};
@@ -838,30 +841,62 @@ pub(crate) mod read_log {
         Listing,
         /// A worktree's line counts ([`super::measure_diff_stat`]).
         DiffStat,
+        /// The graph's ref labels (`gix_refs::list_ref_decorations_payload`).
+        /// Only the in-process route is recorded: a fallback is a
+        /// `for-each-ref` child in the spawn log.
+        RefDecorations,
+        /// One tip counted against a base (`gix_pool::ahead_behind_revs`).
+        /// Only the in-process route is recorded: a fallback is a `rev-list`
+        /// child in the spawn log.
+        AheadBehind,
     }
 
-    type Reads = HashMap<(Kind, PathBuf), usize>;
+    /// Who answered a read.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Route {
+        InProcess,
+        /// A git child, which the process spawn log holds too.
+        Git,
+    }
+
+    type Reads = HashMap<(Kind, PathBuf), Vec<(Route, Admission)>>;
     static READS: Mutex<Option<Reads>> = Mutex::new(None);
 
     fn key(dir: &Path) -> PathBuf {
         crate::engine::process::canonicalize_plain(dir).unwrap_or_else(|_| dir.to_path_buf())
     }
 
-    pub(super) fn record(kind: Kind, dir: &Path) {
+    pub(crate) fn record(kind: Kind, dir: &Path, route: Route) {
         let mut reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
-        *reads
+        reads
             .get_or_insert_default()
             .entry((kind, key(dir)))
-            .or_default() += 1;
+            .or_default()
+            .push((route, current_admission()));
     }
 
-    pub(crate) fn reads_of(kind: Kind, dir: &Path) -> usize {
+    fn recorded(kind: Kind, dir: &Path) -> Vec<(Route, Admission)> {
         let reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
         reads
             .as_ref()
             .and_then(|reads| reads.get(&(kind, key(dir))))
-            .copied()
-            .unwrap_or(0)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Reads by either route.
+    pub(crate) fn reads_of(kind: Kind, dir: &Path) -> usize {
+        recorded(kind, dir).len()
+    }
+
+    /// The class each in-process read ran in: the reads the spawn log cannot
+    /// show, so a count of git children plus these counts every read once.
+    pub(crate) fn in_process(kind: Kind, dir: &Path) -> Vec<Admission> {
+        recorded(kind, dir)
+            .into_iter()
+            .filter(|(route, _)| *route == Route::InProcess)
+            .map(|(_, class)| class)
+            .collect()
     }
 }
 
@@ -2396,9 +2431,17 @@ pub enum ScanDepth {
 
 /// Measures uncommitted line insertions/deletions in a worktree.
 pub fn measure_diff_stat(dir: &Path) -> Option<WorktreeDiffStat> {
+    let in_process = crate::engine::gix_diff_stat::measure_diff_stat_inprocess(dir);
     #[cfg(test)]
-    read_log::record(read_log::Kind::DiffStat, dir);
-    match crate::engine::gix_diff_stat::measure_diff_stat_inprocess(dir) {
+    read_log::record(
+        read_log::Kind::DiffStat,
+        dir,
+        match in_process {
+            Ok(crate::engine::gix_diff_stat::GixShortstat::Fallback(_)) => read_log::Route::Git,
+            _ => read_log::Route::InProcess,
+        },
+    );
+    match in_process {
         Ok(crate::engine::gix_diff_stat::GixShortstat::Measured(stat)) => return Some(stat),
         Ok(crate::engine::gix_diff_stat::GixShortstat::Unborn) => return None,
         Ok(crate::engine::gix_diff_stat::GixShortstat::Fallback(_)) => {}
@@ -14894,10 +14937,18 @@ some-future-field whatever
             assert_eq!(entries.expect("listed").len(), 2);
             (listings_in(&root) - before, labels.len())
         };
+        let in_process = || read_log::in_process(read_log::Kind::Listing, &root).len();
+        let before = in_process();
         assert_eq!(read(), (1, 0), "in-process: one read, no git");
+        assert_eq!(in_process() - before, 1);
         // A configured core.worktree is a layout the in-process reader leaves to git.
         git_in(&root, &["config", "core.worktree", root.to_str().unwrap()]);
         assert_eq!(read(), (1, 1), "through git: one read, one process");
+        assert_eq!(
+            in_process() - before,
+            1,
+            "a child is not an in-process read"
+        );
     }
 
     /// Whether a listing of `root` is gathering callers right now.

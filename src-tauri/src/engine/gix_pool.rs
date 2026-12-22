@@ -445,7 +445,17 @@ pub(crate) fn ahead_behind_revs(
         return Ok(None);
     };
     let mut cache = CommitGraphCache::default();
-    Ok(ahead_behind(&repo, tip, base, &mut cache))
+    let counts = ahead_behind(&repo, tip, base, &mut cache);
+    #[cfg(test)]
+    if counts.is_some() {
+        use crate::engine::worktree::read_log;
+        read_log::record(
+            read_log::Kind::AheadBehind,
+            repo_path,
+            read_log::Route::InProcess,
+        );
+    }
+    Ok(counts)
 }
 
 /// Returns the subset of `tips` that can reach at least one commit in `targets`
