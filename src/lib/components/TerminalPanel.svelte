@@ -1252,6 +1252,13 @@
             const id = built.idMap.get(entry.oldId);
             if (id) next = applyPersistedLeafMeta(next, id, entry.meta);
           }
+          // A tab that is shown at once takes its session over at once. The record
+          // that kept it listed goes first: it hears the session too, and would
+          // swallow the output the host replays, which it neither shows nor repays.
+          for (const entry of plan.tabs) {
+            const id = built.idMap.get(entry.oldId);
+            if (id && entry.meta.backendSessionId && !built.deferred.has(id)) reclaimAdoptedSession(entry.meta.backendSessionId);
+          }
           // Tabs opened while the host was being listed (a request's, the fallback
           // shell) stay, after these; a request's tab keeps focus, the saved tab has it otherwise.
           tabState = mergeRestoredTabs(next, tabState, fallbackShellId, MAX_STRIP_TABS);
