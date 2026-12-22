@@ -67,11 +67,11 @@ impl ConfigStamp {
             }
         }
         let mut entries = Vec::with_capacity(12);
-        let mut paths = Vec::with_capacity(3);
-        paths.push(common_dir.join("config"));
-        paths.push(git_dir.join("config.worktree"));
-        paths.push(common_dir.join("objects").join("info").join("alternates"));
-        for file in paths {
+        for file in [
+            common_dir.join("config"),
+            git_dir.join("config.worktree"),
+            common_dir.join("objects").join("info").join("alternates"),
+        ] {
             let id = FileIdentity::at(&file);
             entries.push((file, id));
         }
