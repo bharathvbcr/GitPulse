@@ -1511,6 +1511,9 @@ fn a_quit_before_the_ledger_settled_marks_what_the_own_host_lists() {
         ..app.sessions.clone()
     };
     assert!(sessions.session_ledger().reconcile_pending());
+    // A quit that leaves the sessions running, which is the default, ends none.
+    assert_eq!(sessions.mark_app_quit_sessions(), 0);
+    sessions.set_leave_running(false);
     assert_eq!(sessions.mark_app_quit_sessions(), 1);
     assert_eq!(
         sessions.session_ledger().running_terminal_ids(),
