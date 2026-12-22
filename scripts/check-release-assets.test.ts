@@ -36,6 +36,7 @@ import {
   expectedUploadNames,
   gpgSignedInstallerNames,
   hasPeAuthenticodeSignature,
+  inspectHeadlessProvisioningContract,
   msiHasDigitalSignatureStream,
   peSecurityDirectoryIsEmpty,
   releaseArtifactNames,
@@ -487,6 +488,55 @@ describe("headless suite archives", () => {
     for (const archive of suiteArchives) {
       expect(expectedUploadNames("1.2.3")).toContain(archive);
       expect(expectedAssetNames("1.2.3")).toContain(archive);
+    }
+  });
+
+  it("enforces alignment across DEFAULT_OCI_IMAGE, headless-release.yml, release.yml, bootstrap.sh, cloud-init.yaml, Containerfile.headless, and sidecar-pins.json", () => {
+    const result = inspectHeadlessProvisioningContract();
+    expect(result.violations).toEqual([]);
+    expect(result.ok).toBe(true);
+
+    // Simulated drift in any contract file must be caught and reported.
+    const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-headless-contract-"));
+    try {
+      const files = [
+        "src-tauri/src/runner/cloud.rs",
+        "src-tauri/src/runner/provision.rs",
+        ".github/workflows/headless-release.yml",
+        ".github/workflows/release.yml",
+        "scripts/cloud/bootstrap.sh",
+        "scripts/cloud/cloud-init.yaml",
+        "Containerfile.headless",
+        "sidecar-pins.json",
+      ];
+      for (const rel of files) {
+        const dest = path.join(dir, rel);
+        mkdirSync(path.dirname(dest), { recursive: true });
+        writeFileSync(dest, readFileSync(path.join(repoRoot, rel), "utf8"), "utf8");
+      }
+      expect(inspectHeadlessProvisioningContract(dir).ok).toBe(true);
+
+      // Reintroduce is_default_branch gating and stale Containerfile.headless default.
+      writeFileSync(
+        path.join(dir, ".github/workflows/headless-release.yml"),
+        readFileSync(path.join(dir, ".github/workflows/headless-release.yml"), "utf8").replace(
+          "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
+          "type=raw,value=latest,enable={{is_default_branch}}",
+        ),
+        "utf8",
+      );
+      writeFileSync(
+        path.join(dir, "Containerfile.headless"),
+        `${readFileSync(path.join(dir, "Containerfile.headless"), "utf8")}\nARG DEVMAP_VERSION=v0.3.2\n`,
+        "utf8",
+      );
+      const drifted = inspectHeadlessProvisioningContract(dir);
+      expect(drifted.ok).toBe(false);
+      expect(drifted.violations.some((v) => v.includes("{{is_default_branch}}"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("DEVMAP_VERSION=v0.3.2"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

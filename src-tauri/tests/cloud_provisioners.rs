@@ -185,8 +185,8 @@ fn cloud_init_provisioner_writes_self_contained_user_data_and_cleans_up() {
     assert!(yaml.contains("write_files:"));
     assert!(yaml.contains("path: /usr/local/share/waylode/bootstrap.sh"));
     assert!(yaml.contains("permissions: '0755'"));
-    assert!(yaml.contains("devcouncil_${DEVMAP_VERSION}_linux_${RELEASE_ARCH}.tar.gz"));
-    assert!(yaml.contains("manvi-${MANVI_VERSION}-linux-${MANVI_ARCH}"));
+    assert!(yaml.contains("waylode-suite-${VERSION}-${SUITE_TARGET}.tar.gz"));
+    assert!(yaml.contains("Waylode_${VERSION}_SHA256SUMS.txt"));
     assert!(!yaml.contains("PRIVATE-KEY-NEVER-EMBEDDED"));
 
     let rendered = render_cloud_init_user_data(
