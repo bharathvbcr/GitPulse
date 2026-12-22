@@ -78,7 +78,7 @@ impl Found {
         self.notes.push((
             dir.to_path_buf(),
             format!(
-                "Waylode could not look for an earlier version's terminal host in {}: {why}. Sessions may still be running there, so they are not offered for reopening.",
+                "Waylode could not look for an earlier version's terminal host in {}: {why}. Sessions may still be running there, so Waylode asks before it reopens one.",
                 dir.display()
             ),
         ));
@@ -105,6 +105,10 @@ struct Turn {
     looks: u64,
 }
 
+/// Told which connection looks, counted from 1, and whether it is its first look.
+#[cfg(test)]
+type Seam = Arc<dyn Fn(u64, bool) + Send + Sync>;
+
 /// The record of earlier hosts, and who is asking them.
 #[derive(Default)]
 pub(super) struct Earlier {
@@ -113,9 +117,12 @@ pub(super) struct Earlier {
     turned: Condvar,
     /// Held for one look, so two do not overwrite each other.
     looking: Mutex<()>,
-    /// Run once before a connection's first look, so a test can hold it there.
+    /// Run before each look a connection makes, so a test can hold it there.
     #[cfg(test)]
-    seam: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    seam: Mutex<Option<Seam>>,
+    /// Folders of earlier versions a test adds to those of this app.
+    #[cfg(test)]
+    also: Mutex<Vec<PathBuf>>,
 }
 
 impl Earlier {
@@ -162,25 +169,27 @@ impl Earlier {
         found.notes.iter().map(|(_, note)| note.clone()).collect()
     }
 
-    /// Whether an earlier host runs the task run `run_id`, or may: one that
-    /// could not be asked answers for every run, as this app's own host does.
-    pub(super) fn may_hold_run(&self, run_id: &str) -> bool {
-        if lock(&self.turn).asked == 0 {
-            return true;
-        }
-        let found = lock(&self.found);
-        found.unsettled()
-            || found.hosts.iter().any(|host| match &host.status {
-                LegacyStatus::Listed { sessions, .. } => sessions
-                    .iter()
-                    .any(|session| session.run_id.as_deref() == Some(run_id)),
-                _ => false,
-            })
+    #[cfg(test)]
+    pub(super) fn before_each_look(&self, seam: impl Fn(u64, bool) + Send + Sync + 'static) {
+        *lock(&self.seam) = Some(Arc::new(seam));
     }
 
     #[cfg(test)]
-    pub(super) fn hold_first_look(&self, seam: impl FnOnce() + Send + 'static) {
-        *lock(&self.seam) = Some(Box::new(seam));
+    fn seam(&self, opened: u64, first: bool) {
+        let seam = lock(&self.seam).clone();
+        if let Some(seam) = seam {
+            seam(opened, first);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn look_also_in(&self, dir: PathBuf) {
+        lock(&self.also).push(dir);
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_for_looks(&self, looks: u64, within: Duration) -> bool {
+        self.wait_until(within, |turn| turn.looks >= looks)
     }
 
     /// Waits until everything found has been asked or is gone.
@@ -252,12 +261,7 @@ impl Inner {
             finished: false,
         };
         #[cfg(test)]
-        {
-            let seam = lock(&self.earlier.seam).take();
-            if let Some(seam) = seam {
-                seam();
-            }
-        }
+        self.earlier.seam(opened, true);
         let looked = self.look(PROTOCOL, FIRST);
         look.finished = true;
         if let Some(events) = self.events() {
@@ -299,6 +303,10 @@ impl Inner {
             found.cannot_look(dir, why);
         }
         let dirs = earlier.dirs.iter().map(PathBuf::as_path);
+        #[cfg(test)]
+        let also = lock(&self.earlier.also).clone();
+        #[cfg(test)]
+        let dirs = dirs.chain(also.iter().map(PathBuf::as_path));
         self.look_into(found, current, dirs, patience)
     }
 
@@ -413,6 +421,8 @@ fn look_again(weak: &Weak<Inner>, opened: u64) {
         if !lock(&inner.earlier.found).unsettled() {
             return;
         }
+        #[cfg(test)]
+        inner.earlier.seam(opened, false);
         let looked = inner.look(PROTOCOL, AGAIN);
         inner.tell(looked);
         if !looked.unsettled {
@@ -485,7 +495,7 @@ fn ask(
     });
     let cannot_ask = |status: LegacyStatus, why: &str| {
         let note = format!(
-            "A terminal host from an earlier Waylode version (protocol {protocol}) could not be asked what it runs: {why}. Its sessions may still be running, so earlier sessions are not offered for reopening until it answers or exits. Waylode asks it again."
+            "A terminal host from an earlier Waylode version (protocol {protocol}) could not be asked what it runs: {why}. Its sessions may still be running, so until it answers or exits, Waylode asks before it reopens an earlier session. Waylode asks the host again."
         );
         Some((status, note))
     };

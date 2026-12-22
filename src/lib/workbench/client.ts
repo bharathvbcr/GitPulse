@@ -764,19 +764,20 @@ async function holdingRuns(scope: { repository_id: string } | { task_id: string 
     workingComplete: pages.every((result, index) => states[index] === "prepared" || !result.has_more),
   };
 }
-export interface RunRelease { released: boolean; reason: string; run: TaskRun }
+export interface RunRelease { released: boolean; uncertain?: true; reason: string; run: TaskRun }
 /**
  * Asks the host to release an attempt that holds its checkout. The host
  * releases only on proof that the owner and agent process are gone; otherwise
  * `released` is false and `reason` says what it found ("still running as pid
- * N", "could not check …").
+ * N", "could not check …"). `uncertain` marks the one refusal a person may
+ * overrule, once told `reason`: ask again with `acknowledgeUncertain`.
  */
-export async function releaseTaskRun(id: string): Promise<RunRelease> {
-  const raw = object(await request("runs.release", { id }));
+export async function releaseTaskRun(id: string, acknowledgeUncertain = false): Promise<RunRelease> {
+  const raw = object(await request("runs.release", { id, ...(acknowledgeUncertain ? { acknowledge_uncertain: true } : {}) }));
   if (raw.ok !== true || typeof raw.released !== "boolean") return invalid();
   const run = taskRun(raw.item);
   if (run.id !== id || (raw.released && (run.state !== "exited" || !run.outcome_uncertain))) return invalid();
-  return { released: raw.released, reason: text(raw.reason), run };
+  return { released: raw.released, ...(!raw.released && raw.uncertain === true ? { uncertain: true as const } : {}), reason: text(raw.reason), run };
 }
 export const RESUMABLE_PROVIDERS = ["claude", "agy"] as const;
 export type ResumableProvider = (typeof RESUMABLE_PROVIDERS)[number];

@@ -920,7 +920,10 @@ releases attempts whose owner can no longer report, through the store's
 `process_birth::{probe, running_since}`, which separate "no such process" from
 "could not check": a recorded agent process must be gone by its creation
 identity, and an attempt with no recorded process needs the launching Waylode
-gone (or this process, after it already wrote `unresolved`). A run whose PTY
+gone (or this process, after it already wrote `unresolved`) and no terminal host of
+an earlier version listing it. Where such a host cannot be asked, only
+`runs.release` with `acknowledge_uncertain`, which the renderer sends once the
+person confirmed, releases it. A run whose PTY
 this process still holds is never touched. The sweep runs at startup and once
 before a `checkout_busy`/`capacity_reached` refusal is returned, and the run
 history's **Release checkout** asks for one run and shows the host's reason when

@@ -1842,10 +1842,13 @@ impl TerminalSessions {
         if self.leaves_sessions_running() {
             return 0;
         }
+        let mut own = std::collections::HashSet::new();
         if self.host_pid().is_some() {
-            let _ = list_sessions(self);
+            if let Ok(listed) = list_sessions(self) {
+                own.extend(listed.into_iter().map(|session| session.id));
+            }
         }
-        self.session_ledger.mark_app_quit()
+        self.session_ledger.mark_app_quit_with(&own)
     }
 
     /// Reconciles leftover `Running` rows on startup against currently live PTYs.
@@ -4765,6 +4768,40 @@ pub fn session_transcript(
                 "Terminal transcripts are only recorded on Unix where gitpulse-ptyd hosts sessions."
                     .into(),
         })
+    }
+}
+
+/// The task runs that the terminal hosts of earlier versions have.
+#[derive(Debug, Default)]
+pub(crate) struct EarlierRuns {
+    pub(crate) listed: std::collections::HashSet<String>,
+    /// Not every such host could be asked, so there may be others.
+    pub(crate) unknown: bool,
+}
+
+/// Asks the hosts of earlier versions now, within some seconds: what they listed
+/// before may have ended since.
+pub(crate) fn earlier_runs(state: &TerminalSessions) -> EarlierRuns {
+    #[cfg(unix)]
+    {
+        let (hosts, unknown) = state.host.earlier_hosts_now();
+        EarlierRuns {
+            unknown: unknown || foreign_holds(&hosts).unverified,
+            listed: hosts
+                .into_iter()
+                .filter_map(|host| match host.status {
+                    host::legacy::LegacyStatus::Listed { sessions, .. } => Some(sessions),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|session| session.run_id)
+                .collect(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        EarlierRuns::default()
     }
 }
 

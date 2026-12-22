@@ -1176,6 +1176,126 @@ fn a_sweep_that_stopped_at_its_page_cap_says_it_is_incomplete() {
 
 // ----- runs held by a Manvi that survives the app --------------------------------
 
+/// Runs of an app before an update, whose terminal host may still be there.
+#[cfg(test)]
+#[cfg(unix)]
+mod earlier_hosts {
+    use super::{host, prepare, process_birth, reaped, repo, seed, strand};
+    use crate::terminal::host::client::earlier_tests::{EarlierHost, Manner, Updated, RUN};
+    use crate::workbench::WorkbenchState;
+    use serde_json::{json, Value};
+    use std::path::PathBuf;
+
+    struct Board {
+        state: WorkbenchState,
+        root: PathBuf,
+        dir: tempfile::TempDir,
+    }
+
+    impl Board {
+        fn new(app: &Updated) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("repo");
+            repo(&root);
+            let state = host(&dir.path().join("profile.sqlite"));
+            state.attach_terminals(app.sessions.clone());
+            seed(&state, &root);
+            Self { state, root, dir }
+        }
+
+        /// A run in `root` that an app which is gone launched.
+        fn left(&self, id: &str, child: Option<(u32, String)>) {
+            prepare(&self.state, &self.root, id).unwrap();
+            let (gone, _) = reaped();
+            strand(&self.state, id, &format!("native-{gone}-1-1"), child);
+        }
+
+        fn release(&self, id: &str, acknowledged: bool) -> Value {
+            let mut input = json!({ "id": id });
+            if acknowledged {
+                input["acknowledge_uncertain"] = json!(true);
+            }
+            self.state
+                .request("runs.release", &input.to_string())
+                .unwrap()
+        }
+    }
+
+    /// The process a run recorded decides, whatever a host that cannot be asked
+    /// might say, and the next run gets the checkout.
+    #[test]
+    fn a_run_whose_process_is_gone_is_over_while_an_earlier_host_is_silent() {
+        let app = Updated::new();
+        let _host = EarlierHost::start(app.dir(), Manner::SaysNothing);
+        app.sessions.connect_host().unwrap();
+        let board = Board::new(&app);
+        board.left(RUN, Some(reaped()));
+        assert_eq!(board.state.reconcile_stale_runs().unwrap(), 1);
+
+        board.left("again", Some(reaped()));
+        let answer = board.release("again", false);
+        assert_eq!(answer["released"], true, "{answer}");
+        prepare(&board.state, &board.root, "next").unwrap();
+    }
+
+    /// Without a recorded process, the host that lists the run decides, and not
+    /// even a person overrules it. It is asked again, so a run that ends by
+    /// itself does not stay.
+    #[test]
+    fn a_run_an_earlier_host_lists_is_kept_until_it_ends_by_itself() {
+        let app = Updated::new();
+        let earlier = EarlierHost::start(app.dir(), Manner::Answers);
+        app.sessions.connect_host().unwrap();
+        let board = Board::new(&app);
+        board.left(RUN, None);
+        assert_eq!(board.state.reconcile_stale_runs().unwrap(), 0);
+        for acknowledged in [false, true] {
+            let answer = board.release(RUN, acknowledged);
+            assert_eq!(answer["released"], false, "{answer}");
+            assert_eq!(answer["uncertain"], Value::Null, "{answer}");
+            let reason = answer["reason"].as_str().unwrap();
+            assert!(reason.contains("Stop it in Sessions"), "{reason}");
+        }
+
+        earlier.now(Manner::AnswersEnded);
+        assert_eq!(board.state.reconcile_stale_runs().unwrap(), 1);
+        prepare(&board.state, &board.root, "next").unwrap();
+    }
+
+    /// A folder that cannot be looked in never answers. The run is kept, the
+    /// answer says what is not known, and a person who was told so can release it.
+    /// That does not reach an agent that is known to be running.
+    #[test]
+    fn an_unusable_folder_leaves_the_release_to_the_person() {
+        let app = Updated::new();
+        let board = Board::new(&app);
+        let unusable = board.dir.path().join("not-a-folder");
+        std::fs::write(&unusable, "").unwrap();
+        app.look_also_in(unusable);
+        app.sessions.connect_host().unwrap();
+        board.left("lost", None);
+        assert_eq!(board.state.reconcile_stale_runs().unwrap(), 0);
+        let answer = board.release("lost", false);
+        assert_eq!(answer["released"], false, "{answer}");
+        assert_eq!(answer["uncertain"], true, "{answer}");
+        let reason = answer["reason"].as_str().unwrap();
+        assert!(reason.contains("not known"), "{reason}");
+        assert!(!reason.contains("still holds"), "{reason}");
+
+        let answer = board.release("lost", true);
+        assert_eq!(answer["released"], true, "{answer}");
+        assert_eq!(answer["item"]["outcome_uncertain"], true);
+
+        let me = std::process::id();
+        let birth = process_birth::read(me).unwrap();
+        board.left("alive", Some((me, birth)));
+        let answer = board.release("alive", true);
+        assert_eq!(answer["released"], false, "{answer}");
+        let reason = answer["reason"].as_str().unwrap();
+        assert!(reason.contains(&format!("pid {me}")), "{reason}");
+    }
+}
+
 mod hosted {
     use super::{judge, managed, no_child, Verdict};
     use crate::harness::hosted::View;

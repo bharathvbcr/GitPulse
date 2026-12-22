@@ -761,6 +761,15 @@ impl HostClient {
         self.inner.rescan()
     }
 
+    /// [`Self::legacy_rescan`], and whether an earlier host may hold more than
+    /// is listed: a folder could not be looked in, or none was asked yet.
+    pub(crate) fn earlier_hosts_now(&self) -> (Vec<super::legacy::LegacyHostReport>, bool) {
+        let asked = self.inner.earlier.wait(earlier::WAIT);
+        self.inner.rescan();
+        let (hosts, unknown) = self.inner.earlier.hosts_and_unknown();
+        (hosts, unknown || !asked)
+    }
+
     fn legacy_dirs_for(&self, protocol: u32) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         for report in self
@@ -1367,7 +1376,6 @@ impl HostClient {
         lock(&self.inner.proxies)
             .values()
             .any(|p| p.run_id.as_deref() == Some(run_id))
-            || self.inner.earlier.may_hold_run(run_id)
     }
 
     /// Whether the host holds `session`, as far as this app can say without
@@ -2735,7 +2743,7 @@ mod earlier;
 
 #[cfg(test)]
 #[path = "client_earlier_tests.rs"]
-mod earlier_tests;
+pub(crate) mod earlier_tests;
 
 #[cfg(test)]
 #[path = "client_tests.rs"]
