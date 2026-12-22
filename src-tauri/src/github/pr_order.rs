@@ -1389,7 +1389,9 @@ pub(crate) fn order_repo_snapshot_with_coordinator(
     options: PrSnapshotOptions,
     coordinator: &PrCoordinator,
 ) -> Result<PrOrderReport, CommandError> {
-    let repo = validate_repo_git_safe(repo_path)?;
+    // Pull request reads need the repository trusted (owner, 2026-12-22). Asked
+    // here, so the answer is the same with and without `gh` on the machine.
+    let repo = crate::engine::validate_repo(repo_path)?;
     let fallback_or_unavailable = |reason: String| -> Result<PrOrderReport, CommandError> {
         if let Ok(mut local_report) =
             order_local_refs_with_coordinator(repo_path, None, pr_numbers, options, coordinator)

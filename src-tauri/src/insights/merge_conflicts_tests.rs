@@ -233,6 +233,8 @@ fn many_pairs_get_the_verdicts_one_merge_each_gives() {
     commit_file(&root, "shared.txt", &text(99));
     for (n, lane) in linked.iter().enumerate() {
         git_in(lane, &["merge", "-q", "--ff-only", "main"]);
+        // First, so that no two lanes make the same commit in the same second.
+        commit_file(lane, &format!("own-{n}.txt"), "work of its own");
         // Four places, two lanes at each: the same edit twice merges, and
         // `seed.txt` is changed by three lanes in three ways.
         commit_file(lane, "shared.txt", &text((n / 2) * 9));

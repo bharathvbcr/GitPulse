@@ -3364,7 +3364,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         Self::landed_branch_unmoved(&repo, branch, landed)?;
         let deleted = Self::delete_branch(repo_path, branch, force)?;
-        Ok(keep_commit_after_landing(&repo, branch, landed, &deleted))
+        Ok(keep_commit_made_since_landing(
+            &repo, branch, landed, &deleted,
+        ))
     }
 
     /// [`Self::delete_branch`], also saying whether the returned commit is the
@@ -6025,7 +6027,7 @@ pub(crate) fn deleted_branch_tip(repo: &Path, said: &str) -> Option<String> {
 
 /// Keeps the commit `branch` was deleted at under a backup ref, if that is not the one
 /// that landed, and says where it is.
-fn keep_commit_after_landing(
+fn keep_commit_made_since_landing(
     repo: &Path,
     branch: &str,
     landed: &str,
@@ -15016,8 +15018,11 @@ mod bound_to_checked_state {
         assert!(!branch_exists(p, "lane"));
 
         // A commit made between the check and the deletion is kept and named.
-        assert_eq!(keep_commit_after_landing(p, "lane", &landed, &landed), None);
-        let said = keep_commit_after_landing(p, "lane", &landed, &newer).unwrap();
+        assert_eq!(
+            keep_commit_made_since_landing(p, "lane", &landed, &landed),
+            None
+        );
+        let said = keep_commit_made_since_landing(p, "lane", &landed, &newer).unwrap();
         assert!(said.contains(&format!("git branch lane {newer}")), "{said}");
         let kept = git_text(
             p,

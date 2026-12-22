@@ -397,7 +397,11 @@ fn landed_with_two_on_top(
 /// Each reason to leave a branch alone, and that it really is: same tip, same
 /// files, no rebase under way, and its restack still on offer. It is for
 /// exactly `why`, and the grandchild waits for the child.
-fn left_alone((repo, stack): (Repo, Vec<StackedBranchNode>), expected: RestackStatus, why: &str) {
+fn left_alone(
+    (repo, stack): (Repo, Vec<StackedBranchNode>),
+    expected: RestackStatus,
+    why: &str,
+) -> Repo {
     let before = (repo.tip("feat/child"), repo.files("feat/child"));
     let grandchild = repo.tip("feat/grandchild");
 
@@ -415,6 +419,7 @@ fn left_alone((repo, stack): (Repo, Vec<StackedBranchNode>), expected: RestackSt
     let meta = GitWriter::read_stack_metadata(repo.path()).unwrap();
     assert_eq!(meta["feat/child"].parent_branch, "main");
     assert!(after.keep_landed.is_none(), "the landing stands");
+    repo
 }
 
 const MOVED: &str = "it moved after the restack was planned";
@@ -532,7 +537,8 @@ fn a_branch_in_the_middle_of_a_rebase_or_bisect_is_left_alone() {
             let tip = repo.tip("feat/child");
             let at = at.into_inner();
             let under_way = git_text(&at, &["status"]).unwrap();
-            left_alone((repo, stack), RestackStatus::Skipped, why);
+            // Kept: the worktree is looked at again below.
+            let _repo = left_alone((repo, stack), RestackStatus::Skipped, why);
             assert_eq!(git_text(&at, &["status"]).unwrap(), under_way);
             // Whoever started it can still end it, and has the branch as it was.
             let end = if why.contains("bisect") {
@@ -1129,14 +1135,14 @@ fn a_landed_worktree_whose_submodule_holds_a_commit_is_kept() {
             }
             let identity = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
             let commit = ["commit", "-q", "--allow-empty", "-m", "only here"];
-            git_text(&sub, &[&identity[..], &commit[..]].concat()).unwrap();
+            // Nobody trusted the submodule in Waylode, so this is not its own git.
+            crate::test_support::git_in(&sub, &[&identity[..], &commit[..]].concat());
             git_text(kept, &["add", "-A"]).unwrap();
             git_text(kept, &["commit", "-q", "-m", "feat/parent: lib"]).unwrap();
         });
         assert!(why.contains("submodule"), "registered {registered}: {why}");
         assert_eq!(
-            git_text(&kept.join("lib"), &["log", "-1", "--format=%s"])
-                .unwrap()
+            crate::test_support::git_stdout(&kept.join("lib"), &["log", "-1", "--format=%s"])
                 .trim(),
             "only here",
             "registered {registered}"

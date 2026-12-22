@@ -37,8 +37,10 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> String {
 }
 
 fn run_wl(args: &[&str]) -> std::process::Output {
+    let logs = tempdir().expect("log dir");
     Command::new(wl_bin())
         .args(args)
+        .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
         .output_locked()
         .expect("spawn wl")
 }
@@ -221,7 +223,7 @@ fn wl_provenance_and_landed_exit_two_on_invalid_args_and_untrusted_repo() {
         .expect("git init");
     assert!(init.status.success());
     let cfg = Command::new("git")
-        .args(["config", "--local", "core.fsmonitor", "/bin/true"])
+        .args(["config", "--local", "core.fsmonitor", "./watch-hook"])
         .current_dir(untrusted)
         .output_locked()
         .expect("git config");

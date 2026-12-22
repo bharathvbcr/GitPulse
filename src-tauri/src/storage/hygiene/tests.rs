@@ -899,7 +899,7 @@ fn invoke_waylode_rustc_prune_parses_valid_json_and_handles_corrupt_exit_and_tim
     )
     .unwrap_err();
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(3)),
         "timeout took too long: {:?}",
         started.elapsed()
     );

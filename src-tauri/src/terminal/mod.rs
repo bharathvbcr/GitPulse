@@ -16182,6 +16182,20 @@ mod tests {
         (state, ledger, spawned.id)
     }
 
+    /// Who the ledger file, not the memory in front of it, says closed `id`.
+    #[cfg(unix)]
+    fn stored_closer(ledger: &session_ledger::SessionLedger, id: &str) -> Option<String> {
+        ledger.flush_deferred();
+        rusqlite::Connection::open(ledger.path().unwrap())
+            .unwrap()
+            .query_row(
+                "SELECT closed_by FROM session_ledger_rows WHERE terminal_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     #[cfg(unix)]
     fn is_listed(state: &TerminalSessions, id: &str) -> bool {
         list_sessions(state)
@@ -16218,10 +16232,10 @@ mod tests {
             assert_eq!(record["origin"], origin.as_str());
             assert_eq!(record["launcher"], "claude");
             assert!(record["repo"].as_str().unwrap().ends_with("repo"));
-            let stored = std::fs::read_to_string(ledger.path().unwrap()).unwrap();
-            assert!(
-                stored.contains(&format!("\"closed_by\":\"{}\"", origin.as_str())),
-                "ledger row lacks closed_by={origin}: {stored}"
+            assert_eq!(
+                stored_closer(&ledger, &id).as_deref(),
+                Some(origin.as_str()),
+                "the ledger row lacks closed_by={origin}"
             );
         }
     }
@@ -16256,10 +16270,9 @@ mod tests {
             .filter(|l| l.contains("kill_skipped_protected"))
             .count();
         assert_eq!(skipped, 4, "every skip is recorded");
-        assert!(
-            !std::fs::read_to_string(ledger.path().unwrap())
-                .unwrap()
-                .contains("closed_by"),
+        assert_eq!(
+            stored_closer(&ledger, &id),
+            None,
             "a skipped close is not the session's closer"
         );
         // A direct close of that one tab still works, and so does quit.

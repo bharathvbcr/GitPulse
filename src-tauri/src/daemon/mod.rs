@@ -119,9 +119,10 @@ pub fn serve_unix_socket(
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                 let cfg = config.clone();
                 let flag = Arc::clone(&shutdown);
-                let _ = std::thread::Builder::new()
-                    .name("wayloded-rpc-conn".to_string())
-                    .spawn(move || {
+                let _ = crate::supervisor::spawn_one_of_many(
+                    "wayloded-rpc-conn",
+                    "wayloded-rpc-conn",
+                    move || {
                         let Ok(writer_stream) = stream.try_clone() else {
                             return;
                         };
@@ -132,7 +133,8 @@ pub fn serve_unix_socket(
                                 flag.store(true, Ordering::Release);
                             }
                         }
-                    });
+                    },
+                );
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(15));

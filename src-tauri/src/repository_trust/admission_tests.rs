@@ -1252,10 +1252,16 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     // full trust check (`github::list_pull_requests_for_repo`,
     // `view_pull_request`, `discover_github_remote`), and the owner decided on
     // 2026-12-22 that they stay refused in an inert repository.
+    //
+    // `waylode_best_of_n_list` and `waylode_best_of_n_compare` show races between
+    // agents, which only a trusted repository can start. They keep the approval
+    // they were merged with.
     const NEEDS_APPROVAL: &[&str] = &[
         "waylode_agent_peek",
         "waylode_agent_peers",
         "waylode_agent_status",
+        "waylode_best_of_n_compare",
+        "waylode_best_of_n_list",
         "waylode_pr_checks",
         "waylode_pr_list",
         "waylode_pr_order",

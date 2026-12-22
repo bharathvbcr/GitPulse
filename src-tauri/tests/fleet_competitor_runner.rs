@@ -357,12 +357,10 @@ exit 1
         shim_dir.path().display(),
         orig_path.to_string_lossy()
     );
-    // SAFETY: This test runs in its own integration test binary and restores PATH before returning.
-    unsafe {
-        std::env::set_var("PATH", &new_path);
-    }
+    let serial = common::env::env_serial();
+    let _env = common::env::bind_env(&serial).set("PATH", &new_path);
 
-    let result = std::panic::catch_unwind(|| {
+    {
         let discovered = discover_fleet_oss_tools();
         for tool_id in ["wt", "git-town", "gtr"] {
             let sel = select_competitor_tool(tool_id, &discovered)
@@ -400,14 +398,5 @@ exit 1
         assert!(gtr_out.cpu_ms > 0.0);
         assert!(gtr_out.rss_kib > 0.0);
         assert!(gtr_out.disk_bytes > 0);
-    });
-
-    // SAFETY: Restore original PATH.
-    unsafe {
-        std::env::set_var("PATH", orig_path);
-    }
-
-    if let Err(payload) = result {
-        std::panic::resume_unwind(payload);
     }
 }

@@ -124,7 +124,7 @@ const APPROVED_WRITES: [ApprovedWrite; 8] = [
     ApprovedWrite {
         file: "hooks/pre_push.rs",
         function: "install_pre_push_hook_with_options",
-        call: INSTALLER,
+        call: "git_captured_with_stdin_timeout(trusted.path(),&[",
         argv: r#""--local","core.hooksPath",&shim_str"#,
         after: "",
     },

@@ -212,7 +212,8 @@ fn clustering_and_stacked_prs_work_on_main() {
     let pr22 = plan.actions.iter().find(|a| a.pr_number == 22).unwrap();
 
     assert_eq!(pr10.action, PrPlanActionKind::SkipConflict);
-    assert_eq!(pr11.action, PrPlanActionKind::SkipConflict);
+    // Clean itself, and held back because the one it is stacked on conflicts.
+    assert_eq!(pr11.action, PrPlanActionKind::SkipDependency);
     assert_eq!(pr20.action, PrPlanActionKind::Merge);
     assert_eq!(pr21.action, PrPlanActionKind::Merge);
     assert_eq!(pr22.action, PrPlanActionKind::CloseDuplicate);

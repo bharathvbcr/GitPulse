@@ -576,12 +576,13 @@ fn evaluate_race_fusion_synthesizes_ephemeral_trees_for_dirty_candidates_with_ze
     let before_head_b = git(&wt_b, &["rev-parse", "HEAD"]);
 
     // Double-gate: compile-time feature + runtime env var.
-    std::env::set_var("WAYLODE_RESEARCH_PATCH_FUSION", "1");
+    let serial = common::env::env_serial();
+    let fusion_on = common::env::bind_env(&serial).set("WAYLODE_RESEARCH_PATCH_FUSION", "1");
     let cfg = waylode_lib::engine::research_patch_fusion::FusionConfig::default();
     let report = coordinator
         .evaluate_race_fusion(&race.id, &cfg, None, None)
         .expect("evaluate_race_fusion");
-    std::env::remove_var("WAYLODE_RESEARCH_PATCH_FUSION");
+    drop(fusion_on);
 
     let after_objects = collect_object_files(&objects_dir);
     let after_refs = git(&root, &["show-ref"]);

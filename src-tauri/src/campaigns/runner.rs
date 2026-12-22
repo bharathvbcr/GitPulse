@@ -890,9 +890,10 @@ fn dispatch_ready_nodes(
                     let wd_node_id = node_id.clone();
                     let wd_base_oid = base_oid.clone();
                     let wd_completed = Arc::clone(&completed);
-                    let _ = std::thread::Builder::new()
-                        .name(format!("campaign-node-timeout-{node_id}"))
-                        .spawn(move || {
+                    let _ = crate::supervisor::spawn_one_of_many(
+                        format!("campaign-node-timeout-{node_id}"),
+                        "campaign-node-timeout",
+                        move || {
                             if matches!(
                                 done_rx.recv_timeout(timeout),
                                 Err(mpsc::RecvTimeoutError::Timeout)
@@ -925,7 +926,8 @@ fn dispatch_ready_nodes(
                                     },
                                 );
                             }
-                        });
+                        },
+                    );
                 }
                 if !completed.load(Ordering::Acquire) {
                     runner

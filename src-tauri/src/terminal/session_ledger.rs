@@ -2063,9 +2063,10 @@ impl SessionLedger {
         let state = self.state.clone();
         let pending_flush = self.pending_flush.clone();
         let path_for_log = self.path.clone();
-        match std::thread::Builder::new()
-            .name("session-ledger-flusher".into())
-            .spawn(move || loop {
+        match crate::supervisor::spawn_one_of_many(
+            "session-ledger-flusher",
+            "session-ledger-flusher",
+            move || loop {
                 {
                     let (lock, cvar) = &*pending_flush;
                     let mut pending = lock
@@ -2100,7 +2101,8 @@ impl SessionLedger {
                         break;
                     }
                 }
-            }) {
+            },
+        ) {
             Ok(handle) => {
                 *slot = Some(handle);
             }
@@ -3525,23 +3527,20 @@ fn open_staged_ledger(db_path: &Path) -> Result<Connection, String> {
 /// nothing.
 pub(crate) fn convert_jsonl_to_sqlite(jsonl_path: &Path, db_path: &Path) -> Result<(), String> {
     let store = open_or_init_sqlite_store(db_path, Some(jsonl_path), None)?;
-    // One file is installed, so nothing may be left in the write-ahead log.
-    store
+    // One file is installed, so nothing may be left in the write-ahead log. Out
+    // of WAL mode, like every other installed store, a mere read of it leaves no
+    // `-wal` and `-shm` beside it either; the app turns WAL on when it opens it.
+    let mode: String = store
         .conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .map_err(|e| format!("cannot checkpoint {}: {e}", db_path.display()))
-        .and_then(|busy| {
-            if busy == 0 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "cannot checkpoint {}: it is in use",
-                    db_path.display()
-                ))
-            }
-        })
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .map_err(|e| format!("cannot checkpoint {}: {e}", db_path.display()))?;
+    if mode != "delete" {
+        return Err(format!(
+            "cannot checkpoint {}: it is in use",
+            db_path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Validates a staged SQLite session ledger file's schema version and row
@@ -5442,6 +5441,12 @@ mod tests {
         .unwrap();
         convert_jsonl_to_sqlite(&jsonl_path, &staged).unwrap();
         validate_sqlite_session_ledger(&staged).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            assert!(
+                !sqlite_sidecar_path(&staged, suffix).exists(),
+                "reading it left a {suffix} file"
+            );
+        }
 
         // Only the one file is installed.
         let profile = tempfile::tempdir().unwrap();

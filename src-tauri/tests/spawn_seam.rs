@@ -1045,6 +1045,11 @@ fn test_only_files(src_root: &Path, files: &[PathBuf]) -> BTreeSet<PathBuf> {
                     decl.name
                 )
             });
+            // Build-script source that a test also includes is outside `src/`, so
+            // no scan of `src/` could take it for production.
+            if !resolved.starts_with(src_root) {
+                continue;
+            }
             assert!(
                 walked.contains(&resolved),
                 "{} declares test-only `mod {};` at {}, which the walk of \

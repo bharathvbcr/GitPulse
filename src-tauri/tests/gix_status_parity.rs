@@ -568,7 +568,6 @@ fn cases() -> Vec<Case> {
         c("submodule_new_commit", submodule_new_commit),
         c("submodule_modified_content", submodule_modified_content),
         c("submodule_untracked_content", submodule_untracked_content),
-        c("sparse_cone", sparse_cone),
         c("case_rename_staged", case_rename_staged),
         c("case_rename_on_disk_only", case_rename_on_disk_only),
         c("crlf_autocrlf_true_clean", crlf_autocrlf_true_clean),
@@ -643,6 +642,18 @@ fn gix_status_matches_git_status_u_z_across_all_cases() {
         failures.is_empty(),
         "gix status diverged from git:\n{}",
         failures.join("\n")
+    );
+}
+
+/// gix skips every entry a sparse checkout leaves out, and git reports an edit to
+/// one that is on disk. So a sparse checkout is git's to answer.
+#[test]
+fn a_sparse_checkout_is_left_to_git() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = sparse_cone(dir.path());
+    assert_eq!(
+        porcelain_v1_z_for_test(&cwd).expect("gix status must not error"),
+        None
     );
 }
 

@@ -319,6 +319,7 @@ fn hold_entangled(repo: &Path, steps: &mut [Step]) -> Result<(), CommandError> {
         let range = format!("{}..{}", step.fork_point, step.old_tip);
         let listed = git_text(repo, &["rev-list", &range, "--"])?;
         let commits: HashSet<&str> = listed.lines().collect();
+        let merges = GitWriter::merge_commits_since(repo, &step.fork_point, &step.old_tip)?;
         for (oid, inner) in heads.lines().filter_map(|line| line.split_once(' ')) {
             if oid == step.old_tip
                 || !commits.contains(oid)
@@ -326,13 +327,16 @@ fn hold_entangled(repo: &Path, steps: &mut [Step]) -> Result<(), CommandError> {
             {
                 continue;
             }
-            held.push((
-                step.branch.clone(),
-                format!(
+            // A branch that was merged in is not stacked below it, and no restack
+            // keeps the merge: that is the reason to give.
+            let why = match merges.first() {
+                Some(merge) => would_flatten(merge),
+                None => format!(
                     "'{inner}' is a branch inside its commits, though not recorded in its stack. \
                      Restacked one by one the two would come apart; the Restack button moves both"
                 ),
-            ));
+            };
+            held.push((step.branch.clone(), why));
             held.push((
                 inner.to_string(),
                 format!(
@@ -637,6 +641,13 @@ fn unanswered(error: CommandError) -> Stopped {
     skipped(format!("could not be checked: {}", error.message()))
 }
 
+fn would_flatten(merge: &str) -> String {
+    format!(
+        "it contains the merge commit {}, which an automatic restack would flatten",
+        short(merge)
+    )
+}
+
 /// Rewrites one branch. The order is the point: the hold comes before the check
 /// for an agent, that check is made again under the repository lock, and the
 /// record names the new tip before the ref does.
@@ -660,10 +671,7 @@ fn rewrite(
     if let Some(merge) = merges.first() {
         return Err(Stopped {
             status: RestackStatus::Suggested,
-            why: format!(
-                "it contains the merge commit {}, which an automatic restack would flatten",
-                short(merge)
-            ),
+            why: would_flatten(merge),
         });
     }
     let published = restack_facts::published(repo, &branch, &onto, &fork_point, &old_tip)

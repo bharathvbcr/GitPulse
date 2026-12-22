@@ -25,6 +25,7 @@ use waylode_lib::terminal::orchestrate::OrchestrateCall;
 const MCP_BIN: &str = env!("CARGO_BIN_EXE_waylode-mcp");
 
 fn init_repo(trust: bool) -> tempfile::TempDir {
+    common::unmetered_spawns();
     let dir = tempfile::tempdir().expect("tempdir");
     let run = |args: &[&str]| {
         let status = Command::new("git")
@@ -47,7 +48,9 @@ fn init_repo(trust: bool) -> tempfile::TempDir {
 }
 
 fn call_mcp_tool_raw(name: &str, arguments: Value) -> Value {
+    let logs = tempfile::tempdir().expect("log dir");
     let mut child = Command::new(MCP_BIN)
+        .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

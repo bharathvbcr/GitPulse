@@ -3407,9 +3407,10 @@ impl CandidateLauncher for CliCandidateLauncher {
         let child_for_stop = Arc::clone(&child_slot);
         let cand_id = req.candidate_id.clone();
 
-        let _ = std::thread::Builder::new()
-            .name(format!("best-of-n-cli-wait-{cand_id}"))
-            .spawn(move || {
+        let _ = crate::supervisor::spawn_one_of_many(
+            format!("best-of-n-cli-wait-{cand_id}"),
+            "best-of-n-cli-wait",
+            move || {
                 let status = loop {
                     let poll = {
                         let mut guard = child_for_wait
@@ -3443,7 +3444,8 @@ impl CandidateLauncher for CliCandidateLauncher {
                     cost_usd: 0.0,
                     error,
                 });
-            });
+            },
+        );
 
         Ok(ActiveCandidateHandle::new(
             Some(format!("pid:{pid}")),

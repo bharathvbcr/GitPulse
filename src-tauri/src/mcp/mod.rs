@@ -12905,10 +12905,6 @@ mod tests {
             "waylode_host_load",
             "one host load / governor / relief status object, no list",
         ),
-        (
-            "waylode_stack_restack",
-            "one restack proposal; its branches are bounded by the stack below one branch",
-        ),
         ("waylode_provenance", "one provenance record, no list"),
         ("waylode_landed", "one landing record, no list"),
         ("waylode_pr_review", "one review receipt, no list"),
@@ -12941,6 +12937,10 @@ mod tests {
     /// test checks the schema does declare an array, so the claim cannot be a
     /// tool that simply has none.
     const EMPTY_ON_FIXTURES: &[(&str, &str)] = &[
+        (
+            "waylode_stack_restack",
+            "nothing is stacked on the fixture branch; the list is bounded by the stack below one branch",
+        ),
         (
             "waylode_task_view",
             "no evidence or gap rows on the fixture board; the row cut is held by the ledger cap tests",
@@ -17221,6 +17221,26 @@ mod tests {
             (
                 "waylode_pr_execute_plan",
                 json!({ "repo_path": repo, "plan_hash": "probe", "approval_receipt": "probe" }),
+            ),
+            (
+                "waylode_best_of_n_start",
+                best_of_n_start_arguments(repo, "probe"),
+            ),
+            (
+                "waylode_best_of_n_verify",
+                json!({ "repo_path": repo, "race_id": "r", "candidate_id": "c" }),
+            ),
+            (
+                "waylode_best_of_n_promote",
+                json!({ "repo_path": repo, "race_id": "r", "candidate_id": "c" }),
+            ),
+            (
+                "waylode_best_of_n_cancel",
+                json!({ "repo_path": repo, "race_id": "r" }),
+            ),
+            (
+                "waylode_best_of_n_record_run",
+                json!({ "repo_path": repo, "race_id": "r", "candidate_id": "c", "status": "failed" }),
             ),
         ];
         // Every tool that is not read-only must be probed here on the inert

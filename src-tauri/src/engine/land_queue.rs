@@ -22683,10 +22683,7 @@ exit 0
     fn resolve_request_session_falls_back_to_commit_trailer_before_hydration() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
-        git(repo, &["init", "-b", "main"]);
-        git(repo, &["config", "user.name", "Test"]);
-        git(repo, &["config", "user.email", "test@example.com"]);
-        crate::test_support::trust_repo(repo);
+        crate::test_support::git_in(repo, &["init", "-b", "main"]);
 
         std::fs::write(repo.join("f.txt"), "hello\n").unwrap();
         git(repo, &["add", "f.txt"]);

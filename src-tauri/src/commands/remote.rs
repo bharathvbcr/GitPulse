@@ -37,9 +37,10 @@ pub(crate) fn spawn_background_trailer_hydration(repo_path: String) {
         }
     }
 
-    let spawn_result = std::thread::Builder::new()
-        .name("waylode-trailer-hydrate".to_string())
-        .spawn(move || {
+    let spawn_result = crate::supervisor::spawn_one_of_many(
+        "waylode-trailer-hydrate",
+        "waylode-trailer-hydrate",
+        move || {
             struct ActiveGuard(String);
             impl Drop for ActiveGuard {
                 fn drop(&mut self) {
@@ -75,7 +76,8 @@ pub(crate) fn spawn_background_trailer_hydration(repo_path: String) {
                     );
                 }
             }
-        });
+        },
+    );
 
     if let Err(err) = spawn_result {
         let mut active = active_hydration_repos()
