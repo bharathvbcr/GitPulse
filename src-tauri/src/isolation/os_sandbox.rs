@@ -2402,7 +2402,17 @@ mod tests {
                     "SESSION_MANAGER",
                 ]
             );
-            assert!(wrapped.env.is_empty());
+            // No proxy address: the bridge inside the sandbox exports its own.
+            // Only the switch that lets commits work without the signing agent.
+            let set = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+            assert_eq!(
+                wrapped.env,
+                [
+                    set("GIT_CONFIG_COUNT", "1"),
+                    set("GIT_CONFIG_KEY_0", "commit.gpgsign"),
+                    set("GIT_CONFIG_VALUE_0", "false"),
+                ]
+            );
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
