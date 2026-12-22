@@ -5149,7 +5149,8 @@ impl Takeover {
         );
         // What the ring holds was drawn at the size the PTY had until now.
         if changed_size {
-            self.size_mark.note_resize();
+            self.size_mark
+                .note_resize(bounded_pty_size(rows, cols).cols);
         }
         Ok(self.spawned)
     }
@@ -6716,6 +6717,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let ring = Arc::new(Mutex::new(ring::Ring::for_session(
         &engine.ring_taps,
         &session_id,
+        size.cols,
     )));
     let telemetry = engine
         .orchestration
@@ -7896,7 +7898,7 @@ pub(in crate::terminal) fn engine_resize_session(
     if entry_rows.load(Ordering::Acquire) != size.rows
         || entry_cols.load(Ordering::Acquire) != size.cols
     {
-        entry_mark.note_resize();
+        entry_mark.note_resize(size.cols);
     }
     entry_rows.store(size.rows, Ordering::Release);
     entry_cols.store(size.cols, Ordering::Release);
