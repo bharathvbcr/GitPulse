@@ -1130,6 +1130,25 @@ fn a_line_printed_over_too_often_is_hidden_to_its_end_and_no_further() {
     assert!(out.matches("refreshing").count() == 300);
 }
 
+/// What was printed last before the line is hidden is looked at too, on whichever
+/// redraw that comes: here the 17th.
+#[test]
+fn a_value_printed_just_before_a_line_is_hidden_is_not_saved() {
+    let line = format!("{} password: {}\r", "x".repeat(3890), ".".repeat(20));
+    let there = "\x1b[3902G";
+    for redraws in 1..40 {
+        let mut text = line.clone();
+        for redraw in 0..redraws {
+            text += there;
+            text += &["a", "b"][redraw % 2].repeat(20);
+        }
+        text += &format!("{there}{VALUE}\x1b[1C!\r\nshown\r\n");
+        let out = through_at(4096, text.as_bytes(), &[]);
+        assert!(!out.contains(VALUE), "{redraws} redraws");
+        assert!(out.ends_with("shown\r\n"));
+    }
+}
+
 /// The same whole, and in pieces of `size`.
 fn however_cut_in(columns: u16, text: &str, size: usize) -> String {
     let whole = through_at(columns, text.as_bytes(), &[]);

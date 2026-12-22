@@ -342,6 +342,9 @@ What it can miss, because it follows one line and not the whole screen:
   box, or whose value starts on the line after its name (YAML);
 * a secret that wraps in the row being printed while the terminal is resized: the
   program still wraps for the old width;
+* a value on a line that about 16 KiB has been printed over: the name is forgotten
+  by then, so a value printed again without it is saved, and now and then one
+  printed with it;
 * a token run into the word before it (`okghp_…`), an unquoted value after its
   first word (`password: correct horse`), a value that follows a flag without `=`
   or a known name (`mysql -p…`, `gpg --passphrase …`), and names the rules do not

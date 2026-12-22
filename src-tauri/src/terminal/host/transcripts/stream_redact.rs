@@ -695,6 +695,8 @@ impl StreamRedactor {
             return;
         }
         if line.looked >= LOOKED_MAX && self.may_show_a_secret(&text) {
+            // What was printed since the last look is not hidden by this.
+            self.look();
             self.line.hidden = true;
             self.line.only = None;
             self.line.cells = Vec::new();
