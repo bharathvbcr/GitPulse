@@ -7991,6 +7991,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
             a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
+            a2a::refuse_replacing_claims(&a.repo_path, &a.to_agent)?;
             // Refuse before the lane claim, worktree creation, and task update below:
             // a kickoff that is refused at the post must not leave them behind.
             crate::engine::agent_bus::require_agent_sender(&a.from_agent)
@@ -8038,7 +8039,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     candidate_files: a.claimed_files.clone().unwrap_or_default(),
                     candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
                     scope_source: crate::preflight_policy::PreflightScopeSource::default(),
-                    exclude_agent_id: Some(a.to_agent.clone()),
+                    // Its own earlier claims count too: this replaces them.
+                    exclude_agent_id: None,
                     exclude_session_id: None,
                     exclude_run_id: None,
                     isolate_worktree: a.isolate_worktree.unwrap_or(true),

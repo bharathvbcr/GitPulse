@@ -838,7 +838,15 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         &caller,
         &reconciled,
         &rich.base,
-        a.claimed_files.is_some() || a.claimed_symbols.is_some(),
+        a.claimed_files.is_some()
+            || a.claimed_symbols.is_some()
+            || !presence.is_empty()
+            || rich.capabilities.is_some()
+            || rich.model.is_some()
+            || rich.availability.is_some()
+            || rich.current_task_id.is_some()
+            || rich.current_task_summary.is_some()
+            || rich.workspace_paths.is_some(),
     )?;
 
     let has_bindings = provider_session_id.is_some()
@@ -900,8 +908,9 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     }))
 }
 
-/// Refuses a registration that would rename or rebind the record of a peer that is running and
-/// is not the caller, or claim files as it. Without it, registering a live peer's id with one's
+/// Refuses a registration that would change the record of a peer that is running and is not the
+/// caller, or claim files as it: such a call may say that the peer is still there and no more.
+/// `describes` is whether the call carries claims, presence or capabilities. Without it, registering a live peer's id with one's
 /// own pid makes the caller pass as that peer everywhere else.
 ///
 /// A record nobody is running in may be replaced, the caller's own may be changed, and sending
@@ -913,7 +922,7 @@ fn refuse_peer_takeover(
     caller: &CallerIdentity,
     reconciled: &[agent_bus::ReconciledPeer],
     update: &PeerUpsert,
-    claims: bool,
+    describes: bool,
 ) -> Result<(), String> {
     let given = |value: &Option<String>| {
         value
@@ -959,8 +968,12 @@ fn refuse_peer_takeover(
             && keeps(&sid, &held.provider_session_id)
             && keeps(&tid, &held.terminal_session_id)
             && keeps(&given(&update.run_id), &held.run_id)
-            && (update.pid.is_none() || update.pid == held.pid);
-        if claims || !unchanged {
+            && (update.pid.is_none() || update.pid == held.pid)
+            && keeps(&given(&update.role), &held.role)
+            && keeps(&given(&update.branch), &held.branch)
+            && (update.worktree_path.is_empty() || update.worktree_path == held.worktree_path)
+            && update.auto_wake.is_none_or(|wake| wake == held.auto_wake);
+        if describes || !unchanged {
             return Err(format!(
                 "peer_takeover_refused: '{}' is a running peer and the caller does not prove to be it; register under another peer_id or role",
                 held.peer_id
@@ -1848,6 +1861,44 @@ pub(super) fn require_claims_owner(
         .iter()
         .any(|p| in_role(p) && p.record.provider_session_id == mine);
     Ok(mine.filter(|_| holds_role))
+}
+
+/// Refuses to give `agent_id` new claims in place of ones a running peer other than the caller
+/// holds. A kickoff writes the claims of the agent it names, and a claim replaces the one
+/// before it, so this is [`require_claims_owner`] for a name the caller does not speak as.
+pub(super) fn refuse_replacing_claims(repo_path: &str, agent_id: &str) -> Result<(), String> {
+    let name = agent_id.trim();
+    let Some(held) = agent_bus::list_lanes(repo_path)
+        .map_err(CommandError::into_message)?
+        .into_iter()
+        .find(|lane| lane.agent_id == name)
+        .filter(|lane| !lane.claimed_files.is_empty() || !lane.claimed_symbols.is_empty())
+    else {
+        return Ok(());
+    };
+    let caller = resolve_caller_identity();
+    let reconciled =
+        agent_bus::list_reconciled_peers(repo_path).map_err(CommandError::into_message)?;
+    let mine = proven_caller_session(&caller, &reconciled);
+    if mine.is_some() && held.session_id == mine {
+        return Ok(());
+    }
+    // Not knowing whether the holder still runs is no reason to take its claims.
+    let holder = reconciled.iter().find(|p| {
+        matches!(p.liveness.as_str(), "live" | "unknown")
+            && !caller_is_peer_process(&caller, p)
+            && (mine.is_none() || p.record.provider_session_id != mine)
+            && (p.record.peer_id == name
+                || p.record.role.as_deref() == Some(name)
+                || (held.session_id.is_some() && p.record.provider_session_id == held.session_id))
+    });
+    match holder {
+        None => Ok(()),
+        Some(peer) => Err(format!(
+            "claims_held: '{name}' already holds claims made by the running peer '{}', and a kickoff would replace them; send it a message or a handoff, or kick off another agent",
+            peer.record.peer_id
+        )),
+    }
 }
 
 /// Refuses `force_busy` on a terminal that another live agent session is running in:
@@ -4310,16 +4361,22 @@ mod unit_tests {
                 .expect("owning caller may kick off agent")
         };
         // With no scope, in the checkout where step 2 left the target claiming a file, the
-        // launch preflight (`evaluate_launch_preflight`, layer 1) holds the launch: the
-        // transfer recorded that claim under the target's run, which its own exclusion of
-        // the target does not name.
+        // launch preflight (`evaluate_launch_preflight`, layer 1) holds the launch. The
+        // target's own claims count, as its lane and as its run, because a kickoff would
+        // replace them.
         let held = kickoff(None);
         assert_eq!(held["ok"], false, "{held}");
         assert_eq!(held["refused"], true, "{held}");
         assert_eq!(held["code"], "preflight_conflict", "{held}");
         let hits = &held["preflight"]["claim_hits"];
-        assert_eq!(hits.as_array().map(Vec::len), Some(1), "{held}");
-        assert_eq!(hits[0]["holder"], "run:claude:other", "{held}");
+        let holders: Vec<_> = hits
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|hit| hit["holder"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(holders.len(), 2, "{held}");
+        assert!(holders.contains(&"run:claude:other"), "{held}");
         assert_eq!(
             hits[0]["overlapping_files"],
             json!(["src/owned.rs"]),
@@ -4563,6 +4620,115 @@ mod unit_tests {
             "provider_session_id": "55555555-5555-4555-8555-555555555503" }))
         .expect("a dead peer may be replaced");
         assert_eq!(record("claude:victim").unwrap().pid, Some(intruder.pid()));
+    }
+
+    /// Knowing a peer's ids is not being it: a caller that cannot show it is the peer may say
+    /// the peer is there, and change nothing.
+    #[test]
+    fn an_unproven_caller_only_refreshes_a_running_peer() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let (victim, caller) = (StandInProcess::spawn(), StandInProcess::spawn());
+        let sid = "55555555-5555-4555-8555-555555555541";
+        register_test_peer(
+            &repo_str,
+            "claude:victim",
+            Some(sid),
+            victim.pid(),
+            crate::workbench::process_birth::started_unix_nanos(victim.pid()),
+        );
+        let register = |extra: Value| {
+            let mut args = json!({ "repo_path": repo_str, "provider": "claude",
+                "peer_id": "claude:victim", "provider_session_id": sid });
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            super::super::handle_tool_call("waylode_agent_register", &args)
+        };
+        let _ancestor = TestAncestor::bind(caller.pid());
+        let stored = || {
+            let mut peers = agent_bus::list_stored_peers(&repo_str).unwrap();
+            for peer in &mut peers {
+                peer.updated_at_ms = 0;
+            }
+            peers
+        };
+        let before = stored();
+        for change in [
+            json!({ "role": "reviewer" }),
+            json!({ "branch": "someone-elses" }),
+            json!({ "wake_mode": "auto" }),
+            json!({ "status_note": "done here" }),
+            json!({ "model": "other" }),
+        ] {
+            let err = register(change.clone()).expect_err(&change.to_string());
+            assert!(err.contains("peer_takeover_refused"), "{change}: {err}");
+            assert_eq!(stored(), before, "{change}");
+        }
+        drop(_ancestor);
+        let _ancestor = TestAncestor::bind(victim.pid());
+        register(json!({ "role": "reviewer" })).expect("the peer itself may");
+    }
+
+    /// A kickoff writes the claims of the agent it names.
+    #[test]
+    fn a_kickoff_does_not_replace_the_claims_of_a_running_peer() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let (victim, caller) = (StandInProcess::spawn(), StandInProcess::spawn());
+        for (peer, sid, process) in [
+            (
+                "claude:victim",
+                "55555555-5555-4555-8555-555555555551",
+                &victim,
+            ),
+            (
+                "claude:caller",
+                "55555555-5555-4555-8555-555555555552",
+                &caller,
+            ),
+        ] {
+            register_test_peer(
+                &repo_str,
+                peer,
+                Some(sid),
+                process.pid(),
+                crate::workbench::process_birth::started_unix_nanos(process.pid()),
+            );
+        }
+        {
+            let _ancestor = TestAncestor::bind(victim.pid());
+            super::super::handle_tool_call(
+                "waylode_worktree_claim",
+                &json!({ "repo_path": repo_str, "agent_id": "claude:victim", "branch": "main",
+                    "claimed_files": ["src/a.rs"] }),
+            )
+            .unwrap();
+        }
+        let lanes = || {
+            let mut lanes: Vec<_> = agent_bus::list_lanes(&repo_str)
+                .unwrap()
+                .into_iter()
+                .map(|lane| (lane.agent_id, lane.claimed_files))
+                .collect();
+            lanes.sort();
+            lanes
+        };
+        let before = lanes();
+        let _ancestor = TestAncestor::bind(caller.pid());
+        for force in [false, true] {
+            let err = super::super::handle_tool_call(
+                "waylode_kickoff_agent",
+                &json!({ "repo_path": repo_str, "from_agent": "claude:caller",
+                    "to_agent": "claude:victim", "task_id": "t-1", "branch": "feat/t-1",
+                    "claimed_files": ["src/b.rs"], "isolate_worktree": false, "force": force }),
+            )
+            .expect_err("the victim's claims are its own");
+            assert!(err.contains("claims_held"), "{err}");
+            assert_eq!(lanes(), before);
+        }
     }
 
     /// The upsert drops a session id that is not one and then matches by terminal, so the
