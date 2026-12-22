@@ -426,7 +426,8 @@ fn random_key() -> Vec<String> {
 #[test]
 fn a_private_key_is_hidden_whatever_is_drawn_around_its_lines() {
     let lines = random_key();
-    let frames: [(&str, fn(&str) -> String); 14] = [
+    type Frame = fn(&str) -> String;
+    let frames: [(&str, Frame); 14] = [
         ("cat -e", |l| format!("{l}$")),
         ("a box", |l| format!("\u{2502} {l} \u{2502}")),
         ("an ascii box", |l| format!("| {l} |")),

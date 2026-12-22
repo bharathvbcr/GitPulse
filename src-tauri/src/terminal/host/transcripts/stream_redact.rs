@@ -1128,7 +1128,8 @@ impl StreamRedactor {
         if let Some((marker, end)) = key_marker(&text.to_ascii_lowercase(), "-----end") {
             self.key = None;
             let runs = key_runs(&text[..marker], key.after_line).0;
-            return vec![runs.first().map_or(marker, |run| run.start)..end];
+            let start = runs.first().map_or(marker, |run| run.start);
+            return std::iter::once(start..end).collect();
         }
         let (runs, sure) = key_runs(text, key.after_line);
         key.after_line = sure;
