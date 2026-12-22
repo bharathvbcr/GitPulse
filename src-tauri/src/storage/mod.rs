@@ -2117,7 +2117,9 @@ fn orphaned_worktree_admin(git_dir: &Path, budget: &mut WalkBudget) -> Vec<(Stri
                     budget.note_unread();
                     false
                 }
-                Some(target) => match fs::metadata(&target) {
+                // Relative (`worktree add --relative-paths`) is relative to
+                // the entry; joining an absolute one leaves it alone.
+                Some(target) => match fs::metadata(admin.join(target)) {
                     Ok(_) => false,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => true,
                     Err(e) => {
@@ -4565,7 +4567,11 @@ mod tests {
         let git_dir = tmp.path().join(".git");
         let live = tmp.path().join("live-checkout");
         std::fs::create_dir_all(&live).unwrap();
-        for (name, target) in [("live", live.clone()), ("gone", tmp.path().join("gone"))] {
+        for (name, target) in [
+            ("live", live.clone()),
+            ("live-relative", "../../../live-checkout".into()),
+            ("gone", tmp.path().join("gone")),
+        ] {
             let admin = git_dir.join("worktrees").join(name);
             std::fs::create_dir_all(&admin).unwrap();
             std::fs::write(admin.join("gitdir"), target.to_str().unwrap()).unwrap();
