@@ -163,6 +163,7 @@ fn validate_fleet_report(report: &Value, expected_scales: &[u64]) -> Result<(), 
 
 /// Cross-platform RSS helper matching `benches/common/mod.rs` so macOS and Linux
 /// paths are compiled and tested directly.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn current_process_rss_kib() -> f64 {
     #[cfg(target_os = "macos")]
     {
@@ -192,10 +193,6 @@ fn current_process_rss_kib() -> f64 {
                 }
             }
         }
-        0.0
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
         0.0
     }
 }
@@ -276,13 +273,11 @@ fn contract_rejects_capped_worktrees_missing_conflicts_and_zero_rss() {
     assert!(err.contains("identical disk_bytes"), "got: {err}");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn process_rss_is_positive_on_supported_os() {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let rss = current_process_rss_kib();
-        assert!(rss > 0.0, "expected positive RSS KiB on host, got {rss}");
-    }
+    let rss = current_process_rss_kib();
+    assert!(rss > 0.0, "expected positive RSS KiB on host, got {rss}");
 }
 
 fn git_cmd(cwd: &Path, args: &[&str]) -> String {

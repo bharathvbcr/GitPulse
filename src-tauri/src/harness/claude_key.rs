@@ -258,8 +258,9 @@ pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
     Ok(token)
 }
 
-/// The program and item store of the login Keychain (macOS) or the headless
-/// Linux FD / sealed-file store, or `None` when unavailable.
+/// The program and item store of the login Keychain (macOS) or the headless FD /
+/// sealed-file store, or `None` when unavailable. Windows has neither: its FD and
+/// sealed-file readers refuse, so no headless source is ever found there.
 fn system_backend(cap: u8) -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)> {
     #[cfg(target_os = "macos")]
     {
@@ -278,7 +279,7 @@ fn system_backend(cap: u8) -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>
             Arc::new(crate::secitem::SecItems),
         ))
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = cap;
         if crate::headless_credentials::has_headless_claude_source() {
@@ -289,11 +290,6 @@ fn system_backend(cap: u8) -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>
         } else {
             None
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = cap;
-        None
     }
 }
 
@@ -350,7 +346,6 @@ impl Keychain {
     /// also authorized for read-only broker lookups without relaxing desktop
     /// `KEY_OWNER` gating.
     pub(crate) fn system() -> Result<Self, String> {
-        #[cfg(unix)]
         if crate::cred_broker::is_configured() {
             return Self::system_broker(
                 crate::cred_broker::is_authorized_reader(),

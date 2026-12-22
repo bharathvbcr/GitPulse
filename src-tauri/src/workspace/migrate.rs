@@ -2120,7 +2120,7 @@ fn commit_rebind_stack_lease(mut plan: StagedStackRebind) -> Result<(), String> 
 
     let bytes = serde_json::to_vec_pretty(&plan.updated_lease)
         .map_err(|e| format!("failed to serialize stack_lease.json: {e}"))?;
-    atomic_write_bytes(&plan.lease_live, &bytes, None)?;
+    atomic_write_bytes(&plan.lease_live, &bytes)?;
     Ok(())
 }
 
@@ -2582,7 +2582,7 @@ fn atomic_install_file(staged_src: &Path, dst: &Path, mode: Option<u32>) -> Resu
     copy_res
 }
 
-fn atomic_write_bytes(dst: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), String> {
+fn atomic_write_bytes(dst: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = dst
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2598,7 +2598,7 @@ fn atomic_write_bytes(dst: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(),
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode.unwrap_or(0o600));
+            opts.mode(0o600);
         }
         let mut out = opts
             .open(&tmp)

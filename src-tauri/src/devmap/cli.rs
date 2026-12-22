@@ -451,19 +451,19 @@ pub(crate) fn bind_test_binary(path: impl Into<String>) -> TestBinaryBinding {
 /// `env_serial()`, for tests that dispatch to background worker threads (such
 /// as the Land Queue worker) which themselves acquire `env_serial()` via the
 /// policy sidecar.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct TestBinaryOverrideGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for TestBinaryOverrideGuard {
     fn drop(&mut self) {
         set_test_binary(None);
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn bind_test_binary_for_worker(path: impl Into<String>) -> TestBinaryOverrideGuard {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let lock = LOCK

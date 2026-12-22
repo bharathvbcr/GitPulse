@@ -23,7 +23,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::client::Outcome;
@@ -909,19 +909,22 @@ pub fn now_epoch_secs() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 struct PendingIndexEntry {
     key: String,
     record_id: String,
     recorded_at: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 struct PendingIndexFile {
     version: u32,
     entries: Vec<PendingIndexEntry>,
 }
 
+#[cfg(unix)]
 impl Default for PendingIndexFile {
     fn default() -> Self {
         Self {
@@ -951,7 +954,9 @@ impl PendingIndex {
     pub const TTL: Duration = Duration::from_secs(6 * 60 * 60);
     /// Non-`.jsonl` index filename so `scan_store` excludes it.
     pub const FILENAME: &str = "pr_triage_pending.json";
+    #[cfg(unix)]
     const LOCK_FILENAME: &str = "pr_triage_pending.lock";
+    #[cfg(unix)]
     const FORMAT_VERSION: u32 = 1;
     #[cfg(unix)]
     const MAX_INDEX_FILE_BYTES: u64 = 1024 * 1024;

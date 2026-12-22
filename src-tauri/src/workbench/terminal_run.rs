@@ -383,7 +383,7 @@ pub(super) fn spawn<R: tauri::Runtime>(
     outcome
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 fn start<R: tauri::Runtime>(
     app: &AppHandle<R>,

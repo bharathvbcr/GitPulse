@@ -11,17 +11,18 @@
 
 use std::path::Path;
 
-use serde::Deserialize;
 use waylode_lib::tool_install::compat::{
     verify_binary, COMPAT_MANIFEST_DIGEST, EMBEDDED_MANIFEST_JSON, ENV_COMPAT_BINARY,
 };
 
-#[derive(Debug, Deserialize)]
+#[cfg(unix)]
+#[derive(Debug, serde::Deserialize)]
 struct GoldenFile {
     vectors: Vec<GoldenVector>,
 }
 
-#[derive(Debug, Deserialize)]
+#[cfg(unix)]
+#[derive(Debug, serde::Deserialize)]
 struct GoldenVector {
     id: String,
     binary: String,

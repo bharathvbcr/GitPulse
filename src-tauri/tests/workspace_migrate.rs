@@ -84,7 +84,7 @@ fn dir_identity_json(path: &Path) -> serde_json::Value {
         serde_json::json!({
             "path": canon,
             "created_ns": created_ns,
-            "file_identity": [0u64, [0u8; 16]],
+            "file_identity": (0u64, [0u8; 16]),
         })
     }
 }

@@ -221,6 +221,7 @@ fn env<'a>(
     }
 }
 
+#[cfg(unix)]
 fn portable_env<'a>(
     fx: &Fixture,
     runner: &'a dyn CliRunner,

@@ -30,7 +30,6 @@ pub(crate) fn load_non_interactive(
     validate_keychain_field(service)?;
     validate_keychain_field(account)?;
 
-    #[cfg(unix)]
     if crate::cred_broker::is_configured() {
         if !crate::cred_broker::is_authorized_reader() {
             return Err("Forge token broker access is not authorized for this binary".to_string());

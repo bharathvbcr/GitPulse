@@ -2913,12 +2913,14 @@ mod tests {
         out
     }
 
-    #[cfg(unix)]
     fn assert_installed_executable(dest: &Path) {
-        use std::os::unix::fs::PermissionsExt;
         assert!(dest.is_file(), "{dest:?} was not installed");
-        let mode = fs::metadata(dest).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755, "{dest:?} mode {mode:o}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "{dest:?} mode {mode:o}");
+        }
         let text = fs::read_to_string(dest).unwrap();
         assert!(text.contains("echo fixture"), "{text}");
     }
@@ -3058,12 +3060,12 @@ mod tests {
         fs::write(path, out).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_zip_archive_is_unpacked_and_junk_or_missing_binary_is_refused() {
         let dir = tempfile::TempDir::new().unwrap();
         let archive = dir.path().join("devmap-cli.zip");
-        write_minimal_zip(&archive, "nested/devmap", b"#!/bin/sh\necho fixture\n");
+        let entry = format!("nested/{}", binary_name(ExternalTool::Devmap));
+        write_minimal_zip(&archive, &entry, b"#!/bin/sh\necho fixture\n");
         let dest = dir.path().join("out").join("devmap");
         unpack_asset(&archive, AssetFormat::Zip, ExternalTool::Devmap, &dest).unwrap();
         assert_installed_executable(&dest);
