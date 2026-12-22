@@ -287,7 +287,19 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     exiting = false;
   };
 
-  const isInactive = () => destroyed || exiting || node.isConnected === false;
+  /**
+   * Still on its way out. A panel reopened during its exit keeps this node, and
+   * for an `out:`-only transition Svelte says so with no event: it aborts the
+   * outro and restores the `inert` it had set, and `introstart` never fires.
+   * So `inert` is what tells a cancelled exit from one in progress. Trusting
+   * the flag alone left the reopened panel deaf to Escape and outside clicks.
+   */
+  const isExiting = (): boolean => {
+    if (exiting && node.inert === false) exiting = false;
+    return exiting;
+  };
+
+  const isInactive = () => destroyed || isExiting() || node.isConnected === false;
 
   const fire = (reason: DismissReason) => config.onDismiss?.(reason);
 
