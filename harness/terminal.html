@@ -119,6 +119,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       /** `cmd_terminal_write` waits for `heldWrites` to be released instead of answering. */
       let writesHang = false;
       const heldWrites = [];
+      /** What the host keeps of a session's output, for sessions that have a ring here: replayed by an attach. */
+      const rings = new Map();
+      /** Prints on a session with a ring. */
+      const printTo = (id, text) => { rings.set(id, rings.get(id) + text); pushOutput(id, text); };
+      /** Acknowledgements the host would refuse: they came while no view held the session. */
+      const refusedAcks = [];
       const livePty = new Map();
       let livePtyDefault = null;
       /** Attach-time resizes the modelled host performed: `{ id, from, to }`. */
@@ -202,6 +208,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return { defaults: { permission: { claude: "bypass" } }, modes: ["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"], launchers: ["claude", "codex", "grok", "agy"] };
           case "cmd_terminal_ack":
             acks.push({ sessionId: args.sessionId, bytes: args.bytes });
+            if (rings.has(args.sessionId) && detachedIds.has(args.sessionId)) refusedAcks.push(args);
             return null;
           case "cmd_terminal_set_title":
             // A flag-only call (no title) is the protection toggle; the host answers true once it stored it.
@@ -285,7 +292,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           case "cmd_terminal_attach": {
             adoptOutput(args.sessionId, args);
             report.attaches = [...(report.attaches ?? []), { sessionId: args.sessionId, rows: args.rows, cols: args.cols }];
-            if (args.sessionId.startsWith("warm-")) {
+            if (rings.has(args.sessionId)) {
+              detachedIds.delete(args.sessionId);
+              pushOutput(args.sessionId, rings.get(args.sessionId));
+            } else if (args.sessionId.startsWith("warm-")) {
               livePtyDefault ??= { rows: args.rows, cols: args.cols };
               const was = livePty.get(args.sessionId) ?? livePtyDefault;
               if (was.rows !== args.rows || was.cols !== args.cols) {
@@ -300,7 +310,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               for (let at = 0; at < ring.length; at += 16384) pushOutput(args.sessionId, ring.subarray(at, at + 16384));
             }
             sessions.set(args.sessionId, "/fixture/GitPulse");
-            if (!args.sessionId.startsWith("warm-")) setTimeout(() => void output(args.sessionId, "\r\n/fixture/GitPulse $ "), 50);
+            if (!args.sessionId.startsWith("warm-") && !rings.has(args.sessionId)) setTimeout(() => void output(args.sessionId, "\r\n/fixture/GitPulse $ "), 50);
             showReport();
             return { id: args.sessionId, cwd: "/fixture/GitPulse", shell: "/bin/zsh" };
           }
@@ -419,7 +429,25 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       // The checks read the grid back from xterm's DOM rows (hover targets,
       // row heights, rendered text), which only the DOM renderer writes. The
       // GPU block turns WebGL on for itself and off again when it is done.
-      interfaceStore.setTerminalGpu(false);
+      // They read xterm's own elements too, so the page keeps xterm, which must go
+      // on working as the fallback; `?engine=rust` runs it on the default engine.
+      const rustEngine = params.get("engine") === "rust";
+      if (rustEngine) (await import("./rustRowsMirror.ts")).mirrorRustRows();
+      /** The terminal workers the page started, so that one can be made to fall silent. */
+      const terminalWorkers = [];
+      // `?only=loss&loss=` is how the engine is lost: `hang` (the gate's) or `trap` in a redraw, `crash` for an error
+      // nobody caught, or a worker that never gets going (`mute`) or may not compile its module (`refused`).
+      const loss = params.get("loss") ?? "hang";
+      const neverRuns = loss === "mute" || loss === "refused";
+      if (rustEngine) window.Worker = class extends Worker {
+        constructor(url, options) {
+          const terminal = options?.name === "terminal";
+          super(terminal ? `/harness/losingWorker.ts?loss=${loss}` : url, options);
+          if (terminal) terminalWorkers.push(this);
+        }
+      };
+      interfaceStore.setTerminalRustEngine(rustEngine);
+      interfaceStore.setTerminalGpu(rustEngine);
       // Per repository tab: this opens the dock on /fixture/GitPulse, the tab
       // that is active, and deliberately NOT on /fixture/Other.
       repoStore.setTerminalOpen(true);
@@ -492,6 +520,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       async function runChecks() {
         const { results, check, stopped } = createChecks();
         try {
+          // Said first, so that no run on another engine passes for one on this.
+          if (rustEngine) check("the terminals of this run are drawn by the Rust engine", () => visible("[data-terminal-session]")[0]?.dataset.engine === "rust", () => visible("[data-terminal-session]")[0]?.dataset.engine);
           let writesBefore = report.writes;
           const status = () => visible('[role="search"] [role="status"]')[0]?.textContent;
           const input = async (text) => {
@@ -963,8 +993,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("returning restores this repository's own dock", () => visible("[data-terminal-dock]").length === 1);
 
           // ---- GPU renderer: a hold for the hidden, DOM after a loss that is
-          // recovered within a budget, DOM for good after the budget.
-          {
+          // recovered within a budget, DOM for good after the budget. All of it is
+          // xterm's; `rustTerminalWorkerChecks.ts` covers the Rust engine's contexts.
+          if (!rustEngine) {
             const { gpuPolicy } = await import("../src/lib/terminal/gpuRenderer.ts");
             const policyBefore = { ...gpuPolicy };
             const sessionsAll = () => [...document.querySelectorAll("[data-terminal-session]")];
@@ -1574,7 +1605,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           button("Toggle narrow layout").click(); await wait();
           check("narrow toolbar stays inside its panel", () => label("Dock").scrollWidth === label("Dock").clientWidth);
           button("Toggle theme").click(); await wait(); check("theme switch preserves sessions", () => report.spawned === beforeHide + 1);
-          check("terminal palette follows the completed theme transition", () => getComputedStyle(visible(".xterm-scrollable-element")[0]).backgroundColor === getComputedStyle(visible("[data-terminal-session]")[0]).backgroundColor);
+          check("terminal palette follows the completed theme transition", () => (rustEngine ? getComputedStyle(visible(".xterm-rows")[0]).outlineColor : getComputedStyle(visible(".xterm-scrollable-element")[0]).backgroundColor) === getComputedStyle(visible("[data-terminal-session]")[0]).backgroundColor,
+            () => JSON.stringify([visible(".xterm-rows")[0]?.style.outlineColor, getComputedStyle(visible("[data-terminal-session]")[0]).backgroundColor]));
           [...document.querySelectorAll('[data-testid="dock-section-console"]')].find((el) => el.getClientRects().length).click(); await wait();
           check("the console command field has an accessible name", () => !!label("Console command"));
           {
@@ -2033,6 +2065,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const refused = await terminalLaunchRequests.requestReference(repo, "File: a.ts, lines 1-2\n```\nx\ny\n```", repo).then(() => null, (error) => error.message);
             await wait(100);
             check("a block of lines is refused, with the reason, by a shell that is not in bracketed-paste mode, and nothing is typed", () => /bracketed-paste/.test(refused ?? "") && written.join("") === "");
+            if (rustEngine) {
+              // Brackets go on and off again between the page's last picture and the paste: it must ask after all.
+              await output(lastWriteId, "\u001b[?2004h");
+              await wait(100);
+              written = [];
+              void output(lastWriteId, "\u001b[?2004l");
+              paste("make\nmake install\n");
+              await wait(300);
+              const lateAsk = get(promptState);
+              check("a paste planned for brackets that are gone by its turn asks first and sends nothing", () => lateAsk?.options.title === "Paste 2 lines?" && written.join("") === "", () => JSON.stringify({ asked: lateAsk?.options.title, written }));
+              completePrompt(false);
+              await wait(100);
+            }
             // The same block once the shell has asked for bracketed paste: one paste, never typed line by line.
             const block = "File: a.ts, lines 1-2\n```\nx\ny\n```";
             await output(lastWriteId, "\u001b[?2004h");
@@ -2467,7 +2512,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           button("Close split view").click(); await wait(400);
         });
 
-        await section(async (check) => {
+        // Reads the style sheet xterm writes its theme to; the Rust engine is sent colours instead.
+        if (!rustEngine) await section(async (check) => {
           const rules = [...document.styleSheets].filter((sheet) => dockHost().contains(sheet.ownerNode)).flatMap((sheet) => { try { return [...sheet.cssRules]; } catch { return []; } })
             .filter((rule) => rule.selectorText?.includes(".xterm-selection div") && !rule.selectorText.includes(".focus"));
           check("xterm resolved a selection colour for every session", () => rules.length >= 3);
@@ -2478,7 +2524,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             () => rules.every((rule) => { const [r, g, b] = channels(rule); return b - r >= 25 && b - g >= 20; }));
         });
 
-        await section(async (check) => {
+        // Reads the style sheet xterm writes its theme to; the Rust engine is sent colours instead.
+        if (!rustEngine) await section(async (check) => {
           const styles = [...dockHost().querySelectorAll("style")].filter((el) => el.textContent.includes(".xterm-selection"));
           check("every session has a theme style sheet to watch", () => styles.length >= 3);
           let writes = 0;
@@ -3028,10 +3075,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("a saved bypass default asks before anything spawns", () => !!overlay() && report.spawned === spawnedBefore);
           const host = overlay().parentElement.querySelector("[data-terminal-session]");
           const glDeadline = performance.now() + 3000;
-          while (performance.now() < glDeadline && !(host.dataset.renderer === "webgl" && host.querySelector("canvas.xterm-link-layer"))) await wait(20);
+          const drawsWithGpu = () => rustEngine ? host.dataset.engine === "rust" && !!host.querySelector("canvas")
+            : host.dataset.renderer === "webgl" && !!host.querySelector("canvas.xterm-link-layer");
+          while (performance.now() < glDeadline && !drawsWithGpu()) await wait(20);
           // Without this the hit tests below pass on the DOM renderer for free.
-          check("the waiting Claude tab draws through WebGL, with its full-size link layer",
-            () => host.dataset.renderer === "webgl" && !!host.querySelector("canvas.xterm-link-layer"));
+          check("the waiting Claude tab draws through WebGL, full size",
+            drawsWithGpu);
           const reaches = (el) => {
             const box = el.getBoundingClientRect();
             const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
@@ -4767,7 +4816,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             check(`${tag}: every byte received is acknowledged`, () => after.acked === after.received && before.acked === before.received);
           }
           // The real session on its DOM renderer: its output reaches xterm through the writer.
-          interfaceStore.setTerminalGpu(false);
+          // The Rust engine holds synchronized frames itself.
+          interfaceStore.setTerminalGpu(rustEngine);
           setTerminalSessionLimit(SESSION_LIMIT + 8);
           await wait();
           const spawnedBefore = report.spawned;
@@ -4779,7 +4829,6 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // Focused, as a session being typed into is: its cursor blinks and asks for redraws.
           visible("textarea.xterm-helper-textarea").at(-1)?.focus();
           const rowsNow = () => { const rows = visible(".xterm-rows").at(-1); return rows ? [...rows.children].map((row) => row.textContent ?? "") : []; };
-          const ackMark = acks.length;
           const ids = new Set();
           let partial = 0, samples = 0, running = true;
           const sample = () => {
@@ -4799,11 +4848,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const distinct = ids.size;
           running = false;
           await wait(400);
-          const repaid = acks.slice(ackMark).filter((row) => row.sessionId === id).reduce((sum, row) => sum + row.bytes, 0);
+          // Over the session's whole life: what it printed first may be acknowledged after the frames began.
+          const repaid = acks.filter((row) => row.sessionId === id).reduce((sum, row) => sum + row.bytes, 0);
+          pushed = pushedBytes(id);
           numbers.session = { id, distinctFrames: distinct, samples, partial, chunks: session.chunks, pushed, repaid };
-          check(`the real session (DOM renderer): continuous frames in mid-frame chunks reach the screen at the render rate (${distinct} distinct frames in 2 s)`, () => distinct >= 40);
-          check("the real session never shows a half-drawn frame", () => samples > 20 && partial === 0);
-          check(`the real session acknowledges every byte of the frames (${repaid}/${pushed})`, () => repaid === pushed);
+          // Read from the DOM, which only xterm draws in; `rustTerminalWorkerChecks.ts` reads the Rust engine's pixels.
+          if (!rustEngine) check(`the real session (DOM renderer): continuous frames in mid-frame chunks reach the screen at the render rate (${distinct} distinct frames in 2 s)`, () => distinct >= 40);
+          if (!rustEngine) check("the real session never shows a half-drawn frame", () => samples > 20 && partial === 0);
+          check(`the real session acknowledges every byte it was sent (${repaid}/${pushed})`, () => repaid === pushed);
           check("no runtime errors", () => report.errors.length === 0);
           if (params.has("syncbench")) {
             const size = Number(params.get("syncbench")) * 1024 * 1024;
@@ -4879,6 +4931,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             await wait(100);
           }
           const real = warmAttaches()[0];
+          // The session was listed as running with no tab until the strip came back. The tab it is shown in must get what
+          // it printed before: whoever else took it, the host would wait for credit that nobody owes back.
+          const repaid = () => acks.filter((ack) => ack.sessionId === "warm-1").reduce((sum, ack) => sum + ack.bytes, 0);
+          for (const end = performance.now() + 5000; repaid() < pushedBytes("warm-1") && performance.now() < end;) await wait(50);
+          check("the tab shown after a reload takes the output from before it, and repays the host", () => pushedBytes("warm-1") > 0 && repaid() === pushedBytes("warm-1"), () => JSON.stringify({ pushed: pushedBytes("warm-1"), repaid: repaid() }));
+          // xterm draws with the GPU here and keeps no rows to read.
+          if (rustEngine) check("and shows its last line", () => visible(".xterm-rows > div").some((row) => row.textContent.includes("warm-1 ring line 4246 ")), () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
           check("the shown tab attaches at the grid it is drawn at, not the 24x80 default", () => real && !(real.rows === 24 && real.cols === 80), () => JSON.stringify(real));
           check(`one deferred tab was warmed, the one nearest the shown tab, and no more than PREWARM_MAX (${PREWARM_MAX}) of the seven`, () => deferredAttaches().length > 0 && deferredAttaches().length <= PREWARM_MAX && deferredAttaches()[0].sessionId === "warm-2", () => JSON.stringify(deferredAttaches()));
           check("every warmed tab attached at that same grid", () => deferredAttaches().every((row) => row.rows === real.rows && row.cols === real.cols), () => JSON.stringify(deferredAttaches()));
@@ -4903,7 +4962,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("the shown tab is drawn by WebGL, as in the default configuration", () => visible("[data-pane-id] .xterm-screen canvas").length > 0);
           // What a user sees: the last line the ring held, and then what the program prints next. Rows are
           // read from the DOM renderer, so WebGL is turned off now that the grid checks are done.
-          interfaceStore.setTerminalGpu(false);
+          interfaceStore.setTerminalGpu(rustEngine);
           await wait(700);
           const screenHas = (needle) => visible(".xterm-rows > div").some((row) => row.textContent.includes(needle));
           const until = async (needle, ms) => { const end = performance.now() + ms; while (!screenHas(needle) && performance.now() < end) await wait(20); return screenHas(needle); };
@@ -4948,11 +5007,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // The find's re-run has happened (120 ms). Now the DOM viewport reports a stale position a few rows up,
             // as it does when it lags the buffer, with no wheel, pointer or key from the reader.
             await wait(300);
+            // The Rust engine has no viewport that could.
             const shownTerm = openedTerms.find((t) => t.element && t.element.getClientRects().length);
-            const topBefore = shownTerm.buffer.active.viewportY;
-            shownTerm.scrollLines(-3);
+            const topBefore = shownTerm?.buffer.active.viewportY;
+            if (!rustEngine) shownTerm.scrollLines(-3);
             await wait(30);
-            nudge = { topBefore, topAfter: shownTerm.buffer.active.viewportY, latestButton: [...document.querySelectorAll("button")].some((b) => b.textContent.includes("Latest output")) };
+            nudge = { topBefore, topAfter: shownTerm?.buffer.active.viewportY, latestButton: [...document.querySelectorAll("button")].some((b) => b.textContent.includes("Latest output")) };
             // Output keeps arriving while the pane is shown, as it does for a restored tab still draining.
             for (let i = 0; i < 6; i++) { pushOutput(warmedId, `${tag}-NOISE-${i}\r\n`); await wait(50); }
             await wait(900);
@@ -4963,6 +5023,20 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("a tab shown with find open on a query with no match still follows output after the show", () => sawNoMatch, () => JSON.stringify({ nudge, rows: visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4) }));
           const sawOnScreen = await tailAfterShow("NOISE-3", "LIVEMARK-ONSCREEN");
           check("and so does one whose match is already on screen", () => sawOnScreen, () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
+          if (rustEngine) {
+            // Drawing with the GPU is all the engine does, so turning that off hands the live session to xterm.
+            const pane = () => visible("[data-terminal-session]")[0];
+            await backToTail();
+            pushOutput(warmedId, "BEFORE THE SWAP\r\n"); await until("BEFORE THE SWAP", 1500);
+            const kept = visible(".xterm-rows > div").map((row) => row.textContent.trimEnd()).join("\n");
+            interfaceStore.setTerminalGpu(false); await wait(700);
+            check("turning GPU drawing off moves a live session to xterm", () => pane().dataset.engine === "xterm");
+            check("with every row it showed, down to the last", () => visible(".xterm-rows > div").map((row) => row.textContent.trimEnd()).join("\n") === kept,
+              () => JSON.stringify([kept.slice(-160), visible(".xterm-rows > div").map((row) => row.textContent.trimEnd()).join("\n").slice(-160)]));
+            pushOutput(warmedId, "AFTER THE SWAP\r\n");
+            const went = await until("AFTER THE SWAP", 1500);
+            check("and it goes on with what the program prints next", () => went);
+          }
         } catch (error) {
           stopped(error);
         }
@@ -5197,6 +5271,128 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         return results;
       }
 
+      /**
+       * The engine's worker stops answering, as one that loops would, with two terminals open: both go on in
+       * xterm with what the host kept, nothing twice, nothing lost, and the program is never told.
+       * Last, because the window's worker is given up for good.
+       */
+      async function runEngineLoss() {
+        const { results, check, stopped } = createChecks();
+        try {
+          if (loss === "hang") {
+            // The screen reader's tree is xterm's: the terminal in front changes engines while someone types.
+            const front = () => visible("[data-terminal-session]")[0];
+            const shell = lastWriteId || "fixture-1";
+            const keys = [["Enter", "\r"], ["Backspace", "\x7f"], ["Escape", "\x1b"], ["Tab", "\t"]];
+            const from = front().dataset.engine;
+            await wait(300);
+            written = [];
+            let typed = "", moved = 0;
+            // Work that the hand-over has to wait for, so that it takes a while.
+            void output(shell, "漢\x1b[99999b".repeat(600));
+            interfaceStore.setTerminalScreenReader(true);
+            const field = () => front().querySelector("textarea.xterm-helper-textarea");
+            for (let i = 0; i < 4000 && moved < 40; i += 1) {
+              const [key, text] = keys[i % keys.length];
+              field().dispatchEvent(new KeyboardEvent("keydown", { key, code: key, keyCode: { Enter: 13, Backspace: 8, Escape: 27, Tab: 9 }[key], bubbles: true, cancelable: true }));
+              typed += text;
+              if (front().dataset.engine === "xterm") moved += 1;
+              await new Promise((resolve) => { const next = new MessageChannel(); next.port1.onmessage = () => { next.port1.close(); resolve(); }; next.port2.postMessage(0); });
+              if (i % 8 === 0) await wait(1);
+            }
+            await wait(300);
+            const got = written.join("");
+            const at = [...typed].findIndex((one, i) => got[i] !== one);
+            check("what is typed while a terminal changes engines reaches the program, once and in order", () => from === "rust" && moved >= 40 && got === typed, () => JSON.stringify({ from, moved, typed: typed.length, got: got.length, at, near: [typed, got].map((all) => Array.from(all.slice(Math.max(0, at - 6), at + 10), (one) => one.charCodeAt(0)).join()), ends: [typed, got].map((all) => Array.from(all.slice(-6), (one) => one.charCodeAt(0)).join()) }));
+            interfaceStore.setTerminalScreenReader(false);
+          }
+          const REPO = "/fixture/Loss", ids = ["loss-1", "loss-2", "loss-ended"];
+          ids.forEach((id) => { sessions.set(id, REPO); detachedIds.add(id); rings.set(id, `${id} before the view\r\n\x1b]52;c;${btoa("copied long ago")}\x07`); });
+          localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip: {
+            activeId: "t1", order: ids.map((_, i) => `t${i + 1}`), leaves: Object.fromEntries(ids.map((id, i) => [`t${i + 1}`, { launcher: "shell", slotIndex: i, backendSessionId: id }])),
+          } }));
+          const { adoptDetachedSessions } = await import("../src/lib/terminal/detachedSessions.ts");
+          const { terminalEngineStatus } = await import("../src/lib/terminal/engineStatus.ts");
+          const { get } = await import("svelte/store");
+          // xterm draws with the GPU here and leaves no rows in the page: its buffer is read instead.
+          const xterms = [];
+          const { Terminal: XTerm } = await import("@xterm/xterm");
+          const openXterm = XTerm.prototype.open;
+          XTerm.prototype.open = function (...args) { xterms.push(this); return openXterm.apply(this, args); };
+          interfaceStore.setTerminalGpu(true);
+          await adoptDetachedSessions();
+          await repoStore.openRepo(REPO);
+          repoStore.setTerminalOpen(true);
+          const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return !!predicate(); };
+          const pane = () => visible("[data-terminal-session]")[0];
+          const text = () => {
+            const xterm = xterms.find((t) => t.element?.getClientRects().length);
+            if (!xterm) return visible(".xterm-rows > div").map((row) => row.textContent.trimEnd()).join("\n");
+            const { active } = xterm.buffer;
+            return Array.from({ length: active.length }, (_, y) => active.getLine(y)?.translateToString(true) ?? "").join("\n");
+          };
+          const times = (needle) => text().split(needle).length - 1;
+          const tabOf = (id) => {
+            const saved = JSON.parse(localStorage.getItem(`gitpulse.terminal.splitLayout:${REPO}`) ?? "null");
+            const tab = Object.entries(saved?.strip?.leaves ?? {}).find(([, leaf]) => leaf?.backendSessionId === id)?.[0];
+            return tab ? document.getElementById(`terminal-tab-${tab}`) : null;
+          };
+          const show = async (id) => { await until(() => tabOf(id), 5000); tabOf(id).click(); return until(() => times(`${id} before the view`) > 0, 5000); };
+          const shown = [await show("loss-ended"), await show("loss-2"), await show("loss-1")];
+          for (const id of ids) printTo(id, `${id} on rust\r\n`);
+          // The saved strip drops a tab whose session has ended, so it is found now.
+          const endedTab = tabOf("loss-ended").id;
+          // The host forgets a session whose program has ended, and what it printed.
+          sessions.delete("loss-ended");
+          await emitExit("loss-ended", { exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false });
+          await until(() => times("loss-1 on rust"), 3000);
+          if (!neverRuns) check("both terminals run on the Rust engine", () => shown.every(Boolean) && pane().dataset.engine === "rust" && terminalWorkers.length === 1, () => JSON.stringify({ shown, engine: pane()?.dataset.engine, workers: terminalWorkers.length, text: text() }));
+          const before = { spawned: report.spawned, killed: report.killed, writes: report.writes };
+          if (loss === "crash") terminalWorkers[0].dispatchEvent(new ErrorEvent("error", { message: "the module crashed" }));
+          else terminalWorkers[0].postMessage("lose");
+          for (const id of ids.slice(0, 2)) printTo(id, `${id} into the silence\r\n`);
+          const type = (key) => pane().querySelector("textarea.xterm-helper-textarea").dispatchEvent(new KeyboardEvent("keydown", { key, code: key, bubbles: true, cancelable: true }));
+          if (loss === "hang") {
+            // The worker stops at the next frame; what is typed after that never gets to the program.
+            await wait(500);
+            for (const key of ["ArrowUp", "ArrowUp", "Enter"]) type(key);
+          }
+          if (loss === "hang") {
+            const silent = () => visible("[data-terminal-engine-silent]")[0];
+            const lostAt = performance.now();
+            const warned = await until(silent, 10000);
+            const after = Math.round(performance.now() - lostAt);
+            check("a terminal that stands still says so within seconds, and offers the other engine", () => warned && pane().dataset.engine === "rust" && !!silent().querySelector("button"), () => JSON.stringify({ after }));
+            silent().querySelector("button").click();
+          }
+          const went = await until(() => pane().dataset.engine === "xterm", 30000);
+          await until(() => times("loss-1 into the silence"), 5000);
+          check("a worker that stops answering is given up, and the terminal goes on in xterm", () => went, () => JSON.stringify(get(terminalEngineStatus)));
+          check("it shows all the host kept, each line once, also what was printed into the silence", () => ["before the view", "on rust", "into the silence"].every((part) => times(`loss-1 ${part}`) === 1), text);
+          const note = visible("[data-terminal-engine-note]")[0]?.textContent ?? "";
+          if (neverRuns) check("the terminal says that its engine didn't start, and nothing about older output", () => /didn't start/.test(note) && !/Older output/.test(note), () => note);
+          else check("the terminal says that its engine stopped, and what of the typing may be lost", () => /engine stopped/.test(note) && /3 keystrokes may not have reached/.test(note) === (loss === "hang"), () => note);
+          check("clipboard writes from before the view are not done again", () => visible('[data-testid="terminal-osc52-ask"]').length === 0);
+          printTo("loss-1", "loss-1 after\r\n");
+          const follows = await until(() => times("loss-1 after") === 1, 3000);
+          check("and what is printed next", () => follows, text);
+          await show("loss-2");
+          await until(() => times("loss-2 into the silence"), 5000);
+          check("so does the terminal that was not on screen", () => pane().dataset.engine === "xterm" && ["before the view", "on rust", "into the silence"].every((part) => times(`loss-2 ${part}`) === 1), text);
+          document.getElementById(endedTab).click();
+          await until(() => /loss-ended|earlier output is gone/.test(text()), 5000);
+          check(neverRuns ? "a session that ended has its output, which no engine had taken yet" : "a session that had ended says that its output is gone, instead of being blank",
+            () => neverRuns ? times("loss-ended on rust") === 1 : times("earlier output is gone") === 1, text);
+          check("the programs keep running and are typed nothing", () => report.spawned === before.spawned && report.killed === before.killed && report.writes === before.writes, () => JSON.stringify({ before, spawned: report.spawned, killed: report.killed, writes: report.writes }));
+          check("no acknowledgement reaches the host after the old view let go", () => acks.some((ack) => ids.includes(ack.sessionId)) && refusedAcks.length === 0, () => JSON.stringify(refusedAcks));
+          check("neither terminal reports an error", () => !/Couldn't show this terminal's output|acknowledgement failed|not painted/.test(document.body.textContent));
+          check("the reason is kept for Settings", () => ({ hang: /you switched/, mute: /did not answer for 4 seconds/, trap: /RuntimeError/, crash: /the module crashed/, refused: /refused by the policy/ })[loss].test(get(terminalEngineStatus).fallback ?? ""), () => JSON.stringify(get(terminalEngineStatus)));
+        } catch (error) {
+          stopped(error);
+        }
+        return results;
+      }
+
       document.querySelector("#checks").onclick = async (event) => { event.currentTarget.disabled = true; await runChecks(); };
       document.querySelector("#stress").onclick = async (event) => { event.currentTarget.disabled = true; await runStress(); };
       document.querySelector("#checks").disabled = false;
@@ -5243,6 +5439,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const composerOnly = await runComposer();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: composerOnly, errors: report.errors, diagnostics: "only=composer" }));
           if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else if (params.get("only") === "loss") {
+          const lossOnly = await runEngineLoss();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: lossOnly, errors: report.errors, diagnostics: "only=loss" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         } else if (params.get("only") === "warm") {
           const warmOnly = await runWarm();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: warmOnly, errors: report.errors, diagnostics: "only=warm" }));
@@ -5262,7 +5462,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const drain = adopt.length && adopt.every((row) => row.pass) ? await timed("drain", runMountDrain) : [];
         const composer = drain.length && drain.every((row) => row.pass) ? await timed("composer", runComposer) : [];
         const zoom = composer.length && composer.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...zoom.results];
+        const loss = rustEngine && zoom.results.length && zoom.results.every((row) => row.pass) ? await timed("loss", runEngineLoss) : [];
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...zoom.results, ...loss];
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null} (clock moved ${report.calmJumpMs ?? 0} ms); widen ${JSON.stringify(report.widen ?? null)}; section ms ${JSON.stringify(stageMs)}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: [...report.errors, ...zoom.errors], diagnostics: `${diagnostics}${zoom.diagnostics ? `; winzoom ${zoom.diagnostics}` : ""}` }));
         await flushProgress();

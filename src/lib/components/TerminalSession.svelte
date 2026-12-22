@@ -318,7 +318,7 @@
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { invoke } from "../ipc/invoke";
-  import { Terminal as XTerm } from "@xterm/xterm";
+  import { Terminal as XTerm, type ILinkProvider, type IMarker } from "@xterm/xterm";
   import { SearchAddon } from "@xterm/addon-search";
   import { SerializeAddon } from "@xterm/addon-serialize";
   import { Unicode11Addon } from "@xterm/addon-unicode11";
@@ -407,7 +407,11 @@
   import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { pinCellAdvance } from "../terminal/cellAdvance";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
-  import { createScrollFeel, isScrolledBack, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
+  import { giveUpRustEngine, rustTerminalRefusal, terminalPort } from "../terminal/rust/connection";
+  import { diagnostics } from "../diagnostics/diagnostics";
+  import { countTerminal, engineSwitchNote, noteEngineFallback } from "../terminal/engineStatus";
+  import { RustTerminal, type PasteEnd } from "../terminal/rust/rustTerminal";
+  import { createScrollFeel, isScrolledBack, prefersReducedMotion, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
   import { wheelDiagnostic } from "../terminal/wheelDiagnostic";
   import { createRevealPin } from "../terminal/revealPin";
   import { openExternal } from "../desktop/openExternal";
@@ -717,6 +721,10 @@
   let warning = $state<string | null>(null);
   /** Typing is queued behind a send the host has not answered; retracts itself, separate from `warning`. */
   let slowInput = $state<string | null>(null);
+  /** The Rust engine has not answered for a few seconds; it is given up by itself later (`answerWatch.ts`). */
+  let engineSilent = $state(false);
+  /** What giving up the Rust engine may have cost here. Not a `warning`: the next of those must not hide it. */
+  let engineNote = $state<string | null>(null);
   let shellPath = $state("");
   /** Absolute directory the current process started in, as the backend reported it. */
   let startedIn = $state("");
@@ -839,7 +847,11 @@
   }
 
   /** Non-reactive handles: observers and the emulator must not tear down with runes. */
-  let term: XTerm | null = null;
+  let term: SessionTerminal | null = null;
+  /** This session is not to be given the Rust engine: it failed here, or the reader needs the accessibility tree. */
+  let rustRefused = false;
+  /** Opens an emulator in this session's host; set while the component is mounted. */
+  let mountTerm: ((t: SessionTerminal) => void) | null = null;
   let gpu: GpuRenderer | null = null;
   let stopAgentMeta: (() => void) | null = null;
   /** Frame pacing on request from the program in this terminal (OSC 7700). */
@@ -924,7 +936,8 @@
    * underlines text to the left of the link. Cells with width 0 are the
    * placeholders that follow a wide glyph and carry no character of their own.
    */
-  function linkBuffer(t: XTerm): LinkBuffer {
+  function linkBuffer(t: SessionTerminal): LinkBuffer {
+    if (t instanceof RustTerminal) return t.linkBuffer();
     const scratch = t.buffer.active.getNullCell();
     return {
       row(index: number) {
@@ -1438,12 +1451,114 @@
     return terminalScrollbackFor({ launcher, taskRunId }, get(interfaceStore));
   }
 
-  function ensureTerm(): XTerm | null {
-    if (term) return term;
+  type SessionTerminal = XTerm | RustTerminal;
+  const TERM_LINE_HEIGHT = 1.15;
+
+  /** The Rust engine when it is chosen, this webview can run it and nothing here rules it out; else xterm. */
+  function buildTerm(): SessionTerminal {
+    const prefs = get(interfaceStore);
+    // It draws with WebGL and nothing else, so GPU drawing turned off rules it out too.
+    if (!prefs.terminalRustEngine || !prefs.terminalGpu || rustRefused || prefs.terminalScreenReader) return buildXterm();
+    const refusal = rustTerminalRefusal();
+    if (refusal !== null) { noteEngineFallback(refusal); return buildXterm(); }
+    const { os } = get(hostPlatform);
+    const created = new RustTerminal(terminalPort, {
+      fontFamily: resolvedTermFontFamily(), fontSize, lineHeight: TERM_LINE_HEIGHT, scrollback: sessionScrollback(), theme: termTheme(),
+      macOptionIsMeta: macOptionOptions(os, prefs.terminalOptionAsMeta).macOptionIsMeta,
+      smooth: prefs.terminalSmoothWheel && !prefersReducedMotion(), mac: os === "macos",
+      openLink: (event, uri) => { void activateLink(uri, event); },
+    });
+    created.onSlow((slow) => { engineSilent = slow; });
+    created.onFailure((reason) => { void fallBackToXterm(reason); });
+    return created;
+  }
+
+  /**
+   * The Rust terminal that hands over to xterm. `term` is empty until that stands, and what the
+   * person sends meanwhile all goes through this one: past it, it would overtake what is still in it.
+   */
+  let leaving: RustTerminal | null = null;
+
+  /** Takes this terminal out of the count Settings shows. */
+  let uncountTerminal: (() => void) | null = null;
+
+  /** Longest the Rust engine may take to hand over its screen before it counts as gone. */
+  const HANDOVER_MS = 3000;
+
+  /**
+   * Goes on in xterm. An engine that still answers hands over its screen and
+   * history; `term` is empty while it does, so output that arrives waits under
+   * its credit and is painted, in order, by `ensureTerm`. From one that
+   * crashed or hangs nothing comes, and the host shows the session again from
+   * the output it keeps.
+   */
+  async function fallBackToXterm(reason: string, chosen = false) {
+    const from = term;
+    if (!(from instanceof RustTerminal) || disposed) return;
+    rustRefused = true;
+    engineSilent = false;
+    if (!chosen) {
+      diagnostics.warn("terminal:engine", `The Rust terminal engine stopped: ${reason}`);
+      noteEngineFallback(reason);
+    }
+    const focused = document.activeElement === from.textarea;
+    let kept: Uint8Array | null = null;
+    if (from.failed === null) {
+      term = null;
+      leaving = from;
+      linkProvider = null;
+      const until = performance.now() + HANDOVER_MS;
+      kept = await Promise.race([from.serialize(), new Promise<null>((resolve) => setTimeout(resolve, HANDOVER_MS, null))]);
+      // What the person types meanwhile still goes through it.
+      await from.inputSent(Math.max(0, until - performance.now()));
+    }
+    const lost = from.unsentInput;
+    leaving = null;
+    from.dispose();
+    if (disposed) return;
+    // Nothing below waits until the new terminal stands, so no output can fall between the two.
+    const shownAgain = kept === null ? showAgain() : null;
+    commandDecorations.clear();
+    commandBlocks.clear();
+    hasCompletedBlock = false;
+    term = null;
+    linkProvider = null;
+    const next = buildTerm();
+    // The screen was saved at this size: written to any other, its last rows are cut off by the resize that follows.
+    next.resize(from.cols, from.rows);
+    if (kept) next.write(kept);
+    adoptTerm(next);
+    mountTerm?.(next);
+    fitNow("swap");
+    if (focused) next.focus();
+    engineNote = engineSwitchNote({ why: kept !== null || chosen ? "asked" : from.ran ? "stopped" : "never ran", ...lost });
+    if (shownAgain && !(await shownAgain) && from.used && !disposed) {
+      next.writeln("\r\n\x1b[2m[the terminal engine stopped; earlier output is gone]\x1b[0m");
+    }
+  }
+
+  /** Asks the host for this session's output again, for a view that lost what it had. */
+  function showAgain(): Promise<boolean> {
+    for (const owed of credit.releaseAll()) acknowledgeOutput(owed.sessionId, owed.bytes);
+    return lifecycle?.reattach({
+      settled() { acks.flush(); return acksAnswered; },
+      holds: async (sessionId) => {
+        const listed = await invoke<unknown>("cmd_terminal_sessions");
+        return Array.isArray(listed) && listed.some((row) => parseListing(row)?.id === sessionId);
+      },
+      attach(sessionId) {
+        const { rows, cols } = spawnGridSize(term ? proposeGrid(term) : undefined, hasRenderedBox(container));
+        lifecycle?.startedAt(rows, cols);
+        return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId, rows, cols, onOutput }));
+      },
+    }) ?? Promise.resolve(false);
+  }
+
+  function buildXterm(): XTerm {
     const created = new XTerm({
       fontFamily: resolvedTermFontFamily(),
       fontSize,
-      lineHeight: 1.15,
+      lineHeight: TERM_LINE_HEIGHT,
       ...macOptionOptions(get(hostPlatform).os, get(interfaceStore).terminalOptionAsMeta),
       // The official search addon uses xterm's proposed decoration API.
       allowProposedApi: true,
@@ -1491,6 +1606,16 @@
       resultIndex = result.resultIndex;
       resultCount = result.resultCount;
     });
+    return created;
+  }
+
+  function ensureTerm(): SessionTerminal | null {
+    if (!term) adoptTerm(buildTerm());
+    return term;
+  }
+
+  /** Everything a session hears from its emulator, whichever that is. */
+  function adoptTerm(created: SessionTerminal) {
     /**
      * URLs and repository file references in ordinary output, which carries
      * no OSC 8 markup at all — compilers, test runners and `git status` print
@@ -1498,7 +1623,7 @@
      * asked about, so the per-call cost lands on a mousemove and is bounded
      * inside `linksForRow`.
      */
-    linkProvider = created.registerLinkProvider({
+    const links: ILinkProvider = {
       provideLinks(bufferLineNumber, callback) {
         if (disposed || !term) { callback(undefined); return; }
         try {
@@ -1522,12 +1647,14 @@
           callback(undefined);
         }
       },
-    });
+    };
+    linkProvider = created.registerLinkProvider(links);
     created.onScroll(() => {
       scrolledBack = isScrolledBack(created.buffer.active);
       // The viewport settling after a show, not the reader (terminal/revealPin.ts): back to the tail.
       // Not from inside this event: the viewport is still handling the scroll that raised it, and ignores a nested one.
-      if (revealPin.shouldRepin(scrolledBack)) repinToTail(created);
+      // The Rust engine has no viewport of its own to settle.
+      if (!(created instanceof RustTerminal) && revealPin.shouldRepin(scrolledBack)) repinToTail(created);
     });
     created.onData((data) => {
       const shape = describeTerminalControl(data);
@@ -1579,7 +1706,8 @@
             const decMarker = created.registerMarker(detail.promptMarker.line - cursorAbs);
             if (decMarker) {
               const decoration = created.registerDecoration({
-                marker: decMarker,
+                // Each engine gets back the marker it made.
+                marker: decMarker as IMarker,
                 anchor: "right",
                 width: 1,
               });
@@ -1589,7 +1717,8 @@
                 commandDecorations.push({ marker: decMarker, decoration });
                 decoration.onRender((el) => {
                   const failed = detail.exitCode !== null && detail.exitCode !== 0;
-                  const readDetailBlock = () => {
+                  const readDetailBlock = async () => {
+                    await rowsReady(detail.promptMarker.line, (detail.outputEndMarker?.line ?? detail.promptMarker.line) + 1);
                     if (disposed || !term || detail.promptMarker.isDisposed) return null;
                     const cmd = extractBlockCommand(term.buffer.active, {
                       promptLine: detail.promptMarker.line,
@@ -1615,8 +1744,8 @@
                       label: "Copy",
                       title: "Copy command output (Shift+Click to include $ command)",
                       ariaLabel: "Copy command output; hold Shift to include the command",
-                      onPress: (ev) => {
-                        const blk = readDetailBlock();
+                      onPress: async (ev) => {
+                        const blk = await readDetailBlock();
                         if (!blk) return;
                         const payload = ev.shiftKey && blk.cmd
                           ? normalizeSelectedText(`$ ${blk.cmd}\n${blk.out}`)
@@ -1639,8 +1768,8 @@
                       label: "↻ Shell",
                       title: "Run this command in a new split shell",
                       ariaLabel: "Re-run this command in a new split shell",
-                      onPress: () => {
-                        const blk = readDetailBlock();
+                      onPress: async () => {
+                        const blk = await readDetailBlock();
                         if (!blk?.cmd) {
                           warning = "No command text recorded for this block.";
                           return;
@@ -1656,8 +1785,8 @@
                       title: "Send failing command and output to active agent terminal",
                       ariaLabel: "Ask the agent about this failed command by sending the command and its output",
                       danger: true,
-                      onPress: () => {
-                        const blk = readDetailBlock();
+                      onPress: async () => {
+                        const blk = await readDetailBlock();
                         if (!blk) return;
                         const formatted = formatFailedCommandForAgent({
                           command: blk.cmd,
@@ -1716,7 +1845,8 @@
     // Fired for the keys xterm writes to the PTY. In screen reader mode it
     // leaves the keydown uncancelled, so Shift+Tab would also move focus out of
     // the terminal and every written key would reach the window shortcuts.
-    created.onKey(({ domEvent }) => {
+    // The Rust engine is never used in that mode.
+    if (!(created instanceof RustTerminal)) created.onKey(({ domEvent }) => {
       if (created.options.screenReaderMode !== true) return;
       domEvent.stopPropagation();
       if (domEvent.key === "Tab") domEvent.preventDefault();
@@ -1729,16 +1859,18 @@
     // launcher's is copied, anything else (a shell that has `ssh`ed away, `cat`
     // of a hostile file) asks once for this tab (spec 004 [T-04]).
     created.parser.registerOscHandler(52, (payload) => {
+      // The clipboard has moved on since a session that is shown again printed this.
+      if (replaying) return true;
       const decoded = parseOsc52(payload);
       if (decoded !== null) void osc52Gate.write(decoded);
       return true;
     });
     term = created;
+    replaying = false;
     appliedTheme = termTheme();
     if (!disposed) {
       for (const token of credit.flush()) paintOutput(token);
     }
-    return term;
   }
 
   /**
@@ -1747,10 +1879,13 @@
    * flushes it synchronously.
    */
   const acks = createAckCoalescer((sessionId, bytes) => {
-    void invoke("cmd_terminal_ack", { sessionId, bytes }).catch((err: unknown) => {
+    const answered = invoke("cmd_terminal_ack", { sessionId, bytes }).catch((err: unknown) => {
       if (lifecycle?.isCurrent(sessionId)) lifecycle.fail(`Output acknowledgement failed: ${describeError(err, "terminal")}`, true);
     });
+    acksAnswered = Promise.all([acksAnswered, answered]).then(() => {});
   });
+  /** Settles when every acknowledgement sent so far has been answered. */
+  let acksAnswered: Promise<void> = Promise.resolve();
 
   /** Cancel (0x18): aborts an escape sequence a gap in the output cut short. */
   const CAN = Uint8Array.of(0x18);
@@ -1810,16 +1945,36 @@
     },
   });
 
+  /** The terminal is reading output from before this view; what that asked for was done, or not, back then. */
+  let replaying = false;
+
   function paintOutput(token: PaintToken) {
+    const { replay } = token;
     const termNow = term;
     if (!termNow || disposed) {
       acknowledgeOutput(token.sessionId, token.release());
       return;
     }
     try {
+      // Rust parses off this thread and holds synchronized frames itself: no frame budget, no scan.
+      if (termNow instanceof RustTerminal) {
+        // Its events come in order: the first acknowledgement says the replay begins, the second that it is over.
+        if (replay) termNow.write("", () => { replaying = true; });
+        termNow.write(token.bytes, () => { if (replay) replaying = false; acknowledgeOutput(token.sessionId, token.release()); });
+        return;
+      }
+      if (replay) {
+        // What waits goes ahead of the mark, and nothing newer into the same write.
+        syncFrames.flush();
+        rafWrites.flushSync();
+        termNow.write("", () => { replaying = true; });
+      }
       syncFrames.push(token.bytes, () => {
+        // Also when the end of it, an update not closed yet, had to wait for newer output.
+        if (replay) replaying = false;
         acknowledgeOutput(token.sessionId, token.release());
       });
+      if (replay) rafWrites.flushSync();
     } catch (err) {
       acknowledgeOutput(token.sessionId, token.release());
       lifecycle?.fail(`Terminal output was not painted: ${describeError(err, "terminal")}`, true);
@@ -2256,9 +2411,9 @@
           const decision = planTerminalOutput(credit, bytes, sessionId, {
             terminal: term !== null && !disposed,
             disposed,
+            replay,
           });
-          if (decision.action === "paint") paintOutput(decision.token);
-          else if (decision.action === "ack") {
+          if (decision.action === "ack") {
             acknowledgeOutput(sessionId, decision.bytes);
             if (decision.failure) lifecycle?.fail(decision.failure, true);
           } else if (decision.action === "overflow") {
@@ -2291,6 +2446,8 @@
               if (!active) onActivity();
             }
           }
+          // Last: the Rust engine takes the buffer with it, and it is read above.
+          if (decision.action === "paint") paintOutput(decision.token);
         },
         exit(event) {
           stopAgentMeta?.();
@@ -2328,7 +2485,8 @@
           if (!term || disposed) return;
           syncFrames.flush();
           rafWrites.flushSync();
-          syncFrames.push(CAN, () => {});
+          if (term instanceof RustTerminal) term.write(CAN.slice());
+          else syncFrames.push(CAN, () => {});
         },
         admitted() { onAdmitted?.(); },
         refused(message) { return onRefused?.(message) ?? false; },
@@ -2448,7 +2606,20 @@
     else await copyAndFlash(text, "Copied", "Couldn't copy terminal selection.");
   }
 
-  export function retainedOutput(): string {
+  /**
+   * Rows `from..to` of the main screen can be read at once afterwards. xterm's
+   * always can; the Rust engine's live on its own thread and are fetched.
+   */
+  async function rowsReady(from?: number, to?: number, which: "active" | "normal" = "normal") {
+    if (term instanceof RustTerminal) await term.load(from, to, which);
+  }
+
+  export async function readRetainedOutput(): Promise<string> {
+    await rowsReady(undefined, undefined, "active");
+    return retainedOutput();
+  }
+
+  function retainedOutput(): string {
     const buffer = term?.buffer.active;
     if (!buffer) return "";
     const lines: string[] = [];
@@ -2461,7 +2632,7 @@
   }
 
   export async function copyOutput() {
-    await copyAndFlash(retainedOutput(), "Copied output", "Couldn't copy retained terminal output.");
+    await copyAndFlash(await readRetainedOutput(), "Copied output", "Couldn't copy retained terminal output.");
   }
 
   export async function copyAsMarkdown(): Promise<boolean> {
@@ -2475,7 +2646,7 @@
         return copyAndFlash(md, "Copied Markdown", "Couldn't copy terminal Markdown.");
       }
     }
-    const last = lastCommandOutput();
+    const last = await readLastCommandOutput();
     if (last) {
       const md = formatTerminalMarkdownBlock({
         command: last.command,
@@ -2485,7 +2656,7 @@
       });
       return copyAndFlash(md, "Copied Markdown", "Couldn't copy terminal Markdown.");
     }
-    const all = normalizeSelectedText(retainedOutput());
+    const all = normalizeSelectedText(await readRetainedOutput());
     if (!all) {
       warning = "No terminal output to copy as Markdown.";
       return false;
@@ -2498,7 +2669,7 @@
   }
 
   export async function copyLastCommand(): Promise<boolean> {
-    const cmd = lastCommandOutput()?.command?.trim() ?? "";
+    const cmd = (await readLastCommandOutput())?.command?.trim() ?? "";
     if (!cmd) {
       warning = "No completed shell command recorded yet.";
       return false;
@@ -2521,7 +2692,7 @@
     return hasActiveSelection;
   }
 
-  export function sendSelectionOrLastOutputToAgent(): boolean {
+  export async function sendSelectionOrLastOutputToAgent(): Promise<boolean> {
     if (!onSendToAgent) return false;
     if (term?.hasSelection()) {
       const formatted = formatSelectionForAgent({
@@ -2534,7 +2705,7 @@
         return true;
       }
     }
-    const last = lastCommandOutput();
+    const last = await readLastCommandOutput();
     if (last && (last.command || last.output)) {
       const formatted =
         last.exitCode !== null && last.exitCode !== 0
@@ -2559,11 +2730,11 @@
     return false;
   }
 
-  export function runSelectionOrLastCommandInNewShell(): boolean {
+  export async function runSelectionOrLastCommandInNewShell(): Promise<boolean> {
     if (!onRunInNewShell) return false;
     const candidate = term?.hasSelection()
       ? normalizeSelectedText(term.getSelection())
-      : (lastCommandOutput()?.command?.trim() ?? "");
+      : ((await readLastCommandOutput())?.command?.trim() ?? "");
     if (!candidate) {
       warning = "Select a command or run a shell command first.";
       return false;
@@ -2572,13 +2743,21 @@
     return true;
   }
 
-  export function lastCommandOutput(): {
+  interface LastCommandOutput {
     output: string;
     exitCode: number | null;
     command?: string;
     outputStartLine?: number;
     outputEndLine?: number;
-  } | null {
+  }
+
+  export async function readLastCommandOutput(): Promise<LastCommandOutput | null> {
+    const block = commandBlocks.lastCompletedBlock();
+    if (block) await rowsReady(block.promptLine, (block.outputEndLine ?? block.promptLine) + 1);
+    return lastCommandOutput();
+  }
+
+  function lastCommandOutput(): LastCommandOutput | null {
     const buffer = term?.buffer.normal;
     if (!buffer) return null;
     const block = commandBlocks.lastCompletedBlock();
@@ -2595,7 +2774,7 @@
   }
 
   export async function copyLastCommandOutput(): Promise<boolean> {
-    const last = lastCommandOutput();
+    const last = await readLastCommandOutput();
     if (!last || !last.output.trim()) {
       warning = "No completed command output recorded yet.";
       return false;
@@ -2649,7 +2828,7 @@
   }
 
   export async function exportOutput() {
-    try { await saveExport({ kind: "terminal_output", fileName: "terminal-output.txt", data: retainedOutput() }); }
+    try { await saveExport({ kind: "terminal_output", fileName: "terminal-output.txt", data: await readRetainedOutput() }); }
     catch (err) { if (!disposed) warning = describeError(err, "terminal"); }
   }
 
@@ -2671,20 +2850,43 @@
     return insertChecked(text, options) === null;
   }
 
+  /** That terminal was this session's until another engine took over: the session is the same. */
+  const changedEngine = (was: SessionTerminal | null) => was instanceof RustTerminal && !(term instanceof RustTerminal) && rustRefused;
+
+  const PASTE_MODE_CHANGED = "The program changed how it takes pasted text at that moment, so nothing was inserted. Paste it again.";
+
+  /** Pastes text planned for a program that takes pastes in brackets, or not; xterm's own answer to that can't be out of date. */
+  function pasteInto(current: SessionTerminal, text: string, bracketed: boolean): Promise<PasteEnd> {
+    if (current instanceof RustTerminal) return current.paste(text, bracketed);
+    current.paste(text);
+    return Promise.resolve("taken");
+  }
+
   /**
    * `insertText` that says why it did nothing: null when the text went in, the
    * reason otherwise. A block with line breaks goes in only as one bracketed
    * paste (`planInsert`); typed, its first break would submit it.
    */
-  export function insertChecked(text: string, options?: { focus?: boolean }): string | null {
+  export function insertChecked(text: string, options?: { focus?: boolean; pasted?: (end: Promise<PasteEnd>) => void }): string | null {
     if (!text) return "There is nothing to insert.";
     if (disposed || exited) return "That session has ended.";
-    if (term) {
-      const plan = planInsert(text, { bracketed: term.modes.bracketedPasteMode, shell: launcher === "shell" });
+    const current = term ?? leaving;
+    if (current) {
+      const plan = planInsert(text, { bracketed: current.modes.bracketedPasteMode, shell: launcher === "shell" });
       if (plan.kind === "refuse") return plan.reason;
-      if (plan.kind === "paste") term.paste(plan.text);
-      else term.input(plan.text, true);
-      if (options?.focus !== false) term.focus();
+      if (plan.kind === "paste") {
+        const owner = lifecycle;
+        const bracketed = current.modes.bracketedPasteMode;
+        const pasted = pasteInto(current, plan.text, bracketed);
+        if (options?.pasted) options.pasted(pasted);
+        // Planned for the other mode: what is right for this one is decided anew.
+        else void pasted.then((end) => {
+          if (end !== "refused" || disposed || lifecycle !== owner) return;
+          const refusal = current.modes.bracketedPasteMode === bracketed ? PASTE_MODE_CHANGED : insertChecked(text, options);
+          if (refusal) warning = refusal;
+        });
+      } else current.input(plan.text, true);
+      if (options?.focus !== false) current.focus();
       return null;
     }
     if (lifecycle) {
@@ -2703,18 +2905,24 @@
   export function submitPrompt(text: string): Promise<ComposerOutcome> {
     // Return belongs to the session that took the text: a restart during the
     // settle replaces `term` and `lifecycle`, and the new session never saw it.
-    let target: { term: XTerm | null; lifecycle: typeof lifecycle } = { term: null, lifecycle: null };
+    let target: { term: SessionTerminal | null; lifecycle: typeof lifecycle } = { term: null, lifecycle: null };
+    let pasted: Promise<PasteEnd> = Promise.resolve("taken");
     return submitComposedPrompt(text, {
       hold: () => composerHoldReason,
       insert: (body) => {
-        target = { term, lifecycle };
-        return insertChecked(body, { focus: false });
+        target = { term: term ?? leaving, lifecycle };
+        return insertChecked(body, { focus: false, pasted: (end) => { pasted = end; } });
+      },
+      inserted: async () => {
+        const end = await pasted;
+        return end === "refused" ? PASTE_MODE_CHANGED : end === "lost" ? "The terminal engine stopped, so the prompt may not have reached the session." : null;
       },
       submit: () => {
         if (disposed || exited) return "That session has ended.";
-        if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";
-        if (term) {
-          term.input("\r", true);
+        const to = term ?? leaving;
+        if (lifecycle !== target.lifecycle || (to !== target.term && !changedEngine(target.term))) return "The session restarted before the prompt was submitted.";
+        if (to) {
+          to.input("\r", true);
           return null;
         }
         if (lifecycle) {
@@ -2814,14 +3022,37 @@
 
   function closeFind() {
     findOpen = false;
-    searchAddon?.clearDecorations();
+    clearFind();
     if (active) term?.focus();
+  }
+
+  function clearFind() {
+    searchAddon?.clearDecorations();
+    if (term instanceof RustTerminal) void term.find("", { caseSensitive, backwards: false, incremental: false });
+  }
+
+  /** The Rust engine finds, highlights and scrolls to the match; the counts come back. */
+  async function findInRust(t: RustTerminal, backwards: boolean, incremental: boolean) {
+    suppressSelectToCopy = true;
+    try {
+      const found = await t.find(query, { caseSensitive, backwards, incremental });
+      if (!found || term !== t) return;
+      resultCount = found.count;
+      resultIndex = found.index;
+      if (found.range) {
+        clearMatchFromFindBar();
+        revealPin.gesture();
+      }
+    } finally {
+      suppressSelectToCopy = false;
+    }
   }
 
   /** The find bar's height plus its gap from the top edge, in CSS px. */
   const FIND_BAR_COVER_PX = 44;
 
   function runFind(backwards = false, incremental = false) {
+    if (term instanceof RustTerminal) { void findInRust(term, backwards, incremental); return; }
     if (!searchAddon) return;
     const nextKey = JSON.stringify([query, caseSensitive]);
     // addon-search 0.16 assigns its options before comparing them, so a case
@@ -2949,7 +3180,7 @@
   }
 
   export function clearScrollback() {
-    searchAddon?.clearDecorations();
+    clearFind();
     commandDecorations.clear();
     commandBlocks.clear();
     hasCompletedBlock = false;
@@ -3090,16 +3321,25 @@
       contextSvgTarget = hoveredSvg ?? tokenSvg ?? selectedSvg;
       contextMenu = { x: event.clientX, y: event.clientY };
     };
-    const pastePlainText = (raw: string, current: XTerm) => {
-      const plan = planPaste(raw, current.modes.bracketedPasteMode);
-      if (!plan.question) { current.paste(plan.text); return; }
+    const pastePlainText = (raw: string, current: SessionTerminal, tries = 0) => {
+      const bracketed = current.modes.bracketedPasteMode;
+      const plan = planPaste(raw, bracketed);
+      const owner = lifecycle;
+      const paste = () => {
+        const to = term ?? leaving;
+        if (disposed || lifecycle !== owner || !to || (to !== current && !changedEngine(current))) return;
+        // The answer was about the other mode, or nobody was asked: plan it again for this one.
+        const again = () => { if (tries < 2) pastePlainText(raw, to, tries + 1); else warning = PASTE_MODE_CHANGED; };
+        if (to.modes.bracketedPasteMode !== bracketed) { again(); return; }
+        void pasteInto(to, plan.text, bracketed).then((end) => { if (end === "refused" && !disposed && lifecycle === owner) again(); });
+      };
+      if (!plan.question) { paste(); return; }
       void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
-        if (disposed || term !== current) return;
-        if (confirmed) current.paste(plan.text);
-        current.focus();
+        if (confirmed) paste();
+        if (!disposed && lifecycle === owner) (term ?? leaving)?.focus();
       });
     };
-    const pasteImageFile = (imageFile: File, current: XTerm) => {
+    const pasteImageFile = (imageFile: File, current: SessionTerminal) => {
       void clipboardImageToPngBase64(imageFile)
         .then((pngBase64) =>
           invoke<string>("cmd_terminal_save_clipboard_image", {
@@ -3108,7 +3348,7 @@
           }),
         )
         .then((savedPath) => {
-          if (disposed || term !== current) return;
+          if (disposed || ((term ?? leaving) !== current && !changedEngine(current))) return;
           const formatted = formatDroppedPathsForSession([savedPath], {
             launcher,
             repoPath: workPath,
@@ -3126,7 +3366,7 @@
      */
     const onPasteCapture = (event: Event) => {
       if (!(event instanceof ClipboardEvent) || !host || !(event.target instanceof Node) || !host.contains(event.target)) return;
-      const current = term;
+      const current = term ?? leaving;
       if (!current) return;
       const imageFile = extractClipboardImageFile(event.clipboardData);
       const raw = event.clipboardData?.getData("text/plain");
@@ -3137,7 +3377,7 @@
         void invoke<string[]>("cmd_terminal_clipboard_files")
           .catch(() => [] as string[])
           .then((paths) => {
-            if (disposed || term !== current) return;
+            if (disposed || ((term ?? leaving) !== current && !changedEngine(current))) return;
             if (paths.length > 0) {
               const formatted = formatDroppedPathsForSession(paths, {
                 launcher,
@@ -3193,7 +3433,8 @@
           event.preventDefault();
           event.stopPropagation();
           eraseGuard.reset();
-          if (term) term.input(edit, true);
+          const to = term ?? leaving;
+          if (to) to.input(edit, true);
           else lifecycle?.write(edit);
           return;
         }
@@ -3212,7 +3453,8 @@
       // Through xterm, as if typed: it scrolls to the prompt, honours
       // disableStdin, and fires onData, which is the one path to the PTY.
       if (decision.send) {
-        if (term) term.input(decision.send, true);
+        const to = term ?? leaving;
+        if (to) to.input(decision.send, true);
         else lifecycle?.write(decision.send);
       }
       if (decision.cancelDefault) event.preventDefault();
@@ -3235,13 +3477,26 @@
       // final size once, after the gesture settles, not at the fit throttle's rate.
       window.addEventListener("resize", onWindowResize);
       host.addEventListener("contextmenu", onViewportContextMenu);
-      const t = ensureTerm();
-      t?.open(host);
-      // One cell width under both renderers: a swap never changes the grid (see cellAdvance.ts).
-      if (t) host.setAttribute("data-cell-pin", pinCellAdvance(t) ? "on" : "off");
-      if (t) host.setAttribute("data-grid", `${t.cols}x${t.rows}`);
-      if (t) scrollFeel = createScrollFeel(t, { enabled: () => get(interfaceStore).terminalSmoothWheel, onSample: wheelDiagnostic() });
-      if (t) {
+      mountTerm = (t) => {
+        t.open(host);
+        const engine = t instanceof RustTerminal ? "rust" : "xterm";
+        host.setAttribute("data-engine", engine);
+        uncountTerminal?.();
+        uncountTerminal = countTerminal(engine);
+        host.setAttribute("data-grid", `${t.cols}x${t.rows}`);
+        if (t instanceof RustTerminal) t.setShown(onscreen);
+        else mountXterm(t);
+        hardenHelper(t.textarea!);
+        observedHelper?.removeEventListener("keydown", onXtermKeydown, true);
+        observedHelper?.removeEventListener("blur", onHelperBlur);
+        observedHelper = t.textarea!;
+        observedHelper.addEventListener("keydown", onXtermKeydown, true);
+        observedHelper.addEventListener("blur", onHelperBlur);
+      };
+      const mountXterm = (t: XTerm) => {
+        // One cell width under both renderers: a swap never changes the grid (see cellAdvance.ts).
+        host.setAttribute("data-cell-pin", pinCellAdvance(t) ? "on" : "off");
+        scrollFeel = createScrollFeel(t, { enabled: () => get(interfaceStore).terminalSmoothWheel, onSample: wheelDiagnostic() });
         gpu = createGpuRenderer({
           attach: () => attachWebglAddon(t, () => new WebglAddon()),
           refresh: () => t.refresh(0, t.rows - 1),
@@ -3258,16 +3513,9 @@
           onContextLoss: () => terminalResizeLog.contextLoss({ sessionId: nativeSessionId || tabId, renderer }),
         });
         opened = true;
-      }
-      host.querySelectorAll("textarea.xterm-helper-textarea").forEach((node) => {
-        if (node instanceof HTMLTextAreaElement) hardenHelper(node);
-      });
-      const helper = t?.textarea ?? null;
-      if (helper) {
-        observedHelper = helper;
-        helper.addEventListener("keydown", onXtermKeydown, true);
-        helper.addEventListener("blur", onHelperBlur);
-      }
+      };
+      const t = ensureTerm();
+      if (t) mountTerm(t);
       stopResize = observeResize(host, () => {
         if (!disposed) fits.observed();
       });
@@ -3348,6 +3596,7 @@
       if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
       if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
       disposed = true;
+      mountTerm = null;
       selectToCopy.reset();
       copyFlash.dispose();
       titleCoalescer.dispose();
@@ -3356,6 +3605,7 @@
       // conversation's record: the tab that shows it next finds it there.
       withdrawOffer();
       if (hostedId && !hostedLive) hostedClaude.forget(hostedId);
+      uncountTerminal?.();
       syncFrames.discard();
       rafWrites.discard();
       for (const owed of credit.releaseAll()) acknowledgeOutput(owed.sessionId, owed.bytes);
@@ -3395,13 +3645,16 @@
    */
   $effect(() => {
     const on = $interfaceStore.terminalScreenReader;
-    if (term) term.options.screenReaderMode = on;
+    // Rust draws on a canvas, which a screen reader cannot read.
+    if (term instanceof RustTerminal) { if (on) void fallBackToXterm("the screen-reader tree was turned on", true); }
+    else if (term) term.options.screenReaderMode = on;
   });
 
   /** The wheel glide follows its setting on live sessions too. */
   $effect(() => {
-    void $interfaceStore.terminalSmoothWheel;
+    const smooth = $interfaceStore.terminalSmoothWheel;
     scrollFeel?.refresh();
+    if (term instanceof RustTerminal) term.options.smooth = smooth && !prefersReducedMotion();
   });
 
   /** Option as Meta follows its setting on live sessions too (macOS only). */
@@ -3409,7 +3662,7 @@
     const options = macOptionOptions(get(hostPlatform).os, $interfaceStore.terminalOptionAsMeta);
     if (!term) return;
     term.options.macOptionIsMeta = options.macOptionIsMeta;
-    term.options.macOptionClickForcesSelection = options.macOptionClickForcesSelection;
+    if (!(term instanceof RustTerminal)) term.options.macOptionClickForcesSelection = options.macOptionClickForcesSelection;
   });
 
   /** Keep the cross-repository session record's title and durable backend ledger aligned with live OSC and custom tab titles. */
@@ -3584,7 +3837,8 @@
     const release = shouldReleaseEndedBuffer(exited ? "exited" : "running", onscreen);
     const current = term;
     const id = tabId;
-    if (!current) return;
+    // The Rust engine packs its history as it goes: an ended session has nothing to give back.
+    if (!current || current instanceof RustTerminal) return;
     untrack(() => {
       if (release) {
         // Once per release. Each call is a real trim, and one made after the
@@ -3923,6 +4177,10 @@
   $effect(() => {
     const enabled = $interfaceStore.terminalGpu;
     const want = opened && (onscreen || warming) && enabled;
+    if (term instanceof RustTerminal) {
+      if (enabled) term.setShown(onscreen);
+      else untrack(() => { void fallBackToXterm("GPU drawing was turned off", true); });
+    }
     untrack(() => gpu?.sync(want, enabled));
   });
 </script>
@@ -3963,6 +4221,23 @@
       {/if}
       {#if slowInput}
         <div role="status" data-terminal-slow-input class="gp-card text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)] line-clamp-3 [overflow-wrap:anywhere]" title={slowInput}>{slowInput}</div>
+      {/if}
+      {#if engineNote}
+        <div role="status" data-terminal-engine-note class="gp-card flex gap-2 items-start text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]">
+          <span class="flex-1 min-w-0 [overflow-wrap:anywhere]">{engineNote}</span>
+          <button type="button" aria-label="Dismiss engine message" class="gp-icon-btn" onclick={() => (engineNote = null)}><X size={12} /></button>
+        </div>
+      {/if}
+      {#if engineSilent}
+        <div
+          role="group"
+          aria-label="Terminal not answering"
+          data-terminal-engine-silent
+          class="gp-card flex flex-wrap gap-2 items-center text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]"
+        >
+          <span role="status">The terminal engine isn't answering. Your program keeps running. Switching loses older output.</span>
+          <button type="button" class="gp-btn" data-size="sm" onclick={giveUpRustEngine}>Switch engine</button>
+        </div>
       {/if}
       {#if osc52Asking}
         <!-- A clipboard request floats with the other notes: as a row it would take grid height and resize the PTY. -->

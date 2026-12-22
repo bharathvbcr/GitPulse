@@ -433,6 +433,125 @@ on. The cost is that a layout which types a character with Option (for example
 trade-off. The change applies to terminals already open. The setting is not
 shown, and does nothing, off macOS.
 
+## The two engines
+
+A terminal runs on the Rust engine (`crates/waylode-term`, compiled to
+WebAssembly) by default. One worker per window (`src/lib/terminal/rust/worker.ts`)
+parses the output, keeps the history and draws every Rust terminal with WebGL2 on
+an `OffscreenCanvas`. The page forwards keys, pointer and output
+(`rustTerminal.ts`) and mirrors what the rest of the app reads. xterm.js is the
+standard engine, and the one a terminal gets when
+
+- **Settings → Appearance → Rust terminal engine** is off (it applies to
+  terminals opened afterwards);
+- the screen-reader tree is on, or GPU terminal rendering is off. Both also move
+  terminals that are already open;
+- the web view has no worker, `OffscreenCanvas` or WebGL2 inside one;
+- the engine failed.
+
+The same settings row says how many open terminals each engine draws and why Rust
+was given up. **Copy report** in Diagnostics has the same line, and no terminal
+content. `data-engine` on
+`[data-terminal-session]` names the engine of one terminal.
+
+**When the engine fails.** An engine that can still answer hands over its screen
+and whole history. One that crashed cannot, nor one that stopped answering. The
+page asks it once a second while it is used (`answerWatch.ts`), and counts only
+silence while the window is visible and the page itself is running:
+
+- never a word since it was started: given up after 4 seconds. Nothing is lost;
+- silent for 3 seconds after it had worked: the terminal says so and offers
+  **Switch engine**;
+- silent for 15 seconds: given up.
+
+The view then detaches and attaches again, and the terminal host replays what it
+keeps, the newest 512 KiB of output. Older history is gone. Two sessions get
+nothing back, and the terminal says that earlier output is gone: one that has
+ended, which the host has forgotten, and one on a runner
+(`attach_remote_ptyd_session`), which the local host does not hold. The remote one
+is not detached: it stays connected and what it prints next is shown. The program
+is not told, and nothing is typed at it. A note in the terminal says that the engine
+stopped, and how many keystrokes and pastes may not have reached the program:
+every one is numbered and answered, and none is sent a second time. Clipboard writes
+(OSC 52) in replayed output, here and after a reload, are not done again, except
+in the Rust engine in an update the replay ends in the middle of. A trap in the
+WebAssembly module gives up every Rust terminal of the window, because the
+module's stack is not unwound by one. Windows that are open stay on xterm.js until
+they are reloaded.
+
+**What one terminal may cost the others.** They share the worker and the module's
+memory. Output that asks for much work, such as a character repeated over the whole
+screen, is taken in steps, and keys, pastes and the other terminals have their turn
+in between; what depends on all output (reading rows,
+finding, resizing) waits. A link address with its name may have 8 KiB; text with a
+longer one is printed without the link. Rows are read in answers of about 4 MiB, each
+address once. Of a terminal handed over at most 32 MiB are kept, 8 MiB of it links;
+the oldest rows, and before them the oldest links, are left out. The rows on screen
+are always kept: their number is the window's, not the program's.
+
+**A paste is planned for what the page knows** about the program's bracketed-paste
+mode, and the worker may have read on since. The paste carries what was assumed; if
+that is no longer so, nothing is sent, and it is planned, and asked about, again.
+
+**The module is committed** (`src/lib/terminal/rust/waylode_term.wasm`), so
+building the app needs no WebAssembly toolchain. `bun run build:term-wasm` builds
+it. `bun run check:term-wasm` compares a hash of its sources with the one recorded
+at the build; with `--rebuild` it builds the module again and compares the bytes,
+which CI does on macOS.
+
+**The page's `script-src 'self'` stays as it is.** It refuses WebAssembly in the
+page. The worker's script is a response of its own, without that policy, and may
+compile it. That was checked in WKWebView on macOS, not yet in WebKitGTK or
+WebView2. `scripts/terminal-worker-csp-contract.test.ts` fails if the vendored
+framework starts to send the policy with scripts; if a web view refuses anyway,
+the refusal is the fallback reason.
+
+### Known differences from xterm.js
+
+- Alt+click does not move the shell's cursor to the pointer.
+- On Linux, a middle click does not paste the primary selection.
+- The number of matches in Find is counted when you search or step, and does not
+  follow output that arrives afterwards.
+- A tab whose session has ended keeps its own history; the picture that is saved for
+  an ended tab under xterm.js is not used.
+- The screen-reader tree is xterm.js's: turning it on moves terminals to that engine.
+- Links longer than 8 KiB are plain text.
+
+### Comparing the engines
+
+`node scripts/terminal-engines-bench.mjs` runs both in Chrome and WebKit, in turns,
+and prints the delay of a typed letter, the longest time the picture stood still in
+a scroll, and how even the movement is, with the spread and the number of rounds
+each engine won. It prints nothing on a busy machine. The keyboard, the compositor
+and the display are not in these times; `scripts/terminal-motion-bench.swift` films
+windows and has the last two.
+
+### Looking at it by hand
+
+What the automated checks cannot judge is how it feels. In the app, with
+**Settings → Appearance → Rust terminal engine** open once to see that the
+terminals are "on the Rust engine":
+
+1. `seq 1 20000`, then scroll with the trackpad: slowly, fast, and letting it
+   coast to a stop. Text moves by pixels, never by jumps of a row, and does not
+   shake when it stops.
+2. The same while `while true; do date; sleep 0.05; done` runs. The rows you read
+   stay where they are. Type a letter: the view returns to the prompt.
+3. Work in Claude Code or Codex for a few minutes. No flicker, no half-drawn
+   frame, no blank pane; typing shows at once while it streams.
+4. `vim` or `less` on a long file: scrolling, a mouse click, leaving it brings the
+   shell's screen back.
+5. Drag the window's edge and a split's divider: lines rewrap without a blank frame.
+6. Cmd+F for a word far up; open a link and a `path:line`; double-click a word and
+   copy it; paste several lines.
+7. Any input method you use, and accents (Option+E, E) with **Option as Meta** off.
+8. Reload the window: the tab in front still has its output.
+
+Then switch the setting off and open a new terminal to compare with the standard
+engine.
+
+The rest of this page describes xterm.js where it names it.
+
 ## GPU rendering
 
 A terminal you can see draws through xterm's WebGL renderer (`@xterm/addon-webgl`).
