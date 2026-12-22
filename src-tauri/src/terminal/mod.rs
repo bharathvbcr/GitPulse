@@ -8868,11 +8868,13 @@ fn toolchain_args_name_a_program(program: &str, args: &[String]) -> bool {
             if arg == "--" && subcommand == Some("test") {
                 return false;
             }
-            let unstable = name.strip_prefix('-').is_some_and(|short| {
-                short
-                    .split_once('Z')
-                    .is_some_and(|(before, _)| before.chars().all(|c| matches!(c, 'q' | 'v')))
-            });
+            // `-rZx` is `-r -Zx`, but in `-pZed` the rest is a value: only a flag that takes
+            // one ends the bundle, so an unknown letter does not hide the `Z`.
+            let unstable = name
+                .strip_prefix('-')
+                .filter(|short| !short.starts_with('-'))
+                .and_then(|short| short.split_once('Z'))
+                .is_some_and(|(before, _)| !before.contains(['p', 'j', 'F', 'C']));
             if unstable || (name == "--config" && subcommand != Some("tarpaulin")) {
                 return true;
             }
@@ -12434,6 +12436,8 @@ mod tests {
             "cargo test --config target.runner='x'",
             "cargo test -Z unstable-options",
             "cargo test -qZunstable-options",
+            "cargo test -rZunstable-options",
+            "cargo test -hqrvZunstable-options",
             "cargo --config=evil.toml test",
         ] {
             for kind in [ManviActionKind::Health, ManviActionKind::Coverage] {
