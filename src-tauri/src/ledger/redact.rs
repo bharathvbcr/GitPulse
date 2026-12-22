@@ -1218,14 +1218,14 @@ pub(crate) fn quote_end(text: &str, quote: u8, level: usize) -> Option<usize> {
     None
 }
 
-/// The value in brackets that `value` ends inside of: [`goes_on`] when it is
-/// only that which is asked. There is none without a bracket.
-pub(crate) fn open_nested(value: &str) -> Option<Nested> {
+/// The value in brackets that `value` ends inside of, and where its bracket is.
+/// There is none without a bracket.
+pub(crate) fn open_nested(value: &str) -> Option<(Nested, usize)> {
     if !value.contains(['{', '[']) || !may_hold_secret(value.as_bytes()) {
         return None;
     }
-    match open_values(value).1 {
-        Some(GoesOn::Nested(nested)) => Some(nested),
+    match open_values(value) {
+        (spans, Some(GoesOn::Nested(nested))) => Some((nested, spans.last()?.secret.start)),
         _ => None,
     }
 }

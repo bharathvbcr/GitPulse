@@ -574,6 +574,39 @@ fn a_value_in_brackets_over_several_lines_is_hidden_and_what_follows_is_not() {
     assert!((1500..3000).contains(&shown), "{shown} of 4000");
 }
 
+/// What follows the bracket on its line does not matter: a comment, a first
+/// value, in any of the languages a settings file is written in.
+#[test]
+fn a_block_of_values_is_hidden_whatever_follows_its_bracket() {
+    for opening in [
+        "credentials: {",
+        "credentials: {  // prod",
+        "credentials: { // it's {prod}",
+        "\"credentials\": { /* prod */",
+        "credentials = { # prod",
+        "credentials = {  -- prod",
+        "credentials = { user = \"bob\"",
+        "credentials: { user: 'bob'",
+        "secret: [ # prod",
+        "\u{2502} credentials: {  // prod \u{2502}",
+    ] {
+        let text = format!("{opening}\r\n  pw: \"{VALUE}\",\r\n}} ]\r\nshown\r\n");
+        // A bracket in a comment may keep it open for longer, never shorter.
+        let out = however_cut(&text);
+        assert!(!out.contains(VALUE), "{text} gave {out}");
+        if !opening.contains("{prod}") && !opening.contains("it's") {
+            assert!(out.ends_with("shown\r\n"), "{text} gave {out}");
+        }
+    }
+    for prose in [
+        "token: [1/3 of them\r\n",
+        "waiting for a token (or a secret: {maybe\r\n",
+    ] {
+        let out = however_cut(&format!("{prose}shown\r\n"));
+        assert!(out.ends_with("\r\nshown\r\n"), "{out}");
+    }
+}
+
 #[test]
 fn names_that_aws_prints_are_known_in_every_casing() {
     let aws = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";

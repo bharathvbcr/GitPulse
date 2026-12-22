@@ -764,7 +764,9 @@ impl StreamRedactor {
         self.look();
         if !self.line.cells.is_empty() {
             let text = self.drawn_text().0;
-            if let (Some(nested), true) = (open_nested(&text), opens_block(&text)) {
+            if let Some((nested, _)) =
+                open_nested(&text).filter(|(_, at)| opens_block(&text[*at..]))
+            {
                 self.drawn_open.push((self.view.len(), nested));
             }
         }
@@ -1100,11 +1102,11 @@ impl StreamRedactor {
             if self.key.is_none() && opens_key(&rest.to_ascii_lowercase()) {
                 self.key = Some(KeyLines::default());
             }
-            if let Some(mut nested) = open_nested(rest) {
+            if let Some((mut nested, at)) = open_nested(rest) {
                 if ended {
                     nested.next_line();
                 }
-                if !ended || opens_block(rest) {
+                if !ended || opens_block(&rest[at..]) {
                     self.nested = Some((nested, NESTED_MAX));
                 }
             }
@@ -1335,17 +1337,22 @@ fn key_runs(text: &str, last: bool) -> (Vec<Range<usize>>, bool) {
     (runs, sure)
 }
 
-/// Whether what is last in `text` leaves a value in brackets to go on in the
-/// next line, as JSON printed over several does.
-fn opens_block(text: &str) -> bool {
-    text.trim_end_matches(|c: char| {
-        !(c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                '{' | '}' | '[' | ']' | '(' | ')' | '"' | '\'' | ',' | ':' | ';'
-            ))
-    })
-    .ends_with(['{', '[', ','])
+/// Whether `value`, from the bracket that nothing closes in its line, goes on in
+/// the next as JSON, TOML or source code printed over several do: it ends in a
+/// bracket or a comma, or has a comment, a string or a name with a value in it.
+/// Prose in brackets has none of these, and only hides its own line.
+fn opens_block(value: &str) -> bool {
+    let inner = value.get(1..).unwrap_or_default();
+    let comment = ["//", "/*", "#", "--", ";"];
+    let start = inner.trim_start();
+    comment.iter().any(|mark| start.starts_with(mark))
+        || inner.contains(['"', '\'', '=', ':'])
+        || value
+            .trim_end_matches(|c: char| {
+                !(c.is_ascii_alphanumeric()
+                    || matches!(c, '{' | '}' | '[' | ']' | '(' | ')' | ',' | ';'))
+            })
+            .ends_with(['{', '[', ','])
 }
 
 /// `bytes` as text of the same length: a byte that is not text is a `?`.
