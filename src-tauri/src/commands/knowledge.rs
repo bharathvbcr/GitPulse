@@ -4,6 +4,7 @@
 //! Markdown rendering, docs vault and path move/delete commands.
 
 use super::*;
+#[cfg(test)]
 use crate::ipc_error::CommandError;
 
 /// Renders markdown for embedding through MarkDev's renderer. With a note

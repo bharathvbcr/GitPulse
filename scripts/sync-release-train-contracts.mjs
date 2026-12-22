@@ -34,6 +34,7 @@ const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
  *   expectedVersion?: string,
  *   expectedManifestDigest?: string,
  *   expectedSchemaVersionsDigest?: string,
+ *   expectedReleaseTrainDigest?: string,
  * }} opts
  */
 export function syncSharedContracts({

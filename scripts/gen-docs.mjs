@@ -89,7 +89,7 @@ export function loadStackManifest(manifestRoot = DEFAULT_ROOT) {
   return {
     train,
     schemaVersions,
-    schemas: check.expectedSchemas,
+    schemas: /** @type {StackSchemas} */ (check.expectedSchemas),
     repos: train.repositories,
     resolvedSchemas: check.resolvedSchemas,
   };

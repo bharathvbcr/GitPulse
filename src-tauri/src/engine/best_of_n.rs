@@ -12,7 +12,7 @@
 
 use crate::ci_local::{run_ci_local_for, CiLocalReport};
 use crate::engine::git_cli::{
-    git_captured, git_captured_quarantined, git_text, resolve_git_common_dir, validate_repo,
+    git_captured_quarantined, git_text, resolve_git_common_dir, validate_repo,
 };
 use crate::engine::git_reader::{CommitFileChange, CompareFiles, DiffPayload};
 use crate::engine::git_writer::{
