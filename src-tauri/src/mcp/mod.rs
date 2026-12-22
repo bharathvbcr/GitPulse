@@ -17167,10 +17167,15 @@ mod tests {
     fn no_handler_reads_raw_arguments() {
         let mod_rs = include_str!("mod.rs");
         let parity = include_str!("devmap_parity.rs");
+        // The handlers that follow the dispatcher belong to what is scanned.
+        let scanned = between(mod_rs, "fn handle_tool_call(", "\nfn missing_meta(");
+        for handler in ["fn turn_checkpoints(", "fn handle_worktree_commit("] {
+            assert!(scanned.contains(handler), "{handler}");
+        }
         for (what, body) in [
             (
                 "handle_tool_call",
-                between(mod_rs, "fn handle_tool_call(", "\n}\n"),
+                between(mod_rs, "fn handle_tool_call(", "\nfn missing_meta("),
             ),
             (
                 "devmap_parity::handle",
