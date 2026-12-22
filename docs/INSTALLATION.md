@@ -43,24 +43,48 @@ see [Contributing](../CONTRIBUTING.md).
 
 ### macOS
 
-Open the DMG and drag Waylode into Applications. The 0.2.0-beta.2 build is
-ad-hoc signed (`signingIdentity: "-"` in `src-tauri/tauri.conf.json`); the
-release workflow uses no Developer ID certificate or notarization credential.
-That is not a Developer ID signature or notarization, so Gatekeeper warns on
-first launch that it cannot check the app for malware.
-
-To open it anyway, try to open Waylode once, then go to System Settings,
-Privacy & Security, scroll to the Security section, and choose **Open Anyway**
-beside the Waylode message. (On macOS versions before Sequoia, Control-click the
-app and choose Open instead.) Or, if you have chosen to trust the download, remove
-its quarantine attribute after installing it at the path below:
+With [Homebrew](https://brew.sh), from the first notarized release on:
 
 ```sh
-xattr -dr com.apple.quarantine /Applications/Waylode.app
+brew tap bharathvbcr/waylode https://github.com/bharathvbcr/GitPulse
+brew trust --cask bharathvbcr/waylode/waylode
+brew install --cask waylode
 ```
 
-This removes a local quarantine attribute; it does not verify or notarize the app.
-Open Waylode from Applications, Finder, or Spotlight.
+Homebrew asks you to trust any cask outside its own repositories once, which is the second line.
+The cask installs `Waylode.app` and links `waylode-mcp`, `waylode-hook` and
+`waylode-ptyd` onto your `PATH`. Only a release that Apple has notarized gets a
+cask, so 0.2.0-beta.1 is not available this way. While Waylode has no stable release the
+cask follows the newest beta; after that it follows stable releases only. The app also
+updates itself; to update through Homebrew, run `brew upgrade --cask waylode`.
+
+To install by hand, open the DMG and drag Waylode into Applications, then open it from Applications,
+Finder, or Spotlight. From 0.2.0-beta.2, the release workflow signs the app and the
+DMG with a Developer ID, has Apple notarize both, and staples the tickets
+(`.github/workflows/sign-installers.yml`). macOS asks once whether to open an app
+downloaded from the internet; no other step is needed.
+
+To check a copy yourself:
+
+```sh
+spctl -a -vv /Applications/Waylode.app
+xcrun stapler validate /Applications/Waylode.app
+```
+
+The first should report `accepted` and `source=Notarized Developer ID`. If it does not,
+download the DMG again from the release page instead of overriding the warning. An app
+you built yourself is not notarized, so it will not pass.
+
+**Installing 0.2.0-beta.1.** That release is ad-hoc signed, not notarized, and installs
+under the old name, `GitPulse.app`. Gatekeeper warns on first launch that it cannot check
+the app for malware. If you choose to trust it, try to open it once, then go to System
+Settings, Privacy & Security, scroll to the Security section, and choose **Open Anyway**.
+(On macOS versions before Sequoia, Control-click the app and choose Open instead.) Or
+remove its quarantine attribute, which does not verify or notarize the app:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/GitPulse.app
+```
 
 To let Claude Code or Codex use Waylode's MCP tools, open
 **Settings → Agents → Connect your agent** once Waylode runs from
@@ -102,7 +126,7 @@ from a source checkout.
   dependency added — full network audit pending).
 - **Signing identity behavior:** Developer ID / Apple Development signed builds keep a
   stable team + bundle identity so macOS TCC permissions and LaunchAgent pins persist
-  across upgrades. Ad-hoc signed beta builds (`signingIdentity: "-"`) bind TCC and
+  across upgrades. Ad-hoc signed builds (0.2.0-beta.1, and local builds without a certificate) bind TCC and
   LaunchAgent pins to each build's code hash, so macOS treats a replaced ad-hoc build
   as a new identity and may prompt again for protected folders or Automation. See
   [Onboarding and permissions](ONBOARDING.md) for the full matrix.
@@ -112,7 +136,7 @@ from a source checkout.
 On macOS, `bun run tauri build` signs with a team identity when your login
 keychain has one: a **Developer ID Application** certificate first, otherwise
 an **Apple Development** certificate. It prints the identity it chose. With
-neither it signs ad-hoc, as the release workflow does. To choose for yourself,
+neither it signs ad-hoc. It never notarizes. To choose for yourself,
 set Tauri's own variable, which always wins: `APPLE_SIGNING_IDENTITY=-` for an
 ad-hoc build, or a certificate's name or SHA-1 hash from
 `security find-identity -v -p codesigning`. The lookup is skipped when `CI` is
@@ -234,9 +258,8 @@ NSIS `-setup.exe` and a `.msi` (an MSI's version is `0.2.0.2`, see
 [Versions and channels](#versions-and-channels)).
 Verify the file against `SHA256SUMS.txt` first (see [Verifying downloads](#verifying-downloads)).
 
-**SmartScreen.** The Windows installers are not code-signed (no Authenticode
-certificate is used: `.github/workflows/release.yml` has no signing step or secret).
-Windows therefore shows "Windows protected your PC" when you run one. Choose
+**SmartScreen.** The Windows installers are not code-signed yet: the release workflow
+has an Authenticode step, but no certificate is set up for it. Windows therefore shows "Windows protected your PC" when you run one. Choose
 **More info**, then **Run anyway**. Your browser may also warn when it downloads
 the file; keep it. If you downloaded it somewhere that marks it as from the
 internet, right-click the file, choose Properties, and tick Unblock to skip the

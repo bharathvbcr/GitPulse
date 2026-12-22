@@ -12,6 +12,7 @@
 //!    GitPulse's durable WAL ledger after it runs, with its outcome.
 //! 4. Restoration from those backups only, verified against the backed-up commits.
 
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -61,6 +62,23 @@ pub const LEGACY_LOCKED_BRANCH_CONFIG_KEY: &str = "gitpulse.lockedBranch";
 /// Branch families that are locked-in in every repository.
 const ALWAYS_LOCKED_BRANCHES: &[&str] = &["archive"];
 
+/// Reads both `waylode.lockedBranch` and legacy `gitpulse.lockedBranch` in a
+/// single `git config --null --get-regexp` spawn and returns their normalised
+/// values. An unset config returns `Ok(Vec::new())`; any other failure or
+/// truncated output is an error so callers fail closed.
+pub(crate) fn locked_branch_config_values(repo: &Path) -> Result<Vec<String>, CommandError> {
+    let config = git_captured(
+        repo,
+        &[
+            "config",
+            "--null",
+            "--get-regexp",
+            r"^(waylode|gitpulse)\.lockedbranch$",
+        ],
+    )?;
+    locked_values(&config)
+}
+
 /// Full refs of the repository's locked-in branches: every local branch under
 /// `waylode.lockedBranch` or legacy `gitpulse.lockedBranch` or under `archive/`,
 /// and the same names under each of `remotes`.
@@ -76,11 +94,7 @@ pub(crate) fn locked_in_refs(
     repo: &Path,
     remotes: &[String],
 ) -> Result<HashSet<String>, CommandError> {
-    let mut configured = Vec::new();
-    for key in [LOCKED_BRANCH_CONFIG_KEY, LEGACY_LOCKED_BRANCH_CONFIG_KEY] {
-        let config = git_captured(repo, &["config", "--get-all", key])?;
-        configured.extend(locked_values(&config)?);
-    }
+    let configured = locked_branch_config_values(repo)?;
     let values = ALWAYS_LOCKED_BRANCHES
         .iter()
         .map(|v| v.to_string())
@@ -101,14 +115,22 @@ pub(crate) fn locked_in_refs(
         .collect())
 }
 
-/// The values a `git config --get-all gitpulse.lockedBranch` run listed,
-/// normalised. Exit 1 with no output is git's answer for an unset key; any
-/// other failure, or a cut-short answer, is an error.
+/// The values a `git config --null --get-regexp` (or `--get-all`) run listed,
+/// normalised. For `--null --get-regexp`, each NUL-terminated entry is
+/// `<key>\n<value>`. Exit 1 with no output is git's answer for an unset key;
+/// any other failure, or a cut-short answer, is an error.
 fn locked_values(run: &crate::engine::process::BoundedRun) -> Result<Vec<String>, CommandError> {
     if run.success && run.incomplete.is_none() {
-        return Ok(String::from_utf8_lossy(&run.stdout)
-            .lines()
-            .map(str::trim)
+        let raw = String::from_utf8_lossy(&run.stdout);
+        let values: Vec<&str> = if run.stdout.contains(&0) {
+            raw.split('\0')
+                .filter_map(|entry| entry.split_once('\n').map(|(_, value)| value.trim()))
+                .collect()
+        } else {
+            raw.lines().map(str::trim).collect()
+        };
+        return Ok(values
+            .into_iter()
             .filter(|value| !value.is_empty())
             .map(|value| {
                 value
@@ -1056,7 +1078,7 @@ pub fn create_backup(
 pub fn clean_mutation_argv(
     branch: &StaleBranchInfo,
     force: bool,
-) -> Result<Vec<String>, CommandError> {
+) -> Result<HostCommand, CommandError> {
     if branch.is_remote {
         let Some(remote) = branch.remote_name.as_deref().filter(|r| !r.is_empty()) else {
             return Err(format!(
@@ -1067,13 +1089,10 @@ pub fn clean_mutation_argv(
         };
         validate_ref_name(remote)?;
         validate_ref_name(&branch.short_name)?;
-        return Ok(vec![
-            "git".to_string(),
-            "push".to_string(),
-            remote.to_string(),
-            "--delete".to_string(),
-            branch.short_name.clone(),
-        ]);
+        return Ok(HostCommand::git(["push"])
+            .reference(remote)
+            .word("--delete")
+            .reference(&branch.short_name));
     }
     validate_ref_name(&branch.short_name)?;
     let flag = if force || branch.merged_by_tree {
@@ -1081,12 +1100,9 @@ pub fn clean_mutation_argv(
     } else {
         "-d"
     };
-    Ok(vec![
-        "git".to_string(),
-        "branch".to_string(),
-        flag.to_string(),
-        branch.short_name.clone(),
-    ])
+    Ok(HostCommand::git(["branch"])
+        .word(flag)
+        .reference(&branch.short_name))
 }
 
 const LOCAL_REFS: &str = "refs/heads/";
@@ -1140,7 +1156,7 @@ pub fn clean_branches_with_gate<F>(
     mut authorize: F,
 ) -> Result<DeadbranchCleanResult, CommandError>
 where
-    F: FnMut(&[&str]) -> Result<(), CommandError>,
+    F: FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
@@ -1301,15 +1317,14 @@ where
     // Judge every line before the first delete, so a refusal cannot land
     // halfway through the batch.
     for (_, argv) in &planned {
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        authorize(&refs)?;
+        authorize(&argv.line())?;
     }
 
     let journal = (!planned.is_empty()).then(|| BranchDeleteJournal::resolve(repo_path));
     for (b, argv) in planned {
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let result = git_text(&repo, &refs[1..]);
+        let result = git_text(&repo, &argv.args());
         if let Some(journal) = &journal {
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let object = if b.is_remote { &b.name } else { &b.short_name };
             let outcome = if result.is_ok() {
                 Outcome::Ok
@@ -1453,7 +1468,7 @@ pub fn restore_backup_with_gate<F>(
     mut authorize: F,
 ) -> Result<DeadbranchRestoreResult, CommandError>
 where
-    F: FnMut(&[&str]) -> Result<(), CommandError>,
+    F: FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
@@ -1530,7 +1545,7 @@ where
 
     for plan in &planned {
         let refs: Vec<&str> = plan.argv.iter().map(String::as_str).collect();
-        authorize(&refs)?;
+        authorize(&GateArgv::plain_line(&refs))?;
     }
 
     let mut ran = Vec::with_capacity(planned.len());
@@ -2108,6 +2123,16 @@ mod tests {
             err.message()
         );
         assert!(locked_values(&run(false, 1, "labs\n")).is_err());
+        // `--null --get-regexp` output is `<key>\n<value>\0` per match.
+        assert_eq!(
+            locked_values(&run(
+                true,
+                0,
+                "waylode.lockedbranch\nlabs\0gitpulse.lockedbranch\nrefs/heads/keep\0waylode.lockedbranch\nheads/x/y\0"
+            ))
+            .unwrap(),
+            vec!["labs".to_string(), "keep".to_string(), "x/y".to_string()]
+        );
     }
 
     /// A refused clean deletes nothing, so it journals no deletion.
@@ -2485,33 +2510,38 @@ mod tests {
         }
 
         let spawned = || crate::engine::process::spawn_log::spawns_in(&repo);
+        let listings = || crate::engine::worktree::worktree_list_reads::count(&repo);
+        let default_bases = || crate::engine::git_reader::default_base_computations_in(&repo);
         let before = spawned().len();
+        let (listings_before, default_bases_before) = (listings(), default_bases());
         let result = clean_branches(repo.to_str().unwrap(), &names, false, true);
+        let worktree_lists = listings() - listings_before;
+        let default_lookups = default_bases() - default_bases_before;
         let used: Vec<Vec<String>> = spawned()[before..].to_vec();
         let result = result.unwrap();
         assert_eq!(result.deleted.len(), BRANCHES, "{result:?}");
 
         let count = |pred: &dyn Fn(&Vec<String>) -> bool| used.iter().filter(|a| pred(a)).count();
-        let tail = |a: &Vec<String>, end: &[&str]| {
-            a.iter().rev().zip(end.iter().rev()).all(|(x, y)| x == y) && a.len() >= end.len()
-        };
-        // Two listings, both `-z` now that every reader of the worktree list
-        // goes through `worktree::read_worktree_entries`: the clean's own,
-        // behind its labels and its refusal, and the ledger authenticating the
-        // worktree family for its rows. Still one each, whatever the number of
-        // branches.
-        let worktree_lists = count(&|a| tail(a, &["worktree", "list", "--porcelain", "-z"]));
+        // Two listings, both through `worktree::read_worktree_entries`: the
+        // clean's own, behind its labels and its refusal, and the ledger
+        // authenticating the worktree family for its rows. Still one each,
+        // whatever the number of branches. Both are read in-process, so they
+        // are counted where they are read and start no `git worktree`.
         let any_worktree = count(&|a| a.iter().any(|x| x == "worktree"));
-        let default_lookups = count(&|a| a.iter().any(|x| x == "refs/remotes/origin/HEAD"));
+        let default_symrefs = count(&|a| a.iter().any(|x| x == "refs/remotes/origin/HEAD"));
         let merge_trees = count(&|a| a.iter().any(|x| x == "merge-tree"));
         let deletes = count(&|a| a.iter().any(|x| x == "-D" || x == "-d"));
         assert_eq!(worktree_lists, 2, "worktree listings: {used:#?}");
-        assert_eq!(any_worktree, 2, "no other worktree listing: {used:#?}");
+        assert_eq!(any_worktree, 0, "no worktree listing by child: {used:#?}");
         // Two, whatever the number of branches: the branch list's own
         // (cached) resolution for its labels, and the one fresh read that
         // protects the default branch from the delete. Previously one,
         // shared through the memo; the protection no longer trusts it.
         assert_eq!(default_lookups, 2, "default-branch lookups: {used:#?}");
+        assert_eq!(
+            default_symrefs, 0,
+            "the symref is read in-process: {used:#?}"
+        );
         assert_eq!(merge_trees, 1, "single merge-tree stream: {used:#?}");
         assert_eq!(deletes, BRANCHES);
         // 16 plus the two `git config` reads that tell a partial clone once

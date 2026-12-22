@@ -454,6 +454,6 @@ fn research_all_executes_all_five_studies_through_production_callers_and_writes_
         }
 
         // Clean up race worktrees
-        let _ = coord.cancel_race(&race.id);
+        let _ = coord.cancel_race(&race.id, &mut |_: &[&str]| Ok(()));
     }
 }

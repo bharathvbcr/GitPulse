@@ -26,6 +26,7 @@
 //! The only way to run a hook is [`run_repo_hooks`]; the loader and runner
 //! below it are private so no caller can skip the three steps.
 
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -399,7 +400,7 @@ fn approve_in(store: &Path, repo_root: &Path, shown: &str) -> Result<(), Command
 
 /// The command gate as hooks are handed it: the repository and the argv
 /// (program first), like [`crate::engine::worktree`]'s teardown gate.
-type HookGate<'a> = &'a dyn Fn(&str, &[&str]) -> Result<(), String>;
+type HookGate<'a> = &'a dyn Fn(&str, &GateArgv<'_>) -> Result<(), String>;
 
 /// Runs this repository's `hook_name` commands in `worktree_dir`, if — and
 /// only if — the exact hooks file was approved. The one entry point.
@@ -423,7 +424,7 @@ pub fn run_repo_hooks(
         worktree_dir,
         hook_name,
         extra_env,
-        &|repo, argv| crate::harness::guard_command(repo, argv).map(|_| ()),
+        &|repo, argv| crate::harness::guard_argv(repo, argv).map(|_| ()),
         HOOK_TIMEOUT,
     )
 }
@@ -469,7 +470,7 @@ fn run_repo_hooks_with(
     // not leave the first two already executed.
     for command in commands.iter().map(|c| c.trim()).filter(|c| !c.is_empty()) {
         let argv = [program[0], program[1], command];
-        gate(&repo_text, &argv)
+        gate(&repo_text, &GateArgv::plain_line(&argv))
             .map_err(|e| format!("Hook '{hook_name}' command '{command}' was refused: {e}"))?;
     }
     let results = execute_worktree_hooks_within(
@@ -653,7 +654,7 @@ mod tests {
         );
     }
 
-    fn allow(_: &str, _: &[&str]) -> Result<(), String> {
+    fn allow(_: &str, _: &GateArgv<'_>) -> Result<(), String> {
         Ok(())
     }
 
@@ -761,7 +762,7 @@ mod tests {
         write_hooks(repo.path(), "hooks.json", content);
         approve_in(store.path(), repo.path(), content).unwrap();
         let judged = std::sync::Mutex::new(Vec::new());
-        let gate = |_: &str, argv: &[&str]| -> Result<(), String> {
+        let gate = |_: &str, argv: &GateArgv<'_>| -> Result<(), String> {
             judged.lock().unwrap().push(argv.join(" "));
             if argv[2].starts_with("rm") {
                 Err("refused by policy".to_string())

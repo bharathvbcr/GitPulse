@@ -14,6 +14,7 @@ use crate::engine::process::{
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
 };
 use crate::engine::provenance::{write_session_note, SessionEpisodeNote};
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
 use crate::leak_scan::staged::guard_commit as guard_staged_secrets;
@@ -1455,7 +1456,7 @@ impl GitWriter {
         mut judge: J,
     ) -> Result<(Vec<V>, usize), CommandError>
     where
-        J: FnMut(&[&str]) -> Result<V, CommandError>,
+        J: FnMut(&GateArgv<'_>) -> Result<V, CommandError>,
     {
         let repo = validate_repo(repo_path)?;
         let paths = literal_paths(&repo, files)?;
@@ -1468,7 +1469,7 @@ impl GitWriter {
         let mut verdicts = Vec::with_capacity(plans.len());
         for plan in &plans {
             let args: Vec<&str> = plan.iter().map(String::as_str).collect();
-            verdicts.push(judge(&args)?);
+            verdicts.push(judge(&GateArgv::plain_line(&args))?);
         }
         // One process for every ASCII path, paths on stdin NUL-separated: git
         // applies the pathspec set to the index under one lock, so a failure
@@ -1974,7 +1975,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     pub(crate) fn rollback_failed_merge_gated(
         repo: &Path,
         merged_tip: &str,
-        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<(), CommandError> {
         Self::rollback_inner(repo, Some(merged_tip), gate)
     }
@@ -1989,11 +1990,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
     fn rollback_inner(
         repo: &Path,
         merged_tip: Option<&str>,
-        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<(), CommandError> {
         use crate::engine::repo_op::{detect_kind, OperationKind};
         let mut run = |args: &[&str]| -> Result<String, CommandError> {
-            gate(args).map_err(|reason| {
+            gate(&GateArgv::plain_args(args)).map_err(|reason| {
                 reason.wrap(|reason| {
                     format!(
                         "the gate refused `git {}`, so it was not run: {reason}",
@@ -3288,6 +3289,22 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 "Cannot force-move '{branch_name}': it is a protected branch. Use Reset Branch Here on a checkout of it instead."
             )
             .into());
+        }
+        match crate::engine::land_queue::ci_toml_protected_branch_reason(&repo, branch_name) {
+            Ok(Some(reason)) => {
+                return Err(format!(
+                    "Cannot force-move '{branch_name}': it is {reason}. Use Reset Branch Here on a checkout of it instead."
+                )
+                .into());
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(format!(
+                    "Cannot force-move '{branch_name}': failing closed because .waylode/ci.toml is untrusted or invalid ({})",
+                    err.message()
+                )
+                .into());
+            }
         }
         if crate::engine::worktree::check_branch_locked_in(&repo, branch_name)?.is_some() {
             return Err(format!(
@@ -4610,7 +4627,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         branch_name: &str,
         mode: MergeMode,
-        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         validate_short_ref_name(branch_name)?;
@@ -4634,7 +4651,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             Self::refuse_fixture_identity(&repo, false)?;
         }
         let argv = Self::merge_argv(branch_name, mode);
-        gate(&argv)?;
+        gate(&GateArgv::plain_args(&argv))?;
         git_text(&repo, &argv)
     }
 
@@ -4645,13 +4662,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
     pub(crate) fn squash_merge_locked(
         repo: &Path,
         branch: &str,
-        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<bool, SquashFailure> {
         // Checked first: once the merge has staged the squash, a missing
         // identity would leave it stranded in the index.
         Self::require_commit_identity(repo).map_err(SquashFailure::Merge)?;
         let merge = Self::merge_argv(branch, MergeMode::Squash);
-        gate(&merge).map_err(SquashFailure::Merge)?;
+        gate(&GateArgv::plain_args(&merge)).map_err(SquashFailure::Merge)?;
         git_text(repo, &merge).map_err(SquashFailure::Conflict)?;
         let staged_note = |e: CommandError| {
             SquashFailure::Commit(e.wrap(|e| {
@@ -4688,7 +4705,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         let commit = Self::squash_commit_argv(branch);
         let commit: Vec<&str> = commit.iter().map(String::as_str).collect();
-        gate(&commit).map_err(staged_note)?;
+        gate(&GateArgv::plain_args(&commit)).map_err(staged_note)?;
         git_text(repo, &commit).map_err(staged_note)?;
         Ok(true)
     }
@@ -8167,7 +8184,11 @@ impl GitWriter {
                 )
                 .into());
             }
-            gate(&["git", "stash", "apply", "--index", stash_oid])?;
+            gate(
+                &HostCommand::git(["stash", "apply", "--index"])
+                    .stash_entry(stash_oid)
+                    .line(),
+            )?;
         }
 
         // Identify branches/tags created after the snapshot (never touching
@@ -8190,7 +8211,7 @@ impl GitWriter {
         }
 
         if !payload.refs.is_empty() || !created_refs.is_empty() {
-            gate(&["git", "update-ref", "--stdin"])?;
+            gate(&HostCommand::git(["update-ref", "--stdin"]).line())?;
             let mut batch = Vec::new();
             batch.extend_from_slice(b"start\0");
             for recorded in &payload.refs {
@@ -8705,7 +8726,7 @@ mod tests {
         let refused = GitWriter::rollback_failed_merge_gated(
             repo,
             &git_stdout(repo, &["rev-parse", "side"]),
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 asked.push(argv.join(" "));
                 Err("policy: no resets".into())
             },
@@ -8737,7 +8758,7 @@ mod tests {
         let foreign = "b".repeat(40);
         let mut asked = Vec::new();
         let refused =
-            GitWriter::rollback_failed_merge_gated(repo, &foreign, &mut |argv: &[&str]| {
+            GitWriter::rollback_failed_merge_gated(repo, &foreign, &mut |argv: &GateArgv<'_>| {
                 asked.push(argv.join(" "));
                 Ok(())
             })
@@ -8872,7 +8893,7 @@ mod tests {
     /// config passed every one.
     #[test]
     fn every_writer_that_records_an_identity_refuses_a_fixture() {
-        let pass = &mut |_: &[&str]| Ok(());
+        let pass = &mut |_: &GateArgv<'_>| Ok(());
         for mode in [MergeMode::Default, MergeMode::NoFf, MergeMode::Squash] {
             let (dir, _) = guarded_checkout_with_a_fixture_identity();
             let before = refs_snapshot(dir.path());
@@ -8957,7 +8978,7 @@ mod tests {
             .expect("--no-commit records nothing");
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
         git_ok(dir.path(), &["switch", "-q", "-c", "behind", "main~1"]);
-        let pass = &mut |_: &[&str]| Ok(());
+        let pass = &mut |_: &GateArgv<'_>| Ok(());
         GitWriter::merge_branch(repo, "main", MergeMode::FfOnly, pass)
             .expect("a fast-forward records nothing");
         assert_eq!(
@@ -15941,6 +15962,132 @@ mod move_path_leftovers {
     }
 
     #[test]
+    fn force_move_branch_refuses_ci_toml_land_queue_protected_branches_and_fails_closed() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        crate::test_support::trust_repo(repo);
+
+        let first_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("second.txt"), "two\n").unwrap();
+        git_text(repo, &["add", "second.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "second"]).unwrap();
+        let second_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_text(repo, &["switch", "-c", "work"]).unwrap();
+
+        for name in ["release/2.0", "qa", "feat/free"] {
+            GitWriter::create_branch(repo_str, name, Some(&second_sha)).unwrap();
+        }
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            r#"
+[land_queue]
+protected_branches = ["release/*"]
+
+[land_queue.branches]
+qa = "require_full_suite"
+"#,
+        )
+        .unwrap();
+
+        let ops = || {
+            git_text(
+                repo,
+                &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops"],
+            )
+            .unwrap()
+            .lines()
+            .count()
+        };
+        let before_ops = ops();
+
+        // 1. Branches matching [land_queue].protected_branches or [land_queue.branches]
+        //    are refused before snapshotting.
+        for branch in ["release/2.0", "qa"] {
+            let err = GitWriter::force_move_branch(repo_str, branch, &first_sha)
+                .expect_err("ci.toml [land_queue] protected branch must be refused");
+            assert!(
+                err.message().contains("Cannot force-move")
+                    && err.message().contains(".waylode/ci.toml"),
+                "{branch}: {err:?}"
+            );
+            let tip = git_text(repo, &["rev-parse", &format!("refs/heads/{branch}")])
+                .unwrap()
+                .trim()
+                .to_string();
+            assert_eq!(tip, second_sha, "{branch} was moved");
+        }
+        assert_eq!(
+            ops(),
+            before_ops,
+            "refused ci.toml protected move must not record an undo entry"
+        );
+
+        // 2. Malformed .waylode/ci.toml fails closed even for an ordinary branch.
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nunknown_key = \"bad\"\n",
+        )
+        .unwrap();
+        let err = GitWriter::force_move_branch(repo_str, "feat/free", &first_sha)
+            .expect_err("malformed .waylode/ci.toml must fail closed");
+        assert!(
+            err.message().contains("failing closed"),
+            "expected fail-closed error, got {err:?}"
+        );
+        assert_eq!(
+            git_text(repo, &["rev-parse", "refs/heads/feat/free"])
+                .unwrap()
+                .trim(),
+            second_sha
+        );
+        assert_eq!(ops(), before_ops);
+
+        // 3. Untrusted repo with .waylode/ci.toml also fails closed before snapshotting.
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nprotected_branches = [\"release/*\"]\n",
+        )
+        .unwrap();
+        crate::repository_trust::revoke(repo_str).expect("revoke trust");
+        assert!(
+            crate::engine::land_queue::ci_toml_protected_branch_reason(repo, "feat/free").is_err(),
+            "ci_toml_protected_branch_reason must fail closed on untrusted repo"
+        );
+        let err = GitWriter::force_move_branch(repo_str, "feat/free", &first_sha)
+            .expect_err("untrusted repo with .waylode/ci.toml must be refused");
+        assert!(
+            err.message().contains("REPOSITORY_TRUST_REQUIRED")
+                || err.message().contains("failing closed"),
+            "expected trust or fail-closed error, got {err:?}"
+        );
+        crate::test_support::trust_repo(repo);
+        assert_eq!(
+            git_text(repo, &["rev-parse", "refs/heads/feat/free"])
+                .unwrap()
+                .trim(),
+            second_sha
+        );
+        assert_eq!(ops(), before_ops);
+
+        // 4. Once trusted again, an unprotected branch moves normally.
+        GitWriter::force_move_branch(repo_str, "feat/free", &first_sha).unwrap();
+        assert_eq!(
+            git_text(repo, &["rev-parse", "refs/heads/feat/free"])
+                .unwrap()
+                .trim(),
+            first_sha
+        );
+    }
+
+    #[test]
     fn force_move_branch_refuses_branch_checked_out_in_main_or_linked_worktree() {
         let dir = init_branch_test_repo();
         let repo = dir.path();
@@ -16033,6 +16180,7 @@ mod move_path_leftovers {
     }
 
     #[test]
+    #[ignore = "bounds real git spawns on a wall clock; host load decides it; run with --ignored --nocapture"]
     fn force_move_and_orphan_branch_median_latency_under_150ms() {
         let dir = init_branch_test_repo();
         let repo = dir.path();

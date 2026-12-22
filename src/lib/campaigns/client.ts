@@ -85,6 +85,7 @@ export interface BestOfNCandidateResult {
   files_changed: number;
   insertions: number;
   deletions: number;
+  dirty_files?: number;
   duration_ms: number;
   cost_usd: number;
   score: number;
@@ -154,7 +155,7 @@ export interface BestOfNPromoteResponse {
 /**
  * Formats a [`PromotionReport`] into a user-facing status notice (with
  * `commits_merged` and target branch) plus an optional warning when
- * `removal_error` indicates the winner worktree could not be removed.
+ * `removal_error` or `branch_error` indicates incomplete teardown.
  */
 export function formatPromotionOutcome(
   raceTitle: string,
@@ -163,8 +164,16 @@ export function formatPromotionOutcome(
   const count = report.merge.commits_merged;
   const commitLabel = count === 1 ? "1 commit" : `${count} commits`;
   const notice = `Promoted winner ${report.winner_id} for race "${raceTitle}" (${commitLabel} merged into ${report.target_branch}).`;
-  const removalError = report.merge.removal_error?.trim() || null;
-  const warning = removalError ? `Winner worktree kept: ${removalError}` : null;
+  const warnings: string[] = [];
+  const removalError = report.merge.removal_error?.trim();
+  if (removalError) {
+    warnings.push(`Winner worktree kept: ${removalError}`);
+  }
+  const branchError = report.merge.branch_error?.trim();
+  if (branchError) {
+    warnings.push(`Branch cleanup warning: ${branchError}`);
+  }
+  const warning = warnings.length > 0 ? warnings.join(" ") : null;
   return { notice, warning };
 }
 
@@ -194,6 +203,7 @@ export interface ComparisonRow {
   files_changed: number;
   insertions: number;
   deletions: number;
+  dirty_files?: number;
   duration_ms: number;
   cost_usd: number;
   score: number;
@@ -243,17 +253,24 @@ export function listBestOfNRaces(repoPath: string): Promise<BestOfNRaceView[]> {
   return invoke<BestOfNRaceView[]>("cmd_best_of_n_list", { repoPath });
 }
 
+/**
+ * Starts a Best-of-N race. Every candidate agent runs in preapproved mode, so
+ * the backend refuses the race unless `acknowledged` is the user's explicit
+ * consent to this one race.
+ */
 export function startBestOfNRace(
   repoPath: string,
   title: string,
   prompt: string,
   candidates: BestOfNCandidateSpec[],
+  acknowledged: boolean,
 ): Promise<BestOfNRaceView> {
   return invoke<BestOfNRaceView>("cmd_best_of_n_start", {
     repoPath,
     title,
     prompt,
     candidates,
+    acknowledged,
   });
 }
 
@@ -465,6 +482,7 @@ export function syncMatrixWithRaceUpdate(
           files_changed: cand.files_changed,
           insertions: cand.insertions,
           deletions: cand.deletions,
+          dirty_files: cand.dirty_files ?? row.dirty_files ?? 0,
           duration_ms: cand.duration_ms,
           cost_usd: cand.cost_usd,
           score: cand.score,

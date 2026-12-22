@@ -1657,6 +1657,45 @@ export function hasPeAuthenticodeSignature(buf) {
 }
 
 /**
+ * Whether a PE executable's Authenticode Certificate Table slot
+ * (DataDirectory[4]) is empty. Any non-zero offset or size counts as a
+ * signature attempt, so a truncated or corrupt signature is never mistaken for
+ * "unsigned". Returns null when the buffer is not a PE file this can parse.
+ *
+ * @param {Buffer} buf
+ * @returns {boolean | null}
+ */
+export function peSecurityDirectoryIsEmpty(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 0x100) return null;
+  if (buf[0] !== 0x4d || buf[1] !== 0x5a) return null;
+  const peOffset = buf.readUInt32LE(0x3c);
+  if (peOffset + 24 > buf.length) return null;
+  if (buf.subarray(peOffset, peOffset + 4).toString("latin1") !== "PE\0\0") return null;
+  const optOffset = peOffset + 24;
+  if (optOffset + 2 > buf.length) return null;
+  const magic = buf.readUInt16LE(optOffset);
+  const dataDirOffset = magic === 0x10b ? optOffset + 96 : magic === 0x20b ? optOffset + 112 : -1;
+  if (dataDirOffset === -1) return null;
+  const securityDirOffset = dataDirOffset + 4 * 8;
+  if (securityDirOffset + 8 > buf.length) return null;
+  return buf.readUInt32LE(securityDirOffset) === 0 && buf.readUInt32LE(securityDirOffset + 4) === 0;
+}
+
+const MSI_SIGNATURE_STREAM = Buffer.from("DigitalSignature", "utf16le");
+
+/**
+ * Whether an .msi (an OLE compound file) holds a digital-signature stream
+ * (`\u0005DigitalSignature` or `\u0005MsiDigitalSignatureEx`). Directory entry
+ * names are UTF-16LE, so a byte search for the name finds either stream.
+ *
+ * @param {Buffer} buf
+ * @returns {boolean}
+ */
+export function msiHasDigitalSignatureStream(buf) {
+  return Buffer.isBuffer(buf) && buf.includes(MSI_SIGNATURE_STREAM);
+}
+
+/**
  * Verifies OS-level installer assets (`.pkg`, `.asc`) and OS signatures in a
  * staging directory before release upload.
  *
@@ -1667,6 +1706,7 @@ export function hasPeAuthenticodeSignature(buf) {
  *   scope?: "all" | "macos" | "windows" | "linux",
  *   gpgVerify?: boolean,
  *   requireAuthenticode?: boolean,
+ *   windowsDeclaredUnsigned?: boolean,
  *   runner?: (cmd: string, args: string[]) => { status: number | null, stdout?: string, stderr?: string },
  * }} options
  * @returns {{ ok: boolean, checked: string[], violations: string[] }}
@@ -1678,6 +1718,7 @@ export function verifyOsSignatures({
   scope = "all",
   gpgVerify = false,
   requireAuthenticode = false,
+  windowsDeclaredUnsigned = false,
   runner = (cmd, args) => {
     const res = spawnSync(cmd, args, { encoding: "utf8", timeout: 60_000 });
     return { status: res.error ? null : res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
@@ -1685,6 +1726,9 @@ export function verifyOsSignatures({
 }) {
   if (!existsSync(dir) || !statSync(dir).isDirectory()) {
     return { ok: false, checked: [], violations: [`staging directory does not exist: ${dir}`] };
+  }
+  if (windowsDeclaredUnsigned && requireAuthenticode) {
+    return { ok: false, checked: [], violations: ["--windows-declared-unsigned and --require-authenticode are mutually exclusive"] };
   }
   /** @type {string[]} */
   const checked = [];
@@ -1732,7 +1776,18 @@ export function verifyOsSignatures({
         continue;
       }
       checked.push(name);
-      if (platform === "win32") {
+      if (windowsDeclaredUnsigned) {
+        // Declared unsigned: assert the absence of any signature, on every host, so a
+        // broken or partial signature can never pass as "declared unsigned".
+        const buf = readFileSync(full);
+        if (name.endsWith(".exe")) {
+          const empty = peSecurityDirectoryIsEmpty(buf);
+          if (empty === null) violations.push(`cannot parse PE headers of ${name} to confirm it is unsigned`);
+          else if (!empty) violations.push(`${name} carries an Authenticode signature entry but Windows signing is declared unsigned`);
+        } else if (name.endsWith(".msi") && msiHasDigitalSignatureStream(buf)) {
+          violations.push(`${name} carries a digital signature stream but Windows signing is declared unsigned`);
+        }
+      } else if (platform === "win32") {
         const res = runner("signtool.exe", ["verify", "/pa", "/v", full]);
         if (res.status !== 0) violations.push(`Authenticode verification failed for ${name}: ${(res.stderr ?? "").trim()}`);
       } else if (requireAuthenticode && name.endsWith(".exe")) {
@@ -1827,8 +1882,8 @@ export function inspectHeadlessBundle({ archivePath, platform, maxUnpackedBytes 
 
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, headlessBundle: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null, verifySignatures: string | null, scope: "all" | "macos" | "windows" | "linux", gpgVerify: boolean, requireAuthenticode: boolean }} */
-  const options = { tag: null, jsonPath: null, bundles: null, headlessBundle: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null, verifySignatures: null, scope: "all", gpgVerify: false, requireAuthenticode: false };
+  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, headlessBundle: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null, verifySignatures: string | null, scope: "all" | "macos" | "windows" | "linux", gpgVerify: boolean, requireAuthenticode: boolean, windowsDeclaredUnsigned: boolean }} */
+  const options = { tag: null, jsonPath: null, bundles: null, headlessBundle: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null, verifySignatures: null, scope: "all", gpgVerify: false, requireAuthenticode: false, windowsDeclaredUnsigned: false };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (flag === "--universal") {
@@ -1841,6 +1896,10 @@ function parseArgs(argv) {
     }
     if (flag === "--require-authenticode") {
       options.requireAuthenticode = true;
+      continue;
+    }
+    if (flag === "--windows-declared-unsigned") {
+      options.windowsDeclaredUnsigned = true;
       continue;
     }
     const value = argv[index + 1];
@@ -1930,7 +1989,7 @@ export function usage() {
       { flag: "--contents <dir> --tag <tag>", description: "instead: open the macOS archive, debs, MSIs and NSIS installers in <dir> and require every src-tauri/Cargo.toml [[bin]] inside with no source maps (needs 7z; the dmg, rpm and AppImage are not opened)" },
       { flag: "--app <path> [--universal]", description: "instead: inspect a built macOS .app bundle directory on disk for every src-tauri/Cargo.toml [[bin]] and no source maps" },
       { flag: "--bundle-args <label>", description: "instead: print the extra `tauri build` arguments that release runner needs at the src-tauri/tauri.conf.json version (`--bundles deb,appimage` on a Linux leg building a beta, which ships no rpm; otherwise nothing)" },
-      { flag: "--verify-signatures <dir> --tag <tag>", description: "instead: verify macOS .pkg, Linux .asc GPG signatures, and OS-level signatures in <dir> before release upload (optional: --scope all|macos|windows|linux, --gpg-verify, --require-authenticode)" },
+      { flag: "--verify-signatures <dir> --tag <tag>", description: "instead: verify macOS .pkg, Linux .asc GPG signatures, and OS-level signatures in <dir> before release upload (optional: --scope all|macos|windows|linux, --gpg-verify, --require-authenticode, or --windows-declared-unsigned to assert no Windows installer carries any Authenticode signature; the two are exclusive)" },
       { flag: "--help, -h".replace(/^"|"$/g, ""), description: "print this message and exit 0" }
     ],
     exits: "0 every expected asset is present · 1 one is missing, lacks a binary or ships source maps · 2 the check could not run",
@@ -1953,6 +2012,7 @@ export function main(argv = process.argv.slice(2)) {
         scope: options.scope,
         gpgVerify: options.gpgVerify,
         requireAuthenticode: options.requireAuthenticode,
+        windowsDeclaredUnsigned: options.windowsDeclaredUnsigned,
       });
       for (const violation of result.violations) console.error(`FAIL: OS signature verification ${violation}`);
       if (!result.ok) return 1;
