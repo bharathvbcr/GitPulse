@@ -2153,12 +2153,18 @@ mod tests {
         assert!(opts.dry_run);
         assert!(opts.json);
 
+        // A path is absolute on Windows only with its drive.
+        let claude_dir = if cfg!(windows) {
+            r"C:\claude-work"
+        } else {
+            "/tmp/claude-work"
+        };
         let scoped = parse_plugin_cli(&vec_args(&[
             "uninstall",
             "--agents",
             "claude,cursor",
             "--claude-config-dir",
-            "/tmp/claude-work",
+            claude_dir,
         ]))
         .unwrap()
         .expect("parsed");
@@ -2169,7 +2175,7 @@ mod tests {
         );
         assert_eq!(
             scoped.claude_config_dirs,
-            vec![std::path::PathBuf::from("/tmp/claude-work")]
+            vec![std::path::PathBuf::from(claude_dir)]
         );
 
         let help = parse_plugin_cli(&vec_args(&["--help"])).unwrap();
@@ -2268,10 +2274,16 @@ mod tests {
             for group in groups.as_array().unwrap() {
                 for handler in group["hooks"].as_array().unwrap() {
                     let cmd = handler["command"].as_str().unwrap();
-                    assert!(
-                        cmd.starts_with("waylode-hook "),
-                        "{event} must use bare waylode-hook: {cmd}"
-                    );
+                    // Windows names the program and its words apart (`args`), so that no
+                    // shell reads them; the program is bare there as well.
+                    let bare = match handler.get("args") {
+                        Some(args) => {
+                            cmd == "waylode-hook"
+                                && args.as_array().is_some_and(|words| !words.is_empty())
+                        }
+                        None => cmd.starts_with("waylode-hook "),
+                    };
+                    assert!(bare, "{event} must use bare waylode-hook: {handler}");
                 }
             }
         }

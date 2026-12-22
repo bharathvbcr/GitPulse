@@ -37,6 +37,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
 fn init_repo() -> TempDir {
     let dir = TempDir::new().expect("tempdir");
     git(dir.path(), &["init", "-b", "main"]);
+    common::trust_repo(dir.path());
     fs::create_dir_all(dir.path().join("src")).unwrap();
     fs::write(
         dir.path().join("src/core.rs"),

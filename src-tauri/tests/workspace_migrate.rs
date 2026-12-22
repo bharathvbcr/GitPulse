@@ -60,63 +60,36 @@ fn fnv1a64_hex(path: &Path) -> String {
     format!("{hash:016x}")
 }
 
-fn dir_identity_json(path: &Path) -> serde_json::Value {
-    let canon = path.canonicalize().unwrap();
-    let meta = fs::metadata(&canon).unwrap();
-    let created_ns = meta
-        .created()
-        .unwrap()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        serde_json::json!({
-            "path": canon,
-            "created_ns": created_ns,
-            "device": meta.dev(),
-            "inode": meta.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        serde_json::json!({
-            "path": canon,
-            "created_ns": created_ns,
-            "file_identity": (0u64, [0u8; 16]),
-        })
-    }
-}
-
-fn seed_trust_records(config_dir: &Path, repo_root: &Path, trusted_folder: Option<&Path>) {
+/// The approval of `repo_root`, and of the folder it is, in `config_dir`'s trust store.
+/// The directories are named as the product itself identifies them, which on Windows
+/// takes the volume serial and file id.
+fn seed_trust_records(config_dir: &Path, repo_root: &Path) {
     let trust_root = config_dir.join("repository-trust-v1");
     fs::create_dir_all(&trust_root).unwrap();
     let canon_repo = repo_root.canonicalize().unwrap();
     let canon_git = canon_repo.join(".git").canonicalize().unwrap();
+    let preview = waylode_lib::repository_trust::inspect(repo_root.to_str().unwrap()).unwrap();
+    let identity: serde_json::Value = serde_json::from_str(&preview.identity).unwrap();
 
     let grant = serde_json::json!({
         "version": 2,
-        "repository": dir_identity_json(&canon_git),
-        "approved": dir_identity_json(&canon_repo),
+        "repository": identity["common_dir"],
+        "approved": identity["checkout"],
         "granted_by": "desktop",
         "granted_at": 1700000000u64
     });
     let repo_file = trust_root.join(format!("{}.repository.json", fnv1a64_hex(&canon_git)));
     fs::write(&repo_file, serde_json::to_vec(&grant).unwrap()).unwrap();
 
-    if let Some(folder) = trusted_folder {
-        let canon_folder = folder.canonicalize().unwrap();
-        let folder_rec = serde_json::json!({
-            "kind": "trusted_folder",
-            "schema": 1,
-            "folder": dir_identity_json(&canon_folder),
-            "granted_by": "desktop",
-            "granted_at": 1700000000u64
-        });
-        let folder_file = trust_root.join(format!("{}.trusted-folder", fnv1a64_hex(&canon_folder)));
-        fs::write(&folder_file, serde_json::to_vec(&folder_rec).unwrap()).unwrap();
-    }
+    let folder_rec = serde_json::json!({
+        "kind": "trusted_folder",
+        "schema": 1,
+        "folder": identity["checkout"],
+        "granted_by": "desktop",
+        "granted_at": 1700000000u64
+    });
+    let folder_file = trust_root.join(format!("{}.trusted-folder", fnv1a64_hex(&canon_repo)));
+    fs::write(&folder_file, serde_json::to_vec(&folder_rec).unwrap()).unwrap();
 }
 
 /// Where this build keeps the board of a profile folder.
@@ -351,6 +324,8 @@ fn file_record_of(path: &Path, sha256: String) -> FileRecord {
     }
 }
 
+/// `chmod`, or on Windows the one bit of it a file has there: the read-only attribute,
+/// which is what seals a base. A directory's says nothing about writing into it.
 fn set_mode(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
@@ -358,16 +333,28 @@ fn set_mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
     #[cfg(not(unix))]
-    let _ = (path, mode);
+    {
+        let meta = fs::metadata(path).unwrap();
+        if meta.is_file() {
+            let mut permissions = meta.permissions();
+            permissions.set_readonly(mode & 0o200 == 0);
+            fs::set_permissions(path, permissions).unwrap();
+        }
+    }
 }
 
-/// Makes every directory under `root` writable again, so a test can delete a
-/// tree that holds a sealed (`0555`) base blob.
+/// Makes everything that keeps `root` from being deleted writable again, so a test can
+/// delete a tree that holds a sealed base blob: the `0555` directory on Unix, the
+/// read-only files on Windows.
 fn make_tree_writable(root: &Path) {
     let Ok(meta) = fs::symlink_metadata(root) else {
         return;
     };
     if !meta.is_dir() {
+        #[cfg(not(unix))]
+        if meta.is_file() {
+            set_mode(root, 0o600);
+        }
         return;
     }
     set_mode(root, 0o700);
@@ -568,7 +555,7 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
     seed_terminal_sessions(&vm_a_cfg, &vm_a_root);
     seed_devmap_store(&vm_a_root.join(".devmap/devmap.sqlite"), &vm_a_root);
     let lane_a = seed_stack_lease(&vm_a_root);
-    seed_trust_records(&vm_a_cfg, &vm_a_root, Some(&vm_a_root));
+    seed_trust_records(&vm_a_cfg, &vm_a_root);
 
     let canon_a = vm_a_root.canonicalize().unwrap();
     let blob_a = lane_a.base_dir.file_name().unwrap().to_owned();
@@ -819,7 +806,7 @@ fn same_path_vm_rebuild_refreshes_stack_lease_stamps_and_asks_again() {
     fs::create_dir_all(&cfg).unwrap();
     fs::create_dir_all(&repo).unwrap();
     create_minimal_git_repo(&repo);
-    seed_trust_records(&cfg, &repo, Some(&repo));
+    seed_trust_records(&cfg, &repo);
     seed_stack_lease(&repo);
 
     let canon = repo.canonicalize().unwrap();
@@ -913,6 +900,8 @@ fn truncated_or_corrupt_archive_aborts_without_modifying_destination() {
 fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
     common::unmetered_spawns();
     let tmp = tempfile::tempdir().unwrap();
+    // Absolute on every platform, which `/old/repo` is not on Windows.
+    let old_root = tmp.path().join("old/repo");
     let repo = tmp.path().join("repo");
     let cfg = tmp.path().join("cfg");
     fs::create_dir_all(&repo).unwrap();
@@ -931,7 +920,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
     fs::write(&ledger_path, b"not-a-valid-sqlite-file").unwrap();
 
     let err = rebind_workspace(&RebindOptions {
-        old_root: PathBuf::from("/old/repo"),
+        old_root: old_root.clone(),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
     })
@@ -954,7 +943,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         conn.pragma_update(None, "user_version", 99).unwrap();
     }
     let err = rebind_workspace(&RebindOptions {
-        old_root: PathBuf::from("/old/repo"),
+        old_root: old_root.clone(),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
     })
@@ -975,7 +964,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
     }
     let wb_future = fs::read(board_in(&cfg)).unwrap();
     let err = rebind_workspace(&RebindOptions {
-        old_root: PathBuf::from("/old/repo"),
+        old_root: old_root.clone(),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
     })
@@ -1042,7 +1031,7 @@ fn import_and_rebind_leave_every_approval_exactly_as_it_was() {
     }
     create_minimal_git_repo(&repo);
     seed_ledger_db(&repo);
-    seed_trust_records(&cfg, &repo, Some(&repo));
+    seed_trust_records(&cfg, &repo);
     let canon = repo.canonicalize().unwrap();
     let archive = tmp.path().join("ws.tar");
     export_workspace(&ExportOptions {
@@ -1437,7 +1426,7 @@ fn exported_format3_workspace() -> ExportedWorkspace {
     seed_terminal_sessions(&cfg_a, &repo_a);
     seed_devmap_store(&repo_a.join(".devmap/devmap.sqlite"), &repo_a);
     seed_stack_lease(&repo_a);
-    seed_trust_records(&cfg_a, &repo_a, Some(&repo_a));
+    seed_trust_records(&cfg_a, &repo_a);
     let canon_a = repo_a.canonicalize().unwrap();
     let archive = tmp.path().join("transfer/workspace.tar");
     export_workspace(&ExportOptions {
@@ -1465,7 +1454,7 @@ fn destination_with_live_state(tmp: &Path) -> (PathBuf, PathBuf) {
     seed_ledger_db(&repo_b);
     seed_terminal_sessions(&cfg_b, &repo_b);
     seed_devmap_store(&repo_b.join(".devmap/devmap.sqlite"), &repo_b);
-    seed_trust_records(&cfg_b, &repo_b, Some(&repo_b));
+    seed_trust_records(&cfg_b, &repo_b);
     (repo_b.canonicalize().unwrap(), cfg_b)
 }
 

@@ -361,7 +361,7 @@ mod tests {
         report
             .worktrees
             .iter()
-            .find(|w| w.path.ends_with(&format!("/{name}")))
+            .find(|w| Path::new(&w.path).file_name() == Some(name.as_ref()))
             .unwrap_or_else(|| panic!("{name} missing: {report:?}"))
     }
 

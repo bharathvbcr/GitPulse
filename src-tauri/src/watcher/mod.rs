@@ -6276,7 +6276,7 @@ mod tests {
 
     // ---- The recursive worktree-root watch (macOS) ---------------------------
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + PRIME_DEADLINE;
         while !condition() {
@@ -7295,9 +7295,9 @@ mod tests {
         );
     }
 
-    /// Linux and Windows: the root watch is not recursive, so nothing can show
-    /// a worktree unchanged and every poll reads.
-    #[cfg(not(target_os = "macos"))]
+    /// Linux: inotify also reports each file that is opened, so a poll's own read counts
+    /// as an event and the next poll reads again.
+    #[cfg(target_os = "linux")]
     #[test]
     fn without_a_recursive_root_watch_every_poll_reads() {
         watched_repo_counting_status_reads(|state, path, _, reads| {
@@ -7306,6 +7306,29 @@ mod tests {
                 poll(state, path);
             }
             assert_eq!(reads_of(reads), 4);
+        });
+    }
+
+    /// Windows: one kernel-recursive stream covers a tab's worktree (see
+    /// [`multiplexer`]), so an idle poll starts no Git, and an edit below the top level
+    /// is read by the next poll, long before a kept read would be too old to serve.
+    #[cfg(windows)]
+    #[test]
+    fn an_idle_poll_is_skipped_until_a_nested_edit_is_seen() {
+        watched_repo_counting_status_reads(|state, path, root, reads| {
+            let nested = root.join("src").join("deep");
+            std::fs::create_dir_all(&nested).unwrap();
+            start_watch_inner(state, path.to_string(), |_| {}).unwrap();
+            // Events of making the fixture may still arrive.
+            wait_for("a poll that needs no read", || {
+                let before = reads_of(reads);
+                assert!(poll(state, path).is_empty());
+                reads_of(reads) == before
+            });
+            std::fs::write(nested.join("edited.rs"), "x").unwrap();
+            wait_for("a poll that sees the nested edit", || {
+                !poll(state, path).is_empty()
+            });
         });
     }
 

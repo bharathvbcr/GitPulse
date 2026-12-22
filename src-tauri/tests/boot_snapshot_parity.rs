@@ -312,6 +312,13 @@ fn resolve_repo_paths_batch_preserves_order_and_classifies_failures() {
         assert!(status.success(), "git init succeeded");
     }
 
+    // Only Unix can tell that a repository is inert, so elsewhere alpha is approved.
+    if !cfg!(unix) {
+        use waylode_lib::repository_trust::{grant, inspect};
+        let alpha = repo_a.to_str().unwrap();
+        grant(alpha, &inspect(alpha).unwrap().identity, false).unwrap();
+    }
+
     // Add a non-inert git config hook to repo_b so trust refusal is exercised.
     let status = std::process::Command::new("git")
         .args(["config", "core.fsmonitor", "/evil/hook"])
@@ -328,7 +335,11 @@ fn resolve_repo_paths_batch_preserves_order_and_classifies_failures() {
     let results = resolve_repo_paths_batch(inputs.clone());
     assert_eq!(results.len(), 3);
     assert_eq!(results[0].input_path, inputs[0]);
-    assert!(results[0].ok, "inert repo resolves: {:?}", results[0].error);
+    assert!(
+        results[0].ok,
+        "an admitted repo resolves: {:?}",
+        results[0].error
+    );
     assert!(results[0].resolved.is_some());
     assert_eq!(results[0].error_kind, None);
 

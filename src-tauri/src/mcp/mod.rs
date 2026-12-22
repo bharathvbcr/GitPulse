@@ -21193,7 +21193,8 @@ mod deferral_retry_tests {
 
     /// Single mode reads an unapproved inert repository; batch discovery walks
     /// every local PR ref and still demands a person's approval. Once the
-    /// repository names a program, both modes refuse it.
+    /// repository names a program, both modes refuse it. Only Unix can tell that a
+    /// repository is inert (`repository_trust::inert`), so elsewhere single mode asks too.
     #[test]
     fn waylode_pr_triage_batch_discovery_requires_approval() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -21204,9 +21205,17 @@ mod deferral_retry_tests {
         let single = json!({ "repo_path": repo_path, "paths": ["src/main.rs"] });
         let batch = json!({ "repo_path": repo_path, "batch": true });
 
-        let read = handle_tool_call("waylode_pr_triage", &single)
-            .expect("single mode reads an inert repository");
-        assert_eq!(read["mode"], "single", "{read}");
+        let read = handle_tool_call("waylode_pr_triage", &single);
+        if cfg!(unix) {
+            let read = read.expect("single mode reads an inert repository");
+            assert_eq!(read["mode"], "single", "{read}");
+        } else {
+            let refused = read.expect_err("no repository is inert on this platform");
+            assert!(
+                refused.contains("REPOSITORY_TRUST_REQUIRED"),
+                "single: {refused}"
+            );
+        }
         let refused = handle_tool_call("waylode_pr_triage", &batch)
             .expect_err("batch discovery refuses an unapproved repository");
         assert!(

@@ -3120,10 +3120,22 @@ fn default_cleaner_config_and_effective_scopes_allow_worktree_caches_without_pre
     );
 
     // Cleaner::ensure_managed_root and set_auto_worktree_caches persist cleanly.
-    let state = cleaner.ensure_managed_root(&root, now).unwrap();
-    assert!(state.config.enabled);
-    assert!(state.config.auto_worktree_caches);
-    assert_eq!(state.config.roots.len(), 1);
+    let managed = cleaner.ensure_managed_root(&root, now);
+    if cfg!(unix) {
+        let state = managed.unwrap();
+        assert!(state.config.enabled);
+        assert!(state.config.auto_worktree_caches);
+        assert_eq!(state.config.roots.len(), 1);
+    } else {
+        // There is no scheduled cleanup to turn on elsewhere: it is refused, and nothing
+        // is saved as though it were on.
+        assert!(managed
+            .unwrap_err()
+            .contains("Scheduled cleanup is unavailable on this platform"));
+        let state = cleaner.state().unwrap();
+        assert!(!state.config.enabled);
+        assert!(state.config.roots.is_empty());
+    }
     let opted_out = cleaner.set_auto_worktree_caches(false).unwrap();
     assert!(!opted_out.config.auto_worktree_caches);
     let json = serde_json::to_value(&opted_out.config).unwrap();

@@ -514,7 +514,8 @@ mod tests {
             .iter()
             .filter(|p| p.file_name().is_some_and(|n| n != "cred_broker.rs"))
             .filter(|p| std::fs::read_to_string(p).unwrap().contains(&call))
-            .map(|p| p.strip_prefix(&src).unwrap().display().to_string())
+            .map(|p| p.strip_prefix(&src).unwrap().to_string_lossy())
+            .map(|p| p.replace('\\', "/"))
             .collect();
         holders.sort();
         assert_eq!(

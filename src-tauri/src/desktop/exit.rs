@@ -564,9 +564,10 @@ mod tests {
         assert!(!sessions.leaves_sessions_running());
 
         complete_quit_decision(handle, Origin::Internal, false, true);
-        assert!(
+        assert_eq!(
             sessions.leaves_sessions_running(),
-            "Keep Awake refusal must restore TerminalSessions::leaves_sessions_running() to true"
+            cfg!(unix),
+            "Keep Awake refusal must restore TerminalSessions::leaves_sessions_running(), which only Unix can answer with true"
         );
         assert_eq!(exit_choice(), ExitChoice::Leave);
 
@@ -582,9 +583,10 @@ mod tests {
         assert!(!sessions.leaves_sessions_running());
 
         settle(handle, pending, false);
-        assert!(
+        assert_eq!(
             sessions.leaves_sessions_running(),
-            "cancelled quit must restore TerminalSessions::leaves_sessions_running() to true"
+            cfg!(unix),
+            "cancelled quit must restore TerminalSessions::leaves_sessions_running(), which only Unix can answer with true"
         );
         assert_eq!(exit_choice(), ExitChoice::Leave);
     }

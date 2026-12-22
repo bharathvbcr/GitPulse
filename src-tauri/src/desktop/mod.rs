@@ -2403,9 +2403,10 @@ mod tests {
             ExitChoice::Leave,
             "a prevented exit must not leave Stop set for a later exit nobody was asked about"
         );
-        assert!(
+        assert_eq!(
             sessions.leaves_sessions_running(),
-            "a prevented exit must restore TerminalSessions::leaves_sessions_running() to true"
+            cfg!(unix),
+            "a prevented exit must restore TerminalSessions::leaves_sessions_running(), which only Unix can answer with true"
         );
 
         // The person cancels the quit they had answered Stop to.
@@ -2414,9 +2415,10 @@ mod tests {
         let pending = state.exit.take().expect("the open request");
         exit::settle(handle, pending, false);
         assert_eq!(exit_choice(), ExitChoice::Leave);
-        assert!(
+        assert_eq!(
             sessions.leaves_sessions_running(),
-            "a cancelled exit must restore TerminalSessions::leaves_sessions_running() to true"
+            cfg!(unix),
+            "a cancelled exit must restore TerminalSessions::leaves_sessions_running(), which only Unix can answer with true"
         );
         exit::reset_quit_choices(handle);
     }
