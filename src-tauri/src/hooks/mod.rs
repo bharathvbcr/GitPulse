@@ -1187,6 +1187,33 @@ pub struct DeclaredClaimConflict {
     pub worktree: String,
     pub session_id: Option<String>,
     pub claimed_symbols: Vec<String>,
+    /// Optional per-file symbol map. When non-empty, only symbols mapped to
+    /// the target file qualify for disjoint-symbol exemption.
+    pub file_symbols: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl DeclaredClaimConflict {
+    fn effective_symbols_for_target(&self, target: &str) -> Vec<String> {
+        if !self.file_symbols.is_empty() {
+            let norm_target = crate::insights::claims::normalize_rel(target)
+                .unwrap_or_else(|_| target.trim().replace('\\', "/"));
+            let mut out = Vec::new();
+            for (k, syms) in &self.file_symbols {
+                let norm_k = crate::insights::claims::normalize_rel(k)
+                    .unwrap_or_else(|_| k.trim().replace('\\', "/"));
+                if norm_k == norm_target {
+                    for s in syms {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && !out.iter().any(|e| e == trimmed) {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        self.claimed_symbols.clone()
+    }
 }
 
 /// A sibling worktree holding committed-but-unmerged edits to the target path.
@@ -1394,19 +1421,20 @@ fn committed_divergence_decision(facts: &CollisionFacts, claims: &ClaimNotices) 
 
 fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> HookOutput {
     let target = or_unknown(&facts.target);
-    let mut escalating: Vec<(&DeclaredClaimConflict, Vec<String>)> = Vec::new();
-    let mut disjoint: Vec<&DeclaredClaimConflict> = Vec::new();
+    let mut escalating: Vec<(&DeclaredClaimConflict, Vec<String>, Vec<String>)> = Vec::new();
+    let mut disjoint: Vec<(&DeclaredClaimConflict, Vec<String>)> = Vec::new();
 
     for claim in &claims.declared_claims {
-        if !claim.claimed_symbols.is_empty() && !claims.incoming_symbols.is_empty() {
-            let shared = symbols_overlap(&claim.claimed_symbols, &claims.incoming_symbols);
+        let claim_syms = claim.effective_symbols_for_target(&facts.target);
+        if !claim_syms.is_empty() && !claims.incoming_symbols.is_empty() {
+            let shared = symbols_overlap(&claim_syms, &claims.incoming_symbols);
             if shared.is_empty() {
-                disjoint.push(claim);
+                disjoint.push((claim, claim_syms));
             } else {
-                escalating.push((claim, shared));
+                escalating.push((claim, claim_syms, shared));
             }
         } else {
-            escalating.push((claim, Vec::new()));
+            escalating.push((claim, claim_syms, Vec::new()));
         }
     }
 
@@ -1433,12 +1461,12 @@ fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> Hoo
              but this edit targets disjoint symbol(s) ({}).\n",
             claims.incoming_symbols.join(", ")
         );
-        for claim in &disjoint {
+        for (claim, claim_syms) in &disjoint {
             details.push_str(&format!(
                 "  - {} [worktree {}] [claimed symbols: {}]\n",
                 claim.run_id,
                 claim.worktree,
-                claim.claimed_symbols.join(", ")
+                claim_syms.join(", ")
             ));
         }
         if !gaps.is_empty() {
@@ -1448,7 +1476,7 @@ fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> Hoo
             "GitPulse: {target} is claimed in another worktree for disjoint symbols ({}); proceeding without Ask.",
             disjoint
                 .iter()
-                .flat_map(|c| c.claimed_symbols.iter().map(String::as_str))
+                .flat_map(|(_, syms)| syms.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -1468,7 +1496,7 @@ fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> Hoo
         escalating.len(),
         if escalating.len() == 1 { "" } else { "s" }
     );
-    for (claim, shared) in &escalating {
+    for (claim, claim_syms, shared) in &escalating {
         reason.push_str(&format!("  - claimed by run {}", claim.run_id));
         if !claim.worktree.is_empty() {
             reason.push_str(&format!(" [worktree {}]", claim.worktree));
@@ -1478,11 +1506,8 @@ fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> Hoo
         }
         if !shared.is_empty() {
             reason.push_str(&format!(" [overlapping symbols: {}]", shared.join(", ")));
-        } else if !claim.claimed_symbols.is_empty() {
-            reason.push_str(&format!(
-                " [claimed symbols: {}]",
-                claim.claimed_symbols.join(", ")
-            ));
+        } else if !claim_syms.is_empty() {
+            reason.push_str(&format!(" [claimed symbols: {}]", claim_syms.join(", ")));
         }
         reason.push('\n');
     }
@@ -2340,11 +2365,28 @@ fn claim_notices(
                 if seen_declared.insert(run.to_string()) {
                     lines.push(format!("claimed by run {run}"));
                     if !same_path(&claim.worktree, root) {
+                        let effective_syms = if !claim.file_symbols.is_empty() {
+                            claim
+                                .file_symbols
+                                .iter()
+                                .filter(|(k, _)| {
+                                    claims::normalize_rel(k)
+                                        .map(|nk| nk == wanted)
+                                        .unwrap_or_else(|_| {
+                                            k.as_str() == wanted || k.as_str() == target
+                                        })
+                                })
+                                .flat_map(|(_, syms)| syms.iter().cloned())
+                                .collect()
+                        } else {
+                            claim.claimed_symbols.clone()
+                        };
                         declared_claims.push(DeclaredClaimConflict {
                             run_id: run.to_string(),
                             worktree: claim.worktree.clone(),
                             session_id: claim.session_id.clone(),
-                            claimed_symbols: claim.claimed_symbols.clone(),
+                            claimed_symbols: effective_syms,
+                            file_symbols: claim.file_symbols.clone(),
                         });
                     }
                 }
@@ -9095,6 +9137,7 @@ mod tests {
                 worktree: "/wt-a".into(),
                 session_id: Some("sess-a".into()),
                 claimed_symbols: Vec::new(),
+                file_symbols: std::collections::BTreeMap::new(),
             }],
             ..ClaimNotices::default()
         };
@@ -9116,6 +9159,7 @@ mod tests {
                 worktree: "/wt-a".into(),
                 session_id: Some("sess-a".into()),
                 claimed_symbols: vec!["parse_header".into()],
+                file_symbols: std::collections::BTreeMap::new(),
             }],
             incoming_symbols: vec!["parse_header".into()],
             ..ClaimNotices::default()
@@ -9138,6 +9182,7 @@ mod tests {
                 worktree: "/wt-a".into(),
                 session_id: Some("sess-a".into()),
                 claimed_symbols: vec!["parse_header".into()],
+                file_symbols: std::collections::BTreeMap::new(),
             }],
             incoming_symbols: vec!["render_footer".into()],
             ..ClaimNotices::default()
@@ -9153,6 +9198,51 @@ mod tests {
             disjoint_out
         );
         assert!(said(&disjoint_out).contains("disjoint"));
+
+        // 3b. File-scoped `file_symbols`: disjoint symbols on file A downgrade to notice,
+        // while an unscoped target file B still escalates to Ask.
+        let mut scoped_map = std::collections::BTreeMap::new();
+        scoped_map.insert("src/a.rs".to_string(), vec!["parse_header".to_string()]);
+        let scoped_claims = ClaimNotices {
+            lines: vec!["claimed by run lane:worker-a".into()],
+            declared_claims: vec![DeclaredClaimConflict {
+                run_id: "lane:worker-a".into(),
+                worktree: "/wt-a".into(),
+                session_id: Some("sess-a".into()),
+                claimed_symbols: vec!["parse_header".into()],
+                file_symbols: scoped_map,
+            }],
+            incoming_symbols: vec!["render_footer".into()],
+            ..ClaimNotices::default()
+        };
+        let facts_a = CollisionFacts {
+            target: "src/a.rs".into(),
+            ..clean.clone()
+        };
+        let out_a = collision_decision_with_claims(&facts_a, &scoped_claims);
+        assert!(
+            out_a
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision)
+                .is_none(),
+            "file-scoped disjoint symbol on src/a.rs must downgrade to notice: {:?}",
+            out_a
+        );
+        let facts_b = CollisionFacts {
+            target: "src/b.rs".into(),
+            ..clean.clone()
+        };
+        let out_b = collision_decision_with_claims(&facts_b, &scoped_claims);
+        assert_eq!(
+            out_b
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Ask),
+            "unscoped src/b.rs must still escalate to Ask even when src/a.rs has disjoint symbols: {:?}",
+            out_b
+        );
 
         // 4. Cursor and Antigravity host rendering for Ask.
         let cursor_json: Value = serde_json::from_str(

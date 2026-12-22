@@ -258,6 +258,7 @@ fn publisher_builds_check_run_and_falls_back_to_commit_status() {
         }],
         truncated: false,
         scan_errors: Vec::new(),
+        gate_verdict: None,
     };
     let opts = RadarCheckOptions::default();
 
@@ -451,5 +452,444 @@ fn preflight_report_surfaces_collision_radar_and_devmap_blast_and_degrades_grace
         blast_report.devmap_blast.affected_tests_count >= 1,
         "expected affected_tests_count >= 1: {:?}",
         blast_report.devmap_blast
+    );
+}
+
+struct SessionTrustGuard(String);
+
+impl SessionTrustGuard {
+    fn grant(repo: &Path) -> Self {
+        let repo_str = repo.to_string_lossy().into_owned();
+        let view = waylode_lib::repository_trust::inspect(&repo_str).expect("inspect trust");
+        waylode_lib::repository_trust::grant(&repo_str, &view.identity, false)
+            .expect("grant session trust");
+        Self(repo_str)
+    }
+}
+
+impl Drop for SessionTrustGuard {
+    fn drop(&mut self) {
+        let _ = waylode_lib::repository_trust::revoke(&self.0);
+    }
+}
+
+#[test]
+fn file_scoped_disjoint_claims_pass_claim_cli_and_preflight_while_unscoped_second_file_blocks() {
+    use std::collections::BTreeMap;
+    use waylode_lib::engine::agent_bus::{
+        evaluate_launch_preflight, register_or_update_lane_with_file_symbols, AgentLaneClaim,
+        LaunchPreflightRequest,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    run_git(&root, &["init", "-q", "-b", "main"]);
+    run_git(&root, &["config", "user.name", "Waylode Test"]);
+    run_git(&root, &["config", "user.email", "test@waylode.local"]);
+    commit_file(
+        &root,
+        "src/a.rs",
+        "pub fn alpha() {}\npub fn beta() {}\n",
+        "init a",
+    );
+    commit_file(&root, "src/b.rs", "pub fn shared_b() {}\n", "init b");
+    let _trust = SessionTrustGuard::grant(&root);
+
+    let repo_str = root.to_string_lossy().into_owned();
+
+    // Agent 1 claims symbols ["alpha"] in src/a.rs AND all of src/b.rs (unscoped).
+    let mut a1_file_syms = BTreeMap::new();
+    a1_file_syms.insert("src/a.rs".to_string(), vec!["alpha".to_string()]);
+    let (claim1, conflicts1) = register_or_update_lane_with_file_symbols(
+        &repo_str,
+        "agent-1",
+        "feat/a1",
+        Some(&repo_str),
+        &[],
+        &["src/a.rs".to_string(), "src/b.rs".to_string()],
+        &[],
+        &a1_file_syms,
+    )
+    .expect("register agent-1");
+    assert!(conflicts1.is_empty(), "first lane has no conflicts");
+    assert_eq!(
+        claim1.file_symbols.get("src/a.rs"),
+        Some(&vec!["alpha".to_string()])
+    );
+    assert!(!claim1.file_symbols.contains_key("src/b.rs"));
+
+    // 1. Agent 2 claims disjoint symbol ["beta"] on src/a.rs ONLY -> passes claim conflict & preflight!
+    let mut a2_file_syms = BTreeMap::new();
+    a2_file_syms.insert("src/a.rs".to_string(), vec!["beta".to_string()]);
+    let (_claim2, conflicts2) = register_or_update_lane_with_file_symbols(
+        &repo_str,
+        "agent-2",
+        "feat/a2",
+        Some(&repo_str),
+        &[],
+        &["src/a.rs".to_string()],
+        &[],
+        &a2_file_syms,
+    )
+    .expect("register agent-2");
+    assert!(
+        conflicts2.is_empty(),
+        "disjoint file-scoped symbol claim on src/a.rs must pass: {conflicts2:?}"
+    );
+
+    let preflight_disjoint = evaluate_launch_preflight(&LaunchPreflightRequest {
+        repo_path: repo_str.clone(),
+        candidate_files: vec!["src/a.rs".to_string()],
+        candidate_file_symbols: a2_file_syms.clone(),
+        exclude_agent_id: Some("agent-2".to_string()),
+        isolate_worktree: true,
+        ..LaunchPreflightRequest::default()
+    })
+    .expect("preflight disjoint");
+    assert!(
+        !preflight_disjoint.blocked && preflight_disjoint.claim_hits.is_empty(),
+        "preflight must allow disjoint file-scoped symbol claim on src/a.rs: {preflight_disjoint:?}"
+    );
+
+    // 2. Agent 2 now ALSO claims unscoped src/b.rs -> src/a.rs stays exempt, src/b.rs blocks!
+    let (_claim2_both, conflicts2_both) = register_or_update_lane_with_file_symbols(
+        &repo_str,
+        "agent-2",
+        "feat/a2",
+        Some(&repo_str),
+        &[],
+        &["src/a.rs".to_string(), "src/b.rs".to_string()],
+        &[],
+        &a2_file_syms,
+    )
+    .expect("register agent-2 with b.rs");
+    assert_eq!(conflicts2_both.len(), 1, "{conflicts2_both:?}");
+    assert_eq!(conflicts2_both[0].overlapping_files, vec!["src/b.rs"]);
+
+    let preflight_with_b = evaluate_launch_preflight(&LaunchPreflightRequest {
+        repo_path: repo_str.clone(),
+        candidate_files: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+        candidate_file_symbols: a2_file_syms,
+        exclude_agent_id: Some("agent-2".to_string()),
+        isolate_worktree: true,
+        ..LaunchPreflightRequest::default()
+    })
+    .expect("preflight with b.rs");
+    assert!(preflight_with_b.blocked, "{preflight_with_b:?}");
+    assert_eq!(preflight_with_b.claim_hits.len(), 1);
+    assert_eq!(
+        preflight_with_b.claim_hits[0].overlapping_files,
+        vec!["src/b.rs"]
+    );
+
+    // 3. Legacy claim record without `file_symbols` deserializes cleanly.
+    let legacy_json = serde_json::json!({
+        "agent_id": "legacy-agent",
+        "branch": "feat/legacy",
+        "worktree_path": null,
+        "sparse_cone": [],
+        "claimed_files": ["src/a.rs"],
+        "claimed_symbols": ["alpha"],
+        "updated_at_ms": 12345
+    });
+    let legacy_claim: AgentLaneClaim =
+        serde_json::from_value(legacy_json).expect("legacy AgentLaneClaim deserialization");
+    assert!(legacy_claim.file_symbols.is_empty());
+    assert_eq!(legacy_claim.claimed_symbols, vec!["alpha"]);
+}
+
+#[test]
+fn cli_radar_fail_on_odb_writes_gate_verdict_and_radar_publish_dry_run_succeeds_on_advisory_claims()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.name", "Waylode CI"]);
+    run_git(&repo, &["config", "user.email", "ci@waylode.local"]);
+    let head_sha = commit_file(&repo, "shared.rs", "pub fn shared() {}\n", "base");
+    let _trust = SessionTrustGuard::grant(&repo);
+
+    // Register two conflicting lane claims on shared.rs so Layer 1 has a claim conflict,
+    // while Layer 3 ODB is completely clean.
+    waylode_lib::engine::agent_bus::register_or_update_lane(
+        repo.to_str().unwrap(),
+        "agent-a",
+        "main",
+        Some(repo.to_str().unwrap()),
+        &[],
+        &["shared.rs".to_string()],
+        &[],
+    )
+    .expect("claim a");
+    waylode_lib::engine::agent_bus::register_or_update_lane(
+        repo.to_str().unwrap(),
+        "agent-b",
+        "feat/b",
+        None,
+        &[],
+        &["shared.rs".to_string()],
+        &[],
+    )
+    .expect("claim b");
+
+    let bin = env!("CARGO_BIN_EXE_waylode-worktree");
+    let radar_out = Command::new(bin)
+        .args([
+            "--json",
+            "radar",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--fail-on",
+            "odb",
+        ])
+        .output()
+        .expect("run radar");
+    assert_eq!(
+        radar_out.status.code(),
+        Some(0),
+        "expected exit 0 when only advisory claim conflict exists under --fail-on odb, stdout={}, stderr={}",
+        String::from_utf8_lossy(&radar_out.stdout),
+        String::from_utf8_lossy(&radar_out.stderr)
+    );
+    let radar_json: serde_json::Value =
+        serde_json::from_slice(&radar_out.stdout).expect("valid radar JSON");
+    assert_eq!(
+        radar_json["gate_verdict"]["decision"],
+        serde_json::json!("pass")
+    );
+    assert_eq!(
+        radar_json["gate_verdict"]["blocking_conflicts"],
+        serde_json::json!(0)
+    );
+    assert_eq!(
+        radar_json["gate_verdict"]["advisory_conflicts"],
+        serde_json::json!(1)
+    );
+    assert_eq!(
+        radar_json["radar"]["claim_conflicts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let report_file = dir.path().join("radar-report.json");
+    std::fs::write(&report_file, &radar_out.stdout).unwrap();
+
+    let publish_out = Command::new(bin)
+        .args([
+            "--json",
+            "radar-publish",
+            "--report",
+            report_file.to_str().unwrap(),
+            "--repo-slug",
+            "bharathvbcr/GitPulse",
+            "--head-sha",
+            &head_sha,
+            "--dry-run",
+        ])
+        .output()
+        .expect("run radar-publish --dry-run");
+    assert_eq!(
+        publish_out.status.code(),
+        Some(0),
+        "radar-publish --dry-run failed: {}",
+        String::from_utf8_lossy(&publish_out.stderr)
+    );
+    let publish_json: serde_json::Value =
+        serde_json::from_slice(&publish_out.stdout).expect("valid radar-publish JSON");
+    assert_eq!(
+        publish_json["check_run"]["payload"]["conclusion"],
+        serde_json::json!("success")
+    );
+    assert_eq!(
+        publish_json["commit_status"]["payload"]["state"],
+        serde_json::json!("success")
+    );
+}
+
+#[test]
+fn single_checkout_peer_ref_scan_detects_semantic_conflict_via_temp_worktree_and_cleans_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("ci-semantic-peer");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.name", "Waylode CI"]);
+    run_git(&repo, &["config", "user.email", "ci@waylode.local"]);
+    commit_file(
+        &repo,
+        "src/callee.rs",
+        "pub fn probe_callee() {}\n",
+        "base callee",
+    );
+    let base_sha = commit_file(
+        &repo,
+        "src/caller.rs",
+        "pub fn probe_caller() { probe_callee(); }\n",
+        "base caller",
+    );
+
+    // Install a post-checkout hook that creates a marker file if ever executed.
+    let hook_marker = dir.path().join("hook-executed.marker");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hook_path = repo.join(".git/hooks/post-checkout");
+        std::fs::write(
+            &hook_path,
+            format!("#!/bin/sh\necho ran > \"{}\"\n", hook_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Seed DevMap SQLite + CSR sidecar indexed at `base_sha` with edge:
+    // probe_caller (src/caller.rs) --Calls--> probe_callee (src/callee.rs).
+    let canon_root = std::fs::canonicalize(&repo).unwrap();
+    let scanned = devmap_extract::scan_tree(&canon_root).unwrap();
+    let hashes: std::collections::BTreeMap<String, u64> = scanned
+        .file_hashes()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+    let store_path = devmap_query::paths::store_path(&canon_root);
+    if let Some(parent) = store_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let store = devmap_store::Store::open(&store_path).expect("open devmap store");
+    store.bind_repo_root(&canon_root).unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&store_path).expect("open sqlite");
+    let files = ["src/caller.rs", "src/callee.rs"];
+    for (id, path) in (1i64..).zip(files) {
+        conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, path))
+            .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+         VALUES (1, 0.0, ?1, '{\"resolver_epoch\":\"36\",\"total_files\":2,\"total_symbols\":2,\"total_edges\":1,\"dead_symbols\":[],\"communities\":[],\"status\":\"Ok\",\"unresolved_calls\":0}', ?2)",
+        (&base_sha, canon_root.to_string_lossy().as_ref()),
+    )
+    .unwrap();
+    for (id, path) in (1i64..).zip(files) {
+        let hash = hashes.get(path).copied().unwrap_or(id as u64) as i64;
+        conn.execute(
+            "INSERT INTO file_payloads
+               (payload_id, file_id, content_hash, language,
+                parse_outcome_json, engine_json, extraction_json,
+                entry_wiring_json, grammar_version, analyzer_version)
+             VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', '\"ConfigScanner\"', '{}', '[]', ?3, ?4)",
+            (id, hash, &grammar_ver, &analyzer_ver),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to) VALUES (?1, ?1, 1, NULL)",
+            [id],
+        )
+        .unwrap();
+    }
+    for (file_id, name) in [(1i64, "probe_caller"), (2, "probe_callee")] {
+        conn.execute(
+            "INSERT INTO payload_nodes
+               (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported)
+             VALUES (?1, 0, ?2, ?2, 'Function', 0, 42, 1)",
+            (file_id, name),
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO edge_rows
+           (edge_id, source_file_id, target_file_id, source_symbol, target_symbol, edge_kind, confidence, valid_from, valid_to)
+         VALUES (0, 1, 2, 'probe_caller', 'probe_callee', 'Calls', 0.95, 1, NULL)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = devmap_store::Store::open(&store_path).unwrap();
+    let (_, edge_index) = store.generation_edges_with_id().unwrap().unwrap();
+    let csr_path = devmap_store::Store::csr_sidecar_path(&store_path);
+    edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
+    drop(store);
+
+    // Peer PR #401 edits src/callee.rs (disjoint file from PR #402, so ODB is clean,
+    // but 1-hop semantically linked via CSR!).
+    run_git(&repo, &["checkout", "-q", "-b", "pr-401", &base_sha]);
+    commit_file(
+        &repo,
+        "src/callee.rs",
+        "pub fn probe_callee() { /* peer pr 401 */ }\n",
+        "pr 401 edit callee",
+    );
+    run_git(&repo, &["update-ref", "refs/waylode/pr/401/head", "HEAD"]);
+
+    // Current PR #402 in single-checkout detached HEAD edits src/caller.rs.
+    run_git(&repo, &["checkout", "-q", "-b", "feat/pr-402", &base_sha]);
+    commit_file(
+        &repo,
+        "src/caller.rs",
+        "pub fn probe_caller() { probe_callee(); /* pr 402 */ }\n",
+        "pr 402 edit caller",
+    );
+    run_git(&repo, &["checkout", "-q", "--detach", "HEAD"]);
+
+    // Remove any hook marker created by our test setup checkouts above before running radar.
+    let _ = std::fs::remove_file(&hook_marker);
+    let _trust = SessionTrustGuard::grant(&canon_root);
+
+    // 1. Normal path: scan detects 1-hop cross-PR semantic conflict with zero ODB conflicts.
+    let report = waylode_lib::engine::agent_bus::scan_parallel_agent_radar_with_peer_refs(
+        canon_root.to_str().unwrap(),
+        &[
+            "refs/waylode/pr/401/head".to_string(),
+            "refs/waylode/pr/does-not-exist/head".to_string(),
+        ],
+    )
+    .expect("peer-ref semantic radar scan");
+    assert!(report.csr_graph_available, "CSR graph must be available");
+    assert!(
+        report.odb_merge_conflicts.is_empty(),
+        "disjoint files should have zero ODB conflicts: {:?}",
+        report.odb_merge_conflicts
+    );
+    assert!(
+        report.semantic_conflicts.iter().any(|c| {
+            c.relation == "caller_callee_1hop"
+                && (c.worktree_b == "peer-ref:refs/waylode/pr/401/head"
+                    || c.worktree_a == "peer-ref:refs/waylode/pr/401/head")
+        }),
+        "expected 1-hop semantic conflict against peer-ref PR #401: {:?}",
+        report.semantic_conflicts
+    );
+    assert!(
+        !hook_marker.exists(),
+        "post-checkout hook must NEVER execute when materializing temp peer worktrees"
+    );
+
+    // 2. Verify zero stray worktrees remain in `git worktree list` or `.git/worktrees`.
+    let wt_list = run_git(&repo, &["worktree", "list", "--porcelain"]);
+    let wt_count = wt_list
+        .lines()
+        .filter(|l| l.starts_with("worktree "))
+        .count();
+    assert_eq!(
+        wt_count, 1,
+        "expected only the single main checkout to remain after scan, got:\n{wt_list}"
+    );
+    let git_worktrees_dir = repo.join(".git/worktrees");
+    let remaining_entries = if git_worktrees_dir.is_dir() {
+        std::fs::read_dir(&git_worktrees_dir).unwrap().count()
+    } else {
+        0
+    };
+    assert_eq!(
+        remaining_entries, 0,
+        "expected zero leftover entries in .git/worktrees"
     );
 }

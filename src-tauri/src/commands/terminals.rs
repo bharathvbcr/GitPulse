@@ -981,6 +981,7 @@ pub(crate) fn enforce_terminal_spawn_preflight(
             target_branch: None,
             candidate_files: Vec::new(),
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: std::collections::BTreeMap::new(),
             scope_source: crate::preflight_policy::PreflightScopeSource::default(),
             exclude_agent_id: None,
             exclude_session_id: session_id.map(str::to_owned),

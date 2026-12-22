@@ -20,6 +20,7 @@
 //!   squash/non-squash merge pipeline (`merge`, `prune`).
 
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -29,8 +30,9 @@ use waylode_lib::codeintel::{
 };
 use waylode_lib::engine::agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,
-    register_or_update_lane_with_conflicts, release_lane, scan_parallel_agent_radar_with_peer_refs,
-    MessageOrigin,
+    register_or_update_lane_with_file_symbols, release_lane,
+    scan_parallel_agent_radar_with_peer_refs, MessageOrigin, RadarGateDecision, RadarGateVerdict,
+    RadarLayerCounts,
 };
 use waylode_lib::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use waylode_lib::engine::git_reader::compute_default_base;
@@ -405,6 +407,7 @@ enum Subcommand {
         sparse: Vec<String>,
         files: Vec<String>,
         symbols: Vec<String>,
+        file_symbols: BTreeMap<String, Vec<String>>,
         fail_on_conflict: bool,
     },
     Release {
@@ -782,6 +785,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut sparse = Vec::new();
             let mut files = Vec::new();
             let mut symbols = Vec::new();
+            let mut file_symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut fail_on_conflict = false;
             let mut i = 0;
             while i < rest.len() {
@@ -806,6 +810,26 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                         let v = take_val(rest, &mut i, "--symbols").map_err(map_err)?;
                         split_csv_into(&v, &mut symbols).map_err(map_err)?;
                     }
+                    "--file-symbols" => {
+                        let v = take_val(rest, &mut i, "--file-symbols").map_err(map_err)?;
+                        let Some((file_part, syms_part)) = v.split_once('=') else {
+                            return Err((
+                                json_mode,
+                                format!(
+                                    "invalid --file-symbols value {v:?} (expected <path>=<sym1,sym2>)"
+                                ),
+                            ));
+                        };
+                        let file_key = file_part.trim();
+                        if file_key.is_empty() {
+                            return Err((
+                                json_mode,
+                                format!("empty file path in --file-symbols value {v:?}"),
+                            ));
+                        }
+                        let entry = file_symbols.entry(file_key.to_string()).or_default();
+                        split_csv_into(syms_part, entry).map_err(map_err)?;
+                    }
                     "--fail-on-conflict" => fail_on_conflict = true,
                     other => return Err((json_mode, format!("unknown flag for claim: {other}"))),
                 }
@@ -819,6 +843,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 sparse,
                 files,
                 symbols,
+                file_symbols,
                 fail_on_conflict,
             }
         }
@@ -1956,11 +1981,12 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             sparse,
             files,
             symbols,
+            file_symbols,
             fail_on_conflict,
         } => {
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
-            let (claim, claim_conflicts) = register_or_update_lane_with_conflicts(
+            let (claim, claim_conflicts) = register_or_update_lane_with_file_symbols(
                 &repo,
                 &agent,
                 &branch,
@@ -1968,6 +1994,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 &sparse,
                 &files,
                 &symbols,
+                &file_symbols,
             )
             .map_err(CommandError::into_message)?;
             if fail_on_conflict && !claim_conflicts.is_empty() {
@@ -2064,6 +2091,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             if let Some(branch_filter) = branch.as_deref() {
                 filter_radar_for_branch(&mut radar, branch_filter, Some(Path::new(&repo)));
             }
+            radar.gate_verdict = compute_radar_gate_verdict(&radar, &fail_on, fail_on_incomplete);
             let mut value = evaluate_radar_gate(&radar, &fail_on, fail_on_incomplete);
             if publish {
                 let publish_result = publish_radar_report_for_cli(
@@ -3136,16 +3164,32 @@ fn load_radar_report_from_file(
         .map_err(|e| format!("could not read radar report {}: {e}", path.display()))?;
     let parsed: Value = serde_json::from_str(&raw)
         .map_err(|e| format!("could not parse radar report JSON {}: {e}", path.display()))?;
+    let top_level_verdict: Option<RadarGateVerdict> = parsed
+        .get("gate_verdict")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| {
+            format!(
+                "radar report {} has an invalid gate_verdict: {e}",
+                path.display()
+            )
+        })?;
     let report_val = match parsed.get("radar") {
         Some(inner) => inner.clone(),
         None => parsed,
     };
-    serde_json::from_value(report_val).map_err(|e| {
-        format!(
-            "radar report {} does not contain a valid ParallelAgentRadarReport: {e}",
-            path.display()
-        )
-    })
+    let mut report: waylode_lib::engine::agent_bus::ParallelAgentRadarReport =
+        serde_json::from_value(report_val).map_err(|e| {
+            format!(
+                "radar report {} does not contain a valid ParallelAgentRadarReport: {e}",
+                path.display()
+            )
+        })?;
+    if report.gate_verdict.is_none() {
+        report.gate_verdict = top_level_verdict;
+    }
+    Ok(report)
 }
 
 fn format_radar_publish_dry_run(
@@ -3401,11 +3445,101 @@ fn format_claim_conflicts_error(
     )
 }
 
+fn compute_radar_gate_verdict(
+    radar: &waylode_lib::engine::agent_bus::ParallelAgentRadarReport,
+    fail_on: &[RadarFailLayer],
+    fail_on_incomplete: bool,
+) -> Option<RadarGateVerdict> {
+    if fail_on.is_empty() {
+        return None;
+    }
+    let claim_count = radar.claim_conflicts.len();
+    let semantic_count = radar.semantic_conflicts.len();
+    let odb_confirmed = radar
+        .odb_merge_conflicts
+        .iter()
+        .filter(|c| c.state == "conflict")
+        .count();
+    let odb_unknown = radar
+        .odb_merge_conflicts
+        .len()
+        .saturating_sub(odb_confirmed);
+
+    let fail_claim = fail_on.contains(&RadarFailLayer::Claim);
+    let fail_semantic = fail_on.contains(&RadarFailLayer::Semantic);
+    let fail_odb = fail_on.contains(&RadarFailLayer::Odb);
+
+    let mut fail_on_names = Vec::new();
+    for layer in fail_on {
+        let name = match layer {
+            RadarFailLayer::Claim => "claim",
+            RadarFailLayer::Semantic => "semantic",
+            RadarFailLayer::Odb => "odb",
+        };
+        if !fail_on_names.iter().any(|existing| existing == name) {
+            fail_on_names.push(name.to_string());
+        }
+    }
+
+    let blocking_by_layer = RadarLayerCounts {
+        claim: if fail_claim { claim_count } else { 0 },
+        semantic: if fail_semantic { semantic_count } else { 0 },
+        odb: if fail_odb { odb_confirmed } else { 0 },
+    };
+    let advisory_by_layer = RadarLayerCounts {
+        claim: if fail_claim { 0 } else { claim_count },
+        semantic: if fail_semantic { 0 } else { semantic_count },
+        odb: if fail_odb { 0 } else { odb_confirmed },
+    };
+
+    let mut failed_layers = Vec::new();
+    if blocking_by_layer.claim > 0 {
+        failed_layers.push("claim".to_string());
+    }
+    if blocking_by_layer.semantic > 0 {
+        failed_layers.push("semantic".to_string());
+    }
+    if blocking_by_layer.odb > 0 {
+        failed_layers.push("odb".to_string());
+    }
+
+    let blocking_conflicts = blocking_by_layer.total();
+    let advisory_conflicts = advisory_by_layer.total();
+    let incomplete = radar.truncated || !radar.scan_errors.is_empty() || odb_unknown > 0;
+
+    let decision = if blocking_conflicts > 0 {
+        RadarGateDecision::Fail
+    } else if incomplete && fail_on_incomplete {
+        RadarGateDecision::Incomplete
+    } else {
+        RadarGateDecision::Pass
+    };
+
+    Some(RadarGateVerdict {
+        fail_on: fail_on_names,
+        fail_on_incomplete,
+        failed_layers,
+        blocking_conflicts,
+        advisory_conflicts,
+        blocking_by_layer,
+        advisory_by_layer,
+        incomplete,
+        decision,
+    })
+}
+
 fn evaluate_radar_gate(
     radar: &waylode_lib::engine::agent_bus::ParallelAgentRadarReport,
     fail_on: &[RadarFailLayer],
     fail_on_incomplete: bool,
 ) -> Value {
+    let mut report_with_verdict = radar.clone();
+    let verdict = compute_radar_gate_verdict(radar, fail_on, fail_on_incomplete);
+    if report_with_verdict.gate_verdict.is_none() {
+        report_with_verdict.gate_verdict = verdict.clone();
+    }
+    let gate_verdict = report_with_verdict.gate_verdict.clone();
+
     let mut failed_layers = Vec::new();
     let mut details = Vec::new();
 
@@ -3465,13 +3599,17 @@ fn evaluate_radar_gate(
     }
 
     if !failed_layers.is_empty() {
-        return json!({
+        let mut out = json!({
             "ok": false,
             "collision": true,
             "failed_layers": failed_layers,
             "error": details.join("; "),
-            "radar": radar,
+            "radar": report_with_verdict,
         });
+        if let Some(v) = gate_verdict {
+            out["gate_verdict"] = serde_json::to_value(v).unwrap_or(Value::Null);
+        }
+        return out;
     }
 
     let has_unknown_odb = radar
@@ -3489,18 +3627,26 @@ fn evaluate_radar_gate(
         if has_unknown_odb {
             reasons.push("unknown ODB merge verdict(s)".to_string());
         }
-        return json!({
+        let mut out = json!({
             "ok": false,
             "incomplete": true,
             "error": format!("radar scan incomplete: {}", reasons.join(", ")),
-            "radar": radar,
+            "radar": report_with_verdict,
         });
+        if let Some(v) = gate_verdict {
+            out["gate_verdict"] = serde_json::to_value(v).unwrap_or(Value::Null);
+        }
+        return out;
     }
 
-    json!({
+    let mut out = json!({
         "ok": true,
-        "radar": radar,
-    })
+        "radar": report_with_verdict,
+    });
+    if let Some(v) = gate_verdict {
+        out["gate_verdict"] = serde_json::to_value(v).unwrap_or(Value::Null);
+    }
+    out
 }
 
 fn exit_code_for_value(emitted: bool, val: &Value) -> i32 {
@@ -4389,6 +4535,46 @@ mod tests {
                     sparse: Vec::new(),
                     files: vec!["src/lib.rs".to_string()],
                     symbols: Vec::new(),
+                    file_symbols: BTreeMap::new(),
+                    fail_on_conflict: true,
+                },
+            }
+        );
+
+        let scoped_claim = parse_cli(&vec_str(&[
+            "--json",
+            "claim",
+            "--repo",
+            "/tmp/repo",
+            "--agent",
+            "a1",
+            "--branch",
+            "feat/a",
+            "--files",
+            "src/a.rs,src/b.rs",
+            "--file-symbols",
+            "src/a.rs=alpha,beta",
+            "--fail-on-conflict",
+        ]))
+        .expect("scoped claim parse");
+        let mut expected_map = BTreeMap::new();
+        expected_map.insert(
+            "src/a.rs".to_string(),
+            vec!["alpha".to_string(), "beta".to_string()],
+        );
+        assert_eq!(
+            scoped_claim,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Claim {
+                    repo: "/tmp/repo".to_string(),
+                    agent: "a1".to_string(),
+                    branch: "feat/a".to_string(),
+                    worktree: None,
+                    sparse: Vec::new(),
+                    files: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+                    symbols: Vec::new(),
+                    file_symbols: expected_map,
                     fail_on_conflict: true,
                 },
             }
@@ -4412,6 +4598,7 @@ mod tests {
             odb_merge_conflicts: Vec::new(),
             truncated: false,
             scan_errors: Vec::new(),
+            gate_verdict: None,
         };
 
         // Clean report exits 0 even with --fail-on all --fail-on-incomplete.
@@ -4454,6 +4641,105 @@ mod tests {
         let sem_enforced = evaluate_radar_gate(&report, &[RadarFailLayer::Semantic], true);
         assert_eq!(sem_enforced["ok"], json!(false));
         assert_eq!(exit_code_for_value(true, &sem_enforced), EXIT_COLLISION);
+    }
+
+    #[test]
+    fn radar_gate_verdict_drives_radar_publish_dry_run_and_preserves_legacy_fallback() {
+        use waylode_lib::engine::agent_bus::{
+            ClaimConflict, ParallelAgentRadarReport, SemanticLaneConflict,
+        };
+
+        let report = ParallelAgentRadarReport {
+            worktrees_scanned: 2,
+            worktrees_unscanned: 0,
+            lanes_registered: 2,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            claim_conflicts: vec![ClaimConflict {
+                agent_a: "a1".to_string(),
+                branch_a: "feat/a".to_string(),
+                agent_b: "a2".to_string(),
+                branch_b: "feat/b".to_string(),
+                overlapping_files: vec!["src/shared.rs".to_string()],
+                overlapping_symbols: Vec::new(),
+            }],
+            semantic_conflicts: vec![SemanticLaneConflict {
+                worktree_a: "/tmp/a".to_string(),
+                branch_a: Some("feat/a".to_string()),
+                worktree_b: "/tmp/b".to_string(),
+                branch_b: Some("feat/b".to_string()),
+                relation: "caller_callee_1hop".to_string(),
+                direct_dirty_node_overlap: 0,
+                caller_callee_linked_nodes: 1,
+            }],
+            odb_merge_conflicts: Vec::new(),
+            truncated: false,
+            scan_errors: Vec::new(),
+            gate_verdict: None,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+
+        // 1. Report with gate_verdict from `--fail-on odb`: advisory claim + semantic -> success.
+        let gate_json = evaluate_radar_gate(&report, &[RadarFailLayer::Odb], false);
+        assert_eq!(gate_json["ok"], json!(true));
+        assert_eq!(gate_json["gate_verdict"]["decision"], json!("pass"));
+        assert_eq!(gate_json["gate_verdict"]["blocking_conflicts"], json!(0));
+        assert_eq!(gate_json["gate_verdict"]["advisory_conflicts"], json!(2));
+
+        let report_path = dir.path().join("radar-report.json");
+        std::fs::write(
+            &report_path,
+            serde_json::to_string_pretty(&gate_json).unwrap(),
+        )
+        .unwrap();
+        let dry_run = execute_subcommand(Subcommand::RadarPublish {
+            report: report_path.to_string_lossy().into_owned(),
+            repo_slug: "bharathvbcr/GitPulse".to_string(),
+            head_sha: sha.to_string(),
+            publish_target: RadarPublishTarget::Auto,
+            check_name: None,
+            details_url: None,
+            fail_on_incomplete: false,
+            dry_run: true,
+        })
+        .expect("radar-publish dry-run with gate_verdict");
+        assert_eq!(
+            dry_run["check_run"]["payload"]["conclusion"],
+            json!("success")
+        );
+        assert_eq!(
+            dry_run["commit_status"]["payload"]["state"],
+            json!("success")
+        );
+
+        // 2. Legacy report without gate_verdict: falls back to all-layer failure.
+        let legacy_path = dir.path().join("legacy-radar-report.json");
+        std::fs::write(
+            &legacy_path,
+            serde_json::to_string_pretty(&json!({ "ok": true, "radar": report })).unwrap(),
+        )
+        .unwrap();
+        let legacy_dry_run = execute_subcommand(Subcommand::RadarPublish {
+            report: legacy_path.to_string_lossy().into_owned(),
+            repo_slug: "bharathvbcr/GitPulse".to_string(),
+            head_sha: sha.to_string(),
+            publish_target: RadarPublishTarget::Auto,
+            check_name: None,
+            details_url: None,
+            fail_on_incomplete: false,
+            dry_run: true,
+        })
+        .expect("radar-publish dry-run with legacy report");
+        assert_eq!(
+            legacy_dry_run["check_run"]["payload"]["conclusion"],
+            json!("failure")
+        );
+        assert_eq!(
+            legacy_dry_run["commit_status"]["payload"]["state"],
+            json!("failure")
+        );
     }
 
     #[test]
@@ -4591,6 +4877,7 @@ mod tests {
             sparse: Vec::new(),
             files: vec!["shared.txt".to_string()],
             symbols: Vec::new(),
+            file_symbols: BTreeMap::new(),
             fail_on_conflict: true,
         })
         .expect("first claim");
@@ -4605,6 +4892,7 @@ mod tests {
             sparse: Vec::new(),
             files: vec!["shared.txt".to_string()],
             symbols: Vec::new(),
+            file_symbols: BTreeMap::new(),
             fail_on_conflict: false,
         })
         .expect("second advisory claim");
@@ -4623,6 +4911,7 @@ mod tests {
             sparse: Vec::new(),
             files: vec!["shared.txt".to_string()],
             symbols: Vec::new(),
+            file_symbols: BTreeMap::new(),
             fail_on_conflict: true,
         })
         .expect("second gated claim");
@@ -4947,6 +5236,7 @@ mod tests {
             }],
             truncated: false,
             scan_errors: Vec::new(),
+            gate_verdict: None,
         };
         let opts = build_cli_radar_check_options(
             Some("waylode/collision-radar"),
