@@ -224,6 +224,29 @@ describe("merge and discard", () => {
     expect(calls.filter(([c]) => c === "cmd_remove_worktree").at(-1)?.[1]).toMatchObject({ force: false });
   });
 
+  it("says that a forced discard deletes commits in submodules, unless there are surely none", async () => {
+    askConfirm.mockResolvedValue(false);
+    const sub = { name: "lib", path: "lib", url: null, oid: null, described: null, state: "UpToDate", orphaned: false };
+    const said = async (dirty: number | null, submodules: () => unknown) => {
+      invoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "cmd_resolve_repo") return { path: WT, name: "fix", is_bare: false, common_dir: "/work/repo/.git" };
+        if (cmd === "cmd_list_worktrees") return listing(dirty);
+        if (cmd === "cmd_list_submodules") return submodules();
+        throw new Error(`unexpected ${cmd}`);
+      });
+      await discardAttemptWorktree(run());
+      return askConfirm.mock.calls.at(-1)?.[0].message as string;
+    };
+    const clause = "Commits in its submodules are deleted too";
+    expect(await said(3, () => ({ submodules: [sub], truncated: false }))).toContain(clause);
+    // Git cannot list a repository that was committed as a link; that is not "none".
+    expect(await said(3, () => { throw new Error("no submodule mapping found"); })).toContain(clause);
+    expect(await said(3, () => null)).toContain(clause);
+    expect(await said(3, () => ({ submodules: [], truncated: false }))).not.toContain("submodules");
+    // Not forced: the host refuses instead of deleting them.
+    expect(await said(0, () => ({ submodules: [sub], truncated: false }))).not.toContain("submodules");
+  });
+
   it("captures the main checkout as the target before it asks, and sends every mutation to it", async () => {
     const order: string[] = [];
     const target = { tabId: "tab:/work/repo", path: "/work/repo" };

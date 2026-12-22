@@ -19,7 +19,7 @@ use crate::engine::git_writer::validate_oid_or_revision;
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::git_writer::{GitWriter, MergeMode, SquashFailure};
 use crate::engine::index_notes::{
-    has_submodule_repositories, index_notes, named, submodules_may_hold_work,
+    has_submodule_repositories, index_notes, named, submodule_advice, submodules_may_hold_work,
 };
 use crate::engine::process::plain_path_text;
 use crate::engine::worktree_undo::{refuse_if_worked_in, undo_new_worktree, MadeWorktree};
@@ -8181,6 +8181,11 @@ fn try_rename_aside_with(
     {
         return Ok(None);
     }
+    // A repository in the worktree that was committed as a link shows no change
+    // and has none of the traces above. In place, the removal says why it stays.
+    if !force && !submodules_may_hold_work(target, &record).is_ok_and(|may| !may) {
+        return Ok(None);
+    }
     let Ok(common) = resolve_git_common_dir(repo) else {
         return Ok(None);
     };
@@ -8992,9 +8997,8 @@ fn refuse_submodule_work(repo: &Path, worktree_text: &str) -> Result<(), Command
         .ok_or_else(|| format!("Git has no record of {worktree_text}"))?;
     if submodules_may_hold_work(Path::new(worktree_text), &record)? {
         return Err(format!(
-            "it has submodules, and commits made in them may be nowhere else. Push them from \
-             inside each submodule, and then remove the worktree yourself with \
-             `git worktree remove --force {worktree_text}`"
+            "it has submodules, and commits made in them may be nowhere else. {}",
+            submodule_advice(worktree_text)
         )
         .into());
     }
@@ -17453,6 +17457,55 @@ some-future-field whatever
         assert!(refused.message().contains("submodules"), "{refused:?}");
         // Fails when the commit is gone.
         crate::test_support::git_in(&sub, &["cat-file", "-e", &commit]);
+    }
+
+    /// A repository an agent made in the worktree and committed with `git add -A`:
+    /// no `.gitmodules`, nothing in the record, and no change to show.
+    #[test]
+    fn a_repository_committed_as_a_link_keeps_its_worktree_without_force() {
+        let (dir, wt) = teardown_fixture(None);
+        let git = crate::test_support::git_in;
+        let nested = wt.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        git(&nested, &["init", "-q", "-b", "main"]);
+        std::fs::write(nested.join("work.txt"), "only here\n").unwrap();
+        git(&nested, &["add", "."]);
+        git(&nested, &["commit", "-qm", "only here"]);
+        git(wt.path(), &["add", "-A"]);
+        git(wt.path(), &["commit", "-qm", "add nested"]);
+        crate::test_support::trust_repo(wt.path());
+        let repo = dir.path().to_str().unwrap();
+        let lane = wt.path().to_str().unwrap();
+        assert!(changed_paths_before_removal(lane).unwrap().0.is_empty());
+        assert!(!wt.path().join(".gitmodules").exists());
+
+        let refused = remove_worktree(repo, lane, false).unwrap_err();
+
+        assert!(refused.message().contains("submodules"), "{refused:?}");
+        assert_eq!(
+            std::fs::read_to_string(nested.join("work.txt")).unwrap(),
+            "only here\n"
+        );
+        git(&nested, &["rev-parse", "--verify", "HEAD"]);
+        assert!(still_listed(dir.path(), lane).unwrap());
+        assert!(teardown_entries(dir.path()).is_empty());
+
+        remove_worktree(repo, lane, true).expect("a person may still force it");
+        assert!(!wt.path().exists());
+    }
+
+    #[test]
+    fn the_advice_for_submodules_says_what_is_lost_and_can_be_pasted() {
+        let advice = submodule_advice("/work/it's a lane");
+        assert!(
+            advice.contains(r"`git worktree remove --force '/work/it'\''s a lane'`"),
+            "{advice}"
+        );
+        assert!(advice.contains("HEAD:refs/heads/<name>"), "{advice}");
+        assert!(
+            advice.contains("uncommitted, untracked and ignored"),
+            "{advice}"
+        );
     }
 
     /// Git itself deletes these, also without `--force`.

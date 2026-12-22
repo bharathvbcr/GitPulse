@@ -6,6 +6,7 @@
 //! commits that only the worktree's own submodules hold.
 
 use crate::engine::git_cli::{git, git_captured_with_stdin};
+use crate::harness::policy::shell_quote;
 use crate::ipc_error::CommandError;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -67,6 +68,19 @@ pub(crate) fn submodules_may_hold_work(worktree: &Path, record: &Path) -> Result
         }
     }
     Ok(false)
+}
+
+/// How to keep the commits of a worktree's submodules and then remove it, with
+/// all that the removal takes. A submodule is normally not on a branch, so a
+/// plain `git push` in it fails.
+pub(crate) fn submodule_advice(worktree_text: &str) -> String {
+    format!(
+        "Push them from inside each submodule, for example with \
+         `git push origin HEAD:refs/heads/<name>`, or copy them. Then remove the worktree yourself \
+         with `git worktree remove --force {}`. This also deletes all uncommitted, untracked and \
+         ignored files in this worktree; copy or commit them first.",
+        shell_quote(worktree_text)
+    )
 }
 
 /// What the index alone knows and `git status` does not show.

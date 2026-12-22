@@ -36,7 +36,9 @@ use crate::engine::git_cli::{
 };
 use crate::engine::git_writer::{deleted_branch_tip, validate_ref_name};
 use crate::engine::handoff::{self, create_ref_argv, secret_like_reason, PathsToTake};
-use crate::engine::index_notes::{has_submodule_repositories, index_notes, named, stderr_of};
+use crate::engine::index_notes::{
+    has_submodule_repositories, index_notes, named, stderr_of, submodule_advice,
+};
 use crate::engine::process::{plain_path_text, BoundedRun};
 use crate::engine::repo_op::parked_in;
 use crate::engine::turn_checkpoint::commit_tree_and_parent;
@@ -369,14 +371,13 @@ fn record_head(repo: &Path, record: &Path) -> Result<Option<String>, String> {
 }
 
 /// Refuses a lane that holds something no saved commit can hold.
-fn refuse_what_cannot_be_saved(record: &Path) -> Result<(), String> {
+fn refuse_what_cannot_be_saved(record: &Path, worktree_path: &str) -> Result<(), String> {
     if has_submodule_repositories(record)? {
-        return Err(
-            "it has submodules, and commits made in them would be lost with the lane. \
-             Push or copy what you need from it, remove its worktree with \
-             `git worktree remove --force`, and then cancel the race again"
-                .into(),
-        );
+        return Err(format!(
+            "it has submodules, and commits made in them would be lost with the lane. {} \
+             After that, cancel the race again",
+            submodule_advice(worktree_path)
+        ));
     }
     match parked_in(record) {
         Ok(None) => Ok(()),
@@ -608,7 +609,7 @@ fn collect(repo: &Path, lane: &LaneToSave<'_>) -> Result<Vec<Work>, String> {
             Err("Git has no record of this worktree".into())
         };
     };
-    refuse_what_cannot_be_saved(&record)?;
+    refuse_what_cannot_be_saved(&record, lane.worktree_path)?;
     let gone = is_gone(lane);
     let (at, head) = if gone {
         // Git reads a worktree's own refs only from inside it.
@@ -782,6 +783,8 @@ pub(crate) fn save_lane(
 /// aside for its removal Git cannot be run in it, and this looks under the
 /// repository's lock, so it reads no file but the lane's `HEAD` and index.
 struct LaneLook {
+    /// The lane's own place, also while its files are elsewhere.
+    worktree_path: String,
     record: Option<PathBuf>,
     /// Files and folders Git ignores, when this was made. They are not saved, so
     /// they may change.
@@ -791,6 +794,7 @@ struct LaneLook {
 impl LaneLook {
     fn new(repo: &Path, lane: &LaneToSave<'_>) -> Result<Self, String> {
         let mut look = Self {
+            worktree_path: lane.worktree_path.to_string(),
             record: record_of(repo, lane)?,
             ignored: HashSet::new(),
         };
@@ -850,7 +854,7 @@ impl LaneLook {
             digest.update(bytes);
         };
         if let Some(record) = &self.record {
-            refuse_what_cannot_be_saved(record)?;
+            refuse_what_cannot_be_saved(record, &self.worktree_path)?;
             add(record_head(repo, record)?.unwrap_or_default().as_bytes());
             for (name, text) in own_ref_files(record)? {
                 add(name.as_bytes());
