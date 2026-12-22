@@ -66,10 +66,10 @@ describe("CodeStackViewer restack safety", () => {
   });
 
   it("keeps every rejection routed through the diagnostics reporting seam", () => {
-    // Catches (load + restack + submit stack) report through reportPanelError, which
+    // Catches (load + restack + submit stack + whether Git can restack) report through reportPanelError, which
     // formats like formatError and additionally feeds the diagnostics ring.
     expect(source).toContain('from "../diagnostics/report"');
-    expect((source.match(/reportPanelError\("stack", err\)/g) ?? []).length).toBe(3);
+    expect((source.match(/reportPanelError\("stack", err\)/g) ?? []).length).toBe(4);
     expect(source).not.toContain('from "../ui/formatError"');
     expect(source).not.toMatch(/String\(\s*(err|reason|error|e)\s*\)/);
   });
@@ -202,7 +202,7 @@ describe("CodeStackViewer cascade contracts", () => {
     const load = source.slice(source.indexOf("async function loadStack"), source.indexOf("async function restack"));
     expect(load).not.toContain("restackError = null");
     const attempt = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStep"));
-    expect(attempt.indexOf("restackError = null;")).toBeLessThan(attempt.indexOf("await runStep("));
+    expect(attempt.indexOf("restackError = null;")).toBeLessThan(attempt.indexOf("await askAndRestack("));
   });
 
   it("reloads the tree once any branch has moved", () => {
