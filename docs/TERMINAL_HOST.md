@@ -100,6 +100,9 @@ A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (curre
   answered with `{"protocol":N,"build":"…","pid":…,"sessions":…}`, and
   `{"id":…,"op":"retire"}` answered with `{"retired":…,"sessions":…}`.
   Everything else may change with `PROTOCOL` (`hello_and_retire_keep_their_frozen_shapes`).
+  The answer to `hello` may also say `"encrypts_saved_output":true`. It is
+  optional: an app that does not know it ignores it, and a host that does not say
+  it is taken for one that saves output in the clear, whatever its build.
 * The app's calls are bounded: a deadline per call (10 s; 30 s for a spawn,
   15 s for a close, 30 s to stop everything), failed by a sweeper when it
   passes, and every call in flight fails at once when the connection drops.
@@ -194,7 +197,10 @@ host of another protocol by accident.
     many sessions it holds and that this version cannot show them. Nothing is
     killed and nothing is silently ignored.
 * The same protocol with a different build is compatible by definition and is
-  logged with both builds.
+  logged with both builds. With no sessions it is asked to `retire` and this
+  build's host is started; with sessions it stays, and a notice says so. A host of
+  the same version that does not say it encrypts what it saves is an earlier build
+  and is treated the same.
 
 ## Durable exit receipts
 
@@ -399,11 +405,13 @@ and the reason in `.log.err` are not encrypted.
   again after updating, if it has not aged out and its key is still there. What
   the older build records is in the clear and not redacted.
 * **An older host that is still running.** After an update, a host with sessions
-  keeps running until they end, and a host from before 0.2.0-beta.2 goes on
-  saving what they print in the clear. The notice about it says so. Ending those
-  sessions replaces it. Hosts are told apart by version alone: one built as
-  0.2.0-beta.2 before this change is not noticed. It is replaced once it has had
-  no app and no session for 30 s.
+  keeps running until they end, and one from before this change goes on saving
+  what they print in the clear. A host says in its answer to `hello` that it
+  encrypts (`encrypts_saved_output`); one that does not is taken for an older one,
+  also when its version is this one, because there are builds of 0.2.0-beta.2 from
+  before. The notice about it says so. It is replaced when an app connects to it
+  after those sessions have ended, or exits by itself once it has had no app and no
+  session for 30 s.
 * **No other copy.** The app gets decrypted output only through the host's socket
   and keeps it in memory. The provenance search index
   (`.devcouncil/transcript_fts.sqlite`) does not read these files; it holds
@@ -463,7 +471,7 @@ print(base64.b64decode(got.pop("data_b64", "")).decode(errors="replace"), got)
 6. *An update with a session running.* Leave `sleep 600` running, replace the app
    and open it. The notice names the older host, and the session goes on. End it,
    quit, wait 40 s and open the app: earlier output still reads. (The notice needs
-   an older version than the new app's.)
+   a host from before encryption, or of another version.)
 
 **Bounds** (`Limits`):
 
