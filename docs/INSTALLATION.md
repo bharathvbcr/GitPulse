@@ -196,6 +196,8 @@ Desktop, Documents and Downloads, and a Full Disk Access grant has to be given
 again.
 
 The profile comes over once, by copying; the `GitPulse` folder is never changed.
+Where that folder holds links, for example to your dotfiles, Waylode gets copies of
+the content and tells you which, so link them again if you want to keep them there.
 Approvals of repositories and hooks come only on that first run, into a profile
 Waylode has not used. When the profile was not brought over, or Waylode's own
 was already in use, Waylode asks for them again. The build cleaner's settings are

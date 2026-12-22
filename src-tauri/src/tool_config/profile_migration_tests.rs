@@ -416,16 +416,19 @@ fn the_space_a_copy_needs_depends_on_what_the_file_system_shares() {
     let dir = tempfile::tempdir().unwrap();
     put(dir.path(), "p/notes", "12345");
     put(dir.path(), "p/a.sqlite", "1234567");
-    let bytes = |shared| bytes_to_copy(&dir.path().join("p"), shared, 0);
-    assert_eq!((bytes(true), bytes(false)), (7, 12));
+    let bytes = |beside: &Path| {
+        CopyPlan::new(&dir.path().join("p"), &["notes".into(), "a.sqlite".into()])
+            .unwrap()
+            .bytes(beside)
+    };
+    let elsewhere = Path::new("/dev");
+    assert!(!copies_share_blocks(dir.path(), elsewhere));
+    assert_eq!(bytes(elsewhere), 12);
     // With a log, SQLite copies from a copy.
     put(dir.path(), "p/a.sqlite-wal", "123");
-    assert_eq!((bytes(true), bytes(false)), (7, 5 + 14 + 3));
-
-    #[cfg(target_os = "macos")]
-    {
-        // A file system without clones never counts as sharing.
-        assert!(!copies_share_blocks(dir.path(), Path::new("/dev")));
+    assert_eq!(bytes(elsewhere), 5 + 14);
+    if copies_share_blocks(dir.path(), dir.path()) {
+        assert_eq!(bytes(dir.path()), 7);
     }
 }
 
@@ -447,4 +450,88 @@ fn approvals_waylode_already_has_are_never_touched() {
         machine.settle(None, |_| answer).unwrap();
         assert_eq!(Machine::contents(&store), before, "{answer:?}");
     }
+}
+
+/// A person who keeps the settings in a dotfiles folder and links to them.
+#[cfg(unix)]
+#[test]
+fn what_links_point_to_is_copied_and_the_rest_is_named() {
+    use std::os::unix::fs::symlink;
+    let machine = Machine::with_beta_1();
+    let (old, dotfiles) = (machine.old(), machine.root.path().join("dotfiles"));
+    put(&dotfiles, "tools.json", "from dotfiles");
+    put(&dotfiles, "mods/one.json", "a mod");
+    put(&dotfiles, "approval.json", "planted");
+    fs::remove_file(old.join("tools.json")).unwrap();
+    symlink("../dotfiles/tools.json", old.join("tools.json")).unwrap();
+    symlink(dotfiles.join("mods"), old.join("mods")).unwrap();
+    symlink("nowhere", old.join("broken")).unwrap();
+    symlink(&old, old.join("agent-mailbox/loop")).unwrap();
+    symlink(
+        dotfiles.join("approval.json"),
+        old.join("repository-trust-v1/b.repository.json"),
+    )
+    .unwrap();
+    machine.settle(None, never).unwrap();
+
+    let new = machine.new_profile();
+    assert_eq!(machine.read("tools.json").unwrap(), "from dotfiles");
+    assert_eq!(machine.read("mods/one.json").unwrap(), "a mod");
+    for copied in ["tools.json", "mods", "mods/one.json"] {
+        assert!(!fs::symlink_metadata(new.join(copied)).unwrap().is_symlink());
+    }
+    // So what Waylode saves stays in its own folder.
+    fs::write(new.join("tools.json"), "changed").unwrap();
+    assert_eq!(
+        fs::read_to_string(dotfiles.join("tools.json")).unwrap(),
+        "from dotfiles"
+    );
+    assert!(machine
+        .read("repository-trust-v1/a.repository.json")
+        .is_some());
+    assert!(!new.join("repository-trust-v1/b.repository.json").exists());
+
+    let record = MigrationRecord::read(&new).unwrap().unwrap();
+    assert_eq!(record.links, ["mods", "tools.json"]);
+    assert_eq!(
+        record.left,
+        [
+            "agent-mailbox/loop",
+            "broken",
+            "repository-trust-v1/b.repository.json"
+        ]
+    );
+    let said = machine.notice().unwrap();
+    for name in record.links.iter().chain(&record.left) {
+        assert!(said.contains(name.as_str()), "{said}");
+    }
+
+    // An approvals folder that is itself a link is not followed either.
+    let machine = Machine::with_beta_1();
+    let approvals = machine.old().join("repository-trust-v1");
+    fs::rename(&approvals, machine.root.path().join("away")).unwrap();
+    symlink(machine.root.path().join("away"), &approvals).unwrap();
+    machine.settle(None, never).unwrap();
+    assert!(!machine.new_profile().join("repository-trust-v1").exists());
+    assert!(machine
+        .notice()
+        .unwrap()
+        .contains("You'll be asked to approve your repositories again."));
+}
+
+/// The board is declined before the answer is recorded, so that a start stopped
+/// in between asks again instead of bringing the tasks.
+#[test]
+fn going_on_without_the_old_profile_declines_the_board_first() {
+    let machine = Machine::with_beta_1();
+    let new = machine.new_profile();
+    let dirs = [&*machine.old(), &*new, &*new];
+    let crash = || {
+        assert_eq!(machine.state(), None);
+        Err("crash".into())
+    };
+    settle_profile(dirs, Some("keep"), &crash, never).unwrap_err();
+    assert_eq!(machine.state(), None, "still open");
+    settle_profile(dirs, Some("keep"), &|| Ok(()), never).unwrap();
+    assert_eq!(machine.state(), Some(MigrationState::Skipped));
 }

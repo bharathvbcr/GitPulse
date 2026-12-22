@@ -3247,49 +3247,127 @@ fn is_volatile_profile_entry(rel_depth: usize, parent_name: Option<&str>, name: 
     false
 }
 
-fn copy_profile_tree(
-    from: &Path,
-    to: &Path,
-    depth: usize,
-    files: &mut usize,
-    wanted: &dyn Fn(&str) -> bool,
-) -> std::io::Result<()> {
-    if depth > MAX_PROFILE_DEPTH {
-        return Err(std::io::Error::other(
-            "profile directory is nested too deeply",
-        ));
+/// What of an old profile to copy, found before anything is written.
+#[derive(Debug, Default)]
+struct CopyPlan {
+    /// Folders to make, from the top down.
+    dirs: Vec<PathBuf>,
+    /// Where each file is, its place in the profile and its size.
+    files: Vec<(PathBuf, PathBuf, u64)>,
+    /// Links whose content is copied: the new profile gets files of its own, so
+    /// that nothing written there lands outside it.
+    links: Vec<String>,
+    /// What cannot be copied.
+    left: Vec<String>,
+}
+
+impl CopyPlan {
+    fn new(from: &Path, wanted: &[String]) -> std::io::Result<Self> {
+        let mut plan = Self::default();
+        plan.add_folder(from, Path::new(""), wanted, &mut Vec::new())?;
+        Ok(plan)
     }
-    fs::create_dir_all(to)?;
-    let parent_name = from.file_name().and_then(|n| n.to_str());
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if (depth == 0 && !wanted(&name_str))
-            || is_transient_socket_or_lock(&name)
-            || is_volatile_profile_entry(depth, parent_name, &name_str)
-        {
-            continue;
+
+    /// `above` holds the real folders this one is in, by which a link back to
+    /// one of them is known.
+    fn add_folder(
+        &mut self,
+        from: &Path,
+        place: &Path,
+        wanted: &[String],
+        above: &mut Vec<PathBuf>,
+    ) -> std::io::Result<()> {
+        let too_much = |what: &str| Err(std::io::Error::other(format!("profile directory {what}")));
+        let depth = above.len();
+        if depth > MAX_PROFILE_DEPTH {
+            return too_much("is nested too deeply");
         }
-        let kind = entry.file_type()?;
-        let target = to.join(&name);
-        if kind.is_dir() {
-            copy_profile_tree(&entry.path(), &target, depth + 1, files, wanted)?;
-        } else if kind.is_file() {
-            *files += 1;
-            if *files > MAX_PROFILE_ENTRIES {
-                return Err(std::io::Error::other(
-                    "profile directory has too many files",
-                ));
+        above.push(fs::canonicalize(from)?);
+        self.dirs.push(place.to_path_buf());
+        let parent_name = place.file_name().and_then(|n| n.to_str());
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if (depth == 0 && !wanted.iter().any(|w| *w == name_str))
+                || is_transient_socket_or_lock(&name)
+                || is_volatile_profile_entry(depth, parent_name, &name_str)
+            {
+                continue;
             }
-            if name_str.ends_with(".sqlite") || name_str.ends_with(".db") {
-                copy_sqlite_file(&entry.path(), &target, is_sqlite_backup_name(&name_str))?;
+            let place = place.join(&name);
+            let shown = place.to_string_lossy().into_owned();
+            let mut path = entry.path();
+            let mut meta = fs::symlink_metadata(&path)?;
+            if meta.is_symlink() {
+                // A person made the link, not whoever wrote an approval.
+                let approval = APPROVALS.iter().any(|name| place.starts_with(name));
+                let real = fs::canonicalize(&path)
+                    .ok()
+                    .filter(|real| !approval && !above.iter().any(|dir| dir.starts_with(real)));
+                let Some((real, there)) =
+                    real.and_then(|real| fs::metadata(&real).ok().map(|meta| (real, meta)))
+                else {
+                    self.left.push(shown);
+                    continue;
+                };
+                self.links.push(shown.clone());
+                (path, meta) = (real, there);
+            }
+            if meta.is_dir() {
+                self.add_folder(&path, &place, wanted, above)?;
+            } else if meta.is_file() {
+                self.files.push((path, place, meta.len()));
             } else {
-                fs::copy(entry.path(), &target)?;
+                self.links.retain(|link| *link != shown);
+                self.left.push(shown);
+            }
+            if self.files.len() + self.dirs.len() > MAX_PROFILE_ENTRIES {
+                return too_much("has too many files");
             }
         }
+        above.pop();
+        Ok(())
     }
-    Ok(())
+
+    /// The bytes [`Self::copy_to`] writes. SQLite writes a database anew, from a
+    /// copy beside it when it has a log; other files cost nothing where the file
+    /// system shares blocks between copies.
+    fn bytes(&self, beside: &Path) -> u64 {
+        self.files
+            .iter()
+            .map(|(path, place, len)| {
+                let shared = copies_share_blocks(path, beside);
+                match (is_database(place), shared) {
+                    (true, false) if sqlite_sidecar_path(path, "-wal").is_file() => {
+                        len.saturating_mul(2)
+                    }
+                    (false, true) => 0,
+                    _ => *len,
+                }
+            })
+            .fold(0, u64::saturating_add)
+    }
+
+    fn copy_to(&self, to: &Path) -> std::io::Result<()> {
+        for dir in &self.dirs {
+            fs::create_dir_all(to.join(dir))?;
+        }
+        for (path, place, _) in &self.files {
+            let target = to.join(place);
+            if is_database(place) {
+                let name = place.file_name().unwrap_or_default().to_string_lossy();
+                copy_sqlite_file(path, &target, is_sqlite_backup_name(&name))?;
+            } else {
+                fs::copy(path, &target)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_database(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "sqlite" || e == "db")
 }
 
 /// Returns `true` if `pty-host/` contains real persisted receipts or
@@ -3486,6 +3564,9 @@ struct MigrationRecord {
     /// What stayed in the old folder that the person may miss.
     #[serde(default)]
     left: Vec<String>,
+    /// Links in the old folder whose content was copied.
+    #[serde(default)]
+    links: Vec<String>,
     #[serde(default)]
     told: bool,
 }
@@ -3501,6 +3582,7 @@ impl MigrationRecord {
                 from: PathBuf::new(),
                 untouched: false,
                 left: Vec::new(),
+                links: Vec::new(),
                 told: true,
             }))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -3540,47 +3622,16 @@ fn entry_names(dir: &Path) -> Result<Vec<String>, String> {
     }
 }
 
-/// The bytes copying `path` writes. SQLite writes a database anew, from a copy
-/// beside it when it has a log; other files cost nothing where the file system
-/// shares blocks between copies.
-fn bytes_to_copy(path: &Path, shared: bool, depth: usize) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.is_dir() && depth < MAX_PROFILE_DEPTH {
-        return fs::read_dir(path).map_or(0, |entries| {
-            entries
-                .flatten()
-                .map(|entry| bytes_to_copy(&entry.path(), shared, depth + 1))
-                .fold(0, u64::saturating_add)
-        });
-    }
-    let database = path.extension().is_some_and(|e| e == "sqlite" || e == "db");
-    match (meta.is_file(), database) {
-        (false, _) => 0,
-        (true, true) if !shared && sqlite_sidecar_path(path, "-wal").is_file() => {
-            meta.len().saturating_mul(2)
-        }
-        (true, true) => meta.len(),
-        (true, false) if shared => 0,
-        (true, false) => meta.len(),
-    }
-}
-
 /// Refuses before anything is copied when a disk cannot hold it, the board
 /// included, which is copied next and on Linux may go to another volume.
 fn check_profile_room(
     legacy: &Path,
     target: &Path,
     state_dir: &Path,
-    wanted: &[String],
+    plan: &CopyPlan,
 ) -> Result<(), String> {
     let beside = target.parent().unwrap_or(target);
-    let shared = copies_share_blocks(legacy, beside);
-    let profile = wanted
-        .iter()
-        .map(|name| bytes_to_copy(&legacy.join(name), shared, 0))
-        .fold(0, u64::saturating_add);
+    let profile = plan.bytes(beside);
     let board = crate::workbench::board_adoption::room_for(legacy, state_dir);
     let board_disk = state_dir
         .ancestors()
@@ -3735,6 +3786,7 @@ fn migrate_profile_with(
             from: legacy_dir.to_path_buf(),
             untouched: used == ProfileUse::Untouched,
             left,
+            links: Vec::new(),
             told: false,
         }
     });
@@ -3761,14 +3813,16 @@ fn migrate_profile_with(
         }
     }
     let staging = parent.join(format!("{staging_name}.{}", std::process::id()));
-    let mut files = 0;
-    let moved = check_profile_room(legacy_dir, target_dir, state_dir, &wanted)
-        .and_then(|()| {
-            let wanted = |name: &str| wanted.iter().any(|w| w == name);
-            copy_profile_tree(legacy_dir, &staging, 0, &mut files, &wanted)
-                .map_err(|e| e.to_string())
+    let planned = CopyPlan::new(legacy_dir, &wanted).map_err(|e| e.to_string());
+    let moved = planned
+        .and_then(|plan| {
+            check_profile_room(legacy_dir, target_dir, state_dir, &plan)?;
+            plan.copy_to(&staging).map_err(|e| e.to_string())?;
+            Ok(plan)
         })
-        .and_then(|()| {
+        .and_then(|plan| {
+            record.left.extend(plan.left);
+            record.links.extend(plan.links);
             record.write(target_dir)?;
             for entry in entry_names(&staging)? {
                 reached(&entry)?;
@@ -3783,17 +3837,23 @@ fn migrate_profile_with(
             }
             reached(MIGRATION_RECORD)?;
             record.state = MigrationState::Done;
-            record.write(target_dir)
+            for names in [&mut record.left, &mut record.links] {
+                names.sort();
+                names.dedup();
+            }
+            record.write(target_dir)?;
+            Ok(plan.files.len())
         });
     let _ = fs::remove_dir_all(&staging);
-    moved.map_err(|e| {
-        format!(
-            "cannot bring {} over to {}: {e}",
-            legacy_dir.display(),
-            target_dir.display()
-        )
-    })?;
-    Ok(ProfileMigrationOutcome::Copied { files })
+    moved
+        .map(|files| ProfileMigrationOutcome::Copied { files })
+        .map_err(|e| {
+            format!(
+                "cannot bring {} over to {}: {e}",
+                legacy_dir.display(),
+                target_dir.display()
+            )
+        })
 }
 
 /// Records that the person goes on without the old profile. It stays where it
@@ -3805,6 +3865,7 @@ fn skip_profile_migration(legacy_dir: &Path, target_dir: &Path) -> Result<(), St
         from: legacy_dir.to_path_buf(),
         untouched: false,
         left: Vec::new(),
+        links: Vec::new(),
         told: true,
     }
     .write(target_dir)
@@ -3813,30 +3874,48 @@ fn skip_profile_migration(legacy_dir: &Path, target_dir: &Path) -> Result<(), St
 /// What stayed in the old folder, once: asked again, it is `None`.
 pub fn take_migration_notice(target_dir: &Path) -> Option<String> {
     let mut record = MigrationRecord::read(target_dir).ok().flatten()?;
-    if record.state != MigrationState::Done || record.told || record.left.is_empty() {
+    if record.state != MigrationState::Done
+        || record.told
+        || (record.left.is_empty() && record.links.is_empty())
+    {
         return None;
     }
     record.told = true;
     if let Err(error) = record.write(target_dir) {
         log::warn!(target: "setup", "the notice about the old profile will be repeated: {error}");
     }
-    let approvals = record
+    let mut said = vec![format!(
+        "Your old GitPulse folder was not changed:\n\n{}",
+        record.from.display()
+    )];
+    if !record.left.is_empty() {
+        said.push(format!(
+            "These were left there, and Waylode keeps what it has:\n\n{}",
+            record.left.join(", ")
+        ));
+    }
+    if record
         .left
         .iter()
-        .any(|name| APPROVALS.contains(&name.as_str()));
-    Some(format!(
-        "Waylode kept the settings and history it already has. These were left in the old GitPulse \
-         folder, which was not changed:\n\n{}\n\n{}{}\n\nTo use the old ones instead, quit Waylode, \
-         move {} to another folder, and open Waylode again.",
-        record.from.display(),
-        record.left.join(", "),
-        if approvals {
-            "\n\nYou'll be asked to approve your repositories again."
-        } else {
-            ""
-        },
-        target_dir.display()
-    ))
+        .any(|name| APPROVALS.iter().any(|a| Path::new(name).starts_with(a)))
+    {
+        said.push("You'll be asked to approve your repositories again.".into());
+    }
+    if !record.links.is_empty() {
+        said.push(format!(
+            "These were links to files kept elsewhere. Waylode has copies of its own now, so \
+             changes on one side no longer show on the other:\n\n{}",
+            record.links.join(", ")
+        ));
+    }
+    if !record.left.is_empty() {
+        said.push(format!(
+            "To use the old ones instead, quit Waylode, move {} to another folder, and open \
+             Waylode again.",
+            target_dir.display()
+        ));
+    }
+    Some(said.join("\n\n"))
 }
 
 /// Unbundled binaries (`cargo run`, `tauri dev`, tests) and other bundle
@@ -3872,9 +3951,11 @@ fn settle_profile(
     mut ask: impl FnMut(&MigrationProblem) -> MigrationAnswer,
 ) -> Result<(), String> {
     let [legacy, target, state] = dirs;
+    // The board first: stopped in between, the next start asks again, and the
+    // tasks do not come over against the answer.
     let skip = || {
-        skip_profile_migration(legacy, target)?;
-        decline_board()
+        decline_board()?;
+        skip_profile_migration(legacy, target)
     };
     if setting == Some("keep") && legacy.is_dir() && !MigrationRecord::settled(target)? {
         return skip();
@@ -8479,7 +8560,7 @@ mod model_setting_tests {
     }
 
     #[test]
-    fn profile_migration_copies_atomically_skips_symlinks_locks_sockets_and_keeps_legacy() {
+    fn profile_migration_copies_atomically_skips_locks_sockets_and_keeps_legacy() {
         let root = tempfile::tempdir().unwrap();
         let legacy = root.path().join("GitPulse");
         let target = root.path().join("Waylode");
@@ -8490,13 +8571,6 @@ mod model_setting_tests {
         fs::write(legacy.join("instance.sock"), "").unwrap();
         fs::create_dir_all(legacy.join("gitpulsed")).unwrap();
         fs::write(legacy.join("gitpulsed/gitpulsed.lock"), "456\n").unwrap();
-
-        #[cfg(unix)]
-        {
-            let secret = root.path().join("secret.txt");
-            fs::write(&secret, "secret").unwrap();
-            std::os::unix::fs::symlink(&secret, legacy.join("link")).unwrap();
-        }
 
         // Leftover .migrating directory is cleaned before copying.
         let staging = root.path().join("Waylode.migrating");
@@ -8517,8 +8591,6 @@ mod model_setting_tests {
         assert!(!target.join("instance.lock").exists());
         assert!(!target.join("instance.sock").exists());
         assert!(!target.join("gitpulsed/gitpulsed.lock").exists());
-        #[cfg(unix)]
-        assert!(!target.join("link").exists());
         // Legacy GitPulse/ remains intact for rollback.
         assert!(legacy.join("tools.json").exists());
 
