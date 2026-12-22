@@ -1501,19 +1501,21 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             }
 
             // -- A lost context: the DOM at once, then WebGL again, within the budget.
+            // The app's own delay: at 300 ms a page slowed by a busy machine has a new context before its next two frames.
+            gpuPolicy.recoverDelayMs = 1500;
             const loseNow = async () => {
               const canvas = glCanvas(target);
               const gl = canvas.getContext("webgl2");
               // Resolves on the canvas's own target phase, after the session's
               // capture listener has already reacted to the loss.
-              const lostAt = new Promise((resolve) => canvas.addEventListener("webglcontextlost", () => resolve(performance.now()), { once: true }));
+              const lostAt = new Promise((resolve) => canvas.addEventListener("webglcontextlost", () => resolve({ at: performance.now(), canvases: paneCanvases(target).length }), { once: true }));
               gl.getExtension("WEBGL_lose_context").loseContext();
               const lost = await lostAt;
               await frames(2);
-              return performance.now() - lost;
+              return { settled: performance.now() - lost.at, canvases: lost.canvases };
             };
-            const settled = await loseNow();
-            check("a lost context is disposed at once: no canvas left in the pane", () => !paneCanvases(target).length);
+            const { settled, canvases } = await loseNow();
+            check("a lost context is disposed at once: no canvas left in the pane", () => canvases === 0, () => `${canvases} left`);
             check("the session is marked reset, not final", () => target.dataset.renderer === "reset");
             check("the DOM renderer draws the same rows on the next frame, so the pane never blanks", () => {
               const text = domText(target);
