@@ -22,6 +22,11 @@
 //! - a `yarn.lock` is the base plus the entries only one side added;
 //! - for functions, neither side calls or changes a function the other changed or
 //!   added, and the code after the last function stays last;
+//! - for names, everything a side wrote or imported refers in the merged file to
+//!   what it referred to in that side's version: the same import, the same function
+//!   with the same text, or no import at all. No name is imported twice that each
+//!   side imported once. How the file reads is worked out here, from its text and a
+//!   table of what each import brings in;
 //! - where both resolvers answer, the contents are equal.
 mod codeintel;
 mod devmap;
@@ -35,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 type Function = (String, usize, usize);
 
 /// Asks both resolvers about one file whose base has `functions`, given as name,
-/// first line and last line.
+/// first line and last line. A name can follow its kind, as in `Class Job`.
 fn resolve(
     path: &str,
     functions: &[Function],
@@ -51,8 +56,11 @@ fn resolve(
     let symbols = functions
         .iter()
         .map(|(name, first, last)| devmap_store::StoredSymbol {
-            name: name.clone(),
-            kind: "Function".into(),
+            name: name.rsplit(' ').next().unwrap_or(name).into(),
+            kind: name
+                .split_once(' ')
+                .map_or("Function", |(kind, _)| kind)
+                .into(),
             span_start: starts[*first],
             span_end: starts[*last] + sides[0][starts[*last]..].lines().next().unwrap_or("").len(),
             content_hash: devmap_extract::source_identity(sides[0]),
@@ -1258,6 +1266,487 @@ fn gen_funs(r: &mut Rng, py: bool) -> FunCase {
     }
 }
 
+// ---- what names refer to ----
+/// One import line, the names it brings in with where each comes from, and the
+/// name its own path starts with. `*` stands for names the line does not say.
+type Import = (
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    Option<&'static str>,
+);
+
+/// A language of the `names` kinds. The imports are written out by hand, so
+/// that nothing here depends on how the resolver reads one.
+struct NameLang {
+    path: &'static str,
+    imports: &'static [Import],
+    /// Whether functions here nest, and methods sit in a class.
+    nests: bool,
+    class: bool,
+}
+
+const PY_NAMES: NameLang = NameLang {
+    path: "a.py",
+    nests: true,
+    class: true,
+    imports: &[
+        ("import os", &[("os", "os")], None),
+        ("import json", &[("json", "json")], None),
+        ("import json.tool", &[("json", "json")], None),
+        ("from ujson import x as json", &[("json", "ujson.x")], None),
+        ("from json import dumps", &[("dumps", "json.dumps")], None),
+        (
+            "from marshal import dumps",
+            &[("dumps", "marshal.dumps")],
+            None,
+        ),
+        ("import marshal as dumps", &[("dumps", "marshal")], None),
+        ("from gzip import open", &[("open", "gzip.open")], None),
+        (
+            "from io import open, StringIO",
+            &[("open", "io.open"), ("StringIO", "io.StringIO")],
+            None,
+        ),
+        ("from gzip import *", &[("*", "gzip")], None),
+        ("from .fast import loads", &[("loads", "fast.loads")], None),
+        ("import re", &[("re", "re")], None),
+    ],
+};
+const TS_NAMES: NameLang = NameLang {
+    path: "a.ts",
+    nests: true,
+    class: true,
+    imports: &[
+        ("import os from 'os';", &[("os", "os")], None),
+        (
+            "import { parse } from 'json5';",
+            &[("parse", "json5.parse")],
+            None,
+        ),
+        (
+            "import parse from './parse';",
+            &[("parse", "./parse")],
+            None,
+        ),
+        (
+            "import * as parse from 'acorn';",
+            &[("parse", "acorn.*")],
+            None,
+        ),
+        (
+            "import { request as fetch } from 'undici';",
+            &[("fetch", "undici.request")],
+            None,
+        ),
+        (
+            "import fetch, { Headers } from 'node-fetch';",
+            &[("fetch", "node-fetch"), ("Headers", "node-fetch.Headers")],
+            None,
+        ),
+        (
+            "import type { Headers } from './types';",
+            &[("Headers", "./types.Headers")],
+            None,
+        ),
+        ("import json from './json';", &[("json", "./json")], None),
+        (
+            "import { type json } from 'body-parser';",
+            &[("json", "body-parser.json")],
+            None,
+        ),
+        (
+            "import { a, b as c } from 'x';",
+            &[("a", "x.a"), ("c", "x.b")],
+            None,
+        ),
+    ],
+};
+const RS_NAMES: NameLang = NameLang {
+    path: "a.rs",
+    nests: true,
+    class: false,
+    imports: &[
+        ("use std::fs;", &[("fs", "std::fs")], Some("std")),
+        (
+            "use serde_json::json;",
+            &[("json", "serde_json::json")],
+            Some("serde_json"),
+        ),
+        ("use crate::json;", &[("json", "crate::json")], None),
+        (
+            "use json::parse;",
+            &[("parse", "json::parse")],
+            Some("json"),
+        ),
+        (
+            "use a::{x as drop, parse};",
+            &[("drop", "a::x"), ("parse", "a::parse")],
+            Some("a"),
+        ),
+        ("use b::drop;", &[("drop", "b::drop")], Some("b")),
+        ("use a::*;", &[("*", "a")], Some("a")),
+        (
+            "use a::{b, c::*};",
+            &[("b", "a::b"), ("*", "a::c")],
+            Some("a"),
+        ),
+        (
+            "use c::json::{self, load};",
+            &[("json", "c::json"), ("load", "c::json::load")],
+            Some("c"),
+        ),
+        (
+            "use std::io::{Read, Write as W};",
+            &[("Read", "std::io::Read"), ("W", "std::io::Write")],
+            Some("std"),
+        ),
+    ],
+};
+const GO_NAMES: NameLang = NameLang {
+    path: "a.go",
+    nests: false,
+    class: false,
+    imports: &[
+        ("\"os\"", &[("os", "os")], None),
+        ("\"os/exec\"", &[("exec", "os/exec")], None),
+        ("\"crypto/rand\"", &[("rand", "crypto/rand")], None),
+        ("\"math/rand\"", &[("rand", "math/rand")], None),
+        ("\"math/rand/v2\"", &[("rand", "math/rand/v2")], None),
+        ("copy \"x/fast\"", &[("copy", "x/fast")], None),
+        ("\"x/go-copy\"", &[("copy", "x/go-copy")], None),
+        (". \"x/dot\"", &[("*", "x/dot")], None),
+        ("\"encoding/json\"", &[("json", "encoding/json")], None),
+        ("json \"x/json\"", &[("json", "x/json")], None),
+    ],
+};
+
+/// A function, with one declared inside it, or a class with its methods.
+#[derive(Clone)]
+struct Unit {
+    name: &'static str,
+    body: Vec<String>,
+    inner: Vec<(&'static str, Vec<String>)>,
+    class: bool,
+}
+
+/// The file, and where DevMap would find its symbols.
+fn unit_text(
+    l: &NameLang,
+    imports: &[String],
+    units: &[Unit],
+    block: bool,
+) -> (String, Vec<Function>) {
+    let mut lines: Vec<String> = vec![];
+    let py = l.path.ends_with("py");
+    let go = l.path.ends_with("go");
+    if go {
+        lines.extend(["package a".into(), String::new()]);
+    }
+    if block {
+        lines.push("import (".into());
+    }
+    lines.extend(imports.iter().map(|import| match (go, block) {
+        (true, true) => format!("\t{import}"),
+        (true, false) => format!("import {import}"),
+        _ => import.clone(),
+    }));
+    if block {
+        lines.push(")".into());
+    }
+    let open = |name: &str, class: bool, method: bool| match l.path {
+        "a.py" if class => format!("class {name}:"),
+        "a.py" => format!("def {name}(p):"),
+        "a.ts" if class => format!("export class {name} {{"),
+        "a.ts" if method => format!("{name}(p) {{"),
+        "a.ts" => format!("function {name}(p) {{"),
+        "a.rs" => format!("fn {name}(p: u8) -> u8 {{"),
+        _ => format!("func {name}(p int) int {{"),
+    };
+    let mut symbols = vec![];
+    for unit in units {
+        lines.push(String::new());
+        let first = lines.len();
+        lines.push(open(unit.name, unit.class, false));
+        let at = symbols.len();
+        for (name, body) in &unit.inner {
+            let first = lines.len();
+            lines.push(format!("    {}", open(name, false, unit.class)));
+            lines.extend(body.iter().map(|line| format!("        {line}")));
+            lines.extend((!py).then(|| "    }".into()));
+            symbols.push((name.to_string(), first, lines.len() - 1));
+        }
+        lines.extend(unit.body.iter().map(|line| format!("    {line}")));
+        lines.extend((!py).then(|| "}".into()));
+        let kind = if unit.class { "Class " } else { "" };
+        symbols.insert(at, (format!("{kind}{}", unit.name), first, lines.len() - 1));
+    }
+    (lines.join("\n") + "\n", symbols)
+}
+
+/// Two sides of a file that import and use names without seeing each other.
+fn gen_names(r: &mut Rng, l: &NameLang) -> ([String; 3], Vec<Function>) {
+    let mut words: Vec<&str> = l
+        .imports
+        .iter()
+        .flat_map(|i| i.1)
+        .map(|(name, _)| *name)
+        .collect();
+    words.retain(|name| *name != "*");
+    let units = ["outer", "helper", "free", "last"];
+    let line = |r: &mut Rng, uses: usize| {
+        let name = match r.n(100) {
+            n if n >= uses => return format!("v{} = {}", r.n(9), r.n(99)),
+            n if n % 3 == 0 && l.class => "Job",
+            n if n % 3 == 1 => r.pick(&units),
+            _ => r.pick(&words),
+        };
+        format!("{name}({})", r.n(9))
+    };
+    let body = |r: &mut Rng, n: usize| (0..1 + r.n(n)).map(|_| line(r, 15)).collect::<Vec<_>>();
+    let mut base: Vec<Unit> = units
+        .iter()
+        .map(|name| Unit {
+            name,
+            body: body(r, 3),
+            inner: if l.nests && (*name == "outer" || r.p(20)) {
+                ["inner", "deep"].map(|name| (name, body(r, 2))).to_vec()
+            } else {
+                vec![]
+            },
+            class: false,
+        })
+        .collect();
+    if l.class {
+        let inner = ["run", "stop"].map(|name| (name, body(r, 2))).to_vec();
+        base.insert(
+            r.n(4),
+            Unit {
+                name: "Job",
+                body: vec![],
+                inner,
+                class: true,
+            },
+        );
+    }
+    let mut imports = vec![l.imports[0].0.to_string()];
+    if r.p(40) {
+        imports.push(l.imports[1 + r.n(l.imports.len() - 1)].0.into());
+    }
+    let block = l.path.ends_with("go") && r.p(60);
+    let side = |r: &mut Rng| {
+        let (mut imports, mut units) = (imports.clone(), base.clone());
+        for _ in 0..1 + r.n(3) {
+            let mut change = |r: &mut Rng, new: String| {
+                let at = r.n(units.len());
+                let unit = &mut units[at];
+                let part = r.n(unit.inner.len() + !unit.class as usize);
+                let body = match unit.inner.get_mut(part) {
+                    Some((_, body)) => body,
+                    None => &mut unit.body,
+                };
+                let at = r.n(body.len() + 1);
+                if at < body.len() {
+                    body[at] = new;
+                } else {
+                    body.push(new);
+                }
+            };
+            match r.n(10) {
+                0..=4 => {
+                    let (text, binds, _) = l.imports[r.n(l.imports.len())];
+                    if !imports.iter().any(|import| import == text) {
+                        let at = if r.p(80) {
+                            imports.len()
+                        } else {
+                            r.n(imports.len() + 1)
+                        };
+                        imports.insert(at, text.into());
+                        if r.p(60) {
+                            let name = binds[r.n(binds.len())].0.replace('*', "open");
+                            let new = format!("{name}({})", r.n(9));
+                            change(r, new);
+                        }
+                    }
+                }
+                5..=7 => {
+                    let new = line(r, 50);
+                    change(r, new);
+                }
+                8 => {
+                    let name = *r.pick(&[&"open", &"parse", &"dumps", &"rand", &"fresh"]);
+                    if !units.iter().any(|unit| unit.name == name) {
+                        let body = (0..1 + r.n(2)).map(|_| line(r, 30)).collect();
+                        units.push(Unit {
+                            name,
+                            body,
+                            inner: vec![],
+                            class: false,
+                        });
+                    }
+                }
+                _ => {
+                    if imports.len() > 1 {
+                        imports.remove(1);
+                    }
+                }
+            }
+        }
+        unit_text(l, &imports, &units, block).0
+    };
+    let sides = [side(r), side(r)];
+    let (base, symbols) = unit_text(l, &imports, &base, block);
+    let [ours, theirs] = sides;
+    ([base, ours, theirs], symbols)
+}
+
+/// What a file's names stand for, read from its text.
+struct Meaning<'a> {
+    /// Every import, in order.
+    imports: Vec<&'a Import>,
+    /// Functions, methods as `Class.method`, and classes, with their text.
+    units: BTreeMap<String, String>,
+}
+
+impl<'a> Meaning<'a> {
+    fn read(l: &'a NameLang, text: &str) -> Self {
+        let mut meaning = Meaning {
+            imports: vec![],
+            units: BTreeMap::new(),
+        };
+        let (mut unit, mut method) = (String::new(), String::new());
+        for line in text.lines() {
+            let same = |i: &&Import| {
+                line.trim() == i.0 || line == format!("import {}", i.0) && l.path.ends_with("go")
+            };
+            if let Some(import) = l.imports.iter().find(same) {
+                meaning.imports.push(import);
+                continue;
+            }
+            let declared = || -> String {
+                let head = line.split(['(', ':', '{']).next().unwrap_or("").trim();
+                head.rsplit(' ').next().unwrap_or("").to_string()
+            };
+            let indent = line.len() - line.trim_start().len();
+            let opens = line.ends_with(['{', ':']);
+            if indent == 0 && opens {
+                unit = declared();
+                method.clear();
+            } else if indent == 0 && line != "}" {
+                unit.clear();
+            } else if indent == 4 && opens && unit == "Job" {
+                method = format!("Job.{}", declared());
+            }
+            for name in [&unit, &method] {
+                if !name.is_empty() {
+                    let text = meaning.units.entry(name.clone()).or_default();
+                    text.push_str(line);
+                    text.push('\n');
+                }
+            }
+        }
+        meaning
+    }
+
+    /// Where `name` comes from: a function by its text and what that imports, or
+    /// the last import of it, or else whatever the unnamed imports hold.
+    fn of(&self, name: &str) -> String {
+        match self.units.get(name) {
+            Some(text) => {
+                let imported = used(text).into_iter().filter(|word| *word != name);
+                let imported = imported.map(|word| self.imported(word)).collect::<Vec<_>>();
+                format!("{text}{imported:?}")
+            }
+            None => self.imported(name),
+        }
+    }
+
+    fn imported(&self, name: &str) -> String {
+        let from = |wanted: &str| -> Vec<&str> {
+            let binds = self.imports.iter().flat_map(|import| import.1);
+            binds
+                .filter(|(name, _)| *name == wanted)
+                .map(|(_, from)| *from)
+                .collect()
+        };
+        match from(name).last() {
+            Some(from) => from.to_string(),
+            None => format!("not named, {:?}", from("*").iter().collect::<BTreeSet<_>>()),
+        }
+    }
+}
+
+/// The names called in `text`.
+fn used(text: &str) -> BTreeSet<&str> {
+    text.lines()
+        .filter(|line| !line.ends_with(['{', ':']))
+        .filter_map(|line| line.trim().split_once('('))
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Whether everything a side wrote still means in the merged file what it meant
+/// in that side's version.
+fn meaning_changed(l: &NameLang, [base, ours, theirs, merged]: [&str; 4]) -> Option<String> {
+    let [base, ours, theirs, merged] = [base, ours, theirs, merged].map(|t| Meaning::read(l, t));
+    for (who, side) in [("ours", &ours), ("theirs", &theirs)] {
+        for (unit, text) in &side.units {
+            // A class is its methods; each is looked at by itself.
+            if unit == "Job" || base.units.get(unit) == Some(text) {
+                continue;
+            }
+            for name in used(text) {
+                if side.of(name) != merged.of(name) {
+                    return Some(format!(
+                        "a name {who} uses means something else, named {name}"
+                    ));
+                }
+            }
+        }
+        // What the file offers to others, and what its imports start from.
+        for import in &side.imports {
+            if base.imports.iter().any(|known| known.0 == import.0) {
+                continue;
+            }
+            let binds = import
+                .1
+                .iter()
+                .map(|(name, _)| *name)
+                .filter(|name| *name != "*");
+            for name in binds.chain(import.2) {
+                if side.imported(name) != merged.imported(name) {
+                    return Some(format!(
+                        "a name {who} imports comes from elsewhere, named {name}"
+                    ));
+                }
+            }
+        }
+    }
+    let twice = |file: &Meaning| -> BTreeSet<&str> {
+        let mut seen = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for (name, _) in file
+            .imports
+            .iter()
+            .flat_map(|i| i.1.iter().map(move |b| (b.0, i)))
+        {
+            let lines = file
+                .imports
+                .iter()
+                .filter(|i| i.1.iter().any(|b| b.0 == name && name != "*"));
+            seen.entry(name).or_default().extend(lines.map(|i| i.0));
+        }
+        seen.into_iter()
+            .filter(|(_, lines)| lines.len() > 1)
+            .map(|(name, _)| name)
+            .collect()
+    };
+    let known: BTreeSet<&str> = twice(&ours).union(&twice(&theirs)).copied().collect();
+    let new = twice(&merged)
+        .difference(&known)
+        .next()
+        .map(|name| name.to_string());
+    new.map(|name| format!("a name each side imports once is imported twice, named {name}"))
+}
+
 /// One key or table: where it is, its value, the comments that belong to it.
 #[derive(Clone, PartialEq, Debug)]
 struct Keyed {
@@ -1795,6 +2284,67 @@ fn reviewer_examples() -> usize {
         };
         println!("  {name}: {verdict}");
     }
+    // Each of these compiles and runs, with a name that means something else.
+    let read = |import: &str, a: &str, b: &str| {
+        format!("import os\n{import}\ndef read_a(p):\n    return {a}\n\ndef read_b(p):\n    return {b}\n")
+    };
+    let exports = |line: &str| format!("from .core import run\n{line}\n__all__ = []\n");
+    let nested = |inner: &str, free: &str| {
+        format!("def outer(p):\n    def inner(q):\n        return {inner}\n    return inner(p)\n\ndef free(p):\n    return {free}\n")
+    };
+    let reads = [("read_a".to_string(), 2, 3), ("read_b".to_string(), 5, 6)];
+    let nests = [
+        ("outer".to_string(), 0, 3),
+        ("inner".to_string(), 1, 2),
+        ("free".to_string(), 5, 6),
+    ];
+    for (name, path, functions, [b, o, t]) in [
+        (
+            "two imports of `dumps`, each used by its side",
+            "app.py",
+            &reads[..],
+            [
+                read("", "1", "2"),
+                read("from marshal import dumps\n", "dumps(p)", "2"),
+                read("from json import dumps\n", "1", "dumps(p)"),
+            ],
+        ),
+        (
+            "an import of `open` against a new call of the builtin",
+            "app.py",
+            &reads,
+            [
+                read("", "1", "2"),
+                read("from gzip import open\n", "open(p)", "2"),
+                read("", "1", "open(p)"),
+            ],
+        ),
+        (
+            "two re-exports of `dumps`",
+            "pkg/__init__.py",
+            &[],
+            [
+                exports(""),
+                exports("from .fast import dumps\n"),
+                exports("from .slow import dumps\n"),
+            ],
+        ),
+        (
+            "a changed nested function against a new call of the outer one",
+            "app.py",
+            &nests,
+            [nested("1", "2"), nested("10", "2"), nested("1", "outer(p)")],
+        ),
+    ] {
+        let refused = resolve(path, functions, [&b, &o, &t]).1.is_none();
+        wrong += !refused as usize;
+        let verdict = if refused {
+            "refused"
+        } else {
+            "RESOLVED WRONGLY"
+        };
+        println!("  {name}: {verdict}");
+    }
     println!();
     wrong
 }
@@ -1843,6 +2393,10 @@ fn main() {
         ("toml (real)*", "Cargo.toml", None),
         ("functions .py*", "a.py", None),
         ("functions .ts*", "a.ts", None),
+        ("names .py*", "a.py", None),
+        ("names .ts*", "a.ts", None),
+        ("names .rs*", "a.rs", None),
+        ("names .go*", "a.go", None),
     ];
     let mut broken = reviewer_examples();
     println!(
@@ -1919,6 +2473,30 @@ fn main() {
                     }
                 }
                 tl.shape(shape, resolved, tl.bad > bad_before);
+                continue;
+            }
+            if name.starts_with("names") {
+                let langs = [&PY_NAMES, &TS_NAMES, &RS_NAMES, &GO_NAMES];
+                let l = langs.into_iter().find(|l| l.path == path).unwrap();
+                let ([b, o, t], symbols) = gen_names(&mut r, l);
+                if o == b || t == b || o == t {
+                    continue;
+                }
+                tl.n += 1;
+                let (_, new) = resolve(path, &symbols, [&b, &o, &t]);
+                let Some((m, tier)) = new else { continue };
+                tl.new += 1;
+                tl.functions += (tier == ResolutionTier::Tier2DevMapSymbolDisjoint) as usize;
+                let sides = [b.as_str(), &o, &t, &m];
+                let why = lines_ok(sides, Some(by_function)).err();
+                if let Some(w) = why.or_else(|| meaning_changed(l, sides)) {
+                    tl.fail(&w);
+                    if tl.ex.len() < 3 {
+                        tl.ex.push(format!(
+                            "== {name}: {w}\n-- base\n{b}-- ours\n{o}-- theirs\n{t}-- merged\n{m}"
+                        ));
+                    }
+                }
                 continue;
             }
             let mut docs: Option<[Doc; 3]> = None;
@@ -2172,6 +2750,12 @@ fn narrow_reason(
                 .collect::<Vec<_>>()
         };
         let (no, nt) = (new(&o), new(&t));
+        let unnamed = |l: &String| l.contains("import *") || l.contains("::*");
+        if no.iter().filter(|l| !nt.contains(l)).any(unnamed)
+            || nt.iter().filter(|l| !no.contains(l)).any(unnamed)
+        {
+            return "a new import that does not say its names";
+        }
         let after = |s: &[String], l: &String| {
             let i = s.iter().position(|x| x == l).unwrap();
             s[..i]
