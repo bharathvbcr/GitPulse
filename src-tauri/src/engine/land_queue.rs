@@ -825,6 +825,10 @@ impl BranchImpact {
 pub(crate) type DevMapImpactScorer =
     Arc<dyn Fn(&Path, &str, &str) -> Option<BranchImpact> + Send + Sync>;
 
+/// Tests selected for a list of changed files, in place of the code map.
+#[cfg(test)]
+type TestSelector = fn(&[String]) -> Vec<String>;
+
 /// Evaluates a completed [`CiLocalReport`] against `policy`.
 ///
 /// - `"passed"` -> `Ok(ScratchVerifyOutcome::FullSuitePassed)` under all policies.
@@ -1212,9 +1216,8 @@ pub struct LandQueueRegistry {
     shed_override: Option<Arc<dyn Fn() -> crate::sysload::Shed + Send + Sync>>,
     #[cfg(test)]
     devmap_scorer: Option<DevMapImpactScorer>,
-    /// Tests selected for a list of changed files, in place of the code map.
     #[cfg(test)]
-    test_selector: Option<fn(&[String]) -> Vec<String>>,
+    test_selector: Option<TestSelector>,
     /// When `true` (only on [`LandQueueRegistry::global`]), speculative settings
     /// read live host `tool_config::land_queue()` without process restart.
     use_runtime_config: bool,
@@ -1424,7 +1427,7 @@ impl LandQueueRegistry {
     }
 
     #[cfg(test)]
-    fn with_test_selector(mut self, selector: fn(&[String]) -> Vec<String>) -> Self {
+    fn with_test_selector(mut self, selector: TestSelector) -> Self {
         self.test_selector = Some(selector);
         self
     }
