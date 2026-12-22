@@ -50,6 +50,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     settings: [
       "terminal-screen-reader",
       "terminal-gpu",
+      "terminal-rust-engine",
       "terminal-option-as-meta",
       "terminal-smooth-wheel",
       "terminal-copy-on-select",

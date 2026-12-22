@@ -422,6 +422,13 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   terminalGpu: boolean;
   /**
+   * Run new terminals on the Rust engine (`terminal/rust/`): parsing, history
+   * and drawing on their own thread. Off by default while xterm is the engine
+   * with the longer record. A session keeps the engine it opened with, and one
+   * whose engine fails goes on in xterm.
+   */
+  terminalRustEngine: boolean;
+  /**
    * Automatically copies non-whitespace terminal text selections to the
    * clipboard on mouse/keyboard selection completion. On by default.
    */
@@ -742,6 +749,7 @@ const DEFAULTS: InterfacePrefs = {
   terminalOptionAsMeta: true,
   terminalSmoothWheel: true,
   terminalGpu: true,
+  terminalRustEngine: false,
   terminalCopyOnSelect: true,
   terminalAgentComposer: false,
   terminalLauncher: "shell",
@@ -1019,6 +1027,7 @@ function readPrefs(): InterfacePrefs {
       terminalOptionAsMeta: bool(parsed.terminalOptionAsMeta, DEFAULTS.terminalOptionAsMeta),
       terminalSmoothWheel: bool(parsed.terminalSmoothWheel, DEFAULTS.terminalSmoothWheel),
       terminalGpu: bool(parsed.terminalGpu, DEFAULTS.terminalGpu),
+      terminalRustEngine: bool(parsed.terminalRustEngine, DEFAULTS.terminalRustEngine),
       terminalCopyOnSelect: bool(parsed.terminalCopyOnSelect, DEFAULTS.terminalCopyOnSelect),
       terminalAgentComposer: bool(parsed.terminalAgentComposer, DEFAULTS.terminalAgentComposer),
       terminalLauncher: SESSION_TYPES.find((launcher) => launcher.kind === parsed.terminalLauncher)?.kind ?? "shell",
@@ -1412,6 +1421,7 @@ function createInterfaceStore() {
     setTerminalOptionAsMeta: (on: boolean) => patch({ terminalOptionAsMeta: on }),
     setTerminalSmoothWheel: (on: boolean) => patch({ terminalSmoothWheel: on }),
     setTerminalGpu: (on: boolean) => patch({ terminalGpu: on }),
+    setTerminalRustEngine: (on: boolean) => patch({ terminalRustEngine: on }),
     setTerminalCopyOnSelect: (on: boolean) => patch({ terminalCopyOnSelect: on }),
     setTerminalAgentComposer: (on: boolean) => patch({ terminalAgentComposer: on }),
     setTerminalLauncher: (launcher: SessionKind) => patch({ terminalLauncher: SESSION_TYPES.find((l) => l.kind === launcher)?.kind ?? "shell" }),

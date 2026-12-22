@@ -1,0 +1,22 @@
+[package]
+name = "waylode-term-vt"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Terminal state engine: parser, screen, packed history, selection and search. Storage derived from Tern"
+license = "MIT"
+publish = false
+workspace = "../waylode-term-wasm"
+
+[lib]
+name = "waylode_term_vt"
+path = "src/lib.rs"
+
+[dependencies]
+# The grid trait only: without its default feature this crate has no dependencies.
+waylode-term-core = { path = "../waylode-term-core", default-features = false }
+
+# A module for the browser benchmark, scripts/term-engine-bench.mjs.
+[[example]]
+name = "bench_wasm"
+crate-type = ["cdylib"]

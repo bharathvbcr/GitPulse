@@ -121,26 +121,26 @@ describe("TerminalSession PTY contracts", () => {
   });
 
   it("switches xterm to the Unicode 11 width table where it builds the terminal, before anything is written", () => {
-    const ensureBody = source.slice(source.indexOf("function ensureTerm"), source.indexOf("function refitIfResized"));
+    const buildBody = source.slice(source.indexOf("function buildXterm"), source.indexOf("function ensureTerm"));
     expect(source.match(/new Unicode11Addon\(\)/g)?.length).toBe(1);
     expect(source.match(/unicode\.activeVersion = "11"/g)?.length).toBe(1);
-    const load = ensureBody.indexOf("created.loadAddon(new Unicode11Addon());");
-    const activate = ensureBody.indexOf('created.unicode.activeVersion = "11";');
+    const load = buildBody.indexOf("created.loadAddon(new Unicode11Addon());");
+    const activate = buildBody.indexOf('created.unicode.activeVersion = "11";');
     expect(load).toBeGreaterThan(-1);
     expect(activate).toBeGreaterThan(load);
     // Nothing is written, resized or opened before the table is active.
-    const firstUse = ensureBody.search(/created\.(write|input|open|resize)\(/);
+    const firstUse = buildBody.search(/created\.(write|input|open|resize)\(/);
     expect(firstUse === -1 || firstUse > activate).toBe(true);
   });
 
   it("builds its xterm options from the shared owners, not literals", () => {
-    const ensureBody = source.slice(
+    const buildBody = source.slice(
+      source.indexOf("function buildXterm"),
       source.indexOf("function ensureTerm"),
-      source.indexOf("function refitIfResized"),
     );
-    expect(ensureBody).toContain("scrollback: sessionScrollback()");
-    expect(ensureBody).toContain("...macOptionOptions(get(hostPlatform).os, get(interfaceStore).terminalOptionAsMeta)");
-    expect(ensureBody).not.toMatch(/scrollback:\s*\d/);
+    expect(buildBody).toContain("scrollback: sessionScrollback()");
+    expect(buildBody).toContain("...macOptionOptions(get(hostPlatform).os, get(interfaceStore).terminalOptionAsMeta)");
+    expect(buildBody).not.toMatch(/scrollback:\s*\d/);
   });
 
   it("releases scrollback only for an ended session that is off screen", () => {

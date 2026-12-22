@@ -1,0 +1,313 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use waylode_term_core::grid::TermGrid;
+use waylode_term_vt::Mods;
+
+use crate::pane::{Notice, Options, Pane, Pointer, ScrollTo};
+
+const CELL_W: f64 = 10.0;
+const CELL_H: f64 = 20.0;
+const ROWS: usize = 10;
+const NONE: Mods = Mods(0);
+const SHIFT: Mods = Mods(Mods::SHIFT);
+
+/// 20x10 cells of 10x20 px, focused, with the notices of opening it taken.
+fn pane() -> Pane {
+    let mut pane = Pane::new(20, ROWS, 1000);
+    assert!(pane.set_metrics(CELL_W as u32, CELL_H as u32, 512));
+    pane.set_options(
+        Options {
+            meta_is_alt: false,
+            smooth: false,
+            mac: true,
+        },
+        1000,
+    );
+    pane.set_focus(true, 0.0);
+    pane.take_notices();
+    pane
+}
+
+fn filled(lines: usize) -> Pane {
+    let mut pane = pane();
+    for line in 0..lines {
+        pane.feed(format!("line {line}\r\n").as_bytes(), 0.0);
+    }
+    pane.take_notices();
+    pane
+}
+
+/// What was sent to the program since the last call.
+fn sent(pane: &mut Pane) -> Vec<u8> {
+    pane.take_notices()
+        .into_iter()
+        .fold(Vec::new(), |mut all, notice| {
+            if let Notice::Data(bytes) | Notice::Binary(bytes) = notice {
+                all.extend(bytes);
+            }
+            all
+        })
+}
+
+fn selected(pane: &mut Pane) -> Option<String> {
+    pane.take_notices()
+        .into_iter()
+        .rev()
+        .find_map(|notice| match notice {
+            Notice::Selection { text, .. } => Some(text),
+            _ => None,
+        })
+}
+
+fn rows_up(pane: &Pane) -> usize {
+    pane.view.position().rows
+}
+
+fn drag(pane: &mut Pane, from: (f64, f64), to: (f64, f64), clicks: u32) {
+    pane.pointer(Pointer::Down, 0, (from.0, from.1), NONE, clicks, 0.0);
+    pane.pointer(Pointer::Move, 0, (to.0, to.1), NONE, 0, 0.0);
+    pane.pointer(Pointer::Up, 0, (to.0, to.1), NONE, clicks, 0.0);
+}
+
+#[test]
+fn a_key_returns_to_the_prompt_and_drops_the_selection() {
+    let mut pane = filled(50);
+    pane.select_all();
+    pane.scroll(ScrollTo::By(-12), 1.0);
+    assert_eq!(rows_up(&pane), 12);
+    pane.take_notices();
+    assert!(pane.key("Enter", "Enter", NONE, 2.0));
+    assert_eq!(rows_up(&pane), 0);
+    assert!(!pane.term.has_selection());
+    let notices = pane.take_notices();
+    assert!(notices.contains(&Notice::Selection {
+        text: String::new(),
+        range: None
+    }));
+    assert!(notices.contains(&Notice::Data(b"\r".to_vec())));
+}
+
+#[test]
+fn a_key_the_terminal_does_not_take_changes_nothing() {
+    let mut pane = filled(50);
+    pane.scroll(ScrollTo::By(-5), 1.0);
+    pane.take_notices();
+    assert!(!pane.key("Shift", "ShiftLeft", SHIFT, 2.0));
+    assert_eq!(rows_up(&pane), 5);
+    assert_eq!(pane.take_notices(), []);
+}
+
+#[test]
+fn a_trackpad_moves_by_the_exact_pixels_and_rests_on_a_whole_one() {
+    let mut pane = filled(50);
+    pane.wheel((-30.5, -30.5), false, (5.0, 5.0), NONE, 1.0);
+    assert_eq!(pane.view.position().px(CELL_H), 30.5);
+    assert_eq!(pane.state().0[10], (10.5_f64 - CELL_H).round() as i32);
+    pane.draw(200.0);
+    assert_eq!(pane.view.position().px(CELL_H).fract(), 0.0);
+}
+
+#[test]
+fn a_wheel_over_the_alternate_screen_is_arrows_one_for_each_event_past_a_row() {
+    let mut pane = pane();
+    pane.feed(b"\x1b[?1049h", 0.0);
+    pane.take_notices();
+    pane.wheel((-CELL_H / 2.0, -CELL_H / 2.0), false, (5.0, 5.0), NONE, 1.0);
+    assert_eq!(sent(&mut pane), b"");
+    pane.wheel((-CELL_H / 2.0, -CELL_H / 2.0), false, (5.0, 5.0), NONE, 2.0);
+    assert_eq!(sent(&mut pane), b"\x1b[A");
+    pane.wheel((CELL_H * 5.0, CELL_H * 5.0), true, (5.0, 5.0), NONE, 3.0);
+    assert_eq!(sent(&mut pane), b"\x1b[B");
+}
+
+#[test]
+fn a_wheel_is_reported_to_a_program_that_tracks_the_mouse_unless_shift_is_held() {
+    let mut pane = filled(50);
+    pane.feed(b"\x1b[?1000h\x1b[?1006h", 0.0);
+    pane.take_notices();
+    pane.wheel((-CELL_H, -CELL_H), true, (15.0, 25.0), NONE, 1.0);
+    assert_eq!(sent(&mut pane), b"\x1b[<64;2;2M");
+    assert_eq!(rows_up(&pane), 0);
+    pane.wheel(
+        (-CELL_H * 3.0, -CELL_H * 3.0),
+        true,
+        (15.0, 25.0),
+        SHIFT,
+        2.0,
+    );
+    assert_eq!(sent(&mut pane), b"");
+    assert_eq!(rows_up(&pane), 3);
+}
+
+#[test]
+fn a_click_is_reported_down_and_up_to_a_program_that_tracks_the_mouse() {
+    let mut pane = pane();
+    pane.feed(b"\x1b[?1000h\x1b[?1006h", 0.0);
+    pane.take_notices();
+    drag(&mut pane, (0.0, 0.0), (45.0, 60.0), 1);
+    assert_eq!(sent(&mut pane), b"\x1b[<0;1;1M\x1b[<0;5;4m");
+    assert!(!pane.term.has_selection());
+}
+
+#[test]
+fn a_drag_selects_and_says_so_once_it_ends() {
+    let mut pane = pane();
+    pane.feed(b"hello world", 0.0);
+    pane.take_notices();
+    drag(&mut pane, (1.0, 5.0), (49.0, 5.0), 1);
+    assert_eq!(selected(&mut pane).as_deref(), Some("hello"));
+    pane.pointer(Pointer::Down, 0, (75.0, 5.0), NONE, 2, 0.0);
+    pane.pointer(Pointer::Up, 0, (75.0, 5.0), NONE, 2, 0.0);
+    assert_eq!(selected(&mut pane).as_deref(), Some("world"));
+}
+
+#[test]
+fn a_drag_held_past_the_top_scrolls_and_selects_until_it_is_released() {
+    let mut pane = filled(100);
+    pane.draw(0.0);
+    pane.pointer(Pointer::Down, 0, (5.0, 100.0), NONE, 1, 0.0);
+    pane.pointer(Pointer::Move, 0, (5.0, -40.0), NONE, 0, 0.0);
+    assert_eq!(
+        pane.wake(0.0),
+        Some(0.0),
+        "it must keep drawing with no event arriving"
+    );
+    pane.draw(16.0);
+    let first = pane.view.position().px(CELL_H);
+    pane.draw(32.0);
+    assert!(first > 0.0 && pane.view.position().px(CELL_H) > first);
+    pane.pointer(Pointer::Up, 0, (5.0, -40.0), NONE, 1, 33.0);
+    let end = pane.view.position().px(CELL_H).ceil();
+    pane.draw(1000.0);
+    assert_eq!(pane.view.position().px(CELL_H), end);
+    assert!(selected(&mut pane).is_some_and(|text| text.lines().count() > 5));
+}
+
+#[test]
+fn the_scrollbar_shows_on_a_scroll_fades_and_then_asks_for_no_more_frames() {
+    let mut pane = filled(100);
+    pane.set_focus(false, 0.0);
+    pane.draw(10_000.0);
+    assert_eq!(pane.thumb().height, 0.0);
+    assert_eq!(pane.wake(10_000.0), None);
+    pane.scroll(ScrollTo::By(-3), 10_000.0);
+    assert!(pane.draw(10_001.0));
+    assert!(pane.thumb().height > 0.0);
+    assert!(
+        pane.wake(10_001.0).is_some_and(|ms| ms > 100.0),
+        "held, it needs no frames"
+    );
+    assert_eq!(pane.wake(11_000.0), Some(0.0), "fading, it needs every one");
+    assert!(pane.draw(11_200.0));
+    assert_eq!(pane.thumb().height, 0.0);
+    assert_eq!(pane.wake(11_200.0), None);
+}
+
+#[test]
+fn dragging_the_scrollbar_to_the_top_shows_the_oldest_row() {
+    let mut pane = filled(100);
+    pane.scroll(ScrollTo::By(-1), 0.0);
+    pane.draw(1.0);
+    let (x, y) = (195.0, f64::from(pane.thumb().top) + 1.0);
+    pane.pointer(Pointer::Down, 0, (x, y), NONE, 1, 1.0);
+    pane.pointer(Pointer::Move, 0, (x, -500.0), NONE, 0, 2.0);
+    pane.pointer(Pointer::Up, 0, (x, -500.0), NONE, 1, 3.0);
+    assert_eq!(rows_up(&pane), pane.term.history_rows());
+    assert!(!pane.term.has_selection());
+}
+
+#[test]
+fn a_cursor_blinks_while_focused_and_an_idle_pane_stops_drawing() {
+    let mut pane = pane();
+    pane.feed(b"\x1b[1 q", 0.0);
+    pane.draw(0.0);
+    assert_eq!(pane.wake(0.0), Some(600.0));
+    assert!(pane.draw(600.0), "the dark half is a new picture");
+    assert!(!pane.draw(601.0));
+    assert_eq!(pane.wake(10.0 * 60_000.0), None);
+    pane.set_focus(false, 700.0);
+    assert_eq!(pane.wake(701.0), None);
+}
+
+#[test]
+fn nothing_new_is_nothing_to_draw() {
+    let mut pane = filled(3);
+    assert!(pane.draw(0.0));
+    assert!(!pane.draw(1.0));
+}
+
+#[test]
+fn text_from_the_page_goes_out_in_the_order_it_came() {
+    let mut pane = pane();
+    pane.feed(b"\x1b[?2004h", 0.0);
+    pane.take_notices();
+    pane.input("a", true, 1.0);
+    pane.paste("b\nc", 2.0);
+    pane.input("d", true, 3.0);
+    assert_eq!(sent(&mut pane), b"a\x1b[200~b\rc\x1b[201~d");
+}
+
+#[test]
+fn a_mark_names_the_row_it_was_printed_on_though_later_bytes_scrolled_it() {
+    let mut pane = pane();
+    let output = format!("one\r\n\x1b]133;A\x07$ {}", "\r\n".repeat(ROWS * 2));
+    pane.feed(output.as_bytes(), 0.0);
+    let mark = pane
+        .take_notices()
+        .into_iter()
+        .find_map(|notice| match notice {
+            Notice::Osc {
+                code: 133,
+                anchor,
+                row,
+                payload,
+            } => Some((anchor, row, payload)),
+            _ => None,
+        });
+    let (anchor, row, payload) = mark.expect("the mark is reported");
+    assert!(anchor != 0);
+    assert_eq!((row, payload.as_slice()), (1, b"A".as_slice()));
+}
+
+#[test]
+fn a_find_shows_its_match_and_reports_where_it_is() {
+    let mut pane = filled(100);
+    pane.find("line 7", false, false, false, 1.0);
+    let found = pane
+        .take_notices()
+        .into_iter()
+        .find_map(|notice| match notice {
+            Notice::Found { count, range, .. } => Some((count, range)),
+            _ => None,
+        });
+    let (count, range) = found.expect("answered");
+    assert_eq!(count, 11, "7 and 70 to 79");
+    let [row, from, end_row, to] = range.expect("a match");
+    assert_eq!((from, end_row, to), (0, row, 6));
+    let [.., first, _, _, _, _, _, _, _] = pane.state().0;
+    assert!((first..first + ROWS as i32).contains(&row));
+}
+
+#[test]
+fn hostile_arguments_are_clamped_not_trusted() {
+    let mut pane = filled(30);
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1e300, 1e300] {
+        pane.wheel((value, value), false, (value, value), NONE, value);
+        pane.wheel((value, value), true, (value, value), NONE, value);
+        for kind in [Pointer::Down, Pointer::Move, Pointer::Up] {
+            pane.pointer(kind, 9, (value, value), Mods(255), u32::MAX, value);
+        }
+        pane.scroll(ScrollTo::Line(i32::MIN), value);
+        pane.scroll(ScrollTo::By(i32::MIN), value);
+        pane.draw(value);
+        pane.wake(value);
+        pane.state();
+    }
+    pane.set_theme(&[0; 3]);
+    pane.underline(i32::MAX, i32::MIN, i32::MIN, i32::MAX);
+    pane.select_rows(usize::MAX, 0);
+    pane.resize(0, 0);
+    pane.draw(1.0);
+    assert!(!pane.set_metrics(0, 0, 0));
+}

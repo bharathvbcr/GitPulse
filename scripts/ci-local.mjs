@@ -81,6 +81,8 @@ const CARGO_MANIFEST = "src-tauri/Cargo.toml";
 const WORKTREE_MANIFEST = "crates/waylode-worktree/Cargo.toml";
 // Likewise its own workspace, Cargo.lock and target dir.
 const GATE_PROXY_MANIFEST = "crates/waylode-gate-proxy/Cargo.toml";
+// The workspace of the four terminal engine crates.
+const TERM_ENGINE_MANIFEST = "crates/waylode-term-wasm/Cargo.toml";
 // A path crate under src-tauri/crates with its own Cargo.lock and target dir; not a src-tauri member.
 const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
 
@@ -369,6 +371,27 @@ export const GATES = [
     program: "cargo",
     args: ["test", "--manifest-path", GATE_PROXY_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
     covers: [`cargo test --manifest-path ${GATE_PROXY_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
+  },
+  {
+    id: "term-engine-fmt",
+    name: "Terminal engine crates format check",
+    program: "cargo",
+    args: ["fmt", "--manifest-path", TERM_ENGINE_MANIFEST, "--all", "--", "--check"],
+    covers: [`cargo fmt --manifest-path ${TERM_ENGINE_MANIFEST} --all -- --check`],
+  },
+  {
+    id: "term-engine-clippy",
+    name: "Terminal engine crates lint (clippy)",
+    program: "cargo",
+    args: ["clippy", "--manifest-path", TERM_ENGINE_MANIFEST, "--workspace", "--locked", "--all-targets", "--", "-D", "warnings"],
+    covers: [`cargo clippy --manifest-path ${TERM_ENGINE_MANIFEST} --workspace --locked --all-targets -- -D warnings`],
+  },
+  {
+    id: "term-engine-tests",
+    name: "Terminal engine crates tests",
+    program: "cargo",
+    args: ["test", "--manifest-path", TERM_ENGINE_MANIFEST, "--workspace", "--locked", "--no-fail-fast", "--", "--test-threads=1"],
+    covers: [`cargo test --manifest-path ${TERM_ENGINE_MANIFEST} --workspace --locked --no-fail-fast -- --test-threads=1`],
   },
   {
     id: "vt-fmt",

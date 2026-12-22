@@ -1,0 +1,157 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/**
+ * A Rust terminal end to end: the real worker, module and GPU context, fed the
+ * same bytes as an xterm beside it. What a session reads back must be equal.
+ */
+import { Terminal } from "@xterm/xterm";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { CORPORA, messages } from "./engineCorpora";
+import { terminalPort } from "../src/lib/terminal/rust/connection";
+import { RustTerminal } from "../src/lib/terminal/rust/rustTerminal";
+import { wheelEvent } from "./scrollBench";
+
+type Check = (name: string, assertion: () => unknown, detail?: () => unknown) => void;
+const [COLS, ROWS, HISTORY] = [100, 24, 500];
+
+const written = (term: Pick<RustTerminal, "write"> | Terminal, data: string | Uint8Array) =>
+  new Promise<void>((resolve) => term.write(typeof data === "string" ? data : data.slice(), resolve));
+const frames = async (n: number) => { for (let i = 0; i < n; i += 1) await new Promise(requestAnimationFrame); };
+/** Waits for the worker's side to agree, two seconds at most. */
+async function until(ready: () => boolean) {
+  const end = performance.now() + 2_000;
+  while (!ready() && performance.now() < end) await frames(1);
+}
+
+function open(host: HTMLElement, cols = COLS, rows = ROWS) {
+  const term = new RustTerminal(terminalPort, {
+    fontFamily: "Menlo, monospace", fontSize: 13, lineHeight: 1.15, scrollback: HISTORY, theme: { background: "#141a29", foreground: "#e9edf8" },
+    macOptionIsMeta: false, smooth: true, mac: true, openLink: () => {},
+  }, { cols, rows });
+  const failures: string[] = [];
+  const sent: string[] = [];
+  term.onFailure((reason) => failures.push(reason));
+  term.onData((text) => sent.push(text));
+  term.open(host);
+  return { term, failures, sent };
+}
+
+function xterm(cols = COLS, rows = ROWS) {
+  const term = new Terminal({ cols, rows, scrollback: HISTORY, allowProposedApi: true });
+  term.loadAddon(new Unicode11Addon());
+  term.unicode.activeVersion = "11";
+  return term;
+}
+
+interface Reads { buffer: { active: { length: number; cursorX: number; cursorY: number; getLine(n: number): { isWrapped: boolean; translateToString(trim: boolean): string } | undefined } } }
+const picture = ({ buffer: { active } }: Reads) => [
+  `cursor ${active.cursorX},${active.cursorY} of ${active.length} rows`,
+  ...Array.from({ length: active.length }, (_, i) => { const row = active.getLine(i); return `${row?.isWrapped ? "+" : " "}${row?.translateToString(true)}`; }),
+];
+const firstDifference = (a: string[], b: string[]) => {
+  const at = a.findIndex((row, i) => row !== b[i]);
+  return at < 0 && a.length === b.length ? null : { at, rust: a[at], xterm: b[at], lengths: [a.length, b.length] };
+};
+
+/** Share of the pane's pixels with ink on them. A cell with the default background is left clear, for the page to show through. */
+function inked(term: RustTerminal): number {
+  const source = term.element.querySelector("canvas");
+  if (!source) return 0;
+  const copy = Object.assign(document.createElement("canvas"), { width: source.width, height: source.height });
+  const context = copy.getContext("2d", { willReadFrequently: true });
+  if (!context) return 0;
+  context.drawImage(source, 0, 0);
+  const { data } = context.getImageData(0, 0, copy.width, copy.height);
+  let other = 0;
+  for (let i = 0; i < data.length; i += 4) if (data[i + 3] > 64) other += 1;
+  return other / (data.length / 4);
+}
+
+const SCRIPTS: Record<string, string> = {
+  "wrapped lines": `${"word ".repeat(60)}\r\nnext\r\n`,
+  "wide characters and marks at the edge": `${"x".repeat(COLS - 1)}終端\r\ne\u0301e\u0301 🚀 한국어\r\n`,
+  "erase and insert": "one\r\ntwo\r\nthree\x1b[2;2H\x1b[K\x1b[1;1H\x1b[2@AB\x1b[3;1H\x1b[L\x1b[1P",
+  "a scroll region": `\x1b[5;10r\x1b[10;1H${"line\r\n".repeat(8)}\x1b[r\x1b[24;1Hend`,
+  "tabs and carriage returns": "a\tb\tc\rX\r\n\x1b[3g\x1b[1;5H\x1bH\r\tT",
+  "line drawing": "\x1b(0lqqk\r\nx  x\r\nmqqj\x1b(B done",
+  "the alternate screen and back": "before\x1b[?1049h\x1b[2J\x1b[5;5Hinside\x1b[?1049lafter",
+};
+
+export async function workerChecks(host: HTMLElement, report: Check) {
+  const check: Check = (name, assertion, detail) => report(name, assertion, detail && (() => JSON.stringify(detail())));
+  {
+    const { term, failures } = open(host);
+    const order: number[] = [];
+    await Promise.all([1, 2, 3].map((n) => written(term, `${n}`).then(() => order.push(n))));
+    check("the worker compiles its module, and hands each write's credit back in order", () => failures.length === 0 && order.join() === "1,2,3", () => ({ failures, order }));
+    if (failures.length) { term.dispose(); return; }
+    await written(term, `\r\n${"M".repeat(COLS)}\r\n`.repeat(8));
+    await frames(4);
+    const share = inked(term);
+    check("text reaches the canvas", () => share > 0.02 && share < 0.6, () => share);
+    term.dispose();
+  }
+
+  const cases: [string, Uint8Array[]][] = [
+    ...Object.entries(SCRIPTS).map(([name, text]): [string, Uint8Array[]] => [name, [new TextEncoder().encode(text)]]),
+    ...CORPORA.map((name): [string, Uint8Array[]] => [`the ${name} corpus`, messages(name, 192 * 1024, COLS, ROWS)]),
+  ];
+  for (const [name, data] of cases) {
+    const { term, failures } = open(host);
+    const other = xterm();
+    for (const part of data) await Promise.all([written(term, part), written(other, part)]);
+    await term.load();
+    const [ours, theirs] = [picture(term), picture(other)];
+    check(`${name}: every row, wrap and the cursor equal xterm's`, () => failures.length === 0 && firstDifference(ours, theirs) === null, () => ({ failures, ...firstDifference(ours, theirs) }));
+    const saved = await term.serialize();
+    const again = xterm();
+    if (saved) await written(again, saved);
+    const replayed = picture(again);
+    // The oldest row of a full history may be the rest of a line whose start is gone; no output can say so.
+    const expected = theirs.map((row, i) => (i === 1 ? ` ${row.slice(1)}` : row));
+    check(`${name}: replaying the saved screen into xterm gives the same screen`, () => firstDifference(replayed, expected) === null, () => firstDifference(replayed, expected));
+    for (const one of [term, other, again]) one.dispose();
+  }
+
+  {
+    const { term, sent } = open(host);
+    await written(term, `${"row\r\n".repeat(100)}\x1b[?1h`);
+    await until(() => term.modes.applicationCursorKeysMode);
+    const bottom = term.buffer.active.viewportY;
+    term.element.dispatchEvent(wheelEvent(-36.5, 3));
+    await until(() => term.shownTop() < bottom * term.dimensions.css.cell.height);
+    const { height } = term.dimensions.css.cell;
+    const moved = bottom * height - term.shownTop();
+    // 36.5 * 3 / 120 notches of 50 px, as xterm scrolls it.
+    check("a trackpad event moves the picture as far as xterm would, not by whole rows", () => Math.abs(moved - 45.625) <= 1 && moved % height !== 0, () => ({ moved, height }));
+    for (const [key, keyCode] of [["ArrowUp", 38], ["Enter", 13]] as const) {
+      const event = new KeyboardEvent("keydown", { key, code: key, bubbles: true, cancelable: true });
+      Object.defineProperty(event, "keyCode", { value: keyCode });
+      term.textarea.dispatchEvent(event);
+    }
+    term.paste("two\nlines");
+    await until(() => sent.join("").endsWith("lines"));
+    check("keys and a paste come back as the program's bytes, in order", () => sent.join("") === "\x1bOA\rtwo\rlines", () => sent);
+    await until(() => term.buffer.active.viewportY === term.buffer.active.baseY);
+    check("typing returns to the prompt", () => term.buffer.active.viewportY === term.buffer.active.baseY);
+    term.dispose();
+  }
+
+  {
+    const { term } = open(host);
+    const other = xterm();
+    const text = `${"abcdefghij".repeat(15)}\r\n`.repeat(30);
+    await Promise.all([written(term, text), written(other, text)]);
+    for (const [cols, rows] of [[60, 30], [130, 12], [COLS, ROWS]]) {
+      term.resize(cols, rows);
+      other.resize(cols, rows);
+      await until(() => term.buffer.active.length === other.buffer.active.length);
+      await term.load();
+      const [ours, theirs] = [picture(term), picture(other)];
+      check(`${cols}x${rows}: rows rewrap as xterm's do`, () => firstDifference(ours, theirs) === null, () => firstDifference(ours, theirs));
+    }
+    term.dispose();
+    other.dispose();
+  }
+}

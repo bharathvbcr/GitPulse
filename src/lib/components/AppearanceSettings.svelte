@@ -721,6 +721,7 @@
     hidden={!any([
       "terminal-screen-reader",
       "terminal-gpu",
+      "terminal-rust-engine",
       "terminal-option-as-meta",
       "terminal-smooth-wheel",
       "terminal-copy-on-select",
@@ -756,6 +757,20 @@
       <p class="text-micro text-textMuted">
         On by default. Turn it off if terminal text draws wrongly on your graphics hardware. A terminal whose GPU
         context is lost goes back to the ordinary renderer for the rest of its life on its own.
+      </p>
+    </div>
+
+    <div data-setting="terminal-rust-engine" hidden={!shown("terminal-rust-engine")}>
+      <SettingToggle
+        label="Rust terminal engine"
+        description="Reads, scrolls and draws terminals on their own thread, so a busy window doesn't make them stutter."
+        ariaLabel="Rust terminal engine"
+        checked={prefs.terminalRustEngine}
+        onchange={(next) => interfaceStore.setTerminalRustEngine(next)}
+      />
+      <p class="text-micro text-textMuted">
+        Off by default. Applies to terminals you open from now on. With the screen-reader tree on, or on graphics
+        hardware it can't use, a terminal keeps the standard engine.
       </p>
     </div>
 

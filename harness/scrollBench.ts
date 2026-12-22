@@ -33,6 +33,8 @@ import {
   armsFor, COLS, FILL_ROWS, gesture, line, rng, roundOrder, ROWS, SCROLLBACK, SETTLE_MS, STREAM_CHUNK, STREAM_INTERVAL_MS, STREAM_LINES,
   type Arm, type Input, type Renderer,
 } from "./scrollScript";
+import { RustTerminal } from "../src/lib/terminal/rust/rustTerminal";
+import { terminalPort } from "../src/lib/terminal/rust/connection";
 import { attachScrollGuard } from "../src/lib/terminal/scrollFeel";
 import { createGpuRenderer, createGpuSlots, GPU_HIDE_GRACE_MS, gpuPolicy } from "../src/lib/terminal/gpuRenderer";
 
@@ -48,6 +50,18 @@ export interface Trial extends Arm {
   dispatchMs: number[];
   /** Rows the viewport moved at each of those frames (absolute). */
   steps: number[];
+  /**
+   * Where the rows on screen were at each frame, in CSS px from the top of the
+   * scrollback: the row last DRAWN at the top (`onRender`, not `viewportY`,
+   * which moves up to a frame earlier) times the cell height, less the shift
+   * applied to the row layer. This is what an eye sees; `steps` is not.
+   */
+  shownPx: number[];
+  /** Where the scroll position asked for the rows to be at the same moment. */
+  wantedPx: number[];
+  /** Height of the strip at the pane's edge that no row covers, px. */
+  gapPx: number[];
+  cellPx: number;
   startY: number;
   finalY: number;
   /** `buffer.active.baseY` at the end: the bottom of the scrollback. */
@@ -99,7 +113,7 @@ interface Opened {
   close(): void;
 }
 
-function openTerminal(host: HTMLElement, options: { smooth: number; sens: number }): Opened {
+function openTerminal(host: HTMLElement, options: { smooth: number; sens: number }, scrollback = SCROLLBACK): Opened {
   const term = new Terminal({
     cols: COLS,
     rows: ROWS,
@@ -108,7 +122,7 @@ function openTerminal(host: HTMLElement, options: { smooth: number; sens: number
     lineHeight: 1.15,
     allowProposedApi: true,
     allowTransparency: true,
-    scrollback: SCROLLBACK,
+    scrollback,
     smoothScrollDuration: options.smooth,
     scrollSensitivity: options.sens,
     theme: { background: "#141a29", foreground: "#e9edf8" },
@@ -138,8 +152,114 @@ function openTerminal(host: HTMLElement, options: { smooth: number; sens: number
   return { term, gpu, close: () => { gpu.dispose(); term.dispose(); host.replaceChildren(); } };
 }
 
+/** The terminal without its internals: `scrollFeel.ts` then guards and glides but cannot shift by a fraction, as before it could. */
+function withoutCore(term: Terminal): Parameters<typeof attachScrollGuard>[0] {
+  return {
+    element: term.element,
+    options: term.options,
+    buffer: term.buffer,
+    modes: term.modes,
+    scrollLines: (amount) => term.scrollLines(amount),
+  };
+}
+
+interface ScrollCore {
+  _viewport?: { _scrollableElement?: { getScrollPosition(): { scrollTop: number } } };
+  _renderService?: { dimensions: { css: { cell: { height: number } } } };
+}
+
+/** Reads where the rows are on screen, from what was drawn and how the layer is shifted. */
+function shownPosition(term: Terminal) {
+  const core = Reflect.get(term, "_core") as ScrollCore;
+  const cellPx = () => core._renderService?.dimensions.css.cell.height ?? 0;
+  const scrollTop = () => core._viewport?._scrollableElement?.getScrollPosition().scrollTop;
+  // A field xterm renamed must stop the run: read as 0 it once made the shift look measured when it never ran.
+  if (scrollTop() === undefined || cellPx() <= 0) throw new Error("xterm's scroll position is not where scrollBench reads it");
+  const screen = term.element?.querySelector<HTMLElement>(".xterm-screen") ?? null;
+  // A renderer that draws the fraction itself says where its last frame put row 0.
+  const native = () => {
+    const value: unknown = Reflect.get(term, "__shownScrollTop");
+    return typeof value === "number" ? value : null;
+  };
+  let drawnRow = term.buffer.active.viewportY;
+  const sub = term.onRender(() => { drawnRow = term.buffer.active.viewportY; });
+  return {
+    cellPx,
+    read() {
+      const drawn = native();
+      const shift = screen ? new DOMMatrixReadOnly(getComputedStyle(screen).transform).m42 : 0;
+      return {
+        shown: drawn ?? drawnRow * cellPx() - shift,
+        wanted: scrollTop() ?? Number.NaN,
+        gap: drawn === null ? Math.abs(shift) : 0,
+      };
+    },
+    dispose: () => sub.dispose(),
+  };
+}
+
+/** What a trial needs of either engine. */
+interface Subject {
+  write(data: string, parsed?: () => void): void;
+  onScroll(run: () => void): unknown;
+  position(): { viewportY: number; baseY: number };
+  /** Where wheel events land. */
+  target: Element;
+  cellPx(): number;
+  read(): { shown: number; wanted: number; gap: number };
+  /** Drawn on another thread: what a frame drew is known by the end of it, not at its start. */
+  elsewhere: boolean;
+  state(): string;
+  close(): void;
+}
+
+function openXterm(host: HTMLElement, arm: Arm, scrollback: number): Subject {
+  const { term, gpu, close } = openTerminal(host, arm, scrollback);
+  try {
+    if (arm.renderer === "webgl" && gpu.sync(true) !== "webgl") throw new Error(`no WebGL context (${gpu.state()})`);
+    const target = term.element?.querySelector(".xterm-screen");
+    if (!target) throw new Error("no .xterm-screen to dispatch wheel input on");
+    const detachGuard = arm.guard ? attachScrollGuard(arm.subrow === "off" ? withoutCore(term) : term) : () => {};
+    const shown = shownPosition(term);
+    return {
+      write: (data, parsed) => term.write(data, parsed),
+      onScroll: (run) => term.onScroll(run),
+      position: () => term.buffer.active,
+      target, cellPx: shown.cellPx, read: shown.read, elsewhere: false, state: () => gpu.state(),
+      close() { shown.dispose(); detachGuard(); close(); },
+    };
+  } catch (error) { close(); throw error; }
+}
+
+/**
+ * The position is the one the worker sends with each frame it drew, so a value
+ * read here is at most one message older than the picture.
+ */
+async function openRust(host: HTMLElement, scrollback: number): Promise<Subject> {
+  const term = new RustTerminal(terminalPort, {
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
+    fontSize: 13, lineHeight: 1.15, scrollback, theme: { background: "#141a29", foreground: "#e9edf8" },
+    macOptionIsMeta: false, smooth: true, mac: true, openLink: () => {},
+  }, { cols: COLS, rows: ROWS });
+  let failure = "";
+  term.onFailure((reason) => { failure = reason; });
+  term.open(host);
+  await new Promise<void>((resolve) => term.write("", resolve));
+  if (failure) { term.dispose(); throw new Error(`the Rust engine did not start: ${failure}`); }
+  return {
+    write: (data, parsed) => term.write(data, parsed),
+    onScroll: (run) => term.onScroll(run),
+    position: () => term.buffer.active,
+    target: term.element, cellPx: () => term.dimensions.css.cell.height,
+    read() { const top = term.shownTop(); return { shown: top, wanted: top, gap: 0 }; },
+    elsewhere: true,
+    state: () => failure || "rust",
+    close() { term.dispose(); host.replaceChildren(); },
+  };
+}
+
 /** Fills the terminal with `FILL_ROWS` rows and lets it draw. */
-async function fill(term: Terminal): Promise<void> {
+async function fill(term: Pick<Subject, "write">): Promise<void> {
   const next = rng(11);
   for (let from = 0; from < FILL_ROWS; from += 500) {
     let chunk = "";
@@ -187,38 +307,45 @@ export async function measureOptionCost(host: HTMLElement, renderer: Renderer, p
   }
 }
 
-export async function runTrial(host: HTMLElement, arm: Arm, round: number): Promise<Trial> {
-  const { term, gpu, close } = openTerminal(host, arm);
-  const detachGuard = arm.guard ? attachScrollGuard(term) : () => {};
+/** `streamLines`: rows written every `STREAM_INTERVAL_MS` in a streaming arm. */
+export async function runTrial(host: HTMLElement, arm: Arm, round: number, streamLines = STREAM_LINES): Promise<Trial> {
+  // Room for the whole stream, so that it never trims the buffer.
+  const scrollback = SCROLLBACK + streamLines * 1_000;
+  const term = arm.renderer === "rust" ? await openRust(host, scrollback) : openXterm(host, arm, scrollback);
   let streamTimer: ReturnType<typeof setInterval> | undefined;
   try {
-    if (arm.renderer === "webgl" && gpu.sync(true) !== "webgl") throw new Error(`no WebGL context (${gpu.state()})`);
     // The bench is the same terminal the app builds, with the same handler on the scroll event.
     let scrollEvents = 0;
     let handlerMs = 0;
     term.onScroll(() => {
       const start = performance.now();
-      void (term.buffer.active.viewportY < term.buffer.active.baseY);
+      void (term.position().viewportY < term.position().baseY);
       handlerMs += performance.now() - start;
       scrollEvents += 1;
     });
 
     await fill(term);
-    const startY = term.buffer.active.viewportY;
+    const startY = term.position().viewportY;
     scrollEvents = 0; handlerMs = 0;
 
     let linesStreamed = 0;
     if (arm.stream) {
       const streamNext = rng(23);
       streamTimer = setInterval(() => {
-        term.write(STREAM_CHUNK(streamNext, FILL_ROWS + linesStreamed));
-        linesStreamed += STREAM_LINES;
+        term.write(STREAM_CHUNK(streamNext, FILL_ROWS + linesStreamed, streamLines));
+        linesStreamed += streamLines;
       }, STREAM_INTERVAL_MS);
     }
 
-    const target = term.element?.querySelector(".xterm-screen");
-    if (!target) throw new Error("no .xterm-screen to dispatch wheel input on");
     const script = gesture(arm.input);
+    const shownPx: number[] = [];
+    const wantedPx: number[] = [];
+    const gapPx: number[] = [];
+    const sample = () => {
+      const at = term.read();
+      shownPx.push(at.shown); wantedPx.push(at.wanted); gapPx.push(at.gap);
+    };
+    const between = new MessageChannel();
     const frameMs: number[] = [];
     const dispatchMs: number[] = [];
     const steps: number[] = [];
@@ -232,45 +359,58 @@ export async function runTrial(host: HTMLElement, arm: Arm, round: number): Prom
         if (begin === 0) begin = ts;
         else {
           frameMs.push(ts - previousTs);
-          const y = term.buffer.active.viewportY;
+          const y = term.position().viewportY;
           steps.push(Math.abs(y - previousY));
           previousY = y;
+          if (term.elsewhere) sample();
         }
         previousTs = ts;
         const elapsed = ts - begin;
         let due = 0;
         let any = false;
         while (cursor < script.length && script[cursor][0] <= elapsed) { due += script[cursor][1]; cursor += 1; any = true; }
-        if (any) {
-          const began = performance.now();
-          target.dispatchEvent(wheelEvent(due, arm.input.startsWith("wheel") ? 1.2 : 3));
-          dispatchMs.push(performance.now() - began);
-        }
+        // A platform wheel event is its own task, between frames, never inside
+        // an animation-frame callback: dispatched here it would put xterm's
+        // redraw one frame later than a real event does.
+        between.port1.onmessage = () => {
+          // This frame has been painted and nothing has moved since: what is on
+          // screen. Read in the frame's own callback, a shift made between
+          // frames showed one frame earlier than the draw it goes with.
+          if (!term.elsewhere) sample();
+          if (any) {
+            const began = performance.now();
+            term.target.dispatchEvent(wheelEvent(due, arm.input.startsWith("wheel") ? 1.2 : 3));
+            dispatchMs.push(performance.now() - began);
+          }
+        };
+        between.port2.postMessage(0);
         if (elapsed > lastAt + SETTLE_MS) resolve(); else requestAnimationFrame(tick);
       };
       requestAnimationFrame(tick);
     });
+    between.port1.close();
     return {
-      kind: "trial", ...arm, round, frameMs, dispatchMs, steps, startY,
-      finalY: term.buffer.active.viewportY, endBaseY: term.buffer.active.baseY,
-      scrollEvents, handlerMs, linesStreamed, state: gpu.state(),
+      kind: "trial", ...arm, round, frameMs, dispatchMs, steps, shownPx, wantedPx, gapPx, cellPx: term.cellPx(), startY,
+      finalY: term.position().viewportY, endBaseY: term.position().baseY,
+      scrollEvents, handlerMs, linesStreamed, state: term.state(),
       wheelSample: sampleWheel(),
     };
   } finally {
     if (streamTimer !== undefined) clearInterval(streamTimer);
-    detachGuard();
-    close();
+    term.close();
   }
 }
 
-export async function run(host: HTMLElement, arms: Arm[], rounds: number): Promise<Array<Trial | OptionCost>> {
+/** `from` is the first round's number: a run split over pages keeps rotating the order. */
+export async function run(host: HTMLElement, arms: Arm[], rounds: number, streamLines = STREAM_LINES, from = 0): Promise<Array<Trial | OptionCost>> {
   const rows: Array<Trial | OptionCost> = [];
-  for (let round = 0; round < rounds; round += 1) {
+  for (let round = from; round < from + rounds; round += 1) {
     for (const arm of roundOrder(arms, round)) {
-      rows.push(await runTrial(host, arm, round));
+      rows.push(await runTrial(host, arm, round, streamLines));
       await sleep(50);
     }
   }
-  for (const renderer of [...new Set(arms.map((arm) => arm.renderer))]) rows.push(await measureOptionCost(host, renderer, OPTION_COST_PAIRS));
+  // `smoothScrollDuration` is an xterm option.
+  for (const renderer of new Set(arms.map((arm) => arm.renderer).filter((one) => one !== "rust"))) rows.push(await measureOptionCost(host, renderer, OPTION_COST_PAIRS));
   return rows;
 }

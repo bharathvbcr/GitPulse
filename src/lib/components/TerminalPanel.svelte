@@ -5070,9 +5070,9 @@
         if (!copied) sessionError = "No completed shell command recorded yet.";
       });
     } else if (action === "run-last-new-shell") {
-      if (!session?.runSelectionOrLastCommandInNewShell()) {
-        sessionError = "Select a command or run a shell command first.";
-      }
+      void Promise.resolve(session?.runSelectionOrLastCommandInNewShell()).then((ran) => {
+        if (!ran) sessionError = "Select a command or run a shell command first.";
+      });
     } else if (action === "copy") void session?.copyOutput();
     else if (action === "export") session?.exportOutput();
     else if (action === "last-copy") {
@@ -5080,13 +5080,14 @@
         if (!copied) sessionError = "No completed command block output available yet.";
       });
     } else if (action === "last-split") {
-      const block = session?.lastCommandOutput();
-      if (!block || !block.output.trim()) {
-        sessionError = "No completed command block output available yet.";
-        return;
-      }
-      const err = openSnippetSplitFor("Last command output", block.output);
-      if (err) sessionError = err;
+      void Promise.resolve(session?.readLastCommandOutput()).then((block) => {
+        if (!block || !block.output.trim()) {
+          sessionError = "No completed command block output available yet.";
+          return;
+        }
+        const err = openSnippetSplitFor("Last command output", block.output);
+        if (err) sessionError = err;
+      });
     }
   }
 

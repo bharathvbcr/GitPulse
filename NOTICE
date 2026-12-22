@@ -63,6 +63,17 @@ and builds on the following open-source projects:
    Each library remains subject to its upstream MIT / Apache-2.0 / ISC / BSD
    license terms reflected in Cargo/npm manifests.
 
+8. Tern (parts of `crates/waylode-term-vt`, and the module built from it,
+   `src/lib/terminal/rust/waylode_term.wasm`)
+   https://github.com/stencil-hq/tern
+   Copyright (c) 2026 Stencil Labs, Inc. Licensed under MIT; the licence text and
+   the list of files derived from it are in `crates/waylode-term-vt/PROVENANCE.md`.
+
+9. xterm.js (box, block and Powerline shapes in `crates/waylode-term-glyphs`)
+   https://github.com/xtermjs/xterm.js
+   Copyright (c) 2021 The xterm.js authors. Licensed under MIT; see the
+   header of `crates/waylode-term-glyphs/src/lib.rs`.
+
 The "Waylode" and "GitPulse" names and logos are trademarks of Bharath Chandra
 Vaddaram and are not licensed under the MIT or Apache-2.0 licenses. See
 TRADEMARKS.md.
