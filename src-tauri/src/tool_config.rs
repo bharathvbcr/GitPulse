@@ -4341,6 +4341,7 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_pr_checks", &[Insights]),
     ("waylode_pr_preflight", &[Insights]),
     ("waylode_pr_order", &[Insights]),
+    ("waylode_merge_queue_plan", &[Insights]),
     ("waylode_pr_triage", &[Insights]),
     ("waylode_pr_list_refs", &[Insights]),
     ("waylode_pr_cluster", &[Insights]),

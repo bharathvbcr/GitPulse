@@ -65,6 +65,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A handoff no longer blocks its own launch.** After a claim was transferred to the
+  agent being kicked off, `waylode_kickoff_agent` refused the launch because of that
+  same claim, held as `run:<agent>`. The target's own claim no longer counts; any
+  other agent's claim still holds the launch.
+
+- **`waylode_merge_queue_plan` obeys the insights switch.** It belonged to no MCP tool
+  family, so nothing in `tools.json` could turn it off. Turning `insights` off now
+  turns it off too.
+
 - **A split batch lands its halves in order.** A failed batch is split and both
   halves are checked at once. Whichever half passed first was published first, so a
   later lane could land ahead of an earlier one that it is incompatible with, and the

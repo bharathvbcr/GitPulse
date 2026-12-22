@@ -8056,7 +8056,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     // they are this kickoff's.
                     exclude_agent_id: repeated.then(|| a.to_agent.clone()),
                     exclude_session_id: None,
-                    exclude_run_id: None,
+                    // A transferred claim is recorded under the target's name
+                    // as a run, so the claim made for this launch reads
+                    // `run:<to_agent>` and would otherwise hold it back.
+                    exclude_run_id: Some(a.to_agent.clone()),
                     isolate_worktree: a.isolate_worktree.unwrap_or(true),
                 },
                 task_id: Some(a.task_id.clone()),
@@ -13153,22 +13156,27 @@ mod tests {
                     crate::terminal::orchestrate::execute(&term_state, &*term_ui, call)
                 }));
             }
-            let spawned_child = call_writer(
-                "waylode_terminal_spawn",
-                json!({
-                    "repo_path": wt_repo,
-                    "launcher": "shell",
-                    "title": "mcp-schema-child",
-                    // The claims this test made above overlap a launch, and
-                    // the launch check refuses that unless the caller says so.
-                    "force": true,
-                    "split": true,
-                    "caller_session_id": parent_id,
-                    "caller_token": parent_token,
-                }),
-                &mut validated,
-            )
-            .expect("waylode_terminal_spawn succeeds");
+            let mut spawn = json!({
+                "repo_path": wt_repo,
+                "launcher": "shell",
+                "title": "mcp-schema-child",
+                "split": true,
+                "caller_session_id": parent_id,
+                "caller_token": parent_token,
+            });
+            // The lanes claimed above hold an unscoped launch in the same
+            // checkout. That refusal is an answer too and has to fit the schema.
+            let held = call_writer("waylode_terminal_spawn", spawn.clone(), &mut validated)
+                .expect("a held launch is answered");
+            assert_eq!(held["refused"], true, "{held}");
+            assert_eq!(held["code"], "preflight_conflict", "{held}");
+            assert!(
+                held["reason"].as_str().is_some_and(|r| !r.is_empty()),
+                "{held}"
+            );
+            spawn["force"] = json!(true);
+            let spawned_child = call_writer("waylode_terminal_spawn", spawn, &mut validated)
+                .expect("waylode_terminal_spawn succeeds");
             let child_id = spawned_child["child_session_id"]
                 .as_str()
                 .unwrap_or_else(|| panic!("no child was started: {spawned_child}"))
@@ -16536,7 +16544,7 @@ mod tests {
             ),
             (
                 "waylode_set_task_symbols",
-                json!({ "repo_path": repo, "task_id": "gp-probe", "planned_symbols": ["probe"] }),
+                json!({ "repo_path": repo, "task_id": "gp-x", "planned_symbols": ["a::b"] }),
             ),
             (
                 "waylode_pr_create",
@@ -16548,7 +16556,7 @@ mod tests {
             ),
             (
                 "waylode_pr_merge",
-                json!({ "repo_path": repo, "number": 1, "method": "squash", "head_oid": "a".repeat(40) }),
+                json!({ "repo_path": repo, "number": 1, "head_oid": "a".repeat(40) }),
             ),
             (
                 "waylode_pr_sync",
@@ -16556,7 +16564,7 @@ mod tests {
             ),
             (
                 "waylode_pr_execute_plan",
-                json!({ "repo_path": repo, "approved_by": "probe" }),
+                json!({ "repo_path": repo, "plan_hash": "probe", "approval_receipt": "probe" }),
             ),
         ];
         // Every tool that is not read-only must be probed here on the inert
@@ -17205,14 +17213,23 @@ mod tests {
                 between(parity, "pub fn handle(", "#[cfg(test)]"),
             ),
         ] {
-            for needle in ["arguments[", ".as_i64()", ".as_u64()", " as u32"] {
-                assert_eq!(
-                    body.matches(needle).count(),
-                    0,
-                    "{what} still reads the raw arguments with `{needle}`"
-                );
-            }
+            assert_eq!(raw_reads(body), [""; 0], "{what} reads the raw arguments");
         }
+        // Both slices hold the dispatch itself, not a fragment before it.
+        assert!(between(mod_rs, "fn handle_tool_call(", "\n}\n").contains("Unknown tool"));
+        // And a handler that did read them would be caught.
+        assert_eq!(
+            raw_reads(r#"let limit = arguments["limit"].as_u64().unwrap_or(5) as u32;"#),
+            ["arguments[", ".as_u64()", " as u32"]
+        );
+    }
+
+    /// The ways a handler could read an argument around its typed struct.
+    fn raw_reads(body: &str) -> Vec<&'static str> {
+        ["arguments[", ".as_i64()", ".as_u64()", " as u32"]
+            .into_iter()
+            .filter(|needle| body.contains(needle))
+            .collect()
     }
 
     // -- bounded strings --
@@ -17227,6 +17244,7 @@ mod tests {
         tool: String,
         path: Vec<Seg>,
         name: String,
+        min: u64,
         max: u64,
         description: String,
         in_array: bool,
@@ -17241,6 +17259,7 @@ mod tests {
                         tool: tool.to_string(),
                         path: path.clone(),
                         name: name.clone(),
+                        min: prop["minLength"].as_u64().unwrap_or(0),
                         max: prop["maxLength"].as_u64().expect("maxLength"),
                         description: prop["description"].as_str().unwrap_or_default().into(),
                         in_array: false,
@@ -17252,6 +17271,7 @@ mod tests {
                                 tool: tool.to_string(),
                                 path: path.clone(),
                                 name: name.clone(),
+                                min: prop["items"]["minLength"].as_u64().unwrap_or(0),
                                 max: prop["items"]["maxLength"].as_u64().expect("maxLength"),
                                 description: prop["description"]
                                     .as_str()
@@ -17310,9 +17330,16 @@ mod tests {
         }
     }
 
-    fn set_at(root: &mut Value, path: &[Seg], value: Value) {
+    /// Sets `path`, filling in what `schema` requires of an object it has to
+    /// create on the way.
+    fn set_at(root: &mut Value, schema: &Value, path: &[Seg], value: Value) {
         let mut at = root;
+        let mut schema = schema;
         for seg in path {
+            schema = match seg {
+                Seg::Key(key) => &schema["properties"][key.as_str()],
+                Seg::First => &schema["items"],
+            };
             at = match seg {
                 Seg::Key(key) => &mut at[key.as_str()],
                 Seg::First => {
@@ -17321,7 +17348,7 @@ mod tests {
                     }
                     let items = at.as_array_mut().expect("an array");
                     if items.is_empty() {
-                        items.push(Value::Null);
+                        items.push(sample(schema));
                     }
                     &mut items[0]
                 }
@@ -17372,21 +17399,22 @@ mod tests {
                 let attempt = |text: String| {
                     let mut arguments = sample(&schema);
                     arguments["repo_path"] = json!("/no/such/repo");
-                    set_at(&mut arguments, &field.path, json!(text));
+                    set_at(&mut arguments, &schema, &field.path, json!(text));
                     handle_tool_call(&field.tool, &arguments)
                 };
                 let max = field.max as usize;
-                let (euro_fit, euro_over) = if unit == "bytes" {
-                    (max / 3, max / 3 + 1)
+                // As many 3-byte characters as fit, topped up with ASCII to the
+                // limit where the field also has a minimum length.
+                let euro_fit = if unit == "bytes" {
+                    let euros = (max / 3).min((max - field.min as usize) / 2);
+                    "\u{20ac}".repeat(euros) + &"a".repeat(max - 3 * euros)
                 } else {
-                    (max, max + 1)
+                    "\u{20ac}".repeat(max)
                 };
+                let euro_over = format!("{euro_fit}\u{20ac}");
                 for (what, text) in [
                     ("ASCII at the limit", "a".repeat(max)),
-                    (
-                        "3-byte characters at the limit",
-                        "\u{20ac}".repeat(euro_fit),
-                    ),
+                    ("3-byte characters at the limit", euro_fit),
                 ] {
                     let result = attempt(text);
                     assert!(
@@ -17398,10 +17426,7 @@ mod tests {
                 }
                 for (what, text) in [
                     ("ASCII over the limit", "a".repeat(max + 1)),
-                    (
-                        "3-byte characters over the limit",
-                        "\u{20ac}".repeat(euro_over),
-                    ),
+                    ("3-byte characters over the limit", euro_over),
                 ] {
                     let result = attempt(text);
                     assert!(
@@ -20931,6 +20956,75 @@ mod deferral_retry_tests {
             kickoff_forced.get("refused").is_none(),
             "forced kickoff must not be refused: {kickoff_forced}"
         );
+    }
+
+    /// Kicks `to_agent` off on src/main.rs after that file's claim was moved
+    /// from `claude:lead` to `claimant` by the real transfer.
+    fn kickoff_after_transfer(to_agent: &str, claimant: &str) -> Value {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        crate::engine::agent_bus::register_or_update_lane(
+            repo_path,
+            "claude:lead",
+            "feat/lead",
+            None,
+            &[],
+            &["src/main.rs".to_string()],
+            &[],
+        )
+        .unwrap();
+        let moved = handle_tool_call(
+            "waylode_claim_transfer",
+            &json!({
+                "repo_path": repo_path,
+                "from_peer": "claude:lead",
+                "to_peer": claimant,
+                "files": ["src/main.rs"],
+            }),
+        )
+        .expect("the claim transfer succeeds");
+        assert_eq!(moved["file_claims_updated"], 1, "{moved}");
+        handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo_path,
+                "from_agent": "claude:lead",
+                "to_agent": to_agent,
+                "task_id": "task-1",
+                "branch": "feat/new",
+                "claimed_files": ["src/main.rs"],
+            }),
+        )
+        .expect("the kickoff answers")
+    }
+
+    /// The claim moved to the target is for this launch, not against it, with or
+    /// without a session id in the target's name.
+    #[test]
+    fn a_claim_transferred_to_the_kickoff_target_does_not_hold_its_launch() {
+        for target in [
+            "claude:other",
+            "claude:3f2b8c1e-5a4d-4c6b-9e7f-0a1b2c3d4e5f",
+        ] {
+            let answer = kickoff_after_transfer(target, target);
+            assert!(answer.get("refused").is_none(), "{target}: {answer}");
+        }
+    }
+
+    /// Another agent's claim still holds the launch, however alike the names.
+    #[test]
+    fn a_claim_transferred_to_another_agent_still_holds_the_launch() {
+        for claimant in [
+            "codex:worker",
+            "claude:other-2",
+            "claude:othe",
+            "codex:other",
+            "lane:claude:other",
+        ] {
+            let answer = kickoff_after_transfer("claude:other", claimant);
+            assert_eq!(answer["refused"], true, "{claimant}: {answer}");
+            assert_eq!(answer["code"], "preflight_conflict", "{claimant}: {answer}");
+        }
     }
 
     #[test]
