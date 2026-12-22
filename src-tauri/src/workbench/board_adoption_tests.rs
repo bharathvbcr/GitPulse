@@ -669,6 +669,34 @@ fn a_named_folder_in_the_old_layout_gets_advice_that_works() {
     assert_eq!(titles(&board), ["a"]);
 }
 
+/// On Linux the folder above the state folder may not exist yet.
+#[test]
+fn the_folder_for_the_lock_is_made_first() {
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("GitPulse/workbench.sqlite");
+    board(&old, &["a"]);
+    let target = board_in(&root.path().join("state/waylode"));
+    adopt(&target, &[old]).unwrap();
+    assert_eq!(titles(&target), ["a"]);
+}
+
+/// A person who goes on without the GitPulse profile is still told of its board.
+#[test]
+fn a_declined_board_is_left_and_named() {
+    let machine = Machine::new();
+    board(&machine.gitpulse(), &["a"]);
+    let room = room_for(&machine.root.path().join("GitPulse"), &machine.profile());
+    assert!(room >= fs::metadata(machine.gitpulse()).unwrap().len());
+    adopt_with(&machine.target(), &machine.sources(), true, &|_| Ok(())).unwrap();
+    assert!(!machine.target().exists());
+    machine.pending().unwrap();
+    assert!(notice(&machine.target()).unwrap().contains("(1 task)"));
+    assert_eq!(
+        room_for(&machine.root.path().join("GitPulse"), &machine.profile()),
+        0
+    );
+}
+
 /// The path every opener asks for, end to end: the host brings the board over,
 /// and a process that does not own the profile refuses until then.
 #[test]

@@ -175,6 +175,35 @@ pub(super) fn adopt(target: &Path, sources: &[PathBuf]) -> Result<(), String> {
     adopt_with(target, sources, false, &|_| Ok(()))
 }
 
+/// For a person who chose to go on without the old GitPulse profile: its board
+/// is named, not adopted. A Waylode board of an earlier build still is.
+pub(crate) fn decline_gitpulse_board() -> Result<(), String> {
+    let target = super::intake::board_path().map_err(|error| error.message)?;
+    let sources = earlier_boards();
+    let gitpulse = crate::tool_config::legacy_config_dir().map(|dir| dir.join("workbench.sqlite"));
+    if sources
+        .iter()
+        .any(|board| Some(board) != gitpulse.as_ref() && board.exists())
+    {
+        return Ok(());
+    }
+    adopt_with(&target, &sources, true, &|_| Ok(()))
+}
+
+/// The free space adopting `legacy`'s board into `profile` will take, or zero
+/// when that board is not the one that will be adopted.
+pub(crate) fn room_for(legacy: &Path, profile: &Path) -> u64 {
+    let board = legacy.join("workbench.sqlite");
+    let settled = board_in(profile)
+        .parent()
+        .is_none_or(|dir| decided(dir).unwrap_or(true));
+    if settled || profile.join("workbench.sqlite").exists() {
+        0
+    } else {
+        room(&board).unwrap_or(0)
+    }
+}
+
 /// The points a crash is tested at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {

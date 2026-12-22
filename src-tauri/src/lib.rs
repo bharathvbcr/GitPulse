@@ -246,24 +246,71 @@ fn install_lease_links() {
     }
 }
 
+/// Brings the GitPulse profile over before anything opens the Waylode one, asks
+/// when that did not work, and says once what was left behind. `Err` when the
+/// app must not start.
 #[cfg(feature = "gui")]
-fn prompt_blocked_profile_migration(reason: &str) -> bool {
+fn carry_over_profile(identifier: &str) -> Result<(), String> {
+    tool_config::migrate_profile_dir(Some(identifier), ask_about_profile_migration)?;
+    if let Some(notice) =
+        path_layout::config_dir().and_then(|profile| tool_config::take_migration_notice(&profile))
+    {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Info)
+            .set_title("Waylode — Your GitPulse Folder Was Left as It Is")
+            .set_description(&notice)
+            .show();
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gui")]
+fn ask_about_profile_migration(
+    problem: &tool_config::MigrationProblem,
+) -> tool_config::MigrationAnswer {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
-    let message = format!(
-        "Waylode cannot carry over your existing GitPulse profile while a legacy GitPulse process is still running ({reason}).\n\nClose GitPulse (including any running GitPulse terminal host or background daemon), then choose Retry — or Quit so Waylode does not create an empty profile."
-    );
+    use tool_config::{MigrationAnswer, MigrationProblem};
+    const WITHOUT: &str = "\n\nOr continue without it: Waylode then starts with new settings, leaves your tasks behind too, does not ask again, and does not change the GitPulse folder.";
+    let again = ("Try Again", MigrationAnswer::Retry);
+    let (title, message, yes, keep) = match problem {
+        MigrationProblem::Blocked(reason) => (
+            "Waylode — Finish Closing GitPulse",
+            format!("Waylode cannot bring over your GitPulse settings and history while GitPulse is still running ({reason}).\n\nClose GitPulse, with its terminals and background processes, then try again.{WITHOUT}"),
+            again,
+            "Continue Without It",
+        ),
+        MigrationProblem::Failed(reason) => (
+            "Waylode — Your GitPulse Data Was Not Brought Over",
+            format!("Waylode could not bring over your GitPulse settings, history and tasks: {reason}.\n\nThe GitPulse folder was not changed. Fix the cause and try again.{WITHOUT}"),
+            again,
+            "Continue Without It",
+        ),
+        MigrationProblem::Unclear(profile) => (
+            "Waylode — Use Your GitPulse Settings?",
+            format!("Waylode found your GitPulse settings and sessions, but its own folder already holds some data:\n\n{}\n\nBringing them over adds only what is missing there and replaces nothing. Approvals of repositories and hooks are not included. The GitPulse folder is not changed, and Waylode asks this only once.\n\nYour tasks come over either way, unless Waylode already has some.", profile.display()),
+            ("Bring Over", MigrationAnswer::BringOver),
+            "Keep What's Here",
+        ),
+    };
     let result = MessageDialog::new()
         .set_level(MessageLevel::Warning)
-        .set_title("Waylode — Finish Closing GitPulse")
+        .set_title(title)
         .set_description(&message)
-        .set_buttons(MessageButtons::OkCancelCustom(
-            "Retry".to_string(),
-            "Quit".to_string(),
+        .set_buttons(MessageButtons::YesNoCancelCustom(
+            yes.0.into(),
+            keep.into(),
+            "Quit".into(),
         ))
         .show();
-    matches!(result, MessageDialogResult::Ok | MessageDialogResult::Yes)
-        || matches!(result, MessageDialogResult::Custom(ref label) if label == "Retry")
+    match result {
+        MessageDialogResult::Yes => yes.1,
+        MessageDialogResult::No => MigrationAnswer::Keep,
+        MessageDialogResult::Custom(label) if label == yes.0 => yes.1,
+        MessageDialogResult::Custom(label) if label == keep => MigrationAnswer::Keep,
+        _ => MigrationAnswer::Quit,
+    }
 }
+
 #[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -308,18 +355,11 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
     // Carry over legacy GitPulse/ -> Waylode/ profile data ONLY after
     // single-instance ownership is established and gated to the shipped bundle
     // identifier so `tauri dev` / unbundled binaries never touch real user data.
-    // If a live legacy process blocks migration, never boot into an empty
-    // `Waylode/` profile (which would cause permanent `TargetAlreadyExists`
-    // lockout on later launches).
+    // If it cannot be brought over, never boot into an empty `Waylode/` profile
+    // unless the person chose that.
     #[cfg(target_os = "macos")]
-    if let Err(reason) = tool_config::migrate_profile_dir(
-        Some(desktop::identity_migration::SHIPPED_IDENTIFIER),
-        prompt_blocked_profile_migration,
-    ) {
-        log::error!(
-            target: "setup",
-            "aborting startup to prevent empty-profile migration lockout: {reason}"
-        );
+    if let Err(reason) = carry_over_profile(desktop::identity_migration::SHIPPED_IDENTIFIER) {
+        log::error!(target: "setup", "not starting: {reason}");
         desktop::launch::shutdown();
         return;
     }
@@ -379,18 +419,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             // profile data here (gated on the shipped bundle identifier) before
             // WebView migration or any store writes into `Waylode/`.
             #[cfg(not(target_os = "macos"))]
-            if let Err(reason) = tool_config::migrate_profile_dir(
-                Some(&app.config().identifier),
-                prompt_blocked_profile_migration,
-            ) {
-                log::error!(
-                    target: "setup",
-                    "aborting startup to prevent empty-profile migration lockout: {reason}"
-                );
-                return Err(std::io::Error::other(format!(
-                    "profile migration blocked by live GitPulse process: {reason}"
-                ))
-                .into());
+            if let Err(reason) = carry_over_profile(&app.config().identifier) {
+                log::error!(target: "setup", "not starting: {reason}");
+                return Err(std::io::Error::other(reason).into());
             }
             // Migrate WebView origin data before `"main"` is created on all 3 OSes.
             // On macOS `launch::establish` already ran this for bundled launches;
