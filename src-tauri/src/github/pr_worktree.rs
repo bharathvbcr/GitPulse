@@ -7,7 +7,7 @@
 //! the post-create hooks and the copy-on-write cache copy every other added
 //! worktree gets. This fetches `refs/pull/N/head` (advertised for same-repo
 //! and fork pull requests) onto a staging ref, then adds the worktree through
-//! [`crate::engine::worktree::add_worktree_configured`]. The local branch is
+//! [`crate::engine::worktree::make_worktree`]. The local branch is
 //! `pr/N`, never the head ref name: a fork whose head is `main` must not
 //! become this repository's `main`.
 //!
@@ -187,8 +187,9 @@ fn fetchable_remote_name(name: &str) -> Result<(), PrWorktreeError> {
 /// Opens pull request `number` in a new worktree of `repo_path`.
 ///
 /// `gate` judges every git and gh command this runs, in order, before it
-/// starts. The `gh --version` probe is the exception, matching every other
-/// GitHub command: a missing CLI is not a command to judge.
+/// starts. The exceptions are the `gh --version` probe, matching every other
+/// GitHub command (a missing CLI is not a command to judge), and the reads the
+/// engine makes around the add and its undo.
 pub fn open_pull_request_worktree(
     repo_path: &str,
     number: u64,

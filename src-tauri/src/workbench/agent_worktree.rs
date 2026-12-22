@@ -688,18 +688,25 @@ pub(super) fn discard(provisioned: &Provisioned) -> Result<(), CommandError> {
     let Some(made) = &provisioned.made else {
         return Ok(());
     };
+    // Before the removal, which takes the note with it: a removal cut short,
+    // or a note that could not be written after it, would leave a tree the
+    // retry takes for one it may rebuild.
+    let note = resolve_git_dir(Path::new(&provisioned.path))
+        .map(|dir| dir.join(KEPT))
+        .and_then(|note| {
+            std::fs::write(&note, "its removal did not finish")
+                .map(|()| note)
+                .map_err(|e| CommandError::plain(e.to_string()))
+        })
+        .map_err(|e| e.wrap(|why| format!("it could not be marked as kept first: {why}")))?;
     let undone = undo_new_worktree(&provisioned.source, made, &mut |argv| {
         crate::harness::guard_command(&provisioned.source, argv).map(drop)
     });
     match undone {
         Ok(removal) => finish_removal(provisioned, &removal),
         Err(why) => {
-            let noted = resolve_git_dir(Path::new(&provisioned.path)).and_then(|dir| {
-                std::fs::write(dir.join(KEPT), why.message())
-                    .map_err(|e| CommandError::plain(e.to_string()))
-            });
-            if let Err(error) = noted {
-                log::warn!(target: "workbench", "agent worktree {} was kept but could not record it: {error}", provisioned.path, error = error.message());
+            if let Err(error) = std::fs::write(&note, why.message()) {
+                log::warn!(target: "workbench", "agent worktree {} was kept without saying why: {error}", provisioned.path);
             }
             Err(why)
         }
@@ -1006,8 +1013,8 @@ mod tests {
         );
     }
 
-    /// A preparation that died in its hook leaves a lane with the copies in
-    /// it. The next one still knows them as Waylode's, and sets it up again.
+    /// A preparation that died in its hook leaves a lane nobody was given, with
+    /// the copies in it. The next one sets it up again.
     #[cfg(unix)]
     #[test]
     fn a_half_made_lane_holding_only_copied_files_is_rebuilt() {

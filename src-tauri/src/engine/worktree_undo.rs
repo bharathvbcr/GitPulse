@@ -20,7 +20,8 @@
 //! What a `post_create` hook writes is not recorded: the hook is the
 //! repository's program, and nothing separates its files from anybody else's.
 
-use super::git_cli::{git_captured, git_text};
+use super::git_cli::{git_captured_inner, git_text};
+use super::process::MAX_OUTPUT_BYTES;
 use super::worktree::{remove_worktree, remove_worktree_argv, WorktreeRemoval};
 use crate::ipc_error::CommandError;
 use std::path::Path;
@@ -143,8 +144,12 @@ impl MadeWorktree {
     /// The ignored files in the worktree that Waylode did not put there, or
     /// has not been the last to change.
     fn foreign_ignored(&self) -> Result<Vec<String>, CommandError> {
+        self.foreign_ignored_within(MAX_OUTPUT_BYTES)
+    }
+
+    fn foreign_ignored_within(&self, cap: usize) -> Result<Vec<String>, CommandError> {
         let worktree = Path::new(&self.path);
-        let run = git_captured(
+        let listing = whole_listing(
             worktree,
             &[
                 "ls-files",
@@ -153,16 +158,10 @@ impl MadeWorktree {
                 "--exclude-standard",
                 "-z",
             ],
+            cap,
         )?;
-        if !run.success {
-            return Err(CommandError::plain("git ls-files failed"));
-        }
         let mut foreign = Vec::new();
-        for raw in run
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|r| !r.is_empty())
-        {
+        for raw in listing.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
             let name = String::from_utf8_lossy(raw).into_owned();
             // A name ending in `/` is a repository of its own, which git does
             // not list the inside of. A file that cannot be examined is not
@@ -183,12 +182,25 @@ impl MadeWorktree {
         let name = format!("refs/heads/{branch}");
         let now = git_text(repo, &["rev-parse", "--verify", &name])
             .map_err(|e| format!("it could not be read: {}", e.message()))?;
-        if self.tip.as_deref() == Some(now.trim()) {
-            Ok(())
-        } else {
-            Err("it has commits Waylode did not make".to_string())
+        match self.tip.as_deref() {
+            Some(tip) if tip == now.trim() => Ok(()),
+            Some(_) => Err("somebody has moved it since Waylode made it".to_string()),
+            None => Err("the commit Waylode left it at could not be read".to_string()),
         }
     }
+}
+
+/// A git listing in full. One that failed or was cut short is an error: a file
+/// it did not reach would be deleted unseen.
+fn whole_listing(worktree: &Path, args: &[&str], cap: usize) -> Result<Vec<u8>, CommandError> {
+    let run = git_captured_inner(worktree, args, None, cap)?;
+    if !run.success || run.incomplete.is_some() {
+        return Err(CommandError::plain(format!(
+            "git {} did not list every file",
+            args[0]
+        )));
+    }
+    Ok(run.stdout)
 }
 
 fn named(files: &[String]) -> String {
@@ -236,7 +248,7 @@ pub(crate) fn undo_new_worktree(
 /// For the sparse add only, whose undo cannot be unforced: git counts every
 /// file the checkout had not reached yet as a deletion, and refuses.
 pub(crate) fn refuse_if_worked_in(path: &Path) -> Result<(), CommandError> {
-    let run = git_captured(
+    let listing = whole_listing(
         path,
         &[
             "status",
@@ -246,12 +258,9 @@ pub(crate) fn refuse_if_worked_in(path: &Path) -> Result<(), CommandError> {
             "--untracked-files=all",
             "--no-renames",
         ],
+        MAX_OUTPUT_BYTES,
     )?;
-    if !run.success {
-        return Err(CommandError::plain("its files could not be listed"));
-    }
-    let held: Vec<String> = run
-        .stdout
+    let held: Vec<String> = listing
         .split(|byte| *byte == 0)
         .filter(|row| row.len() > 3 && !matches!(&row[..2], b"D " | b" D"))
         .map(|row| String::from_utf8_lossy(&row[3..]).into_owned())
@@ -263,5 +272,39 @@ pub(crate) fn refuse_if_worked_in(path: &Path) -> Result<(), CommandError> {
             "it holds files Waylode did not put there: {}",
             named(&held)
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::git_in;
+
+    /// Everything ignored here is Waylode's as far as the record says, so only
+    /// the cut itself can stop the removal.
+    #[test]
+    fn a_listing_cut_short_is_not_taken_for_the_whole_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init", "-q"]);
+        std::fs::write(dir.path().join(".gitignore"), "cache/\n").unwrap();
+        std::fs::create_dir(dir.path().join("cache")).unwrap();
+        for file in 0..200 {
+            std::fs::write(dir.path().join(format!("cache/file-{file:03}")), "x").unwrap();
+        }
+        let mut made = MadeWorktree::new(dir.path().to_str().unwrap(), false);
+        made.place("cache", now_ns());
+        assert_eq!(made.foreign_ignored().unwrap(), Vec::<String>::new());
+        let cut = made.foreign_ignored_within(64);
+        assert!(cut.is_err(), "{cut:?}");
+    }
+
+    #[test]
+    fn a_recorded_directory_does_not_cover_its_neighbours() {
+        let mut made = MadeWorktree::new("/unused", false);
+        made.place("target", 10);
+        assert!(made.put_there("target/debug/a.o", 10));
+        assert!(!made.put_there("target/debug/a.o", 11), "changed since");
+        assert!(!made.put_there("target-notes/a.md", 5));
+        assert!(!made.put_there("sub/target/a.o", 5));
     }
 }
