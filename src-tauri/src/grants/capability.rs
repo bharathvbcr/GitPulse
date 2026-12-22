@@ -453,6 +453,26 @@ fn match_segment_chars(pat: &[u8], s: &[u8]) -> bool {
 /// Tokenizes a single simple shell command, returning `None` if it contains
 /// shell chaining, pipelines, subshell expansions, newlines, or redirections, or an unquoted
 /// brace or glob: what those become is decided by the shell, after this looked.
+/// Programs that write only to the paths they are given, or write nothing. Any other may
+/// write where it runs (an archive tool, a build), or do what a file tells it.
+const WRITES_ONLY_ITS_ARGUMENTS: &[&str] = &[
+    "cat", "chmod", "cmp", "cp", "diff", "grep", "head", "ls", "mkdir", "mv", "rm", "rmdir",
+    "stat", "tail", "tee", "touch", "wc",
+];
+
+/// Whether a command that names only places inside `glob` can write nowhere else: it runs in
+/// a folder the glob covers, or its program is known to keep to its arguments.
+fn stays_inside(tokens: &[String], wd_rel: Option<&str>, glob: &str) -> bool {
+    let runs_inside = wd_rel.is_some_and(|wd| {
+        glob_match(glob, &format!("{wd}/_")) && glob_match(glob, &format!("{wd}/_/_"))
+    });
+    let program = tokens.first().map(String::as_str).unwrap_or_default();
+    runs_inside
+        || WRITES_ONLY_ITS_ARGUMENTS.contains(&program)
+        // `git add` writes the index. Its other subcommands write the checkout.
+        || (program == "git" && tokens.get(1).is_some_and(|sub| sub == "add"))
+}
+
 fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -493,6 +513,13 @@ fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
                 '\n' | '\r' | '\0' | ';' | '|' | '&' | '<' | '>' | '`' => return None,
                 '$' | '{' | '}' | '*' | '?' | '[' | ']' | '(' | ')' => return None,
                 '#' | '!' if !in_token => return None,
+                // `~name` is someone's home folder, and the shell also expands `~` after an
+                // `=` or a `:`. Only a leading `~` or `~/` is read here.
+                '~' if (!in_token && !matches!(chars.peek(), None | Some(' ' | '\t' | '/')))
+                    || (in_token && current.ends_with(['=', ':'])) =>
+                {
+                    return None
+                }
                 '\'' => {
                     in_token = true;
                     quote = Some('\'');
@@ -917,6 +944,16 @@ pub(crate) fn check_grant_match_at(
                 continue;
             };
             targets.extend(named);
+        }
+
+        if !grant.path_globs.is_empty()
+            && repo_wide.is_none()
+            && !grant
+                .path_globs
+                .iter()
+                .any(|glob| stays_inside(&cmd_tokens, wd_rel.as_deref(), glob))
+        {
+            continue;
         }
 
         let matched_path_glob = if grant.path_globs.is_empty() {
@@ -1477,6 +1514,20 @@ mod tests {
             ("dd if=a of=../docs/b", Some("src")),
             ("GIT_DIR=../x rm src/a.rs", None),
             ("rm -r . src/a.rs", None),
+            // These write where they run, or do what the file says.
+            ("unzip src/a.zip", None),
+            ("tar -x -f src/a.tar", None),
+            ("split src/big", None),
+            ("patch -i src/a.patch", None),
+            ("git apply src/a.patch", None),
+            ("sh src/x.sh", None),
+            ("src/x.sh", None),
+            ("ln -s ../docs src/l", None),
+            ("unzip ../src/a.zip", Some("docs")),
+            // Another person's home folder.
+            ("touch ~root/x", Some("src")),
+            ("touch src/a ~root", None),
+            ("dd if=src/a of=~root/x", Some("src")),
         ] {
             assert!(!granted(command, dir), "{command} in {dir:?}");
         }
@@ -1488,13 +1539,18 @@ mod tests {
             ("cp --target-directory=src/sub src/a.rs", None),
             ("touch new.rs", Some("src")),
             ("touch ../src/a.rs", Some("docs")),
+            ("unzip a.zip", Some("src")),
+            ("sh x.sh", Some("src/sub")),
+            ("touch src/a~", None),
         ] {
             assert!(granted(command, dir), "{command} in {dir:?}");
         }
         revoke_grant(repo_str, &folder.id).unwrap();
 
         // The words a grant names are the ones a person read, so they are not operands.
-        let named = grant(&["src/**"], &["rm -rf", "cargo test"]);
+        let named = grant(&["src/**"], &["rm -rf", "cargo test", "git add", "tar -xf"]);
+        assert!(granted("git add src/a.rs", None));
+        assert!(!granted("tar -xf src/a.tar", None));
         assert!(granted("rm -rf src/sub", None));
         assert!(granted("cargo test --lib", Some("src")));
         assert!(!granted("rm -rf src/sub docs", None));
@@ -1507,6 +1563,7 @@ mod tests {
             "cp -t../elsewhere src/a",
             "dd if=src/a of=../b",
             "cp src/a {../b,c}",
+            "touch ~root/x",
         ] {
             assert!(!granted(command, None), "{command}");
         }
