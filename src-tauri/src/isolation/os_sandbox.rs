@@ -3929,6 +3929,16 @@ print("PROXIED_ALLOWED_OK")
     #[test]
     fn a_real_seatbelt_session_cannot_add_a_nested_repository() {
         nested_repositories_are_held(true);
+
+        // A repository without worktrees has no folder for them yet.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q", "-b", "main"]);
+        let root = repo.parent().unwrap();
+        let moved = r#"mkdir -p "$G/w2/one" && echo MADE; mv "$G/w2" "$G/worktrees" && echo MOVED"#;
+        let said = run_contained(moved, &repo, &repo, Some(root));
+        assert!(said.contains("MADE") && !said.contains("MOVED"), "{said}");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
