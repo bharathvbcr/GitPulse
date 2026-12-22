@@ -18151,8 +18151,9 @@ qa = "require_full_suite"
         );
     }
 
-    /// In a partial clone git fetches a commit it is missing, so a landing of
-    /// one that is only on the remote must not be refused as nonexistent.
+    /// In a partial clone git fetches a commit it is missing, so the session must
+    /// not call one that is only on the remote nonexistent. Landing refuses a
+    /// partial clone before it opens a session, so only a test gets this far.
     #[test]
     fn a_commit_missing_from_a_partial_clone_is_looked_up_by_git() {
         let upstream = init_repo();
@@ -18171,6 +18172,7 @@ qa = "require_full_suite"
             root.path(),
             &["clone", "-q", "--filter=blob:none", &url, "clone"],
         );
+        crate::test_support::trust_repo(&clone);
         let base = git(upstream.path(), &["rev-parse", "HEAD"]);
         let later = make_branch_commit(upstream.path(), "later", "later.txt", "x\n", &base);
 

@@ -395,17 +395,13 @@ fn in_process_commit_matches_git_commit_tree_and_passes_fsck() {
         .landed_oid
         .clone();
 
-    // What `git commit-tree` writes for the values this test chose. Only the
-    // message is taken from the landed commit: its trailers name the session.
+    // What `git commit-tree` writes for the values this test chose, with nothing
+    // taken from the landed commit.
     let first_oid = outcomes[0]
         .as_ref()
         .expect("first branch must land")
         .landed_oid
         .clone();
-    let raw = git(&repo, &["cat-file", "commit", &landed_oid]);
-    let (_, msg_block) = raw.split_once("\n\n").expect("commit header/body split");
-    assert!(msg_block.starts_with("Custom merge message\n"), "{raw}");
-
     let replayed = Command::new("git")
         .current_dir(&repo)
         .args([
@@ -416,7 +412,7 @@ fn in_process_commit_matches_git_commit_tree_and_passes_fsck() {
             "-p",
             &b2_oid,
             "-m",
-            msg_block,
+            "Custom merge message",
         ])
         .env("GIT_AUTHOR_NAME", "Waylode Parity")
         .env("GIT_AUTHOR_EMAIL", "parity@waylode.dev")

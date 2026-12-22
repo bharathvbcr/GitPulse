@@ -2669,6 +2669,9 @@ fn parse_porcelain_z_dirty_matches(porcelain_z: &str, files: &[String]) -> Vec<S
     dirty.into_iter().collect()
 }
 
+/// The entries of `files` with uncommitted changes in `worktree_path`, or one
+/// line saying that they could not be checked: a status that failed is not
+/// "nothing changed".
 fn check_dirty_files_in_worktree(worktree_path: &str, files: &[String]) -> Vec<String> {
     let wt = Path::new(worktree_path.trim());
     if !wt.is_dir() || files.is_empty() {
@@ -2679,7 +2682,13 @@ fn check_dirty_files_in_worktree(worktree_path: &str, files: &[String]) -> Vec<S
         Ok(crate::engine::gix_status::GixStatus::Fallback(_)) | Err(_) => {
             match crate::engine::git_cli::git_text_shared(wt, crate::engine::git_cli::STATUS_ARGV) {
                 Ok(s) => s,
-                Err(_) => return Vec::new(),
+                Err(error) => {
+                    return vec![format!(
+                        "Uncommitted changes in {} could not be checked: {}",
+                        wt.display(),
+                        error.message()
+                    )]
+                }
             }
         }
     };
@@ -15559,6 +15568,20 @@ mod tests {
         git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
         fs::write(repo.join(name), "x\n").unwrap();
         repo
+    }
+
+    /// A worktree whose status cannot be read is reported as unchecked.
+    #[test]
+    fn a_failed_status_is_not_a_clean_claim_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_untracked(dir.path(), "a.txt");
+        let path = repo.to_str().unwrap();
+        let files = ["a.txt".to_string()];
+        assert_eq!(check_dirty_files_in_worktree(path, &files), ["a.txt"]);
+        fs::write(repo.join(".git/index"), "not an index").unwrap();
+        let warning = check_dirty_files_in_worktree(path, &files);
+        assert_eq!(warning.len(), 1, "{warning:?}");
+        assert!(warning[0].contains("could not be checked"), "{warning:?}");
     }
 
     /// Git reports an edit outside the cone of a sparse worktree once the file is
