@@ -16381,6 +16381,30 @@ mod tests {
                 "waylode_worktree_commit",
                 json!({ "repo_path": repo, "message": "probe" }),
             ),
+            (
+                "waylode_set_task_symbols",
+                json!({ "repo_path": repo, "task_id": "gp-probe", "planned_symbols": ["probe"] }),
+            ),
+            (
+                "waylode_pr_create",
+                json!({ "repo_path": repo, "title": "probe", "base": "main" }),
+            ),
+            (
+                "waylode_pr_review",
+                json!({ "repo_path": repo, "number": 1, "verdict": "comment", "body": "probe" }),
+            ),
+            (
+                "waylode_pr_merge",
+                json!({ "repo_path": repo, "number": 1, "method": "squash", "head_oid": "a".repeat(40) }),
+            ),
+            (
+                "waylode_pr_sync",
+                json!({ "repo_path": repo, "offline": true }),
+            ),
+            (
+                "waylode_pr_execute_plan",
+                json!({ "repo_path": repo, "approved_by": "probe" }),
+            ),
         ];
         // Every tool that is not read-only must be probed here on the inert
         // fixture (or by `task_writes_are_refused_for_an_untrusted_repository`
