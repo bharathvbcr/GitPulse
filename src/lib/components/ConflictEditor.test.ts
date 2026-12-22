@@ -26,6 +26,8 @@ import ConflictEditor, {
   evaluateProposalFileResolution,
   flushCustomDrafts,
   hasConflictMarkers,
+  keepProposalEdits,
+  keptProposalEdits,
   materializeProposalDocument,
   MAX_PROPOSAL_CONTENT_BYTES,
   resolutionTierLabel,
@@ -33,6 +35,7 @@ import ConflictEditor, {
   type ConflictCustomDrafts,
   type ProposalFileEditState,
 } from "./ConflictEditor.svelte";
+import { unsavedEditorDrafts } from "../files/editorDraftRegistry";
 import type {
   AutoResolveAllOutcome,
   ProposalSessionFile,
@@ -548,7 +551,16 @@ describe("ConflictEditor ODB proposal discovery and handoff", () => {
     expect(reviewedEffectStart).toBeGreaterThan(repoScopeStart);
     expect(handoffEffectStart).toBeGreaterThan(reviewedEffectStart);
 
-    const repoScopeBlock = source.slice(repoScopeStart, reviewedEffectStart);
+    // The switch clears the view through the same function as "Exit proposal mode".
+    const bodyOf = (name: string) => {
+      const start = source.indexOf(`  function ${name}() {`);
+      expect(start, name).toBeGreaterThan(-1);
+      return source.slice(start, source.indexOf("\n  }\n", start));
+    };
+    const handler = source.slice(repoScopeStart, reviewedEffectStart);
+    expect(handler).toContain("resetProposalWorkspaceState();");
+    expect(bodyOf("resetProposalWorkspaceState")).toContain("invalidateProposalTree();");
+    const repoScopeBlock = handler + bodyOf("resetProposalWorkspaceState") + bodyOf("invalidateProposalTree");
     expect(repoScopeBlock).toContain("proposalLoadGuard?.cancel()");
     expect(repoScopeBlock).toContain("proposalListGuard?.cancel()");
     expect(repoScopeBlock).toContain("proposalLoading = false");
@@ -901,6 +913,35 @@ describe("ConflictEditor unified Pure-ODB proposal workspace", () => {
     const materialized = materializeProposalDocument(file, state);
     expect(materialized?.segments[0].Conflict?.resolution).toBe("AcceptTheirs");
     expect(file.snapshot.document?.segments[0].Conflict?.resolution).toBe("Unresolved");
+  });
+
+  it("holds proposal edits and their unsaved-draft entries together, per repository", () => {
+    const files = ["a.ts", "b.ts"].map((file_path) => makeProposalFile({ file_path }));
+    const [a, b] = files.map(createInitialProposalFileState);
+    const keep = (fileStates: Record<string, ProposalFileEditState>) => ({
+      snapshot: makeProposalSnapshot(files),
+      fileStates,
+      customDrafts: {},
+      targetBranch: "main",
+      selectedFile: null,
+    });
+    const edited = { ...a, undo: [a] };
+
+    keepProposalEdits("/repo/one", keep({ "a.ts": edited, "b.ts": b }));
+    // Undone edits can still be redone, so they are not nothing.
+    keepProposalEdits("/repo/two", keep({ "a.ts": a, "b.ts": { ...b, redo: [b] } }));
+    expect(unsavedEditorDrafts()).toEqual([
+      { repo: "/repo/one", paths: ["a.ts"] },
+      { repo: "/repo/two", paths: ["b.ts"] },
+    ]);
+    expect(keptProposalEdits("/repo/one")?.fileStates["a.ts"]).toBe(edited);
+
+    keepProposalEdits("/repo/one", keep({ "a.ts": a, "b.ts": b }));
+    keepProposalEdits("/repo/two", null);
+    expect(unsavedEditorDrafts()).toEqual([]);
+    expect(keptProposalEdits("/repo/one")).toBeNull();
+    expect(keptProposalEdits("/repo/two")).toBeNull();
+    expect(keptProposalEdits(null)).toBeNull();
   });
 
   it("wires unified proposal workspace to ConflictComparison, previewConflict, and isolated state without touching conflictSessions", () => {

@@ -7,6 +7,7 @@
     ConflictDocument,
     ConflictResolutionChoice,
   } from "../diff/conflict";
+  import { recordEditorDrafts } from "../files/editorDraftRegistry";
   import type {
     AutoResolveAllOutcome,
     AutoResolveAllRequest,
@@ -439,6 +440,39 @@
 
   export type ConflictCustomDrafts = Record<string, ConflictCustomDraft>;
 
+  /** An edited proposal, held while its repository or the editor is off screen. */
+  export interface KeptProposal {
+    snapshot: ProposalSessionSnapshot;
+    fileStates: Record<string, ProposalFileEditState>;
+    customDrafts: ConflictCustomDrafts;
+    targetBranch: string;
+    selectedFile: string | null;
+  }
+
+  const keptProposals = new Map<string, KeptProposal>();
+
+  export function proposalFileEdited(state: ProposalFileEditState): boolean {
+    return state.undo.length > 0 || state.redo.length > 0;
+  }
+
+  /**
+   * Holds `repo`'s proposal edits in memory and lists their files with the other
+   * unsaved drafts, which closing the app and hibernating ask about. `null`, or
+   * a proposal without edits, removes both.
+   */
+  export function keepProposalEdits(repo: string, kept: KeptProposal | null): void {
+    const edited = Object.entries(kept?.fileStates ?? {})
+      .filter(([, state]) => proposalFileEdited(state))
+      .map(([path]) => path);
+    if (kept && edited.length > 0) keptProposals.set(repo, kept);
+    else keptProposals.delete(repo);
+    recordEditorDrafts(repo, edited, "proposals");
+  }
+
+  export function keptProposalEdits(repo: string | null): KeptProposal | null {
+    return (repo && keptProposals.get(repo)) || null;
+  }
+
   /** A write may finalize only if no resolution changed while it was in flight. */
   export function canFinalizeConflictSave(savedRevision: number, currentRevision: number): boolean {
     return savedRevision === currentRevision;
@@ -839,6 +873,7 @@
     for (const timer of customTimers.values()) clearTimeout(timer);
     for (const timer of proposalCustomTimers.values()) clearTimeout(timer);
     conflictSessions.flush();
+    rememberProposalEdits();
   });
 
   // Loads on a new repository, file or Retry, each compared by value.
@@ -1242,8 +1277,48 @@
 
   let proposalHasEdits = $derived(
     landedProposal === null &&
-      Object.values(proposalFileStates).some((state) => state.undo.length > 0 || state.redo.length > 0),
+      Object.values(proposalFileStates).some(proposalFileEdited),
   );
+
+  /** Whose proposal this is; the active repository may already be the next one. */
+  let proposalRepo: string | null = null;
+
+  function rememberProposalEdits() {
+    if (!proposalRepo || !proposalSnapshot) return;
+    keepProposalEdits(proposalRepo, landedProposal ? null : {
+      snapshot: proposalSnapshot,
+      fileStates: proposalFileStates,
+      customDrafts: $state.snapshot(proposalCustomDrafts),
+      targetBranch: proposalTargetBranch,
+      selectedFile: proposalSelectedFile,
+    });
+  }
+
+  /** Shows `snap` with `states`; the choices are derived from both. */
+  function openProposal(repo: string, snap: ProposalSessionSnapshot, states: Record<string, ProposalFileEditState>) {
+    proposalRepo = repo;
+    proposalSnapshot = snap;
+    proposalFileStates = states;
+    const choices: Record<string, ProposalResolutionChoiceInput> = {};
+    for (const file of snap.files) {
+      const { choice } = evaluateProposalFileResolution(file, states[file.file_path]);
+      if (choice) choices[file.file_path] = choice;
+    }
+    proposalChoices = choices;
+  }
+
+  /** Reopens the edits this repository had when it, or the editor, was left. */
+  function restoreProposalEdits(repo: string | null) {
+    const kept = keptProposalEdits(repo);
+    if (!repo || !kept) return;
+    proposalPanelOpen = true;
+    selectedProposalRef = kept.snapshot.proposal_ref;
+    openProposal(repo, kept.snapshot, kept.fileStates);
+    proposalTargetBranch = kept.targetBranch;
+    proposalCustomDrafts = kept.customDrafts;
+    const file = kept.selectedFile ?? kept.snapshot.files[0]?.file_path;
+    if (file) selectProposalFile(file);
+  }
 
   /** Proposal edits live only in memory, so replacing them asks first. */
   async function confirmDiscardProposalEdits(): Promise<boolean> {
@@ -1260,11 +1335,15 @@
   }
 
   async function exitProposalMode() {
-    if (await confirmDiscardProposalEdits()) resetProposalWorkspaceState();
+    if (!await confirmDiscardProposalEdits()) return;
+    if (proposalRepo) keepProposalEdits(proposalRepo, null);
+    resetProposalWorkspaceState();
   }
 
+  /** Clears the view only. What {@link keepProposalEdits} holds stays. */
   function resetProposalWorkspaceState() {
     invalidateProposalTree();
+    proposalRepo = null;
     proposalLoadGuard?.cancel();
     proposalPreviewGuard?.cancel();
     clearProposalTimers();
@@ -1324,6 +1403,7 @@
     proposalFileStates = { ...proposalFileStates, [file.file_path]: nextState };
     syncProposalChoiceRecord(file, nextState);
     invalidateProposalTree();
+    rememberProposalEdits();
     return nextState;
   }
 
@@ -1523,6 +1603,7 @@
     proposalFileStates = { ...proposalFileStates, [file.file_path]: nextState };
     syncProposalChoiceRecord(file, nextState);
     invalidateProposalTree();
+    rememberProposalEdits();
     void updateProposalPreview(file, nextState);
   }
 
@@ -1589,20 +1670,14 @@
     try {
       const snap = await loadConflictProposal(repo, targetRef);
       if (!guard.isLive() || $currentRepoPath !== repo) return;
-      proposalSnapshot = snap;
+      keepProposalEdits(repo, null);
       proposalTargetBranch = snap.target_branch ?? "";
       proposalFileFilter = "";
       proposalCustomDrafts = {};
-      const nextStates: Record<string, ProposalFileEditState> = {};
-      const nextChoices: Record<string, ProposalResolutionChoiceInput> = {};
-      for (const file of snap.files) {
-        const initState = createInitialProposalFileState(file);
-        nextStates[file.file_path] = initState;
-        const status = evaluateProposalFileResolution(file, initState);
-        if (status.choice) nextChoices[file.file_path] = status.choice;
-      }
-      proposalFileStates = nextStates;
-      proposalChoices = nextChoices;
+      const nextStates = Object.fromEntries(
+        snap.files.map((file) => [file.file_path, createInitialProposalFileState(file)]),
+      );
+      openProposal(repo, snap, nextStates);
       const firstUnresolved = snap.files.find((f) => !evaluateProposalFileResolution(f, nextStates[f.file_path]).resolved);
       const initialFile = firstUnresolved ?? snap.files[0] ?? null;
       proposalSelectedFile = initialFile?.file_path ?? null;
@@ -1656,7 +1731,8 @@
     const snap = proposalSnapshot;
     const targetBranch = proposalTargetBranch.trim();
     if (!repo || !snap || !targetBranch) return;
-    const resolutions = buildProposalResolutionsPayload(snap, proposalFileStates);
+    const states = proposalFileStates;
+    const resolutions = buildProposalResolutionsPayload(snap, states);
     if (!resolutions) {
       proposalError = "Resolve every file without conflict markers before verifying and landing.";
       return;
@@ -1677,6 +1753,8 @@
         commit_message: null,
       });
       if (proposalSnapshot === snap) landedProposal = outcome;
+      // Landed, also when the reader has left. Edits made since are not in it.
+      if (keptProposalEdits(repo)?.fileStates === states) keepProposalEdits(repo, null);
       await Promise.all([refreshProposalRefs(false), repoStore.refresh(repo)]);
     } catch (e) {
       if (proposalSnapshot === snap) proposalError = formatError(e);
@@ -1686,32 +1764,14 @@
     }
   }
 
-  repoScope(() => $currentRepoPath, () => {
-    proposalLoadGuard?.cancel();
+  untrack(() => restoreProposalEdits($currentRepoPath));
+  repoScope(() => $currentRepoPath, (repo) => {
+    rememberProposalEdits();
     proposalListGuard?.cancel();
-    proposalPreviewGuard?.cancel();
-    proposalBuildGuard?.cancel();
-    clearProposalTimers();
-    proposalLoading = false;
-    proposalBuilding = false;
     proposalItems = [];
     selectedProposalRef = "";
-    proposalSnapshot = null;
-    proposalTargetBranch = "";
-    proposalChoices = {};
-    proposalFileStates = {};
-    proposalSelectedFile = null;
-    proposalFileFilter = "";
-    proposalCustomDrafts = {};
-    proposalPreview = null;
-    proposalPreviewError = null;
-    proposalPreviewing = false;
-    proposalActiveChunk = null;
-    proposalBlockPage = 0;
-    proposalPreviewExpanded = false;
-    proposalError = null;
-    resolvedProposalTree = null;
-    landedProposal = null;
+    resetProposalWorkspaceState();
+    restoreProposalEdits(repo);
   });
 
   $effect(() => {
@@ -1732,6 +1792,8 @@
       if (!refName) return;
       proposalPanelOpen = true;
       selectedProposalRef = refName;
+      // Coming back to a proposal with edits continues it.
+      if (proposalHasEdits && proposalSnapshot?.proposal_ref === refName) return;
       void inspectProposal(refName);
     });
   });
