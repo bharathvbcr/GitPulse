@@ -302,26 +302,26 @@ fn s2_03_gone_cwd_clean_exit_bounds_and_corrupt_row() {
         ledger.record_spawn(spawn_spec(&tid, "claude", None, &repo, &repo, None));
         ledger.record_exit(&tid, ExitFacts::reaped(false, Some(0), None));
     }
-    let persisted_lines = fs::read_to_string(&ledger_path)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .count();
+    let db_path = ledger_path.with_extension("sqlite");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let persisted_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM session_ledger_rows", [], |r| r.get(0))
+        .unwrap();
     assert!(
-        persisted_lines <= MAX_LEDGER_ROWS,
-        "expected <= {MAX_LEDGER_ROWS} lines, got {persisted_lines}"
+        (persisted_rows as usize) <= MAX_LEDGER_ROWS,
+        "expected <= {MAX_LEDGER_ROWS} rows, got {persisted_rows}"
     );
+    drop(conn);
     drop(ledger);
 
-    // Corrupt line in JSONL surfaces as Unreadable ("unreadable") and can be dismissed.
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .open(&ledger_path)
-        .unwrap();
+    // Corrupt line in a legacy JSONL file imports as Unreadable ("unreadable") and can be dismissed.
+    let corrupt_dir = TempDir::new().unwrap();
+    let corrupt_jsonl = corrupt_dir.path().join("terminal-sessions.v1.jsonl");
+    let mut file = fs::File::create(&corrupt_jsonl).unwrap();
     writeln!(file, "{{not-valid-json").unwrap();
     drop(file);
 
-    let reopened = SessionLedger::open(&ledger_path);
+    let reopened = SessionLedger::open(&corrupt_jsonl);
     let view_with_corrupt = reopened.view();
     assert_eq!(view_with_corrupt.unreadable_count, 1);
     let corrupt = view_with_corrupt

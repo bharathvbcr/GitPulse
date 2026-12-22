@@ -1735,3 +1735,83 @@ fn format3_rebind_errors_fire_before_any_live_file_is_touched() {
         "cannot read stack lease",
     );
 }
+
+#[test]
+fn sqlite_session_ledger_export_import_and_rebind_round_trip() {
+    let tmp = TestDir::new();
+    let repo_a = tmp.path().join("vm-a/repo");
+    let cfg_a = tmp.path().join("vm-a/config");
+    fs::create_dir_all(repo_a.join("packages/app")).unwrap();
+    fs::create_dir_all(&cfg_a).unwrap();
+    create_minimal_git_repo(&repo_a);
+    let canon_a = repo_a.canonicalize().unwrap();
+
+    let db_a = cfg_a.join(waylode_lib::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+    let ledger_a = waylode_lib::terminal::session_ledger::SessionLedger::open(&db_a);
+    let row_id = ledger_a.record_spawn(waylode_lib::terminal::session_ledger::NewSessionRow {
+        terminal_id: "term-mig-1".into(),
+        launcher: "claude".into(),
+        native_id: Some("6f0a6d1e-1111-4222-8333-444455557777".into()),
+        repo_path: canon_a.to_string_lossy().into_owned(),
+        start_dir: Some(canon_a.join("packages/app").to_string_lossy().into_owned()),
+        cwd: canon_a.join("packages/app").to_string_lossy().into_owned(),
+        mode: None,
+        reopen_row_id: None,
+        parent_row_id: None,
+    });
+    assert_eq!(ledger_a.mark_app_quit(), 1);
+    drop(ledger_a);
+
+    let archive = tmp.path().join("sqlite-ledger.tar");
+    let export_rep = export_workspace(&ExportOptions {
+        repo_root: canon_a.clone(),
+        config_dir: cfg_a,
+        output_archive: archive.clone(),
+    })
+    .unwrap();
+    assert!(export_rep
+        .included_stores
+        .iter()
+        .any(|s| s == waylode_lib::terminal::session_ledger::SESSION_LEDGER_DB_FILE));
+
+    let repo_b = tmp.path().join("vm-b/moved-repo");
+    let cfg_b = tmp.path().join("vm-b/config");
+    fs::create_dir_all(repo_b.join("packages/app")).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_b);
+    let canon_b = repo_b.canonicalize().unwrap();
+
+    let import_rep = import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+    })
+    .unwrap();
+    assert!(import_rep
+        .restored_stores
+        .iter()
+        .any(|s| s == waylode_lib::terminal::session_ledger::SESSION_LEDGER_DB_FILE));
+
+    let rebind_rep = rebind_workspace(&RebindOptions {
+        old_root: canon_a,
+        new_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+    })
+    .unwrap();
+    assert_eq!(rebind_rep.terminal_rows_updated, 1);
+
+    let db_b = cfg_b.join(waylode_lib::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+    let ledger_b = waylode_lib::terminal::session_ledger::SessionLedger::open(&db_b);
+    let view = ledger_b.view();
+    let offer = view
+        .offers
+        .iter()
+        .find(|o| o.row_id == row_id)
+        .expect("rebound sqlite row must exist after import + rebind");
+    assert_eq!(offer.repo_path, canon_b.to_string_lossy());
+    assert_eq!(
+        offer.start_dir.as_deref(),
+        Some(canon_b.join("packages/app").to_string_lossy().as_ref())
+    );
+    assert_eq!(offer.cwd, canon_b.join("packages/app").to_string_lossy());
+}
