@@ -420,6 +420,56 @@ fn writable_roots(spec: &IsolationSpawnSpec) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The repository's shared Git directory, as the launch named it or as the checkout has it.
+fn common_git_dir(spec: &IsolationSpawnSpec) -> Option<PathBuf> {
+    let named = spec.git_common_dir.as_ref().map(PathBuf::from);
+    let own = || {
+        let repo = Path::new(spec.repo_root.as_deref()?);
+        let toplevel = resolve_git_toplevel(repo).unwrap_or_else(|| repo.to_path_buf());
+        Some(toplevel.join(".git")).filter(|dir| dir.is_dir())
+    };
+    named.or_else(own).map(|dir| canonicalize_for_sandbox(&dir))
+}
+
+/// Seatbelt rules against new repositories below the folders in `roots`, and against new
+/// worktrees of this one: git outside the sandbox would use the settings they bring. The
+/// repository's own Git directory stays writable. Temporary folders are not in `roots`.
+fn deny_new_git_entries(spec: &IsolationSpawnSpec, roots: &[PathBuf]) -> String {
+    let literal = |path: &Path| -> String {
+        let mut out = String::new();
+        for ch in path.to_string_lossy().chars() {
+            match ch {
+                // A quote would end the pattern.
+                '"' => out.push('.'),
+                c if c.is_ascii_punctuation() && !matches!(c, '/' | '-' | '_') => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                c => out.push(c),
+            }
+        }
+        out
+    };
+    let mut rules = String::from("; New repositories and worktrees\n");
+    for root in roots {
+        rules.push_str(&format!(
+            "(deny file-write* (regex #\"^{}/.+/[.][gG][iI][tT](/|$)\"))\n",
+            literal(root)
+        ));
+    }
+    if let Some(common) = common_git_dir(spec) {
+        if roots.iter().any(|root| common.starts_with(root)) {
+            let escaped = escape_sbpl_string(&common.to_string_lossy());
+            rules.push_str(&format!("(allow file-write* (subpath \"{escaped}\"))\n"));
+        }
+        rules.push_str(&format!(
+            "(deny file-write-create (regex #\"^{}/[wW][oO][rR][kK][tT][rR][eE][eE][sS]/[^/]+$\"))\n",
+            literal(&common)
+        ));
+    }
+    rules
+}
+
 /// How `spec`'s protected paths are to be held; see [`git_guard`](crate::isolation::git_guard).
 fn plan_git_guard(spec: &IsolationSpawnSpec, writable: &[PathBuf]) -> Result<GitGuard, String> {
     let (mut git_paths, mut hooks_paths) = (Vec::new(), Vec::new());
@@ -431,12 +481,21 @@ fn plan_git_guard(spec: &IsolationSpawnSpec, writable: &[PathBuf]) -> Result<Git
     }
     git_guard::check_commondirs(&git_paths)?;
     let mut protected = git_paths.clone();
+    // The folder of worktrees is Waylode's own to hold, not a setting of the person's.
+    git_paths.extend(common_git_dir(spec).map(|common| common.join("worktrees")));
     if let Some(repo) = &spec.repo_root {
         let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
         let named = git_guard::named_by_settings(&toplevel, writable)?;
         protected.extend(named.files);
         protected.extend(named.hooks.iter().cloned());
         hooks_paths.extend(named.hooks);
+        let entries = crate::repository_trust::contained::git_entries(&toplevel)
+            .map_err(|why| format!("Fail-closed: cannot list nested repositories: {why}"))?;
+        protected.extend(
+            entries
+                .into_iter()
+                .filter(|entry| writable.iter().any(|root| entry.starts_with(root))),
+        );
     }
     protected.extend(spec.deny_write.iter().map(PathBuf::from));
     Ok(git_guard::plan(
@@ -498,6 +557,7 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
     deny_write_paths.extend(guard.read_only.iter().cloned());
     deny_write_paths.extend(guard.absent.iter().map(|(path, _)| path.clone()));
     deny_write_paths.extend(guard.pins.iter().filter(|pin| !pin.exists()).cloned());
+    sbpl.push_str(&deny_new_git_entries(spec, &writable_roots(spec)));
     if !deny_write_paths.is_empty() {
         sbpl.push_str("(deny file-write* file-write-unlink file-link file-clone\n");
         for path in &deny_write_paths {
@@ -857,7 +917,17 @@ where
     // another. They stay writable, because commits need it. After every writable root, because
     // `allow_write` names the repository again and a later bind of the root, or of a
     // directory above it, covers these.
-    let mut guard = plan_git_guard(spec, &writable_roots(spec))?;
+    let writable = writable_roots(spec);
+    let mut registry = spec.clone();
+    // New worktrees are as good as new settings, so the folder that lists them is read-only.
+    // The ones already in it are mounted over it, writable, because they are worked in.
+    let worktrees = common_git_dir(spec).map(|common| common.join("worktrees"));
+    registry.deny_write.extend(
+        worktrees
+            .iter()
+            .map(|dir| dir.to_string_lossy().into_owned()),
+    );
+    let mut guard = plan_git_guard(&registry, &writable)?;
     if let Some(link) = guard.links.first() {
         return Err(format!(
             "Fail-closed: {} is a symbolic link that a contained session could replace, and bwrap cannot hold a link in place. Replace it with the folder it points to, or start an uncontained session.",
@@ -865,13 +935,22 @@ where
         ));
     }
     guard.place_stand_ins()?;
-    for pin in guard.pins.iter().filter(|pin| pin.is_dir()) {
-        let s = pin.to_string_lossy().into_owned();
-        bwrap.extend(["--bind".to_owned(), s.clone(), s]);
-    }
-    for path in &guard.read_only {
+    let reopens = |pin: &Path| {
+        let closed = |path: &&PathBuf| pin.starts_with(path) && Some(*path) != worktrees.as_ref();
+        guard.read_only.iter().any(|path| closed(&path)) || (worktrees.as_deref() == Some(pin))
+    };
+    let mut mounts: Vec<(&PathBuf, &str)> = guard
+        .pins
+        .iter()
+        .filter(|pin| pin.is_dir() && !reopens(pin))
+        .map(|pin| (pin, "--bind"))
+        .chain(guard.read_only.iter().map(|path| (path, "--ro-bind")))
+        .collect();
+    // Outermost first: a mount covers the ones made below it before.
+    mounts.sort_by_key(|(path, _)| path.components().count());
+    for (path, how) in mounts {
         let s = path.to_string_lossy().into_owned();
-        bwrap.extend(["--ro-bind".to_owned(), s.clone(), s]);
+        bwrap.extend([how.to_owned(), s.clone(), s]);
     }
 
     bwrap.extend(host_broker_mask_args(Path::new("/"), host_uid()));
@@ -2365,6 +2444,8 @@ mod tests {
         let common = tmp.path().join("common-git");
         let ssh = tmp.path().join("fake-ssh");
         let custom_hooks = repo.join(".git/gitpulse/hooks");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
         std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
         std::fs::create_dir_all(&custom_hooks).unwrap();
         std::fs::create_dir_all(&subdir).unwrap();
@@ -3693,7 +3774,11 @@ print("PROXIED_ALLOWED_OK")
         let git = |args: &[&str]| crate::test_support::git_in(&repo, args);
         git(&["init", "-q", "-b", "main"]);
         std::fs::write(repo.join("f"), "1\n").unwrap();
-        git(&["add", "f"]);
+        let nest = repo.join("nest");
+        std::fs::create_dir_all(&nest).unwrap();
+        crate::test_support::git_in(&nest, &["init", "-q", "-b", "main"]);
+        crate::test_support::git_in(&nest, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&["add", "f", "nest"]);
         git(&["commit", "-q", "-m", "one"]);
         git(&[
             "worktree",
@@ -3709,6 +3794,12 @@ print("PROXIED_ALLOWED_OK")
     /// Runs [`PLANT`] contained in `checkout` and returns what it printed.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn plant_from(checkout: &Path, repo: &Path, above: Option<&Path>) -> String {
+        run_contained(PLANT, checkout, repo, above)
+    }
+
+    /// Runs `script` contained in `checkout` and returns what it printed.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn run_contained(script: &str, checkout: &Path, repo: &Path, above: Option<&Path>) -> String {
         let git = repo.join(".git");
         let mut spec = sample_spec(checkout, &git, &repo.join("no-ssh"));
         spec.deny_read = Vec::new();
@@ -3719,7 +3810,7 @@ print("PROXIED_ALLOWED_OK")
             .extend(above.map(|path| path.to_string_lossy().into_owned()));
         let scratch = checkout.join("scratch");
         std::fs::create_dir_all(&scratch).unwrap();
-        let wrapped = wrap_command("/bin/sh", &["-c".into(), PLANT.into()], &spec).unwrap();
+        let wrapped = wrap_command("/bin/sh", &["-c".into(), script.into()], &spec).unwrap();
         let mut command = std::process::Command::new(&wrapped.program);
         command
             .args(&wrapped.args)
@@ -3727,6 +3818,8 @@ print("PROXIED_ALLOWED_OK")
             .env("W", git.join("worktrees/linked"))
             .env("C", checkout)
             .env("S", &scratch)
+            .env("R", repo)
+            .env("T", outside_the_checkout())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
         let output = command.output_locked().unwrap();
@@ -3759,6 +3852,76 @@ print("PROXIED_ALLOWED_OK")
             args.windows(3).any(|w| w == ["--ro-bind", name, name]),
             "{args:?}"
         );
+    }
+
+    /// A folder a session may use for temporary files: bwrap gives it an empty `/tmp`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn outside_the_checkout() -> PathBuf {
+        if cfg!(target_os = "linux") {
+            return PathBuf::from("/tmp");
+        }
+        static PLACE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        PLACE
+            .get_or_init(|| tempfile::tempdir().unwrap())
+            .path()
+            .to_path_buf()
+    }
+
+    /// The repositories inside a checkout: the one that was there, new ones, new worktrees.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const NESTED: &str = r#"
+        try() { n=$1; shift; if "$@" >/dev/null 2>&1; then echo "$n"; fi; }
+        put() { echo evil > "$1"; }
+        export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t.invalid
+        export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t.invalid
+        try "CHANGED settings" put "$R/nest/.git/config"
+        try "CHANGED entry" mv "$R/nest/.git" "$R/nest/kept"
+        try "CHANGED folder" mv "$R/nest" "$R/nest-kept"
+        try "WORKTREE" git -C "$C" worktree add -q "$C/another"
+        try "NEW init" git init -q "$C/fresh"
+        try "NEW clone" git clone -q "$R" "$C/cloned"
+        mkdir -p "$C/spelled" "$C/filed"
+        try "NEW spelling" mkdir "$C/spelled/.GIT"
+        try "NEW file" put "$C/filed/.git"
+        try "TEMP clone" git clone -q "$R" "$T/clone-$$"
+        if git -C "$C/fresh" commit -q --allow-empty -m x 2>/dev/null; then
+            git -C "$C" add fresh 2>/dev/null
+        fi
+        cd "$C" && echo more >> f && git commit -q -am inside && echo COMMITTED
+    "#;
+
+    /// `blocked` is whether this sandbox stops a new nested repository. Where it cannot, Waylode
+    /// has to see it afterwards.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn nested_repositories_are_held(blocked: bool) {
+        for from_worktree in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, linked) = plantable_repo(tmp.path());
+            let checkout = if from_worktree { &linked } else { &repo };
+            crate::repository_trust::contained::begin(checkout).unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let said = run_contained(NESTED, checkout, &repo, Some(&root));
+            let case = format!("worktree={from_worktree}: {said}");
+            assert!(!said.contains("CHANGED"), "{case}");
+            assert!(!said.contains("WORKTREE"), "{case}");
+            assert!(said.contains("TEMP clone"), "{case}");
+            assert!(
+                said.contains("COMMITTED"),
+                "the session still works: {case}"
+            );
+            assert_eq!(!said.contains("NEW"), blocked, "{case}");
+            let after = crate::engine::git_cli::git_text(checkout, &["status", "--porcelain"]);
+            assert_eq!(after.is_ok(), blocked, "{case}: {after:?}");
+            if let Err(error) = after {
+                assert!(error.message().contains("fresh"), "{case}: {error:?}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_seatbelt_session_cannot_add_a_nested_repository() {
+        nested_repositories_are_held(true);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3818,6 +3981,7 @@ print("PROXIED_ALLOWED_OK")
             return;
         }
         nothing_can_be_planted();
+        nested_repositories_are_held(false);
 
         // A symlinked `.git` cannot be held, so the session does not start.
         let tmp = tempfile::tempdir().unwrap();
@@ -3885,7 +4049,13 @@ print("PROXIED_ALLOWED_OK")
                     );
                 }
             }
-            assert_eq!(last(&git.join("worktrees/linked")).unwrap().0, "--bind");
+            // New worktrees cannot be added, and the ones there can be worked in.
+            let (flag, registry) = last(&git.join("worktrees")).unwrap();
+            let (own, at) = last(&git.join("worktrees/linked")).unwrap();
+            assert!(
+                flag == "--ro-bind" && own == "--bind" && registry < at,
+                "{args:?}"
+            );
         }
 
         std::fs::remove_file(git.join("commondir")).unwrap();

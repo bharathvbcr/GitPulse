@@ -69,6 +69,7 @@ use std::time::UNIX_EPOCH;
 use crate::ledger::ids::fnv1a64;
 
 pub mod always_ask;
+pub(crate) mod contained;
 pub mod folder;
 mod inert;
 /// The inert config allowlist, for writers that must never make a repository
@@ -1016,6 +1017,8 @@ struct Resolution {
     scope: TrustScope,
     always_ask: bool,
     not_inert: Option<String>,
+    /// What a contained session left for a person to look at.
+    review: Option<contained::Review>,
 }
 
 /// The order is the policy. A person's explicit approval, in this process or
@@ -1033,6 +1036,15 @@ struct Resolution {
 /// where each of them admits, not once ahead of both (see [`resolve_in_with`]).
 fn resolve(current: &Identity) -> Result<Resolution, CommandError> {
     wait_for_migration();
+    // Before any approval: it was given to what was here before the session.
+    if let Some(review) = contained::review(&persistent_root()?, current) {
+        return Ok(Resolution {
+            scope: TrustScope::None,
+            always_ask: false,
+            not_inert: Some(review.reason.clone()),
+            review: Some(review),
+        });
+    }
     let session = sessions()
         .lock()
         .map_err(|_| "Repository trust state is unavailable")?
@@ -1042,6 +1054,7 @@ fn resolve(current: &Identity) -> Result<Resolution, CommandError> {
         scope,
         always_ask: false,
         not_inert: None,
+        review: None,
     };
     if session.is_some_and(|grant| covers(&grant, current)) {
         return Ok(done(TrustScope::Repository));
@@ -1085,6 +1098,7 @@ fn resolve_in_with(
         scope,
         always_ask: false,
         not_inert: None,
+        review: None,
     };
     let granted = match read_grant_with_fallback(root, legacy, current) {
         Ok(granted) => granted,
@@ -1105,6 +1119,7 @@ fn resolve_in_with(
                 scope: TrustScope::None,
                 always_ask: true,
                 not_inert: None,
+                review: None,
             });
         }
     };
@@ -1116,6 +1131,7 @@ fn resolve_in_with(
             scope: TrustScope::None,
             always_ask: true,
             not_inert: None,
+            review: None,
         });
     }
     match folder::covering(root, current, member)? {
@@ -1142,6 +1158,7 @@ fn resolve_in_with(
             scope: TrustScope::None,
             always_ask: false,
             not_inert: Some(display_reason(&reason.0)),
+            review: None,
         }),
     }
 }
@@ -1448,6 +1465,7 @@ fn worktree_count(current: &Identity) -> u32 {
 pub fn inspect(repo_path: &str) -> Result<TrustPreview, CommandError> {
     let current = identity(repo_path)?;
     let resolution = resolve(&current)?;
+    contained::show(&current, resolution.review);
     Ok(TrustPreview {
         path: current.checkout.path.to_string_lossy().into_owned(),
         git_dir: current.git_dir.path.to_string_lossy().into_owned(),
@@ -1783,6 +1801,10 @@ fn require_identified_with(
         folder::parent_offer(&current.common_dir.path)
     });
     let mut refusal = refusal_text(HEADLESS, &current, predates, parent.as_deref());
+    if let Some(review) = &resolution.review {
+        refusal.push(' ');
+        refusal.push_str(&review.notice);
+    }
     if resolution.scope == TrustScope::Inert {
         // Not a contradiction to be left for the reader to resolve: Git and the
         // read tools work here already, and this is the thing that does not.
@@ -2128,8 +2150,8 @@ fn grant_as(
     }
     let granted = Grant {
         version: GRANT_VERSION,
-        repository: current.common_dir,
-        approved: current.checkout,
+        repository: current.common_dir.clone(),
+        approved: current.checkout.clone(),
         granted_by: Some(source),
         granted_at: Some(now_secs()),
         had_token: false,
@@ -2155,7 +2177,8 @@ fn grant_as(
             repository_path.display()
         );
     }
-    result
+    result?;
+    contained::accept(&persistent_root()?, &current)
 }
 
 /// Records a session grant, within [`MAX_SESSION_GRANTS`].
@@ -2200,12 +2223,16 @@ pub fn grant_confirmed_as(
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<(), CommandError> {
     let preview = inspect(repo_path)?;
-    let message = format!(
+    let mut message = format!(
         "Trust the repository at:\n\n{}\n\nWaylode and its agents will be allowed to run \
          this repository's Git hooks, filters and tools on this computer. Only continue if you \
          trust everyone who can change it.",
         preview.path
     );
+    if let Some(notice) = contained::shown_notice(&preview.path) {
+        message.push_str("\n\n");
+        message.push_str(&notice);
+    }
     if !confirm("Trust this repository?", &message) {
         return Err("Repository was not trusted: the approval was not confirmed".into());
     }
@@ -2322,7 +2349,7 @@ fn list_grants_in(root: &Path) -> Result<GrantList, CommandError> {
         }
         // Records of the kinds an older build does not know. They are read by
         // their own modules, which decide what they mean.
-        if folder::is_record(name) || always_ask::is_record(name) {
+        if folder::is_record(name) || always_ask::is_record(name) || contained::is_record(name) {
             others.push(path);
             continue;
         }
@@ -2481,7 +2508,7 @@ fn migrate_entry(root: &Path, path: &Path) {
     }
     // A trusted folder or an "always ask": named by the hash of the path it
     // binds, so there is nothing to move.
-    if folder::is_record(name) || always_ask::is_record(name) {
+    if folder::is_record(name) || always_ask::is_record(name) || contained::is_record(name) {
         return;
     }
     if !name.ends_with(".json") {

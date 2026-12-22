@@ -60,7 +60,7 @@ fn stand_in(path: &Path, is_hooks_path: bool, is_git_path: bool) -> Option<Stand
         "commondir" => Some(StandIn::File(".\n")),
         "config.worktree" => Some(StandIn::File("")),
         _ if linked => None,
-        "hooks" | "modules" => Some(StandIn::Folder),
+        "hooks" | "modules" | "worktrees" => Some(StandIn::Folder),
         _ => Some(StandIn::None),
     }
 }

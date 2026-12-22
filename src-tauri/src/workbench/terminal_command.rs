@@ -957,6 +957,7 @@ pub(crate) fn apply_isolation_posture(
                 policy,
                 home_dir.as_deref(),
             )?;
+            crate::repository_trust::contained::begin(repo_root)?;
 
             let mut updated = args.unwrap_or_default();
             let claude_entries = strategy.claude_settings_entries();

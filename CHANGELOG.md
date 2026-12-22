@@ -103,9 +103,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **Contained sessions of Grok and raw shells protect more of `.git`.** Git's settings,
   the files they include, the hooks folder they name and the folders above them are
-  read-only. To hold missing names on Linux, Waylode adds a few small files to
-  `.git`, which stay. `docs/SECURITY.md` lists what is protected on each platform and
+  read-only. On macOS new repositories and worktrees inside the checkout are refused; on
+  Linux new worktrees are. To hold missing names on Linux, Waylode adds a few small files
+  to `.git`, which stay. `docs/SECURITY.md` lists what is protected on each platform and
   what is not, including your own terminal.
+- **Waylode notices nested repositories that a contained session left.** If the index
+  lists a new or changed one, Waylode does not run Git in that checkout until you trust the
+  repository again. The prompt names it. Nothing is deleted.
 - **Linux needs bubblewrap for a contained session in a repository.** Where only Landlock
   is available the session is refused, and the message says how to allow bwrap.
 - **Waylode does not continue a rebase, pick or revert that would run a command.** It
