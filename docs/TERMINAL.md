@@ -450,7 +450,8 @@ standard engine, and the one a terminal gets when
 - the engine failed.
 
 The same settings row says how many open terminals each engine draws and why Rust
-was given up, and Diagnostics has the reason. `data-engine` on
+was given up. **Copy report** in Diagnostics has the same line, and no terminal
+content. `data-engine` on
 `[data-terminal-session]` names the engine of one terminal.
 
 **When the engine fails.** An engine that can still answer hands over its screen
@@ -471,7 +472,34 @@ which CI does on macOS.
 
 **The page's `script-src 'self'` stays as it is.** It refuses WebAssembly in the
 page. The worker's script is a response of its own, without that policy, and may
-compile it (checked in WKWebView on macOS).
+compile it. That was checked in WKWebView on macOS, not yet in WebKitGTK or
+WebView2. `scripts/terminal-worker-csp-contract.test.ts` fails if the vendored
+framework starts to send the policy with scripts; if a web view refuses anyway,
+the refusal is the fallback reason.
+
+### Looking at it by hand
+
+What the automated checks cannot judge is how it feels. In the app, with
+**Settings → Appearance → Rust terminal engine** open once to see that the
+terminals are "on the Rust engine":
+
+1. `seq 1 20000`, then scroll with the trackpad: slowly, fast, and letting it
+   coast to a stop. Text moves by pixels, never by jumps of a row, and does not
+   shake when it stops.
+2. The same while `while true; do date; sleep 0.05; done` runs. The rows you read
+   stay where they are. Type a letter: the view returns to the prompt.
+3. Work in Claude Code or Codex for a few minutes. No flicker, no half-drawn
+   frame, no blank pane; typing shows at once while it streams.
+4. `vim` or `less` on a long file: scrolling, a mouse click, leaving it brings the
+   shell's screen back.
+5. Drag the window's edge and a split's divider: lines rewrap without a blank frame.
+6. Cmd+F for a word far up; open a link and a `path:line`; double-click a word and
+   copy it; paste several lines.
+7. Any input method you use, and accents (Option+E, E) with **Option as Meta** off.
+8. Reload the window: the tab in front still has its output.
+
+Then switch the setting off and open a new terminal to compare with the standard
+engine.
 
 The rest of this page describes xterm.js where it names it.
 

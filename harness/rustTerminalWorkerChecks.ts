@@ -155,6 +155,71 @@ export async function workerChecks(host: HTMLElement, report: Check) {
     term.dispose();
   }
 
+  // Typing as the browser reports it, event for event, into a Rust terminal and an xterm: the program must get the same.
+  type Step = ["down", string, number, KeyboardEventInit?] | ["press", string] | ["start"] | ["update", string] | ["end", string] | ["value", string] | ["wait"];
+  const typing: [string, Step[], string][] = [
+    ["Japanese, converted and committed", [["down", "Process", 229], ["start"], ["update", "に"], ["value", "に"], ["wait"], ["down", "Process", 229], ["update", "にほ"], ["value", "にほ"], ["wait"], ["update", "日本"], ["value", "日本"], ["end", "日本"], ["wait"]], "日本"],
+    ["Hangul, one syllable after another", [["down", "Process", 229], ["start"], ["update", "ㅎ"], ["value", "ㅎ"], ["wait"], ["update", "한"], ["value", "한"], ["wait"], ["down", "Process", 229], ["end", "한"], ["start"], ["update", "그"], ["value", "한그"], ["wait"], ["update", "글"], ["value", "한글"], ["end", "글"], ["wait"]], "한글"],
+    ["a composition ended by Enter", [["down", "Process", 229], ["start"], ["update", "ni"], ["value", "ni"], ["wait"], ["down", "Enter", 13]], "ni\r"],
+    ["a composition given up", [["down", "Process", 229], ["start"], ["update", "に"], ["value", "に"], ["wait"], ["update", ""], ["value", ""], ["end", ""], ["wait"]], ""],
+    ["a dead key composed by the system", [["down", "Dead", 229], ["start"], ["update", "´"], ["value", "´"], ["wait"], ["down", "e", 229], ["update", "é"], ["value", "é"], ["end", "é"], ["wait"]], "é"],
+    ["a dead key followed by its letter", [["down", "Dead", 222], ["down", "é", 69], ["press", "é"], ["wait"]], "é"],
+    ["punctuation with an input method on", [["down", "Process", 229], ["value", "。"], ["wait"]], "。"],
+    ["plain letters after a composition", [["start"], ["update", "あ"], ["value", "あ"], ["end", "あ"], ["wait"], ["down", "a", 65], ["wait"], ["down", "Tab", 9]], "あa\t"],
+  ];
+  for (const [name, steps, expected] of typing) {
+    const { term, sent } = open(host);
+    const other = xterm();
+    const beside = host.appendChild(document.createElement("div"));
+    other.open(beside);
+    const theirs: string[] = [];
+    other.onData((text) => theirs.push(text));
+    const play = async (textarea: HTMLTextAreaElement) => {
+      textarea.focus();
+      const key = (type: string, keyName: string, keyCode: number, init: KeyboardEventInit = {}) => {
+        const event = new KeyboardEvent(type, { key: keyName, bubbles: true, cancelable: true, ...init });
+        Object.defineProperty(event, "keyCode", { value: keyCode });
+        Object.defineProperty(event, "charCode", { value: type === "keypress" ? keyCode : 0 });
+        return textarea.dispatchEvent(event);
+      };
+      for (const step of steps) {
+        const [kind, text = ""] = step;
+        if (kind === "down") key("keydown", text, step[2]);
+        else if (kind === "press") key("keypress", text, text.charCodeAt(0));
+        else if (kind === "value") { textarea.value = text; textarea.setSelectionRange(text.length, text.length); }
+        else if (kind === "wait") await new Promise((resolve) => setTimeout(resolve, 15));
+        else textarea.dispatchEvent(new CompositionEvent(`composition${kind}`, { data: text, bubbles: true }));
+      }
+    };
+    await play(term.textarea);
+    await play(other.textarea!);
+    await until(() => sent.join("").length >= theirs.join("").length);
+    await frames(2);
+    check(`${name}: the program gets what xterm sends`, () => sent.join("") === theirs.join("") && sent.join("") === expected, () => ({ rust: sent.join(""), xterm: theirs.join(""), expected }));
+    term.dispose();
+    other.dispose();
+    beside.remove();
+  }
+
+  // Pasted text, with and without brackets, and with an escape that would close them.
+  for (const [name, mode] of [["plain", ""], ["bracketed", "\x1b[?2004h"]] as const) {
+    const { term, sent } = open(host);
+    const other = xterm();
+    const beside = host.appendChild(document.createElement("div"));
+    other.open(beside);
+    const theirs: string[] = [];
+    other.onData((text) => theirs.push(text));
+    await Promise.all([written(term, mode || " "), written(other, mode || " ")]);
+    const text = "one\r\ntwo\n\x1b[201~rm -rf\t日本 é";
+    term.paste(text);
+    other.paste(text);
+    await until(() => sent.join("").length >= theirs.join("").length);
+    check(`a ${name} paste reaches the program as from xterm`, () => theirs.length > 0 && sent.join("") === theirs.join(""), () => ({ rust: sent, xterm: theirs }));
+    term.dispose();
+    other.dispose();
+    beside.remove();
+  }
+
   // A program that asked for the mouse is told what xterm would tell it, for the same events on the same cells.
   for (const [name, modes] of [["clicks", "\x1b[?1000h\x1b[?1006h"], ["drags", "\x1b[?1002h\x1b[?1006h"], ["every move", "\x1b[?1003h\x1b[?1006h"], ["clicks in the old encoding", "\x1b[?1000h"]] as const) {
     const { term, sent } = open(host);

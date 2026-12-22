@@ -435,8 +435,21 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       if (rustEngine) (await import("./rustRowsMirror.ts")).mirrorRustRows();
       /** The terminal workers the page started, so that one can be made to fall silent. */
       const terminalWorkers = [];
+      // `?only=loss&loss=` is how the engine is lost: `hang` (the gate's), `crash`, or a worker that is there and
+      // never says a word (`mute`) or may not compile its module (`refused`), from the first terminal on.
+      const loss = params.get("loss") ?? "hang";
+      const neverRuns = loss === "mute" || loss === "refused";
       if (rustEngine) window.Worker = class extends Worker {
-        constructor(url, options) { super(url, options); if (options?.name === "terminal") terminalWorkers.push(this); }
+        constructor(url, options) {
+          super(url, options);
+          if (options?.name !== "terminal") return;
+          terminalWorkers.push(this);
+          if (!neverRuns) return;
+          let hear = null;
+          Object.defineProperty(this, "onmessage", { get: () => hear, set: (run) => { hear = run; } });
+          this.postMessage = () => {};
+          if (loss === "refused") setTimeout(() => hear?.({ data: { t: "failed", id: null, reason: "CompileError: refused by the policy", alive: false } }), 50);
+        }
       };
       interfaceStore.setTerminalRustEngine(rustEngine);
       interfaceStore.setTerminalGpu(rustEngine);
@@ -5266,17 +5279,17 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const { adoptDetachedSessions } = await import("../src/lib/terminal/detachedSessions.ts");
           const { terminalEngineStatus } = await import("../src/lib/terminal/engineStatus.ts");
           const { get } = await import("svelte/store");
+          // xterm draws with the GPU here and leaves no rows in the page: its buffer is read instead.
+          const xterms = [];
+          const { Terminal: XTerm } = await import("@xterm/xterm");
+          const openXterm = XTerm.prototype.open;
+          XTerm.prototype.open = function (...args) { xterms.push(this); return openXterm.apply(this, args); };
           interfaceStore.setTerminalGpu(true);
           await adoptDetachedSessions();
           await repoStore.openRepo(REPO);
           repoStore.setTerminalOpen(true);
           const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return !!predicate(); };
           const pane = () => visible("[data-terminal-session]")[0];
-          // xterm draws with the GPU here and leaves no rows in the page: its buffer is read instead.
-          const xterms = [];
-          const { Terminal: XTerm } = await import("@xterm/xterm");
-          const openXterm = XTerm.prototype.open;
-          XTerm.prototype.open = function (...args) { xterms.push(this); return openXterm.apply(this, args); };
           const text = () => {
             const xterm = xterms.find((t) => t.element?.getClientRects().length);
             if (!xterm) return visible(".xterm-rows > div").map((row) => row.textContent.trimEnd()).join("\n");
@@ -5293,10 +5306,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const shown = [await show("loss-2"), await show("loss-1")];
           for (const id of ids) printTo(id, `${id} on rust\r\n`);
           await until(() => times("loss-1 on rust"), 3000);
-          check("both terminals run on the Rust engine", () => shown.every(Boolean) && pane().dataset.engine === "rust" && terminalWorkers.length === 1, () => JSON.stringify({ shown, engine: pane()?.dataset.engine, workers: terminalWorkers.length, text: text() }));
+          if (!neverRuns) check("both terminals run on the Rust engine", () => shown.every(Boolean) && pane().dataset.engine === "rust" && terminalWorkers.length === 1, () => JSON.stringify({ shown, engine: pane()?.dataset.engine, workers: terminalWorkers.length, text: text() }));
           const before = { spawned: report.spawned, killed: report.killed, writes: report.writes };
+          if (loss === "crash") terminalWorkers[0].dispatchEvent(new ErrorEvent("error", { message: "the module crashed" }));
           // Deaf and mute, as a worker stuck in a loop is.
-          terminalWorkers[0].postMessage = () => {};
+          else terminalWorkers[0].postMessage = () => {};
           terminalWorkers[0].onmessage = null;
           for (const id of ids) printTo(id, `${id} into the silence\r\n`);
           const went = await until(() => pane().dataset.engine === "xterm", 30000);
@@ -5312,7 +5326,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("the programs keep running and are typed nothing", () => report.spawned === before.spawned && report.killed === before.killed && report.writes === before.writes, () => JSON.stringify({ before, spawned: report.spawned, killed: report.killed, writes: report.writes }));
           check("no acknowledgement reaches the host after the old view let go", () => acks.some((ack) => ids.includes(ack.sessionId)) && refusedAcks.length === 0, () => JSON.stringify(refusedAcks));
           check("neither terminal reports an error", () => !/Couldn't show this terminal's output|acknowledgement failed|not painted/.test(document.body.textContent));
-          check("the reason is kept for Settings", () => /did not answer/.test(get(terminalEngineStatus).fallback ?? ""), () => JSON.stringify(get(terminalEngineStatus)));
+          check("the reason is kept for Settings", () => ({ hang: /did not answer/, mute: /did not answer/, crash: /the module crashed/, refused: /refused by the policy/ })[loss].test(get(terminalEngineStatus).fallback ?? ""), () => JSON.stringify(get(terminalEngineStatus)));
         } catch (error) {
           stopped(error);
         }

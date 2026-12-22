@@ -3,7 +3,7 @@
 
 import { get } from "svelte/store";
 import { describe, expect, it } from "vitest";
-import { countTerminal, describeTerminalEngines, noteEngineFallback, terminalEngineStatus } from "./engineStatus";
+import { countTerminal, describeTerminalEngines, noteEngineFallback, terminalEngineStatus, withTerminalEngineSection } from "./engineStatus";
 
 describe("terminal engine status", () => {
   it("counts each open terminal once, and says why Rust was given up", () => {
@@ -21,5 +21,14 @@ describe("terminal engine status", () => {
     second();
     third();
     expect(get(terminalEngineStatus)).toMatchObject({ rust: 0, xterm: 0 });
+  });
+
+  it("is in the diagnostics report, with secrets in a reason taken out", () => {
+    expect(withTerminalEngineSection("report", { rust: 0, xterm: 0, fallback: null })).toBe("report\n\nTerminal engine\n  No terminal is open.");
+    const token = `ghp_${"a1B2".repeat(9)}`;
+    const report = withTerminalEngineSection("report", { rust: 1, xterm: 0, fallback: `it stopped at ${token}` });
+    expect(report).toContain("1 terminal on the Rust engine");
+    expect(report).toContain("it stopped at");
+    expect(report).not.toContain(token);
   });
 });

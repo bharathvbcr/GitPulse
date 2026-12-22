@@ -80,6 +80,7 @@
     redactDiagnosticText,
     staleBuildNote,
   } from "../diagnostics/diagnostics";
+  import { terminalEngineStatus, withTerminalEngineSection } from "../terminal/engineStatus";
   import {
     backdropFade,
     backdropFadeOut,
@@ -414,6 +415,7 @@
   /** The full report from what is loaded now: frontend ring, backend tails, durable tail. */
   function assembleReport(): string {
     let report = withBackendLogSection(formatDiagnosticReport($diagnostics, new Date(), APP_VERSION, $diagnosticHealth), backendLines);
+    report = withTerminalEngineSection(report, $terminalEngineStatus);
     if (memoryReadError) {
       report = [
         report,

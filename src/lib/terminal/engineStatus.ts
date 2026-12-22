@@ -3,6 +3,7 @@
 
 /** Which engine this window's terminals run on, and why any that should run on Rust do not. */
 import { readonly, writable } from "svelte/store";
+import { redactDiagnosticText } from "../diagnostics/diagnostics";
 
 export type TerminalEngine = "rust" | "xterm";
 export interface TerminalEngineStatus {
@@ -37,4 +38,9 @@ export function describeTerminalEngines({ rust, xterm, fallback }: TerminalEngin
   const open = [rust && `${terminals(rust)} on the Rust engine`, xterm && `${terminals(xterm)} on the standard engine`].filter(Boolean);
   const parts = [open.length ? `Open now: ${open.join(", ")}.` : "", fallback ? `The Rust engine was not used: ${fallback}.` : ""].filter(Boolean);
   return parts.length ? parts.join(" ") : null;
+}
+
+/** Adds the status to a diagnostics report: counts and a reason, never what a terminal shows. */
+export function withTerminalEngineSection(report: string, status: TerminalEngineStatus): string {
+  return `${report}\n\nTerminal engine\n  ${redactDiagnosticText(describeTerminalEngines(status) ?? "No terminal is open.")}`;
 }
