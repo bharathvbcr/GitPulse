@@ -7541,6 +7541,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             };
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+            let trusted =
+                crate::repository_trust::TrustedRepoRoot::require(std::path::Path::new(&repo_path))
+                    .map_err(CommandError::into_message)?;
             let mut extra_text = Vec::new();
             if let Some(ref p) = a.prompt {
                 extra_text.push(p.clone());
@@ -7580,7 +7583,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .or_else(|| a.title.clone())
                     .unwrap_or_else(|| repo_path.clone()),
             };
-            if let Err(refusal) = coordinator.enforce_launch_gate(gate_req) {
+            if let Err(refusal) = coordinator.enforce_launch_gate(&trusted, gate_req) {
                 return Ok(json!({
                     "ok": false,
                     "refused": true,
@@ -7976,8 +7979,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_kickoff_agent" => {
             let a: KickoffAgentArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
+            let trusted = crate::repository_trust::TrustedRepoRoot::require(std::path::Path::new(
+                &a.repo_path,
+            ))
+            .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
             // Refuse before the lane claim, worktree creation, and task update below:
             // a kickoff that is refused at the post must not leave them behind.
@@ -8040,7 +8045,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 caller: "mcp.waylode_kickoff_agent".to_string(),
                 target_label: format!("{}:{}", a.task_id, branch),
             };
-            if let Err(refusal) = coordinator.enforce_launch_gate(gate_req) {
+            if let Err(refusal) = coordinator.enforce_launch_gate(&trusted, gate_req) {
                 return Ok(json!({
                     "ok": false,
                     "refused": true,

@@ -77,7 +77,7 @@ pub async fn cmd_terminal_spawn(
                 None => base,
             }
         };
-        if let Err(error) = enforce_terminal_spawn_preflight(
+        let trusted_repo = match enforce_terminal_spawn_preflight(
             &repo_path,
             &checkout_for_resume,
             program.as_deref(),
@@ -86,21 +86,24 @@ pub async fn cmd_terminal_spawn(
             session_id.as_deref(),
             override_conflicts.unwrap_or(false),
         ) {
-            if let Some(ref row_id) = reopen_row_id {
-                if state
-                    .session_ledger()
-                    .record_reopen_failure(row_id, error.message().to_owned())
-                    .is_some()
-                {
-                    state.session_ledger().emit_view(&app);
+            Ok(trusted) => trusted,
+            Err(error) => {
+                if let Some(ref row_id) = reopen_row_id {
+                    if state
+                        .session_ledger()
+                        .record_reopen_failure(row_id, error.message().to_owned())
+                        .is_some()
+                    {
+                        state.session_ledger().emit_view(&app);
+                    }
                 }
+                return Err(error);
             }
-            return Err(error);
-        }
-        let env = if let Some(provider) = program.as_deref() {
+        };
+        let env = if let (Some(provider), Some(ref trusted)) = (program.as_deref(), trusted_repo) {
             let collision_env = crate::workbench::terminal_command::apply_provider_collision_gate(
                 provider.trim(),
-                &checkout_for_resume,
+                trusted,
                 collision_hook.binary(),
             );
             crate::workbench::terminal_command::merge_env_overrides(env, collision_env)
@@ -952,20 +955,22 @@ pub(crate) fn enforce_terminal_spawn_preflight(
     prompt: Option<&str>,
     session_id: Option<&str>,
     override_conflicts: bool,
-) -> Result<(), CommandError> {
-    let is_agent_launcher = program
-        .map(str::trim)
-        .and_then(crate::terminal::session_identity::Launcher::from_name)
-        .is_some_and(|l| l != crate::terminal::session_identity::Launcher::Shell);
+) -> Result<Option<crate::repository_trust::TrustedRepoRoot>, CommandError> {
+    let is_agent_launcher = program.map(str::trim).is_some_and(|name| {
+        crate::terminal::session_identity::Launcher::from_name(name)
+            .is_some_and(|l| l != crate::terminal::session_identity::Launcher::Shell)
+            || crate::workbench::claude_hook::collision_guard_transport(name).is_some()
+    });
     if !is_agent_launcher {
-        return Ok(());
+        return Ok(None);
     }
     let Some(git_root) = crate::engine::git_cli::find_git_root(checkout_path)
         .or_else(|| crate::engine::git_cli::find_git_root(std::path::Path::new(repo_path)))
     else {
-        return Ok(());
+        return Ok(None);
     };
-    let git_root_str = git_root.to_string_lossy().into_owned();
+    let trusted = crate::repository_trust::TrustedRepoRoot::require(&git_root)?;
+    let git_root_str = trusted.path_str().into_owned();
     let checkout_str = checkout_path.to_string_lossy().into_owned();
     let extra_text: Vec<String> = [
         prompt.unwrap_or("").to_owned(),
@@ -997,12 +1002,13 @@ pub(crate) fn enforce_terminal_spawn_preflight(
         target_label: checkout_str,
     };
     crate::preflight_policy::LaunchCoordinator::for_repo(&git_root_str)
-        .enforce_launch_gate(gate_req)
-        .map(|_| ())
+        .enforce_launch_gate(&trusted, gate_req)
+        .map(|_| Some(trusted))
         .map_err(|refusal| match refusal.error {
             Some(err)
-                if err.origin()
-                    == Some(crate::ipc_error::IpcErrorKind::RepositoryTrustRequired) =>
+                if err.kind() == crate::ipc_error::IpcErrorKind::RepositoryTrustRequired
+                    || err.origin()
+                        == Some(crate::ipc_error::IpcErrorKind::RepositoryTrustRequired) =>
             {
                 err
             }
@@ -1099,5 +1105,65 @@ mod preflight_tests {
             true,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn untrusted_repo_with_override_conflicts_returns_trust_required_and_writes_nothing() {
+        use crate::procguard::LockedSpawn as _;
+
+        let untrusted = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .current_dir(untrusted.path())
+            .args(["init", "-q"])
+            .output_locked()
+            .unwrap();
+        assert!(init.status.success());
+
+        let repo_path = untrusted.path().to_str().unwrap();
+        for provider in ["codex", "cursor", "claude", "gemini", "opencode"] {
+            let err = enforce_terminal_spawn_preflight(
+                repo_path,
+                untrusted.path(),
+                Some(provider),
+                None,
+                Some("Run task"),
+                None,
+                true,
+            )
+            .expect_err("untrusted repo must fail even when override_conflicts=true");
+            assert_eq!(
+                err.kind(),
+                IpcErrorKind::RepositoryTrustRequired,
+                "{provider}"
+            );
+        }
+
+        // Neither `.git/waylode-hooks` nor runtime shim directory may be created.
+        assert!(
+            !crate::hooks::pre_push::legacy_shim_hooks_dir(untrusted.path())
+                .unwrap()
+                .exists(),
+            "untrusted launch must not create <git-common-dir>/waylode-hooks"
+        );
+        assert!(
+            !crate::hooks::pre_push::shim_hooks_dir(untrusted.path())
+                .unwrap()
+                .exists(),
+            "untrusted launch must not create runtime shim directory"
+        );
+
+        // Plain non-Git shell launches remain ungated by repository trust.
+        let non_git = tempfile::tempdir().unwrap();
+        assert!(enforce_terminal_spawn_preflight(
+            non_git.path().to_str().unwrap(),
+            non_git.path(),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+        .is_none());
     }
 }

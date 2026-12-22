@@ -11,12 +11,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::engine::git_cli::{git_captured_with_stdin_timeout, resolve_git_common_dir};
 use crate::engine::git_reader::default_base;
 use crate::insights::claims::{self, ClaimSource};
 use crate::insights::merge_conflicts::{self, CommittedPathDivergence};
 use crate::insights::{self, same_path};
+use crate::repository_trust::TrustedRepoRoot;
 
 /// Default wall-clock budget for a standalone CLI / `pre-push` collision check.
 pub const DEFAULT_PRE_PUSH_BUDGET: Duration = Duration::from_secs(10);
@@ -701,8 +703,16 @@ fn read_shim_metadata(shim_dir: &Path) -> Option<HooksShimMetadata> {
 fn write_shim_metadata(shim_dir: &Path, meta: &HooksShimMetadata) -> Result<(), String> {
     let serialized = serde_json::to_string_pretty(meta)
         .map_err(|e| format!("could not serialize hooks shim metadata: {e}"))?;
-    std::fs::write(shim_dir.join(SHIM_METADATA_FILE), format!("{serialized}\n"))
-        .map_err(|e| format!("could not write hooks shim metadata: {e}"))
+    let meta_path = shim_dir.join(SHIM_METADATA_FILE);
+    std::fs::write(&meta_path, format!("{serialized}\n"))
+        .map_err(|e| format!("could not write hooks shim metadata: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&meta_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("could not chmod hooks shim metadata: {e}"))?;
+    }
+    Ok(())
 }
 
 fn encode_original_hooks_dir(repo_root: &Path, orig_dir: &Path) -> String {
@@ -722,11 +732,88 @@ fn decode_original_hooks_dir(repo_root: &Path, recorded: &str) -> PathBuf {
     }
 }
 
-/// Returns the untracked Waylode shim hooks directory (`<git-common-dir>/waylode-hooks`)
-/// used for session-scoped `core.hooksPath` hook chaining.
-pub fn shim_hooks_dir(repo_root: &Path) -> Result<PathBuf, String> {
+fn runtime_hooks_base_dir() -> PathBuf {
+    crate::path_layout::runtime_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("waylode-runtime"))
+        .join("waylode-hooks")
+}
+
+fn common_dir_hash(common_dir: &Path) -> String {
+    let canonical = std::fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    format!("{digest:x}")[..16].to_string()
+}
+
+/// Returns the legacy `<git-common-dir>/waylode-hooks` directory used before
+/// collision-gate shims moved into Waylode runtime storage.
+pub(crate) fn legacy_shim_hooks_dir(repo_root: &Path) -> Result<PathBuf, String> {
     let common = resolve_git_common_dir(repo_root).map_err(|e| e.into_message())?;
     Ok(common.join("waylode-hooks"))
+}
+
+/// Returns the repository-hashed Waylode shim hooks directory under
+/// `path_layout::runtime_dir()` used for session-scoped `core.hooksPath`
+/// hook chaining without creating files inside `<git-common-dir>`.
+pub fn shim_hooks_dir(repo_root: &Path) -> Result<PathBuf, String> {
+    let common = resolve_git_common_dir(repo_root).map_err(|e| e.into_message())?;
+    Ok(runtime_hooks_base_dir().join(common_dir_hash(&common)))
+}
+
+fn ensure_owner_only_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        if let Some(parent) = dir.parent() {
+            let mut parent_builder = std::fs::DirBuilder::new();
+            parent_builder.recursive(true).mode(0o700);
+            parent_builder.create(parent).map_err(|e| {
+                format!(
+                    "could not create waylode hooks runtime directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+            let parent_meta = std::fs::symlink_metadata(parent)
+                .map_err(|e| format!("could not stat {}: {e}", parent.display()))?;
+            if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                return Err(format!(
+                    "refusing to use non-directory or symlink hooks runtime parent {}",
+                    parent.display()
+                ));
+            }
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("could not chmod {}: {e}", parent.display()))?;
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir).map_err(|e| {
+            format!(
+                "could not create waylode hooks shim directory {}: {e}",
+                dir.display()
+            )
+        })?;
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("could not stat {}: {e}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "refusing to use non-directory or symlink hooks shim directory {}",
+                dir.display()
+            ));
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("could not chmod {}: {e}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "could not create waylode hooks shim directory {}: {e}",
+                dir.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Resolves the directory where Git executes repository hooks for `repo_root`
@@ -856,45 +943,83 @@ fn write_executable_script(path: &Path, content: &str) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)
-            .map_err(|e| format!("could not stat {}: {e}", path.display()))?
-            .permissions();
-        perms.set_mode(perms.mode() | 0o755);
-        std::fs::set_permissions(path, perms)
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("could not chmod {}: {e}", path.display()))?;
     }
 
     Ok(())
 }
 
-/// Materializes an untracked Waylode shim hooks directory at
-/// `<git-common-dir>/waylode-hooks` without modifying tracked repository hook
-/// files. Generates a `pre-push` shim that runs `waylode-hook pre-push` first
-/// (aborting on non-zero exit) and chains to the resolved original `pre-push`
-/// hook with stdin and arguments preserved, plus pass-through shims for all
-/// other runnable hooks in the resolved original hooks directory.
+/// Materializes a Waylode shim hooks directory under `path_layout::runtime_dir()`
+/// (leaving `<git-common-dir>` untouched) without modifying tracked repository
+/// hook files. Generates a `pre-push` shim that runs `waylode-hook pre-push`
+/// first (aborting on non-zero exit) and chains to the resolved original
+/// `pre-push` hook with stdin and arguments preserved, plus pass-through shims
+/// for all other runnable hooks in the resolved original hooks directory.
 ///
-/// Returns the shim hooks directory path (`<git-common-dir>/waylode-hooks`).
+/// Requires a [`TrustedRepoRoot`] proof token so untrusted repositories can
+/// never trigger shim materialization.
+///
+/// Returns the runtime shim hooks directory path.
 pub fn materialize_hooks_shim_dir(
-    repo_root: &Path,
+    trusted_repo: &TrustedRepoRoot,
     hook_binary: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    let repo_root = trusted_repo.path();
     let shim_dir = shim_hooks_dir(repo_root)?;
-    std::fs::create_dir_all(&shim_dir).map_err(|e| {
-        format!(
-            "could not create waylode hooks shim directory {}: {e}",
-            shim_dir.display()
-        )
-    })?;
+    let legacy_dir = legacy_shim_hooks_dir(repo_root).ok();
+    ensure_owner_only_dir(&shim_dir)?;
 
     let resolved_original = resolve_hooks_dir(repo_root)?;
     let existing_meta = read_shim_metadata(&shim_dir);
+    let is_shim_candidate = |candidate: &Path| {
+        same_path(candidate, &shim_dir)
+            || legacy_dir
+                .as_deref()
+                .is_some_and(|legacy| same_path(candidate, legacy))
+    };
     let original_hooks_dir = if same_path(&resolved_original, &shim_dir) {
         existing_meta
             .as_ref()
             .and_then(|m| m.original_hooks_dir.as_deref())
             .map(|recorded| decode_original_hooks_dir(repo_root, recorded))
-            .filter(|candidate| !same_path(candidate, &shim_dir))
+            .filter(|candidate| !is_shim_candidate(candidate))
+    } else if legacy_dir
+        .as_deref()
+        .is_some_and(|legacy| same_path(&resolved_original, legacy))
+    {
+        // Migrate cleanly when local `core.hooksPath` still points at a legacy
+        // `<git-common-dir>/waylode-hooks` directory: recover the original hooks
+        // dir and prior `core.hooksPath` from legacy metadata instead of chaining
+        // to the legacy shim directory.
+        let legacy_meta = legacy_dir.as_deref().and_then(read_shim_metadata);
+        let recovered_original = legacy_meta
+            .as_ref()
+            .and_then(|m| m.original_hooks_dir.as_deref())
+            .or_else(|| {
+                existing_meta
+                    .as_ref()
+                    .and_then(|m| m.original_hooks_dir.as_deref())
+            })
+            .map(|recorded| decode_original_hooks_dir(repo_root, recorded))
+            .filter(|candidate| !is_shim_candidate(candidate));
+        let prev_local = existing_meta
+            .as_ref()
+            .and_then(|m| m.previous_local_hooks_path.clone())
+            .or_else(|| {
+                legacy_meta
+                    .as_ref()
+                    .and_then(|m| m.previous_local_hooks_path.clone())
+            });
+        let meta = HooksShimMetadata {
+            version: 1,
+            previous_local_hooks_path: prev_local,
+            original_hooks_dir: recovered_original
+                .as_deref()
+                .map(|orig| encode_original_hooks_dir(repo_root, orig)),
+        };
+        write_shim_metadata(&shim_dir, &meta)?;
+        recovered_original
     } else {
         let prev_local = existing_meta
             .as_ref()
@@ -960,10 +1085,13 @@ pub fn materialize_hooks_shim_dir(
     Ok(shim_dir)
 }
 
-/// Materializes the untracked Waylode `pre-push` collision-gate shim directory
-/// under `<git-common-dir>/waylode-hooks` without modifying tracked repository
-/// hook files, and activates local `core.hooksPath` pointing to the shim
+/// Materializes the Waylode `pre-push` collision-gate shim directory under
+/// `path_layout::runtime_dir()` without modifying tracked repository hook
+/// files, and activates local `core.hooksPath` pointing to the runtime shim
 /// directory after persisting the previous setting in shim metadata.
+///
+/// Enforces repository trust via [`TrustedRepoRoot::require`] before writing
+/// shims or modifying local Git configuration.
 /// Returns the path of the generated `pre-push` shim script.
 pub fn install_pre_push_hook(
     repo_root: &Path,
@@ -972,19 +1100,23 @@ pub fn install_pre_push_hook(
     install_pre_push_hook_with_options(repo_root, hook_binary, true)
 }
 
-/// Materializes the Waylode `pre-push` collision-gate shim directory and, when
-/// `activate` is `true`, sets local `core.hooksPath` to
-/// `<git-common-dir>/waylode-hooks` after recording the prior hooks setting.
+/// Materializes the Waylode `pre-push` collision-gate shim directory under
+/// `path_layout::runtime_dir()` and, when `activate` is `true`, sets local
+/// `core.hooksPath` to the runtime shim directory after recording the prior
+/// hooks setting.
+///
+/// Enforces repository trust via [`TrustedRepoRoot::require`].
 pub fn install_pre_push_hook_with_options(
     repo_root: &Path,
     hook_binary: Option<&Path>,
     activate: bool,
 ) -> Result<PathBuf, String> {
-    let shim_dir = materialize_hooks_shim_dir(repo_root, hook_binary)?;
+    let trusted = TrustedRepoRoot::require(repo_root).map_err(|e| e.into_message())?;
+    let shim_dir = materialize_hooks_shim_dir(&trusted, hook_binary)?;
     if activate {
         let shim_str = shim_dir.to_string_lossy().into_owned();
         let out = git_captured_with_stdin_timeout(
-            repo_root,
+            trusted.path(),
             &["config", "--local", "core.hooksPath", &shim_str],
             b"",
             Duration::from_secs(2),
@@ -1002,22 +1134,34 @@ pub fn install_pre_push_hook_with_options(
 }
 
 /// Deactivates the Waylode `pre-push` shim when local `core.hooksPath` points
-/// to `<git-common-dir>/waylode-hooks`, restoring the previous local
+/// to either the runtime shim directory or a legacy
+/// `<git-common-dir>/waylode-hooks` directory, restoring the previous local
 /// `core.hooksPath` recorded in shim metadata (or unsetting `core.hooksPath`
 /// when none was previously configured). Returns the restored `core.hooksPath`
 /// value, if any.
+///
+/// Enforces repository trust via [`TrustedRepoRoot::require`].
 pub fn uninstall_pre_push_hook(repo_root: &Path) -> Result<Option<String>, String> {
-    let shim_dir = shim_hooks_dir(repo_root)?;
+    let trusted = TrustedRepoRoot::require(repo_root).map_err(|e| e.into_message())?;
+    let repo_root = trusted.path();
+    let runtime_shim_dir = shim_hooks_dir(repo_root)?;
+    let legacy_shim_dir = legacy_shim_hooks_dir(repo_root)?;
     let current = read_local_hooks_path_config(repo_root);
-    let points_to_shim = current.as_deref().is_some_and(|raw| {
+    let active_shim_dir = current.as_deref().and_then(|raw| {
         let candidate = decode_original_hooks_dir(repo_root, raw);
-        same_path(&candidate, &shim_dir)
+        if same_path(&candidate, &runtime_shim_dir) {
+            Some(runtime_shim_dir.as_path())
+        } else if same_path(&candidate, &legacy_shim_dir) {
+            Some(legacy_shim_dir.as_path())
+        } else {
+            None
+        }
     });
-    if !points_to_shim {
+    let Some(active_shim_dir) = active_shim_dir else {
         return Ok(current);
-    }
+    };
 
-    let prev = read_shim_metadata(&shim_dir)
+    let prev = read_shim_metadata(active_shim_dir)
         .and_then(|m| m.previous_local_hooks_path)
         .filter(|s| !s.trim().is_empty());
     if let Some(ref previous) = prev {
@@ -1249,8 +1393,15 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&failing_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let shim_dir = materialize_hooks_shim_dir(root, Some(&failing_hook)).unwrap();
+        let trusted = TrustedRepoRoot::require(root).unwrap();
+        let shim_dir = materialize_hooks_shim_dir(&trusted, Some(&failing_hook)).unwrap();
         assert_eq!(shim_dir, shim_hooks_dir(root).unwrap());
+        assert!(
+            !legacy_shim_hooks_dir(root).unwrap().exists(),
+            "session shims must not create <git-common-dir>/waylode-hooks"
+        );
+        let dir_mode = std::fs::metadata(&shim_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "runtime shim dir must be owner-only 0700");
         assert_eq!(
             std::fs::read_to_string(&tracked_pre_push).unwrap(),
             pre_push_body,
@@ -1293,7 +1444,7 @@ mod tests {
         std::fs::write(&passing_hook, "#!/usr/bin/env bash\nexit 0\n").unwrap();
         std::fs::set_permissions(&passing_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let shim_dir = materialize_hooks_shim_dir(root, Some(&passing_hook)).unwrap();
+        let shim_dir = materialize_hooks_shim_dir(&trusted, Some(&passing_hook)).unwrap();
         let ref_line = "refs/heads/main 1111111111111111111111111111111111111111 refs/heads/main 0000000000000000000000000000000000000000\n";
         let mut pass_child = Command::new(shim_dir.join("pre-push"))
             .current_dir(root)
@@ -1388,12 +1539,13 @@ mod tests {
         );
 
         // Pointing core.hooksPath directly at the shim dir must never self-chain.
+        let trusted = TrustedRepoRoot::require(root).unwrap();
         let shim_dir = shim_hooks_dir(root).unwrap();
         git_in(
             root,
             &["config", "core.hooksPath", shim_dir.to_str().unwrap()],
         );
-        materialize_hooks_shim_dir(root, Some(Path::new("/opt/waylode/waylode-hook"))).unwrap();
+        materialize_hooks_shim_dir(&trusted, Some(Path::new("/opt/waylode/waylode-hook"))).unwrap();
         let shim_content = std::fs::read_to_string(shim_dir.join("pre-push")).unwrap();
         assert!(
             !shim_content.contains("exec \"$orig_hook\""),
@@ -1587,8 +1739,9 @@ mod tests {
 
         // Repeated re-materialization while core.hooksPath already points to shim_dir
         // must keep BOTH pre-push chaining and pre-commit pass-through shims intact.
-        materialize_hooks_shim_dir(root, Some(fake_bin)).unwrap();
-        materialize_hooks_shim_dir(root, Some(fake_bin)).unwrap();
+        let trusted = TrustedRepoRoot::require(root).unwrap();
+        materialize_hooks_shim_dir(&trusted, Some(fake_bin)).unwrap();
+        materialize_hooks_shim_dir(&trusted, Some(fake_bin)).unwrap();
         let shim_content = std::fs::read_to_string(shim_dir.join("pre-push")).unwrap();
         assert!(
             shim_content.contains(".githooks/pre-push"),
@@ -1632,5 +1785,74 @@ mod tests {
         let restored_plain = uninstall_pre_push_hook(plain_repo.path()).unwrap();
         assert_eq!(restored_plain, None);
         assert_eq!(read_local_hooks_path_config(plain_repo.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_and_uninstall_refuse_untrusted_repos_and_uninstall_handles_legacy_dir() {
+        use std::process::Command;
+
+        // Create an untrusted repository (without calling test_support::git_repo(),
+        // which auto-trusts).
+        let untrusted = tempfile::tempdir().unwrap();
+        let init_out = Command::new("git")
+            .current_dir(untrusted.path())
+            .args(["init", "-q"])
+            .output_locked()
+            .unwrap();
+        assert!(init_out.status.success());
+
+        let fake_bin = Path::new("/opt/waylode/waylode-hook");
+        let install_err =
+            install_pre_push_hook_with_options(untrusted.path(), Some(fake_bin), true)
+                .expect_err("install_pre_push_hook must refuse untrusted repo");
+        assert!(
+            install_err.contains(crate::repository_trust::REQUIRED),
+            "expected trust refusal, got: {install_err}"
+        );
+        assert!(
+            !legacy_shim_hooks_dir(untrusted.path()).unwrap().exists(),
+            "untrusted install must not create legacy shim dir"
+        );
+        assert!(
+            !shim_hooks_dir(untrusted.path()).unwrap().exists(),
+            "untrusted install must not create runtime shim dir"
+        );
+
+        let uninstall_err = uninstall_pre_push_hook(untrusted.path())
+            .expect_err("uninstall_pre_push_hook must refuse untrusted repo");
+        assert!(
+            uninstall_err.contains(crate::repository_trust::REQUIRED),
+            "expected trust refusal, got: {uninstall_err}"
+        );
+
+        // Legacy `<git-common-dir>/waylode-hooks` installation is still deactivated
+        // cleanly by `uninstall_pre_push_hook`, restoring prior `core.hooksPath`.
+        let legacy_repo = git_repo();
+        let root = legacy_repo.path();
+        let legacy_dir = legacy_shim_hooks_dir(root).unwrap();
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_meta = HooksShimMetadata {
+            version: 1,
+            previous_local_hooks_path: Some(".githooks".to_owned()),
+            original_hooks_dir: Some(".githooks".to_owned()),
+        };
+        write_shim_metadata(&legacy_dir, &legacy_meta).unwrap();
+        git_in(
+            root,
+            &[
+                "config",
+                "--local",
+                "core.hooksPath",
+                legacy_dir.to_str().unwrap(),
+            ],
+        );
+
+        let restored = uninstall_pre_push_hook(root).unwrap();
+        assert_eq!(restored.as_deref(), Some(".githooks"));
+        assert_eq!(
+            read_local_hooks_path_config(root).as_deref(),
+            Some(".githooks")
+        );
     }
 }

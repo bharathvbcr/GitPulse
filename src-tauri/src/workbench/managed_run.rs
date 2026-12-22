@@ -344,8 +344,9 @@ fn launch_with(
 }
 
 /// Applies provider collision-gate setup (resolving `waylode-hook` and
-/// materializing `<git-common-dir>/waylode-hooks` when required by the
-/// provider) for a managed run row before `work.runs.managed.prepare`.
+/// materializing the runtime shim directory under `path_layout::runtime_dir()`
+/// when required by the provider) for a managed run row before
+/// `work.runs.managed.prepare`.
 pub(crate) fn apply_managed_collision_gate(item: &Value) -> Vec<(String, String)> {
     let Some(provider) = item["provider"]
         .as_str()
@@ -361,10 +362,23 @@ pub(crate) fn apply_managed_collision_gate(item: &Value) -> Vec<(String, String)
     else {
         return Vec::new();
     };
+    let git_root = crate::engine::git_cli::find_git_root(std::path::Path::new(cwd))
+        .unwrap_or_else(|| std::path::PathBuf::from(cwd));
+    let trusted_repo = match crate::repository_trust::TrustedRepoRoot::require(&git_root) {
+        Ok(trusted) => trusted,
+        Err(err) => {
+            log::warn!(
+                target: "workbench",
+                "skipping managed collision gate for {provider} in untrusted repository {cwd}: {}",
+                err.message()
+            );
+            return Vec::new();
+        }
+    };
     let collision_hook = super::claude_hook::for_collision_guard(provider);
     super::terminal_command::apply_provider_collision_gate(
         provider,
-        std::path::Path::new(cwd),
+        &trusted_repo,
         collision_hook.binary(),
     )
 }

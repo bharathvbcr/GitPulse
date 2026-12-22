@@ -394,6 +394,9 @@ fn check_launch_preflight(
             "A terminal task requires a working checkout; this repository is bare.",
         ));
     }
+    let trusted_repo =
+        crate::repository_trust::TrustedRepoRoot::require(std::path::Path::new(&resolved.path))
+            .map_err(|e| unavailable(e.into_message()))?;
 
     let task_record = state
         .with_store(|store| {
@@ -435,7 +438,7 @@ fn check_launch_preflight(
         target_label: input.task_id.clone(),
     };
     coordinator
-        .enforce_launch_gate(gate_req)
+        .enforce_launch_gate(&trusted_repo, gate_req)
         .map(|_| ())
         .map_err(|refusal| WorkbenchError::new(&refusal.code, refusal.reason))
 }
