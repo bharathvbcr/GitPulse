@@ -7446,9 +7446,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .map_err(CommandError::into_message)?;
             }
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            a2a::require_caller_is(&a.repo_path, &a.agent_id)?;
+            let session = a2a::require_claims_owner(&a.repo_path, &a.agent_id)?;
             let (claim, claim_conflicts) =
-                crate::engine::agent_bus::register_or_update_lane_with_conflicts(
+                crate::engine::agent_bus::register_or_update_lane_with_owner(
                     &a.repo_path,
                     &a.agent_id,
                     &a.branch,
@@ -7456,6 +7456,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     a.sparse_cone.as_deref().unwrap_or(&[]),
                     a.claimed_files.as_deref().unwrap_or(&[]),
                     a.claimed_symbols.as_deref().unwrap_or(&[]),
+                    None,
+                    None,
+                    session.as_deref(),
                 )
                 .map_err(CommandError::into_message)?;
             #[cfg(feature = "research-watchdog")]
@@ -7471,7 +7474,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            a2a::require_caller_is(&a.repo_path, &a.agent_id)?;
+            a2a::require_claims_owner(&a.repo_path, &a.agent_id)?;
             let released = crate::engine::agent_bus::release_lane(&a.repo_path, &a.agent_id)
                 .map_err(CommandError::into_message)?;
             Ok(json!({
@@ -8002,6 +8005,20 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 slug.truncate(64);
             }
             let thread_key = format!("handoff-{slug}");
+            let repeated = a2a::is_repeated_kickoff(
+                &a.repo_path,
+                &thread_key,
+                &a.from_agent,
+                &a.to_agent,
+                &branch,
+                (
+                    a.claimed_files.as_deref().unwrap_or(&[]),
+                    a.claimed_symbols.as_deref().unwrap_or(&[]),
+                ),
+            )?;
+            if !repeated {
+                a2a::refuse_replacing_claims(&a.repo_path, &a.to_agent)?;
+            }
             let instructions = a
                 .instructions
                 .as_deref()
@@ -8035,7 +8052,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     candidate_files: a.claimed_files.clone().unwrap_or_default(),
                     candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
                     scope_source: crate::preflight_policy::PreflightScopeSource::default(),
-                    exclude_agent_id: Some(a.to_agent.clone()),
+                    // Its own earlier claims count too, because this replaces them, unless
+                    // they are this kickoff's.
+                    exclude_agent_id: repeated.then(|| a.to_agent.clone()),
                     exclude_session_id: None,
                     exclude_run_id: None,
                     isolate_worktree: a.isolate_worktree.unwrap_or(true),
@@ -9286,7 +9305,11 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            a2a::require_caller_is(&a.repo_path, pid)?;
+            if a.release_lane.unwrap_or(true) {
+                a2a::require_claims_owner(&a.repo_path, pid)?;
+            } else {
+                a2a::require_caller_is(&a.repo_path, pid)?;
+            }
         }
     }
 

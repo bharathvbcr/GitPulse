@@ -1235,6 +1235,50 @@ fn legacy_format2_lane_still_exports_imports_and_rebinds() {
     assert!(!canon_b.join(".git/devmap").exists());
 }
 
+/// The private base of a format-2 lane is written last, so a link there has to be found
+/// before the stores in front of it are rebound.
+#[cfg(unix)]
+#[test]
+fn a_linked_format2_base_stops_a_rebind_before_it_starts() {
+    let tmp = TestDir::new();
+    let repo = tmp.path().join("a/repo");
+    let cfg = tmp.path().join("a/cfg");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&cfg).unwrap();
+    create_minimal_git_repo(&repo);
+    seed_workbench_db(&cfg, &repo);
+    seed_ledger_db(&repo);
+    seed_terminal_sessions(&cfg, &repo);
+    seed_stack_lease_v2(&repo);
+    let old_root = repo.canonicalize().unwrap();
+    let moved = tmp.path().join("a/moved");
+    fs::rename(&repo, &moved).unwrap();
+    let moved = moved.canonicalize().unwrap();
+    let stack = stack_lease_path(&moved).parent().unwrap().join("stack");
+    let outside = tmp.path().join("a/outside");
+    fs::rename(&stack, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &stack).unwrap();
+    let root = tmp.path().join("a");
+    // Reading a database may leave its empty `-wal` and `-shm` beside it.
+    let stored = || {
+        let mut tree = snapshot_tree(&[&root]);
+        tree.retain(|path, _| {
+            let name = path.to_string_lossy();
+            !name.ends_with("-wal") && !name.ends_with("-shm")
+        });
+        tree
+    };
+    let before = stored();
+    let err = rebind_workspace(&RebindOptions {
+        old_root,
+        new_root: moved,
+        config_dir: cfg,
+    })
+    .expect_err("a link in the way");
+    assert!(err.contains("symbolic link"), "{err}");
+    assert_eq!(stored(), before, "{err}");
+}
+
 #[test]
 fn export_refuses_a_format3_lane_whose_blob_is_missing() {
     let tmp = TestDir::new();

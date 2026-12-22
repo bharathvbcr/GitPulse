@@ -691,9 +691,30 @@ pub(crate) fn install_inside(
     source: &mut dyn io::Read,
     mode: Option<u32>,
 ) -> Result<(), String> {
-    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::fs::create_dir_all(folder)
         .map_err(|error| format!("cannot create {}: {error}", folder.display()))?;
+    write_inside(folder, dest, source, mode, true)
+}
+
+/// [`install_inside`] for a file that must not exist yet. One that does, or that appears in
+/// the meantime, is left as it is, and that is not an error.
+pub(crate) fn create_inside(
+    folder: &Path,
+    dest: &Path,
+    source: &mut dyn io::Read,
+    mode: Option<u32>,
+) -> Result<(), String> {
+    write_inside(folder, dest, source, mode, false)
+}
+
+fn write_inside(
+    folder: &Path,
+    dest: &Path,
+    source: &mut dyn io::Read,
+    mode: Option<u32>,
+    replace: bool,
+) -> Result<(), String> {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = check_inside(folder, dest)?;
     let leaf = path.file_name().ok_or("a file needs a name")?;
     let temporary = format!(
@@ -701,8 +722,10 @@ pub(crate) fn install_inside(
         std::process::id(),
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
-    install_at(&path, leaf, &temporary, source, mode)
-        .map_err(|error| format!("cannot write {}: {error}", dest.display()))
+    match install_at(&path, leaf, &temporary, source, mode, replace) {
+        Err(error) if !replace && error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        done => done.map_err(|error| format!("cannot write {}: {error}", dest.display())),
+    }
 }
 
 #[cfg(unix)]
@@ -712,6 +735,7 @@ fn install_at(
     temporary: &str,
     source: &mut dyn io::Read,
     mode: Option<u32>,
+    replace: bool,
 ) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -738,6 +762,9 @@ fn install_at(
         io::copy(source, &mut file)?;
         file.set_permissions(std::fs::Permissions::from_mode(mode.unwrap_or(0o600)))?;
         file.sync_all()?;
+        if !replace {
+            return rename_noreplace_at(&parent, &temporary, &parent, &leaf);
+        }
         // SAFETY: live directory descriptor and NUL-terminated single names. A rename
         // replaces the name itself and follows no link there.
         if unsafe {
@@ -769,6 +796,7 @@ fn install_at(
     temporary: &str,
     source: &mut dyn io::Read,
     mode: Option<u32>,
+    replace: bool,
 ) -> io::Result<()> {
     #[cfg(windows)]
     let _pins = pin_parents(path, true)?;
@@ -781,6 +809,9 @@ fn install_at(
         io::copy(source, &mut file)?;
         file.sync_all()?;
         drop(file);
+        if !replace && std::fs::symlink_metadata(path).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         // Windows refuses to replace a read-only file, as an earlier sealed base is.
         if let Ok(meta) = std::fs::metadata(path) {
             let mut permissions = meta.permissions();

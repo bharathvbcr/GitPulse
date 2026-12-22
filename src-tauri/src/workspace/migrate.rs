@@ -799,6 +799,10 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
     }
     if let Some(plan) = &staged_stack {
         check_store_file(&new_root, &opts.config_dir, &plan.lease_live)?;
+        if plan.private_rebound_base.is_some() {
+            let base = plan.base_dir.join(BASE_SQLITE_NAME);
+            check_store_file(&new_root, &opts.config_dir, &base)?;
+        }
         if let Some(shared) = &plan.shared {
             shared.check()?;
         }

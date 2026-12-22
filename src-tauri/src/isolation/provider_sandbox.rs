@@ -92,14 +92,21 @@ fn collect_deny_write(
     repo_root: &Path,
     git_common_dir: Option<&Path>,
     policy: &IsolationPolicy,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
+    let writable: Vec<PathBuf> = collect_allow_write(repo_root, policy)
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    let included = crate::isolation::git_guard::named_by_settings(repo_root, &writable)?;
     let mut deny_write: Vec<String> = expand_protected_git_paths(repo_root, git_common_dir)
         .into_iter()
+        .chain(included.files)
+        .chain(included.hooks)
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     deny_write.extend(policy.deny_write.iter().cloned());
     dedup_strings(&mut deny_write);
-    deny_write
+    Ok(deny_write)
 }
 
 pub(crate) fn collect_allow_write(repo_root: &Path, policy: &IsolationPolicy) -> Vec<String> {
@@ -119,7 +126,7 @@ pub fn build_claude_sandbox_settings(
     policy: &IsolationPolicy,
     home_dir: Option<&Path>,
 ) -> Result<Value, String> {
-    let sandbox_value = build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir);
+    let sandbox_value = build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir)?;
     let permissions_value =
         build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir)?;
     Ok(json!({
@@ -134,9 +141,9 @@ pub fn build_claude_sandbox_value(
     git_common_dir: Option<&Path>,
     policy: &IsolationPolicy,
     home_dir: Option<&Path>,
-) -> Value {
+) -> Result<Value, String> {
     let deny_read = collect_deny_read(policy, home_dir);
-    let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+    let deny_write = collect_deny_write(repo_root, git_common_dir, policy)?;
     let allow_write = collect_allow_write(repo_root, policy);
 
     let allowed_domains: Vec<String> = match policy.egress.mode {
@@ -151,7 +158,7 @@ pub fn build_claude_sandbox_value(
         }
     };
 
-    json!({
+    Ok(json!({
         "enabled": true,
         "failIfUnavailable": true,
         "allowUnsandboxedCommands": false,
@@ -163,7 +170,7 @@ pub fn build_claude_sandbox_value(
         "network": {
             "allowedDomains": allowed_domains,
         }
-    })
+    }))
 }
 
 fn claude_permission_path_pattern(path: &str) -> String {
@@ -301,7 +308,7 @@ pub fn build_claude_permissions_value(
         )
     };
     let deny_read = collect_deny_read(policy, home_dir);
-    let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+    let deny_write = collect_deny_write(repo_root, git_common_dir, policy)?;
     let mut deny_rules = Vec::new();
 
     for path in &deny_read {
@@ -578,10 +585,10 @@ pub fn resolve_contained_strategy(
         }
         name if is_claude_provider(name, cfg!(windows)) => {
             let deny_read = collect_deny_read(policy, home_dir);
-            let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+            let deny_write = collect_deny_write(repo_root, git_common_dir, policy)?;
             let allow_write = collect_allow_write(repo_root, policy);
             let sandbox_value =
-                build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir);
+                build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir)?;
             let permissions_value =
                 build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir)?;
             let settings_obj = json!({
@@ -624,7 +631,7 @@ pub fn resolve_contained_strategy(
         // `grok` and raw login shells have no provider-owned Bash sandbox -> Waylode OS sandbox.
         _ => {
             let deny_read = collect_deny_read(policy, home_dir);
-            let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+            let deny_write = collect_deny_write(repo_root, git_common_dir, policy)?;
             let allow_write = collect_allow_write(repo_root, policy);
             let os_owner = platform_os_sandbox_owner()?;
             Ok(ContainedStrategy {

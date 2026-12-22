@@ -101,6 +101,28 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
+- **Contained sessions of Grok and raw shells protect more of `.git`.** Git's settings,
+  the files they include, the hooks folder they name and the folders above them are
+  read-only. To hold missing names on Linux, Waylode adds a few small files to
+  `.git`, which stay. `docs/SECURITY.md` lists what is protected on each platform and
+  what is not, including your own terminal.
+- **Linux needs bubblewrap for a contained session in a repository.** Where only Landlock
+  is available the session is refused, and the message says how to allow bwrap.
+- **Waylode does not continue a rebase, pick or revert that would run a command.** It
+  shows the command. You can continue in a terminal, and Abort still works.
+- **Agents keep their own records and claims.** An agent that cannot show it is a running
+  peer can only refresh that peer. Agents that share a role do not share its claims, and a
+  kickoff does not replace the claims of a running agent. An agent that registers with its
+  ids is known from then on.
+- **Folder grants match less.** A grant for `src/**` covers `git add` and a short list of
+  programs that write only to the paths they are given, when every path is inside the
+  folder. Shells, builds and archive tools ask, also when they run inside it, and so do
+  unquoted braces or globs, `~name`, and a variable set in front of the program.
+- **The launch prompt masks secrets more exactly.** Values of `DB_PASS`, `MYSQL_PWD` and
+  most `*_KEY` variables are hidden, and a token inside `NODE_OPTIONS` no longer hides the
+  rest of it.
+- **Unpacking a workspace checks both ends of a `.git` file** and refuses a checkout that
+  its repository does not know.
 - **The mobile OSV exception is removed.** `apps/mobile/osv-scanner.toml` and the
   bun patch for `decode-uri-component` are gone: Expo SDK 58's `expo-router`
   dropped `query-string`, so `decode-uri-component` no longer resolves in
