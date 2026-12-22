@@ -81,6 +81,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -194,9 +195,13 @@ impl Op {
     }
 }
 
+/// Why a session's recording ended, when writing it panicked.
+const WRITER_PANICKED: &str =
+    "the transcript writer stopped unexpectedly, so later output is not here";
+
 /// The operations the writer took in one go. However it ends, they all count
 /// as finished, so a read waiting on them is released; if the writer panicked
-/// part-way, the sessions whose operations it did not apply are marked failed,
+/// outside one operation, the sessions whose operations it did not apply are marked failed,
 /// not left looking whole.
 struct Batch<'a> {
     inner: &'a Inner,
@@ -242,11 +247,7 @@ impl Drop for Batch<'_> {
             let mut lost: Vec<String> = self.current.take().into_iter().collect();
             lost.extend(self.ops.iter().map(|op| op.session().to_owned()));
             for session in lost {
-                self.inner.fail(
-                    &session,
-                    "the transcript writer stopped unexpectedly, so later output is not here"
-                        .to_owned(),
-                );
+                self.inner.fail(&session, WRITER_PANICKED.to_owned());
             }
         }
         let mut queue = lock(&self.inner.queue);
@@ -667,8 +668,21 @@ impl Inner {
             let mut batch = Batch::take(self, &mut queue);
             drop(queue);
             while let Some(op) = batch.next() {
-                self.apply(op);
+                self.apply_alone(op);
             }
+        }
+    }
+
+    /// Applies `op`. A panic in it ends its own session's recording, with the
+    /// reason, and no other's: what a program prints decides what happens here,
+    /// and the operations behind it are other sessions'.
+    fn apply_alone(&self, op: Op) {
+        let session = op.session().to_owned();
+        let applied = std::panic::catch_unwind(AssertUnwindSafe(|| self.apply(op)));
+        if applied.is_err() {
+            // What it holds may be half-changed.
+            lock(&self.redactors).remove(&session);
+            self.fail(&session, WRITER_PANICKED.to_owned());
         }
     }
 

@@ -1007,6 +1007,52 @@ fn a_marker_the_panicked_writer_never_appended_stops_holding_its_bytes_back() {
     drop(tap);
 }
 
+/// One session's output must not cost the others theirs, though they wait in the
+/// same batch, nor a later session its recording.
+#[test]
+fn a_panic_over_one_sessions_output_ends_that_recording_and_no_other() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    let (bad, good) = (
+        store.arm("term-1-1", None).unwrap(),
+        store.arm("term-1-2", None).unwrap(),
+    );
+    assert!(store.flush(Duration::from_secs(5)), "the sessions open");
+    *lock(&store.inner.panic_on) = Some("term-1-1".into());
+    {
+        let mut queue = lock(&store.inner.queue);
+        for (session, output) in [
+            ("term-1-2", "before\r\n"),
+            ("term-1-1", "the one\r\n"),
+            ("term-1-2", "between\r\n"),
+            ("term-1-1", "never tried\r\n"),
+            ("term-1-2", "after\r\n"),
+        ] {
+            queue.push(op_data(session, output), 0);
+        }
+    }
+    store.inner.work.notify_one();
+    assert!(store.flush(Duration::from_secs(5)), "the batch finishes");
+    good.chunk(b"and later\r\n");
+    record(&store, "term-1-3", b"a new session\r\n", 5);
+    drop((bad, good));
+    let (got, read) = tail(store.read("term-1-2", 4096, false, None));
+    assert_eq!(got, b"before\r\nbetween\r\nafter\r\nand later\r\n");
+    assert_eq!(read.recording_error, None);
+    let (got, read) = tail(store.read("term-1-3", 4096, false, None));
+    assert_eq!(
+        (got.as_slice(), read.recording_error),
+        (&b"a new session\r\n"[..], None)
+    );
+    let (_, read) = tail(store.read("term-1-1", 4096, false, None));
+    let error = read.recording_error.expect("the session's output was lost");
+    assert!(error.contains("stopped unexpectedly"), "{error}");
+}
+
+fn op_data(session: &str, output: &str) -> Op {
+    Op::Data(session.into(), output.into(), 80)
+}
+
 // -- age, in a host that stays up ---------------------------------------------
 
 #[test]
