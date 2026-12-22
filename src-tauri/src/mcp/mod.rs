@@ -8692,7 +8692,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
-            let output = crate::github::run_pr_action(&a.repo_path, &argv)
+            let output = crate::github::run_pr_action(&a.repo_path, &argv, None)
                 .map_err(CommandError::into_message)?;
             Ok(json!({
                 "ok": true,
@@ -8718,12 +8718,14 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 number: a.number,
                 verdict,
                 body: a.body.unwrap_or_default(),
+                commit_id: None,
+                comments: Vec::new(),
             };
             let argv = crate::github::pr_action_argv(&remote, &action, None)
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
-            let output = crate::github::run_pr_action(&a.repo_path, &argv)
+            let output = crate::github::run_pr_action(&a.repo_path, &argv, None)
                 .map_err(CommandError::into_message)?;
             crate::lappi::pr_triage::record_pr_triage_outcome(&a.repo_path, &action);
             Ok(json!({
@@ -8769,7 +8771,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
-            let output = crate::github::run_pr_action(&a.repo_path, &argv)
+            let output = crate::github::run_pr_action(&a.repo_path, &argv, None)
                 .map_err(CommandError::into_message)?;
             crate::lappi::pr_triage::record_pr_triage_outcome(&a.repo_path, &action);
             Ok(json!({
