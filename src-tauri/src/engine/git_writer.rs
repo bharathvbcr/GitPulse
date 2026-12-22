@@ -3246,7 +3246,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .trim()
             .to_string();
         validate_oid(&tip)?;
-        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        let said = git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        // A commit made between that read and the deletion went with the ref.
+        let tip = deleted_branch_tip(&repo, &said).unwrap_or(tip);
         if validate_short_ref_name(branch_name).is_ok() {
             Self::clear_stack_metadata(&repo, branch_name)?;
         }
@@ -6014,6 +6016,21 @@ fn resolve_clone_destination(dest: &Path) -> Result<PathBuf, CommandError> {
         )
         .into()),
     }
+}
+
+/// The commit a branch was at when `git branch -d|-D` deleted it, as a full id,
+/// read from what Git said ("Deleted branch x (was 1a2b3c4)."). `None` when it
+/// says no such thing or the id no longer names one commit.
+pub(crate) fn deleted_branch_tip(repo: &Path, said: &str) -> Option<String> {
+    let (_, rest) = said.rsplit_once("(was ")?;
+    let (short, _) = rest.split_once(')')?;
+    validate_oid(short).ok()?;
+    let full = git_text(
+        repo,
+        &["rev-parse", "--verify", &format!("{short}^{{commit}}")],
+    )
+    .ok()?;
+    is_full_oid(full.trim()).then(|| full.trim().to_string())
 }
 
 /// Journals the tip SHA of a branch [`GitWriter::delete_branch`] just deleted.

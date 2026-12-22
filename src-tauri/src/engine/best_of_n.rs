@@ -16,10 +16,12 @@ use crate::engine::git_writer::{
     record_commit_session_note, validate_ref_name, CommitSessionContext, GitWriter,
 };
 use crate::engine::land_queue::{global_land_queue, harness_policy_gate, LandError, LandRequest};
-use crate::engine::retired_lane::{save_lane, LaneToSave, SavedLane};
+use crate::engine::retired_lane::{
+    retire_lane, save_and_remove_worktree, save_branch_tip, save_deleted_tip, saved_lane,
+    LaneToSave, RetiredLane,
+};
 use crate::engine::worktree::{
-    add_worktree_extended, remove_worktree, remove_worktree_argv, user_changed_paths,
-    MergeTeardownResult,
+    add_worktree_extended, user_changed_paths_before_removal, MergeTeardownResult,
 };
 use crate::harness::GateArgv;
 use crate::ipc_error::{CommandError, IpcError};
@@ -52,6 +54,11 @@ const MAX_AUTO_SNAPSHOT_FILES: usize = 500;
 pub const BEST_OF_N_UPDATED_EVENT: &str = "best-of-n-updated";
 /// Default wall-clock timeout per candidate agent run (15 minutes).
 pub const DEFAULT_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// How long promoting or cancelling waits for a race's agents to end. More than a
+/// Mavi session takes at most: 3 seconds until it is killed, and 1.5 until its
+/// output is read.
+const AGENT_END_LIMIT: Duration = Duration::from_secs(10);
 
 static RACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -502,10 +509,15 @@ pub struct CandidateRunOutcome {
 /// Called once with a launched candidate's outcome when its agent finishes.
 pub type OnCandidateComplete = Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>;
 
+/// Waits up to the given time until everything a candidate's agent started has
+/// ended. `Err` says what still runs, or that it could not be told.
+pub type AgentEnded = Arc<dyn Fn(Duration) -> Result<(), String> + Send + Sync>;
+
 /// Handle to a live candidate agent session so cancellation or promotion can
 /// terminate it cleanly.
 pub struct ActiveCandidateHandle {
     pub session_id: Option<String>,
+    ended: Option<AgentEnded>,
     stop: Option<Box<dyn FnOnce() + Send>>,
     cancel_watchdog: Option<mpsc::Sender<()>>,
 }
@@ -514,9 +526,22 @@ impl ActiveCandidateHandle {
     pub fn new(session_id: Option<String>, stop: impl FnOnce() + Send + 'static) -> Self {
         Self {
             session_id,
+            ended: None,
             stop: Some(Box::new(stop)),
             cancel_watchdog: None,
         }
+    }
+
+    /// For an agent that can still run when `stop` returns. A lane is taken away
+    /// only after `ended` said that nothing of it is left. Without this, `stop`
+    /// must not return before that.
+    #[must_use]
+    pub fn with_ended(
+        mut self,
+        ended: impl Fn(Duration) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        self.ended = Some(Arc::new(ended));
+        self
     }
 
     fn attach_watchdog_cancel(&mut self, cancel_tx: mpsc::Sender<()>) {
@@ -584,8 +609,12 @@ pub struct BestOfNCoordinator {
     races: Mutex<BTreeMap<String, BestOfNRace>>,
     hydrated_repos: Mutex<HashSet<PathBuf>>,
     active_sessions: Mutex<BTreeMap<(String, String), ActiveCandidateHandle>>,
+    /// How to tell that a candidate's agent has ended. Kept after its handle is
+    /// gone, since a finished or timed out agent can still be ending.
+    agents_ended: Mutex<BTreeMap<(String, String), AgentEnded>>,
     on_race_updated: Mutex<Option<RaceUpdateEmitter>>,
     candidate_timeout_ms: AtomicU64,
+    agent_end_limit: Duration,
 }
 
 impl Default for BestOfNCoordinator {
@@ -594,8 +623,10 @@ impl Default for BestOfNCoordinator {
             races: Mutex::new(BTreeMap::new()),
             hydrated_repos: Mutex::new(HashSet::new()),
             active_sessions: Mutex::new(BTreeMap::new()),
+            agents_ended: Mutex::new(BTreeMap::new()),
             on_race_updated: Mutex::new(None),
             candidate_timeout_ms: AtomicU64::new(DEFAULT_CANDIDATE_TIMEOUT.as_millis() as u64),
+            agent_end_limit: AGENT_END_LIMIT,
         }
     }
 }
@@ -1046,11 +1077,17 @@ impl BestOfNCoordinator {
                     // the rollback could not retire is named in the error, and
                     // the race directory holding it is kept.
                     let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&repo, argv);
-                    let left: Vec<String> = candidates
+                    let retired: Vec<RetiredCandidateOutcome> = candidates
                         .iter()
                         .map(|partial| {
-                            retire_candidate_lane(&repo_canon, &race_id, partial, &mut gate)
+                            retire_candidate_lane(&repo_canon, &race_id, partial, None, &mut gate)
                         })
+                        .collect();
+                    let refs: Vec<String> =
+                        retired.iter().flat_map(|r| r.saved_refs.clone()).collect();
+                    let err = naming_saved_refs(err, &refs);
+                    let left: Vec<String> = retired
+                        .iter()
                         .filter(|r| !(r.worktree_removed && r.branch_deleted))
                         .map(|r| {
                             format!(
@@ -1169,6 +1206,42 @@ impl BestOfNCoordinator {
         }
     }
 
+    fn note_agent_end(&self, race_id: &str, candidate_id: &str, ended: AgentEnded) {
+        self.agents_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((race_id.to_string(), candidate_id.to_string()), ended);
+    }
+
+    fn forget_agent_end(&self, race_id: &str, candidate_id: &str) {
+        self.agents_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(race_id.to_string(), candidate_id.to_string()));
+    }
+
+    /// Waits until the race's agents have ended, all of them within one limit
+    /// and with no lock held. Returns why each of the others may still be at
+    /// work, by candidate.
+    fn wait_for_agents(&self, race_id: &str) -> BTreeMap<String, String> {
+        let agents: Vec<(String, AgentEnded)> = self
+            .agents_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|((race, _), _)| race == race_id)
+            .map(|((_, candidate), ended)| (candidate.clone(), Arc::clone(ended)))
+            .collect();
+        let deadline = Instant::now() + self.agent_end_limit;
+        agents
+            .into_iter()
+            .filter_map(|(candidate, ended)| {
+                let left = deadline.saturating_duration_since(Instant::now());
+                ended(left).err().map(|why| (candidate, why))
+            })
+            .collect()
+    }
+
     /// Hydrates `repo_path` if needed and verifies that `race_id` belongs to
     /// `repo_path`, preventing cross-repository reads or mutations.
     fn hydrate_and_verify_ownership(
@@ -1215,7 +1288,7 @@ impl BestOfNCoordinator {
                 row.dirty_files = 0;
                 continue;
             };
-            match user_changed_paths(&lane.worktree_path) {
+            match user_changed_paths_before_removal(&lane.worktree_path) {
                 Ok((paths, truncated)) => {
                     row.dirty_files = paths.len();
                     row.dirty_unknown = truncated;
@@ -1674,14 +1747,27 @@ impl BestOfNCoordinator {
 
         // Stop any remaining live candidate agent sessions before tearing down worktrees.
         self.terminate_race_sessions(race_id);
+        let running = self.wait_for_agents(race_id);
 
+        // What the winner's lane has beyond the commit that landed is no part
+        // of the target.
+        let winner_lane = LaneToSave {
+            base_oid: &source_oid,
+            ..lane_to_save(&race.id, &winner)
+        };
         let (worktree_removed, removal_error, branch_deleted, branch_error) = teardown_winner_lane(
             &race.repo_path,
-            &winner.worktree_path,
-            &winner.branch,
+            &repo,
+            &winner_lane,
             squash,
+            running.get(&winner.id).map(String::as_str),
             gate,
         );
+        let winner_saved = saved_lane(&repo, &winner_lane);
+        if let Err(why) = &winner_saved {
+            log::warn!(target: "best-of-n", "saved work of the winner of {race_id} could not be listed: {why}");
+        }
+        let winner_saved = winner_saved.unwrap_or_default();
 
         let merge = MergeTeardownResult {
             merged: true,
@@ -1731,10 +1817,14 @@ impl BestOfNCoordinator {
                 &race.repo_path,
                 &race.id,
                 loser,
+                running.get(&loser.id).map(String::as_str),
                 gate,
             ));
         }
         let gone = fully_retired(&retired);
+        for candidate_id in &gone {
+            self.forget_agent_end(race_id, candidate_id);
+        }
 
         let updated = {
             let mut guard = self
@@ -1748,6 +1838,10 @@ impl BestOfNCoordinator {
                 for cand in &mut stored.candidates {
                     if cand.id == winner.id {
                         cand.status = CandidateStatus::Promoted;
+                        if !winner_saved.refs.is_empty() {
+                            cand.saved_refs.clone_from(&winner_saved.refs);
+                            cand.saved_files = winner_saved.files;
+                        }
                     } else if gone.contains(&cand.id) {
                         cand.status = CandidateStatus::Retired;
                     }
@@ -1758,7 +1852,12 @@ impl BestOfNCoordinator {
             }
         };
         if let Some(stored) = updated {
-            save_race(&stored)?;
+            let refs: Vec<String> = stored
+                .candidates
+                .iter()
+                .flat_map(|c| c.saved_refs.clone())
+                .collect();
+            save_race(&stored).map_err(|e| naming_saved_refs(e, &refs))?;
             let race_dir = Path::new(&stored.repo_path)
                 .join(".gitpulse")
                 .join("races")
@@ -1807,11 +1906,18 @@ impl BestOfNCoordinator {
         if !promoted {
             self.terminate_race_sessions(race_id);
         }
+        let running = self.wait_for_agents(race_id);
         let retired: Vec<RetiredCandidateOutcome> = leftover
             .into_iter()
-            .map(|cand| retire_candidate_lane(&race.repo_path, &race.id, cand, gate))
+            .map(|cand| {
+                let running = running.get(&cand.id).map(String::as_str);
+                retire_candidate_lane(&race.repo_path, &race.id, cand, running, gate)
+            })
             .collect();
         let gone = fully_retired(&retired);
+        for candidate_id in &gone {
+            self.forget_agent_end(race_id, candidate_id);
+        }
         let updated = {
             let mut guard = self
                 .races
@@ -1839,7 +1945,12 @@ impl BestOfNCoordinator {
             }
         };
         if let Some(stored) = updated {
-            save_race(&stored)?;
+            let refs: Vec<String> = stored
+                .candidates
+                .iter()
+                .flat_map(|c| c.saved_refs.clone())
+                .collect();
+            save_race(&stored).map_err(|e| naming_saved_refs(e, &refs))?;
             let race_dir = Path::new(&stored.repo_path)
                 .join(".gitpulse")
                 .join("races")
@@ -2297,59 +2408,56 @@ fn build_candidate_patches(
     Ok((patches, evidence))
 }
 
-/// Retires one candidate lane: saves its work under a ref of its own (see
-/// [`crate::engine::retired_lane`]), removes its worktree, then deletes its
-/// branch, each through `gate` (the harness command gate promotion uses). A
-/// lane whose work cannot be saved keeps its worktree and branch. A worktree or
-/// branch that is already gone counts as removed, so retrying a lane whose
-/// earlier teardown stopped part-way finishes it. The branch is left while its
-/// worktree is still there, since git refuses to delete a checked-out branch.
-fn retire_candidate_lane(
-    repo_path: &str,
-    race_id: &str,
-    cand: &CandidateLane,
-    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
-) -> RetiredCandidateOutcome {
-    let mut errors = Vec::new();
-    let mut saved = SavedLane::default();
-    let lane = LaneToSave {
+fn lane_to_save<'a>(race_id: &'a str, cand: &'a CandidateLane) -> LaneToSave<'a> {
+    LaneToSave {
         race_id,
         candidate_id: &cand.id,
         branch: &cand.branch,
         worktree_path: &cand.worktree_path,
         base_oid: &cand.base_oid,
-    };
-    let ready = validate_repo(repo_path)
-        .map_err(CommandError::into_message)
-        .and_then(|repo| {
-            saved = save_lane(&repo, &lane, gate).map_err(|why| {
-                format!("This lane stays, because its work could not be saved: {why}")
-            })?;
-            Ok(repo)
-        });
-    let (worktree_removed, branch_deleted) = match ready {
-        Ok(repo) => {
-            let worktree_removed =
-                retire_candidate_worktree(&repo, repo_path, cand, gate, &mut errors);
-            let branch_deleted =
-                worktree_removed && retire_candidate_branch(&repo, cand, gate, &mut errors);
-            (worktree_removed, branch_deleted)
-        }
-        Err(why) => {
-            errors.push(why);
-            (false, false)
-        }
+    }
+}
+
+/// Retires one candidate lane through `gate` (the harness command gate promotion
+/// uses): see [`retire_lane`]. `running` says why its agent may still be at work,
+/// which keeps the lane as it is.
+fn retire_candidate_lane(
+    repo_path: &str,
+    race_id: &str,
+    cand: &CandidateLane,
+    running: Option<&str>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+) -> RetiredCandidateOutcome {
+    let retired = match running {
+        Some(why) => RetiredLane {
+            errors: vec![format!("This lane stays, because {why}")],
+            ..RetiredLane::default()
+        },
+        None => retire_lane(repo_path, &lane_to_save(race_id, cand), gate),
     };
     RetiredCandidateOutcome {
         candidate_id: cand.id.clone(),
         branch: cand.branch.clone(),
         worktree_path: cand.worktree_path.clone(),
-        worktree_removed,
-        branch_deleted,
-        error: (!errors.is_empty()).then(|| errors.join("; ")),
-        saved_refs: saved.refs,
-        saved_files: saved.files,
+        worktree_removed: retired.worktree_removed,
+        branch_deleted: retired.branch_deleted,
+        error: (!retired.errors.is_empty()).then(|| retired.errors.join("; ")),
+        saved_refs: retired.saved.refs,
+        saved_files: retired.saved.files,
     }
+}
+
+/// Adds to an error where work was saved, so that it is not the only thing lost.
+fn naming_saved_refs(err: CommandError, refs: &[String]) -> CommandError {
+    if refs.is_empty() {
+        return err;
+    }
+    err.wrap(|e| {
+        format!(
+            "{e}. The work of the removed lanes is saved under: {}",
+            refs.join(", ")
+        )
+    })
 }
 
 /// Notes on each candidate where its work was saved. A lane this attempt saved
@@ -2363,83 +2471,6 @@ fn record_saved_work(race: &mut BestOfNRace, retired: &[RetiredCandidateOutcome]
         {
             cand.saved_refs.clone_from(&outcome.saved_refs);
             cand.saved_files = outcome.saved_files;
-        }
-    }
-}
-
-/// Whether the candidate's worktree is gone afterwards: already absent (no
-/// directory and no record git lists), or removed now.
-fn retire_candidate_worktree(
-    repo: &Path,
-    repo_path: &str,
-    cand: &CandidateLane,
-    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
-    errors: &mut Vec<String>,
-) -> bool {
-    let dir_missing = matches!(
-        std::fs::symlink_metadata(&cand.worktree_path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound
-    );
-    if dir_missing {
-        match crate::engine::worktree::still_listed(repo, &cand.worktree_path) {
-            Ok(false) => return true,
-            Ok(true) => {}
-            Err(e) => {
-                errors.push(e.into_message());
-                return false;
-            }
-        }
-    }
-    let remove_argv = remove_worktree_argv(&cand.worktree_path, true);
-    match gate(&remove_argv.args())
-        .and_then(|()| remove_worktree(repo_path, &cand.worktree_path, true))
-    {
-        Ok(removal) => {
-            if let Some(err) = removal.cleanup_error {
-                errors.push(err);
-            }
-            true
-        }
-        Err(e) => {
-            errors.push(e.into_message());
-            false
-        }
-    }
-}
-
-/// Whether the candidate's branch is gone afterwards: already absent, or
-/// deleted now.
-fn retire_candidate_branch(
-    repo: &Path,
-    cand: &CandidateLane,
-    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
-    errors: &mut Vec<String>,
-) -> bool {
-    let branch_ref = format!("refs/heads/{}", cand.branch);
-    match git_captured(repo, &["show-ref", "--verify", "--quiet", &branch_ref]) {
-        // `show-ref --verify --quiet` exits 1, silently, for a ref that is not there.
-        Ok(out) if !out.success && out.stderr.is_empty() => return true,
-        Ok(_) => {}
-        Err(e) => {
-            errors.push(e.into_message());
-            return false;
-        }
-    }
-    let delete = ["branch", "-D", cand.branch.as_str()];
-    match gate(&GateArgv::plain_args(&delete)).and_then(|()| git_captured(repo, &delete)) {
-        Ok(out) if out.success => true,
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            errors.push(if stderr.trim().is_empty() {
-                format!("git branch -D {} failed", cand.branch)
-            } else {
-                stderr.trim().to_string()
-            });
-            false
-        }
-        Err(e) => {
-            errors.push(e.into_message());
-            false
         }
     }
 }
@@ -2533,7 +2564,7 @@ pub fn compute_worktree_diff_metrics(
 /// Counts uncommitted (staged, unstaged, or untracked) paths inside a candidate
 /// worktree so the comparison matrix can flag dirty lanes before promotion.
 pub fn compute_worktree_dirty_file_count(worktree_path: &Path) -> usize {
-    user_changed_paths(&worktree_path.to_string_lossy())
+    user_changed_paths_before_removal(&worktree_path.to_string_lossy())
         .map(|(paths, _)| paths.len())
         .unwrap_or(0)
 }
@@ -2591,6 +2622,12 @@ fn start_race_with_launcher_inner(
             prompt: race.prompt.clone(),
             consent: candidate_consent.clone(),
         };
+        // Until the launch says how to tell, a cancel must not take the lane.
+        coord.as_ref().note_agent_end(
+            &race.id,
+            &cand.id,
+            Arc::new(|_| Err("its agent is still being started".into())),
+        );
         let started_at = Instant::now();
         let completed = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -2619,6 +2656,10 @@ fn start_race_with_launcher_inner(
 
         match launcher.launch(req, on_complete) {
             Ok(mut handle) => {
+                match handle.ended.take() {
+                    Some(ended) => coord.as_ref().note_agent_end(&race.id, &cand.id, ended),
+                    None => coord.as_ref().forget_agent_end(&race.id, &cand.id),
+                }
                 if !timeout.is_zero() && !completed.load(Ordering::Acquire) {
                     handle.attach_watchdog_cancel(done_tx);
                     let wd_coord = coord.clone();
@@ -2672,6 +2713,7 @@ fn start_race_with_launcher_inner(
             }
             Err(err) => {
                 let _ = done_tx.send(());
+                coord.as_ref().forget_agent_end(&race.id, &cand.id);
                 launch_errors.push((cand.id.clone(), err.into_message()));
             }
         }
@@ -2747,14 +2789,14 @@ fn is_gitpulse_metadata_path(rel_path: &str) -> bool {
 /// worktree into a deterministic snapshot commit attributed with
 /// `winner_session`, after validating through `gate` (`harness_policy_gate`).
 ///
-/// Never auto-commits ignored files (excluded by `user_changed_paths`),
+/// Never auto-commits ignored files (excluded by `user_changed_paths_before_removal`),
 /// `.gitpulse` metadata, runtime state artifacts, or files rejected by `gate`.
 fn snapshot_dirty_winner_worktree(
     winner: &CandidateLane,
     winner_session: &CommitSessionContext,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<bool, CommandError> {
-    let (dirty_paths, truncated) = user_changed_paths(&winner.worktree_path)?;
+    let (dirty_paths, truncated) = user_changed_paths_before_removal(&winner.worktree_path)?;
     if truncated {
         return Err(CommandError::plain(format!(
             "Cannot auto-snapshot winner '{}': worktree status exceeded scan cap; commit changes manually before promoting.",
@@ -2805,67 +2847,65 @@ fn snapshot_dirty_winner_worktree(
     Ok(true)
 }
 
+/// Removes the lane of a winner that has landed. `lane.base_oid` is the commit
+/// that landed: whatever was committed after it is saved first, as for a losing
+/// lane, since after a squash nothing else holds it. `running` says why its agent
+/// may still be at work.
 fn teardown_winner_lane(
     repo_path: &str,
-    worktree_path: &str,
-    branch: &str,
+    repo: &Path,
+    lane: &LaneToSave<'_>,
     squash: bool,
+    running: Option<&str>,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> (bool, Option<String>, bool, Option<String>) {
-    let mut worktree_removed = false;
-    let mut removal_error = None;
-    let mut branch_deleted = false;
-    let mut branch_error = None;
-
-    let clean = user_changed_paths(worktree_path)
+    if let Some(why) = running {
+        let kept = format!("The winner's lane was kept, because {why}");
+        return (false, Some(kept), false, None);
+    }
+    let clean = user_changed_paths_before_removal(lane.worktree_path)
         .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
         .unwrap_or(false);
-    let mut safe_to_delete_branch = true;
     if !clean {
-        removal_error = Some(
-            "Winner worktree has uncommitted changes or could not be checked, so it was kept."
-                .to_string(),
-        );
-        safe_to_delete_branch = false;
+        let kept =
+            "Winner worktree has uncommitted changes or could not be checked, so it was kept.";
+        return (false, Some(kept.to_string()), false, None);
+    }
+    match save_and_remove_worktree(repo_path, repo, lane, false, gate) {
+        Ok(None) => {}
+        Ok(Some(left)) => log::warn!(target: "best-of-n", "{left}"),
+        Err(why) => return (false, Some(why), false, None),
+    }
+    match delete_winner_branch(repo_path, repo, lane, squash, gate) {
+        Ok(()) => (true, None, true, None),
+        Err(why) => (true, None, false, Some(why)),
+    }
+}
+
+/// Deletes the winner's branch. Without a squash that is `git branch -d`, which
+/// itself refuses a branch with commits that are not merged.
+fn delete_winner_branch(
+    repo_path: &str,
+    repo: &Path,
+    lane: &LaneToSave<'_>,
+    squash: bool,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+) -> Result<(), String> {
+    let argv =
+        GitWriter::delete_branch_argv(lane.branch, squash).map_err(CommandError::into_message)?;
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    gate(&GateArgv::plain_line(&words)).map_err(CommandError::into_message)?;
+    let checked = if squash {
+        save_branch_tip(repo, lane, gate)?
     } else {
-        let remove_argv = remove_worktree_argv(worktree_path, false);
-        match gate(&remove_argv.args()) {
-            Ok(()) => match remove_worktree(repo_path, worktree_path, false) {
-                Ok(_) => worktree_removed = true,
-                Err(err) => {
-                    removal_error = Some(err.into_message());
-                    safe_to_delete_branch = false;
-                }
-            },
-            Err(err) => {
-                removal_error = Some(err.into_message());
-                safe_to_delete_branch = false;
-            }
-        }
+        None
+    };
+    let deleted = GitWriter::delete_branch(repo_path, lane.branch, squash)
+        .map_err(CommandError::into_message)?;
+    match checked {
+        Some(checked) => save_deleted_tip(repo, lane, &checked, Some(deleted), gate),
+        None => Ok(()),
     }
-
-    if safe_to_delete_branch {
-        match GitWriter::delete_branch_argv(branch, squash) {
-            Ok(del_argv) => {
-                let del_refs: Vec<&str> = del_argv.iter().map(String::as_str).collect();
-                match gate(&GateArgv::plain_line(&del_refs)) {
-                    Ok(()) => match GitWriter::delete_branch(repo_path, branch, squash) {
-                        Ok(_) => branch_deleted = true,
-                        Err(err) => branch_error = Some(err.into_message()),
-                    },
-                    Err(err) => branch_error = Some(err.into_message()),
-                }
-            }
-            Err(err) => branch_error = Some(err.into_message()),
-        }
-    }
-
-    (
-        worktree_removed,
-        removal_error,
-        branch_deleted,
-        branch_error,
-    )
 }
 
 /// Structured Mavi-backed [`CandidateLauncher`] for Best-of-N races.
@@ -3029,13 +3069,28 @@ impl CandidateLauncher for MaviCandidateLauncher {
         let session_id = summary.id;
         if let Err(err) = self.mavi.send_prompt(&session_id, &req.prompt) {
             self.mavi.stop_session(&session_id);
+            if let Err(why) = self
+                .mavi
+                .end_watch(&session_id)
+                .map_err(CommandError::into_message)
+                .and_then(|watch| watch.wait(AGENT_END_LIMIT))
+            {
+                return Err(err.wrap(|e| format!("{e} (also, {why})")));
+            }
             return Err(err);
         }
 
         let mavi_for_handle = self.mavi.clone();
         let stop_id = session_id.clone();
+        let watch = self.mavi.end_watch(&session_id)?;
+        let (mavi_for_end, end_id) = (self.mavi.clone(), session_id.clone());
         Ok(ActiveCandidateHandle::new(Some(session_id), move || {
             mavi_for_handle.stop_session(&stop_id);
+        })
+        .with_ended(move |limit| {
+            // A finished candidate reports that before it is asked to stop.
+            mavi_for_end.stop_session(&end_id);
+            watch.wait(limit)
         }))
     }
 }
@@ -4482,6 +4537,101 @@ mod tests {
             assert_eq!(last.race.id, race2.id);
             assert_eq!(last.race.status, RaceStatus::Cancelled.as_str());
         }
+    }
+
+    /// The agent of every candidate finished its run, but its processes have not
+    /// ended until `ended` says so.
+    struct LingeringLauncher {
+        ended: Arc<AtomicBool>,
+    }
+
+    impl CandidateLauncher for LingeringLauncher {
+        fn launch(
+            &self,
+            _req: CandidateLaunchRequest,
+            on_complete: OnCandidateComplete,
+        ) -> Result<ActiveCandidateHandle, CommandError> {
+            on_complete(CandidateRunOutcome {
+                duration_ms: 1,
+                cost_usd: 0.0,
+                error: None,
+            });
+            let ended = Arc::clone(&self.ended);
+            Ok(
+                ActiveCandidateHandle::new(None, || {}).with_ended(move |_| {
+                    if ended.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err("its agent is still running".into())
+                    }
+                }),
+            )
+        }
+    }
+
+    #[test]
+    fn a_lane_stays_until_its_agent_has_ended_also_after_the_run_was_reported() {
+        let (_dir, root) = init_repo();
+        let coordinator = Arc::new(BestOfNCoordinator::new());
+        let launcher = LingeringLauncher {
+            ended: Arc::new(AtomicBool::new(false)),
+        };
+        let lane = |label: &str| BestOfNCandidateSpec {
+            label: label.into(),
+            provider: "claude".into(),
+            model: None,
+        };
+        let race = coordinator
+            .start_race_with_launcher(
+                &root.to_string_lossy(),
+                "Lingering",
+                "Do work",
+                &[lane("One"), lane("Two")],
+                None,
+                consented(&launcher),
+            )
+            .expect("start race");
+        let mut asked = 0;
+
+        let kept = coordinator
+            .cancel_race(&race.id, &mut |_: &GateArgv<'_>| {
+                asked += 1;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(asked, 0, "nothing is even asked for");
+        for (outcome, cand) in kept.iter().zip(&race.candidates) {
+            assert!(!outcome.worktree_removed && !outcome.branch_deleted);
+            assert_eq!(
+                outcome.error.as_deref(),
+                Some("This lane stays, because its agent is still running")
+            );
+            assert!(Path::new(&cand.worktree_path).is_dir());
+        }
+
+        launcher.ended.store(true, Ordering::SeqCst);
+        let gone = coordinator
+            .cancel_race(&race.id, &mut |_: &GateArgv<'_>| Ok(()))
+            .unwrap();
+        assert!(gone.iter().all(|o| o.worktree_removed && o.branch_deleted));
+        assert!(
+            coordinator.agents_ended.lock().unwrap().is_empty(),
+            "nothing is kept for lanes that are gone"
+        );
+    }
+
+    #[test]
+    fn a_failed_race_names_where_work_was_saved() {
+        let failed = || CommandError::plain("could not add the lane");
+        assert_eq!(
+            naming_saved_refs(failed(), &[]).message(),
+            "could not add the lane"
+        );
+        let refs = ["refs/waylode/retired/r/c/1-files".to_string()];
+        assert!(naming_saved_refs(failed(), &refs)
+            .message()
+            .contains(&refs[0]));
     }
 
     #[cfg(unix)]

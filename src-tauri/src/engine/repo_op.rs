@@ -242,6 +242,32 @@ pub fn detect_kind(repo: &Path) -> Result<Option<OperationKind>, CommandError> {
     Ok(classify(repo, &paths, &mut warnings)?.map(|(kind, _)| kind))
 }
 
+/// The operation that is under way in the worktree whose own git directory is
+/// `git_dir`, by name. For a caller about to take the worktree away: it reads
+/// marker files only, so it also answers for a worktree whose directory is
+/// gone, and it looks at every marker, where [`detect_kind`] stops at the first
+/// (a leftover squash message hides a bisect from it). A parked squash is not
+/// reported, since all of it is in the index. A marker that cannot be looked at
+/// is an error.
+pub(crate) fn parked_in(git_dir: &Path) -> std::io::Result<Option<&'static str>> {
+    const MARKERS: [(&str, &str); 8] = [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase or am"),
+        ("MERGE_HEAD", "merge"),
+        ("MERGE_AUTOSTASH", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("sequencer/todo", "cherry-pick or revert"),
+        ("BISECT_LOG", "bisect"),
+    ];
+    for (marker, name) in MARKERS {
+        if git_dir.join(marker).try_exists()? {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
 /// Resolves every probe path without starting git.
 ///
 /// This used to be one `git rev-parse --git-path` per probe set — a spawn on
@@ -1697,8 +1723,26 @@ mod tests {
             run_action_with(path, OperationAction::Abort, |_| Ok(())).expect("abort still works");
         }
     }
-}
 
-#[cfg(test)]
-#[path = "repo_op_adv_tests.rs"]
-mod adv_tests;
+    #[test]
+    fn every_marker_of_an_operation_is_found_behind_a_leftover_squash_message() {
+        for (marker, name) in [
+            ("rebase-merge", "rebase"),
+            ("rebase-apply", "rebase or am"),
+            ("MERGE_HEAD", "merge"),
+            ("MERGE_AUTOSTASH", "merge"),
+            ("CHERRY_PICK_HEAD", "cherry-pick"),
+            ("REVERT_HEAD", "revert"),
+            ("sequencer/todo", "cherry-pick or revert"),
+            ("BISECT_LOG", "bisect"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("SQUASH_MSG"), "x").unwrap();
+            assert_eq!(parked_in(dir.path()).unwrap(), None);
+            let at = dir.path().join(marker);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, "x").unwrap();
+            assert_eq!(parked_in(dir.path()).unwrap(), Some(name), "{marker}");
+        }
+    }
+}

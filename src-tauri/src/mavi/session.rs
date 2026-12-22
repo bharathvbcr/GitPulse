@@ -228,6 +228,9 @@ pub(crate) struct Session {
     stopped: Arc<std::sync::atomic::AtomicBool>,
     /// Set once the process has been reaped for good.
     exited: Arc<std::sync::atomic::AtomicBool>,
+    /// Every process group started for this session, kept past the reap: what
+    /// the agent started can outlive the agent.
+    groups: Arc<Mutex<Vec<u32>>>,
     /// The conversation this session was started to resume, for the
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
@@ -240,6 +243,70 @@ pub(crate) struct Session {
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
     emit: Emit,
+}
+
+/// Watches the processes of one session end; see [`Session::end_watch`].
+#[derive(Clone)]
+pub(crate) struct EndWatch {
+    exited: Arc<std::sync::atomic::AtomicBool>,
+    groups: Arc<Mutex<Vec<u32>>>,
+}
+
+impl EndWatch {
+    /// Waits up to `limit` until the agent is reaped and nothing is left in the
+    /// process groups it was started in. `Err` says what still runs, or that it
+    /// could not be told. Looks at least once, and never signals anything.
+    ///
+    /// A process that left the group (`setsid`) is not seen. On Windows, which
+    /// has no process groups, only the agent itself is.
+    pub(crate) fn wait(&self, limit: Duration) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            let Err(why) = self.ended() else {
+                return Ok(());
+            };
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(why);
+            }
+            std::thread::sleep(left.min(WAIT_POLL));
+        }
+    }
+
+    fn ended(&self) -> Result<(), String> {
+        // The groups are looked at only after the reap: Linux reports a group
+        // that holds nothing but an unreaped agent as alive.
+        if !self.exited.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("its agent is still running".into());
+        }
+        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        if groups.is_empty() {
+            return Err("Waylode does not know which processes its agent started".into());
+        }
+        #[cfg(unix)]
+        for group in groups.iter() {
+            use crate::procguard::signal::{signal_group, Basis};
+            let alive = i32::try_from(*group)
+                .map_err(|e| e.to_string())
+                .and_then(|id| {
+                    signal_group(id, 0, Basis::Spawned, "mavi agent").map_err(|e| e.to_string())
+                });
+            match alive {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(format!(
+                        "processes its agent started are still running (process group {group})"
+                    ))
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Waylode could not tell whether process group {group} has ended: {e}"
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) enum Msg {
@@ -257,6 +324,8 @@ pub(crate) enum Msg {
     Reconnected {
         attempt: usize,
     },
+    /// The process group a backend driver started its agent in.
+    Group(u32),
     /// Answered on its sender once the processor has taken everything sent
     /// before it.
     Drained(mpsc::Sender<()>),
@@ -404,6 +473,7 @@ impl Session {
         let now = now_ms();
         let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
         let reg_arc = Arc::new(registration);
+        let group = child.id();
         let session = Arc::new(Session {
             id,
             backend: MaviBackend::Claude,
@@ -414,6 +484,7 @@ impl Session {
             registration: Arc::new(Mutex::new(Some(Arc::clone(&reg_arc)))),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            groups: Arc::new(Mutex::new(vec![group])),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
@@ -555,6 +626,7 @@ impl Session {
             registration: Arc::new(Mutex::new(None)),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            groups: Arc::new(Mutex::new(Vec::new())),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
@@ -772,6 +844,10 @@ impl Session {
                         continue;
                     }
                 };
+                self.groups
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(new_child.id());
                 let Some(new_stdin) = new_child.stdin.take() else {
                     continue;
                 };
@@ -1255,6 +1331,15 @@ impl Session {
         self.exited.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// What tells whether everything this session started has ended, without
+    /// keeping the session and its replay ring alive.
+    pub(crate) fn end_watch(&self) -> EndWatch {
+        EndWatch {
+            exited: Arc::clone(&self.exited),
+            groups: Arc::clone(&self.groups),
+        }
+    }
+
     /// Kills the process group now, unless the process has been reaped. For
     /// the app's exit, which cannot wait for [`Session::stop`]'s grace thread.
     pub(crate) fn kill_now(&self) {
@@ -1452,6 +1537,12 @@ impl Session {
                     self.events.lock().unwrap_or_else(|p| p.into_inner()).take();
                     self.flush(&mut batch, &mut status_dirty);
                     break;
+                }
+                Some(Msg::Group(group)) => {
+                    self.groups
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(group);
                 }
                 Some(Msg::Drained(taken)) => {
                     let _ = taken.send(());
@@ -2360,6 +2451,69 @@ read hold
             lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
         });
         assert_eq!(session.summary().phase, MaviPhase::Ended);
+    }
+
+    /// A local session that runs `script` and has printed its first line.
+    #[cfg(unix)]
+    fn scripted_session(script: &str) -> (Arc<Session>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(dir.path());
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "t".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        wait_for(&seen, |s| lines_of(s).iter().any(|l| l["type"] == "ready"));
+        (session, dir)
+    }
+
+    // Both loops end by themselves, so a failed test leaves nothing behind.
+    #[cfg(unix)]
+    const END_LIMIT: Duration = Duration::from_secs(20);
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_that_ignores_the_ask_to_stop_has_ended_only_once_it_is_killed() {
+        let (session, _dir) = scripted_session(
+            "trap '' TERM; echo '{\"type\":\"ready\"}'; i=0; \
+             while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done",
+        );
+        let watch = session.end_watch();
+        session.stop();
+        let why = watch.wait(Duration::ZERO).unwrap_err();
+        assert!(why.contains("still running"), "{why}");
+        watch.wait(END_LIMIT).expect("killed after the grace");
+        assert!(session.has_exited());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_has_not_ended_while_something_it_started_runs() {
+        use crate::procguard::signal::{signal_group, Basis};
+        let (session, _dir) = scripted_session(
+            "(trap '' TERM; : > up; i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done) & \
+             while [ ! -e up ]; do sleep 0.05; done; echo '{\"type\":\"ready\"}'; read never",
+        );
+        let group = session.groups.lock().unwrap()[0];
+        let watch = session.end_watch();
+        session.stop();
+        assert!(crate::test_support::wait_until(END_LIMIT, || session.has_exited()));
+        let why = watch.wait(Duration::ZERO).unwrap_err();
+        assert!(why.contains(&format!("process group {group}")), "{why}");
+
+        // The group still has a member, so its id is still this session's.
+        let id = i32::try_from(group).unwrap();
+        signal_group(id, libc::SIGKILL, Basis::Spawned, "mavi test").unwrap();
+        watch.wait(END_LIMIT).expect("nothing is left");
     }
 
     #[cfg(unix)]

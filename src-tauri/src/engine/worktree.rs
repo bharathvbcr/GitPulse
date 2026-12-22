@@ -6620,7 +6620,7 @@ pub(crate) fn merge_and_teardown_configured(
         None => gate(&remove.args())
             .and_then(|()| unchanged_since_merge(&repo, true))
             .and_then(|()| {
-                remove_worktree_split(&repo, &worktree_text, true, &mut || {
+                remove_worktree_split(&repo, &worktree_text, true, &mut |_| Ok(()), &mut || {
                     remove_with_retry(&repo, &worktree_text, sleep)
                 })
             }),
@@ -7680,7 +7680,7 @@ fn worktree_records(repo: &Path) -> Result<Vec<(PathBuf, PathBuf)>, CommandError
 /// The record `<common>/worktrees/<id>` of the linked worktree at
 /// `worktree_text`, found by its `gitdir` file pointing there. `None` for a
 /// path no record names (the main checkout, a stranger).
-fn find_own_worktree_record(
+pub(crate) fn find_own_worktree_record(
     repo: &Path,
     worktree_text: &str,
 ) -> Result<Option<PathBuf>, CommandError> {
@@ -7814,15 +7814,23 @@ fn try_rename_aside(
     repo: &Path,
     target_text: &str,
     force: bool,
+    last_look: &mut LastLook<'_>,
 ) -> Result<Option<TeardownAside>, CommandError> {
     try_rename_aside_with(
         repo,
         target_text,
         force,
+        last_look,
         &mut remove_own_worktree_record,
         &mut |from, to| std::fs::rename(from, to),
     )
 }
+
+/// Asked once, as late as a worktree can still be put back: with the directory
+/// its files are in now, which is no longer the worktree's own path once they
+/// were moved aside, and so no place to run Git in. `Err` keeps the worktree.
+/// It runs under the repository lock, so it must not take that lock or wait.
+pub(crate) type LastLook<'a> = dyn FnMut(&Path) -> Result<(), CommandError> + 'a;
 
 /// [`try_rename_aside`] with the removal of the record and the rename that
 /// puts the directory back passed in, so a test can make the second one fail
@@ -7831,6 +7839,7 @@ fn try_rename_aside_with(
     repo: &Path,
     target_text: &str,
     force: bool,
+    last_look: &mut LastLook<'_>,
     remove_record: &mut dyn FnMut(&Path, &str) -> Result<(), CommandError>,
     rename_back: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<Option<TeardownAside>, CommandError> {
@@ -7922,6 +7931,10 @@ fn try_rename_aside_with(
             }
         }
     };
+    // Before the sentinel, which would be a file the worktree did not have.
+    if let Err(e) = last_look(&held.path) {
+        return Err(e.wrap(|why| put_back(why.to_string())));
+    }
     if held.marker.is_some() {
         let sentinel = format!("{}\n{token}", common.to_string_lossy());
         if let Err(e) = std::fs::write(held.path.join(SENTINEL_FILE), sentinel) {
@@ -7951,11 +7964,15 @@ fn remove_worktree_split(
     repo: &Path,
     target_text: &str,
     force: bool,
+    last_look: &mut LastLook<'_>,
     fallback: &mut dyn FnMut() -> Result<(), CommandError>,
 ) -> Result<Option<TeardownAside>, CommandError> {
-    match try_rename_aside(repo, target_text, force)? {
+    match try_rename_aside(repo, target_text, force, last_look)? {
         Some(aside) => Ok(Some(aside)),
-        None => fallback().map(|()| None),
+        None => {
+            last_look(Path::new(target_text))?;
+            fallback().map(|()| None)
+        }
     }
 }
 
@@ -8495,6 +8512,35 @@ pub fn remove_worktree_with(
     force: bool,
     delete_aside: &mut dyn FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<WorktreeRemoval, CommandError> {
+    remove_worktree_inner(repo_path, target_path, force, &mut |_| Ok(()), delete_aside)
+}
+
+/// [`remove_worktree`] for a caller that has saved what is in the worktree and
+/// has to know that nothing was added since: see [`LastLook`]. An error from
+/// `last_look` is returned with the worktree still there, or, if it could not be
+/// put back, saying where its files are.
+pub(crate) fn remove_worktree_after_look(
+    repo_path: &str,
+    target_path: &str,
+    force: bool,
+    last_look: &mut LastLook<'_>,
+) -> Result<WorktreeRemoval, CommandError> {
+    remove_worktree_inner(
+        repo_path,
+        target_path,
+        force,
+        last_look,
+        &mut delete_dir_tree,
+    )
+}
+
+fn remove_worktree_inner(
+    repo_path: &str,
+    target_path: &str,
+    force: bool,
+    last_look: &mut LastLook<'_>,
+    delete_aside: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> Result<WorktreeRemoval, CommandError> {
     let repo = validate_repo(repo_path)?;
     // A path the removal refuses outright is refused before anything is
     // quiesced: waiting on the primary checkout's index, then taking its slot
@@ -8523,7 +8569,7 @@ pub fn remove_worktree_with(
         // The directory is gone but its record is not: a teardown that was
         // cut short after the rename. Finishing it is removing that record;
         // `validate_repo` below would refuse a path that is not there.
-        if finish_vanished_worktree(&repo, target_path)? {
+        if finish_vanished_worktree(&repo, target_path, last_look)? {
             let _ = crate::engine::agent_bus::release_lanes_matching(
                 repo_path,
                 Some(Path::new(&plain_path_text(target_path))),
@@ -8536,7 +8582,7 @@ pub fn remove_worktree_with(
         }
         let target = validate_repo(target_path)?;
         let target_text = plain_path_text(target.to_str().ok_or("Worktree path is not UTF-8")?);
-        remove_worktree_split(&repo, &target_text, force, &mut || {
+        remove_worktree_split(&repo, &target_text, force, last_look, &mut || {
             remove_worktree_locked(&repo, target_path, force)
         })?
     };
@@ -8555,7 +8601,11 @@ pub fn remove_worktree_with(
 /// if so removes its record (and nothing else), under the lock the caller
 /// holds. `false` for a path that exists, or that no record names, which the
 /// removal then handles as it always did.
-fn finish_vanished_worktree(repo: &Path, target_path: &str) -> Result<bool, CommandError> {
+fn finish_vanished_worktree(
+    repo: &Path,
+    target_path: &str,
+    last_look: &mut LastLook<'_>,
+) -> Result<bool, CommandError> {
     let text = plain_path_text(target_path);
     let missing = matches!(
         std::fs::symlink_metadata(&text),
@@ -8564,6 +8614,7 @@ fn finish_vanished_worktree(repo: &Path, target_path: &str) -> Result<bool, Comm
     if !missing || find_own_worktree_record(repo, &text)?.is_none() {
         return Ok(false);
     }
+    last_look(Path::new(&text))?;
     remove_own_worktree_record(repo, &text)?;
     if still_listed(repo, &text)? {
         return Err(format!("git still lists {text} after its record was removed").into());
@@ -17190,6 +17241,7 @@ some-future-field whatever
             repo,
             &lane,
             true,
+            &mut |_| Ok(()),
             &mut |repo, lane| {
                 // The record goes, then the check that follows fails: the
                 // rename path must undo its rename, and cannot.
