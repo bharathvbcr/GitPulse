@@ -98,13 +98,22 @@ pub async fn cmd_bulk_resolve_conflicts(
             crate::engine::git_writer::BulkResolveSide::Ours => "--ours",
             crate::engine::git_writer::BulkResolveSide::Theirs => "--theirs",
         };
-        let mut argv: Vec<&str> = Vec::with_capacity(paths.len() + 4);
-        argv.extend(["git", "checkout", side_flag, "--"]);
-        for path in &paths {
-            argv.push(path.as_str());
+        let fold = VerdictFold::default();
+        for part in paths.chunks(crate::engine::git_writer::MAX_GATED_DISCARD_PATHS) {
+            let mut argv = vec!["git", "checkout", side_flag, "--"];
+            argv.extend(part.iter().map(String::as_str));
+            fold.record(guard(&repo_path, &argv)?);
         }
-        let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::bulk_resolve_conflicts(&repo_path, &paths, side)?;
+        // Which paths are staged and which are removed is known only from the
+        // index, so the writer hands those lines over before its first write.
+        let output =
+            GitWriter::bulk_resolve_conflicts_with_gate(&repo_path, &paths, side, &mut |argv| {
+                fold.record(guard(&repo_path, argv)?);
+                Ok(())
+            })?;
+        let policy = fold
+            .finish()
+            .ok_or("Bulk conflict resolution did not produce a verdict")?;
         Ok(Guarded { policy, output })
     })
     .await

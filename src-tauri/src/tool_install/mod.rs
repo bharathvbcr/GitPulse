@@ -3379,92 +3379,83 @@ mod tests {
         // Name the real dc-compat through DC_COMPAT_BINARY, the only way
         // Waylode consults it, so the verdict must pass both the in-process
         // verifier and the real dc-compat, whose manifest digest must match.
-        let prev_override = std::env::var_os(compat::ENV_COMPAT_BINARY);
-        std::env::set_var(compat::ENV_COMPAT_BINARY, &dc_compat);
+        let serial = crate::test_support::env::env_serial();
+        let _env =
+            crate::test_support::env::bind_env(&serial).set(compat::ENV_COMPAT_BINARY, &dc_compat);
 
-        let result = std::panic::catch_unwind(|| {
-            // 1. Real dc-compat and the in-process verifier both accept real
-            // devmap (validating COMPAT_MANIFEST_DIGEST too).
-            let compat_res = compat::verify_binary("devmap", devmap.to_str().unwrap())
-                .expect("real dc-compat must accept real devmap with matching manifest digest");
-            assert!(
-                compat_res.ok && compat_res.status == "compatible",
-                "real dc-compat rejected real devmap: {compat_res:?}"
-            );
+        // 1. Real dc-compat and the in-process verifier both accept real
+        // devmap (validating COMPAT_MANIFEST_DIGEST too).
+        let compat_res = compat::verify_binary("devmap", devmap.to_str().unwrap())
+            .expect("real dc-compat must accept real devmap with matching manifest digest");
+        assert!(
+            compat_res.ok && compat_res.status == "compatible",
+            "real dc-compat rejected real devmap: {compat_res:?}"
+        );
 
-            // 2. Real devmap doctor --json contract bundle matches Waylode's expected contract.
-            let expected = expected_contract_manifest();
-            // Fully qualified: the module's `LockedSpawn` import is unix-only.
-            let devmap_out = crate::procguard::LockedSpawn::output_locked(
-                Command::new(&devmap)
-                    .args(["doctor", "--json"])
-                    .current_dir(std::env::temp_dir()),
-            )
-            .expect("run real devmap doctor --json");
-            assert!(
-                devmap_out.status.success(),
-                "devmap doctor --json failed: {}",
-                String::from_utf8_lossy(&devmap_out.stderr)
-            );
-            let devmap_doc: serde_json::Value =
-                serde_json::from_slice(&devmap_out.stdout).expect("parse devmap doctor --json");
-            let devmap_parsed = parse_doctor_json(&devmap_doc);
-            assert_eq!(
-                evaluate_contract_compatibility(
-                    "devmap",
-                    &expected,
-                    devmap_parsed.contract_package_version.as_deref(),
-                    devmap_parsed.contract_manifest_digest.as_deref(),
-                    true,
-                ),
-                ContractCheck::Match,
-                "real devmap contract metadata mismatched Waylode expected {expected:?}"
-            );
+        // 2. Real devmap doctor --json contract bundle matches Waylode's expected contract.
+        let expected = expected_contract_manifest();
+        // Fully qualified: the module's `LockedSpawn` import is unix-only.
+        let devmap_out = crate::procguard::LockedSpawn::output_locked(
+            Command::new(&devmap)
+                .args(["doctor", "--json"])
+                .current_dir(std::env::temp_dir()),
+        )
+        .expect("run real devmap doctor --json");
+        assert!(
+            devmap_out.status.success(),
+            "devmap doctor --json failed: {}",
+            String::from_utf8_lossy(&devmap_out.stderr)
+        );
+        let devmap_doc: serde_json::Value =
+            serde_json::from_slice(&devmap_out.stdout).expect("parse devmap doctor --json");
+        let devmap_parsed = parse_doctor_json(&devmap_doc);
+        assert_eq!(
+            evaluate_contract_compatibility(
+                "devmap",
+                &expected,
+                devmap_parsed.contract_package_version.as_deref(),
+                devmap_parsed.contract_manifest_digest.as_deref(),
+                true,
+            ),
+            ContractCheck::Match,
+            "real devmap contract metadata mismatched Waylode expected {expected:?}"
+        );
 
-            // 3. Real manvi serve hello handshake contract bundle matches Waylode's expected contract.
-            let mut child = crate::procguard::LockedSpawn::spawn_locked(
-                Command::new(&manvi)
-                    .arg("serve")
-                    .current_dir(std::env::temp_dir())
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped()),
-            )
-            .expect("spawn real manvi serve");
-            {
-                use std::io::Write as _;
-                let mut stdin = child.stdin.take().expect("manvi serve stdin");
-                writeln!(
+        // 3. Real manvi serve hello handshake contract bundle matches Waylode's expected contract.
+        let mut child = crate::procguard::LockedSpawn::spawn_locked(
+            Command::new(&manvi)
+                .arg("serve")
+                .current_dir(std::env::temp_dir())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        )
+        .expect("spawn real manvi serve");
+        {
+            use std::io::Write as _;
+            let mut stdin = child.stdin.take().expect("manvi serve stdin");
+            writeln!(
                     stdin,
                     "{{\"id\":\"1\",\"op\":\"hello\",\"params\":{{\"protocol\":1,\"host\":\"waylode-live-test\"}}}}"
                 )
                 .expect("write hello request");
-            }
-            let manvi_out = child.wait_with_output().expect("wait real manvi serve");
-            let stdout_text = String::from_utf8_lossy(&manvi_out.stdout);
-            let first_line = stdout_text
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .expect("manvi serve hello response line");
-            let hello_doc: serde_json::Value =
-                serde_json::from_str(first_line).expect("parse manvi serve hello JSON");
-            assert_eq!(hello_doc["ok"], serde_json::json!(true), "{hello_doc}");
-            let manvi_ver = hello_doc["result"]["contract_package_version"].as_str();
-            let manvi_dig = hello_doc["result"]["contract_manifest_digest"].as_str();
-            assert_eq!(
+        }
+        let manvi_out = child.wait_with_output().expect("wait real manvi serve");
+        let stdout_text = String::from_utf8_lossy(&manvi_out.stdout);
+        let first_line = stdout_text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .expect("manvi serve hello response line");
+        let hello_doc: serde_json::Value =
+            serde_json::from_str(first_line).expect("parse manvi serve hello JSON");
+        assert_eq!(hello_doc["ok"], serde_json::json!(true), "{hello_doc}");
+        let manvi_ver = hello_doc["result"]["contract_package_version"].as_str();
+        let manvi_dig = hello_doc["result"]["contract_manifest_digest"].as_str();
+        assert_eq!(
                 evaluate_contract_compatibility("manvi", &expected, manvi_ver, manvi_dig, true),
                 ContractCheck::Match,
                 "real manvi serve hello metadata ({manvi_ver:?}, {manvi_dig:?}) mismatched Waylode expected {expected:?}"
             );
-        });
-
-        match prev_override {
-            Some(v) => std::env::set_var(compat::ENV_COMPAT_BINARY, v),
-            None => std::env::remove_var(compat::ENV_COMPAT_BINARY),
-        }
-        if let Err(payload) = result {
-            std::panic::resume_unwind(payload);
-        }
     }
 
     #[test]
@@ -3521,7 +3512,8 @@ mod tests {
     #[test]
     fn doctor_json_reads_expected_schema_not_legacy_store_schema() {
         // Real `devmap doctor --json` contract from DevCouncil — never
-        // `store_schema`. A binary with no on-disk store still handshakes.
+        // `store_schema`. A binary with no on-disk store still handshakes. The
+        // numbers are fixed on purpose: only the parser is under test.
         let v: serde_json::Value = serde_json::json!({
             "schema_version": null,
             "expected_schema_version": 19,
@@ -3676,6 +3668,7 @@ mod tests {
     fn explicit_missing_manvi_env_is_refused() {
         let serial = crate::harness::sidecar::test_serial();
         let _env = crate::test_support::env::bind_env(&serial)
+            .remove("WAYLODE_MANVI_BIN")
             .set("GITPULSE_MANVI_BIN", "/no/such/manvi-binary")
             .invalidating(|| tool_capability::invalidate(ExternalTool::Manvi));
         let status = resolve_status(ExternalTool::Manvi);
@@ -4384,13 +4377,14 @@ if [ "$1" = "--version" ]; then
 fi
 req=$(cat)
 path=$(printf '%s' "$req" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
-printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"%s","ok":true,"status":"ok","reported":{{"expected_schema_version":{},"code_graph_schema_version":2}},"detail":"ok"}}]}}\n' "$path"
+printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"%s","ok":true,"status":"ok","reported":{{"expected_schema_version":{},"code_graph_schema_version":{}}},"detail":"ok"}}]}}\n' "$path"
 "#,
                 compat::COMPAT_PROTOCOL_VERSION,
                 compat::COMPAT_MANIFEST_DIGEST,
                 compat::COMPAT_PROTOCOL_VERSION,
                 compat::COMPAT_MANIFEST_DIGEST,
                 crate::codeintel::SUPPORTED_STORE_SCHEMA,
+                devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION,
             ),
         )
         .unwrap();

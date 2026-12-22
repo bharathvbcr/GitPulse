@@ -1345,6 +1345,11 @@ Usage:
   waylode-hook install-pre-push [--repo <path>] [--no-activate]
   waylode-hook uninstall-pre-push [--repo <path>]
 
+install-pre-push sets core.hooksPath in the repository's local git config, so git
+runs the gate and then your own hooks. --no-activate writes the hook files and
+leaves core.hooksPath alone. uninstall-pre-push restores the previous
+core.hooksPath, or unsets it if there was none.
+
 Local-only collision, declared-claim, symbol-claim, and committed-divergence gate.
 Zero network calls. Exits 0 when clean, 1 on active conflicts, 2 on incomplete/failed scan.
 ";
@@ -1664,9 +1669,30 @@ fn run_plugin_cli(args: &[String]) -> i32 {
     }
 }
 
+/// The test home, set up before `main`: this target links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[cfg(test)]
+#[path = "../test_support/env.rs"]
+mod hermetic_env;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The command writes the user's git config, so its help says so and says
+    /// how not to (owner decision, 2026-12-21).
+    #[test]
+    fn the_pre_push_help_names_the_config_key_and_the_way_to_leave_it_alone() {
+        let help = COLLISION_CLI_USAGE.split_whitespace().collect::<Vec<_>>();
+        let help = help.join(" ");
+        for said in [
+            "install-pre-push sets core.hooksPath in the repository's local git config",
+            "--no-activate writes the hook files and leaves core.hooksPath alone",
+            "uninstall-pre-push restores the previous core.hooksPath, or unsets it",
+        ] {
+            assert!(help.contains(said), "{help}");
+        }
+    }
     use waylode_lib::terminal::orchestrate::OrchestrateCall;
 
     fn vec_args(items: &[&str]) -> Vec<String> {

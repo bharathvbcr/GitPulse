@@ -221,6 +221,12 @@
           { id: "register:claude", kind: "register", agent: "claude", title: "Register with Claude Code", target: "claude plugin list --json", state: "done", detail: "The gitpulse@gitpulse plugin already provides the server.", commands: [] },
           { id: "register:codex", kind: "register", agent: "codex", title: "Register with Codex", target: "codex mcp add gitpulse", state: "blocked", detail: "gitpulse is registered with a different command.", commands: codexCommands },
         ],
+        // The backend writes the prompt (agent_connect.rs `build_setup_prompt`); the panel only copies it.
+        setup_prompt: [
+          "Help me connect Waylode's MCP server to my coding agents.",
+          "- waylode-mcp: /Applications/GitPulse.app/Contents/MacOS/gitpulse-mcp",
+          "   - Claude Code: run `claude plugin list --json`.",
+        ].join("\n"),
       });
       window.__gpConnect = { applies: 0, plans: 0, linked: false };
       localStorage.removeItem("gitpulse_ai_model");
@@ -527,6 +533,13 @@
                 { id: "camera", label: "Camera", reason: "Waylode never captures video or photos." },
               ],
             };
+          }
+          if (cmd === "cmd_turn_checkpoint_settings" || cmd === "cmd_turn_checkpoint_settings_save") {
+            return { enabled: args?.enabled ?? false, supported: true };
+          }
+          // ClaimGuardSettingsView (commands/app.rs): both guards ask by default.
+          if (cmd === "cmd_claim_guard_settings" || cmd === "cmd_claim_guard_settings_save") {
+            return { shared_checkout_guard: "ask", cross_worktree_claim_guard: "ask", ...args?.settings };
           }
           if (cmd === "cmd_list_trusted_repositories") return [];
           // tool_config.rs answers Vec<CustomLauncherProfile>; none are configured here.

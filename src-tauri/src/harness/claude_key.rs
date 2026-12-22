@@ -258,8 +258,9 @@ pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
     Ok(token)
 }
 
-/// The program and item store of the login Keychain (macOS) or the headless
-/// Linux FD / sealed-file store, or `None` when unavailable.
+/// The program and item store of the login Keychain (macOS) or the headless FD /
+/// sealed-file store, or `None` when unavailable. Windows has neither: its FD and
+/// sealed-file readers refuse, so no headless source is ever found there.
 fn system_backend(cap: u8) -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)> {
     #[cfg(target_os = "macos")]
     {
@@ -278,7 +279,7 @@ fn system_backend(cap: u8) -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>
             Arc::new(crate::secitem::SecItems),
         ))
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = cap;
         if crate::headless_credentials::has_headless_claude_source() {
@@ -289,11 +290,6 @@ fn system_backend(cap: u8) -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>
         } else {
             None
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = cap;
-        None
     }
 }
 
@@ -350,7 +346,6 @@ impl Keychain {
     /// also authorized for read-only broker lookups without relaxing desktop
     /// `KEY_OWNER` gating.
     pub(crate) fn system() -> Result<Self, String> {
-        #[cfg(unix)]
         if crate::cred_broker::is_configured() {
             return Self::system_broker(
                 crate::cred_broker::is_authorized_reader(),
@@ -358,7 +353,7 @@ impl Keychain {
             );
         }
         let cap = key_owner_capability();
-        Self::system_as(cap != OWNER_NONE, || system_backend(cap))
+        Self::system_as(cap, || system_backend(cap))
     }
 
     fn system_broker(
@@ -379,14 +374,14 @@ impl Keychain {
     /// test can ask as a non-owner or as the owner without the process-wide
     /// flag. `backend` is not called for a refusal.
     fn system_as(
-        owner: bool,
+        cap: u8,
         backend: impl FnOnce() -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)>,
     ) -> Result<Self, String> {
-        if !owner {
+        if cap == OWNER_NONE {
             return Err(NOT_OWNER.into());
         }
         #[cfg(target_os = "macos")]
-        if key_owner_capability() != OWNER_HEADLESS {
+        if cap != OWNER_HEADLESS {
             if let Some(why) = super::login_keychain::refusal() {
                 return Err(format!(
                     "The Claude API key cannot use the login Keychain: {why}"
@@ -411,13 +406,15 @@ impl Keychain {
         program: PathBuf,
         items: Arc<dyn GenericPasswords>,
     ) -> Result<Self, String> {
-        Self::system_as(owner, || Some((Some(program), items)))
+        let cap = if owner { OWNER_DESKTOP } else { OWNER_NONE };
+        Self::system_as(cap, || Some((Some(program), items)))
     }
 
     /// Headless system Keychain constructor for tests (no legacy `security` binary).
     #[cfg(all(test, unix))]
     pub(crate) fn system_headless_for_test(owner: bool) -> Result<Self, String> {
-        Self::system_as(owner, || {
+        let cap = if owner { OWNER_HEADLESS } else { OWNER_NONE };
+        Self::system_as(cap, || {
             if crate::headless_credentials::has_headless_claude_source() {
                 Some((
                     None,
@@ -1020,7 +1017,7 @@ exit 2
     #[cfg(target_os = "macos")]
     #[test]
     fn the_system_keychain_is_refused_under_a_home_that_is_not_the_accounts() {
-        let error = Keychain::system_as(true, || panic!("the backend must not be built"))
+        let error = Keychain::system_as(OWNER_DESKTOP, || panic!("the backend must not be built"))
             .err()
             .expect("the login Keychain must not be asked under a foreign HOME");
         assert!(error.contains("not the account's home"), "{error}");
@@ -1518,14 +1515,33 @@ exit 2
             "only lib.rs's run() may declare the owner"
         );
 
+        // `run()` is the app's entry point and hands over to
+        // `run_with_extension`, the same start for an edition with its own
+        // extension. The declaration sits there, once.
         let lib = std::fs::read_to_string(src.join("lib.rs")).unwrap();
-        let run = lib.find("pub fn run()").expect("lib.rs defines run()");
-        let end = lib[run..].find("\n}\n").expect("run() ends") + run;
-        let at = lib.find(&call).unwrap();
+        let body = |start: &str| {
+            let from = lib
+                .find(start)
+                .unwrap_or_else(|| panic!("lib.rs defines {start}"));
+            let end = lib[from..].find("\n}\n").expect("the function ends") + from;
+            &lib[from..end]
+        };
+        let entry = ["run_with_", "extension"].concat();
+        assert!(body("pub fn run()").contains(&format!("{entry}(")));
+        assert_eq!(lib.matches(&call).count(), 1);
         assert!(
-            run < at && at < end,
-            "the declaration must sit inside run()"
+            body(&format!("pub fn {entry}")).contains(&call),
+            "the declaration must sit inside the app's start"
         );
+        // So nothing but the app may start it either: a headless binary that
+        // called it would become the owner.
+        let starters: Vec<String> = files
+            .iter()
+            .filter(|path| path.file_name().is_some_and(|n| n != "claude_key.rs"))
+            .filter(|path| std::fs::read_to_string(path).unwrap().contains(&entry))
+            .map(|path| path.strip_prefix(&src).unwrap().display().to_string())
+            .collect();
+        assert_eq!(starters, ["lib.rs"], "only run() may start the app");
     }
 
     /// A non-owner is refused before the item store or `security` is touched,
@@ -1621,7 +1637,7 @@ exit 2
     /// while refusing non-owners with `NOT_OWNER`.
     #[test]
     fn headless_provider_loads_claude_key_and_setup_token_from_fd_and_sealed_file() {
-        let _guard = crate::test_support::env::env_serial();
+        let serial = crate::test_support::env::env_serial();
         crate::headless_credentials::reset_fd_secrets_for_test();
 
         // Non-owner is refused even when FD secrets are seeded.
@@ -1661,7 +1677,8 @@ exit 2
         )
         .unwrap();
         std::fs::set_permissions(&keyfile, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::env::set_var(crate::headless_credentials::CREDENTIALS_FILE_ENV, &keyfile);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::headless_credentials::CREDENTIALS_FILE_ENV, &keyfile);
         let kc2 =
             Keychain::system_headless_for_test(true).expect("0600 sealed file should succeed");
         assert_eq!(kc2.load(), Ok(Some(KEY.to_string())));
@@ -1669,7 +1686,6 @@ exit 2
             kc2.load_setup_token(None).unwrap().map(|s| s.to_string()),
             Some(SETUP_TOKEN_VALUE.to_string())
         );
-        std::env::remove_var(crate::headless_credentials::CREDENTIALS_FILE_ENV);
         crate::headless_credentials::reset_fd_secrets_for_test();
     }
 }

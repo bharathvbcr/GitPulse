@@ -913,7 +913,7 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const tab = body.slice(body.indexOf('id="settings-tab-graph"'));
     const tag = tab.slice(0, tab.indexOf(">"));
     expect(tag).toContain(
-      asRendered("Commit graph\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
+      asRendered("Commit graph\nGraph: Graph width, Refs drawn, Branch & remote cap, Collapse linear runs\nAuthors: Author avatars, GitHub profile pictures"),
     );
   });
 

@@ -33,14 +33,17 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// The store refuses a deleted id with exactly this message; `place` turns it
 /// into an outcome. Pinned by a test so a wording change upstream fails loudly.
 const DELETED_ID_REFUSAL: &str = "deleted task IDs cannot be reused";
 const ITEM_PREFIX: &str = "ft-";
 
-/// Where the profile database lives when no test overrides it.
-pub(crate) fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
+/// Where the profile database lives when no test overrides it. For naming it;
+/// to open it, ask [`default_profile_path`].
+pub(crate) fn board_path() -> Result<PathBuf, WorkbenchError> {
     crate::path_layout::resolve_channel_state_entry(
         crate::path_layout::ACTIVE_CHANNEL,
         "workbench.sqlite",
@@ -51,6 +54,139 @@ pub(crate) fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
             "Cannot resolve the Waylode profile directory.",
         )
     })
+}
+
+/// [`board_path`] for a process that does not own the profile. While the board
+/// of an earlier build waits for the app to bring it over, this is an error:
+/// opening the board before that would show, or create, an empty one.
+pub(crate) fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
+    static SETTLED: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let path = board_path()?;
+    let mut settled = crate::supervisor::lock_or_recover(&SETTLED);
+    if settled.as_ref() != Some(&path) {
+        super::board_adoption::pending(
+            &path,
+            &super::board_adoption::earlier_boards(),
+            super::board_adoption::Edition::active(),
+        )
+        .map_err(|error| WorkbenchError::new("store_error", error))?;
+        *settled = Some(path.clone());
+    }
+    Ok(path)
+}
+
+/// The code of the answer while an earlier board is being copied. The board view
+/// shows that as progress and asks again.
+const BOARD_ADOPTING: &str = "board_adopting";
+/// The code when that copy failed; [`retry_adoption`] lets the next ask try again.
+const BOARD_NOT_ADOPTED: &str = "board_not_adopted";
+const ADOPTION_NOTE: &str = "Task board of an earlier version";
+/// How long a request waits for the copy before it answers [`BOARD_ADOPTING`].
+const ADOPTION_PATIENCE: Duration = Duration::from_secs(1);
+
+/// The path asked about, and how its adoption ended; `None` while it runs.
+type Adoption = Option<(PathBuf, Option<Result<(), String>>)>;
+static ADOPTION: Mutex<Adoption> = Mutex::new(None);
+static ADOPTION_ENDED: Condvar = Condvar::new();
+
+/// [`board_path`] for the host that owns the profile, with the board of an
+/// earlier build brought there first ([`super::board_adoption`]), on a thread of
+/// its own because a large board takes a while.
+///
+/// Done once per process and path. A failure is kept too: a caller that polls
+/// would otherwise copy a whole board every time.
+pub(crate) fn owned_profile_path() -> Result<PathBuf, WorkbenchError> {
+    adopted_profile_path(Some(ADOPTION_PATIENCE))
+}
+
+/// [`owned_profile_path`] that waits as long as the copy takes, for work done
+/// once at startup that would otherwise be skipped until the next one.
+pub(crate) fn wait_for_owned_profile() -> Result<PathBuf, WorkbenchError> {
+    adopted_profile_path(None)
+}
+
+/// Forgets a failed adoption, so that the next request tries again. The person
+/// asks for this; nothing does it by itself.
+pub(crate) fn retry_adoption() {
+    let mut asked = crate::supervisor::lock_or_recover(&ADOPTION);
+    if matches!(&*asked, Some((_, Some(Err(_))))) {
+        *asked = None;
+    }
+}
+
+fn adopted_profile_path(patience: Option<Duration>) -> Result<PathBuf, WorkbenchError> {
+    adopted_profile_path_on(patience, &|work| {
+        std::thread::Builder::new()
+            .name("board-adoption".into())
+            .spawn(work)
+            .map(drop)
+    })
+}
+
+pub(super) type StartThread<'a> = &'a dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+pub(super) fn adopted_profile_path_on(
+    patience: Option<Duration>,
+    start: StartThread<'_>,
+) -> Result<PathBuf, WorkbenchError> {
+    let path = board_path()?;
+    let mut asked = crate::supervisor::lock_or_recover(&ADOPTION);
+    if asked.as_ref().is_none_or(|(of, _)| *of != path) {
+        *asked = Some((path.clone(), None));
+        let (target, sources) = (path.clone(), super::board_adoption::earlier_boards());
+        let started = start(Box::new(move || {
+            let ended = std::panic::catch_unwind(|| {
+                super::board_adoption::adopt(
+                    &target,
+                    &sources,
+                    super::board_adoption::Edition::active(),
+                )
+            })
+            .unwrap_or_else(|_| Err("bringing the earlier task board over failed".into()));
+            match &ended {
+                Ok(()) => crate::supervisor::note_recovered(ADOPTION_NOTE),
+                Err(error) => {
+                    log::error!(target: "workbench", "{error}");
+                    crate::supervisor::note_degraded(ADOPTION_NOTE, error);
+                }
+            }
+            let mut asked = crate::supervisor::lock_or_recover(&ADOPTION);
+            if let Some((_, state)) = asked.as_mut().filter(|(of, _)| *of == target) {
+                *state = Some(ended);
+            }
+            ADOPTION_ENDED.notify_all();
+        }));
+        if let Err(error) = started {
+            let error = format!(
+                "The task board of an earlier version was not brought over: {error}. Try again."
+            );
+            crate::supervisor::note_degraded(ADOPTION_NOTE, &error);
+            *asked = Some((path.clone(), Some(Err(error))));
+        }
+    }
+    let started = Instant::now();
+    loop {
+        match asked.as_ref() {
+            Some((of, Some(ended))) if *of == path => {
+                return ended
+                    .clone()
+                    .map(|()| path)
+                    .map_err(|error| WorkbenchError::new(BOARD_NOT_ADOPTED, error));
+            }
+            _ if patience.is_some_and(|patience| started.elapsed() >= patience) => {
+                return Err(WorkbenchError::new(
+                    BOARD_ADOPTING,
+                    "Your tasks are being brought over from the earlier version.",
+                ));
+            }
+            _ => {
+                asked = ADOPTION_ENDED
+                    .wait_timeout(asked, Duration::from_millis(100))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

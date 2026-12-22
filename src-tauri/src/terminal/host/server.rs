@@ -795,6 +795,8 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: host.session_count(),
+                    // With no key nothing is saved at all.
+                    encrypts_saved_output: true,
                 }),
             );
             if protocol != PROTOCOL {

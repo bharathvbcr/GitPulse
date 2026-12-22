@@ -766,6 +766,93 @@ pub fn action_argv(kind: OperationKind, action: OperationAction) -> Vec<&'static
     }
 }
 
+/// Most of an operation's remaining steps that are read before giving up.
+const MAX_TODO_BYTES: u64 = 1024 * 1024;
+
+/// Merge strategies git has itself. It runs any other as a program, `git-merge-<name>`.
+const OWN_STRATEGIES: &[&str] = &["ort", "recursive", "resolve", "octopus", "ours", "subtree"];
+
+/// Refuses to go on with an operation that would run a command.
+///
+/// The steps left and the merge strategy are in files in the Git directory, which anything
+/// that worked in the repository may have written. Waylode never puts a command there, so
+/// any it finds is someone else's: it is shown, and git is left for the person to run. All of
+/// the files are read whatever `kind` is, because git may use one that `kind` does not name.
+fn refuse_steps_that_run_commands(repo: &Path, kind: OperationKind) -> Result<(), CommandError> {
+    let paths = resolve_control_paths(repo)?;
+    let (rebase, sequencer) = (&paths[IDX_REBASE_MERGE], &paths[IDX_SEQUENCER]);
+    let mut commands: Vec<String> = Vec::new();
+    for state in [rebase.join("git-rebase-todo"), sequencer.join("todo")] {
+        let todo = read_step_file(&state)?;
+        commands.extend(
+            todo.lines()
+                .map(str::trim)
+                .filter(|line| {
+                    let word = line.split_whitespace().next().unwrap_or_default();
+                    matches!(word, "exec" | "x")
+                })
+                .map(str::to_owned),
+        );
+    }
+    let mut strategies = vec![read_step_file(&rebase.join("strategy"))?];
+    let options = read_step_file(&sequencer.join("opts"))?;
+    let options = gix::config::File::try_from(options.as_str())
+        .map_err(|error| format!("Cannot read the options of this {}: {error}", kind.label()))?;
+    if let Ok(values) = options.raw_values("options.strategy") {
+        strategies.extend(values.iter().map(|value| value.to_string()));
+    }
+    commands.extend(
+        strategies
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty() && !OWN_STRATEGIES.contains(name))
+            .map(|name| format!("merge strategy {name}")),
+    );
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let shown: Vec<String> = commands
+        .iter()
+        .take(5)
+        .map(|line| crate::repository_trust::display_reason(line))
+        .collect();
+    let more = match commands.len() - shown.len() {
+        0 => String::new(),
+        more => format!("; and {more} more"),
+    };
+    Err(format!(
+        "This {} would run something that Waylode did not add: {}{more}. Waylode does not continue it. If it is yours, run `git {} --continue` in a terminal in {}. If not, Abort still works here.",
+        kind.label(),
+        shown.join("; "),
+        kind.recovery_subcommand(),
+        repo.display()
+    )
+    .into())
+}
+
+/// A file with the steps or options of an operation, empty when there is none.
+fn read_step_file(path: &Path) -> Result<String, CommandError> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    match std::fs::File::open(path) {
+        Ok(file) => file.take(MAX_TODO_BYTES + 1).read_to_end(&mut bytes),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(0)
+        }
+        Err(error) => Err(error),
+    }
+    .map_err(|error| format!("Cannot read what git would do next: {error}"))?;
+    if bytes.len() as u64 > MAX_TODO_BYTES {
+        return Err("This operation has more steps left than Waylode will read.".into());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Runs a recovery verb against `repo_path`, judging it through `judge` first.
 ///
 /// Takes the repository mutation lock for the same reason every other writer
@@ -830,6 +917,10 @@ where
             }
         )
         .into());
+    }
+
+    if action != OperationAction::Abort {
+        refuse_steps_that_run_commands(&repo, operation.kind)?;
     }
 
     let argv = action_argv(operation.kind, action);
@@ -1502,6 +1593,108 @@ mod tests {
             warnings[0].contains("cannot read the checked-out branch"),
             "{warnings:?}"
         );
+    }
+
+    /// The steps left are only a file, and git runs the commands in it.
+    #[test]
+    fn a_rebase_step_that_runs_a_command_is_shown_and_not_run() {
+        let repo = crate::test_support::git_repo();
+        let root = repo.path().canonicalize().unwrap();
+        let git = |args: &[&str]| crate::test_support::git_in(&root, args);
+        let commit = |text: &str| {
+            std::fs::write(root.join("f"), text).unwrap();
+            git(&["add", "f"]);
+            git(&["commit", "-q", "-m", text.trim()]);
+        };
+        git(&["checkout", "-q", "-b", "base"]);
+        commit("one\n");
+        git(&["checkout", "-q", "-b", "topic"]);
+        commit("two\n");
+        git(&["checkout", "-q", "base"]);
+        commit("three\n");
+        git(&["checkout", "-q", "topic"]);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            git(&["rebase", "-q", "base"]);
+        }));
+        assert_eq!(detect_kind(&root).unwrap(), Some(OperationKind::Rebase));
+        std::fs::write(root.join("f"), "both\n").unwrap();
+        git(&["add", "f"]);
+        let state = root.join(".git/rebase-merge");
+        let ran = root.join("ran");
+        let path = root.to_str().unwrap();
+        let go = |action| run_action_with(path, action, |_| Ok(()));
+        for step in [
+            format!("exec touch {}", ran.display()),
+            format!("  x\ttouch {}", ran.display()),
+        ] {
+            std::fs::write(state.join("git-rebase-todo"), format!("{step}\n")).unwrap();
+            for action in [OperationAction::Continue, OperationAction::Skip] {
+                let error = go(action).expect_err(&step).into_message();
+                for part in ["touch", "git rebase --continue", "Abort still works"] {
+                    assert!(error.contains(part), "{part}: {error}");
+                }
+            }
+            assert!(!ran.exists());
+            assert_eq!(detect_kind(&root).unwrap(), Some(OperationKind::Rebase));
+        }
+        std::fs::write(
+            state.join("git-rebase-todo"),
+            "# exec is only a word here\n",
+        )
+        .unwrap();
+        let strategy = std::fs::read(state.join("strategy")).ok();
+        std::fs::write(state.join("strategy"), "elsewhere\n").unwrap();
+        assert!(go(OperationAction::Continue).is_err());
+        match strategy {
+            Some(own) => std::fs::write(state.join("strategy"), own).unwrap(),
+            None => std::fs::remove_file(state.join("strategy")).unwrap(),
+        }
+        go(OperationAction::Continue).expect("a rebase with nothing to run goes on");
+        assert_eq!(detect_kind(&root).unwrap(), None);
+    }
+
+    /// A sequence of picks or reverts keeps its steps and its strategy in other files.
+    #[test]
+    fn a_pick_or_revert_that_would_run_something_is_shown_and_not_run() {
+        for verb in ["cherry-pick", "revert"] {
+            let repo = crate::test_support::git_repo();
+            let root = repo.path().canonicalize().unwrap();
+            let git = |args: &[&str]| crate::test_support::git_in(&root, args);
+            let commit = |text: &str| {
+                std::fs::write(root.join("f"), text).unwrap();
+                git(&["add", "f"]);
+                git(&["commit", "-q", "-m", text.trim()]);
+            };
+            commit("one\n");
+            commit("two\n");
+            commit("three\n");
+            git(&["checkout", "-q", "-b", "other", "HEAD~2"]);
+            commit("four\n");
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                git(&[verb, "--no-edit", "main~1", "main"]);
+            }));
+            assert!(root.join(".git/sequencer/todo").is_file(), "{verb}");
+            std::fs::write(root.join("f"), "both\n").unwrap();
+            git(&["add", "f"]);
+            let path = root.to_str().unwrap();
+            let options = root.join(".git/sequencer/opts");
+            let own = std::fs::read(&options).ok();
+            std::fs::write(&options, "[options]\n\tstrategy = elsewhere\n").unwrap();
+            for action in [OperationAction::Continue, OperationAction::Skip] {
+                let error = run_action_with(path, action, |_| Ok(()))
+                    .expect_err(verb)
+                    .into_message();
+                assert!(error.contains("strategy elsewhere"), "{error}");
+                assert!(error.contains(&format!("git {verb} --continue")), "{error}");
+            }
+            std::fs::write(&options, "[options\n").unwrap();
+            assert!(run_action_with(path, OperationAction::Continue, |_| Ok(())).is_err());
+            match own {
+                Some(own) => std::fs::write(&options, own).unwrap(),
+                None => std::fs::remove_file(&options).unwrap(),
+            }
+            run_action_with(path, OperationAction::Abort, |_| Ok(())).expect("abort still works");
+        }
     }
 }
 

@@ -76,11 +76,13 @@ function harnessManagedProviders(): string[] | null {
 const HANDSHAKE_TIMEOUT_MS = 30_000;
 
 function installedManagedProviders(): { providers: string[] } | { skipped: string } {
-  const explicit = process.env.GITPULSE_MANVI_BIN;
-  if (explicit !== undefined && !existsSync(explicit)) {
+  // The host's order: the new name wins, and an empty value names nothing.
+  const named = ["WAYLODE_MANVI_BIN", "GITPULSE_MANVI_BIN"].find((name) => process.env[name]);
+  const explicit = named && process.env[named];
+  if (explicit && !existsSync(explicit)) {
     // A path somebody typed is a statement; do not search past a typo, for the
-    // same reason the host does not.
-    return { skipped: `GITPULSE_MANVI_BIN is set to ${explicit}, which is not a file` };
+    // same reason the host does not. Nor is it a skip: they asked for this build.
+    throw new Error(`${named} is set to ${explicit}, which is not a file`);
   }
   let binary = explicit;
   if (!binary) {
@@ -181,7 +183,7 @@ describe("managed provider parity", () => {
       // could not reach the binary has established nothing about it and says
       // which of the reachable states it was in instead of staying quiet.
       expect(installed.skipped).toMatch(
-        /no `manvi` binary|not a file|could not be handshaken|serves no managed lane|publishes no adapter set/,
+        /no `manvi` binary|could not be handshaken|serves no managed lane|publishes no adapter set/,
       );
       console.warn(`managed provider parity: installed-harness arm did not run — ${installed.skipped}`);
       return;

@@ -51,7 +51,7 @@ export function summarize(values) {
     throw new Error("summarize requires at least one value");
   }
   const sorted = [...values].sort((a, b) => a - b);
-  const quantile = (q) => {
+  const quantile = (/** @type {number} */ q) => {
     const idx = (sorted.length - 1) * q;
     const lo = Math.floor(idx);
     const hi = Math.ceil(idx);
@@ -82,6 +82,7 @@ export function summarize(values) {
  * @returns {Array<{ pair: number, order: ["baseline" | "treatment", "baseline" | "treatment"] }>}
  */
 export function buildInterleavedSchedule(runs) {
+  /** @type {Array<{ pair: number, order: ["baseline" | "treatment", "baseline" | "treatment"] }>} */
   const schedule = [];
   for (let i = 0; i < runs; i += 1) {
     schedule.push({
@@ -98,7 +99,9 @@ export function buildInterleavedSchedule(runs) {
  */
 export function measureNoiseFloor(runs) {
   const schedule = buildInterleavedSchedule(runs);
+  /** @type {number[]} */
   const aMs = [];
+  /** @type {number[]} */
   const bMs = [];
   for (const { order } of schedule) {
     for (const arm of order) {
@@ -222,6 +225,7 @@ function findRustTestBinary() {
   return null;
 }
 
+/** @param {string | null} rustBin */
 function runRustVerificationProbes(rustBin) {
   if (!rustBin) return null;
   const probes = [
@@ -262,6 +266,15 @@ export async function runBenchmark({ runs = DEFAULT_RUNS, windowMs = DEFAULT_WIN
   // (so 5 s watchdog -> 50 ms, 2 s sampler -> 20 ms, 6 s sampler -> 60 ms, 30 s peers -> 300 ms).
   const scaleFactor = 100;
 
+  /** @typedef {{ baseline: T[], treatment: T[] }} Arms @template T */
+  /**
+   * @type {{
+   *   reliefWatchdog: Arms<Awaited<ReturnType<typeof measureTimerWakeups>>>,
+   *   sysloadVisibleIdle: Arms<Awaited<ReturnType<typeof measureTimerWakeups>>>,
+   *   hiddenTerminalPeers: Arms<Awaited<ReturnType<typeof measureTimerWakeups>>>,
+   *   watcherFleet: Arms<ReturnType<typeof measureWatcherFleetArm>>,
+   * }}
+   */
   const series = {
     reliefWatchdog: { baseline: [], treatment: [] },
     sysloadVisibleIdle: { baseline: [], treatment: [] },
@@ -363,8 +376,9 @@ export async function runBenchmark({ runs = DEFAULT_RUNS, windowMs = DEFAULT_WIN
   return report;
 }
 
+/** @param {Awaited<ReturnType<typeof runBenchmark>>} report */
 export function formatMarkdown(report) {
-  const fmt = (n) => Number(n).toFixed(2);
+  const fmt = (/** @type {number} */ n) => Number(n).toFixed(2);
   const w = report.idleWakeupsPerMin;
   const f = report.watcherFleet50Worktrees32Tabs;
   const nf = report.noiseFloor;
@@ -405,7 +419,9 @@ export function formatMarkdown(report) {
   return lines.join("\n");
 }
 
+/** @param {string[]} argv */
 function parseArgs(argv) {
+  /** @type {{ runs: number, windowMs: number, jsonOut: string | null, mdOut: string | null, runRustProbes: boolean }} */
   const opts = {
     runs: DEFAULT_RUNS,
     windowMs: DEFAULT_WINDOW_MS,

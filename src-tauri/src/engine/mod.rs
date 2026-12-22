@@ -58,6 +58,7 @@ pub mod worktree;
 mod worktree_family_adversarial_tests;
 mod worktree_family_disk;
 pub mod worktree_hooks;
+pub(crate) mod worktree_undo;
 
 pub use agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,

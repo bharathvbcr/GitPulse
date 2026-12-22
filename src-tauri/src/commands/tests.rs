@@ -982,12 +982,9 @@ fn many_task_scopes_authenticate_the_repository_once() {
     for id in ["T1", "T2", "T3"] {
         crate::tasks::plant_task::plant(&store, id, "in_progress", "{}");
     }
-    let listings = || {
-        crate::engine::process::spawn_log::spawns_in(&repo)
-            .iter()
-            .filter(|argv| argv.iter().any(|arg| arg == "worktree"))
-            .count()
-    };
+    // By either route: the listing is read in-process and starts no child.
+    use crate::engine::worktree::read_log;
+    let listings = || read_log::reads_of(read_log::Kind::Listing, &repo);
     let ids: Vec<String> = ["T1", "T2", "T3", "T2", "MISSING"]
         .iter()
         .map(|id| id.to_string())
@@ -1001,7 +998,7 @@ fn many_task_scopes_authenticate_the_repository_once() {
 
     let before = listings();
     assert!(super::task_scopes(path, &[]).expect("empty").is_empty());
-    assert_eq!(listings(), before, "nothing asked, nothing spawned");
+    assert_eq!(listings(), before, "nothing asked, nothing read");
 
     let too_many: Vec<String> = (0..=crate::tasks::MAX_SCOPE_IDS)
         .map(|n| format!("T{n}"))

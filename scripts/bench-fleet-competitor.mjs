@@ -46,6 +46,17 @@ export const SUPPORTED_COMPETITOR_TOOLS = /** @type {const} */ (["git-town", "wt
 const EXCLUDED_NON_GIT_VCS_TOOLS = new Set(["jj"]);
 
 /**
+ * What worktrunk's binary is called. On Windows `wt` is Windows Terminal, which
+ * worktrunk avoids by installing as `git-wt` there. Taking it for worktrunk made
+ * the Windows CI run read all ten branches as landed, the two seeded conflicts
+ * included, because it exits 0 whatever it is asked to merge.
+ * @param {NodeJS.Platform} [platform]
+ */
+export function worktrunkBin(platform = process.platform) {
+  return platform === "win32" ? "git-wt" : "wt";
+}
+
+/**
  * Probes whether a free local OSS CLI binary is installed on PATH.
  * @param {string} bin
  */
@@ -67,7 +78,7 @@ export function discoverFleetOssTools() {
     { id: "jj", name: "Jujutsu (jj)", bin: "jj", license: "Apache-2.0 (OSS)", plain_git_compatible: false },
     { id: "git-town", name: "Git Town", bin: "git-town", license: "MIT (OSS)", plain_git_compatible: true },
     { id: "gtr", name: "git-worktree-runner (gtr)", bin: "gtr", license: "MIT (OSS)", plain_git_compatible: true },
-    { id: "wt", name: "worktrunk (wt)", bin: "wt", license: "MIT (OSS)", plain_git_compatible: true },
+    { id: "wt", name: "worktrunk (wt)", bin: worktrunkBin(), license: "MIT (OSS)", plain_git_compatible: true },
   ];
   return candidates.map((c) => ({
     ...c,
@@ -176,7 +187,7 @@ export function dirSizeBytes(dir) {
  */
 export function summarizeNs(samples) {
   const sorted = [...samples].sort((a, b) => a - b);
-  const pct = (q) => {
+  const pct = (/** @type {number} */ q) => {
     const idx = Math.min(sorted.length - 1, Math.round((sorted.length - 1) * q));
     return sorted[idx];
   };
@@ -221,6 +232,17 @@ function gitRun(cwd, args, input) {
     throw new Error(`git ${args.join(" ")} failed (${res.status}): ${res.stderr}`);
   }
   return res.stdout;
+}
+
+/**
+ * Resolves refs to object ids, in order, in one git process.
+ * @param {string} cwd
+ * @param {string[]} refs
+ */
+function revParse(cwd, refs) {
+  const oids = gitRun(cwd, ["rev-parse", ...refs]).trim().split("\n");
+  if (oids.length !== refs.length) throw new Error(`git rev-parse answered ${oids.length} of ${refs.length} refs`);
+  return oids;
 }
 
 /**
@@ -338,8 +360,7 @@ export function buildFleetFixture(branches) {
   mkdirSync(anchorCache, { recursive: true });
   writeFileSync(path.join(anchorCache, "index.js"), "export const FLEET_CACHE_VERSION = 1;\n");
 
-  const baseSha = gitRun(main, ["rev-parse", "main"]).trim();
-  const tipShas = branchNames.map((b) => gitRun(main, ["rev-parse", b]).trim());
+  const [baseSha, ...tipShas] = revParse(main, ["main", ...branchNames]);
 
   const worktrees = [];
   let setupSteps = 0;
@@ -373,9 +394,9 @@ export function buildFleetFixture(branches) {
  */
 export function runPlainGitLanding(repoDir, branches, targetBranch = DEFAULT_TARGET_BRANCH) {
   const targetRef = `refs/heads/${targetBranch}`;
-  let currentTip = gitRun(repoDir, ["rev-parse", targetRef]).trim();
   const branchNames = Array.from({ length: branches }, (_, i) => `fleet/b${String(i).padStart(3, "0")}`);
-  const tipShas = branchNames.map((b) => gitRun(repoDir, ["rev-parse", b]).trim());
+  const [startTip, ...tipShas] = revParse(repoDir, [targetRef, ...branchNames]);
+  let currentTip = startTip;
 
   const cpuBefore = cpuMicros();
   const t0 = process.hrtime.bigint();
@@ -592,13 +613,14 @@ export function runWorktreeManagerLanding(repoDir, branches, targetBranch, toolI
 
     if (toolId === "wt") {
       // Probe `wt` worktree listing once, then execute `wt merge` per branch.
-      const listRes = spawnSync("wt", ["list"], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
+      const wt = worktrunkBin();
+      const listRes = spawnSync(wt, ["list"], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
       if (listRes.error) throw listRes.error;
       setupSteps += 1;
 
       for (const branch of branchNames) {
         const mergeRes = spawnSync(
-          "wt",
+          wt,
           ["merge", targetBranch, "--branch", branch, "--no-verify"],
           { cwd: scratchRepo, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, env: toolEnv },
         );
@@ -697,7 +719,7 @@ export function renderFleetMarkdown(report) {
     `- **Paid accounts required**: \`0\` (local free/OSS tools only)`,
     `- **Selected competitor tool**: \`${selectedTool}\`${fallbackNote}`,
     `- **Detected local OSS tools**: ${report.methodology.tools_detected
-      .map((t) => {
+      .map((/** @type {ReturnType<typeof discoverFleetOssTools>[number]} */ t) => {
         const status = t.version ? t.version : "not installed / not measured";
         const compat = t.plain_git_compatible === false ? "; excluded non-Git VCS" : "";
         return `\`${t.id}\` (${status}${compat})`;
@@ -709,8 +731,8 @@ export function renderFleetMarkdown(report) {
   ];
   for (const [name, row] of Object.entries(report.rows)) {
     const r = /** @type {any} */ (row);
-    const ms = (v) => (typeof v === "number" ? (v / 1e6).toFixed(2) : "—");
-    const num = (v, d = 1) => (typeof v === "number" ? v.toFixed(d) : "—");
+    const ms = (/** @type {unknown} */ v) => (typeof v === "number" ? (v / 1e6).toFixed(2) : "—");
+    const num = (/** @type {unknown} */ v, d = 1) => (typeof v === "number" ? v.toFixed(d) : "—");
     lines.push(
       `| \`${name}\` | ${r.n} | ${ms(r.min_ns)} | ${ms(r.p95_ns)} | ${ms(r.metrics?.noise_floor_ns)} | ${r.counters?.setup_steps ?? "—"} | ${r.counters?.landed_branches ?? "—"} | ${r.counters?.lost_or_conflicting_work ?? "—"} | ${r.counters?.collisions_caught_before_landing ?? "—"} | ${num(r.metrics?.cpu_ms, 2)} | ${num(r.metrics?.rss_kib, 0)} | ${num(r.metrics?.disk_bytes, 0)} |`,
     );
@@ -850,9 +872,10 @@ export function main(argv) {
         diskSamples.push(res.disk_bytes);
         lastResult = res;
       }
+      if (!lastResult) throw new Error(`--rounds must be at least 1, got ${opts.rounds}`);
 
       const sum = summarizeNs(samplesNs);
-      const medianOf = (arr) => [...arr].sort((a, b) => a - b)[Math.floor(arr.length / 2)];
+      const medianOf = (/** @type {number[]} */ arr) => [...arr].sort((a, b) => a - b)[Math.floor(arr.length / 2)];
       rows[`competitor_${toolSlug}_${scale}_branches`] = {
         ...sum,
         time_gated: false,

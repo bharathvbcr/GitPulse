@@ -29,6 +29,15 @@ fn manifest(sub: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(sub)
 }
 
+fn brings_the_hermetic_environment(path: &Path) -> bool {
+    std::fs::read_to_string(path).unwrap().lines().any(|line| {
+        let line = line.trim();
+        line == "mod common;"
+            || line == "pub mod common;"
+            || (line.starts_with("#[path =") && line.contains("test_support/env.rs"))
+    })
+}
+
 /// Every integration crate links the library without `cfg(test)`, so none of
 /// them gets the hermetic environment from the library. Each one has to bring
 /// it: by declaring `mod common;` (which includes it) or by including
@@ -46,16 +55,7 @@ fn every_integration_test_crate_runs_in_the_hermetic_environment() {
     assert!(files.len() > 40, "found only {} test crates", files.len());
     let outside: Vec<String> = files
         .iter()
-        .filter(|path| {
-            let text = std::fs::read_to_string(path).unwrap();
-            let declares_common = text
-                .lines()
-                .any(|line| line.trim() == "mod common;" || line.trim() == "pub mod common;");
-            let includes_env = text.lines().any(|line| {
-                line.trim().starts_with("#[path =") && line.contains("test_support/env.rs")
-            });
-            !declares_common && !includes_env
-        })
+        .filter(|path| !brings_the_hermetic_environment(path))
         .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
     assert!(
@@ -64,6 +64,74 @@ fn every_integration_test_crate_runs_in_the_hermetic_environment() {
          `src/test_support/env.rs`, so they run against the developer's home: {outside:?}"
     );
 }
+
+/// The other targets that link the library without `cfg(test)`: the binaries,
+/// the examples, and every target of a crate under `crates/` that depends on
+/// `waylode`. Their tests reach the real stores just the same: one crate's left
+/// "always ask" trust records in the profile of whoever ran it. No list of the
+/// calls that write is kept here, because it would miss the next one.
+#[test]
+fn every_test_outside_the_library_runs_in_the_hermetic_environment() {
+    let rust_in = |dir: PathBuf| -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+            .collect()
+    };
+    let mut roots = vec![manifest("src/main.rs")];
+    roots.extend(rust_in(manifest("src/bin")));
+    roots.extend(rust_in(manifest("examples")));
+    let mut linked = 0;
+    let mut outside: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(manifest("../crates")).unwrap() {
+        let krate = entry.unwrap().path();
+        let Ok(cargo) = std::fs::read_to_string(krate.join("Cargo.toml")) else {
+            continue;
+        };
+        if !cargo.contains("path = \"../../src-tauri\"") {
+            continue;
+        }
+        linked += 1;
+        roots.extend(["src/lib.rs", "src/main.rs"].map(|root| krate.join(root)));
+        roots.extend(rust_in(krate.join("src/bin")));
+        outside.extend(rust_in(krate.join("tests")));
+    }
+    assert!(linked >= 3, "found only {linked} crates that link waylode");
+    // A target has tests when its root does, or a module file it declares does.
+    let has_test = |path: &Path| {
+        std::fs::read_to_string(path)
+            .is_ok_and(|text| text.lines().any(|line| line.trim() == "#[test]"))
+    };
+    outside.extend(roots.into_iter().filter(|root| {
+        let declared = std::fs::read_to_string(root).unwrap_or_default();
+        has_test(root)
+            || declared.lines().any(|line| {
+                line.trim_start_matches("pub ")
+                    .strip_prefix("mod ")
+                    .and_then(|rest| rest.strip_suffix(';'))
+                    .is_some_and(|name| has_test(&root.with_file_name(format!("{name}.rs"))))
+            })
+    }));
+    outside.retain(|path| !brings_the_hermetic_environment(path));
+    assert!(
+        outside.is_empty(),
+        "tests here write to the real profile of whoever runs them. Include \
+         `src/test_support/env.rs` with `#[path]` in: {outside:#?}"
+    );
+}
+
+/// The environment writes shipped code makes: the file, the exact line, how many
+/// times it appears there, and why. Everything else is a test's, and goes through
+/// `bind_env`.
+const PRODUCTION_ENV_WRITES: &[(&str, &str, usize, &str)] = &[(
+    "src/headless_credentials.rs",
+    "std::env::remove_var(CREDENTIAL_FD_ENV);",
+    2,
+    "claim_fd forgets the credential descriptor on both paths, so no child process inherits it",
+)];
 
 /// `set_var` and `remove_var` write one slot shared by every thread, and a test
 /// that fails between the write and its undo leaves the value for every later
@@ -77,6 +145,7 @@ fn no_test_mutates_the_environment_outside_the_env_owner() {
     let owner = manifest("src/test_support/env.rs");
     let this = manifest("tests/hermetic_contract.rs");
     let mut offenders = Vec::new();
+    let mut shipped = vec![0; PRODUCTION_ENV_WRITES.len()];
     for path in files {
         if path == owner || path == this {
             continue;
@@ -85,6 +154,13 @@ fn no_test_mutates_the_environment_outside_the_env_owner() {
         for (index, line) in text.lines().enumerate() {
             let code = line.trim_start();
             if code.starts_with("//") {
+                continue;
+            }
+            let row = PRODUCTION_ENV_WRITES
+                .iter()
+                .position(|(file, write, ..)| path == manifest(file) && code == *write);
+            if let Some(row) = row {
+                shipped[row] += 1;
                 continue;
             }
             if code.contains("set_var(") || code.contains("remove_var(") {
@@ -97,6 +173,11 @@ fn no_test_mutates_the_environment_outside_the_env_owner() {
         "raw environment mutation outside src/test_support/env.rs; use \
          `env_serial()` + `bind_env(..).set(..)` so it is serialized and restored:\n{}",
         offenders.join("\n")
+    );
+    let expected: Vec<usize> = PRODUCTION_ENV_WRITES.iter().map(|row| row.2).collect();
+    assert_eq!(
+        shipped, expected,
+        "PRODUCTION_ENV_WRITES no longer matches the shipped code: {PRODUCTION_ENV_WRITES:?}"
     );
 }
 
@@ -207,6 +288,14 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
     (
         "CARGO_TARGET_DIR",
         "cargo's own build-output location: the lease wrapper reads it only to decide whether the build is in a scratch directory and to record its owner, and tests that spawn cargo must see the caller's value to find their artifacts",
+    ),
+    (
+        "CARGO_PKG_NAME",
+        "set by cargo for every test process, never by a developer: a sandbox test checks that its child does not get it",
+    ),
+    (
+        "UPDATE_BINARY_PARITY_FIXTURE",
+        "opt-in: rewrites the committed binary-graph fixture instead of comparing with it, on request",
     ),
     (
         "CARGO_SLOT_HELD",
@@ -646,15 +735,19 @@ fn every_scoped_name_a_test_reads_survives_the_constructor_or_is_set_for_a_child
 fn an_exported_opt_in_driver_reaches_the_test_process_and_a_session_variable_does_not() {
     use waylode_lib::procguard::LockedSpawn;
     let kept = [
+        "WAYLODE_MANVI_BIN",
         "GITPULSE_MANVI_BIN",
         "GITPULSE_DEVMAP_BIN",
         "GITPULSE_HOST_LOAD_ONCE",
+        "WAYLODE_REQUIRE_PRIVATE_GROUP_TEST",
+        "WAYLODE_LIVE_REQUIRE_BINARIES",
     ];
     let gone = [
         "GITPULSE_SESSION_ID",
         "GITPULSE_RUSTC_BIN",
         "MANVI_STATE_DIR",
         "LAPPI_SOCKET",
+        "DC_COMPAT_BINARY",
     ];
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
@@ -1006,15 +1099,13 @@ fn the_hermetic_home_pins_git_maintenance_for_the_applications_own_git() {
 
 /// A test that points `GIT_CONFIG_GLOBAL` at a config of its own (`/dev/null`,
 /// an empty file) drops the hermetic config and with it the maintenance pin.
-/// Every file that assigns the variable goes through the helper, except the
-/// production files below.
+/// Every file that assigns the variable goes through the helper.
 #[test]
 fn every_test_that_assigns_git_config_global_goes_through_the_pinning_helper() {
     let mut files = Vec::new();
     rust_files(&manifest("src"), &mut files);
     rust_files(&manifest("tests"), &mut files);
     let mut offenders = Vec::new();
-    let mut exempt_seen = Vec::new();
     for file in files {
         if file.ends_with("test_support/env.rs") || file.ends_with("tests/hermetic_contract.rs") {
             continue;
@@ -1023,12 +1114,7 @@ fn every_test_that_assigns_git_config_global_goes_through_the_pinning_helper() {
         if !assigns_git_config_global(&text) {
             continue;
         }
-        if let Some((rel, _)) = PRODUCTION_GIT_CONFIG_ISOLATION
-            .iter()
-            .find(|(rel, _)| file.ends_with(rel))
-        {
-            exempt_seen.push(*rel);
-        } else if !text.contains("pinned_git_config") && !text.contains("write_git_config") {
+        if !text.contains("pinned_git_config") && !text.contains("write_git_config") {
             offenders.push(file.display().to_string());
         }
     }
@@ -1036,25 +1122,7 @@ fn every_test_that_assigns_git_config_global_goes_through_the_pinning_helper() {
         offenders.is_empty(),
         "these files assign GIT_CONFIG_GLOBAL without pinned_git_config()/write_git_config(): {offenders:?}"
     );
-    let stale: Vec<&str> = PRODUCTION_GIT_CONFIG_ISOLATION
-        .iter()
-        .map(|(rel, _)| *rel)
-        .filter(|rel| !exempt_seen.contains(rel))
-        .collect();
-    assert!(
-        stale.is_empty(),
-        "PRODUCTION_GIT_CONFIG_ISOLATION lists files that no longer assign GIT_CONFIG_GLOBAL: {stale:?}"
-    );
 }
-
-/// Production files that must assign `GIT_CONFIG_GLOBAL` themselves. The pin is a
-/// test-owned config; a shipped command that isolates git from the user's
-/// configuration points it at the null device, and pointing it at a maintenance
-/// pin would load a config the user never wrote.
-const PRODUCTION_GIT_CONFIG_ISOLATION: &[(&str, &str)] = &[(
-    "src/updates/mod.rs",
-    "build_isolated_git_command_in nulls the user's global git config for the update check's ls-remote",
-)];
 
 /// Whether the text assigns `GIT_CONFIG_GLOBAL` (as an `.env(..)`, `.set(..)` or
 /// `set_var(..)` argument, possibly broken onto the next line by rustfmt), as

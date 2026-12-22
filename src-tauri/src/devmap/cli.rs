@@ -451,19 +451,19 @@ pub(crate) fn bind_test_binary(path: impl Into<String>) -> TestBinaryBinding {
 /// `env_serial()`, for tests that dispatch to background worker threads (such
 /// as the Land Queue worker) which themselves acquire `env_serial()` via the
 /// policy sidecar.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct TestBinaryOverrideGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for TestBinaryOverrideGuard {
     fn drop(&mut self) {
         set_test_binary(None);
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn bind_test_binary_for_worker(path: impl Into<String>) -> TestBinaryOverrideGuard {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let lock = LOCK
@@ -2966,7 +2966,14 @@ exit 2
         if stacked {
             let lease = devmap_query::paths::stack_lease_path(&canonical);
             fs::create_dir_all(lease.parent().unwrap()).unwrap();
-            fs::write(&lease, r#"{"format_version":1}"#).unwrap();
+            fs::write(
+                &lease,
+                format!(
+                    r#"{{"format_version":{}}}"#,
+                    devmap_query::stacked::STACK_FORMAT_VERSION
+                ),
+            )
+            .unwrap();
         }
         write_stub_artifacts(repo.path());
         let _devmap = bind_recording_devmap(repo.path());
@@ -3071,7 +3078,14 @@ exit 2
         let canonical = repo.path().canonicalize().unwrap();
         let lease = devmap_query::paths::stack_lease_path(&canonical);
         fs::create_dir_all(lease.parent().unwrap()).unwrap();
-        fs::write(&lease, r#"{"format_version":1}"#).unwrap();
+        fs::write(
+            &lease,
+            format!(
+                r#"{{"format_version":{}}}"#,
+                devmap_query::stacked::STACK_FORMAT_VERSION
+            ),
+        )
+        .unwrap();
         let _devmap = bind_recording_devmap(repo.path());
         let path = canonical.to_str().unwrap();
         let budget: &'static ReadBudget = Box::leak(Box::new(ReadBudget::new(2, 2)));

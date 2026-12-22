@@ -409,7 +409,13 @@ fn record_verdict(
 
 #[derive(Default)]
 struct DiffTreePaths {
+    /// Every file path the lane added, removed or changed.
     paths: HashSet<String>,
+    /// The subset of `paths` the lane added.
+    added: HashSet<String>,
+    /// Directories of the base that are gone at the lane's HEAD. Git reads one
+    /// as renamed when the lane added its files somewhere else.
+    removed_dirs: HashSet<String>,
     hit_cap: bool,
 }
 
@@ -419,8 +425,9 @@ struct DiffTreePaths {
 /// Only pairs where BOTH lanes are verified to descend exclusively from
 /// `base_oid` (no shared intermediate commits with any other distinct lane),
 /// where `collect_diff_tree_paths` succeeded and neither lane hit
-/// `MAX_DIFF_PATHS_PER_LANE`, and where neither exact changed paths nor
-/// file/directory prefixes collide may be skipped as provably disjoint.
+/// `MAX_DIFF_PATHS_PER_LANE`, and where neither exact changed paths,
+/// file/directory prefixes, nor a possible directory rename collide may be
+/// skipped as provably disjoint.
 fn build_candidate_pairs(
     repo: &Path,
     lanes: &[&WorktreeInfo],
@@ -455,6 +462,8 @@ fn build_candidate_pairs(
     let mut unfilterable: Vec<usize> = Vec::new();
     let mut file_to_lanes: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut ancestor_dir_to_lanes: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut added_dir_to_lanes: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut removed_dir_to_lanes: HashMap<&str, Vec<usize>> = HashMap::new();
 
     for (idx, lane) in lanes.iter().enumerate() {
         if !verified_heads.contains(lane.head.as_str()) {
@@ -479,6 +488,25 @@ fn build_candidate_pairs(
                         list.push(idx);
                     }
                     prefix = parent;
+                }
+            }
+            for path in &entry.added {
+                let mut prefix = path.as_str();
+                while let Some((parent, _)) = prefix.rsplit_once('/') {
+                    let list = added_dir_to_lanes.entry(parent).or_default();
+                    if list.last().copied() != Some(idx) {
+                        list.push(idx);
+                    }
+                    prefix = parent;
+                }
+            }
+            // A directory is renamed only if its files went somewhere.
+            if !entry.added.is_empty() {
+                for dir in &entry.removed_dirs {
+                    removed_dir_to_lanes
+                        .entry(dir.as_str())
+                        .or_default()
+                        .push(idx);
                 }
             }
         }
@@ -512,6 +540,18 @@ fn build_candidate_pairs(
         if let Some(dir_lanes) = ancestor_dir_to_lanes.get(path) {
             for &i in file_lanes {
                 for &j in dir_lanes {
+                    emit(i, j);
+                }
+            }
+        }
+    }
+
+    // Directory renames: one lane moved `a/` to `b/` and another added `a/new`.
+    // They share no path, and git still reports `CONFLICT (file location)`.
+    for (dir, renaming) in &removed_dir_to_lanes {
+        if let Some(adding) = added_dir_to_lanes.get(dir) {
+            for &i in renaming {
+                for &j in adding {
                     emit(i, j);
                 }
             }
@@ -695,8 +735,9 @@ fn prioritize_pairs(
     });
 }
 
-/// Runs one `git diff-tree --stdin -r --name-only -z` to map each lane's HEAD
-/// OID to the paths it changed relative to `base_oid`.
+/// Runs one `git diff-tree --stdin -r -t --raw -z` to map each lane's HEAD OID
+/// to the paths it changed relative to `base_oid`. `-t` lists directories too,
+/// which is how a directory that is gone at the lane's HEAD is known.
 ///
 /// Returns `None` if the command fails, times out, or produces incomplete
 /// output so callers fail closed and verify pairs explicitly. When a single
@@ -740,9 +781,9 @@ fn collect_diff_tree_paths(
         return Some(HashMap::new());
     }
     let args: &[&str] = if base_oid.is_some() {
-        &["diff-tree", "--stdin", "-r", "--name-only", "-z"]
+        &["diff-tree", "--stdin", "-r", "-t", "--raw", "-z"]
     } else {
-        &["diff-tree", "--stdin", "--root", "-r", "--name-only", "-z"]
+        &["diff-tree", "--stdin", "--root", "-r", "-t", "--raw", "-z"]
     };
     let run = git_captured_with_stdin_timeout(repo, args, stdin.as_bytes(), remaining).ok()?;
     if !run.success || run.incomplete.is_some() {
@@ -750,26 +791,43 @@ fn collect_diff_tree_paths(
     }
     let mut out: HashMap<String, DiffTreePaths> = HashMap::new();
     let mut current: Option<String> = None;
-    for token in run.stdout.split(|&b| b == 0) {
-        if token.is_empty() {
-            continue;
-        }
+    let mut tokens = run.stdout.split(|&b| b == 0).filter(|t| !t.is_empty());
+    while let Some(token) = tokens.next() {
         let text = String::from_utf8_lossy(token);
-        if asked.contains(text.as_ref()) {
+        let Some(change) = text.strip_prefix(':') else {
+            // Either a commit header, or output this parser does not know.
+            if !asked.contains(text.as_ref()) {
+                return None;
+            }
             current = Some(text.into_owned());
             continue;
-        }
-        if let Some(head) = &current {
-            let entry = out.entry(head.clone()).or_default();
-            if entry.paths.len() < MAX_DIFF_PATHS_PER_LANE {
-                entry.paths.insert(text.into_owned());
-            } else {
-                entry.hit_cap = true;
+        };
+        // `:<old mode> <new mode> <old oid> <new oid> <status>`, then the path.
+        let mut fields = change.split(' ');
+        let (old_mode, new_mode) = (fields.next()?, fields.next()?);
+        let status = fields.nth(2)?;
+        let path = String::from_utf8_lossy(tokens.next()?).into_owned();
+        let entry = out.entry(current.clone()?).or_default();
+        if old_mode == TREE_MODE || new_mode == TREE_MODE {
+            if status == "D" {
+                entry.removed_dirs.insert(path);
             }
+            continue;
         }
+        if entry.paths.len() >= MAX_DIFF_PATHS_PER_LANE {
+            entry.hit_cap = true;
+            continue;
+        }
+        if status == "A" {
+            entry.added.insert(path.clone());
+        }
+        entry.paths.insert(path);
     }
     Some(out)
 }
+
+/// Git's mode for a directory entry in raw diff output.
+const TREE_MODE: &str = "040000";
 
 /// Cap on sibling worktrees checked during a single-path committed-divergence scan.
 const MAX_COMMITTED_PATH_SIBLINGS: usize = 16;
@@ -1953,6 +2011,52 @@ mod stream_tests {
         );
     }
 
+    /// One lane renames a directory, another adds a file inside it. The lanes
+    /// share no changed path, and git still conflicts (`file location`), so the
+    /// prefilter must not count the pair as disjoint. A lane that only deletes
+    /// a directory, or adds beside it, stays filtered.
+    #[test]
+    fn a_directory_rename_against_a_file_added_inside_it_is_not_skipped() {
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        for n in 0..3 {
+            write(
+                &root,
+                &format!("a/sub/f{n}"),
+                &format!("file {n} of the directory\n"),
+            );
+            write(&root, &format!("b/f{n}"), &format!("kept {n}\n"));
+        }
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "base"]);
+        let head = || {
+            crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let base_oid = head();
+        let lane = |name: &str, change: &dyn Fn()| {
+            git_in(&root, &["checkout", "-q", "-b", name, &base_oid]);
+            change();
+            git_in(&root, &["add", "-A"]);
+            git_in(&root, &["commit", "-q", "-m", name]);
+            make_synthetic_wt(&root, name, head(), false)
+        };
+        let renames = lane("renames", &|| git_in(&root, &["mv", "a", "moved"]));
+        let adds_inside = lane("adds-inside", &|| write(&root, "a/sub/new", "new\n"));
+        let adds_beside = lane("adds-beside", &|| write(&root, "b/new", "new\n"));
+        git_in(&root, &["checkout", "-q", "main"]);
+
+        let refs = [&renames, &adds_inside, &adds_beside];
+        let report = merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, TOTAL_BUDGET);
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.conflict, 1, "{report:?}");
+        assert_eq!(report.disjoint_skipped, 2, "{report:?}");
+        assert_eq!(report.items[0].a_path, renames.path);
+        assert_eq!(report.items[0].b_path, adds_inside.path);
+    }
+
     #[test]
     fn prioritize_pairs_ranks_overlapping_feature_pair_ahead_of_disjoint_default_pair() {
         let main = git_repo();
@@ -2172,9 +2276,13 @@ mod stream_tests {
             .items
             .iter()
             .find(|item| {
-                item.a_path == "refs/waylode/pr/42/head" || item.b_path == "refs/waylode/pr/42/head"
+                // PR 42 is also paired with PR 43, which merges cleanly.
+                let pr42 = "refs/waylode/pr/42/head";
+                let main = root.to_str().unwrap();
+                (item.a_path == main && item.b_path == pr42)
+                    || (item.a_path == pr42 && item.b_path == main)
             })
-            .expect("conflict involving refs/waylode/pr/42/head");
+            .expect("main paired with refs/waylode/pr/42/head");
         assert_eq!(
             pr42_conflict.verdict,
             MergeCandidate::Conflict {
@@ -2495,7 +2603,10 @@ mod stream_tests {
             "expected 1 batched rev-list spawn across 8 siblings, got {rev_list_spawns}: {path_labels:?}"
         );
 
-        // 2. Single-path scan on untouched path: 1 rev-list spawn, 0 merge-tree spawns.
+        // 2. Single-path scan on untouched path: 1 rev-list spawn, 0 merge-tree
+        // spawns, whatever the number of siblings. The two `git config` reads
+        // tell a partial clone, where a walk or a merge would make git fetch;
+        // git itself answers them because it decides what a boolean is.
         let (clean_path, clean_labels) = crate::engine::process::spawn_labels_during(|| {
             committed_divergence_for_path_with_worktrees(
                 main_str,
@@ -2507,9 +2618,9 @@ mod stream_tests {
         });
         assert!(clean_path.ok && clean_path.diverged.is_empty());
         assert_eq!(
-            clean_labels.len(),
-            1,
-            "clean path scan should spawn only 1 rev-list process, got {clean_labels:?}"
+            clean_labels,
+            ["git config", "git config", "git rev-list"],
+            "clean path scan should spawn only the partial-clone check and 1 rev-list"
         );
 
         // 3. Repo-wide scan parity + O(1) spawns (unfiltered and filtered).

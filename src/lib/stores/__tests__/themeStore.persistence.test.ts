@@ -12,6 +12,11 @@ interface MediaList {
 
 function installGlobals(storage: Record<string, string>) {
   const media: MediaList = { matches: true, listener: null };
+  const storageListeners: Array<(event: { key: string | null; newValue: string | null }) => void> = [];
+  const classToggle = vi.fn();
+  const setItem = vi.fn((key: string, value: string) => {
+    storage[key] = value;
+  });
   const fakeWindow = {
     matchMedia: (_query: string) => ({
       get matches() {
@@ -26,9 +31,13 @@ function installGlobals(storage: Record<string, string>) {
       },
       removeListener: () => {},
     }),
+    addEventListener: (type: string, cb: (event: { key: string | null; newValue: string | null }) => void) => {
+      if (type === "storage") storageListeners.push(cb);
+    },
+    removeEventListener: () => {},
   };
   const fakeDocument = {
-    documentElement: { classList: { toggle: () => {} } },
+    documentElement: { classList: { toggle: classToggle } },
     startViewTransition: undefined,
   };
   const originals = {
@@ -41,9 +50,7 @@ function installGlobals(storage: Record<string, string>) {
   Object.defineProperty(globalThis, "localStorage", {
     value: {
       getItem: (key: string) => (key in storage ? storage[key] : null),
-      setItem: (key: string, value: string) => {
-        storage[key] = value;
-      },
+      setItem,
       removeItem: (key: string) => {
         delete storage[key];
       },
@@ -51,6 +58,11 @@ function installGlobals(storage: Record<string, string>) {
     configurable: true,
   });
   return {
+    classToggle,
+    setItem,
+    dispatchStorage: (key: string | null, newValue: string | null) => {
+      for (const cb of storageListeners) cb({ key, newValue });
+    },
     flipSystem: () => {
       media.matches = !media.matches;
       media.listener?.();
@@ -108,6 +120,45 @@ describe("themeStore persistence", () => {
 
       store.setPreference("system");
       expect(backing.gitpulse_theme_preference).toBe("system");
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("follows storage events from another window without writing localStorage", () => {
+    const env = installGlobals({});
+    try {
+      const store = createThemeStore();
+      env.classToggle.mockClear();
+      env.setItem.mockClear();
+
+      env.dispatchStorage("gitpulse_theme_preference", "light");
+      expect(store.preference()).toBe("light");
+      expect(get(store)).toBe("light");
+      expect(env.classToggle).toHaveBeenCalledWith("light", true);
+      expect(env.setItem).not.toHaveBeenCalled();
+
+      // Key removed elsewhere means "system" (dark OS in this fixture).
+      env.dispatchStorage("gitpulse_theme_preference", null);
+      expect(store.preference()).toBe("system");
+      expect(get(store)).toBe("dark");
+      expect(env.setItem).not.toHaveBeenCalled();
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("ignores storage events for other keys, invalid values and unchanged preferences", () => {
+    const env = installGlobals({ gitpulse_theme_preference: "light" });
+    try {
+      const store = createThemeStore();
+      env.classToggle.mockClear();
+      env.dispatchStorage("other_key", "dark");
+      env.dispatchStorage("gitpulse_theme_preference", "sepia");
+      env.dispatchStorage("gitpulse_theme_preference", "light");
+      expect(store.preference()).toBe("light");
+      expect(env.classToggle).not.toHaveBeenCalled();
+      expect(env.setItem).not.toHaveBeenCalled();
     } finally {
       env.restore();
     }

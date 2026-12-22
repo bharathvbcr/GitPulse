@@ -133,7 +133,7 @@
   import { sessionCountLabel, sessionIsLive, sessionListCommand, sessionListNotice, sessionStatusLabel } from "../terminal/sessionList";
   import { forgetEndedTail } from "../terminal/endedBuffer";
   import { panelTabCounts } from "../terminal/panelTabCounts";
-  import { activityAttentionLabel, activityToAgentStatus, sessionActivity } from "../terminal/sessionActivity";
+  import { activityAttentionLabel, activityToAgentStatus, sessionActivity, isTerminalReplyOnly } from "../terminal/sessionActivity";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
   import { hasRenderedBox } from "../terminal/viewControls";
@@ -898,7 +898,9 @@
   });
 
   function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
-    if (!broadcastInput || !splitRoot) return;
+    // xterm's own focus, cursor, attribute and mouse reports answer the program
+    // in this pane; typed into another pane's program they are stray input.
+    if (!broadcastInput || !splitRoot || binary || isTerminalReplyOnly(data)) return;
     for (const targetId of broadcastTargets) {
       if (targetId === sourceTabId) continue;
       sessions[targetId]?.sendRawInput(data, binary);
@@ -3842,10 +3844,11 @@
     });
     if (!formatted) return false;
     selectTab(tab.id);
-    const inserted = sessions[tab.id]?.insertText(formatted, { focus: true }) ?? false;
-    if (!inserted) {
-      sessionError = "This terminal session is no longer running.";
-    }
+    const session = sessions[tab.id];
+    const refusal = session
+      ? session.insertChecked(formatted, { focus: true })
+      : "This terminal session is no longer running.";
+    if (refusal !== null) sessionError = refusal;
     return true;
   }
 
@@ -4210,7 +4213,8 @@
     });
     if (!formatted) return;
     selectTab(preferred.id);
-    sessions[preferred.id]?.insertText(formatted, { focus: true });
+    const refusal = sessions[preferred.id]?.insertChecked(formatted, { focus: true }) ?? null;
+    if (refusal !== null) sessionError = refusal;
   }
 
   /** Brings a tab's session forward: the terminal's grid, the browser's page, or the file viewer. */

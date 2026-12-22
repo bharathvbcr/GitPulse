@@ -2,6 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { boardNotBroughtOver, onceBroughtOver, retryBringingOver } from "../workbench/boardAdoption";
   import { createFrameScheduler } from "../motion/frameScheduler";
   import { crossfade, fly } from "svelte/transition";
   import { backdropFade, backdropFadeOut, liquidSelection } from "../ui/transitions";
@@ -147,6 +148,8 @@
   /** DAG dependency readiness for loaded cards (`items.readiness`). */
   let readiness = $state<ReadonlyMap<string, ReadinessCheck>>(new Map());
   let search = $state(""); let initialized = $state(false); let loading = $state(false);
+  /** The host is copying the board of an earlier version; or it could not. */
+  let bringingOver = $state(false), notBroughtOver = $state(false);
   let error = $state(""); let catalogError = $state(""); let liveNotice = $state(""); let announce = $state("");
   let taskTabs = $state<TaskTabState>(emptyTaskTabs());
   let session = $state<{ tabId: string; pane: string; value: Task | null; status?: TaskStatus; seed?: Partial<TaskDraft> } | null>(null);
@@ -1037,12 +1040,13 @@
    * shown, never drawn as "no verdicts": a card that was verified and failed
    * must not look like one nobody checked.
    */
-  async function loadVerdicts(ids: string[], generation: number) {
+  async function loadVerdicts(ids: string[], generation: number, ticket: number) {
+    const current = () => generation === revision && ticket === cardTicket && !disposed;
     try {
       const read = await getBoardVerdicts(ids);
-      if (generation === revision && !disposed) { if (!sameVerdicts(verdicts, read)) verdicts = read; verdictError = ""; verdictGrace.succeeded(); held.verdicts = null; }
+      if (current()) { if (!sameVerdicts(verdicts, read)) verdicts = read; verdictError = ""; verdictGrace.succeeded(); held.verdicts = null; }
     } catch (cause) {
-      if (generation !== revision || disposed) return;
+      if (!current()) return;
       // A busy refusal keeps the chips on screen for a bounded grace (`busyGrace.ts`); anything else clears them and says so.
       const holding = verdictGrace.failed(cause);
       held.verdicts = verdictGrace.held();
@@ -1055,36 +1059,39 @@
    * failure is shown, never drawn as "no subtasks": a parent with open
    * subtasks must not look like a task with none.
    */
-  async function loadLineage(ids: string[], generation: number) {
+  async function loadLineage(ids: string[], generation: number, ticket: number) {
+    const current = () => generation === revision && ticket === cardTicket && !disposed;
     try {
       const read = await getBoardLineage(ids);
-      if (generation === revision && !disposed) { if (!sameLineage(lineage, read)) lineage = read; lineageError = ""; lineageGrace.succeeded(); held.lineage = null; }
+      if (current()) { if (!sameLineage(lineage, read)) lineage = read; lineageError = ""; lineageGrace.succeeded(); held.lineage = null; }
     } catch (cause) {
-      if (generation !== revision || disposed) return;
+      if (!current()) return;
       const holding = lineageGrace.failed(cause);
       held.lineage = lineageGrace.held();
       if (holding) background.schedule();
       else { lineage = new Map(); lineageError = explainError(cause); }
     }
   }
-  async function loadReadiness(ids: string[], generation: number) {
+  async function loadReadiness(ids: string[], generation: number, ticket: number) {
+    const current = () => generation === revision && ticket === cardTicket && !disposed;
     if (ids.length === 0) {
-      if (generation === revision && !disposed) readiness = new Map();
+      if (current()) readiness = new Map();
       return;
     }
     try {
       const read = await checkTasksReadiness(ids);
-      if (generation === revision && !disposed) readiness = new Map(read);
+      if (current()) readiness = new Map(read);
     } catch {
-      if (generation === revision && !disposed) readiness = new Map();
+      if (current()) readiness = new Map();
     }
   }
   /** Everything a card shows that the card list does not carry: its verdict and its place in a task tree. */
   function loadCardReads(ids: string[], generation: number) {
+    const ticket = ++cardTicket;
     cardRun = Promise.all([
-      loadVerdicts(ids, generation),
-      loadLineage(ids, generation),
-      loadReadiness(ids, generation),
+      loadVerdicts(ids, generation, ticket),
+      loadLineage(ids, generation, ticket),
+      loadReadiness(ids, generation, ticket),
     ]).then(() => undefined);
   }
   /**
@@ -1094,6 +1101,8 @@
    * (after a write, Load more, the fill) asks the loader for that read.
    */
   let cardRun: Promise<void> = Promise.resolve();
+  /** Only the newest card reads may draw: an older, slower one covers fewer cards. */
+  let cardTicket = 0;
   /**
    * A task write finished; tell the archive dock to reload.
    *
@@ -1134,7 +1143,7 @@
   /** The Refresh button: disabled until its read lands, which is what tells a caller it finished. */
   async function explicitRefresh() {
     refreshing = true;
-    try { await (initialized ? refresh() : initialize()); } finally { refreshing = false; }
+    try { await (initialized ? refresh() : startAgain()); } finally { refreshing = false; }
   }
   /**
    * Keeping the board current after a change made elsewhere — an agent over
@@ -1178,15 +1187,21 @@
   });
   function scheduleRefresh() { background.schedule(); }
   async function initialize(path: string | null = repositoryPath) {
-    const ticket = ++initializationRevision;
-    revision++; unreadRevision++; initialized = false; loading = true; catalogError = "";
+    const ticket = ++initializationRevision, current = () => !disposed && ticket === initializationRevision;
+    revision++; unreadRevision++; initialized = false; loading = true; catalogError = ""; bringingOver = false; notBroughtOver = false;
     try {
-      const repo = path ? await registerRepository(path) : null;
-      if (disposed || ticket !== initializationRevision) return;
-      scope = repo ? { kind: "repository", id: repo.id } : { kind: "global" };
-      await catalog();
-      if (!disposed && ticket === initializationRevision) initialized = true;
-    } catch (cause) { if (!disposed && ticket === initializationRevision) { catalogError = failure("load", "tasks", cause); loading = false; } }
+      await onceBroughtOver(async () => {
+        const repo = path ? await registerRepository(path) : null;
+        if (!current()) return;
+        scope = repo ? { kind: "repository", id: repo.id } : { kind: "global" };
+        await catalog();
+      }, current, (on) => { bringingOver = on; });
+      if (current()) initialized = true;
+    } catch (cause) { if (current()) { catalogError = failure("load", "tasks", cause); notBroughtOver = boardNotBroughtOver(cause); loading = false; } }
+  }
+  async function startAgain() {
+    if (notBroughtOver) await retryBringingOver().catch(() => {});
+    await initialize();
   }
   $effect(() => { const path = repositoryPath; untrack(() => { void initialize(path); }); });
   // The back link from a terminal session (see `taskOpen.ts`). Waits for the
@@ -3384,7 +3399,8 @@
       />
     {/if}
     {#if relinkPending}<div class="banner error gp-notice gp-notice-error" role="alert" data-testid="repository-relink-uncertain"><span>{relinkPending.message}</span><button type="button" class="gp-btn" disabled={relinking} onclick={() => void retryRelink()}>Try again</button></div>{/if}
-    {#if catalogError}<div class="banner error gp-notice gp-notice-error" role="alert">{catalogError}<button type="button" class="gp-btn" onclick={() => initialized ? refresh() : initialize()}>Try again</button></div>{/if}
+    {#if bringingOver}<div class="banner gp-notice" role="status" data-testid="board-bringing-over">Bringing over your tasks…</div>{/if}
+    {#if catalogError}<div class="banner error gp-notice gp-notice-error" role="alert">{catalogError}<button type="button" class="gp-btn" onclick={() => initialized ? refresh() : startAgain()}>Try again</button></div>{/if}
     {#if issueProgress}<div class="banner gp-notice" data-testid="task-issue-progress"><span>Filing issue {issueProgress.index} of {issueProgress.total}: {issueProgress.title}</span>{#if issueProgress.total > 1}<button type="button" class="gp-btn" disabled={issueStop} onclick={() => { issueStop = true; }}>{issueStop ? "Stopping…" : "Stop"}</button>{/if}</div>{/if}
     {#if liveNotice}<div class="banner gp-notice" role="status" data-testid="task-live-unavailable">{liveNotice}</div>{/if}
     {#if error}<div class="banner error gp-notice gp-notice-error" role="alert">{error}</div>{/if}

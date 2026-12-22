@@ -342,12 +342,7 @@
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
   import { createPortRadarGate } from "../terminal/portRadarGate";
   import { createDevServerPreview, RECHECK_MS as DEV_SERVER_RECHECK_MS } from "../terminal/devServerPreview";
-  import {
-    createRafWriteQueue,
-    ECHO_WINDOW_MS,
-    LEADING_WRITE_MAX_BYTES,
-    SLOW_LANE_GRACE_MS,
-  } from "../terminal/rafWriteQueue";
+  import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
@@ -905,12 +900,15 @@
     );
   }
 
+  // A new font family changes the cell size without changing the box, which no
+  // resize observer reports, so it asks for the refit itself.
   function applyTheme() {
     if (!term) return;
     const nextFont = resolvedTermFontFamily();
     const fontChanged = term.options.fontFamily !== nextFont;
     if (fontChanged) {
       term.options.fontFamily = nextFont;
+      refitAfterMetricsChange("font");
     }
     const next = termTheme();
     if (sameTheme(appliedTheme, next)) {
@@ -1779,6 +1777,15 @@
       if (event.type !== "keydown") return true;
       if (handleViewChord(event)) return false;
       return !onChord(event);
+    });
+    // Fired for the keys xterm writes to the PTY. In screen reader mode it
+    // leaves the keydown uncancelled, so Shift+Tab would also move focus out of
+    // the terminal and every written key would reach the window shortcuts.
+    // The Rust engine is never used in that mode.
+    if (!(created instanceof RustTerminal)) created.onKey(({ domEvent }) => {
+      if (created.options.screenReaderMode !== true) return;
+      domEvent.stopPropagation();
+      if (domEvent.key === "Tab") domEvent.preventDefault();
     });
     created.onSelectionChange(() => {
       hasActiveSelection = created.hasSelection();
@@ -2840,19 +2847,12 @@
   function repinToTail(t: XTerm) {
     if (repinning) return;
     repinning = true;
-    const savedGlide = t.options.smoothScrollDuration;
-    if (savedGlide) t.options.smoothScrollDuration = 0;
-    const finish = () => {
-      repinning = false;
-      if (savedGlide && !disposed && t.options.smoothScrollDuration === 0) {
-        scrollFeel ? scrollFeel.refresh() : (t.options.smoothScrollDuration = savedGlide);
-      }
-    };
     const step = () => {
-      if (disposed || !revealPin.shouldRepin(isScrolledBack(t.buffer.active))) { finish(); return; }
+      if (disposed || !revealPin.shouldRepin(isScrolledBack(t.buffer.active))) { repinning = false; return; }
+      const glide = t.options.smoothScrollDuration;
+      if (glide) t.options.smoothScrollDuration = 0;
       // A real scroll first: xterm sizes its scroll area on scroll events, and the size it holds may stop short of the tail.
-      t.scrollLines(-1);
-      t.scrollToBottom();
+      try { t.scrollLines(-1); t.scrollToBottom(); } finally { if (glide) t.options.smoothScrollDuration = glide; }
       requestAnimationFrame(step);
     };
     requestAnimationFrame(step);

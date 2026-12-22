@@ -9,7 +9,7 @@ desktop command, CLI, and `waylode_worktree_merge_batch` MCP tool are on `main`)
 
 On `main` Waylode has 5 views (4 in beta.1, which has no Mavi) and 11 sections at HEAD: **Work** (Overview, Remote, Tasks), **Mavi** (on `main`, not in beta.1: a single pane of agent conversations and their changes), **Code** (Explorer, Map),
 **History** (Graph, Diff) and **Insights** (Pulse, Coverage, Health, Storage). Fleet, the Agents plane and
-the terminal dock sit beside them. The native layer exposes 480 commands to the frontend (at HEAD).
+the terminal dock sit beside them. The native layer exposes 533 commands to the frontend (at HEAD).
 
 Contents: [1. One workspace](#1-one-workspace-for-every-project) · [2. Agent control plane](#2-agent-control-plane) ·
 [3. Agent guards](#3-agent-guards-with-manvi) · [4. Code intelligence](#4-devcouncil-and-devmap-code-intelligence-whale-sonic) ·
@@ -228,7 +228,7 @@ Customizations are at the heart of Waylode, adapting the workspace from a full m
 
 - **Hand-tested on macOS only.** beta.1 shipped macOS only (dmg, app.tar.gz and SHA256SUMS). beta.2 also publishes five targets
   (macOS universal, Linux x64 and arm64, Windows x64 and arm64); Windows has had one scripted run on Windows 11 x64 and Linux none by hand.
-  macOS builds are ad-hoc signed and not notarized; Windows builds are unsigned.
+  From beta.2, macOS builds are Developer ID signed and notarized (beta.1 is ad-hoc signed); Windows builds are unsigned.
 - The Windows code includes a process scan (untested). Where a platform has no scan, some live agent sessions show as unknown rather than zero.
 - Five core binaries: `waylode`, `waylode-mcp`, `waylode-hook`, `waylode-ptyd` and `wayloded`, with legacy `gitpulse*` compatibility links. `waylode-worktree` and `waylode-rustc` are built from source in `crates/waylode-worktree` and are not in release builds; `waylode-worktree` is the Land Queue's CLI.
 - **Privacy & Permissions panel** (**Help → Privacy & Permissions…** or **Settings → Privacy & Permissions**): live App Bundle & App Translocation diagnostic, Developer ID vs. ad-hoc TCC persistence guidance, macOS permissions table with System Settings deep links (asks for no macOS permissions at launch), Trusted Repositories management & revocation (`.git` path, inode, and birth-time bound), and Capabilities Waylode does not request (never requests Camera, Microphone, Screen Recording, Accessibility, or Contacts/Calendar/Photos). See [Onboarding & permissions](ONBOARDING.md).
@@ -251,7 +251,7 @@ These are not in the app today.
 - Internationalization.
 - "Ask Manvi to organise the board".
 - Posting `devcouncil verify` results to GitHub.
-- Published Windows and Linux builds and test passes, so each can move from "configured in CI" to "tested". Notarized macOS builds.
+- Published Windows and Linux builds and test passes, so each can move from "configured in CI" to "tested". Code-signed Windows builds.
 
 ## Waylode Primary (free) & Waylode Labs
 

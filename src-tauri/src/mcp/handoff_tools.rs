@@ -105,7 +105,12 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     let agent = p.origin == MessageOrigin::Agent;
     if agent {
         gate(&p.repo_path, &p.from_peer)?;
-        a2a::require_caller_is(&p.repo_path, &p.from_peer)?;
+        if p.files.is_empty() && p.symbols.is_empty() {
+            a2a::require_caller_is(&p.repo_path, &p.from_peer)?;
+        } else {
+            // Accepting the offer can move these claims, on this offer's authority.
+            a2a::require_claims_owner(&p.repo_path, &p.from_peer)?;
+        }
     }
     let acceptance: Vec<String> = p
         .acceptance

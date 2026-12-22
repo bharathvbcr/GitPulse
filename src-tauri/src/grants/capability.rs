@@ -261,21 +261,62 @@ fn components_are_protected(parts: &[String], repo_relative: bool) -> bool {
     false
 }
 
+fn canonical_repo_root(repo_root: &Path) -> PathBuf {
+    repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| crate::harness::resolve_existing_prefix_and_tail(repo_root))
+}
+
+fn path_normal_components(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Returns true when `candidate` names a protected configuration, hook,
-/// grant-ledger, or credential path that no capability grant may cover.
+/// grant-ledger, or credential path that no capability grant may cover, or
+/// when symlink resolution escapes `repo_root` or fails closed.
 pub fn is_protected_path(repo_root: &Path, candidate: &str) -> bool {
     let normalized = normalize_slash_path(candidate);
     if normalized.is_empty() {
         return false;
     }
+    if normalized.contains('\0') {
+        return true;
+    }
+    let canon_repo = canonical_repo_root(repo_root);
+
     if normalized.starts_with("~/") || normalized == "~" {
-        let trimmed = normalized.trim_start_matches("~/");
+        let trimmed = normalized.strip_prefix("~/").unwrap_or("");
         let parts: Vec<String> = trimmed
             .split('/')
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
-        return components_are_protected(&parts, false);
+        if components_are_protected(&parts, false) {
+            return true;
+        }
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            return true;
+        };
+        let expanded = if trimmed.is_empty() {
+            PathBuf::from(home)
+        } else {
+            PathBuf::from(home).join(trimmed)
+        };
+        let Some(resolved) = crate::harness::resolve_existing_prefix_and_tail_checked(&expanded)
+        else {
+            return true;
+        };
+        let Ok(rel) = resolved.strip_prefix(&canon_repo) else {
+            return true;
+        };
+        let rel_parts = path_normal_components(rel);
+        return components_are_protected(&rel_parts, true);
     }
 
     let path = Path::new(&normalized);
@@ -287,43 +328,40 @@ pub fn is_protected_path(repo_root: &Path, candidate: &str) -> bool {
         if components_are_protected(&parts, true) {
             return true;
         }
-        let joined = repo_root.join(&normalized);
-        if let Ok(canon) = joined.canonicalize() {
-            if let Ok(rel) = canon.strip_prefix(repo_root) {
-                let rel_parts: Vec<String> = rel
-                    .components()
-                    .filter_map(|c| match c {
-                        Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-                        _ => None,
-                    })
-                    .collect();
-                return components_are_protected(&rel_parts, true);
-            }
+        let joined = canon_repo.join(&normalized);
+        let Some(resolved) = crate::harness::resolve_existing_prefix_and_tail_checked(&joined)
+        else {
             return true;
-        }
-        return false;
+        };
+        let Ok(rel) = resolved.strip_prefix(&canon_repo) else {
+            return true;
+        };
+        let rel_parts = path_normal_components(rel);
+        return components_are_protected(&rel_parts, true);
     }
 
-    if let Ok(rel) = path.strip_prefix(repo_root) {
-        let rel_parts: Vec<String> = rel
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .collect();
+    if let Ok(rel) = path
+        .strip_prefix(&canon_repo)
+        .or_else(|_| path.strip_prefix(repo_root))
+    {
+        let rel_parts = path_normal_components(rel);
         if components_are_protected(&rel_parts, true) {
             return true;
         }
     }
-    let abs_parts: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    components_are_protected(&abs_parts, false)
+    let abs_parts = path_normal_components(path);
+    if components_are_protected(&abs_parts, false) {
+        return true;
+    }
+
+    let Some(resolved) = crate::harness::resolve_existing_prefix_and_tail_checked(path) else {
+        return true;
+    };
+    let Ok(rel) = resolved.strip_prefix(&canon_repo) else {
+        return true;
+    };
+    let rel_parts = path_normal_components(rel);
+    components_are_protected(&rel_parts, true)
 }
 
 fn validate_path_glob(glob: &str) -> Result<String, String> {
@@ -413,7 +451,104 @@ fn match_segment_chars(pat: &[u8], s: &[u8]) -> bool {
 }
 
 /// Tokenizes a single simple shell command, returning `None` if it contains
-/// shell chaining, pipelines, subshell expansions, newlines, or redirections.
+/// shell chaining, pipelines, subshell expansions, newlines, or redirections, or an unquoted
+/// brace or glob: what those become is decided by the shell, after this looked.
+/// Programs that write only to the paths they are given, or write nothing. Any other may
+/// write where it runs (an archive tool, a build), or do what a file tells it.
+const WRITES_ONLY_ITS_ARGUMENTS: &[&str] = &[
+    "cat", "chmod", "cmp", "cp", "diff", "grep", "head", "ls", "mkdir", "mv", "rm", "rmdir",
+    "stat", "tail", "tee", "touch", "wc",
+];
+
+/// Whether a path glob stands for the whole repository.
+fn covers_repository(glob: &str) -> bool {
+    matches!(glob, "*" | "**" | "**/*" | ".")
+}
+
+/// Whether some command starting with `prefix` can be held to folders: the programs
+/// [`stays_inside`] accepts.
+fn fits_folders(prefix: &str) -> bool {
+    let tokens = tokenize_simple_command(prefix).unwrap_or_default();
+    match tokens.first().map(String::as_str) {
+        Some("git") => tokens.get(1).is_none_or(|sub| sub == "add"),
+        Some(program) => WRITES_ONLY_ITS_ARGUMENTS.contains(&program),
+        None => false,
+    }
+}
+
+/// Whether a command that names only places inside `glob` can write nowhere else: its program
+/// is known to keep to its arguments, and no file it makes under one of them is already a
+/// link that leads out. Where the command runs says nothing: a shell or a build may write
+/// anywhere.
+fn stays_inside(repo_root: &Path, tokens: &[String], wd_rel: Option<&str>, glob: &str) -> bool {
+    let program = tokens.first().map(String::as_str).unwrap_or_default();
+    let operands: Vec<&String> = tokens
+        .iter()
+        .skip(1)
+        .filter(|token| !token.starts_with('-'))
+        .collect();
+    if program == "git" {
+        // It writes the index. Without a path it takes the whole repository, a path that
+        // starts with `:` is not a path, and a list of paths in a file is not read here.
+        let words = &operands[operands.len().min(1)..];
+        return tokens.get(1).is_some_and(|sub| sub == "add")
+            && !words.is_empty()
+            && words.iter().all(|path| !path.starts_with(':'))
+            && tokens.iter().all(|token| {
+                !token.starts_with("--pathspec") && token != "--no-literal-pathspecs"
+            });
+    }
+    if !WRITES_ONLY_ITS_ARGUMENTS.contains(&program) {
+        return false;
+    }
+    if !matches!(program, "cp" | "mv") {
+        return true;
+    }
+    // Into a folder, these write a name taken from the other operand.
+    let place = |path: &str| match wd_rel {
+        Some(wd) if !Path::new(path).is_absolute() => format!("{wd}/{path}"),
+        _ => path.to_owned(),
+    };
+    let named: Vec<String> = tokens
+        .iter()
+        .skip(1)
+        .filter_map(|token| match token.split_once('=') {
+            Some((_, value)) if token.starts_with('-') => Some(place(value)),
+            _ if token.starts_with('-') => None,
+            _ => Some(place(token)),
+        })
+        .collect();
+    // These copy folders over folders, or rebuild the source's path under the target.
+    let deep = tokens.iter().any(|token| {
+        matches!(token.as_str(), "--recursive" | "--archive" | "--parents")
+            || (token.starts_with('-')
+                && !token.starts_with("--")
+                && token.contains(['r', 'R', 'a']))
+    });
+    // These copy what is in a folder, under names that are not on the command line.
+    if deep
+        && named
+            .iter()
+            .any(|path| path.ends_with('/') || path.ends_with("/.") || path == ".")
+    {
+        return false;
+    }
+    let folders = named.iter().filter(|path| repo_root.join(path).is_dir());
+    folders.into_iter().all(|folder| {
+        named.iter().filter(|path| *path != folder).all(|source| {
+            let Some(name) = Path::new(source).file_name() else {
+                return false;
+            };
+            let target = format!("{folder}/{}", name.to_string_lossy());
+            let there = std::fs::symlink_metadata(repo_root.join(&target)).is_ok();
+            if there && deep {
+                return false;
+            }
+            to_repo_relative(repo_root, &target).is_some_and(|real| glob_match(glob, &real))
+        })
+    })
+}
+
 fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -434,6 +569,10 @@ fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
                 '"' => quote = None,
                 '\\' => {
                     let next = chars.next()?;
+                    // In double quotes a backslash is itself before anything else.
+                    if !matches!(next, '"' | '\\' | '$' | '`') {
+                        current.push('\\');
+                    }
                     current.push(next);
                 }
                 '$' | '`' => return None,
@@ -448,7 +587,15 @@ fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
                     }
                 }
                 '\n' | '\r' | '\0' | ';' | '|' | '&' | '<' | '>' | '`' => return None,
-                '$' => return None,
+                '$' | '{' | '}' | '*' | '?' | '[' | ']' | '(' | ')' => return None,
+                '#' | '!' if !in_token => return None,
+                // `~name` is someone's home folder, and the shell also expands `~` after an
+                // `=` or a `:`. Only a leading `~` or `~/` is read here.
+                '~' if (!in_token && !matches!(chars.peek(), None | Some(' ' | '\t' | '/')))
+                    || (in_token && current.ends_with(['=', ':'])) =>
+                {
+                    return None
+                }
                 '\'' => {
                     in_token = true;
                     quote = Some('\'');
@@ -522,6 +669,15 @@ pub(crate) fn create_grant_at(
     }
     if normalized_globs.is_empty() && normalized_prefixes.is_empty() {
         return Err("capability grant must specify at least one path_glob or argv_prefix".into());
+    }
+
+    if !normalized_globs.is_empty() && !normalized_globs.iter().any(|g| covers_repository(g)) {
+        if let Some(prefix) = normalized_prefixes.iter().find(|p| !fits_folders(p)) {
+            return Err(format!(
+                "a grant for {} cannot allow `{prefix}`: what that command writes is not on its command line, so it cannot be held to a folder and the grant would never apply. To allow it, create the grant without a path glob; it then holds for the whole repository",
+                normalized_globs.join(", ")
+            ));
+        }
     }
 
     let repo_root = validate_repo_root(repo_path)?;
@@ -608,24 +764,38 @@ fn resolve_working_dir_relative(
     let Some(raw) = working_dir.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let p = Path::new(raw);
+    let normalized = normalize_slash_path(raw);
+    if normalized.is_empty() || normalized.contains('\0') {
+        return Err(format!("working_dir `{raw}` is invalid"));
+    }
+    if normalized == "~" || normalized.starts_with("~/") {
+        return Err(format!("working_dir `{raw}` is outside repository root"));
+    }
+    let canon_repo = canonical_repo_root(repo_root);
+    let p = Path::new(&normalized);
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
-        repo_root.join(p)
+        canon_repo.join(p)
     };
-    let resolved = abs.canonicalize().unwrap_or_else(|_| abs.clone());
-    if resolved == repo_root {
+    let resolved = crate::harness::resolve_existing_prefix_and_tail_checked(&abs)
+        .ok_or_else(|| format!("working_dir `{raw}` exceeded symlink resolution limit"))?;
+    if resolved == canon_repo {
         return Ok(None);
     }
     let rel = resolved
-        .strip_prefix(repo_root)
-        .or_else(|_| abs.strip_prefix(repo_root))
+        .strip_prefix(&canon_repo)
         .map_err(|_| format!("working_dir `{raw}` is outside repository root"))?;
     Ok(Some(normalize_slash_path(&rel.to_string_lossy())))
 }
 
-fn extract_path_candidates(tokens: &[String], repo_root: &Path) -> Vec<String> {
+/// The paths a command names, each spelled from the repository root: a relative one is
+/// relative to `wd_rel`, the directory the command runs in (`None` for the root).
+fn extract_path_candidates(
+    tokens: &[String],
+    repo_root: &Path,
+    wd_rel: Option<&str>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for (idx, tok) in tokens.iter().enumerate() {
         if idx == 0 && !tok.contains('/') && !tok.contains('\\') {
@@ -646,25 +816,100 @@ fn extract_path_candidates(tokens: &[String], repo_root: &Path) -> Vec<String> {
         if norm.is_empty() {
             continue;
         }
-        if is_protected_path(repo_root, &norm)
+        let from_root = match wd_rel {
+            Some(wd)
+                if !Path::new(&norm).is_absolute() && norm != "~" && !norm.starts_with("~/") =>
+            {
+                format!("{wd}/{norm}")
+            }
+            _ => norm.clone(),
+        };
+        let joined = repo_root.join(&from_root);
+        if is_protected_path(repo_root, &from_root)
             || norm.contains('/')
             || norm.starts_with('.')
-            || repo_root.join(&norm).exists()
+            || joined.exists()
+            || std::fs::symlink_metadata(&joined).is_ok()
         {
-            out.push(norm);
+            out.push(from_root);
         }
     }
     out
 }
 
-fn to_repo_relative(repo_root: &Path, candidate: &str) -> Option<String> {
-    let p = Path::new(candidate);
-    if !p.is_absolute() {
-        let parts = clean_relative_components(candidate)?;
-        return Some(parts.join("/"));
+/// Every place the words after a grant's own (`rest`) may name, spelled from the repository
+/// root, or `None` when one of them could name a place this cannot read.
+///
+/// A word is an operand whether or not a file of that name exists, because a command may be
+/// about to make it. `known` is how many leading words the grant names itself.
+fn operands_after(tokens: &[String], known: usize, wd_rel: Option<&str>) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for token in tokens.iter().skip(known.max(1)) {
+        let named: Vec<&str> = match token.split_once('=') {
+            Some((_, value)) if token.starts_with('-') => vec![value],
+            Some((_, value)) => vec![token, value],
+            // `-tdocs` and `-t../docs` hold a value where `-rf` holds letters.
+            None if token.starts_with('-') => {
+                if token.starts_with("--") || token.len() <= 2 {
+                    continue;
+                }
+                return None;
+            }
+            None => vec![token],
+        };
+        for name in named {
+            let name = normalize_slash_path(name);
+            if name.is_empty() {
+                continue;
+            }
+            out.push(match wd_rel {
+                Some(wd) if !Path::new(&name).is_absolute() && !name.starts_with('~') => {
+                    format!("{wd}/{name}")
+                }
+                _ => name,
+            });
+        }
     }
-    let rel = p.strip_prefix(repo_root).ok()?;
-    Some(normalize_slash_path(&rel.to_string_lossy()))
+    Some(out)
+}
+
+/// Whether a word after the grant's own holds a path this cannot read apart: a flag with a
+/// value attached to it, or a variable set in front of the program.
+fn hides_a_path(tokens: &[String], known: usize) -> bool {
+    let assigns = known == 0
+        && tokens.first().is_some_and(|first| {
+            first.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        });
+    assigns
+        || tokens.iter().skip(known.max(1)).any(|token| {
+            token.starts_with('-')
+                && !token.contains('=')
+                && (token.contains(['/', '\\', '~']) || token.contains(".."))
+        })
+}
+
+fn to_repo_relative(repo_root: &Path, candidate: &str) -> Option<String> {
+    let normalized = normalize_slash_path(candidate);
+    if normalized.is_empty() || normalized.contains('\0') {
+        return None;
+    }
+    if normalized == "~" || normalized.starts_with("~/") {
+        return None;
+    }
+    let canon_repo = canonical_repo_root(repo_root);
+    let p = Path::new(&normalized);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        clean_relative_components(&normalized)?;
+        canon_repo.join(p)
+    };
+    let resolved = crate::harness::resolve_existing_prefix_and_tail_checked(&abs)?;
+    let rel = resolved.strip_prefix(&canon_repo).ok()?;
+    let rel_parts = path_normal_components(rel);
+    Some(rel_parts.join("/"))
 }
 
 /// Checks whether an active capability grant matches `(command, working_dir)`.
@@ -694,17 +939,27 @@ pub(crate) fn check_grant_match_at(
             return Ok(None);
         }
     }
-    let path_candidates = extract_path_candidates(&cmd_tokens, &repo_root);
+    let wd_rel = match resolve_working_dir_relative(&repo_root, working_dir) {
+        Ok(rel) => rel,
+        Err(_) => return Ok(None),
+    };
+    let mut path_candidates = extract_path_candidates(&cmd_tokens, &repo_root, wd_rel.as_deref());
+    let assigned: Vec<String> = cmd_tokens
+        .iter()
+        .filter(|token| !token.starts_with('-'))
+        .filter_map(|token| token.split_once('=').map(|(_, value)| value.to_owned()))
+        .collect();
+    let program = vec![String::new()];
+    path_candidates.extend(extract_path_candidates(
+        &[program, assigned].concat(),
+        &repo_root,
+        wd_rel.as_deref(),
+    ));
     for cand in &path_candidates {
         if is_protected_path(&repo_root, cand) {
             return Ok(None);
         }
     }
-
-    let wd_rel = match resolve_working_dir_relative(&repo_root, working_dir) {
-        Ok(rel) => rel,
-        Err(_) => return Ok(None),
-    };
 
     let mut targets: Vec<String> = Vec::new();
     for cand in &path_candidates {
@@ -716,15 +971,16 @@ pub(crate) fn check_grant_match_at(
         }
     }
     if targets.is_empty() {
-        if let Some(rel) = wd_rel {
+        if let Some(rel) = wd_rel.as_ref() {
             if !rel.is_empty() {
-                targets.push(rel);
+                targets.push(rel.clone());
             }
         }
     }
 
     let grants = list_active_grants_at(repo_path, now_secs)?;
     for grant in grants {
+        let mut known = 0usize;
         let matched_argv_prefix = if grant.argv_prefixes.is_empty() {
             None
         } else {
@@ -732,14 +988,58 @@ pub(crate) fn check_grant_match_at(
                 let Some(prefix_tokens) = tokenize_simple_command(prefix) else {
                     return false;
                 };
-                cmd_tokens.len() >= prefix_tokens.len()
-                    && cmd_tokens[..prefix_tokens.len()] == prefix_tokens[..]
+                let matches = cmd_tokens.len() >= prefix_tokens.len()
+                    && cmd_tokens[..prefix_tokens.len()] == prefix_tokens[..];
+                if matches {
+                    known = prefix_tokens.len();
+                }
+                matches
             });
             match found {
                 Some(p) => Some(p.clone()),
                 None => continue,
             }
         };
+
+        if hides_a_path(&cmd_tokens, known) {
+            continue;
+        }
+        let repo_wide = grant
+            .path_globs
+            .iter()
+            .find(|g| covers_repository(g))
+            .cloned();
+        // A grant for some folders has to know every place the command names. One for the
+        // whole repository only has to know that each is inside it, as checked above.
+        let mut targets = targets.clone();
+        if !grant.path_globs.is_empty() && repo_wide.is_none() {
+            let Some(operands) = operands_after(&cmd_tokens, known, wd_rel.as_deref()) else {
+                continue;
+            };
+            let named: Option<Vec<String>> = operands
+                .iter()
+                .map(|operand| {
+                    if is_protected_path(&repo_root, operand) {
+                        return None;
+                    }
+                    to_repo_relative(&repo_root, operand).filter(|rel| !rel.is_empty())
+                })
+                .collect();
+            let Some(named) = named else {
+                continue;
+            };
+            targets.extend(named);
+        }
+
+        if !grant.path_globs.is_empty()
+            && repo_wide.is_none()
+            && !grant
+                .path_globs
+                .iter()
+                .any(|glob| stays_inside(&repo_root, &cmd_tokens, wd_rel.as_deref(), glob))
+        {
+            continue;
+        }
 
         let matched_path_glob = if grant.path_globs.is_empty() {
             None
@@ -748,11 +1048,6 @@ pub(crate) fn check_grant_match_at(
             // with no explicit path operand (protected paths were already
             // excluded above); narrower path globs like `src/**` require a
             // matching path operand or working_dir.
-            let repo_wide = grant
-                .path_globs
-                .iter()
-                .find(|g| matches!(g.as_str(), "*" | "**" | "**/*" | "."))
-                .cloned();
             match repo_wide {
                 Some(g) => Some(g),
                 None => continue,
@@ -813,7 +1108,7 @@ mod tests {
             repo_str,
             CreateGrantRequest {
                 ttl_secs: 60,
-                path_globs: vec!["src/**".into()],
+                path_globs: vec!["**".into()],
                 argv_prefixes: vec!["cargo test".into()],
                 reason: "run unit tests".into(),
                 granted_by: Some("alice".into()),
@@ -976,5 +1271,494 @@ mod tests {
             1_700_000_000,
         );
         assert!(err.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_prefix_cannot_bypass_protected_or_outside_paths_for_nonexistent_targets() {
+        use std::os::unix::fs::symlink;
+
+        let repo = temp_repo();
+        let repo_canon = repo.path().canonicalize().unwrap();
+        let repo_str = repo_canon.to_str().unwrap();
+        let src_dir = repo_canon.join("src");
+        let docs_dir = repo_canon.join("docs");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&docs_dir).unwrap();
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_canon = outside.path().canonicalize().unwrap();
+        let outside_ssh = outside_canon.join(".ssh");
+        let outside_plain = outside_canon.join("plain");
+        std::fs::create_dir_all(&outside_ssh).unwrap();
+        std::fs::create_dir_all(&outside_plain).unwrap();
+
+        // Symlinks under src/:
+        // - src/outside -> $OUTSIDE/.ssh
+        // - src/outside_plain -> $OUTSIDE/plain (non-credential outside dir)
+        // - src/gitdir -> ../.git
+        // - src/hooks_link -> ../.git/hooks
+        // - src/docs_link -> ../docs (valid non-protected repo dir outside src/**)
+        // - src/inner_dir (real) + src/inner_link -> inner_dir (valid inside src/**)
+        symlink(&outside_ssh, src_dir.join("outside")).unwrap();
+        symlink(&outside_plain, src_dir.join("outside_plain")).unwrap();
+        symlink(Path::new("../.git"), src_dir.join("gitdir")).unwrap();
+        symlink(Path::new("../.git/hooks"), src_dir.join("hooks_link")).unwrap();
+        symlink(Path::new("../docs"), src_dir.join("docs_link")).unwrap();
+        std::fs::create_dir_all(src_dir.join("inner_dir")).unwrap();
+        symlink(Path::new("inner_dir"), src_dir.join("inner_link")).unwrap();
+
+        // Grant covering src/** + touch.
+        create_grant_at(
+            repo_str,
+            CreateGrantRequest {
+                ttl_secs: 300,
+                path_globs: vec!["src/**".into()],
+                argv_prefixes: vec!["touch".into()],
+                reason: "src touch grant".into(),
+                granted_by: Some("tester".into()),
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+
+        // Non-existent files under symlinked directories targeting outside or .git must be protected
+        // and must NOT match the grant.
+        let abs_git_config = format!("{repo_str}/src/gitdir/config");
+        let abs_git_hook = format!("{repo_str}/src/gitdir/hooks/new-pre-commit");
+        let abs_outside_canary = format!("{repo_str}/src/outside/new-canary");
+        let abs_outside_plain = format!("{repo_str}/src/outside_plain/new-canary");
+        let abs_direct_outside = format!("{}/new-file", outside_plain.display());
+
+        for candidate in [
+            "src/outside/new-canary",
+            "src/outside_plain/new-canary",
+            "src/gitdir/config",
+            "src/gitdir/hooks/new-pre-commit",
+            "src/hooks_link/new-pre-commit",
+            abs_git_config.as_str(),
+            abs_git_hook.as_str(),
+            abs_outside_canary.as_str(),
+            abs_outside_plain.as_str(),
+            abs_direct_outside.as_str(),
+            "~/outside-file",
+            "~",
+        ] {
+            assert!(
+                is_protected_path(&repo_canon, candidate),
+                "expected `{candidate}` to be treated as protected"
+            );
+            let cmd = format!("touch {candidate}");
+            assert!(
+                check_grant_match_at(repo_str, &cmd, None, 1_700_000_010)
+                    .unwrap()
+                    .is_none(),
+                "expected `{cmd}` to NOT match src/** grant"
+            );
+        }
+
+        // Symlink inside repo targeting another non-protected directory outside src/** must not
+        // match src/** (to_repo_relative resolves it to docs/new-doc.md).
+        assert!(!is_protected_path(&repo_canon, "src/docs_link/new-doc.md"));
+        assert_eq!(
+            to_repo_relative(&repo_canon, "src/docs_link/new-doc.md").as_deref(),
+            Some("docs/new-doc.md")
+        );
+        assert!(
+            check_grant_match_at(
+                repo_str,
+                "touch src/docs_link/new-doc.md",
+                None,
+                1_700_000_010
+            )
+            .unwrap()
+            .is_none(),
+            "symlink to docs/ should not match src/** grant"
+        );
+
+        // Regular file and symlink resolving strictly inside src/** MUST still match.
+        let abs_ok = format!("{repo_str}/src/ok-canary");
+        let abs_inner_link = format!("{repo_str}/src/inner_link/ok.rs");
+        for ok_cmd in [
+            "touch src/ok-canary".to_string(),
+            "touch src/inner_link/ok.rs".to_string(),
+            format!("touch {abs_ok}"),
+            format!("touch {abs_inner_link}"),
+        ] {
+            assert!(
+                check_grant_match_at(repo_str, &ok_cmd, None, 1_700_000_010)
+                    .unwrap()
+                    .is_some(),
+                "expected valid command `{ok_cmd}` to match src/** grant"
+            );
+        }
+    }
+
+    /// `rm x.rs` in `docs` removes `docs/x.rs`, whatever a grant for `src` says.
+    #[test]
+    fn paths_are_read_from_the_directory_the_command_runs_in() {
+        let repo = temp_repo();
+        let root = repo.path().canonicalize().unwrap();
+        let repo_str = root.to_str().unwrap();
+        for dir in ["src/src", "docs/src", ".claude"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("docs/plain"), "").unwrap();
+        create_grant_at(
+            repo_str,
+            CreateGrantRequest {
+                granted_by: None,
+                reason: "src only".into(),
+                path_globs: vec!["src/**".into()],
+                argv_prefixes: Vec::new(),
+                ttl_secs: 3600,
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+        let granted = |command: &str, dir: Option<&str>| {
+            check_grant_match_at(repo_str, command, dir, 1_700_000_010)
+                .unwrap()
+                .is_some()
+        };
+        assert!(granted("touch src/a.rs", None));
+        assert!(
+            !granted("touch src/a.rs", Some("docs")),
+            "that is docs/src/a.rs"
+        );
+        assert!(granted("touch ./a.rs", Some("src")));
+        assert!(granted("touch ../src/a.rs", Some("docs")));
+        assert!(!granted("touch plain", Some("docs")), "that is docs/plain");
+        assert!(!granted("touch ../../src/a.rs", Some("docs")), "outside");
+        let absolute = root.join("docs");
+        assert!(!granted("touch src/a.rs", absolute.to_str()));
+        assert!(
+            !granted("touch ../.claude/settings.json", Some("src")),
+            "protected"
+        );
+        let named = root.join("src/a.rs");
+        assert!(granted(&format!("touch {}", named.display()), Some("docs")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_working_dir_and_hop_limit_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let repo = temp_repo();
+        let repo_canon = repo.path().canonicalize().unwrap();
+        let repo_str = repo_canon.to_str().unwrap();
+        let src_dir = repo_canon.join("src");
+        let docs_dir = repo_canon.join("docs");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&docs_dir).unwrap();
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_canon = outside.path().canonicalize().unwrap();
+
+        symlink(&outside_canon, src_dir.join("outside")).unwrap();
+        symlink(Path::new("../.git/hooks"), src_dir.join("hooks_link")).unwrap();
+        symlink(Path::new("../docs"), src_dir.join("docs_link")).unwrap();
+        symlink(Path::new("loop_b"), src_dir.join("loop_a")).unwrap();
+        symlink(Path::new("loop_a"), src_dir.join("loop_b")).unwrap();
+
+        create_grant_at(
+            repo_str,
+            CreateGrantRequest {
+                ttl_secs: 300,
+                path_globs: vec!["src/**".into()],
+                argv_prefixes: vec!["touch".into()],
+                reason: "src files".into(),
+                granted_by: None,
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+
+        assert!(
+            check_grant_match_at(repo_str, "touch new.rs", Some("src"), 1_700_000_010)
+                .unwrap()
+                .is_some(),
+            "the grant holds in the folder itself"
+        );
+
+        // Symlinked working_dir escaping repo (existing and non-existent subdir, relative and abs).
+        let abs_outside_wd = format!("{repo_str}/src/outside");
+        for bad_wd in [
+            "src/outside",
+            "src/outside/nonexistent",
+            abs_outside_wd.as_str(),
+            "src/loop_a",
+            "src/loop_a/sub",
+            "~/outside",
+        ] {
+            assert!(
+                resolve_working_dir_relative(&repo_canon, Some(bad_wd)).is_err(),
+                "expected working_dir `{bad_wd}` to be rejected"
+            );
+            assert!(
+                check_grant_match_at(repo_str, "touch new.rs", Some(bad_wd), 1_700_000_010)
+                    .unwrap()
+                    .is_none(),
+                "expected working_dir `{bad_wd}` to not match grant"
+            );
+        }
+
+        // Symlinked working_dir pointing to protected .git/hooks fails closed.
+        assert!(check_grant_match_at(
+            repo_str,
+            "touch new.rs",
+            Some("src/hooks_link"),
+            1_700_000_010
+        )
+        .unwrap()
+        .is_none());
+
+        // Symlinked working_dir pointing to docs/ resolves to "docs" and does not match src/**.
+        assert_eq!(
+            resolve_working_dir_relative(&repo_canon, Some("src/docs_link"))
+                .unwrap()
+                .as_deref(),
+            Some("docs")
+        );
+        assert!(check_grant_match_at(
+            repo_str,
+            "touch new.rs",
+            Some("src/docs_link"),
+            1_700_000_010
+        )
+        .unwrap()
+        .is_none());
+
+        // Symlink loop in command target fails closed.
+        assert!(is_protected_path(&repo_canon, "src/loop_a/file.rs"));
+        assert!(to_repo_relative(&repo_canon, "src/loop_a/file.rs").is_none());
+    }
+
+    /// A grant that could never apply is refused when it is made, with what to do instead.
+    #[test]
+    fn a_grant_that_could_never_apply_is_refused_when_it_is_made() {
+        let dir = temp_repo();
+        let repo = dir.path().to_str().unwrap();
+        let create = |globs: &[&str], prefixes: &[&str]| {
+            create_grant_at(
+                repo,
+                CreateGrantRequest {
+                    ttl_secs: 300,
+                    path_globs: globs.iter().map(|g| g.to_string()).collect(),
+                    argv_prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
+                    reason: "test".into(),
+                    granted_by: None,
+                },
+                1_700_000_000,
+            )
+        };
+        for (prefixes, named) in [
+            (&["cargo test"][..], "cargo test"),
+            (&["touch", "cargo"], "cargo"),
+            (&["git push"], "git push"),
+            (&["sh"], "sh"),
+        ] {
+            let err = create(&["src/**"], prefixes).unwrap_err();
+            assert!(err.contains(&format!("`{named}`")), "{err}");
+            assert!(err.contains("without a path glob"), "{err}");
+        }
+        assert!(list_active_grants_at(repo, 1_700_000_001)
+            .unwrap()
+            .is_empty());
+        for (globs, prefixes) in [
+            (&[][..], &["cargo test"][..]),
+            (&["**"], &["cargo test"]),
+            (&["src/**", "."], &["cargo test"]),
+            (&["src/**"], &["touch", "git add", "git"]),
+            (&["src/**"], &[]),
+        ] {
+            create(globs, prefixes).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_canonical_repo_root_alias_resolves_consistently() {
+        use std::os::unix::fs::symlink;
+
+        let repo = temp_repo();
+        let repo_canon = repo.path().canonicalize().unwrap();
+        std::fs::create_dir_all(repo_canon.join("src")).unwrap();
+        symlink(Path::new("../.git"), repo_canon.join("src/gitdir")).unwrap();
+
+        // Simulate macOS /var -> /private/var by accessing repo through a symlinked parent dir.
+        let alias_parent = tempfile::tempdir().unwrap();
+        let alias_repo = alias_parent.path().join("repo-alias");
+        symlink(&repo_canon, &alias_repo).unwrap();
+
+        let alias_ok = format!("{}/src/new-file.rs", alias_repo.display());
+        let alias_git_cfg = format!("{}/src/gitdir/config", alias_repo.display());
+        assert!(!is_protected_path(&alias_repo, "src/new-file.rs"));
+        assert!(!is_protected_path(&alias_repo, &alias_ok));
+        assert!(is_protected_path(&alias_repo, &alias_git_cfg));
+        assert_eq!(
+            to_repo_relative(&alias_repo, &alias_ok).as_deref(),
+            Some("src/new-file.rs")
+        );
+    }
+
+    /// A grant for a folder covers a command only when every place it writes is known.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_grant_does_not_cover_a_command_that_may_write_elsewhere() {
+        let repo = temp_repo();
+        let root = repo.path().canonicalize().unwrap();
+        let repo_str = root.to_str().unwrap();
+        for dir in ["src/sub", "docs"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let grant = |globs: &[&str], prefixes: &[&str]| {
+            create_grant_at(
+                repo_str,
+                CreateGrantRequest {
+                    granted_by: None,
+                    reason: "r".into(),
+                    path_globs: globs.iter().map(|g| (*g).into()).collect(),
+                    argv_prefixes: prefixes.iter().map(|p| (*p).into()).collect(),
+                    ttl_secs: 3600,
+                },
+                1_700_000_000,
+            )
+            .unwrap()
+        };
+        let granted = |command: &str, dir: Option<&str>| {
+            check_grant_match_at(repo_str, command, dir, 1_700_000_010)
+                .unwrap()
+                .is_some()
+        };
+        std::fs::create_dir_all(root.join("src/tree")).unwrap();
+        std::fs::create_dir_all(root.join("src/sub/tree")).unwrap();
+        // Copying the tree's contents here would write through the link.
+        std::fs::create_dir_all(root.join("src/dest")).unwrap();
+        std::fs::write(root.join("src/tree/out"), "").unwrap();
+        std::os::unix::fs::symlink("../../docs/x", root.join("src/dest/out")).unwrap();
+        for (name, to) in [("out", "../../docs/x"), ("new", "../../docs/not-yet")] {
+            std::os::unix::fs::symlink(to, root.join("src/sub").join(name)).unwrap();
+        }
+        for file in ["src/out", "src/a", "src/a.rs", "docs/x"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let folder = grant(&["src/**", "src"], &[]);
+        for (command, dir) in [
+            ("rm src/{x,../docs/f}", None),
+            ("touch src/a{,/../../docs/b}", None),
+            ("rm src/*/f", None),
+            ("rm src/[ab]", None),
+            ("rm src/a?", None),
+            ("touch new.rs ../src/a.rs", Some("docs")),
+            ("touch src/a.rs new.rs", None),
+            ("cp -t../docs a.rs", Some("src")),
+            ("cp -tdocs src/a.rs", None),
+            ("cp --target-directory=docs src/a.rs", None),
+            ("cp --target-directory=new src/a.rs", None),
+            ("dd if=src/a of=docs/b", None),
+            ("dd if=a of=../docs/b", Some("src")),
+            ("GIT_DIR=../x rm src/a.rs", None),
+            ("rm -r . src/a.rs", None),
+            // These write where they run, or do what the file says.
+            ("unzip src/a.zip", None),
+            ("tar -x -f src/a.tar", None),
+            ("split src/big", None),
+            ("patch -i src/a.patch", None),
+            ("git apply src/a.patch", None),
+            ("sh src/x.sh", None),
+            ("src/x.sh", None),
+            ("ln -s ../docs src/l", None),
+            ("unzip ../src/a.zip", Some("docs")),
+            // Running inside the folder does not keep a program there.
+            ("unzip a.zip", Some("src")),
+            ("sh -c x", Some("src")),
+            ("python3 x.py", Some("src/sub")),
+            ("git push", Some("src")),
+            // The name it writes is there already and leads out of the folder.
+            ("cp src/out src/sub", None),
+            ("cp out sub", Some("src")),
+            ("mv src/out src/sub/", None),
+            ("cp -t src/sub src/out", None),
+            ("cp --target-directory=src/sub src/out", None),
+            ("cp -r src/tree src/sub", None),
+            ("cp --parents src/out src/sub", None),
+            ("cp -r src/tree/. src/dest", None),
+            ("cp -r src/tree/ src/dest", None),
+            ("cp src/a src/sub/out", None),
+            ("touch src/sub/out", None),
+            ("touch src/sub/new", None),
+            ("tee src/sub/out", None),
+            // Another person's home folder.
+            ("touch ~root/x", Some("src")),
+            ("touch src/a ~root", None),
+            ("dd if=src/a of=~root/x", Some("src")),
+        ] {
+            assert!(!granted(command, dir), "{command} in {dir:?}");
+        }
+        for (command, dir) in [
+            ("touch src/a.rs src/sub/new.rs", None),
+            ("touch 'src/{a}.rs' \"src/b*.rs\"", None),
+            ("rm -f src/a.rs", None),
+            ("rm -r -f -- src/sub", None),
+            ("cp --target-directory=src/sub src/a.rs", None),
+            ("touch new.rs", Some("src")),
+            ("touch ../src/a.rs", Some("docs")),
+            ("touch src/a~", None),
+            ("cp src/a.rs src/sub", None),
+            ("cp -r src/tree src/new", None),
+            ("mv src/a.rs src/sub/b.rs", None),
+        ] {
+            assert!(granted(command, dir), "{command} in {dir:?}");
+        }
+        revoke_grant(repo_str, &folder.id).unwrap();
+
+        // The words a grant names are the ones a person read, so they are not operands.
+        let named = grant(&["src/**"], &["rm -rf", "git add"]);
+        // A saved grant may name programs that creating one now refuses for a folder.
+        let mut saved = read_grants_raw(&root).unwrap();
+        let last = saved.last_mut().unwrap();
+        last.argv_prefixes
+            .extend(["cargo test".to_string(), "tar -xf".to_string()]);
+        write_grants_atomic(&root, &saved).unwrap();
+        for (command, dir) in [
+            ("git add src/a.rs", None),
+            ("git add -A -- src", None),
+            ("git add .", Some("src/sub")),
+        ] {
+            assert!(granted(command, dir), "{command} in {dir:?}");
+        }
+        for (command, dir) in [
+            ("git add", Some("src")),
+            ("git add -A", Some("src")),
+            ("git add :/", Some("src")),
+            ("git add ':(top)docs'", Some("src")),
+            ("git add --pathspec-from-file=src/list", None),
+            ("git add --pathspec-from-file src/list", None),
+            ("git add docs/a", None),
+        ] {
+            assert!(!granted(command, dir), "{command} in {dir:?}");
+        }
+        assert!(!granted("tar -xf src/a.tar", None));
+        assert!(granted("rm -rf src/sub", None));
+        assert!(
+            !granted("cargo test --lib", Some("src")),
+            "a build writes elsewhere"
+        );
+        assert!(!granted("rm -rf src/sub docs", None));
+        revoke_grant(repo_str, &named.id).unwrap();
+
+        // A grant for the whole repository ends at the repository.
+        grant(&["**"], &[]);
+        assert!(granted("cp -r src docs/copy", None));
+        for command in [
+            "cp -t../elsewhere src/a",
+            "dd if=src/a of=../b",
+            "cp src/a {../b,c}",
+            "touch ~root/x",
+        ] {
+            assert!(!granted(command, None), "{command}");
+        }
     }
 }

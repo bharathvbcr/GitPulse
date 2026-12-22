@@ -210,6 +210,10 @@ pub struct CacheReport {
     /// The files `.worktreeinclude` named that were copied, relative to the
     /// worktree root ([`worktree_include`]).
     pub included: Vec<String>,
+    /// Everything put in the worktree, relative to its root, each with when
+    /// its copy was finished (nanoseconds since the epoch): what an undo may
+    /// delete (`engine::worktree_undo`).
+    pub placed: Vec<(String, u64)>,
     /// A Cargo `target` was not cloned because the clone budget was reached:
     /// advice, not a failure, naming the count and the setting.
     pub clone_budget: Option<String>,
@@ -1564,12 +1568,18 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> Result<bool, ()> {
     // closed or reused underneath it. FICLONE takes the source descriptor as
     // its integer argument and writes no memory of ours.
     let res = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
-    if res == 0 {
-        Ok(true)
-    } else {
+    // FICLONE shares the data only. The mode has to follow, or an executable is
+    // cloned as a plain file; a clone that cannot take it is no clone.
+    let cloned = res == 0
+        && src_file
+            .metadata()
+            .and_then(|meta| dst_file.set_permissions(meta.permissions()))
+            .is_ok();
+    drop(dst_file);
+    if !cloned {
         let _ = fs::remove_file(dst);
-        Ok(false)
     }
+    Ok(cloned)
 }
 
 /// Counts the files and bytes of a finished clone, under the same bounds as
@@ -2314,6 +2324,9 @@ pub fn clone_ignored_caches(
                     record_worktree_target_meta(anchor, worktree, dir_name, &res);
                 }
                 report.copied.push(res);
+                report
+                    .placed
+                    .push((dir_name.clone(), crate::engine::worktree_undo::now_ns()));
             }
             Err(CopyStop::BelowFloor { free }) => {
                 cause = LowDiskCause::BelowFloor;
@@ -4941,6 +4954,44 @@ mod tests {
         assert_eq!(
             fs::read(wt_build_pkg.join("out/native.o")).unwrap(),
             macho_bytes
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ficlone_and_reflink_copy_file_preserve_execute_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("tool.sh");
+        fs::write(&src, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ficlone_dst = dir.path().join("tool-ficlone.sh");
+        match try_linux_ficlone(&src, &ficlone_dst).unwrap() {
+            true => {
+                let mode = fs::metadata(&ficlone_dst).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode, 0o755,
+                    "try_linux_ficlone must preserve 0o755 execute bits"
+                );
+            }
+            false => {
+                assert!(
+                    !ficlone_dst.exists(),
+                    "failed try_linux_ficlone must not leave a partial destination file"
+                );
+            }
+        }
+
+        let reflink_dst = dir.path().join("tool-reflink.sh");
+        let res = reflink_copy_file(&src, &reflink_dst).unwrap();
+        assert_eq!(res.files_cloned, 1);
+        assert_eq!(fs::read(&reflink_dst).unwrap(), b"#!/bin/sh\necho ok\n");
+        let mode = fs::metadata(&reflink_dst).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "reflink_copy_file must preserve 0o755 execute bits"
         );
     }
 }

@@ -231,17 +231,22 @@ pub fn list_ref_decorations_with_bounds(
     // tagger date — allowing both recency ranking for bounded ref-scope mode
     // and newest-N tag capping (REFS_TAG_CAP) in a single pass.
     let patterns = ref_scope::decoration_patterns(scope);
-    let raw = match crate::engine::gix_refs::list_ref_decorations_payload(&repo, patterns)? {
-        crate::engine::gix_refs::GixRead::Value(payload) => payload,
-        crate::engine::gix_refs::GixRead::Fallback(_) => {
-            let mut for_each_ref: Vec<&str> = vec![
-                "for-each-ref",
-                "--format=%(objectname)%00%(refname)%00%(objecttype)%00%(*objectname)%00%(creatordate:unix)%01",
-            ];
-            for_each_ref.extend_from_slice(patterns);
-            crate::engine::ref_cache::git_text(&repo, patterns, &for_each_ref)?
-        }
-    };
+    let mut for_each_ref: Vec<&str> = vec![
+        "for-each-ref",
+        "--format=%(objectname)%00%(refname)%00%(objecttype)%00%(*objectname)%00%(creatordate:unix)%01",
+    ];
+    for_each_ref.extend_from_slice(patterns);
+    // Whichever route reads them, the labels are kept while the refs stand
+    // still: a graph reload over an idle repository looks up no ref's object.
+    let raw = crate::engine::ref_cache::through(&repo, patterns, &for_each_ref, || {
+        let text = match crate::engine::gix_refs::list_ref_decorations_payload(&repo, patterns)? {
+            crate::engine::gix_refs::GixRead::Value(payload) => payload,
+            crate::engine::gix_refs::GixRead::Fallback(_) => {
+                crate::engine::git_cli::git_text_shared(&repo, &for_each_ref)?
+            }
+        };
+        Ok((text, true))
+    })?;
     let remote_names = crate::engine::git_reader::configured_remote_names(&repo);
 
     // A detached HEAD makes this exit 1, which is an answer: no current

@@ -79,7 +79,7 @@ flowchart TB
 - **Owners**: [`../src-tauri/src/engine/worktree.rs`](../src-tauri/src/engine/worktree.rs) (`expand_sparse_cone_with_devmap`, `add_sparse_worktree_zero_copy`), [`../src-tauri/src/engine/cow_clone.rs`](../src-tauri/src/engine/cow_clone.rs) (`reflink_copy_file`, `clone_ignored_caches`), [`../src-tauri/src/commands/worktrees.rs`](../src-tauri/src/commands/worktrees.rs) (`cmd_add_worktree`), [`../src/lib/components/WorktreesPanel.svelte`](../src/lib/components/WorktreesPanel.svelte).
 - **Mechanism**:
   1. Given an agent's target files or directories, `expand_sparse_cone_with_devmap` queries the anchor's DevMap `files` and `file_deps` tables for 1-hop inbound and outbound dependencies, producing a minimal directory closure.
-  2. `add_sparse_worktree_zero_copy` runs `git worktree add --no-checkout`, enables `extensions.worktreeConfig`, configures `git sparse-checkout set --cone <dirs...>`, and checks out only root files plus the expanded cone directories.
+  2. `add_sparse_worktree_zero_copy` runs `git worktree add --no-checkout` (with `--relative-paths` on Git 2.48 or newer, which [changes the repository's config](#relative-worktree-links-and-older-git)), lets `git sparse-checkout init` enable `extensions.worktreeConfig`, configures `git sparse-checkout set --cone <dirs...>`, and checks out only root files plus the expanded cone directories.
   3. Ignored dependency caches (`node_modules`, `.venv`, nested package caches) are cloned selectively inside materialized cone directories using `clonefile(2)` on macOS APFS or `FICLONE` on Linux Btrfs/XFS, running in parallel (`std::thread::scope`) with zero-copy DevMap provisioning.
 
 ### Pillar 3: Stacked Zero-Copy DevMap Leases (`StackedStore`) & Tree-Sitter `delta.sqlite` Overlays
@@ -292,6 +292,48 @@ All 11 worktree tools also accept legacy `gitpulse_worktree_*` names (`WAYLODE_M
 - **Bounded Compiler Wrapper Inputs & Sound `OUT_DIR` Reuse**: `waylode-rustc` (legacy alias `gitpulse-rustc`) refuses `@<rspfile>` response files larger than 8 MiB or nested deeper than four levels, skips caching whenever `-C incremental` or `build_script_build` is active, and strips comments and string literals (`has_compile_only_out_dir_tokens`) before exempting `# env-dep:OUT_DIR` so crates embedding `env!("OUT_DIR")` at runtime never reuse another worktree's path.
 
 ---
+
+### Relative Worktree Links and Older Git
+
+With Git 2.48 or newer, Waylode creates worktrees with `git worktree add --relative-paths`, so a repository and its worktrees keep working when the folder that holds them is moved or mounted elsewhere. The plugin's worktree hook does the same, and so does Waylode's repair of a worktree whose folder was moved.
+
+Git then changes the repository's shared `.git/config`:
+
+- it sets `extensions.relativeWorktrees = true` and `core.repositoryformatversion = 1`;
+- both **stay after the worktree is removed**;
+- **Git older than 2.48 then refuses to open the repository**, in every checkout, with `unknown repository extension found`, naming `relativeworktrees`. This includes an older Git bundled with another tool, or one in a container that mounts the repository. Clones are not affected.
+
+With Git older than 2.48, Waylode uses ordinary absolute links and none of this happens.
+
+#### Undo It
+
+Run these from the main checkout, with Git 2.48 or newer (the older Git cannot open the repository to fix it). First clear records of worktrees whose folders are gone, and list the rest:
+
+```sh
+git worktree prune
+git worktree list
+```
+
+Convert the links back to absolute paths, naming **every** linked worktree in the list. Without a path, some Git versions convert nothing and report no error (seen with Apple's Git 2.54.0). Git prints an `absolute/relative path mismatch` line for a link it rewrites:
+
+```sh
+git worktree repair --no-relative-paths <worktree-path> <worktree-path>
+```
+
+Remove the extension, then see whether another one is set:
+
+```sh
+git config --local --unset extensions.relativeWorktrees
+git config --local --get-regexp '^extensions\.'
+```
+
+Only if the last command prints **nothing**, restore the format version:
+
+```sh
+git config --local core.repositoryformatversion 0
+```
+
+If it prints anything (a sparse worktree leaves `extensions.worktreeconfig true`), leave the version at 1: other extensions can depend on it. The next worktree Waylode creates with Git 2.48 or newer sets the extension again.
 
 ## 7. Measured: What a New Agent Lane Gets from DevMap
 

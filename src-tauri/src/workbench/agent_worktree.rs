@@ -53,6 +53,7 @@
 use super::WorkbenchError;
 use crate::engine::git_cli::{git_text, resolve_git_common_dir, resolve_git_dir};
 use crate::engine::worktree::{gitpulse_lane_container, GITPULSE_LANE_DIR as EXCLUDED};
+use crate::engine::worktree_undo::{undo_new_worktree, MadeWorktree};
 use crate::ipc_error::CommandError;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -64,14 +65,34 @@ const MAX_SLUG: usize = 40;
 /// `git status` would show it) once the `post_create` hook has succeeded.
 /// `git worktree remove` takes it with the rest of that directory.
 const SETUP_COMPLETE: &str = "gitpulse-setup-complete";
+/// Written there, with the reason, when [`discard`] kept the worktree. A retry
+/// must not take a tree the person was told is still there for one a
+/// preparation died in, and rebuild it.
+const KEPT: &str = "waylode-kept";
 
 pub(super) struct Provisioned {
     /// The checkout the worktree was branched from, which runs the git.
     source: String,
     pub path: String,
     pub branch: String,
-    /// False when a retry found the worktree this attempt already made.
-    created: bool,
+    /// What was made, for [`discard`]. `None` when a retry found the worktree
+    /// this attempt already made.
+    made: Option<MadeWorktree>,
+}
+
+/// What a refusal adds when the worktree made for it is still there.
+fn cleanup_note(provisioned: &Provisioned) -> String {
+    discard(provisioned)
+        .err()
+        .map(|e| {
+            format!(
+                " The worktree could not be removed and is still at {} on branch {}: {}",
+                provisioned.path,
+                provisioned.branch,
+                e.message()
+            )
+        })
+        .unwrap_or_default()
 }
 
 fn refused(message: impl Into<String>) -> WorkbenchError {
@@ -162,6 +183,23 @@ fn setup_complete(path: &Path) -> bool {
     resolve_git_dir(path).is_ok_and(|dir| dir.join(SETUP_COMPLETE).is_file())
 }
 
+fn kept_because(path: &Path) -> Option<String> {
+    let dir = resolve_git_dir(path).ok()?;
+    std::fs::read_to_string(dir.join(KEPT)).ok()
+}
+
+/// Removes the lane a preparation died in. Forced, unlike [`discard`]: what
+/// its half-run hook left is not work, and git would keep the tree for it, so
+/// the attempt could never be set up again. The lane was never handed to
+/// anybody. The branch goes with `-d`, which keeps one with commits.
+fn remove_half_made(found: &Provisioned) -> Result<(), CommandError> {
+    let remove = crate::engine::worktree::remove_worktree_argv(&found.path, true);
+    let refs: Vec<&str> = remove.iter().map(String::as_str).collect();
+    crate::harness::guard_command(&found.source, &refs)?;
+    let removal = crate::engine::worktree::remove_worktree(&found.source, &found.path, true)?;
+    finish_removal(found, &removal)
+}
+
 /// `accepted`: the store already holds this attempt, so its worktree was set
 /// up in full before it was accepted (preparation is only stored after the
 /// hook succeeds) and is reused whatever the marker says — builds before the
@@ -209,19 +247,22 @@ fn provision_with(
             source: selected.into(),
             path: path_text.clone(),
             branch: branch.clone(),
-            created: false,
+            made: None,
         };
         if accepted || setup_complete(&path) {
             return Ok(found);
+        }
+        if let Some(why) = kept_because(&path) {
+            return Err(refused(format!(
+                "{} was kept from an earlier preparation of this attempt: {why}. Remove it or prepare a new attempt.",
+                path.display()
+            )));
         }
         // Made for this attempt, never accepted, and its setup never
         // finished: the preparation that built it died during the hook.
         // Nothing was started in it, so it is rebuilt from the beginning.
         log::warn!(target: "workbench", "agent worktree {} was left half set up by an earlier preparation; rebuilding it", found.path);
-        discard(&Provisioned {
-            created: true,
-            ..found
-        })
+        remove_half_made(&found)
         .map_err(|e| {
             refused(format!(
                 "{} was left half set up by an earlier preparation of this attempt and could not be removed to set it up again: {e}",
@@ -246,7 +287,8 @@ fn provision_with(
     // `add_worktree_with_devmap` automatically falls back to `DevmapMode::Copy`
     // (APFS `clonefile` / Linux `FICLONE`, `repo_root` rebound to the lane) so
     // lanes never fall back to a cold `devmap build`.
-    let created = crate::engine::worktree::add_worktree_with_devmap(
+    let mut made = None;
+    let created = crate::engine::worktree::make_worktree(
         selected,
         &path_text,
         Some(&branch),
@@ -256,14 +298,17 @@ fn provision_with(
         // Approved hooks only: an unapproved file is reported, not run.
         true,
         crate::engine::worktree::DevmapMode::Stacked,
-    )
-    .map_err(|e| refused(e.into_message()))?;
+        crate::engine::worktree::TargetDir::New,
+        &mut made,
+    );
     let provisioned = Provisioned {
         source: selected.into(),
         path: path_text,
         branch,
-        created: true,
+        made,
     };
+    let created =
+        created.map_err(|e| refused(format!("{}{}", e.message(), cleanup_note(&provisioned))))?;
     // Caches only save a rebuild; the agent can work without them, so a
     // skipped or failed copy is advice for the launch surfaces, never a
     // refusal: Health and the ledger carry it.
@@ -310,17 +355,7 @@ fn provision_with(
         // an agent started here would work in a tree its owners say is not
         // ready — and nothing would tell it. The attempt does not start, and
         // the tree made for it goes, exactly as when the store refuses it.
-        let cleanup = discard(&provisioned)
-            .err()
-            .map(|e| {
-                format!(
-                    " The worktree could not be removed and is still at {} on branch {}: {e}",
-                    provisioned.path,
-                    provisioned.branch,
-                    e = e.message()
-                )
-            })
-            .unwrap_or_default();
+        let cleanup = cleanup_note(&provisioned);
         return Err(refused(format!(
             "The repository's post_create hook failed in the new worktree, so the agent was not started: {hook}.{cleanup}"
         )));
@@ -343,15 +378,7 @@ fn provision_with(
                 )
             });
             if let Err(error) = recorded {
-                let cleanup = discard(&provisioned)
-                    .err()
-                    .map(|e| {
-                        format!(
-                            " The worktree could not be removed and is still at {} on branch {}: {e}",
-                            provisioned.path, provisioned.branch, e = e.message()
-                        )
-                    })
-                    .unwrap_or_default();
+                let cleanup = cleanup_note(&provisioned);
                 return Err(refused(format!(
                     "Waylode could not record which branch the new worktree was cut from, so the agent was not started: {error}.{cleanup}", error = error.message()
                 )));
@@ -655,19 +682,45 @@ fn reclaim_unshed(
 }
 
 /// Undoes `provision` after the store refused the attempt. A worktree a retry
-/// merely reused is left alone: it belongs to the attempt that made it.
+/// merely reused is left alone: it belongs to the attempt that made it. One
+/// holding files Waylode did not put there is kept, and the error says so.
 pub(super) fn discard(provisioned: &Provisioned) -> Result<(), CommandError> {
-    if !provisioned.created {
+    let Some(made) = &provisioned.made else {
         return Ok(());
+    };
+    // Before the removal, which takes the note with it: a removal cut short,
+    // or a note that could not be written after it, would leave a tree the
+    // retry takes for one it may rebuild.
+    let note = resolve_git_dir(Path::new(&provisioned.path))
+        .map(|dir| dir.join(KEPT))
+        .and_then(|note| {
+            std::fs::write(&note, "its removal did not finish")
+                .map(|()| note)
+                .map_err(|e| CommandError::plain(e.to_string()))
+        })
+        .map_err(|e| e.wrap(|why| format!("it could not be marked as kept first: {why}")))?;
+    let undone = undo_new_worktree(&provisioned.source, made, &mut |argv| {
+        crate::harness::guard_command(&provisioned.source, argv).map(drop)
+    });
+    match undone {
+        Ok(removal) => finish_removal(provisioned, &removal),
+        Err(why) => {
+            if let Err(error) = std::fs::write(&note, why.message()) {
+                log::warn!(target: "workbench", "agent worktree {} was kept without saying why: {error}", provisioned.path);
+            }
+            Err(why)
+        }
     }
-    let remove = crate::engine::worktree::remove_worktree_argv(&provisioned.path, true);
-    let refs: Vec<&str> = remove.iter().map(String::as_str).collect();
-    crate::harness::guard_command(&provisioned.source, &refs)?;
-    let removal =
-        crate::engine::worktree::remove_worktree(&provisioned.source, &provisioned.path, true)?;
+}
+
+/// What follows a removed worktree: what it left to say, and its branch.
+fn finish_removal(
+    provisioned: &Provisioned,
+    removal: &crate::engine::worktree::WorktreeRemoval,
+) -> Result<(), CommandError> {
     // The worktree is gone; files left to delete are not a failed discard, but
     // they are not silent either.
-    removal_notice(&provisioned.path, &removal);
+    removal_notice(&provisioned.path, removal);
     let delete = ["git", "branch", "-d", provisioned.branch.as_str()];
     crate::harness::guard_command(&provisioned.source, &delete)?;
     crate::engine::git_writer::GitWriter::delete_branch(
@@ -680,7 +733,7 @@ pub(super) fn discard(provisioned: &Provisioned) -> Result<(), CommandError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{provision, provision_with, slug};
+    use super::*;
     use crate::engine::cow_clone::CacheSelection;
     use crate::engine::git_cli::{git_global, git_text};
     use crate::sysload::{Advisory, LowDiskCause, Reading, Why};
@@ -887,6 +940,95 @@ mod tests {
         assert_eq!(left, 0, "the refused attempt's worktree was left behind");
         let branches = git_text(&root, &["branch", "--list", "gitpulse/*"]).unwrap();
         assert!(branches.trim().is_empty(), "branch left behind: {branches}");
+    }
+
+    /// A repository with a copied cache, a copied `.env`, and `hook` as its
+    /// approved `post_create`.
+    #[cfg(unix)]
+    fn repo_with_hook(dir: &Path, hook: &str) -> std::path::PathBuf {
+        let root = dir.join("repo");
+        git_global(&["init", "-b", "main", root.to_str().unwrap()]).unwrap();
+        crate::test_support::trust_repo(&root);
+        std::fs::create_dir_all(root.join(".gitpulse")).unwrap();
+        let hooks = json!({"worktree":{"post_create":[hook]}}).to_string();
+        std::fs::write(root.join(".gitpulse/hooks.json"), &hooks).unwrap();
+        crate::engine::approve_worktree_hooks(&root, &hooks).unwrap();
+        std::fs::write(root.join(".gitignore"), ".env*\nnode_modules/\n").unwrap();
+        std::fs::write(root.join(".worktreeinclude"), ".env\n").unwrap();
+        crate::test_support::git_in(&root, &["add", "."]);
+        crate::test_support::git_in(&root, &["commit", "-q", "-m", "hooks"]);
+        std::fs::write(root.join(".env"), "copied=1\n").unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), "cached\n").unwrap();
+        root
+    }
+
+    #[cfg(unix)]
+    fn refused_lane(root: &Path) -> (std::path::PathBuf, String) {
+        let Err(refused) = provision(root.to_str().unwrap(), "f00dcafe-1", "Preserve E42", false)
+        else {
+            panic!("an agent worktree whose setup hook failed was provisioned");
+        };
+        let lane =
+            gitpulse_lane_container(root).join(lane_name("Preserve E42", "f00dcafe-1").unwrap());
+        (lane, refused.message)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_lane_holding_only_copied_files_is_removed() {
+        let serial = crate::harness::sidecar::test_serial();
+        let _no_harness = crate::harness::sidecar::bind_no_binary(&serial);
+        let dir = tempfile::tempdir().unwrap();
+        let root = repo_with_hook(
+            dir.path(),
+            "test -f .env && test -f node_modules/pkg/index.js && exit 7; exit 8",
+        );
+        let (lane, message) = refused_lane(&root);
+        assert!(message.contains("7"), "the copies were there: {message}");
+        assert!(!lane.exists(), "{message}");
+    }
+
+    /// The hook stands in for anything that writes into the lane while it is
+    /// being set up. Git would delete the ignored file without a word.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_lane_holding_an_ignored_file_waylode_did_not_copy_is_kept() {
+        let serial = crate::harness::sidecar::test_serial();
+        let _no_harness = crate::harness::sidecar::bind_no_binary(&serial);
+        let dir = tempfile::tempdir().unwrap();
+        let root = repo_with_hook(dir.path(), "echo work > .env.local; exit 7");
+        let (lane, message) = refused_lane(&root);
+        assert!(lane.join(".env.local").is_file(), "{message}");
+        assert!(
+            message.contains("could not be removed") && message.contains(".env.local"),
+            "{message}"
+        );
+        // The retry finds the half-made lane, and may not delete it either.
+        let (_, again) = refused_lane(&root);
+        assert!(lane.join(".env.local").is_file(), "{again}");
+        assert!(
+            again.contains("was kept") && again.contains(".env.local"),
+            "{again}"
+        );
+    }
+
+    /// A preparation that died in its hook leaves a lane nobody was given, with
+    /// the copies in it. The next one sets it up again.
+    #[cfg(unix)]
+    #[test]
+    fn a_half_made_lane_holding_only_copied_files_is_rebuilt() {
+        let serial = crate::harness::sidecar::test_serial();
+        let _no_harness = crate::harness::sidecar::bind_no_binary(&serial);
+        let dir = tempfile::tempdir().unwrap();
+        let root = repo_with_hook(dir.path(), "true");
+        let text = root.to_str().unwrap();
+        let made = provision(text, "f00dcafe-1", "Preserve E42", false).unwrap();
+        let gitdir = resolve_git_dir(Path::new(&made.path)).unwrap();
+        std::fs::remove_file(gitdir.join(SETUP_COMPLETE)).unwrap();
+        provision(text, "f00dcafe-1", "Preserve E42", false).expect("rebuilt");
+        assert!(setup_complete(Path::new(&made.path)));
+        assert!(Path::new(&made.path).join(".env").is_file());
     }
 
     /// A provisioned task worktree never shows up in the main checkout's

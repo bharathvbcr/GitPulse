@@ -270,8 +270,12 @@ pub(crate) const MERGE_TREE_WRITE_TREE: (u32, u32, u32) = (2, 38, 0);
 
 /// `git worktree add/repair --relative-paths`: writes relative `gitdir:`
 /// pointers so linked worktrees survive moving a workspace volume to a new
-/// mount path without mutating shared `.git/config`. An optional row: below
-/// 2.48, worktree creation omits the flag and falls back cleanly.
+/// mount path. Git records it in the shared `.git/config`: it sets
+/// `extensions.relativeWorktrees = true` and `core.repositoryformatversion = 1`,
+/// both stay after the worktree is removed, and Git older than 2.48 then refuses
+/// the repository. The owner accepted that on 2026-12-21; the undo is in
+/// docs/ZERO_COPY_AGENTIC_WORKTREES.md. An optional row: below 2.48, worktree
+/// creation omits the flag and the config is left alone.
 pub(crate) const WORKTREE_RELATIVE_PATHS: (u32, u32, u32) = (2, 48, 0);
 
 /// `git hook list <event>`: what git would run for a hook event, config-defined

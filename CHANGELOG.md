@@ -20,6 +20,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **Worktrees use relative links on Git 2.48 or newer.** They keep working when the
+  folder that holds the repository is moved. Git records this in the repository as
+  `extensions.relativeWorktrees`; it stays after the worktree is removed, and Git
+  older than 2.48 then refuses to open the repository. The undo steps are in
+  `docs/ZERO_COPY_AGENTIC_WORKTREES.md`.
+
 - **The release workflow compiles the two macOS architectures side by side.** The
   macOS build was one job that compiled arm64 and then x86_64: 189m05s in the
   v0.2.0-beta.2 run (47635513607), the longest job of the release. It is now three
@@ -59,6 +65,29 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A handoff no longer blocks its own launch.** After a claim was transferred to the
+  agent being kicked off, `waylode_kickoff_agent` refused the launch because of that
+  same claim, held as `run:<agent>`. The target's own claim no longer counts; any
+  other agent's claim still holds the launch.
+
+- **`waylode_merge_queue_plan` obeys the insights switch.** It belonged to no MCP tool
+  family, so nothing in `tools.json` could turn it off. Turning `insights` off now
+  turns it off too.
+
+- **A split batch lands its halves in order.** A failed batch is split and both
+  halves are checked at once. Whichever half passed first was published first, so a
+  later lane could land ahead of an earlier one that it is incompatible with, and the
+  earlier one was rejected. The later half is now published only when every lane of
+  the earlier half has its result, and is checked again if the branch moved. With one
+  bad lane this can take up to 3 checks per halving instead of 2. The order is that
+  of the batch, which the code map may already have rearranged, and a lane that
+  conflicts with another one in its batch is still retried after both halves.
+
+- **A crash while landing a batch no longer leaves submitters waiting forever.** A
+  check that panics counts as a failed check. If the landing worker panics, lanes
+  whose result was already known get that result, the others get an error, and the
+  branch keeps accepting landings.
+
 - **The release workflow can attach its checksums and SBOMs.** The step that adds
   `SHA256SUMS.txt` and the two SBOMs to the draft sent each file to GitHub's upload
   host with `gh api --input -`. `gh` sends a piped body without a `Content-Length`,
@@ -81,6 +110,37 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
+- **Contained sessions of Grok and raw shells protect more of `.git`.** Git's settings,
+  the files they include, the hooks folder they name and the folders above them are
+  read-only. On macOS making repositories and worktrees inside the checkout is refused; on
+  Linux making worktrees is. To hold missing names on Linux, Waylode adds a few small files
+  to `.git`, which stay. `docs/SECURITY.md` lists what is protected on each platform and
+  what is not, including your own terminal.
+- **Waylode notices nested repositories that a contained session left.** If the index,
+  or the branch you go to, lists a new or changed one, Waylode does not run Git in that
+  checkout until you trust the repository again. The prompt says how many there are and
+  where all of them are named. Nothing is deleted. A trusted folder does not cover them.
+  Checking out a pull request with `gh`, pulling, and ending or continuing an operation
+  are refused while the checkout holds a repository that Waylode does not know.
+- **Linux needs bubblewrap for a contained session in a repository.** Where only Landlock
+  is available the session is refused, and the message says how to allow bwrap.
+- **Waylode does not continue a rebase, pick or revert that would run a command.** It
+  shows the command. You can continue in a terminal, and Abort still works.
+- **Agents keep their own records and claims.** An agent that cannot show it is a running
+  peer can only refresh that peer. Agents that share a role do not share its claims, and a
+  kickoff does not replace the claims of a running agent. An agent that registers with its
+  ids is known from then on. Two limits: an agent that reaches a remote or shared MCP
+  server cannot show who it is and can only refresh its record, and sessions that share
+  one app process cannot be told apart, so one of them can change another's record.
+- **Folder grants match less.** A grant for `src/**` covers `git add` and a short list of
+  programs that write only to the paths they are given, when every path is inside the
+  folder. Shells, builds and archive tools ask, also when they run inside it, and so do
+  unquoted braces or globs, `~name`, and a variable set in front of the program.
+- **The launch prompt masks secrets more exactly.** Values of `DB_PASS`, `MYSQL_PWD` and
+  most `*_KEY` variables are hidden, and a token inside `NODE_OPTIONS` no longer hides the
+  rest of it.
+- **Unpacking a workspace checks both ends of a `.git` file** and refuses a checkout that
+  its repository does not know.
 - **The mobile OSV exception is removed.** `apps/mobile/osv-scanner.toml` and the
   bun patch for `decode-uri-component` are gone: Expo SDK 58's `expo-router`
   dropped `query-string`, so `decode-uri-component` no longer resolves in

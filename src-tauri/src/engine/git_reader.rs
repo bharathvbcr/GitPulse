@@ -4501,11 +4501,23 @@ pub(crate) fn config_entries_fresh(repo: &Path) -> Result<Vec<ConfigEntry>, Comm
     config_entries_with(repo, Reads::Fresh)
 }
 
+const CONFIG_ENTRIES_ARGS: [&str; 5] = ["config", "--list", "-z", "--show-origin", "--show-scope"];
+
+/// Every value git has, from any file it reads and the files those include, each with where
+/// it is set (`file:<path>`). The same read as [`config_entries_fresh`].
+pub(crate) fn config_entries_with_origin(
+    repo: &Path,
+) -> Result<Vec<(ConfigEntry, String)>, CommandError> {
+    let text = git_text(repo, &CONFIG_ENTRIES_ARGS)?;
+    let entries = parse_config_entries(&text)?;
+    let origins = text.split('\0').skip(1).step_by(3).map(str::to_owned);
+    Ok(entries.into_iter().zip(origins).collect())
+}
+
 fn config_entries_with(repo: &Path, reads: Reads) -> Result<Vec<ConfigEntry>, CommandError> {
-    let args = ["config", "--list", "-z", "--show-origin", "--show-scope"];
     let text = match reads {
-        Reads::Cached => ref_cache::git_text(repo, &[], &args)?,
-        Reads::Fresh => git_text(repo, &args)?,
+        Reads::Cached => ref_cache::git_text(repo, &[], &CONFIG_ENTRIES_ARGS)?,
+        Reads::Fresh => git_text(repo, &CONFIG_ENTRIES_ARGS)?,
     };
     parse_config_entries(&text).map_err(CommandError::from)
 }
@@ -16983,10 +16995,18 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
                 GitReader::branch_stats(walked_root.to_str().unwrap())
             })
             .unwrap();
+            // The per-tip walk is in-process, so it starts no `rev-list`.
+            use crate::engine::worktree::read_log;
+            assert_eq!(rev_lists(&walked_root), 0, "a tip was walked by a child");
             assert_eq!(
-                rev_lists(&walked_root),
+                read_log::reads_of(read_log::Kind::AheadBehind, &walked_root),
                 3,
                 "one walk per tip when the listing fails"
+            );
+            assert_eq!(
+                read_log::reads_of(read_log::Kind::AheadBehind, &listed_root),
+                0,
+                "the listing's counts were walked again"
             );
             assert_eq!(summary(&listed), summary(&walked));
         });

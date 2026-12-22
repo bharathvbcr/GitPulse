@@ -4,6 +4,7 @@
 <script type="module">
   import { mockIPC } from "@tauri-apps/api/mocks";
 import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
+import { launchPreflightFixture } from "./launchPreflightFixture";
   import { emit } from "@tauri-apps/api/event";
   import "../src/app.css";
   import { describeForeground, focusChanges, holdForeground } from "./foreground";
@@ -170,6 +171,9 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       case "cmd_list_tags":return {tags:[],truncated:false};
       case "cmd_branch_stats":return {};
       case "cmd_repo_operation":return null;
+      // Nothing claims or conflicts with the task's checkout, and no plan names its files.
+      case "cmd_launch_preflight":return launchPreflightFixture();
+      case "cmd_task_scopes":return [];
       default:throw new Error(`Unconfigured native command: ${cmd}`);
     }
   }, { shouldMockEvents: true });
@@ -204,6 +208,8 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
     if(focusChanges()===focus)return count()-before;}
     throw new Error(`Window focus changed during each of 3 ${ms}ms measurements [${describeForeground()}]`);};
   const button=name=>[...document.querySelectorAll("button")].find(el=>el.textContent.trim()===name);
+  // The form checks the checkout for conflicts before each launch, and holds the button until it has an answer.
+  const launch=async name=>{await wait(()=>button(name)&&!button(name).disabled);button(name).click();};
   const field=name=>document.querySelector(`[aria-label="${name}"]`)?.matches("select,input")
     ? document.querySelector(`[aria-label="${name}"]`)
     : [...document.querySelectorAll("label")].find(el=>el.textContent.trim().startsWith(name))?.querySelector("select,input");
@@ -236,7 +242,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       const dockShown=()=>{const el=dock();return !!el&&el.offsetParent!==null&&getComputedStyle(el).display!=="none";};
       const pane=()=>document.querySelector('[data-testid="task-agent-panel"]');
       const paneSessions=()=>[...pane().querySelectorAll('[data-testid="agent-session"]')];
-      button("Run in Claude Code").click();await wait(()=>button("Reconnect run"));
+      await launch("Run in Claude Code");await wait(()=>button("Reconnect run"));
       check("Launching keeps the reader on the task: no surface switch, no dock opened",
         read(interfaceStore).globalSurface==="tasks"&&!read(repoStore).terminalOpen&&!dockShown());
       check(`The agent starts unseen, at a usable terminal grid${report.launchGrid.rows>=10&&report.launchGrid.cols>=40?"":` (got ${JSON.stringify(report.launchGrid)})`}`,report.taskSpawns===1&&report.launchGrid.rows>=10&&report.launchGrid.cols>=40);
@@ -486,22 +492,24 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       button("Show conversation").click();await wait(()=>read(interfaceStore).globalSurface==="repository");
       check("Show conversation focuses the open conversation rather than starting a second",report.resumes.length===1);
       await openLaunchForm();set("Permission mode","edit");await pause(30);
-      button("Run in Claude Code").click();await wait(()=>report.taskSpawns===2);
+      await launch("Run in Claude Code");await wait(()=>report.taskSpawns===2);
       await openLaunchForm();
       check("A deliberate permission mode is remembered for the next launch",field("Permission mode").value==="edit");
       await finish();button("Refresh").click();await pause(100);
       await openLaunchForm();set("Permission mode","bypass");await pause(30);
+      // Past the conflict check, so what holds the button is the missing acknowledgment.
+      await wait(()=>!document.querySelector('[data-testid="handoff-preflight-checking"]'));
       check("Bypass requires acknowledgment on this attempt",button("Run in Claude Code").disabled);
       // The bypass acknowledgement, by its own words. `label.ack input` also
       // matches the worktree-provisioning checkbox added beside it, so the
       // harness ticked that one and Launch stayed disabled.
       const bypassAck=()=>[...document.querySelectorAll("label.ack")].find(label=>label.textContent.includes("I authorize bypass"))?.querySelector("input")??null;
       bypassAck().click();await pause(30);
-      button("Run in Claude Code").click();await wait(()=>report.taskSpawns===3);
+      await launch("Run in Claude Code");await wait(()=>report.taskSpawns===3);
       await openLaunchForm();
       check("Bypass never survives the attempt it was authorized for",field("Permission mode").value==="ask"&&!bypassAck());
       await finish();button("Refresh").click();await pause(100);
-      await openLaunchForm();losePreparation=true;button("Run in Claude Code").click();await wait(()=>button("Try preparing again"));
+      await openLaunchForm();losePreparation=true;await launch("Run in Claude Code");await wait(()=>button("Try preparing again"));
       const uncertain=preparations.at(-1);
       check("Lost preparation reply locks every launch field",
         [...group("Coding agent").querySelectorAll("button"),...group("Connection").querySelectorAll("button"),field("Permission mode"),field("Checkout path")].every(el=>el.matches(":disabled")));
@@ -516,13 +524,13 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       check("The Agent pane offers a model for this launch",!!launchModel());
       launchModel().value="opus";launchModel().dispatchEvent(new Event("change",{bubbles:true}));await pause(30);
       const spawnsBeforeModel=report.taskSpawns;
-      button("Run in Claude Code").click();await wait(()=>report.taskSpawns===spawnsBeforeModel+1);
+      await launch("Run in Claude Code");await wait(()=>report.taskSpawns===spawnsBeforeModel+1);
       check("The launch carries the chosen model as this attempt's model_choice",JSON.parse(preparations.at(-1)).model_choice?.model==="opus");
       await openLaunchForm();
       check("The chosen model is cleared once that launch is accepted",launchModel()?.value==="");
       await finish();button("Refresh").click();await pause(100);
       await openLaunchForm();seg("Connection","Managed").click();await pause(30);
-      button("Start managed Claude Code").click();await wait(()=>document.body.textContent.includes("Managed launch reply lost"));
+      await launch("Start managed Claude Code");await wait(()=>document.body.textContent.includes("Managed launch reply lost"));
       check("A lost managed launch response retains one provider session",report.managedSpawns===1);
       button("Start or recover managed run").click();await wait(()=>document.body.textContent.includes("Managed Claude Code started"));
       check("Managed retry reuses the original session",report.managedSpawns===1);

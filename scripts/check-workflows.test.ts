@@ -273,6 +273,8 @@ describe("check:workflows", () => {
     };
     const jobs = jobsOf(ci);
     expect(jobs.get("rust-test-linux-extras")).toContain("Descriptor inheritance under concurrent spawns");
+    // Everywhere else the sandbox test may pass by saying NOT CHECKED.
+    expect(jobs.get("rust-test-linux-extras")).toContain("WAYLODE_REQUIRE_BWRAP: '1'");
     expect(jobs.get("rust-test-macos-extras")).toContain("Descriptor inheritance under concurrent spawns");
     expect(jobs.get("rust-test-windows-extras")).not.toContain("Descriptor inheritance under concurrent spawns");
   });
@@ -462,6 +464,9 @@ describe("check:workflows", () => {
     expect(windows).toContain('cygpath -u "$EDGEWEBDRIVER"');
     expect(windows).toContain("LATEST_RELEASE_");
     expect(windows).toContain("LC_ALL=C tr -d");
+    // The runner's Git Bash has no unzip (exit 127), and GNU tar cannot read a zip: only System32's bsdtar can.
+    expect(windows).not.toMatch(/^\s*unzip\b/m);
+    expect(windows).toContain('"$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$zip_path")"');
     // Both preinstalled-match and freshly-downloaded msedgedriver branches pin TAURI_NATIVE_DRIVER_BIN.
     expect(windows.match(/echo "TAURI_NATIVE_DRIVER_BIN=\$matched_exe" >> "\$GITHUB_ENV"/g)).toHaveLength(2);
     expect(windows).toContain("Publish Windows E2E Summary");

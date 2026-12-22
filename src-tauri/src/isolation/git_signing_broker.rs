@@ -1260,7 +1260,6 @@ fn send_signing_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::git_in;
 
     #[test]
     fn validates_commit_and_tag_payloads_and_rejects_non_git_data() {
@@ -1406,6 +1405,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn git_commit_signed_via_host_broker_without_ssh_auth_sock() {
+        use crate::test_support::git_in;
+
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

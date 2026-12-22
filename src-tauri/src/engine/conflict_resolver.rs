@@ -2286,7 +2286,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let slow_script = dir.path().join("slow-devmap.sh");
-        std::fs::write(&slow_script, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 60\n").unwrap();
         let mut perms = std::fs::metadata(&slow_script).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&slow_script, perms).unwrap();
@@ -2309,7 +2309,7 @@ mod tests {
             "timed-out CLI fallback must fail closed with DevMapCliFailed, got {tree:?}"
         );
         assert!(
-            elapsed < Duration::from_secs(3),
+            elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(3)),
             "fallback must enforce strict timeout, elapsed={elapsed:?}"
         );
         assert_eq!(
@@ -2421,7 +2421,9 @@ serde = { version = \"1.0\", features = [\"derive\"] }
         let merged = String::from_utf8(res.verdict.resolved_bytes.unwrap()).unwrap();
 
         assert!(merged.contains("# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram"));
-        assert!(merged.contains("# SPDX-License-Identifier: MIT OR Apache-2.0"));
+        // In two parts, because the licence check reads the rest of such a line as a licence.
+        let license = concat!("# SPDX-License-", "Identifier: MIT OR Apache-2.0");
+        assert!(merged.contains(license));
         assert!(merged.contains("name = \"demo\" # package name comment"));
         assert!(merged.contains("notes = \"\"\"\nmulti-line\ndescription\n\"\"\""));
         assert!(merged.contains("# Feature flags stay multi-line."));
@@ -2759,7 +2761,7 @@ impl Service {
         // 2) Timeout exceeding fallback deadline.
         let dir = tempfile::tempdir().unwrap();
         let slow_script = dir.path().join("slow-devmap.sh");
-        std::fs::write(&slow_script, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 60\n").unwrap();
         let mut perms = std::fs::metadata(&slow_script).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&slow_script, perms).unwrap();

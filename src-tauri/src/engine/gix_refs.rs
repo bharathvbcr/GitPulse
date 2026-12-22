@@ -684,6 +684,15 @@ pub(crate) fn list_ref_decorations_payload(
     let Ok(platform) = gix_repo.references() else {
         return Ok(GixRead::Fallback("references"));
     };
+    #[cfg(test)]
+    {
+        use crate::engine::worktree::read_log;
+        read_log::record(
+            read_log::Kind::RefDecorations,
+            repo,
+            read_log::Route::InProcess,
+        );
+    }
 
     let mut refs: Vec<(String, gix::ObjectId)> = Vec::new();
     for pattern in patterns {
@@ -785,26 +794,7 @@ mod tests {
     use crate::engine::git_reader::GitReader;
     use crate::engine::process::spawn_labels_during;
     use crate::engine::remotes;
-    use crate::procguard::LockedSpawn;
-
-    fn git_in(dir: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output_locked()
-            .expect("git command");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    use crate::test_support::git_in;
 
     fn init_trusted_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");

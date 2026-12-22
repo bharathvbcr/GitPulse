@@ -1263,13 +1263,13 @@ impl HostClient {
         output: OutputSink,
     ) -> Option<TerminalSpawned> {
         let conn = self.conn().ok()?;
-        let (session, slot) = {
+        let (session, slot, was_viewed) = {
             let mut proxies = lock(&self.inner.proxies);
             let (id, proxy) = proxies
                 .iter_mut()
                 .find(|(_, p)| p.run_id.as_deref() == Some(run_id) && !p.starting)?;
-            proxy.viewed = true;
-            (id.clone(), proxy.output.clone())
+            let was_viewed = std::mem::replace(&mut proxy.viewed, true);
+            (id.clone(), proxy.output.clone(), was_viewed)
         };
         let previous = slot.current();
         slot.replace(output);
@@ -1289,14 +1289,25 @@ impl HostClient {
             .and_then(|value| {
                 serde_json::from_value::<Option<TerminalSpawned>>(value).map_err(|e| e.to_string())
             });
+        // Not taken over: the session is as it was, so another view can still
+        // attach it, and its reset screen is read again from the transcript.
+        let undo = || {
+            slot.replace(previous);
+            if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                proxy.viewed = was_viewed;
+            }
+            self.inner
+                .orchestration
+                .mark_needs_transcript_refresh(&session);
+        };
         match attached {
             Ok(Some(spawned)) if spawned.id == session => Some(spawned),
             Ok(other) => {
-                slot.replace(previous);
+                undo();
                 other
             }
             Err(error) => {
-                slot.replace(previous);
+                undo();
                 log::warn!(target: "terminal", "a task terminal could not be taken over: {error}");
                 None
             }
@@ -1562,11 +1573,12 @@ impl Inner {
             }
         };
         let (mut conn, hello) = self.open_with_hello(stream)?;
-        // On a same-protocol app upgrade, an idle host from an older build is
+        // On a same-protocol app upgrade, an idle host from another build (one
+        // that does not say it encrypts is older, whatever its version) is
         // retired and replaced immediately so patched daemon binaries take
         // effect without waiting for a reboot; one holding live sessions stays
         // up so no terminal is killed, and surfaces a non-fatal notice.
-        if hello.build != crate::updates::CURRENT_VERSION {
+        if hello.build != crate::updates::CURRENT_VERSION || !hello.encrypts_saved_output {
             if hello.sessions == 0 {
                 let stale_build = hello.build.clone();
                 let stale_pid = hello.pid;
@@ -1613,11 +1625,17 @@ impl Inner {
                 }
             } else {
                 self.note_trouble(format!(
-                    "The terminal host from Waylode {} (pid {}) is still running {} active session(s); this app is {}. It will refresh once those sessions end.",
+                    "The terminal host from {}Waylode {} (pid {}) is still running {} active session(s); this app is {}. It will refresh once those sessions end.{}",
+                    if hello.build == crate::updates::CURRENT_VERSION {
+                        "an earlier build of "
+                    } else {
+                        ""
+                    },
                     hello.build,
                     hello.pid,
                     hello.sessions,
-                    crate::updates::CURRENT_VERSION
+                    crate::updates::CURRENT_VERSION,
+                    saves_plain_text(&hello)
                 ));
             }
         }
@@ -2497,12 +2515,12 @@ impl Inner {
                     continue;
                 }
                 let path = entry.path();
-                let mut holds = |hello_build: &str, pid: u32, sessions: usize| {
+                let mut holds = |hello: &Hello, sessions: usize| {
                     // Asked first: what the message promises depends on whether
                     // the sessions could be listed (and so are in Sessions).
                     let status = super::legacy::inspect(dir, protocol);
                     let listed = matches!(status, super::legacy::LegacyStatus::Listed { .. });
-                    self.note_trouble(skew(current, protocol, hello_build, pid, sessions, listed));
+                    self.note_trouble(skew(current, protocol, hello, sessions, listed));
                     legacy.push(super::legacy::LegacyHostReport {
                         protocol,
                         socket: path.clone(),
@@ -2525,15 +2543,13 @@ impl Inner {
                             Ok(Retired { retired: true, .. }) => {
                                 log::info!(target: "terminal", "an idle terminal host of protocol {protocol} (build {}) was asked to exit", hello.build)
                             }
-                            Ok(Retired { sessions, .. }) => {
-                                holds(&hello.build, hello.pid, sessions)
-                            }
+                            Ok(Retired { sessions, .. }) => holds(&hello, sessions),
                             Err(error) => {
                                 log::warn!(target: "terminal", "an idle terminal host of protocol {protocol} did not retire: {error}")
                             }
                         }
                     }
-                    Ok(hello) => holds(&hello.build, hello.pid, hello.sessions),
+                    Ok(hello) => holds(&hello, hello.sessions),
                     // Nothing listening: a socket a dead host left. Not ours to
                     // delete; its own next start replaces it.
                     Err(error) => {
@@ -2585,14 +2601,7 @@ impl Inner {
                 } else {
                     let status = super::legacy::inspect(legacy_dir, protocol);
                     let listed = matches!(status, super::legacy::LegacyStatus::Listed { .. });
-                    self.note_trouble(skew(
-                        current,
-                        protocol,
-                        &hello.build,
-                        hello.pid,
-                        hello.sessions,
-                        listed,
-                    ));
+                    self.note_trouble(skew(current, protocol, &hello, hello.sessions, listed));
                     legacy.push(super::legacy::LegacyHostReport {
                         protocol,
                         socket: path,
@@ -2624,12 +2633,20 @@ impl HelloFailure {
     }
 }
 
-/// Waits, at most two seconds, until nothing accepts on `socket`: the host
-/// that held it has exited, so a new one can bind it.
+/// Waits, at most two seconds, until nothing accepts on `socket` and nobody
+/// holds this protocol's host lock beside it. A retiring host closes its socket
+/// first, then writes out its transcripts, and gives up the lock last; a host
+/// started before that finds the lock taken and exits.
 fn wait_for_socket_gone(socket: &std::path::Path) {
     let deadline = Instant::now() + Duration::from_secs(2);
+    let lock_file = super::lock_name(PROTOCOL);
+    let lock_free = || {
+        socket.parent().is_none_or(|dir| {
+            matches!(crate::daemon_lock::running_named(dir, &lock_file), Ok(None))
+        })
+    };
     while Instant::now() < deadline {
-        if UnixStream::connect(socket).is_err() {
+        if UnixStream::connect(socket).is_err() && lock_free() {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -2644,24 +2661,30 @@ pub(crate) fn try_retire_idle_socket(path: &std::path::Path) -> bool {
         .is_ok_and(|retired| retired.retired)
 }
 
-fn skew(
-    current: u32,
-    protocol: u32,
-    build: &str,
-    pid: u32,
-    sessions: usize,
-    listed: bool,
-) -> String {
+/// What to add of another build's host that keeps its sessions, unless it says
+/// that it saves their output encrypted. Its version does not tell: there are
+/// builds of 0.2.0-beta.2 from before it did.
+fn saves_plain_text(hello: &Hello) -> &'static str {
+    if hello.encrypts_saved_output {
+        ""
+    } else {
+        " Until then it may save what they print on this computer unencrypted, passwords and tokens included."
+    }
+}
+
+fn skew(current: u32, protocol: u32, hello: &Hello, sessions: usize, listed: bool) -> String {
+    let Hello { build, pid, .. } = hello;
     let head = format!(
         "A terminal host from another Waylode version (protocol {protocol}, build {build}, pid {pid}) is still running {sessions} session(s). This version speaks protocol {current}"
     );
+    let plain = saves_plain_text(hello);
     if listed {
         format!(
-            "{head}: they are listed under Sessions, where they can be stopped or their output read, but cannot be typed into or shown in a tab. They keep running until they end or you stop them."
+            "{head}: they are listed under Sessions, where they can be stopped or their output read, but cannot be typed into or shown in a tab. They keep running until they end or you stop them.{plain}"
         )
     } else {
         format!(
-            "{head} and could not list them, so they cannot be shown; they keep running until they end or that host is stopped."
+            "{head} and could not list them, so they cannot be shown; they keep running until they end or that host is stopped.{plain}"
         )
     }
 }

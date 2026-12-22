@@ -1336,7 +1336,13 @@ fn restore_turn_checkpoint_with_force_overwrites_dirty_mutations_and_deletions()
 
     // Mutate and delete uncommitted working tree state.
     std::fs::write(root.join("tracked.txt"), "dirty-edit\n").unwrap();
-    let err = restore_turn_checkpoint(root, root, &checkpoint_ref, false).unwrap_err();
+    let refused = restore_turn_checkpoint(root, root, &checkpoint_ref, false).unwrap_err();
+    // The kind is what the frontend asks a person about; it reads no text.
+    assert_eq!(
+        refused.origin(),
+        Some(crate::ipc_error::IpcErrorKind::RestoreWouldOverwrite)
+    );
+    let err = refused.into_message();
     assert!(
         err.contains("uncommitted") || err.contains("force"),
         "{err}"
@@ -1389,7 +1395,9 @@ fn restore_turn_checkpoint_refuses_bad_refs_decoys_and_parked_ops() {
         &overlong,
         &prefix_only,
     ] {
-        let err = restore_turn_checkpoint(root, root, bad_ref, true).unwrap_err();
+        let err = restore_turn_checkpoint(root, root, bad_ref, true)
+            .unwrap_err()
+            .into_message();
         assert!(!err.is_empty(), "expected refusal for {bad_ref:?}");
     }
 
@@ -1404,7 +1412,9 @@ fn restore_turn_checkpoint_refuses_bad_refs_decoys_and_parked_ops() {
         crate::test_support::git_merge_in(root, &["merge", "other"]),
         "expected merge conflict"
     );
-    let parked_err = restore_turn_checkpoint(root, root, &valid_ref, true).unwrap_err();
+    let parked_err = restore_turn_checkpoint(root, root, &valid_ref, true)
+        .unwrap_err()
+        .into_message();
     assert!(
         parked_err.contains("in progress") || parked_err.contains("merge"),
         "{parked_err}"
