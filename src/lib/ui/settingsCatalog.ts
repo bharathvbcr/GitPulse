@@ -826,6 +826,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     label: "Check now",
     keywords: "update manual check release version now",
   },
+  {
+    id: "licences",
+    section: "updates",
+    label: "Open-source licences",
+    keywords: "about notice notices credits third-party licence licenses license mit apache tern xterm tauri copyright",
+  },
 ];
 
 export const SECTION_RESET_FIELDS: Partial<

@@ -76,14 +76,23 @@ impl Terminal {
     /// Takes output up to the sequence that opens a synchronized update, if one does, and returns
     /// the bytes used. The rows are then the finished picture from before the update, and
     /// [`is_torn`](waylode_term_core::grid::TermGrid::is_torn) says so until more is fed.
+    ///
+    /// It also stops after a sequence once those so far asked for much work, a few milliseconds of it:
+    /// a few bytes can fill a screen, and other terminals wait. Then [`is_tired`](Self::is_tired).
     pub fn feed_to_update(&mut self, bytes: &[u8]) -> usize {
         if bytes.is_empty() {
             return 0;
         }
         self.screen.update_untouched = false;
+        self.screen.work = 0;
         let used = self.parser.feed(&mut self.screen, bytes);
         self.screen.revision += 1;
         used
+    }
+
+    /// Whether the last call of [`feed_to_update`](Self::feed_to_update) ended for the work it had done.
+    pub fn is_tired(&self) -> bool {
+        self.screen.is_tired()
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -320,8 +329,9 @@ impl Terminal {
         }
     }
 
-    /// Calls `each` with start, end and URI of every hyperlink in row `index`.
-    pub fn link_spans(&self, index: usize, mut each: impl FnMut(usize, usize, &str)) {
+    /// Calls `each` with start, end, number and URI of every hyperlink in row `index`. One number is
+    /// one URI, wherever it stands.
+    pub fn link_spans(&self, index: usize, mut each: impl FnMut(usize, usize, u32, &str)) {
         let Some(row) = self.screen.row(index) else {
             return;
         };
@@ -329,8 +339,9 @@ impl Terminal {
         let link = |cell: &Small| row.pen(cell.pen()).1;
         for cells in row.stored().chunk_by(|a, b| link(a) == link(b)) {
             let to = (from + cells.len()).min(self.screen.cols);
-            if let Some(uri) = self.screen.links.uri(link(&cells[0])).filter(|_| from < to) {
-                each(from, to, uri);
+            let id = link(&cells[0]);
+            if let Some(uri) = self.screen.links.uri(id).filter(|_| from < to) {
+                each(from, to, id, uri);
             }
             from += cells.len();
         }

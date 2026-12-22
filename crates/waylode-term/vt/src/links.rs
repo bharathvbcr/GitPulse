@@ -11,6 +11,8 @@ use std::collections::{HashMap, VecDeque};
 
 const MAX_LINKS: usize = 1 << 16;
 const MAX_BYTES: usize = 8 << 20;
+/// Most bytes of an address with its name. What asks for more is no address a person could open.
+const MAX_LINK: usize = 8 << 10;
 
 #[derive(Debug)]
 struct Link {
@@ -47,8 +49,15 @@ impl Links {
         Some((link.name.as_deref(), &link.uri))
     }
 
-    /// The id for a link the program opens. Without a name each one is new.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.links.is_empty()
+    }
+
+    /// The id for a link the program opens, 0 for one that is too long. Without a name each one is new.
     pub(crate) fn open(&mut self, name: Option<&str>, uri: &str) -> u32 {
+        if uri.len() + name.map_or(0, str::len) > MAX_LINK {
+            return 0;
+        }
         let key = name.map(|name| (name.to_owned(), uri.to_owned()));
         if let Some(&id) = key.as_ref().and_then(|key| self.named.get(key)) {
             return id;
@@ -95,11 +104,12 @@ mod tests {
         }
         assert_eq!((links.uri(first), links.uri(named)), (None, None));
         assert!(links.named.is_empty());
-        let big = "x".repeat(1 << 20);
-        for _ in 0..20 {
+        let big = "x".repeat(MAX_LINK);
+        for _ in 0..2 * MAX_BYTES / MAX_LINK {
             let id = links.open(None, &big);
-            assert_eq!(links.uri(id).map(str::len), Some(1 << 20));
+            assert_eq!(links.uri(id).map(str::len), Some(MAX_LINK));
         }
+        assert_eq!(links.open(Some("n"), &big), 0);
         assert!(links.bytes <= MAX_BYTES);
     }
 }

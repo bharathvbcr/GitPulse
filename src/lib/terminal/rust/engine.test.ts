@@ -1,8 +1,54 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { columnsOf } from "./engine";
+import { columnsOf, Engine, type EngineExports } from "./engine";
+
+/** The module the app ships. */
+async function shipped() {
+  const { instance } = await WebAssembly.instantiate(readFileSync(path.join(import.meta.dirname, "waylode_term.wasm")), {});
+  const engine = new Engine(instance.exports as unknown as EngineExports);
+  return { engine, x: engine.x, memory: () => engine.x.memory.buffer.byteLength };
+}
+const bytes = (text: string) => new TextEncoder().encode(text);
+
+describe("the shipped module", () => {
+  it("does not multiply a link by the cells it is on", async () => {
+    // 74 KB like this once gave a 138 MB answer and 2 GB of module memory, which every terminal shares.
+    for (const length of [1000, 8000, 60_000]) {
+      const { engine, x, memory } = await shipped();
+      const pane = x.pane_open(120, 40, 5000);
+      const holes = Array.from({ length: 40 * 60 }, (_, i) => `\x1b[${Math.floor(i / 60) + 1};${(i % 60) * 2 + 2}Hy`).join("");
+      const uri = `https://e.example/${"a".repeat(length)}`;
+      x.pane_feed(pane, engine.put(bytes(`\x1b]8;id=a;${uri}\x07${"x".repeat(4800)}\x1b]8;;\x07${holes}`)), 0);
+      const { rows, more } = engine.rows(pane, 0, 40, false, true);
+      expect(more).toBe(false);
+      expect(rows.flatMap((row) => row.links).filter((link) => link.uri === uri)).toHaveLength(length < 8192 - 18 ? 2400 : 0);
+      expect(x.out_len()).toBeLessThan(1 << 20);
+      expect(engine.rows(pane, 0, 40, false, false).rows.every((row) => row.links.length === 0)).toBe(true);
+      expect(engine.serialize(pane).length).toBeLessThan(10 << 20);
+      expect(memory()).toBeLessThan(48 << 20);
+    }
+  });
+
+  it("answers in parts when the rows asked for are too much for one", async () => {
+    const { engine, x, memory } = await shipped();
+    const pane = x.pane_open(500, 40, 9000);
+    for (let i = 0; i < 9000; i += 100) x.pane_feed(pane, engine.put(bytes(Array.from({ length: 100 }, (_, n) => `${i + n} ${"漢".repeat(240)}\r\n`).join(""))), 0);
+    const read: number[] = [];
+    let parts = 0;
+    for (let more = true; more; parts += 1) {
+      const answer = engine.rows(pane, read.length, 9000, false, false);
+      read.push(...answer.rows.map((row) => Number(row.text.split(" ")[0])));
+      more = answer.more;
+    }
+    expect(parts).toBeGreaterThan(1);
+    expect(read).toEqual(Array.from({ length: 9000 }, (_, i) => i));
+    expect(memory()).toBeLessThan(64 << 20);
+  });
+});
 
 describe("columnsOf", () => {
   it("is null for a row of single cells", () => {

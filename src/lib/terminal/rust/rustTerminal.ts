@@ -85,6 +85,8 @@ const modsOf = (e: MouseEvent | KeyboardEvent) =>
 
 const EMPTY: PaneState = { cols: 0, rows: 0, baseY: 0, viewportY: 0, cursorX: 0, cursorY: 0, alternate: false, bracketedPaste: false, applicationCursor: false, mouse: 0, lines: 0, evicted: 0, offset: 0 };
 
+export type PasteEnd = "taken" | "refused" | "lost";
+
 interface Anchor { row: number; dead: boolean }
 
 let nextId = 1;
@@ -112,6 +114,10 @@ export class RustTerminal {
 
   private readonly writes = new Map<number, () => void>();
   private token = 0;
+  private seq = 0;
+  /** What the person sent and the worker has not dealt with: characters or keys, or a paste. */
+  private readonly sending = new Map<number, { typed: number; paste: ((end: PasteEnd) => void) | null }>();
+  private readonly sent = new Set<() => void>();
   private request = 0;
   private readonly answers = new Map<number, (message: FromWorker | null) => void>();
   private readonly cache = { normal: new Map<number, RowText>(), alternate: new Map<number, RowText>() };
@@ -171,6 +177,25 @@ export class RustTerminal {
     this.screen.append(this.canvas, this.chips, this.preedit, this.textarea);
     this.element.append(this.screen);
     this.measure();
+  }
+
+  /** Input that is not known to have reached the program. */
+  get unsentInput(): { typed: number; pastes: number } {
+    const all = [...this.sending.values()];
+    return { typed: all.reduce((sum, one) => sum + one.typed, 0), pastes: all.filter((one) => one.paste).length };
+  }
+
+  /** Resolves once everything the person sent so far, or meanwhile, is on its way to the program; at the latest after `ms`. */
+  async inputSent(ms: number): Promise<void> {
+    if (this.sending.size === 0) return;
+    let done = () => {};
+    const timer = await new Promise<ReturnType<typeof setTimeout>>((resolve) => {
+      const timer = setTimeout(() => resolve(timer), ms);
+      done = () => resolve(timer);
+      this.sent.add(done);
+    });
+    clearTimeout(timer);
+    this.sent.delete(done);
   }
 
   /** Whether it was ever given output. */
@@ -247,18 +272,20 @@ export class RustTerminal {
   }))(this);
 
   /**
-   * Rows `from..to`, by the numbers `buffer` uses. Resolves once `getLine`
+   * Rows `from..to`, with the links programs marked if `links` says so, by the numbers `buffer` uses. Resolves once `getLine`
    * answers for them. The engine says where the rows end: the length mirrored
    * here is up to a frame old, and would leave out what was just printed.
    */
-  async load(from = 0, to = Number.MAX_SAFE_INTEGER, which: "active" | "normal" = "active"): Promise<void> {
-    for (let at = Math.max(0, from); at < to; at += ROWS_PER_REQUEST) {
+  async load(from = 0, to = Number.MAX_SAFE_INTEGER, which: "active" | "normal" = "active", links = false): Promise<void> {
+    for (let at = Math.max(0, from); at < to;) {
+      const start = at;
       const until = Math.min(to, at + ROWS_PER_REQUEST);
-      const answer = await this.ask((request) => ({ t: "rows", id: this.id, from: at, to: until, normal: which === "normal", request }));
+      const answer = await this.ask((request) => ({ t: "rows", id: this.id, from: start, to: until, normal: which === "normal", links, request }));
       if (answer?.t !== "rows") return;
       this.freshen();
       for (const row of answer.rows) this.cache[this.shown(which)].set(row.line, row);
-      if (answer.rows.length < until - at) return;
+      at += answer.rows.length;
+      if (at < until && !answer.more) return;
     }
   }
 
@@ -304,7 +331,7 @@ export class RustTerminal {
     this.stops.push(attachTextInput({
       textarea: this.textarea, preedit: this.preedit, mac: this.settings.mac,
       text: (text) => this.input(text, true),
-      key: (e) => this.post({ t: "key", id: this.id, key: e.key, code: e.code, mods: modsOf(e) }),
+      key: (e) => this.post({ t: "key", id: this.id, key: e.key, code: e.code, mods: modsOf(e), seq: this.number(1) }),
       allow: (event) => this.keyHandler(event),
       page: (direction) => this.scrollLines(direction * (this.rows - 1)),
       selectAll: () => this.selectAll(),
@@ -325,8 +352,16 @@ export class RustTerminal {
   }
 
   writeln(text: string) { this.write(`${text}\r\n`); }
-  input(text: string, typed = true) { if (text) this.post({ t: "input", id: this.id, text, typed }); }
-  paste(text: string) { this.post({ t: "paste", id: this.id, text }); }
+  input(text: string, typed = true) { if (text) this.post({ t: "input", id: this.id, text, typed, seq: typed ? this.number([...text].length) : 0 }); }
+  /**
+   * Pastes for a program that takes pastes in brackets, or not, as `bracketed` says. By the time
+   * it is this paste's turn the program may have changed that. Then nothing is sent and the end is
+   * `refused`: what the person was asked, or not asked, was about the other way.
+   */
+  paste(text: string, bracketed = this.state.bracketedPaste): Promise<PasteEnd> {
+    if (this.failed) return Promise.resolve("lost");
+    return new Promise((resolve) => this.post({ t: "paste", id: this.id, text, bracketed, seq: this.number(0, resolve) }));
+  }
   focus() { this.textarea.focus({ preventScroll: true }); }
   clear() { this.post({ t: "clear", id: this.id }); }
   reset() { this.post({ t: "reset", id: this.id }); }
@@ -422,12 +457,20 @@ export class RustTerminal {
     });
   }
 
+  private number(typed: number, paste: ((end: PasteEnd) => void) | null = null): number {
+    this.sending.set(++this.seq, { typed, paste });
+    return this.seq;
+  }
+
   /** Nothing more is coming: every write's credit is released and every question answered with nothing. */
   private settleAll() {
     for (const parsed of this.writes.values()) parsed();
     this.writes.clear();
     for (const answer of this.answers.values()) answer(null);
     this.answers.clear();
+    // What is in `sending` stays there: it is what was lost.
+    for (const { paste } of this.sending.values()) paste?.("lost");
+    for (const done of this.sent) done();
   }
 
   private receive(message: FromWorker) {
@@ -436,6 +479,15 @@ export class RustTerminal {
         for (const token of message.tokens) { const parsed = this.writes.get(token); this.writes.delete(token); parsed?.(); }
         break;
       case "state": this.mirror(message.state); break;
+      case "took": {
+        const done = this.sending.get(message.seq);
+        this.sending.delete(message.seq);
+        // The answer to a refused paste depends on it, and the next picture may be a while.
+        this.state = { ...this.state, bracketedPaste: message.bracketed };
+        done?.paste?.(message.refused ? "refused" : "taken");
+        if (this.sending.size === 0) for (const settle of this.sent) settle();
+        break;
+      }
       case "data": (message.binary ? this.events.binary : this.events.data).emit(message.text); break;
       case "title": this.events.title.emit(message.title); break;
       case "osc":
@@ -621,7 +673,7 @@ export class RustTerminal {
         this.hoverNext = null;
         const seq = this.hoverSeq;
         // A wrapped line's neighbours decide where a link starts and ends.
-        await this.load(line - LINK_CONTEXT_ROWS, line + LINK_CONTEXT_ROWS + 1);
+        await this.load(line - LINK_CONTEXT_ROWS, line + LINK_CONTEXT_ROWS + 1, "active", true);
         if (seq !== this.hoverSeq || this.hoverNext) continue;
         const take = (link: ILink | undefined) => {
           if (link && this.hover && sameLink(link, this.hover)) return;

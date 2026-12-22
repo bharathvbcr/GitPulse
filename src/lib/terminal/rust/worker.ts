@@ -4,7 +4,8 @@
 /**
  * The thread every Rust terminal lives on. It parses output as it arrives,
  * acknowledges it at once, and draws at most once per display frame, so a busy
- * page delays neither the program nor the picture.
+ * page delays neither the program nor the picture. Output that asks for much
+ * work is taken in steps, and what else has arrived has its turn between them.
  *
  * The frames are the page's: it sends a beat for each one asked for. A worker
  * has `requestAnimationFrame` too, but WebKit runs that on a timer of its own,
@@ -60,10 +61,13 @@ class Pane {
   private losses: number[] = [];
   private sent = "";
   drawnAt = -Infinity;
+  /** The write whose output is not all taken yet, and what has to wait for it. */
+  taking: number | null = null;
+  readonly waiting: ToWorker[] = [];
   /** The find the next `found` event answers. */
   finding = 0;
 
-  constructor(readonly id: number, private readonly engine: Engine, readonly at: number, private readonly canvas: OffscreenCanvas, font: FontSpec) {
+  constructor(readonly id: number, readonly engine: Engine, readonly at: number, private readonly canvas: OffscreenCanvas, font: FontSpec) {
     canvas.addEventListener("webglcontextlost", (event) => { event.preventDefault(); this.lost(); });
     canvas.addEventListener("webglcontextrestored", () => this.attach());
     this.setFont(font);
@@ -138,7 +142,8 @@ class Pane {
     clearTimeout(this.wake);
     this.drawnAt = now;
     const { x } = this.engine;
-    if (this.shown && this.gl && x.pane_frame(this.at, now)) {
+    const seen = this.shown && this.gl !== null;
+    if (this.gl && seen && x.pane_frame(this.at, now)) {
       const { epoch, crowded, glyphs } = this.engine.requests(this.at, this.metrics);
       if (epoch !== this.epoch) { this.epoch = epoch; this.gl.setMetrics(this.metrics, this.baseline); }
       for (const { slot, flags, bytes } of glyphs) {
@@ -151,8 +156,9 @@ class Pane {
       // One screen needs more glyphs than the atlas has room for: draw it again with a larger one.
       if (crowded && this.metrics.atlasPx < MAX_ATLAS_PX) { this.setFont(this.font, this.metrics.atlasPx * 2); schedule(this); }
     }
+    const next = seen ? x.pane_wake(this.at, now) : x.pane_idle(this.at, now);
     this.report(true);
-    const next = x.pane_wake(this.at, now);
+    if (x.pane_busy(this.at)) goOn(this);
     if (next === 0) schedule(this);
     else if (next > 0) this.wake = setTimeout(() => schedule(this), next);
   }
@@ -212,10 +218,52 @@ function guard(id: number | null, run: () => void) {
   }
 }
 
+/** Panes with work left, in turns, and the way back here after what has arrived meanwhile. */
+const working = new Set<Pane>();
+const turns = new MessageChannel();
+let turnAsked = false;
+turns.port1.onmessage = () => {
+  turnAsked = false;
+  const [pane] = working;
+  if (!pane) return;
+  working.delete(pane);
+  guard(pane.id, () => step(pane));
+  askTurn();
+};
+
+function goOn(pane: Pane) {
+  working.add(pane);
+  askTurn();
+}
+
+function askTurn() {
+  if (turnAsked || working.size === 0) return;
+  turnAsked = true;
+  turns.port2.postMessage(null);
+}
+
+/** One step of a pane's work, or the messages that waited for the last one. */
+function step(pane: Pane) {
+  if (panes.get(pane.id) !== pane) return;
+  const { x } = pane.engine;
+  if (x.pane_busy(pane.at)) { x.pane_go_on(pane.at); pane.report(false); schedule(pane); }
+  if (settled(pane)) while (pane.waiting.length && settled(pane)) handle(pane.engine, pane.waiting.shift()!, true);
+}
+
+/** Whether all output so far is taken. If so its write is acknowledged, else the rest has its turn. */
+function settled(pane: Pane): boolean {
+  if (pane.engine.x.pane_busy(pane.at)) { goOn(pane); return false; }
+  if (pane.taking !== null) { send({ t: "ack", id: pane.id, tokens: [pane.taking] }); pane.taking = null; }
+  return true;
+}
+
+/** Done at once, also ahead of output that is still being taken: the person's own hand, and what is only about the picture. */
+const AT_ONCE: ReadonlySet<ToWorker["t"]> = new Set(["key", "input", "paste", "wheel", "scroll", "pointer", "focus", "box", "shown", "underline", "close"]);
+
 /** The page hands these over just before its frame is painted: waiting for a beat would show them a frame late. */
 const BY_HAND: ReadonlySet<ToWorker["t"]> = new Set(["wheel", "pointer", "scroll"]);
 
-function handle(engine: Engine, message: ToWorker) {
+function handle(engine: Engine, message: ToWorker, itsTurn = false) {
   if (message.t === "beat") { beat(); return; }
   if (message.t === "ping") { send({ t: "pong", id: null }); return; }
   const { x } = engine;
@@ -232,11 +280,19 @@ function handle(engine: Engine, message: ToWorker) {
   const pane = panes.get(message.id);
   if (!pane) return;
   const { at, id } = pane;
+  if (!itsTurn && !AT_ONCE.has(message.t) && (pane.waiting.length > 0 || x.pane_busy(at))) { pane.waiting.push(message); return; }
+  const took = (seq: number, refused = false) => {
+    if (seq) send({ t: "took", id, seq, refused, bracketed: engine.state(at).bracketedPaste });
+  };
   switch (message.t) {
     case "write":
       x.pane_feed(at, engine.put(message.bytes), now);
-      send({ t: "ack", id, tokens: [message.token] });
-      break;
+      pane.taking = message.token;
+      // What the output says goes out ahead of the word that it was read.
+      pane.report(false);
+      settled(pane);
+      schedule(pane);
+      return;
     case "close": panes.delete(id); due.delete(pane); pane.close(); return;
     case "resize": x.pane_resize(at, message.cols, message.rows); break;
     case "box": pane.setBox(message.width, message.height); return;
@@ -252,10 +308,17 @@ function handle(engine: Engine, message: ToWorker) {
       both.set(key);
       both.set(code, key.length);
       x.pane_key(at, engine.put(both), key.length, message.mods, now);
+      pane.report(false);
+      took(message.seq);
       break;
     }
-    case "input": x.pane_input(at, engine.put(encoder.encode(message.text)), Number(message.typed), now); break;
-    case "paste": x.pane_paste(at, engine.put(encoder.encode(message.text)), now); break;
+    case "input": x.pane_input(at, engine.put(encoder.encode(message.text)), Number(message.typed), now); pane.report(false); took(message.seq); break;
+    case "paste": {
+      const pasted = x.pane_paste(at, engine.put(encoder.encode(message.text)), Number(message.bracketed), now);
+      pane.report(false);
+      took(message.seq, !pasted);
+      break;
+    }
     case "wheel": x.pane_wheel(at, message.dy, message.by, Number(message.notched), message.x, message.y, message.mods, now); break;
     case "scroll": x.pane_scroll(at, SCROLL[message.to], message.value, now); break;
     case "pointer": x.pane_pointer(at, POINTER[message.kind], message.button, message.x, message.y, message.mods, message.clicks, now); break;
@@ -265,9 +328,16 @@ function handle(engine: Engine, message: ToWorker) {
       x.pane_find(at, engine.put(encoder.encode(message.query)), Number(message.caseSensitive) | Number(message.backwards) << 1 | Number(message.incremental) << 2, now);
       break;
     case "underline": x.pane_underline(at, message.line, message.from, message.endLine, message.to); break;
-    case "rows": pane.report(true); send({ t: "rows", id, request: message.request, rows: engine.rows(at, message.from, message.to, message.normal) }); return;
-    case "serialize": { const bytes = engine.serialize(at); send({ t: "serialized", id, request: message.request, bytes }, [bytes.buffer]); return; }
-    case "clear": x.pane_clear(at); break;
+    case "rows": pane.report(true); send({ t: "rows", id, request: message.request, ...engine.rows(at, message.from, message.to, message.normal, message.links) }); return;
+    case "serialize": case "clear": {
+      // Both want all output taken, also what is held back.
+      x.pane_settle(at);
+      if (!settled(pane)) { pane.waiting.unshift(message); return; }
+      if (message.t === "clear") { x.pane_clear(at); break; }
+      const bytes = engine.serialize(at);
+      send({ t: "serialized", id, request: message.request, bytes }, [bytes.buffer]);
+      return;
+    }
     case "reset": x.pane_reset(at); break;
   }
   // Bytes for the program and the page's events go out now; the mirrored state with the frame.

@@ -159,7 +159,7 @@ fn examine(term: &Terminal) {
         cells.clear();
         assert!(term.row_text(index, false, &mut text, &mut cells).is_some());
         assert!(cells.is_empty() || cells.len() == text.chars().count());
-        term.link_spans(index, |from, to, _| assert!(from < to && to <= cols));
+        term.link_spans(index, |from, to, _, _| assert!(from < to && to <= cols));
         term.matches_on(line, |from, to, _| assert!(from < to && to <= cols));
         if let Some((from, to)) = term.selected_cols(line) {
             assert!(from < to && to <= cols);
@@ -443,4 +443,123 @@ fn a_payload_over_the_limit_is_dropped_whole() {
     assert_eq!(events(7700, 70_000), []);
     assert_eq!(events(52, 1_399_000), [1_399_000]);
     assert_eq!(events(52, 1_500_000), []);
+}
+
+/// One address in every other cell of a screen, which costs the program that address once.
+fn one_link_in_every_other_cell(cols: usize, rows: usize, len: usize) -> Vec<u8> {
+    let mut out = format!("\x1b]8;id=a;https://e.example/{}\x07", "a".repeat(len)).into_bytes();
+    out.resize(out.len() + cols * rows, b'x');
+    out.extend(b"\x1b]8;;\x07");
+    for row in 1..=rows {
+        for col in (2..=cols).step_by(2) {
+            out.extend(format!("\x1b[{row};{col}Hy").bytes());
+        }
+    }
+    out
+}
+
+#[test]
+fn a_long_link_is_not_multiplied_by_the_cells_it_is_on() {
+    let _turn = TURN.lock();
+    for len in [1000, 8000, 60_000] {
+        let mut term = Terminal::new(120, 40, 5000);
+        term.feed(&one_link_in_every_other_cell(120, 40, len));
+        let mut size = 0;
+        let used = peak(|| size = term.serialize().len());
+        println!(
+            "an address of {len} bytes in 2400 places: {size} bytes, {} KiB held",
+            used >> 10
+        );
+        assert!(size < 10 << 20, "{size}");
+        assert!(used < 40 << 20, "{used}");
+    }
+}
+
+#[test]
+fn a_link_longer_than_any_address_is_plain_text() {
+    let uri = |len: usize| {
+        let mut term = Terminal::new(80, 24, 0);
+        term.feed(format!("\x1b]8;;{}\x07ok\x1b]8;;\x07", "a".repeat(len)).as_bytes());
+        let mut sizes = Vec::new();
+        term.link_spans(0, |from, to, _, uri| sizes.push((from, to, uri.len())));
+        sizes
+    };
+    assert_eq!(uri(8000), [(0, 2, 8000)]);
+    assert_eq!(uri(9000), []);
+}
+
+#[test]
+fn a_screen_kept_as_output_is_bounded_and_keeps_the_newest() {
+    let _turn = TURN.lock();
+    let mut term = Terminal::new(400, 50, 20_000);
+    let mut color = 0_u32;
+    for row in 0..12_000 {
+        let mut out = format!("row {row} ").into_bytes();
+        for _ in 0..380 {
+            color = color.wrapping_mul(0x9e37_79b1).wrapping_add(0x1234_5677);
+            let [r, g, b, _] = color.to_le_bytes();
+            out.extend(format!("\x1b[38;2;{r};{g};{b}mx").bytes());
+        }
+        out.extend(b"\x1b[m\r\n");
+        term.feed(&out);
+    }
+    let mut kept = Vec::new();
+    let used = peak(|| kept = term.serialize());
+    println!(
+        "12,000 rows of colours: {} KiB, {} KiB held",
+        kept.len() >> 10,
+        used >> 10
+    );
+    assert!(kept.len() <= 32 << 20 && used <= 70 << 20);
+    let mut again = Terminal::new(400, 50, 20_000);
+    again.feed(&kept);
+    let row = |term: &Terminal, back: usize| {
+        let mut text = String::new();
+        let index = term.history_rows() + 49 - back;
+        term.row_text(index, false, &mut text, &mut Vec::new());
+        text
+    };
+    assert!(again.history_rows() > 1000);
+    for back in 0..again.history_rows() {
+        assert_eq!(row(&again, back), row(&term, back), "{back} rows up");
+    }
+}
+
+#[test]
+fn output_that_asks_for_much_work_is_taken_in_steps() {
+    let marked = format!("e{}\x1b[99999b", "\u{301}".repeat(48));
+    for unit in [
+        "x\x1b[99999b",
+        "\u{6f22}\x1b[99999b",
+        &marked,
+        "\x1b#8",
+        "\x1bc",
+        "\x1b[41m\x1b[2J",
+        "\x1b[41m\x1b[99T",
+    ] {
+        let bytes = unit.repeat(1 << 12);
+        let (mut whole, mut steps) = (Terminal::new(300, 100, 100), Terminal::new(300, 100, 100));
+        let (mut at, mut most, mut count) = (0, 0, 0);
+        while at < bytes.len() {
+            let used = steps.feed_to_update(&bytes.as_bytes()[at..]);
+            (at, most, count) = (at + used, most.max(used), count + 1);
+        }
+        assert!(
+            most <= 160 * unit.len(),
+            "{unit:?}: {most} bytes in one step of {count}"
+        );
+        whole.feed(bytes.as_bytes());
+        assert!(whole.serialize() == steps.serialize(), "{unit:?}");
+    }
+    // Ordinary output is not cut.
+    let mut term = Terminal::new(300, 100, 100);
+    let text = "\x1b[2J\x1b[H\x1b[1mhello\x1b[m \u{6f22}\r\n".repeat(20);
+    assert_eq!(term.feed_to_update(text.as_bytes()), text.len());
+}
+
+#[test]
+fn repeating_a_character_counts_its_marks() {
+    let mut term = Terminal::new(20, 5, 1000);
+    term.feed(format!("e{}\x1b[99999b", "\u{301}".repeat(40)).as_bytes());
+    assert!(term.history_rows() < 5, "{}", term.history_rows());
 }

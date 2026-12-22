@@ -243,7 +243,7 @@ fn text_from_the_page_goes_out_in_the_order_it_came() {
     pane.feed(b"\x1b[?2004h", 0.0);
     pane.take_notices();
     pane.input("a", true, 1.0);
-    pane.paste("b\nc", 2.0);
+    assert!(pane.paste("b\nc", true, 2.0));
     pane.input("d", true, 3.0);
     assert_eq!(sent(&mut pane), b"a\x1b[200~b\rc\x1b[201~d");
 }
@@ -360,7 +360,7 @@ fn an_update_that_stays_open_is_shown_as_it_stands() {
             .unwrap()
             .contains("after")
     );
-    assert_eq!(pane.wake(0.0), Some(0.0));
+    assert_eq!(pane.wake(0.0), Some(150.0), "no frames for nothing");
     pane.draw(100.0);
     assert!(
         !String::from_utf8(pane.term.serialize())
@@ -456,4 +456,66 @@ fn a_pointer_that_stays_in_its_cell_is_told_once() {
             .count(),
         2
     );
+}
+
+#[test]
+fn an_update_that_stays_open_ends_in_a_pane_nobody_sees() {
+    let mut pane = pane();
+    pane.feed(b"\x1b[?2026h\r\nafter\x1b[6n\x07\x1b]0;name\x07", 0.0);
+    assert_eq!(pane.idle(1.0), Some(150.0));
+    assert!(pane.take_notices().is_empty());
+    assert_eq!(pane.idle(151.0), None);
+    let told = pane.take_notices();
+    assert!(
+        told.contains(&Notice::Data(b"\x1b[2;6R".to_vec())),
+        "{told:?}"
+    );
+    assert!(told.contains(&Notice::Bell) && told.contains(&Notice::Title("name".to_owned())));
+}
+
+#[test]
+fn a_paste_for_the_wrong_mode_is_refused_whole() {
+    let mut pane = pane();
+    pane.feed(b"\x1b[?2004h", 0.0);
+    assert!(!pane.paste("one\ntwo", false, 1.0));
+    assert_eq!(sent(&mut pane), b"");
+    assert!(pane.paste("one\ntwo", true, 1.0));
+    assert_eq!(sent(&mut pane), b"\x1b[200~one\rtwo\x1b[201~");
+    pane.feed(b"\x1b[?2004l", 2.0);
+    assert!(!pane.paste("one\ntwo", true, 3.0));
+    assert_eq!(sent(&mut pane), b"");
+}
+
+#[test]
+fn long_work_is_done_in_steps_and_ends_the_same() {
+    let hostile = "\u{6f22}\x1b[99999b\x1b[6n".repeat(3000);
+    let wrapped = format!("\x1b[?2026h{hostile}\x1b[?2026l\x1b[?2026h{hostile}");
+    let mut plain = waylode_term_vt::Terminal::new(20, ROWS, 1000);
+    plain.feed(wrapped.as_bytes());
+    let mut pane = pane();
+    let (mut steps, mut answers) = (0, 0);
+    let mut work = |pane: &mut Pane| {
+        while pane.is_busy() {
+            pane.go_on();
+            steps += 1;
+            // Between two steps the person's key is sent at once.
+            pane.input("\x03", true, 0.0);
+            let out = sent(pane);
+            assert_eq!(out.last(), Some(&3));
+            answers += out.iter().filter(|byte| **byte == b'R').count();
+        }
+    };
+    for part in wrapped.as_bytes().chunks(60_000) {
+        pane.feed(part, 0.0);
+        work(&mut pane);
+    }
+    pane.settle();
+    work(&mut pane);
+    pane.idle(0.0);
+    assert!(steps > 100, "{steps}");
+    assert_eq!(
+        answers + sent(&mut pane).iter().filter(|byte| **byte == b'R').count(),
+        6000
+    );
+    assert_eq!(pane.term.serialize(), plain.serialize());
 }

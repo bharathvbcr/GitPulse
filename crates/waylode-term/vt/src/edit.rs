@@ -365,6 +365,7 @@ impl Screen {
 
     /// DECALN.
     pub(crate) fn alignment_test(&mut self) {
+        self.work += self.cols * self.rows;
         self.set_cursor(0, 0);
         let mut pen = self.pen;
         pen.set_underline(pen.underline().min(1));

@@ -3,7 +3,7 @@
 
 import { get } from "svelte/store";
 import { describe, expect, it } from "vitest";
-import { countTerminal, describeTerminalEngines, noteEngineFallback, terminalEngineStatus, withTerminalEngineSection } from "./engineStatus";
+import { countTerminal, describeTerminalEngines, engineSwitchNote, noteEngineFallback, terminalEngineStatus, withTerminalEngineSection } from "./engineStatus";
 
 describe("terminal engine status", () => {
   it("counts each open terminal once, and says why Rust was given up", () => {
@@ -21,6 +21,12 @@ describe("terminal engine status", () => {
     second();
     third();
     expect(get(terminalEngineStatus)).toMatchObject({ rust: 0, xterm: 0 });
+  });
+
+  it("tells the person what a switch may have lost, and nothing when it lost nothing", () => {
+    expect(engineSwitchNote({ crashed: false, typed: 0, pastes: 0 })).toBeNull();
+    expect(engineSwitchNote({ crashed: false, typed: 1, pastes: 0 })).toBe("1 keystroke may not have reached the program, and wasn't sent again.");
+    expect(engineSwitchNote({ crashed: true, typed: 3, pastes: 1 })).toMatch(/engine stopped.*3 keystrokes and 1 paste may not have reached the program, and weren't sent again\.$/);
   });
 
   it("is in the diagnostics report, with secrets in a reason taken out", () => {

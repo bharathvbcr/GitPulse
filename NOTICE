@@ -69,10 +69,18 @@ and builds on the following open-source projects:
    Copyright (c) 2026 Stencil Labs, Inc. Licensed under MIT; the licence text and
    the list of files derived from it are in `crates/waylode-term/vt/PROVENANCE.md`.
 
-9. xterm.js (box, block and Powerline shapes in `crates/waylode-term/glyphs`)
+9. xterm.js (the standard terminal engine, used as published; and, in the Rust one,
+   the escape sequence parser's states, the rules for printing, editing, colours,
+   character sets, resizing, keys, mouse reports and search in
+   `crates/waylode-term/vt`, and the box, block and Powerline shapes in
+   `crates/waylode-term/glyphs`)
    https://github.com/xtermjs/xterm.js
-   Copyright (c) 2021 The xterm.js authors. Licensed under MIT; see the
-   header of `crates/waylode-term/glyphs/src/lib.rs`.
+   Copyright (c) 2017-2019, The xterm.js authors
+   Copyright (c) 2014-2016, SourceLair Private Company
+   Copyright (c) 2012-2013, Christopher Jeffrey
+   Copyright (c) 2021 The xterm.js authors (`@xterm/addon-webgl`)
+   Licensed under MIT; the licence text and the list of files written from it are
+   in `crates/waylode-term/vt/PROVENANCE.md`.
 
 The "Waylode" and "GitPulse" names and logos are trademarks of Bharath Chandra
 Vaddaram and are not licensed under the MIT or Apache-2.0 licenses. See

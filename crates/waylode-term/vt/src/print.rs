@@ -19,6 +19,8 @@ const SOFT_HYPHEN: u32 = 0xad;
 /// Most repetitions one REP prints, unless the screen has more cells: a few bytes must not keep the
 /// terminal busy.
 const MAX_REPEAT: usize = 1024;
+/// Printing a character on its own costs as much as this many ASCII ones in a run.
+const SLOW_PRINT: usize = 24;
 
 impl Screen {
     fn charset(&self) -> Charset {
@@ -263,11 +265,15 @@ impl Screen {
             return;
         }
         let marks: Vec<u32> = line.marks(cell).chars().map(u32::from).collect();
-        let count = count.min(MAX_REPEAT.max(self.cols * self.rows));
+        // A mark is as much work as a character.
+        let each = 1 + marks.len();
+        let count = count.min((MAX_REPEAT.max(self.cols * self.rows) / each).max(1));
         if marks.is_empty() && cell.code() < 0x80 {
+            self.work += count;
             self.print_ascii(&vec![cell.code() as u8; count]);
             return;
         }
+        self.work += count * each * SLOW_PRINT;
         self.cut_wide_before();
         self.join = last;
         for _ in 0..count {

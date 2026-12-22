@@ -8,6 +8,8 @@
 //! OSC 4 and 10 to 12, character sets, anchors, and a wrap still to come after a row whose last cell was
 //! erased since. Blanks with a link, or more
 //! than a background colour, come back as printed spaces.
+//!
+//! The result is bounded: the oldest rows, and before them the links of the oldest rows, are left out.
 
 use std::io::Write;
 
@@ -18,12 +20,19 @@ use crate::cell::{Cell, Line, Style, attrs};
 use crate::screen::{Buffer, MouseEncoding, RowRef, Screen};
 use crate::width::width;
 
+/// Most bytes of the result.
+const MAX_BYTES: usize = 32 << 20;
+/// Most bytes of it that are addresses: output has to name one again wherever it goes on.
+const MAX_LINK_BYTES: usize = 8 << 20;
+
 /// Output that knows the pen and link it left behind.
 #[derive(Default)]
 struct Writer {
     out: Vec<u8>,
     pen: Style,
     link: u32,
+    /// The rows being written go without their links.
+    unlinked: bool,
 }
 
 impl Writer {
@@ -100,21 +109,73 @@ fn left_by_wide(last: Cell, next: Cell) -> bool {
 
 impl Screen {
     pub(crate) fn serialize(&self) -> Vec<u8> {
+        let history = self.history.len();
+        let mut first = 0;
+        loop {
+            if let Some(out) = self.serialize_from(first) {
+                return out;
+            }
+            // Half of the rows left, until it fits; at last the screen alone, whatever it takes.
+            first = history - (history - first) / 2;
+        }
+    }
+
+    /// Leaves out the rows before `first`. `None`: too many are left.
+    fn serialize_from(&self, first: usize) -> Option<Vec<u8>> {
         let mut writer = Writer::default();
         let normal = if self.alt { &self.other } else { &self.buf };
-        self.write_rows(&mut writer, false);
+        let mut room = MAX_LINK_BYTES;
+        let alt_links = if self.alt {
+            self.links_from(true, 0, &mut room)
+        } else {
+            0
+        };
+        let links = self.links_from(false, first, &mut room);
+        let limited = first < self.history.len();
+        if !self.write_rows(&mut writer, false, first, links) && limited {
+            return None;
+        }
         if self.alt {
             self.write_cursor(&mut writer, normal, false);
             writer.style(Style::DEFAULT);
             self.write_link(&mut writer, 0);
             writer.out.extend(b"\x1b[?1049h\x1b[H");
-            self.write_rows(&mut writer, true);
+            self.write_rows(&mut writer, true, 0, alt_links);
         }
         self.write_modes(&mut writer);
-        writer.out
+        Some(writer.out)
+    }
+
+    /// The first row from `first` on whose links, with those of all rows below, fit in `room`.
+    fn links_from(&self, alt: bool, first: usize, room: &mut usize) -> usize {
+        if self.links.is_empty() {
+            return first;
+        }
+        let total = if alt { 0 } else { self.history.len() } + self.rows;
+        for index in (first..total).rev() {
+            let Some(row) = self.row_of(index, alt) else {
+                continue;
+            };
+            let mut last = 0;
+            for cell in row.stored() {
+                let link = row.pen(cell.pen()).1;
+                if link == std::mem::replace(&mut last, link) {
+                    continue;
+                }
+                let (name, uri) = self.links.get(link).unwrap_or_default();
+                let bytes = uri.len() + name.map_or(0, str::len) + 16;
+                let Some(left) = room.checked_sub(bytes) else {
+                    *room = 0;
+                    return index + 1;
+                };
+                *room = left;
+            }
+        }
+        first
     }
 
     fn write_link(&self, writer: &mut Writer, link: u32) {
+        let link = if writer.unlinked { 0 } else { link };
         if writer.link == link {
             return;
         }
@@ -126,7 +187,8 @@ impl Screen {
         }
     }
 
-    fn write_rows(&self, writer: &mut Writer, alt: bool) {
+    /// Writes the rows from `first` on, those before `links` without theirs. False: they are too many.
+    fn write_rows(&self, writer: &mut Writer, alt: bool, first: usize, links: usize) -> bool {
         let rows = Rows { screen: self, alt };
         let buffer = if alt == self.alt {
             &self.buf
@@ -146,11 +208,20 @@ impl Screen {
         let total = used
             .max(screen + buffer.y + 1)
             .max(if screen > 0 { total } else { 0 });
-        let mut row = rows.get(0);
+        let mut row = rows.get(first);
         // The row was reached by printing its first character.
         let mut printed_into = false;
-        for index in 0..total {
-            let Some(line) = row else { return };
+        for index in first..total {
+            let Some(line) = row else { break };
+            if writer.out.len() > MAX_BYTES {
+                return false;
+            }
+            writer.unlinked = index < links;
+            // Doubling would hold three times the limit while it copies.
+            let len = writer.out.len();
+            if writer.out.capacity() - len < 1 << 16 {
+                writer.out.reserve_exact(len.clamp(1 << 16, 4 << 20));
+            }
             let next = rows.get(index + 1).filter(|_| index + 1 < total);
             let goes_on = next.as_ref().is_some_and(|next| next.wrapped);
             let below = next.as_ref().map_or(Cell::BLANK, |next| next.cell(0));
@@ -174,6 +245,8 @@ impl Screen {
             }
             row = next;
         }
+        writer.unlinked = false;
+        true
     }
 
     /// Writes a row up to column `to` from the cursor's place, which is column `from`.

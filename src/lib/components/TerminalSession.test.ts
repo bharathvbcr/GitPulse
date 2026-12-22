@@ -422,7 +422,7 @@ describe("TerminalSession prompt box", () => {
   });
 
   it("sends through the session's own input path, then Return", () => {
-    expect(source).toContain("return insertChecked(body, { focus: false });");
+    expect(source).toContain("return insertChecked(body, { focus: false, pasted: (end) => { pasted = end; } });");
     expect(source).toContain('term.input("\\r", true);');
   });
 

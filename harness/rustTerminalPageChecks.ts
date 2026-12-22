@@ -73,12 +73,12 @@ export async function pageChecks(host: HTMLElement, check: (name: string, assert
     const loading = term.load(0, 2);
     receive({ t: "rows", id: term.id, request: of("rows")[0].request, rows: [
       { line: 0, wrapped: false, text: "one  ", columns: null, widths: null, links: [] }, { line: 1, wrapped: true, text: "two", columns: null, widths: null, links: [] },
-    ] });
+    ], more: false });
     await loading;
     check("loaded rows read as xterm's do: printed spaces are text, cells never written are not", () => term.buffer.active.getLine(0)?.translateToString(true) === "one  "
       && term.buffer.active.getLine(1)?.isWrapped && term.buffer.active.getLine(0)?.translateToString().length === 80);
     const main = term.load(0, 1, "normal");
-    receive({ t: "rows", id: term.id, request: of("rows")[1].request, rows: [{ line: 0, wrapped: false, text: "main", columns: null, widths: null, links: [] }] });
+    receive({ t: "rows", id: term.id, request: of("rows")[1].request, rows: [{ line: 0, wrapped: false, text: "main", columns: null, widths: null, links: [] }], more: false });
     await main;
     check("a row loaded from the main screen is the active screen's row too", () => term.buffer.active.getLine(0)?.translateToString(true) === "main");
     state({ baseY: 0, alternate: true, lines: 1 });

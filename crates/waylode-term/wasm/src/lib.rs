@@ -11,11 +11,15 @@
 pub mod pane;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use pane::{Notice, Options, Pane, Pointer, ScrollTo};
 use waylode_term_core::frame::CursorDraw;
 use waylode_term_core::grid::TermGrid;
 use waylode_term_vt::Mods;
+
+/// Bytes after which an answer takes no further row.
+const MAX_ANSWER: usize = 4 << 20;
 
 /// Words of [`pane_table`], in `engine.ts`' order.
 const TABLE_WORDS: usize = 20;
@@ -52,6 +56,12 @@ unsafe fn on<T>(pane: *mut Pane, len: usize, call: impl FnOnce(&mut Pane, &[u8])
 fn text(bytes: &[u8]) -> &str {
     // The page encodes with TextEncoder, which only writes UTF-8.
     std::str::from_utf8(bytes).unwrap_or_default()
+}
+
+/// Empties a buffer. One huge answer must not hold its size for good.
+fn empty(out: &mut Vec<u8>) {
+    out.clear();
+    out.shrink_to(1 << 20);
 }
 
 /// Room for `len` bytes the next call reads.
@@ -119,7 +129,8 @@ exports! {
 
     fn pane_input(pane, bytes: len, typed: u32, now: f64) { pane.input(text(bytes), typed != 0, now) }
 
-    fn pane_paste(pane, bytes: len, now: f64) { pane.paste(text(bytes), now) }
+    /// `bracketed`: how the page thinks the program takes it. 0 when that is wrong, and nothing was pasted.
+    fn pane_paste(pane, bytes: len, bracketed: u32, now: f64) -> u32 { u32::from(pane.paste(text(bytes), bracketed != 0, now)) }
 
     /// `flags`: 1 case-sensitive, 2 backwards, 4 incremental.
     fn pane_find(pane, bytes: len, flags: u32, now: f64) {
@@ -180,6 +191,14 @@ exports! { plain
 
     fn pane_underline(pane, row: i32, from: i32, end_row: i32, to: i32) { pane.underline(row, from, end_row, to) }
 
+    /// Whether output that was fed waits for `pane_go_on`.
+    fn pane_busy(pane) -> u32 { u32::from(pane.is_busy()) }
+
+    fn pane_go_on(pane) { pane.go_on() }
+
+    /// Lets go of an update that is held back; `pane_busy` afterwards says whether all of it is taken.
+    fn pane_settle(pane) { pane.settle() }
+
     fn pane_clear(pane) { pane.clear() }
 
     fn pane_reset(pane) { pane.reset() }
@@ -191,6 +210,9 @@ exports! { plain
 
     /// Milliseconds until the pane wants a frame though nothing arrives: 0 the next, -1 never.
     fn pane_wake(pane, now: f64) -> f64 { pane.wake(now).unwrap_or(-1.0) }
+
+    /// Time passes for a pane that is not drawn. Returns as `pane_wake`.
+    fn pane_idle(pane, now: f64) -> f64 { pane.idle(now).unwrap_or(-1.0) }
 
     fn pane_glyph_is_colour(pane, slot: u32) {
         if let Some(frame) = pane.frame_mut() {
@@ -294,7 +316,7 @@ pub unsafe extern "C" fn pane_events(pane: *mut Pane) -> usize {
     // SAFETY: this function's own contract.
     let notices = unsafe { &mut *pane }.take_notices();
     with(|io| {
-        io.out.clear();
+        empty(&mut io.out);
         for notice in &notices {
             let row;
             let (kind, a, b, range, bytes): (i32, i32, i32, Option<[i32; 4]>, &[u8]) = match notice
@@ -339,36 +361,52 @@ pub unsafe extern "C" fn pane_events(pane: *mut Pane) -> usize {
     notices.len()
 }
 
-/// Rows `from..to` by index: `[index, wrapped, text_len, cells, links]`, the text, one width per
-/// character (none when each is one cell), then `[from, to, len]` and the address of each link
-/// the program marked (OSC 8). Text, widths and addresses are padded to a word.
+/// Rows `from..to` by index, or as many of them as an answer may hold: `[rows, addresses, more]`, then
+/// for each row `[index, wrapped, text_len, cells, links]`, the text, one width per character (none when
+/// each is one cell), and `[from, to, address]` for each link the program marked (OSC 8). Last the
+/// addresses, `[len]` and the text of each, counted from 0. Text and widths are padded to a word.
+/// `flags`: 1 the normal buffer, 2 with links.
 ///
 /// # Safety
 /// `pane` came from [`pane_open`] and is not closed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pane_rows(pane: *mut Pane, from: usize, to: usize, normal: u32) {
+pub unsafe extern "C" fn pane_rows(pane: *mut Pane, from: usize, to: usize, flags: u32) {
     // SAFETY: this function's own contract.
     let term = &unsafe { &*pane }.term;
+    let (normal, linked) = (flags & 1 != 0, flags & 2 != 0);
     let (mut line, mut cells, mut links) = (String::new(), Vec::new(), Vec::new());
+    let (mut rows, mut more) = (0, 0);
+    let (mut numbers, mut addresses) = (HashMap::new(), Vec::new());
     with(|io| {
-        io.out.clear();
+        empty(&mut io.out);
+        io.out.resize(12, 0);
         for index in from..to {
+            if io.out.len() + addresses.len() > MAX_ANSWER {
+                more = 1;
+                break;
+            }
             line.clear();
             cells.clear();
             links.clear();
-            let Some(wrapped) = term.row_text(index, normal != 0, &mut line, &mut cells) else {
+            let Some(wrapped) = term.row_text(index, normal, &mut line, &mut cells) else {
                 break;
             };
             let mut count = 0;
-            if normal == 0 || !term.alt_screen() {
-                term.link_spans(index, |start, end, uri| {
+            if linked && (!normal || !term.alt_screen()) {
+                term.link_spans(index, |start, end, link, uri| {
                     count += 1;
-                    for value in [start, end, uri.len()] {
+                    let next = numbers.len();
+                    let number = *numbers.entry(link).or_insert_with(|| {
+                        word(&mut addresses, uri.len() as i32);
+                        padded(&mut addresses, uri.as_bytes());
+                        next
+                    });
+                    for value in [start, end, number] {
                         word(&mut links, value as i32);
                     }
-                    padded(&mut links, uri.as_bytes());
                 });
             }
+            rows += 1;
             for value in [
                 index as i32,
                 i32::from(wrapped),
@@ -382,6 +420,10 @@ pub unsafe extern "C" fn pane_rows(pane: *mut Pane, from: usize, to: usize, norm
             padded(&mut io.out, &cells);
             io.out.extend_from_slice(&links);
         }
+        for (at, value) in [rows, numbers.len() as u32, more].into_iter().enumerate() {
+            io.out[at * 4..][..4].copy_from_slice(&value.to_le_bytes());
+        }
+        io.out.extend_from_slice(&addresses);
     });
 }
 

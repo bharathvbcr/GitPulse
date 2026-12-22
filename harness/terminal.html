@@ -2065,6 +2065,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const refused = await terminalLaunchRequests.requestReference(repo, "File: a.ts, lines 1-2\n```\nx\ny\n```", repo).then(() => null, (error) => error.message);
             await wait(100);
             check("a block of lines is refused, with the reason, by a shell that is not in bracketed-paste mode, and nothing is typed", () => /bracketed-paste/.test(refused ?? "") && written.join("") === "");
+            if (rustEngine) {
+              // Brackets go on and off again between the page's last picture and the paste: it must ask after all.
+              await output(lastWriteId, "\u001b[?2004h");
+              await wait(100);
+              written = [];
+              void output(lastWriteId, "\u001b[?2004l");
+              paste("make\nmake install\n");
+              await wait(300);
+              const lateAsk = get(promptState);
+              check("a paste planned for brackets that are gone by its turn asks first and sends nothing", () => lateAsk?.options.title === "Paste 2 lines?" && written.join("") === "", () => JSON.stringify({ asked: lateAsk?.options.title, written }));
+              completePrompt(false);
+              await wait(100);
+            }
             // The same block once the shell has asked for bracketed paste: one paste, never typed line by line.
             const block = "File: a.ts, lines 1-2\n```\nx\ny\n```";
             await output(lastWriteId, "\u001b[?2004h");
@@ -5267,7 +5280,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const { results, check, stopped } = createChecks();
         try {
           const REPO = "/fixture/Loss", ids = ["loss-1", "loss-2", "loss-ended"];
-          ids.forEach((id) => { sessions.set(id, REPO); detachedIds.add(id); rings.set(id, `${id} before the view\r\n`); });
+          ids.forEach((id) => { sessions.set(id, REPO); detachedIds.add(id); rings.set(id, `${id} before the view\r\n\x1b]52;c;${btoa("copied long ago")}\x07`); });
           localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip: {
             activeId: "t1", order: ids.map((_, i) => `t${i + 1}`), leaves: Object.fromEntries(ids.map((id, i) => [`t${i + 1}`, { launcher: "shell", slotIndex: i, backendSessionId: id }])),
           } }));
@@ -5311,6 +5324,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           if (loss === "crash") terminalWorkers[0].dispatchEvent(new ErrorEvent("error", { message: "the module crashed" }));
           else terminalWorkers[0].postMessage("lose");
           for (const id of ids.slice(0, 2)) printTo(id, `${id} into the silence\r\n`);
+          const type = (key) => pane().querySelector("textarea.xterm-helper-textarea").dispatchEvent(new KeyboardEvent("keydown", { key, code: key, bubbles: true, cancelable: true }));
+          if (loss === "hang") {
+            // The worker stops at the next frame; what is typed after that never gets to the program.
+            await wait(500);
+            for (const key of ["ArrowUp", "ArrowUp", "Enter"]) type(key);
+          }
           if (loss === "hang") {
             const silent = () => visible("[data-terminal-engine-silent]")[0];
             const lostAt = performance.now();
@@ -5323,6 +5342,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await until(() => times("loss-1 into the silence"), 5000);
           check("a worker that stops answering is given up, and the terminal goes on in xterm", () => went, () => JSON.stringify(get(terminalEngineStatus)));
           check("it shows all the host kept, each line once, also what was printed into the silence", () => ["before the view", "on rust", "into the silence"].every((part) => times(`loss-1 ${part}`) === 1), text);
+          const note = visible("[data-terminal-warning]")[0]?.textContent ?? "";
+          if (!neverRuns) check("the terminal says that its engine stopped, and what of the typing may be lost", () => /engine stopped/.test(note) && /3 keystrokes may not have reached/.test(note) === (loss === "hang"), () => note);
+          check("clipboard writes from before the view are not done again", () => visible('[data-testid="terminal-osc52-ask"]').length === 0);
           printTo("loss-1", "loss-1 after\r\n");
           const follows = await until(() => times("loss-1 after") === 1, 3000);
           check("and what is printed next", () => follows, text);

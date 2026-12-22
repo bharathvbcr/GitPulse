@@ -138,6 +138,10 @@ pub struct Pane {
     /// Output from the opening of a synchronized update whose end has not arrived. Kept out of
     /// `term`, so that the picture before it can still be drawn.
     held: Vec<u8>,
+    /// Output fed but not taken yet, because taking it is long work, and how much of it is.
+    rest: (Vec<u8>, usize),
+    /// `rest` ends an update that was held for too long: nothing in it is held again.
+    rest_overdue: bool,
 }
 
 /// Most output held back; an update larger than this is taken as it comes.
@@ -170,6 +174,8 @@ impl Pane {
             thumb: Thumb::default(),
             out: Vec::new(),
             held: Vec::new(),
+            rest: Default::default(),
+            rest_overdue: false,
         }
     }
 
@@ -267,32 +273,77 @@ impl Pane {
     /// A program that redraws all the time opens the next update as it ends the last, and its
     /// output is cut anywhere. Taken as it comes, the grid would be part-way through an update at
     /// every frame, and nothing would ever be drawn.
+    /// Takes output. When that is long work it stops part way, and [`is_busy`](Self::is_busy) until
+    /// [`go_on`](Self::go_on) has done the rest.
     pub fn feed(&mut self, bytes: &[u8], now: f64) {
         self.active_at = now;
+        if self.is_busy() {
+            self.rest.0.extend_from_slice(bytes);
+            return;
+        }
         if self.held.is_empty() {
-            self.take(bytes, 0);
+            let used = self.take(bytes, 0, true);
+            if used < bytes.len() {
+                self.rest = (bytes[used..].to_vec(), 0);
+            }
         } else {
             // The end of the update may be cut in two as well.
             let seen = self.held.len().saturating_sub(UPDATE_END.len() - 1);
             let mut held = std::mem::take(&mut self.held);
             held.extend_from_slice(bytes);
-            self.take(&held, seen);
+            let used = self.take(&held, seen, true);
+            if used < held.len() {
+                self.rest = (held, used);
+            }
+        }
+        self.rest_overdue = false;
+        self.collect();
+    }
+
+    /// Whether output that was fed still waits for [`go_on`](Self::go_on).
+    pub fn is_busy(&self) -> bool {
+        !self.rest.0.is_empty()
+    }
+
+    /// Takes the next part of what [`feed`](Self::feed) left.
+    pub fn go_on(&mut self) {
+        let (rest, at) = std::mem::take(&mut self.rest);
+        let used = at + self.take(&rest[at..], 0, !self.rest_overdue);
+        if used < rest.len() {
+            self.rest = (rest, used);
         }
         self.collect();
     }
 
-    /// Feeds `bytes`, except for the start of an update that does not end in them. The first
-    /// `seen` are known not to hold the end of the update that is open now.
-    fn take(&mut self, mut bytes: &[u8], mut seen: usize) {
-        while !bytes.is_empty() {
-            let opened = self.term.open_update().is_some() && !self.term.is_torn();
-            if opened && bytes.len() <= HELD_MAX && !contains(&bytes[seen..], UPDATE_END) {
-                self.held.extend_from_slice(bytes);
-                return;
+    /// Feeds `bytes`, except for the start of an update that does not end in them, which is held if
+    /// `hold` says so. The first `seen` are known not to hold the end of the update that is open now.
+    /// Returns how many are dealt with: not all when the work is long.
+    fn take(&mut self, bytes: &[u8], mut seen: usize, hold: bool) -> usize {
+        let mut at = 0;
+        while at < bytes.len() {
+            let left = &bytes[at..];
+            let opened = hold && self.term.open_update().is_some() && !self.term.is_torn();
+            if opened && left.len() <= HELD_MAX && !contains(&left[seen..], UPDATE_END) {
+                self.held.extend_from_slice(left);
+                break;
             }
             seen = 0;
-            bytes = &bytes[self.term.feed_to_update(bytes)..];
+            at += self.term.feed_to_update(left);
+            if self.term.is_tired() {
+                return at;
+            }
         }
+        bytes.len()
+    }
+
+    /// Lets go of what is held back, as it stands. Then [`is_busy`](Self::is_busy) may say so.
+    pub fn settle(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        self.rest = (std::mem::take(&mut self.held), 0);
+        self.rest_overdue = true;
+        self.go_on();
     }
 
     /// The screen and history as output that brings them back.
@@ -303,8 +354,10 @@ impl Pane {
 
     /// Takes what is held back as it stands.
     fn release(&mut self) {
-        let held = std::mem::take(&mut self.held);
-        self.term.feed(&held);
+        self.settle();
+        while self.is_busy() {
+            self.go_on();
+        }
     }
 
     pub fn clear(&mut self) {
@@ -315,6 +368,7 @@ impl Pane {
 
     pub fn reset(&mut self) {
         self.held.clear();
+        self.rest = Default::default();
         self.term.reset();
         self.link = None;
         self.collect();
@@ -396,11 +450,17 @@ impl Pane {
         self.send();
     }
 
-    pub fn paste(&mut self, text: &str, now: f64) {
+    /// Pastes for a page that thinks the program takes pastes in brackets, or not: what it asked the
+    /// person depends on that. `false`: it is the other way round by now, and nothing was sent.
+    pub fn paste(&mut self, text: &str, bracketed: bool, now: f64) -> bool {
+        if self.term.modes().bracketed_paste != bracketed {
+            return false;
+        }
         self.typed(now);
         self.out.clear();
         self.term.paste(text, &mut self.out);
         self.send();
+        true
     }
 
     // ---- Scrolling -------------------------------------------------------------
@@ -735,6 +795,20 @@ impl Pane {
         (1.0 - (now - self.scrolled_at - THUMB_HOLD_MS) / THUMB_FADE_MS).clamp(0.0, 1.0)
     }
 
+    /// Moves the view to `now`, and ends an update that has been open for too long.
+    fn tick(&mut self, now: f64) {
+        self.view.tick(&mut self.term, now);
+        if self.term.open_update().is_none() {
+            self.settle();
+        }
+    }
+
+    /// Time passes for a pane nobody sees. Milliseconds until it has to again.
+    pub fn idle(&mut self, now: f64) -> Option<f64> {
+        self.tick(now);
+        self.view.next_tick(&self.term, now)
+    }
+
     /// Moves time to `now` and brings the frame up to date. `true`: there is something to draw.
     pub fn draw(&mut self, now: f64) -> bool {
         let elapsed = (now - self.ticked_at).clamp(0.0, 100.0);
@@ -744,12 +818,7 @@ impl Pane {
             self.gesturing = false;
             self.view.end_scroll(&self.term);
         }
-        self.view.tick(&mut self.term, now);
-        if !self.held.is_empty() && self.term.open_update().is_none() {
-            // The update has been open for too long.
-            self.release();
-            self.collect();
-        }
+        self.tick(now);
         let look = CursorLook {
             focused: self.focused,
             visible: self.blink(now).0,
@@ -820,15 +889,16 @@ impl Pane {
 
     /// Milliseconds until time alone changes the picture: 0 is the next frame, `None` never.
     pub fn wake(&self, now: f64) -> Option<f64> {
-        if self.view.needs_tick(&self.term) || self.drags_past_edge() {
+        if self.drags_past_edge() {
             return Some(0.0);
         }
+        let tick = self.view.next_tick(&self.term, now);
         let since = now - self.scrolled_at;
         let fading = (self.view.scrollbar(&self.term).is_some()
             && since < THUMB_HOLD_MS + THUMB_FADE_MS)
             .then(|| (THUMB_HOLD_MS - since).max(0.0));
         let resting = self.gesturing.then(|| (SCROLL_REST_MS - since).max(0.0));
-        [self.blink(now).1, fading, resting]
+        [tick, self.blink(now).1, fading, resting]
             .into_iter()
             .flatten()
             .reduce(f64::min)

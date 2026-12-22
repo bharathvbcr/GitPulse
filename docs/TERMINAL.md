@@ -470,10 +470,26 @@ nothing back, and the terminal says that earlier output is gone: one that has
 ended, which the host has forgotten, and one on a runner
 (`attach_remote_ptyd_session`), which the local host does not hold. The remote one
 is not detached: it stays connected and what it prints next is shown. The program
-is not told, and nothing is typed at it. A trap in the
+is not told, and nothing is typed at it. A note in the terminal says that the engine
+stopped, and how many keystrokes and pastes may not have reached the program:
+every one is numbered and answered, and none is sent a second time. Clipboard writes
+(OSC 52) in the replayed output are not done again. A trap in the
 WebAssembly module gives up every Rust terminal of the window, because the
 module's stack is not unwound by one. Windows that are open stay on xterm.js until
 they are reloaded.
+
+**What one terminal may cost the others.** They share the worker and the module's
+memory. Output that asks for much work, such as a character repeated over the whole
+screen, is taken in steps of a few milliseconds, and keys, pastes and the other
+terminals have their turn in between; what depends on all output (reading rows,
+finding, resizing) waits. A link address with its name may have 8 KiB; text with a
+longer one is printed without the link. Rows are read in answers of about 4 MiB, each
+address once. A screen handed over has at most 32 MiB, 8 MiB of it links; the oldest
+rows, and before them the oldest links, are left out.
+
+**A paste is planned for what the page knows** about the program's bracketed-paste
+mode, and the worker may have read on since. The paste carries what was assumed; if
+that is no longer so, nothing is sent, and it is planned, and asked about, again.
 
 **The module is committed** (`src/lib/terminal/rust/waylode_term.wasm`), so
 building the app needs no WebAssembly toolchain. `bun run build:term-wasm` builds
@@ -487,6 +503,17 @@ compile it. That was checked in WKWebView on macOS, not yet in WebKitGTK or
 WebView2. `scripts/terminal-worker-csp-contract.test.ts` fails if the vendored
 framework starts to send the policy with scripts; if a web view refuses anyway,
 the refusal is the fallback reason.
+
+### Known differences from xterm.js
+
+- Alt+click does not move the shell's cursor to the pointer.
+- On Linux, a middle click does not paste the primary selection.
+- The number of matches in Find is counted when you search or step, and does not
+  follow output that arrives afterwards.
+- A tab whose session has ended keeps its own history; the picture that is saved for
+  an ended tab under xterm.js is not used.
+- The screen-reader tree is xterm.js's: turning it on moves terminals to that engine.
+- Links longer than 8 KiB are plain text.
 
 ### Comparing the engines
 

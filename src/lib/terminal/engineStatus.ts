@@ -40,6 +40,21 @@ export function describeTerminalEngines({ rust, xterm, fallback }: TerminalEngin
   return parts.length ? parts.join(" ") : null;
 }
 
+/**
+ * What to tell the person about a terminal that went on in xterm: that its engine stopped if `crashed`
+ * (then its older output is gone), and what of their input may be lost. Null: nothing was.
+ */
+export function engineSwitchNote(switched: { crashed: boolean; typed: number; pastes: number }): string | null {
+  const { crashed, typed, pastes } = switched;
+  const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+  const lost = [typed ? plural(typed, "keystroke") : "", pastes ? plural(pastes, "paste") : ""].filter(Boolean).join(" and ");
+  const parts = [
+    crashed ? "The terminal engine stopped, so this terminal goes on in the standard one. Your program kept running. Older output may be gone." : "",
+    lost ? `${lost} may not have reached the program, and ${typed + pastes === 1 ? "wasn't" : "weren't"} sent again.` : "",
+  ];
+  return parts.filter(Boolean).join(" ") || null;
+}
+
 /** Adds the status to a diagnostics report: counts and a reason, never what a terminal shows. */
 export function withTerminalEngineSection(report: string, status: TerminalEngineStatus): string {
   return `${report}\n\nTerminal engine\n  ${redactDiagnosticText(describeTerminalEngines(status) ?? "No terminal is open.")}`;

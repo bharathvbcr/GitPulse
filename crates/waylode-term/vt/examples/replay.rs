@@ -54,7 +54,9 @@ fn row(term: &Terminal, line: i32, buf: &mut RowBuf, out: &mut String) {
     let wrapped = term.row_text(index, false, &mut text, &mut cells) == Some(true);
     out.push(if wrapped { '+' } else { ' ' });
     let mut links = vec![String::new(); term.columns()];
-    term.link_spans(index, |from, to, uri| links[from..to].fill(uri.to_owned()));
+    term.link_spans(index, |from, to, _, uri| {
+        links[from..to].fill(uri.to_owned())
+    });
     term.read_row(line, buf);
     let mut last = String::new();
     for (cell, link) in buf.cells.iter().zip(&links) {

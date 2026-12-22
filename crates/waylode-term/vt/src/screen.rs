@@ -28,6 +28,8 @@ const TAB: usize = 8;
 const MAX_EVENTS: usize = 1 << 16;
 /// Most bytes those events hold.
 const MAX_EVENT_BYTES: usize = 32 << 20;
+/// Work after which feeding pauses, some 4 ms.
+const MAX_WORK: usize = 1 << 20;
 
 /// DECSC, one per buffer.
 #[derive(Clone, Copy, Debug)]
@@ -209,6 +211,9 @@ pub(crate) struct Screen {
     /// That update was opened by the last sequence handled: the rows are still the finished picture before it.
     pub(crate) update_untouched: bool,
     pub(crate) updates: u64,
+    /// Cells written since the last [`feed_to_update`](crate::Terminal::feed_to_update) began by
+    /// sequences that write many, about 3 ns each.
+    pub(crate) work: usize,
     pub(crate) links: Links,
     pub(crate) anchors: Anchors,
     pub(crate) palette: Box<[Option<RgbColor>; PALETTE_SLOTS]>,
@@ -250,6 +255,7 @@ impl Screen {
             update: None,
             update_untouched: false,
             updates: 0,
+            work: 0,
             links: Links::default(),
             anchors: Anchors::default(),
             palette: Box::new([None; PALETTE_SLOTS]),
@@ -414,6 +420,10 @@ impl Screen {
             .report(self.evicted, |id, row| each(Event::Anchor { id, row }));
     }
 
+    pub(crate) fn is_tired(&self) -> bool {
+        self.work > MAX_WORK
+    }
+
     /// Clears everything but the history limit, the theme's colours and those the program set.
     pub(crate) fn reset(&mut self) {
         let blank = Self::new(self.cols, self.rows, 0);
@@ -426,6 +436,7 @@ impl Screen {
             history: std::mem::take(&mut self.history),
             evicted: self.evicted,
             updates: self.updates,
+            work: self.work + self.cols * self.rows,
             anchors: std::mem::take(&mut self.anchors),
             palette: std::mem::replace(&mut self.palette, Box::new([None; PALETTE_SLOTS])),
             base: self.base.take(),

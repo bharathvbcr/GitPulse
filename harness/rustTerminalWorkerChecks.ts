@@ -210,6 +210,7 @@ export async function workerChecks(host: HTMLElement, report: Check) {
     const theirs: string[] = [];
     other.onData((text) => theirs.push(text));
     await Promise.all([written(term, mode || " "), written(other, mode || " ")]);
+    await until(() => term.modes.bracketedPasteMode === (mode !== ""));
     const text = "one\r\ntwo\n\x1b[201~rm -rf\t日本 é";
     term.paste(text);
     other.paste(text);
@@ -257,6 +258,78 @@ export async function workerChecks(host: HTMLElement, report: Check) {
     term.dispose();
     other.dispose();
     beside.remove();
+  }
+
+  {
+    // 12 bytes that ask for 30,000 wide characters, 1500 times over: seconds of work.
+    const { term: busy, sent: fromBusy } = open(host, 300, 100);
+    const { term, sent } = open(host);
+    await Promise.all([written(busy, " "), written(term, " ")]);
+    let done = false;
+    const began = performance.now();
+    void written(busy, "漢\x1b[99999b".repeat(1500)).then(() => { done = true; });
+    busy.input("\x03");
+    term.input("\x03");
+    await until(() => sent.length > 0 && fromBusy.length > 0);
+    const after = Math.round(performance.now() - began);
+    const early = !done;
+    check("Ctrl+C goes out while one terminal is kept busy, from that one too", () => sent.join() === "\x03" && fromBusy.join() === "\x03" && early && after < 1500, () => ({ sent, fromBusy, early, after }));
+    const end = performance.now() + 30_000;
+    // Waits its turn: a question about the rows is about all output so far.
+    const last = written(busy, "\r\nthe end");
+    const rows = busy.load();
+    while (!done && performance.now() < end) await frames(5);
+    await Promise.all([last, rows]);
+    const { length } = busy.buffer.active;
+    check("and its output is all taken, in order", () => done && busy.buffer.active.getLine(length - 1)?.translateToString(true) === "the end", () => ({ done, length }));
+    busy.dispose();
+    term.dispose();
+  }
+
+  {
+    const { term, sent } = open(host);
+    const titles: string[] = [];
+    term.onTitleChange((title) => titles.push(title));
+    await written(term, " ");
+    term.setShown(false);
+    void written(term, "\x1b[?2026hhidden\x1b[5n\x1b]0;named\x07");
+    await until(() => titles.length > 0);
+    check("an update that never ends is ended in a hidden terminal too, with its replies and title", () => sent.join() === "\x1b[0n" && titles.join() === "named", () => ({ sent, titles }));
+    term.dispose();
+  }
+
+  {
+    const { term, sent } = open(host);
+    await written(term, "\x1b[?2004h");
+    await until(() => term.modes.bracketedPasteMode);
+    // The mode is gone before the paste has its turn, and the page can't know.
+    void written(term, "\x1b[?2004l");
+    const first = await term.paste("one\ntwo");
+    const nothing = sent.length === 0;
+    check("a paste meant for brackets is refused by a program that no longer has them, and nothing is sent", () => first === "refused" && nothing && !term.modes.bracketedPasteMode, () => ({ first, sent }));
+    const second = await term.paste("one");
+    check("the next one, planned for what is so now, goes through", () => second === "taken" && sent.join("") === "one", () => ({ second, sent }));
+    for (const key of "typed") term.input(key);
+    const waiting = term.unsentInput.typed;
+    const kept = term.serialize();
+    term.input("!");
+    await term.inputSent(2_000);
+    check("what is typed while the screen is handed over reaches the program", () => waiting === 5 && term.unsentInput.typed === 0 && sent.join("") === "onetyped!", () => ({ waiting, sent }));
+    await kept;
+    term.dispose();
+  }
+
+  {
+    const { term } = open(host);
+    const uri = `https://example.org/${"a".repeat(4000)}`;
+    await written(term, `\x1b]8;id=a;${uri}\x07${"x".repeat(COLS)}\x1b]8;;\x07${Array.from({ length: COLS / 2 }, (_, i) => `\x1b[1;${i * 2 + 2}Hy`).join("")}`);
+    const rows: { links: { uri: string }[] }[] = [];
+    await term.load(0, 1, "active", true);
+    const cached: unknown = Reflect.get(term, "cache");
+    const linked = (cached as { normal: Map<number, { links: { uri: string }[] }> }).normal.get(0);
+    if (linked) rows.push(linked);
+    check("a link that stands in many places is told once and read everywhere", () => rows[0]?.links.length === COLS / 2 && rows[0].links.every((one) => one.uri === uri), () => rows[0]?.links.length);
+    term.dispose();
   }
 
   {

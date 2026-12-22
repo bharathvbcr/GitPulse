@@ -170,6 +170,18 @@ impl View {
         self.scroll.tick(now_ms, self.cell_h, max_scroll(grid));
     }
 
+    /// Milliseconds until time alone changes the picture, 0 for the next frame. An update that stays
+    /// open needs no frames until its time is up.
+    pub fn next_tick<G: TermGrid>(&self, grid: &G, now_ms: f64) -> Option<f64> {
+        if self.scroll.is_gliding() {
+            return Some(0.0);
+        }
+        grid.open_update().map(|id| match self.update {
+            Some((seen, deadline)) if seen == id => (deadline - now_ms).max(0.0),
+            _ => 0.0,
+        })
+    }
+
     /// Whether time alone will change the picture, so the caller should keep ticking.
     pub fn needs_tick<G: TermGrid>(&self, grid: &G) -> bool {
         self.scroll.is_gliding() || grid.open_update().is_some()

@@ -42,10 +42,12 @@ export type ToWorker =
   | { t: "options"; id: number; options: number; history: number }
   | { t: "shown"; id: number; shown: boolean }
   | { t: "focus"; id: number; focused: boolean }
-  | { t: "key"; id: number; key: string; code: string; mods: number }
+  /** `seq` numbers what the person sent the program; answered with `took` once that is on its way to it. 0: no answer. */
+  | { t: "key"; id: number; key: string; code: string; mods: number; seq: number }
   /** Text as typed (`typed`: it also returns the view to the tail and ends a selection). */
-  | { t: "input"; id: number; text: string; typed: boolean }
-  | { t: "paste"; id: number; text: string }
+  | { t: "input"; id: number; text: string; typed: boolean; seq: number }
+  /** `bracketed`: how the page thinks the program takes pastes. Pasted only if it still does. */
+  | { t: "paste"; id: number; text: string; bracketed: boolean; seq: number }
   /** `dy` in device pixels, positive towards newer output. */
   | { t: "wheel"; id: number; dy: number; by: number; notched: boolean; x: number; y: number; mods: number }
   | { t: "scroll"; id: number; to: "bottom" | "line" | "by"; value: number }
@@ -53,7 +55,7 @@ export type ToWorker =
   | { t: "select"; id: number; what: "all" | "none" | "lines"; from: number; to: number }
   | { t: "find"; id: number; query: string; caseSensitive: boolean; backwards: boolean; incremental: boolean; request: number }
   | { t: "underline"; id: number; line: number; from: number; endLine: number; to: number }
-  | { t: "rows"; id: number; from: number; to: number; normal: boolean; request: number }
+  | { t: "rows"; id: number; from: number; to: number; normal: boolean; links: boolean; request: number }
   | { t: "serialize"; id: number; request: number }
   | { t: "clear"; id: number }
   | { t: "reset"; id: number };
@@ -101,6 +103,8 @@ export type FromWorker =
   /** `alive`: only the drawing is gone, so the screen and history can still be asked for. */
   | { t: "failed"; id: number | null; reason: string; alive: boolean }
   | { t: "ack"; id: number; tokens: number[] }
+  /** Input `seq` was dealt with. `refused`: a paste for the other mode, which is `bracketed` now. */
+  | { t: "took"; id: number; seq: number; refused: boolean; bracketed: boolean }
   | { t: "state"; id: number; state: PaneState }
   | { t: "data"; id: number; text: string; binary: boolean }
   /** An OSC the page handles, the row it was printed on (its own number, see `evicted`), and for 133 an anchor that follows that row. */
@@ -111,5 +115,6 @@ export type FromWorker =
   | { t: "bell"; id: number }
   | { t: "selection"; id: number; text: string; range: [number, number, number, number] | null }
   | { t: "found"; id: number; request: number; index: number; count: number; range: [number, number, number, number] | null }
-  | { t: "rows"; id: number; request: number; rows: RowText[] }
+  /** `more`: the answer was full before the rows asked for were in it. */
+  | { t: "rows"; id: number; request: number; rows: RowText[]; more: boolean }
   | { t: "serialized"; id: number; request: number; bytes: Uint8Array };

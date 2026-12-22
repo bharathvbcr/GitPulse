@@ -48,7 +48,7 @@ keys! {
 
 impl Handler for Screen {
     fn paused(&self) -> bool {
-        self.update_untouched
+        self.update_untouched || self.is_tired()
     }
 
     #[inline]
@@ -157,6 +157,9 @@ impl Screen {
     fn dispatch(&mut self, key: u32, params: &Params) {
         let printed = std::mem::take(&mut self.join);
         let count = params.count();
+        if matches!(key, ED | DECSED | SD | SD_ALIAS | SL | SR | DECIC | DECDC) {
+            self.work += self.cols * self.rows;
+        }
         match key {
             CUP | HVP => {
                 let (row, col) = (params.first().max(1), params.get(1).max(1));

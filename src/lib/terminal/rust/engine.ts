@@ -19,6 +19,11 @@ export interface EngineExports {
   pane_open(cols: number, rows: number, history: number): Pane;
   pane_close(p: Pane): void;
   pane_feed(p: Pane, len: number, now: number): void;
+  /** 1 while output that was fed waits for `pane_go_on`: taking it is long work, done in steps. */
+  pane_busy(p: Pane): number;
+  pane_go_on(p: Pane): void;
+  /** Lets go of an update that is held back; `pane_busy` afterwards says whether all of it is taken. */
+  pane_settle(p: Pane): void;
   pane_resize(p: Pane, cols: number, rows: number): void;
   pane_metrics(p: Pane, cellW: number, cellH: number, atlasPx: number): number;
   pane_theme(p: Pane, len: number): void;
@@ -27,7 +32,8 @@ export interface EngineExports {
   pane_focus(p: Pane, focused: number, now: number): void;
   pane_key(p: Pane, len: number, keyLen: number, mods: number, now: number): number;
   pane_input(p: Pane, len: number, typed: number, now: number): void;
-  pane_paste(p: Pane, len: number, now: number): void;
+  /** 0 when the program takes pastes the other way than `bracketed` says; then nothing was pasted. */
+  pane_paste(p: Pane, len: number, bracketed: number, now: number): number;
   /** `dy` is what a program is told by, `by` how far the history moves; device px, down is positive. */
   pane_wheel(p: Pane, dy: number, by: number, notched: number, x: number, y: number, mods: number, now: number): void;
   pane_scroll(p: Pane, to: number, value: number, now: number): void;
@@ -35,7 +41,7 @@ export interface EngineExports {
   pane_select(p: Pane, what: number, from: number, to: number): void;
   pane_find(p: Pane, len: number, flags: number, now: number): void;
   pane_underline(p: Pane, line: number, from: number, endLine: number, to: number): void;
-  pane_rows(p: Pane, from: number, to: number, normal: number): void;
+  pane_rows(p: Pane, from: number, to: number, flags: number): void;
   pane_serialize(p: Pane): void;
   pane_clear(p: Pane): void;
   pane_reset(p: Pane): void;
@@ -43,6 +49,8 @@ export interface EngineExports {
   pane_frame(p: Pane, now: number): number;
   /** Milliseconds until the pane wants another frame though nothing arrives: 0 the next one, negative never. */
   pane_wake(p: Pane, now: number): number;
+  /** Time passes for a pane that is not drawn; answers as `pane_wake` does. */
+  pane_idle(p: Pane, now: number): number;
   pane_glyph_is_colour(p: Pane, slot: number): void;
   /** Every row is drawn again: the drawing layer lost what it held. */
   pane_invalidate(p: Pane): void;
@@ -132,13 +140,16 @@ export class Engine {
   }
 
   /** See `pane_rows`. */
-  rows(p: Pane, from: number, to: number, normal: boolean): RowText[] {
-    this.x.pane_rows(p, from, to, normal ? 1 : 0);
+  rows(p: Pane, from: number, to: number, normal: boolean, links: boolean): { rows: RowText[]; more: boolean } {
+    this.x.pane_rows(p, from, to, (normal ? 1 : 0) | (links ? 2 : 0));
     const bytes = this.output();
     const view = new DataView(bytes.buffer);
     const text = new TextDecoder();
     const out: RowText[] = [];
-    for (let at = 0; at < bytes.length;) {
+    const [rows, addresses, more] = [0, 4, 8].map((o) => view.getInt32(o, true));
+    const numbered: { link: RowText["links"][number]; address: number }[] = [];
+    let at = 12;
+    while (out.length < rows) {
       const [line, wrapped, length, cells, links] = [0, 4, 8, 12, 16].map((o) => view.getInt32(at + o, true));
       at += 20;
       const row = text.decode(bytes.subarray(at, at + length));
@@ -147,14 +158,24 @@ export class Engine {
       at += Math.ceil(cells / 4) * 4;
       const marked: RowText["links"] = [];
       for (let i = 0; i < links; i += 1) {
-        const [from, to, size] = [0, 4, 8].map((o) => view.getInt32(at + o, true));
+        const [from, to, address] = [0, 4, 8].map((o) => view.getInt32(at + o, true));
         at += 12;
-        marked.push({ from, to, uri: text.decode(bytes.subarray(at, at + size)) });
-        at += Math.ceil(size / 4) * 4;
+        const link = { from, to, uri: "" };
+        marked.push(link);
+        numbered.push({ link, address });
       }
       out.push({ line, wrapped: wrapped !== 0, text: row, ...placed, links: marked });
     }
-    return out;
+    // Every place a link stands in shares the one string.
+    const uris: string[] = [];
+    while (uris.length < addresses) {
+      const size = view.getInt32(at, true);
+      at += 4;
+      uris.push(text.decode(bytes.subarray(at, at + size)));
+      at += Math.ceil(size / 4) * 4;
+    }
+    for (const { link, address } of numbered) link.uri = uris[address];
+    return { rows: out, more: more !== 0 };
   }
 
   serialize(p: Pane): Uint8Array<ArrayBuffer> {
