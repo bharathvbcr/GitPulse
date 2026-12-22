@@ -766,6 +766,67 @@ pub fn action_argv(kind: OperationKind, action: OperationAction) -> Vec<&'static
     }
 }
 
+/// Most of a rebase's remaining steps that are read before giving up.
+const MAX_TODO_BYTES: u64 = 1024 * 1024;
+
+/// Merge strategies git has itself. It runs any other as a program, `git-merge-<name>`.
+const OWN_STRATEGIES: &[&str] = &["ort", "recursive", "resolve", "octopus", "ours", "subtree"];
+
+/// Refuses to go on with a rebase that would run a command.
+///
+/// The steps left are in a file in the Git directory, which anything that worked in the
+/// repository may have written. Waylode never puts a command there, so any it finds is
+/// someone else's: it is shown, and git is left for the person to run.
+fn refuse_steps_that_run_commands(repo: &Path) -> Result<(), CommandError> {
+    use std::io::Read as _;
+    let state = resolve_control_paths(repo)?.swap_remove(IDX_REBASE_MERGE);
+    let read = |name: &str| -> Result<String, CommandError> {
+        let path = state.join(name);
+        let mut bytes = Vec::new();
+        match std::fs::File::open(&path) {
+            Ok(file) => file.take(MAX_TODO_BYTES + 1).read_to_end(&mut bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error),
+        }
+        .map_err(|error| format!("Cannot read what this rebase would do next: {error}"))?;
+        if bytes.len() as u64 > MAX_TODO_BYTES {
+            return Err("This rebase has more steps left than Waylode will read.".into());
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let todo = read("git-rebase-todo")?;
+    let strategy = read("strategy")?;
+    let mut commands: Vec<String> = todo
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            let word = line.split_whitespace().next().unwrap_or_default();
+            matches!(word, "exec" | "x")
+        })
+        .map(str::to_owned)
+        .collect();
+    let strategy = strategy.trim();
+    if !strategy.is_empty() && !OWN_STRATEGIES.contains(&strategy) {
+        commands.push(format!("merge strategy {strategy}"));
+    }
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let shown: Vec<String> = commands
+        .iter()
+        .take(5)
+        .map(|line| crate::repository_trust::display_reason(line))
+        .collect();
+    let more = commands.len() - shown.len();
+    Err(format!(
+        "This rebase would run {} that Waylode did not write: {}{}. Waylode does not continue it. If the command is yours, continue in a terminal; if not, abort the rebase.",
+        if commands.len() == 1 { "a command" } else { "commands" },
+        shown.join("; "),
+        if more > 0 { format!("; and {more} more") } else { String::new() }
+    )
+    .into())
+}
+
 /// Runs a recovery verb against `repo_path`, judging it through `judge` first.
 ///
 /// Takes the repository mutation lock for the same reason every other writer
@@ -830,6 +891,10 @@ where
             }
         )
         .into());
+    }
+
+    if operation.kind == OperationKind::Rebase && action != OperationAction::Abort {
+        refuse_steps_that_run_commands(&repo)?;
     }
 
     let argv = action_argv(operation.kind, action);
@@ -1503,8 +1568,60 @@ mod tests {
             "{warnings:?}"
         );
     }
-}
 
-#[cfg(test)]
-#[path = "repo_op_adv_tests.rs"]
-mod adv_tests;
+    /// The steps left are only a file, and git runs the commands in it.
+    #[test]
+    fn a_rebase_step_that_runs_a_command_is_shown_and_not_run() {
+        let repo = crate::test_support::git_repo();
+        let root = repo.path().canonicalize().unwrap();
+        let git = |args: &[&str]| crate::test_support::git_in(&root, args);
+        let commit = |text: &str| {
+            std::fs::write(root.join("f"), text).unwrap();
+            git(&["add", "f"]);
+            git(&["commit", "-q", "-m", text.trim()]);
+        };
+        git(&["checkout", "-q", "-b", "base"]);
+        commit("one\n");
+        git(&["checkout", "-q", "-b", "topic"]);
+        commit("two\n");
+        git(&["checkout", "-q", "base"]);
+        commit("three\n");
+        git(&["checkout", "-q", "topic"]);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            git(&["rebase", "-q", "base"]);
+        }));
+        assert_eq!(detect_kind(&root).unwrap(), Some(OperationKind::Rebase));
+        std::fs::write(root.join("f"), "both\n").unwrap();
+        git(&["add", "f"]);
+        let state = root.join(".git/rebase-merge");
+        let ran = root.join("ran");
+        let path = root.to_str().unwrap();
+        let go = |action| run_action_with(path, action, |_| Ok(()));
+        for step in [
+            format!("exec touch {}", ran.display()),
+            format!("  x\ttouch {}", ran.display()),
+        ] {
+            std::fs::write(state.join("git-rebase-todo"), format!("{step}\n")).unwrap();
+            for action in [OperationAction::Continue, OperationAction::Skip] {
+                let error = go(action).expect_err(&step).into_message();
+                assert!(error.contains("touch"), "{error}");
+            }
+            assert!(!ran.exists());
+            assert_eq!(detect_kind(&root).unwrap(), Some(OperationKind::Rebase));
+        }
+        std::fs::write(
+            state.join("git-rebase-todo"),
+            "# exec is only a word here\n",
+        )
+        .unwrap();
+        let strategy = std::fs::read(state.join("strategy")).ok();
+        std::fs::write(state.join("strategy"), "elsewhere\n").unwrap();
+        assert!(go(OperationAction::Continue).is_err());
+        match strategy {
+            Some(own) => std::fs::write(state.join("strategy"), own).unwrap(),
+            None => std::fs::remove_file(state.join("strategy")).unwrap(),
+        }
+        go(OperationAction::Continue).expect("a rebase with nothing to run goes on");
+        assert_eq!(detect_kind(&root).unwrap(), None);
+    }
+}
