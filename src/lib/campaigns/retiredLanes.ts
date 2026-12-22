@@ -27,7 +27,7 @@ export function canCancelRace(race: BestOfNRaceView): boolean {
 }
 
 function lanes(count: number): string {
-  return count === 1 ? "1 lane" : `${count} lanes`;
+  return count === 1 ? "1 worktree" : `${count} worktrees`;
 }
 
 /**
@@ -46,15 +46,15 @@ export function cancelRaceMessage(
   if (dirty > 0) {
     parts.push(`${dirty} of ${lanes(left.length)} ${dirty === 1 ? "has" : "have"} uncommitted files.`);
   } else if (unknown === 0) {
-    parts.push("No lane has uncommitted files.");
+    parts.push("No worktree has uncommitted files.");
   }
   if (unknown > 0) {
-    parts.push(`Waylode could not fully check ${lanes(unknown)} for uncommitted files.`);
+    parts.push(`Waylode couldn't fully check ${lanes(unknown)} for uncommitted files.`);
   }
   parts.push(
-    "This stops the agents and removes the worktree and branch of each lane.",
-    "Waylode first saves each lane's commits and uncommitted files in this repository and shows how to get them back.",
-    "A lane that cannot be saved, or that a program is still running in, stays, and Waylode says why.",
+    "This stops the agents and removes each worktree and its branch.",
+    "Waylode first saves each worktree's commits and uncommitted files in this repository and shows how to get them back.",
+    "A worktree that can't be saved, or that a program is still running in, stays, and Waylode says why.",
     "Not saved: files that Git ignores, and commits an agent threw away itself, for example with a reset.",
   );
   return parts.join(" ");
@@ -77,10 +77,10 @@ export async function confirmCancelRace(
   );
   const promoted = race.status === "promoted";
   return deps.askConfirm({
-    title: promoted ? "Remove the remaining lanes?" : "Cancel this race?",
+    title: promoted ? "Remove the remaining worktrees?" : "Cancel this race?",
     message: cancelRaceMessage(race, rows),
-    confirmLabel: promoted ? "Remove lanes" : "Cancel race",
-    cancelLabel: promoted ? "Keep lanes" : "Keep race",
+    confirmLabel: promoted ? "Remove worktrees" : "Cancel race",
+    cancelLabel: promoted ? "Keep worktrees" : "Keep race",
     destructive: true,
   });
 }

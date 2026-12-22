@@ -46,7 +46,7 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     expect(uncommittedLabel({ dirty_files: 0, dirty_unknown: false })).toBeNull();
     expect(uncommittedLabel({})).toBeNull();
     expect(uncommittedLabel({ dirty_files: 3 })).toBe("3 uncommitted");
-    expect(uncommittedLabel({ dirty_files: 0, dirty_unknown: true })).toBe("Uncommitted files could not be checked");
+    expect(uncommittedLabel({ dirty_files: 0, dirty_unknown: true })).toBe("Couldn't check for uncommitted files");
     expect(uncommittedLabel({ dirty_files: 2048, dirty_unknown: true })).toBe(
       "At least 2048 uncommitted, not all files could be checked",
     );

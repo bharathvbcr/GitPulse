@@ -3056,7 +3056,7 @@ fn check_pty_host_locks(
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str.starts_with("ptyd-v") && name_str.ends_with(".lock") {
-            if let Some(owner) = crate::daemon_lock::running_named(&pty_host_dir, &name_str)? {
+            if let Some(owner) = crate::daemon_lock::running_named(pty_host_dir, &name_str)? {
                 // Only the Unix retire below can clear its pid.
                 #[cfg(unix)]
                 let mut owner = owner;
@@ -3070,7 +3070,7 @@ fn check_pty_host_locks(
                         let deadline =
                             std::time::Instant::now() + std::time::Duration::from_secs(2);
                         while std::time::Instant::now() < deadline {
-                            match crate::daemon_lock::running_named(&pty_host_dir, &name_str)? {
+                            match crate::daemon_lock::running_named(pty_host_dir, &name_str)? {
                                 None => {
                                     owner.pid = None;
                                     break;
@@ -3081,7 +3081,7 @@ fn check_pty_host_locks(
                                 }
                             }
                         }
-                        if crate::daemon_lock::running_named(&pty_host_dir, &name_str)?.is_none() {
+                        if crate::daemon_lock::running_named(pty_host_dir, &name_str)?.is_none() {
                             continue;
                         }
                     }

@@ -439,7 +439,7 @@
       }
       notice =
         updated.status === "promoted"
-          ? `Removed the remaining lanes of race "${updated.title}".`
+          ? `Removed the remaining worktrees of race "${updated.title}".`
           : `Cancelled race "${updated.title}" and retired all candidate worktrees.`;
     } catch (err) {
       if ($currentRepoPath === repo) {
@@ -876,7 +876,7 @@
                     <XCircle size={11} />
                     <span>
                       {#if race.status === "promoted"}
-                        {cancellingRaceId === race.id ? "Removing…" : "Remove remaining lanes"}
+                        {cancellingRaceId === race.id ? "Removing…" : "Remove remaining worktrees"}
                       {:else}
                         {cancellingRaceId === race.id ? "Cancelling…" : "Cancel Race"}
                       {/if}

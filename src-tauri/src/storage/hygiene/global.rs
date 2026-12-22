@@ -674,6 +674,7 @@ impl Drop for Reset<'_> {
 }
 
 impl Cleaner {
+    #[cfg(test)]
     fn new(dir: PathBuf) -> Self {
         Self::with_earlier(dir, Vec::new())
     }

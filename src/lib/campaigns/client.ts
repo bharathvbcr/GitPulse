@@ -202,7 +202,7 @@ export function uncommittedLabel(
   if (row.dirty_unknown) {
     return count > 0
       ? `At least ${count} uncommitted, not all files could be checked`
-      : "Uncommitted files could not be checked";
+      : "Couldn't check for uncommitted files";
   }
   return count > 0 ? `${count} uncommitted` : null;
 }

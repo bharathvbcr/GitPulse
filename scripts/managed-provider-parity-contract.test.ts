@@ -128,6 +128,15 @@ function installedManagedProviders(): { providers: string[] } | { skipped: strin
   return { providers: [...(hello.managed_providers as string[])].sort() };
 }
 
+/**
+ * Adapters that Manvi has and Waylode does not offer, each with the reason. Any
+ * other name that only one side knows still fails.
+ */
+const NOT_OFFERED: Readonly<Record<string, string>> = {
+  manvi: "Manvi's own adapter for local models; Waylode has no lane for it yet",
+};
+const offered = (providers: readonly string[]) => providers.filter((name) => !(name in NOT_OFFERED));
+
 describe("managed provider parity", () => {
   const renderer: AgentProvider[] = [...MANAGED_PROVIDERS].sort();
 
@@ -136,6 +145,10 @@ describe("managed provider parity", () => {
     for (const provider of PROVIDER_CHOICES) {
       expect(supportsManaged(provider)).toBe(renderer.includes(provider));
     }
+  });
+
+  it("does not offer an adapter it lists as not offered", () => {
+    expect(offered(renderer)).toEqual(renderer);
   });
 
   it("agrees with the Rust workbench about who may be launched", () => {
@@ -188,7 +201,7 @@ describe("managed provider parity", () => {
       console.warn(`managed provider parity: installed-harness arm did not run — ${installed.skipped}`);
       return;
     }
-    expect(installed.providers).toEqual(renderer);
+    expect(offered(installed.providers)).toEqual(renderer);
     // The probe spawns `manvi serve` with its own 30 s budget, and a cold start
     // on a Windows runner overran vitest's default 5 s: the test was killed
     // before the probe could report either an answer or "could not be
@@ -204,6 +217,6 @@ describe("managed provider parity", () => {
       expect(existsSync(MANVI_ROOT)).toBe(false);
       return;
     }
-    expect(harness).toEqual(renderer);
+    expect(offered(harness)).toEqual(renderer);
   });
 });

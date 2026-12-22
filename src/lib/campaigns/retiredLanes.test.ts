@@ -87,10 +87,10 @@ describe("cancelling a race", () => {
   it("names how many lanes have uncommitted files", () => {
     const message = (counts: number[]) =>
       cancelRaceMessage(three, counts.map((n, i) => row(`cand-${i + 1}`, n)));
-    expect(message([0, 4, 1])).toContain("2 of 3 lanes have uncommitted files.");
-    expect(message([0, 4, 0])).toContain("1 of 3 lanes has uncommitted files.");
-    expect(message([0, 0, 0])).toContain("No lane has uncommitted files.");
-    expect(message([0, 4, 0])).toContain("saves each lane's commits and uncommitted files");
+    expect(message([0, 4, 1])).toContain("2 of 3 worktrees have uncommitted files.");
+    expect(message([0, 4, 0])).toContain("1 of 3 worktrees has uncommitted files.");
+    expect(message([0, 0, 0])).toContain("No worktree has uncommitted files.");
+    expect(message([0, 4, 0])).toContain("saves each worktree's commits and uncommitted files");
   });
 
   it("says that ignored files and commits an agent threw away are not saved", () => {
@@ -101,22 +101,22 @@ describe("cancelling a race", () => {
 
   it("says that a lane may stay", () => {
     expect(cancelRaceMessage(three, [])).toContain(
-      "A lane that cannot be saved, or that a program is still running in, stays, and Waylode says why.",
+      "A worktree that can't be saved, or that a program is still running in, stays, and Waylode says why.",
     );
   });
 
   it("never says a lane is clean when it could not be checked", () => {
     const failed = cancelRaceMessage(three, null);
-    expect(failed).toContain("could not fully check 3 lanes");
-    expect(failed).not.toContain("No lane has");
+    expect(failed).toContain("couldn't fully check 3 worktrees");
+    expect(failed).not.toContain("No worktree has");
     const partly = cancelRaceMessage(three, [row("cand-1", 0), row("cand-2", 9, true), row("cand-3", 0)]);
-    expect(partly).toContain("1 of 3 lanes has uncommitted files.");
-    expect(partly).toContain("could not fully check 1 lane ");
+    expect(partly).toContain("1 of 3 worktrees has uncommitted files.");
+    expect(partly).toContain("couldn't fully check 1 worktree ");
   });
 
   it("counts only the lanes that are still there", () => {
     const partial = race([lane("cand-1", { status: "retired" }), lane("cand-2")]);
-    expect(cancelRaceMessage(partial, [row("cand-1", 7), row("cand-2", 0)])).toContain("No lane has");
+    expect(cancelRaceMessage(partial, [row("cand-1", 7), row("cand-2", 0)])).toContain("No worktree has");
   });
 
   it("asks in the app's dialog with fresh counts and passes the answer on", async () => {
@@ -130,7 +130,7 @@ describe("cancelling a race", () => {
       expect(askConfirm).toHaveBeenCalledWith(
         expect.objectContaining({
           title: "Cancel this race?",
-          message: expect.stringContaining("1 of 3 lanes has uncommitted files."),
+          message: expect.stringContaining("1 of 3 worktrees has uncommitted files."),
           destructive: true,
         }),
       );
@@ -142,7 +142,7 @@ describe("cancelling a race", () => {
     const compareBestOfNRace = vi.fn(async () => Promise.reject(new Error("no")));
     expect(await confirmCancelRace("/repo", three, { askConfirm, compareBestOfNRace })).toBe(true);
     expect(askConfirm).toHaveBeenCalledWith(
-      expect.objectContaining({ message: expect.stringContaining("could not fully check 3 lanes") }),
+      expect.objectContaining({ message: expect.stringContaining("couldn't fully check 3 worktrees") }),
     );
   });
 
