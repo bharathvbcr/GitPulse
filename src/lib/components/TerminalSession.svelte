@@ -723,6 +723,8 @@
   let slowInput = $state<string | null>(null);
   /** The Rust engine has not answered for a few seconds; it is given up by itself later (`answerWatch.ts`). */
   let engineSilent = $state(false);
+  /** What giving up the Rust engine may have cost here. Not a `warning`: the next of those must not hide it. */
+  let engineNote = $state<string | null>(null);
   let shellPath = $state("");
   /** Absolute directory the current process started in, as the backend reported it. */
   let startedIn = $state("");
@@ -1471,6 +1473,12 @@
     return created;
   }
 
+  /**
+   * The Rust terminal that hands over to xterm. `term` is empty until that stands, and what the
+   * person sends meanwhile all goes through this one: past it, it would overtake what is still in it.
+   */
+  let leaving: RustTerminal | null = null;
+
   /** Takes this terminal out of the count Settings shows. */
   let uncountTerminal: (() => void) | null = null;
 
@@ -1497,6 +1505,7 @@
     let kept: Uint8Array | null = null;
     if (from.failed === null) {
       term = null;
+      leaving = from;
       linkProvider = null;
       const until = performance.now() + HANDOVER_MS;
       kept = await Promise.race([from.serialize(), new Promise<null>((resolve) => setTimeout(resolve, HANDOVER_MS, null))]);
@@ -1504,6 +1513,7 @@
       await from.inputSent(Math.max(0, until - performance.now()));
     }
     const lost = from.unsentInput;
+    leaving = null;
     from.dispose();
     if (disposed) return;
     // Nothing below waits until the new terminal stands, so no output can fall between the two.
@@ -1521,7 +1531,7 @@
     mountTerm?.(next);
     fitNow("swap");
     if (focused) next.focus();
-    warning = engineSwitchNote({ crashed: kept === null && !chosen, ...lost }) ?? warning;
+    engineNote = engineSwitchNote({ why: kept !== null || chosen ? "asked" : from.ran ? "stopped" : "never ran", ...lost });
     if (shownAgain && !(await shownAgain) && from.used && !disposed) {
       next.writeln("\r\n\x1b[2m[the terminal engine stopped; earlier output is gone]\x1b[0m");
     }
@@ -1938,7 +1948,8 @@
   /** The terminal is reading output from before this view; what that asked for was done, or not, back then. */
   let replaying = false;
 
-  function paintOutput(token: PaintToken, replay = false) {
+  function paintOutput(token: PaintToken) {
+    const { replay } = token;
     const termNow = term;
     if (!termNow || disposed) {
       acknowledgeOutput(token.sessionId, token.release());
@@ -1959,12 +1970,11 @@
         termNow.write("", () => { replaying = true; });
       }
       syncFrames.push(token.bytes, () => {
+        // Also when the end of it, an update not closed yet, had to wait for newer output.
+        if (replay) replaying = false;
         acknowledgeOutput(token.sessionId, token.release());
       });
-      if (replay) {
-        rafWrites.flushSync();
-        termNow.write("", () => { replaying = false; });
-      }
+      if (replay) rafWrites.flushSync();
     } catch (err) {
       acknowledgeOutput(token.sessionId, token.release());
       lifecycle?.fail(`Terminal output was not painted: ${describeError(err, "terminal")}`, true);
@@ -2397,6 +2407,7 @@
           const decision = planTerminalOutput(credit, bytes, sessionId, {
             terminal: term !== null && !disposed,
             disposed,
+            replay,
           });
           if (decision.action === "ack") {
             acknowledgeOutput(sessionId, decision.bytes);
@@ -2432,7 +2443,7 @@
             }
           }
           // Last: the Rust engine takes the buffer with it, and it is read above.
-          if (decision.action === "paint") paintOutput(decision.token, replay);
+          if (decision.action === "paint") paintOutput(decision.token);
         },
         exit(event) {
           stopAgentMeta?.();
@@ -2835,6 +2846,9 @@
     return insertChecked(text, options) === null;
   }
 
+  /** That terminal was this session's until another engine took over: the session is the same. */
+  const changedEngine = (was: SessionTerminal | null) => was instanceof RustTerminal && !(term instanceof RustTerminal) && rustRefused;
+
   const PASTE_MODE_CHANGED = "The program changed how it takes pasted text at that moment, so nothing was inserted. Paste it again.";
 
   /** Pastes text planned for a program that takes pastes in brackets, or not; xterm's own answer to that can't be out of date. */
@@ -2852,22 +2866,23 @@
   export function insertChecked(text: string, options?: { focus?: boolean; pasted?: (end: Promise<PasteEnd>) => void }): string | null {
     if (!text) return "There is nothing to insert.";
     if (disposed || exited) return "That session has ended.";
-    if (term) {
-      const plan = planInsert(text, { bracketed: term.modes.bracketedPasteMode, shell: launcher === "shell" });
+    const current = term ?? leaving;
+    if (current) {
+      const plan = planInsert(text, { bracketed: current.modes.bracketedPasteMode, shell: launcher === "shell" });
       if (plan.kind === "refuse") return plan.reason;
       if (plan.kind === "paste") {
-        const current = term;
+        const owner = lifecycle;
         const bracketed = current.modes.bracketedPasteMode;
         const pasted = pasteInto(current, plan.text, bracketed);
         if (options?.pasted) options.pasted(pasted);
         // Planned for the other mode: what is right for this one is decided anew.
         else void pasted.then((end) => {
-          if (end !== "refused" || disposed || term !== current) return;
+          if (end !== "refused" || disposed || lifecycle !== owner) return;
           const refusal = current.modes.bracketedPasteMode === bracketed ? PASTE_MODE_CHANGED : insertChecked(text, options);
           if (refusal) warning = refusal;
         });
-      } else term.input(plan.text, true);
-      if (options?.focus !== false) term.focus();
+      } else current.input(plan.text, true);
+      if (options?.focus !== false) current.focus();
       return null;
     }
     if (lifecycle) {
@@ -2891,7 +2906,7 @@
     return submitComposedPrompt(text, {
       hold: () => composerHoldReason,
       insert: (body) => {
-        target = { term, lifecycle };
+        target = { term: term ?? leaving, lifecycle };
         return insertChecked(body, { focus: false, pasted: (end) => { pasted = end; } });
       },
       inserted: async () => {
@@ -2900,9 +2915,10 @@
       },
       submit: () => {
         if (disposed || exited) return "That session has ended.";
-        if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";
-        if (term) {
-          term.input("\r", true);
+        const to = term ?? leaving;
+        if (lifecycle !== target.lifecycle || (to !== target.term && !changedEngine(target.term))) return "The session restarted before the prompt was submitted.";
+        if (to) {
+          to.input("\r", true);
           return null;
         }
         if (lifecycle) {
@@ -3304,17 +3320,19 @@
     const pastePlainText = (raw: string, current: SessionTerminal, tries = 0) => {
       const bracketed = current.modes.bracketedPasteMode;
       const plan = planPaste(raw, bracketed);
-      const paste = () => void pasteInto(current, plan.text, bracketed).then((end) => {
-        if (end !== "refused" || disposed || term !== current) return;
+      const owner = lifecycle;
+      const paste = () => {
+        const to = term ?? leaving;
+        if (disposed || lifecycle !== owner || !to || (to !== current && !changedEngine(current))) return;
         // The answer was about the other mode, or nobody was asked: plan it again for this one.
-        if (tries < 2) pastePlainText(raw, current, tries + 1);
-        else warning = PASTE_MODE_CHANGED;
-      });
+        const again = () => { if (tries < 2) pastePlainText(raw, to, tries + 1); else warning = PASTE_MODE_CHANGED; };
+        if (to.modes.bracketedPasteMode !== bracketed) { again(); return; }
+        void pasteInto(to, plan.text, bracketed).then((end) => { if (end === "refused" && !disposed && lifecycle === owner) again(); });
+      };
       if (!plan.question) { paste(); return; }
       void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
-        if (disposed || term !== current) return;
         if (confirmed) paste();
-        current.focus();
+        if (!disposed && lifecycle === owner) (term ?? leaving)?.focus();
       });
     };
     const pasteImageFile = (imageFile: File, current: SessionTerminal) => {
@@ -3326,7 +3344,7 @@
           }),
         )
         .then((savedPath) => {
-          if (disposed || term !== current) return;
+          if (disposed || ((term ?? leaving) !== current && !changedEngine(current))) return;
           const formatted = formatDroppedPathsForSession([savedPath], {
             launcher,
             repoPath: workPath,
@@ -3344,12 +3362,8 @@
      */
     const onPasteCapture = (event: Event) => {
       if (!(event instanceof ClipboardEvent) || !host || !(event.target instanceof Node) || !host.contains(event.target)) return;
-      const current = term;
-      if (!current) {
-        // Between two engines the browser must not put the text into the old one's input field, unasked.
-        if (!exited) { event.preventDefault(); event.stopPropagation(); }
-        return;
-      }
+      const current = term ?? leaving;
+      if (!current) return;
       const imageFile = extractClipboardImageFile(event.clipboardData);
       const raw = event.clipboardData?.getData("text/plain");
       const mayHoldFiles = clipboardMayHoldFiles(event.clipboardData, raw ?? "");
@@ -3359,7 +3373,7 @@
         void invoke<string[]>("cmd_terminal_clipboard_files")
           .catch(() => [] as string[])
           .then((paths) => {
-            if (disposed || term !== current) return;
+            if (disposed || ((term ?? leaving) !== current && !changedEngine(current))) return;
             if (paths.length > 0) {
               const formatted = formatDroppedPathsForSession(paths, {
                 launcher,
@@ -3415,7 +3429,8 @@
           event.preventDefault();
           event.stopPropagation();
           eraseGuard.reset();
-          if (term) term.input(edit, true);
+          const to = term ?? leaving;
+          if (to) to.input(edit, true);
           else lifecycle?.write(edit);
           return;
         }
@@ -3434,7 +3449,8 @@
       // Through xterm, as if typed: it scrolls to the prompt, honours
       // disableStdin, and fires onData, which is the one path to the PTY.
       if (decision.send) {
-        if (term) term.input(decision.send, true);
+        const to = term ?? leaving;
+        if (to) to.input(decision.send, true);
         else lifecycle?.write(decision.send);
       }
       if (decision.cancelDefault) event.preventDefault();
@@ -4201,6 +4217,12 @@
       {/if}
       {#if slowInput}
         <div role="status" data-terminal-slow-input class="gp-card text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)] line-clamp-3 [overflow-wrap:anywhere]" title={slowInput}>{slowInput}</div>
+      {/if}
+      {#if engineNote}
+        <div role="status" data-terminal-engine-note class="gp-card flex gap-2 items-start text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]">
+          <span class="flex-1 min-w-0 [overflow-wrap:anywhere]">{engineNote}</span>
+          <button type="button" aria-label="Dismiss engine message" class="gp-icon-btn" onclick={() => (engineNote = null)}><X size={12} /></button>
+        </div>
       {/if}
       {#if engineSilent}
         <div

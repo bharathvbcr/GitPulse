@@ -33,6 +33,23 @@ describe("the shipped module", () => {
     }
   });
 
+  it("takes long work in short steps", async () => {
+    const { engine, x } = await shipped();
+    for (const unit of ["漢\x1b[99999b", `e${"\u0301".repeat(48)}\x1b[99999b`, "x\x1b[99999b", "\x1b#8"]) {
+      const pane = x.pane_open(300, 100, 5000);
+      const steps: number[] = [];
+      const timed = (run: () => void) => { const began = performance.now(); run(); steps.push(performance.now() - began); };
+      const output = bytes(unit.repeat(500));
+      timed(() => x.pane_feed(pane, engine.put(output), 0));
+      while (x.pane_busy(pane)) timed(() => x.pane_go_on(pane));
+      x.pane_close(pane);
+      steps.sort((a, b) => a - b);
+      // The middle one, so that a busy machine does not decide. All at once it was seconds.
+      expect(steps.length, unit).toBeGreaterThan(5);
+      expect(steps[steps.length >> 1], unit).toBeLessThan(40);
+    }
+  });
+
   it("answers in parts when the rows asked for are too much for one", async () => {
     const { engine, x, memory } = await shipped();
     const pane = x.pane_open(500, 40, 9000);

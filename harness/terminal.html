@@ -5279,6 +5279,33 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       async function runEngineLoss() {
         const { results, check, stopped } = createChecks();
         try {
+          if (loss === "hang") {
+            // The screen reader's tree is xterm's: the terminal in front changes engines while someone types.
+            const front = () => visible("[data-terminal-session]")[0];
+            const shell = lastWriteId || "fixture-1";
+            const keys = [["Enter", "\r"], ["Backspace", "\x7f"], ["Escape", "\x1b"], ["Tab", "\t"]];
+            const from = front().dataset.engine;
+            await wait(300);
+            written = [];
+            let typed = "", moved = 0;
+            // Work that the hand-over has to wait for, so that it takes a while.
+            void output(shell, "漢\x1b[99999b".repeat(600));
+            interfaceStore.setTerminalScreenReader(true);
+            const field = () => front().querySelector("textarea.xterm-helper-textarea");
+            for (let i = 0; i < 4000 && moved < 40; i += 1) {
+              const [key, text] = keys[i % keys.length];
+              field().dispatchEvent(new KeyboardEvent("keydown", { key, code: key, keyCode: { Enter: 13, Backspace: 8, Escape: 27, Tab: 9 }[key], bubbles: true, cancelable: true }));
+              typed += text;
+              if (front().dataset.engine === "xterm") moved += 1;
+              await new Promise((resolve) => { const next = new MessageChannel(); next.port1.onmessage = () => { next.port1.close(); resolve(); }; next.port2.postMessage(0); });
+              if (i % 8 === 0) await wait(1);
+            }
+            await wait(300);
+            const got = written.join("");
+            const at = [...typed].findIndex((one, i) => got[i] !== one);
+            check("what is typed while a terminal changes engines reaches the program, once and in order", () => from === "rust" && moved >= 40 && got === typed, () => JSON.stringify({ from, moved, typed: typed.length, got: got.length, at, near: [typed, got].map((all) => Array.from(all.slice(Math.max(0, at - 6), at + 10), (one) => one.charCodeAt(0)).join()), ends: [typed, got].map((all) => Array.from(all.slice(-6), (one) => one.charCodeAt(0)).join()) }));
+            interfaceStore.setTerminalScreenReader(false);
+          }
           const REPO = "/fixture/Loss", ids = ["loss-1", "loss-2", "loss-ended"];
           ids.forEach((id) => { sessions.set(id, REPO); detachedIds.add(id); rings.set(id, `${id} before the view\r\n\x1b]52;c;${btoa("copied long ago")}\x07`); });
           localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip: {
@@ -5342,8 +5369,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await until(() => times("loss-1 into the silence"), 5000);
           check("a worker that stops answering is given up, and the terminal goes on in xterm", () => went, () => JSON.stringify(get(terminalEngineStatus)));
           check("it shows all the host kept, each line once, also what was printed into the silence", () => ["before the view", "on rust", "into the silence"].every((part) => times(`loss-1 ${part}`) === 1), text);
-          const note = visible("[data-terminal-warning]")[0]?.textContent ?? "";
-          if (!neverRuns) check("the terminal says that its engine stopped, and what of the typing may be lost", () => /engine stopped/.test(note) && /3 keystrokes may not have reached/.test(note) === (loss === "hang"), () => note);
+          const note = visible("[data-terminal-engine-note]")[0]?.textContent ?? "";
+          if (neverRuns) check("the terminal says that its engine didn't start, and nothing about older output", () => /didn't start/.test(note) && !/Older output/.test(note), () => note);
+          else check("the terminal says that its engine stopped, and what of the typing may be lost", () => /engine stopped/.test(note) && /3 keystrokes may not have reached/.test(note) === (loss === "hang"), () => note);
           check("clipboard writes from before the view are not done again", () => visible('[data-testid="terminal-osc52-ask"]').length === 0);
           printTo("loss-1", "loss-1 after\r\n");
           const follows = await until(() => times("loss-1 after") === 1, 3000);

@@ -24,9 +24,10 @@ describe("terminal engine status", () => {
   });
 
   it("tells the person what a switch may have lost, and nothing when it lost nothing", () => {
-    expect(engineSwitchNote({ crashed: false, typed: 0, pastes: 0 })).toBeNull();
-    expect(engineSwitchNote({ crashed: false, typed: 1, pastes: 0 })).toBe("1 keystroke may not have reached the program, and wasn't sent again.");
-    expect(engineSwitchNote({ crashed: true, typed: 3, pastes: 1 })).toMatch(/engine stopped.*3 keystrokes and 1 paste may not have reached the program, and weren't sent again\.$/);
+    expect(engineSwitchNote({ why: "asked", typed: 0, pastes: 0 })).toBeNull();
+    expect(engineSwitchNote({ why: "asked", typed: 1, pastes: 0 })).toBe("1 keystroke may not have reached the program, and wasn't sent again.");
+    expect(engineSwitchNote({ why: "stopped", typed: 3, pastes: 1 })).toMatch(/engine stopped.*3 keystrokes and 1 paste may not have reached the program, and weren't sent again\.$/);
+    expect(engineSwitchNote({ why: "never ran", typed: 0, pastes: 0 })).toBe("The terminal engine didn't start, so this terminal uses the standard one.");
   });
 
   it("is in the diagnostics report, with secrets in a reason taken out", () => {

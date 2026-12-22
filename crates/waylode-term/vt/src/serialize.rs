@@ -115,7 +115,8 @@ impl Screen {
             if let Some(out) = self.serialize_from(first) {
                 return out;
             }
-            // Half of the rows left, until it fits; at last the screen alone, whatever it takes.
+            // Half of the rows left, until it fits; at last the screen alone, whatever it takes: the
+            // window decides how many cells that is, not the program.
             first = history - (history - first) / 2;
         }
     }

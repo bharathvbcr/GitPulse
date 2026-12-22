@@ -41,15 +41,16 @@ export function describeTerminalEngines({ rust, xterm, fallback }: TerminalEngin
 }
 
 /**
- * What to tell the person about a terminal that went on in xterm: that its engine stopped if `crashed`
- * (then its older output is gone), and what of their input may be lost. Null: nothing was.
+ * What to tell the person about a terminal that went on in xterm: that its engine stopped (then its
+ * older output is gone) or never ran, and what of their input may be lost. Null: they asked for it, and nothing was.
  */
-export function engineSwitchNote(switched: { crashed: boolean; typed: number; pastes: number }): string | null {
-  const { crashed, typed, pastes } = switched;
+export function engineSwitchNote(switched: { why: "asked" | "stopped" | "never ran"; typed: number; pastes: number }): string | null {
+  const { why, typed, pastes } = switched;
   const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
   const lost = [typed ? plural(typed, "keystroke") : "", pastes ? plural(pastes, "paste") : ""].filter(Boolean).join(" and ");
   const parts = [
-    crashed ? "The terminal engine stopped, so this terminal goes on in the standard one. Your program kept running. Older output may be gone." : "",
+    why === "stopped" ? "The terminal engine stopped, so this terminal goes on in the standard one. Your program kept running. Older output may be gone." : "",
+    why === "never ran" ? "The terminal engine didn't start, so this terminal uses the standard one." : "",
     lost ? `${lost} may not have reached the program, and ${typed + pastes === 1 ? "wasn't" : "weren't"} sent again.` : "",
   ];
   return parts.filter(Boolean).join(" ") || null;

@@ -423,7 +423,7 @@ describe("TerminalSession prompt box", () => {
 
   it("sends through the session's own input path, then Return", () => {
     expect(source).toContain("return insertChecked(body, { focus: false, pasted: (end) => { pasted = end; } });");
-    expect(source).toContain('term.input("\\r", true);');
+    expect(source).toContain('to.input("\\r", true);');
   });
 
   it("holds Send while the agent is asking a question, by hook attention or OSC status", () => {
@@ -434,8 +434,8 @@ describe("TerminalSession prompt box", () => {
   });
 
   it("sends Return only to the session that took the text", () => {
-    expect(source).toContain("target = { term, lifecycle };");
-    expect(source).toContain('if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";');
+    expect(source).toContain("target = { term: term ?? leaving, lifecycle };");
+    expect(source).toContain('if (lifecycle !== target.lifecycle || (to !== target.term && !changedEngine(target.term))) return "The session restarted before the prompt was submitted.";');
   });
 });
 

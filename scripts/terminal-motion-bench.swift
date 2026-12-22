@@ -6,12 +6,14 @@
  * pixels how far the text moved in each frame. It asks the app nothing, so a
  * native terminal and one in a webview are measured the same way.
  *
- *   swift scripts/terminal-motion-bench.swift <pid> <left,top,width,height> <rounds> [events a second]
+ *   swift scripts/terminal-motion-bench.swift <pid> <left,top,width,height> <rounds> [events a second] [window number]
  *
  * The box is the part of the window to watch, in points from its top left: text
- * only, no scroll bar. Fill the terminal with scripts/terminal-motion-text.mjs
- * first. Needs screen recording and accessibility permission. The scroll events
- * go to that process alone and do not move the pointer.
+ * only, no scroll bar. Without a window number it is the largest window of that
+ * process: name one when there are several, or the wrong one may be scrolled. Fill
+ * the terminal with scripts/terminal-motion-text.mjs first. Needs screen recording
+ * and accessibility permission. The scroll events go to that process alone and do
+ * not move the pointer.
  *
  * Prints one JSON line a round: a flick up, and its mirror image down.
  *   offPt    how far the text was from where it belonged, points: the root mean
@@ -88,15 +90,17 @@ func median(_ v: [Double]) -> Double { v.isEmpty ? .nan : v.sorted()[v.count / 2
 // A command line tool has no window server connection until something asks for one.
 _ = NSApplication.shared
 let args = CommandLine.arguments
-guard args.count >= 4, let pid = pid_t(args[1]), let rounds = Int(args[3]) else { fail("usage: <pid> <left,top,width,height> <rounds> [events a second]") }
+guard args.count >= 4, let pid = pid_t(args[1]), let rounds = Int(args[3]) else { fail("usage: <pid> <left,top,width,height> <rounds> [events a second] [window number]") }
 let box = args[2].split(separator: ",").compactMap { Double($0) }
 guard box.count == 4 else { fail("the box is left,top,width,height in points") }
-let rate = args.count > 4 ? Double(args[4])! : 120
+guard let rate = args.count > 4 ? Double(args[4]) : 120, rate > 0 else { fail("the events a second are a number above 0") }
+let only = args.count > 5 ? CGWindowID(args[5]) : nil
+if args.count > 5 && only == nil { fail("the window number is a whole number") }
 
 guard CGPreflightPostEventAccess() else { fail("not allowed to send events: allow the app this runs from under Privacy & Security, Accessibility") }
 let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-guard let window = content.windows.filter({ $0.owningApplication?.processID == pid && $0.frame.width > 400 }).max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height })
-else { fail("process \(pid) has no window on screen") }
+guard let window = content.windows.filter({ $0.owningApplication?.processID == pid && $0.frame.width > 400 && (only == nil || $0.windowID == only) }).max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height })
+else { fail("process \(pid) has no window\(only.map { " \($0)" } ?? "") on screen") }
 let filter = SCContentFilter(desktopIndependentWindow: window)
 let scale = Double(filter.pointPixelScale)
 let config = SCStreamConfiguration()

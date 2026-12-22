@@ -473,19 +473,21 @@ is not detached: it stays connected and what it prints next is shown. The progra
 is not told, and nothing is typed at it. A note in the terminal says that the engine
 stopped, and how many keystrokes and pastes may not have reached the program:
 every one is numbered and answered, and none is sent a second time. Clipboard writes
-(OSC 52) in the replayed output are not done again. A trap in the
+(OSC 52) in replayed output, here and after a reload, are not done again, except
+in the Rust engine in an update the replay ends in the middle of. A trap in the
 WebAssembly module gives up every Rust terminal of the window, because the
 module's stack is not unwound by one. Windows that are open stay on xterm.js until
 they are reloaded.
 
 **What one terminal may cost the others.** They share the worker and the module's
 memory. Output that asks for much work, such as a character repeated over the whole
-screen, is taken in steps of a few milliseconds, and keys, pastes and the other
-terminals have their turn in between; what depends on all output (reading rows,
+screen, is taken in steps, and keys, pastes and the other terminals have their turn
+in between; what depends on all output (reading rows,
 finding, resizing) waits. A link address with its name may have 8 KiB; text with a
 longer one is printed without the link. Rows are read in answers of about 4 MiB, each
-address once. A screen handed over has at most 32 MiB, 8 MiB of it links; the oldest
-rows, and before them the oldest links, are left out.
+address once. Of a terminal handed over at most 32 MiB are kept, 8 MiB of it links;
+the oldest rows, and before them the oldest links, are left out. The rows on screen
+are always kept: their number is the window's, not the program's.
 
 **A paste is planned for what the page knows** about the program's bracketed-paste
 mode, and the worker may have read on since. The paste carries what was assumed; if

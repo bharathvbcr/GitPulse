@@ -99,6 +99,8 @@ export class RustTerminal {
   rows: number;
   /** Set once the worker gives up on this pane: nothing more can be asked of it. */
   failed: string | null = null;
+  /** The worker has said something about this terminal: it did run. */
+  ran = false;
 
   private readonly screen: HTMLDivElement;
   private readonly canvas: HTMLCanvasElement;
@@ -474,6 +476,7 @@ export class RustTerminal {
   }
 
   private receive(message: FromWorker) {
+    this.ran ||= message.t !== "failed" && message.t !== "slow";
     switch (message.t) {
       case "ack":
         for (const token of message.tokens) { const parsed = this.writes.get(token); this.writes.delete(token); parsed?.(); }

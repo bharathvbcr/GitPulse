@@ -193,9 +193,13 @@ export async function workerChecks(host: HTMLElement, report: Check) {
     };
     await play(term.textarea);
     await play(other.textarea!);
-    await until(() => sent.join("").length >= theirs.join("").length);
+    // By the worker's own answer, not by a time a busy machine can beat; `late` tells slow from lost.
+    const began = performance.now();
+    await term.inputSent(20_000);
+    const late = Math.round(performance.now() - began);
     await frames(2);
-    check(`${name}: the program gets what xterm sends`, () => sent.join("") === theirs.join("") && sent.join("") === expected, () => ({ rust: sent.join(""), xterm: theirs.join(""), expected }));
+    check(`${name}: the program gets what xterm sends`, () => sent.join("") === theirs.join("") && sent.join("") === expected, () => ({ rust: sent.join(""), xterm: theirs.join(""), expected, late, unsent: term.unsentInput }));
+    if (late > 1_000) console.warn(`${name}: the worker answered after ${late} ms`);
     term.dispose();
     other.dispose();
     beside.remove();
