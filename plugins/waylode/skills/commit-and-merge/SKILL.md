@@ -26,7 +26,7 @@ Pass the absolute `repo_path` on every MCP call.
 
 ## Repository settings
 
-Settings live in the repository's local git config (under the `gitpulse.*` compat namespace). Every worktree of the clone shares them, and none of them is committed.
+Settings live in the repository's local git config (under the `gitpulse.*` compat namespace). Every worktree of the clone shares them; none is committed.
 
 | Key | Meaning | Default |
 |---|---|---|
