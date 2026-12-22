@@ -9,8 +9,8 @@ Before opening your first repository:
 1. **Install in `/Applications` (macOS):** Drag `Waylode.app` out of the DMG into
    `/Applications` before launching so macOS does not run it under temporary App
    Translocation (which breaks permission persistence and blocks CLI agent linking).
-   For ad-hoc beta builds you choose to trust, clear quarantine with
-   `xattr -dr com.apple.quarantine /Applications/Waylode.app`.
+   Builds from beta.2 on are signed and notarized by Apple; for beta.1, see
+   [Install](INSTALLATION.md#macos).
 2. **Take the 9-step interactive walkthrough:** It opens automatically on first launch
    and covers repository trust, all 5 views, **Fleet**, **Agents**, the **Terminal Dock**,
    the shared task board, connecting agents, privacy & permissions, and `⌘K` power tips.
