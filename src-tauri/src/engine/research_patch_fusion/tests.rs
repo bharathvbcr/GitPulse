@@ -60,6 +60,7 @@ fn metrics_with_ci(all_passed: bool, failed: usize, churn: usize) -> CandidateMe
             insertions: churn,
             deletions: 0,
         },
+        dirty_files: 0,
         duration_ms: 1000,
         cost_usd: 0.01,
     }
