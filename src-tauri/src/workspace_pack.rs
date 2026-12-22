@@ -306,7 +306,7 @@ pub fn pack_workspace(opts: &PackOptions) -> Result<PackReport, String> {
             };
 
         // 1. Workbench database (Manvi/Waylode profile store)
-        let workbench_src = opts.profile_dir.join("workbench.sqlite");
+        let workbench_src = crate::workbench::board_adoption::settled_board_in(&opts.profile_dir)?;
         if workbench_src.is_file() {
             let dst = stage.join("workbench.sqlite");
             snapshot_sqlite(&workbench_src, &dst)?;
@@ -675,9 +675,10 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
         let mut places = Vec::with_capacity(extracted.len());
         for (entry, _) in &extracted {
             let (folder, dest) = match entry.kind {
-                PackEntryKind::WorkbenchSqlite => {
-                    (&opts.profile_dir, opts.profile_dir.join("workbench.sqlite"))
-                }
+                PackEntryKind::WorkbenchSqlite => (
+                    &opts.profile_dir,
+                    crate::workbench::board_adoption::board_in(&opts.profile_dir),
+                ),
                 PackEntryKind::TerminalSessionsJsonl => (
                     &opts.profile_dir,
                     opts.profile_dir.join("terminal-sessions.v1.jsonl"),
@@ -879,12 +880,13 @@ mod tests {
         // 2. Seed workbench.sqlite, ledger.sqlite, terminal-sessions.v1.jsonl, devmap.sqlite,
         //    and stacked base.sqlite + stack_lease.json.
         seed_valid_sqlite(
-            &profile_a.join("workbench.sqlite"),
+            &crate::workbench::board_adoption::board_in(&profile_a),
             "CREATE TABLE work_repositories (id TEXT PRIMARY KEY, identity_key TEXT);
              INSERT INTO work_repositories VALUES ('r1', 'placeholder');",
         );
         {
-            let conn = Connection::open(profile_a.join("workbench.sqlite")).unwrap();
+            let conn =
+                Connection::open(crate::workbench::board_adoption::board_in(&profile_a)).unwrap();
             conn.execute(
                 "UPDATE work_repositories SET identity_key = ?1 WHERE id = 'r1'",
                 [&portable_id],
@@ -1137,7 +1139,7 @@ mod tests {
             "expected SQLite integrity refusal, got: {err}"
         );
         // Live destination must remain untouched.
-        assert!(!profile_b.join("workbench.sqlite").exists());
+        assert!(!crate::workbench::board_adoption::board_in(&profile_b).exists());
 
         // Now test tampered StackLease base.sqlite sha256 mismatch.
         let lease_a = devmap_extract::paths::stack_lease_path(&repo_a_canon);

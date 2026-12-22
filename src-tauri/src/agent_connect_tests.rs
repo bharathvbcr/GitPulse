@@ -420,13 +420,35 @@ fn an_existing_registration_with_another_command_is_left_alone() {
     let runner = FakeRunner::new(vec![(
         "/fake/bin/claude",
         true,
-        "waylode:\n  Command: waylode-mcp\n",
+        "waylode:\n  Command: /opt/other/waylode-mcp\n",
     )]);
     let only_claude = |n: &str| (n == "claude").then(|| "/fake/bin/claude".to_string());
     let out = apply(&env(&fx, &runner, &only_claude));
     let reg = action(&out.plan, "register:claude");
     assert_eq!(reg.state, ConnectActionState::Blocked);
-    assert!(reg.detail.contains("`waylode-mcp`"));
+    assert!(reg.detail.contains("`/opt/other/waylode-mcp`"));
+    assert!(runner.adds().is_empty());
+}
+
+/// The bare name is another command only until `~/.local/bin/waylode-mcp` is
+/// this app's own link. Connect makes that link, and the registration that
+/// starts it by name is then this app's.
+#[cfg(unix)]
+#[test]
+fn a_bare_registration_is_this_apps_once_its_link_is_made() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![(
+        "/fake/bin/claude",
+        true,
+        "waylode:\n  Command: waylode-mcp\n",
+    )]);
+    let env = env(&fx, &runner, &only_claude);
+    let before = build_plan(&env);
+    let reg = action(&before, "register:claude");
+    assert_eq!(reg.state, ConnectActionState::Blocked, "{}", reg.detail);
+    let after = apply(&env);
+    let reg = action(&after.plan, "register:claude");
+    assert_eq!(reg.state, ConnectActionState::Done, "{}", reg.detail);
     assert!(runner.adds().is_empty());
 }
 
@@ -705,7 +727,7 @@ fn a_different_registration_shows_the_commands_that_switch_it() {
         (
             "/fake/bin/claude",
             true,
-            "waylode:\n  Scope: Local config (private to you in this project)\n  Command: waylode-mcp\n",
+            "waylode:\n  Scope: Local config (private to you in this project)\n  Command: /opt/other/waylode-mcp\n",
         ),
         ("/fake/bin/codex", true, codex_json),
     ]);

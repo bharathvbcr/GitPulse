@@ -72,7 +72,6 @@ fn trust_folder(path: &Path) {
     let preview = folder::inspect_in(&root, &text(path), &none()).unwrap();
     folder::grant_confirmed_in(
         &root,
-        None,
         &text(path),
         &preview.identity,
         GrantSource::Cli,
@@ -663,7 +662,7 @@ fn a_checkout_that_stops_being_a_member_after_it_was_read_is_refused_not_covered
         folder::covering(&root, &read, &member_of_repository).unwrap(),
         folder::Cover::NotMember
     );
-    let resolved = resolve_in(&root, None, &read).unwrap();
+    let resolved = resolve_in(&root, &read).unwrap();
     assert_eq!(resolved.scope, TrustScope::None);
     assert!(
         !resolved.always_ask && resolved.not_inert.is_none(),
@@ -758,7 +757,7 @@ fn a_checkout_that_stops_being_a_member_after_the_inert_test_is_refused() {
     let root = persistent_root().unwrap();
     let read = identity(&text(&linked)).unwrap();
     assert_eq!(
-        resolve_in(&root, None, &read).unwrap().scope,
+        resolve_in(&root, &read).unwrap().scope,
         TrustScope::Inert,
         "the fixture is an inert member before the race"
     );
@@ -766,7 +765,7 @@ fn a_checkout_that_stops_being_a_member_after_the_inert_test_is_refused() {
     let elsewhere = holder.path().join("elsewhere/.git");
     let swap = || fs::write(&entry, format!("{}\n", elsewhere.display())).unwrap();
     let race = RaceAfterFirstRead::new(&swap);
-    let resolved = resolve_in_with(&root, None, &read, &|current| race.read(current)).unwrap();
+    let resolved = resolve_in_with(&root, &read, &|current| race.read(current)).unwrap();
     assert_eq!(resolved.scope, TrustScope::None);
     assert!(!resolved.always_ask && resolved.not_inert.is_none());
     assert_eq!(
@@ -787,7 +786,7 @@ fn a_checkout_that_stops_being_a_member_is_not_given_the_inert_tests_reason() {
     let read = identity(&text(repo.path())).unwrap();
     let swap = || break_membership(repo.path());
     let race = RaceAfterFirstRead::new(&swap);
-    let resolved = resolve_in_with(&root, None, &read, &|current| race.read(current)).unwrap();
+    let resolved = resolve_in_with(&root, &read, &|current| race.read(current)).unwrap();
     assert!(
         inert::assess_repository(
             &read.common_dir.path,
@@ -925,7 +924,6 @@ fn granting_a_refused_folder_records_nothing() {
     assert!(preview.refused.is_some());
     let error = folder::grant_confirmed_in(
         &root,
-        None,
         &text(dir.path()),
         &preview.identity,
         GrantSource::Cli,
@@ -949,7 +947,6 @@ fn a_declined_or_changed_folder_grant_records_nothing() {
     let shown = std::cell::RefCell::new(String::new());
     let declined = folder::grant_confirmed_in(
         &root,
-        None,
         &text(dir.path()),
         &preview.identity,
         GrantSource::Desktop,
@@ -978,7 +975,6 @@ fn a_declined_or_changed_folder_grant_records_nothing() {
     let stale = r#"{"path":"/x"}"#;
     let changed = folder::grant_confirmed_in(
         &root,
-        None,
         &text(dir.path()),
         stale,
         GrantSource::Desktop,
@@ -1003,7 +999,6 @@ fn only_so_many_folders_can_be_trusted_and_a_re_grant_does_not_use_a_slot() {
         let preview = folder::inspect_in(root.path(), &text(path), &none()).unwrap();
         folder::grant_confirmed_in(
             root.path(),
-            None,
             &text(path),
             &preview.identity,
             GrantSource::Cli,
@@ -1250,10 +1245,20 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     // because it is Git reads plus one bounded plain file read (see
     // `stack_info_answers_for_an_inert_repository_and_runs_nothing_a_hostile_one_names`).
     // Only it moved; its write sibling `waylode_stack_restack` stays refused.
+    //
+    // The four pull request reads run `gh` against the remote the repository's
+    // own configuration names, with the person's GitHub sign-in. They take the
+    // full trust check (`github::list_pull_requests_for_repo`,
+    // `view_pull_request`, `discover_github_remote`), and the owner decided on
+    // 2026-12-22 that they stay refused in an inert repository.
     const NEEDS_APPROVAL: &[&str] = &[
         "waylode_agent_peek",
         "waylode_agent_peers",
         "waylode_agent_status",
+        "waylode_pr_checks",
+        "waylode_pr_list",
+        "waylode_pr_order",
+        "waylode_pr_view",
     ];
 
     let inert = repo();
@@ -1565,7 +1570,6 @@ fn declining_the_folder_dialog_is_ok_false_and_every_other_refusal_stays_an_erro
         folder::outcome(confirm, |ask| {
             folder::grant_confirmed_in(
                 root.path(),
-                None,
                 &path,
                 expected,
                 GrantSource::Desktop,
@@ -1604,7 +1608,6 @@ fn a_refused_folder_is_an_error_not_a_declined_dialog() {
         |ask| {
             folder::grant_confirmed_in(
                 root.path(),
-                None,
                 "/definitely/not/a/folder",
                 "identity",
                 GrantSource::Desktop,
@@ -1630,7 +1633,6 @@ fn the_folder_listing_carries_what_it_could_not_read() {
     let preview = folder::inspect_in(root.path(), &text(folder_a.path()), &none()).unwrap();
     folder::grant_confirmed_in(
         root.path(),
-        None,
         &text(folder_a.path()),
         &preview.identity,
         GrantSource::Desktop,
@@ -1696,7 +1698,6 @@ fn a_folder_other_accounts_can_write_is_refused_sticky_or_not() {
         assert!(why.contains("write"), "{why}");
         let error = folder::grant_confirmed_in(
             &root,
-            None,
             &text(&code),
             &preview.identity,
             GrantSource::Cli,

@@ -16995,10 +16995,18 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
                 GitReader::branch_stats(walked_root.to_str().unwrap())
             })
             .unwrap();
+            // The per-tip walk is in-process, so it starts no `rev-list`.
+            use crate::engine::worktree::read_log;
+            assert_eq!(rev_lists(&walked_root), 0, "a tip was walked by a child");
             assert_eq!(
-                rev_lists(&walked_root),
+                read_log::reads_of(read_log::Kind::AheadBehind, &walked_root),
                 3,
                 "one walk per tip when the listing fails"
+            );
+            assert_eq!(
+                read_log::reads_of(read_log::Kind::AheadBehind, &listed_root),
+                0,
+                "the listing's counts were walked again"
             );
             assert_eq!(summary(&listed), summary(&walked));
         });

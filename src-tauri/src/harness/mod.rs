@@ -2594,21 +2594,15 @@ mod scope_tests {
         }))
     }
 
-    /// `git worktree list` children spawned in `cwd` while `f` ran.
+    /// Worktree listings of `cwd` read while `f` ran, in-process or by git.
     #[cfg(unix)]
     fn family_resolutions<T>(cwd: &str, f: impl FnOnce() -> T) -> (T, usize) {
         let cwd = std::path::Path::new(cwd);
-        let before = crate::engine::process::spawn_log::spawns_in(cwd).len();
+        use crate::engine::worktree::read_log;
+        let listings = || read_log::reads_of(read_log::Kind::Listing, cwd);
+        let before = listings();
         let value = f();
-        let count = crate::engine::process::spawn_log::spawns_in(cwd)
-            .into_iter()
-            .skip(before)
-            .filter(|argv| {
-                argv.windows(2)
-                    .any(|w| w[0] == "worktree" && w[1] == "list")
-            })
-            .count();
-        (value, count)
+        (value, listings() - before)
     }
 
     /// One gated action resolves its worktree family once. The scope lookup

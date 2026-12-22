@@ -65,11 +65,15 @@ fn truncated_and_all_unknown_answers_match_the_output_schema() {
     let (main, _parent, linked) = repo_with_worktrees(3);
     let root = main.path().canonicalize().unwrap();
     for (n, lane) in linked.iter().enumerate() {
+        // One path every lane changed: pairs that share none are skipped as
+        // disjoint, and a pair cap has nothing to cut.
+        write(lane, "shared.txt", &format!("lane {n}\n"));
         commit_file(lane, &format!("lane{n}.txt"), "work\n");
     }
     let path = root.to_str().unwrap();
     let truncated = json!(merge_conflicts_within(path, 2, Duration::from_secs(120)));
-    assert_eq!(truncated["truncated"], true);
+    assert_eq!(truncated["truncated"], true, "{truncated}");
+    assert_eq!(truncated["pairs_checked"], 2, "{truncated}");
     assert!(
         violations(&truncated).is_empty(),
         "{:?}\n{truncated}",

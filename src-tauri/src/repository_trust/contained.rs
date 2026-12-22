@@ -1633,7 +1633,6 @@ mod tests {
         let yes = |_: &str, _: &str| true;
         folder::grant_confirmed_in(
             &store,
-            None,
             above,
             &preview.identity,
             GrantSource::Cli,
@@ -1642,8 +1641,7 @@ mod tests {
         )
         .unwrap();
         let scope = |path: &Path| {
-            let found =
-                resolve_in(&store, None, &identity(path.to_str().unwrap()).unwrap()).unwrap();
+            let found = resolve_in(&store, &identity(path.to_str().unwrap()).unwrap()).unwrap();
             (found.scope, found.not_inert)
         };
         git_in(&repo.join("loose"), &["config", "core.sshCommand", "x"]);

@@ -4624,10 +4624,17 @@ fn the_prune_scope_surfaces_and_prunes_missing_prunable_worktrees() {
         &root,
         super::ReclaimScopes {
             prune_worktrees: true,
+            // On by default, and it reads this computer's real session folders:
+            // more of those than it examines, and no preview here is complete.
+            agent_scratch_builds: false,
             ..Default::default()
         },
     );
     let preview = cleaner.inventory().unwrap();
+    assert!(
+        preview.scopes_complete,
+        "no run may use a scope whose preview did not finish: {preview:?}"
+    );
     let prunable_candidates: Vec<_> = preview
         .candidates
         .iter()
@@ -4651,12 +4658,11 @@ fn the_prune_scope_surfaces_and_prunes_missing_prunable_worktrees() {
     let mut run = journaled_run(&cleaner, "prunable-run");
     {
         let _run_lock = cleaner.lock("run.lock").unwrap();
-        cleaner
-            .perform_with_gate(&saved, &mut run, |_, argv, _| {
-                gated.push(argv.map(<[String]>::to_vec));
-                Ok(())
-            })
-            .unwrap();
+        let outcome = cleaner.perform_with_gate(&saved, &mut run, |_, argv, _| {
+            gated.push(argv.map(<[String]>::to_vec));
+            Ok(())
+        });
+        assert!(outcome.is_ok(), "{outcome:?}: {run:?}");
     }
     assert_eq!(run.items[0].status, "completed", "{run:?}");
     assert!(

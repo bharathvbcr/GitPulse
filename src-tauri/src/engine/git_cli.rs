@@ -4939,6 +4939,9 @@ mod tests {
             .iter()
             .map(|dir| spawn_log::spawns_in(dir).len())
             .collect();
+        use crate::engine::worktree::read_log;
+        let listings = || read_log::in_process(read_log::Kind::Listing, &farm.dirs[0]).len();
+        let listings_before = listings();
         let output = crate::hooks::run_collision_guard(&crate::hooks::HookInput {
             hook_event_name: "PreToolUse".to_string(),
             tool_name: "Edit".to_string(),
@@ -4969,9 +4972,11 @@ mod tests {
         }
         assert!(!output.is_silent() || total > 0, "the guard did not run");
         assert_eq!(
-            total, 4,
+            total, 3,
             "the hook's spend changed: {table:?}; if this is the hooks-half cut, lower the pin"
         );
+        // The fourth was the worktree listing, now read in-process: still once.
+        assert_eq!(listings() - listings_before, 1, "worktree listings");
     }
 
     /// Through the real runner: the cancelled read is an error, so no caller

@@ -438,7 +438,6 @@ pub fn grant_confirmed_with(
 ) -> Result<(), CommandError> {
     grant_confirmed_in(
         &super::persistent_root()?,
-        super::legacy_persistent_root().as_deref(),
         path,
         expected_identity,
         source,
@@ -449,7 +448,6 @@ pub fn grant_confirmed_with(
 
 pub(crate) fn grant_confirmed_in(
     root: &Path,
-    legacy: Option<&Path>,
     path: &str,
     expected_identity: &str,
     source: GrantSource,
@@ -486,10 +484,6 @@ pub(crate) fn grant_confirmed_in(
         granted_by: Some(source),
         granted_at: Some(super::now_secs()),
     };
-    // A folder record is the first write that can create `root`. Once `root`
-    // exists the pre-rename store is no longer read, so what it holds has to be
-    // copied in first or every approval made before the rename would vanish.
-    super::materialize_from_legacy_if_needed(root, legacy)?;
     fs::create_dir_all(root).map_err(|e| format!("Cannot create repository trust storage: {e}"))?;
     // The same lock and the same publish as every grant. The cap is counted under
     // the lock, so two grants racing cannot both pass it, and a re-grant of a

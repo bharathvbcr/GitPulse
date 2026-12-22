@@ -3541,8 +3541,9 @@ mod tests {
         thread::sleep(DEBOUNCE_QUIET + Duration::from_millis(100));
 
         // 2. A .git-only write still triggers through the recursive watch.
-        //    Retry-bounded for the same reason as above; each attempt uses a
-        //    fresh name inside `.git` so no state carries between attempts.
+        //    Retry-bounded for the same reason as above; each attempt writes
+        //    fresh content. The file is one the filter passes on: names it does
+        //    not know inside the git directory are dropped as noise.
         //    `.git` writes are not listed in `paths`, so a probe cannot be
         //    named: the predicate ignores it and ANY GitState callback
         //    satisfies it, including a stray one from earlier setup. The
@@ -3553,7 +3554,7 @@ mod tests {
             &rx,
             PRIME_DEADLINE,
             "gitpulse-probe",
-            |name| std::fs::write(root.join(".git").join(name), "x").unwrap(),
+            |name| std::fs::write(root.join(".git/MERGE_HEAD"), name).unwrap(),
             |payload, _| payload.change.kinds.contains(&ChangeKind::GitState),
         );
         assert!(
@@ -5211,8 +5212,8 @@ mod tests {
     }
 
     /// The leaf-name rules target transient FILES: a directory whose name
-    /// matches the deny list (`gc.log*`, `*.lock`, ...) must still fire
-    /// repo-changed when it appears inside the git directory.
+    /// matches the deny list (`gc.log*`, ...) must still fire repo-changed when
+    /// it appears among the refs, where it is the first part of a branch name.
     #[test]
     fn watch_loop_directory_named_like_noise_still_triggers() {
         let temp = TempDir::new().unwrap();
@@ -5223,7 +5224,8 @@ mod tests {
         let dir_deadline = Instant::now() + PRIME_DEADLINE;
         let mut n = 0u32;
         loop {
-            std::fs::create_dir_all(git_dir.join(format!("gc.log.attempt-{n}"))).unwrap();
+            std::fs::create_dir_all(git_dir.join(format!("refs/heads/gc.log.attempt-{n}")))
+                .unwrap();
             n += 1;
             if rx
                 .recv_timeout(DEBOUNCE_QUIET + Duration::from_millis(200))
@@ -5233,7 +5235,7 @@ mod tests {
             }
             assert!(
                 Instant::now() < dir_deadline,
-                "directory creation inside .git must not be swallowed by the noise filter \
+                "directory creation among the refs must not be swallowed by the noise filter \
                  ({n} attempts within {PRIME_DEADLINE:?})"
             );
         }
@@ -6788,8 +6790,11 @@ mod tests {
         });
     }
 
-    /// Any event at all ends the skip: a plain edit, a write into an ignored
-    /// directory, and a touch of git-internal noise.
+    /// Any event that could change a status ends the skip: a plain edit, a
+    /// write into an ignored directory, and a change of this checkout's own Git
+    /// state. A lock file inside the git directory is none of those and leaves
+    /// it, or every idle sibling of a busy worktree would read again
+    /// (`EventFilter::is_ignorable_common_dir_event`).
     #[cfg(target_os = "macos")]
     #[test]
     fn any_event_at_all_makes_the_next_poll_read() {
@@ -6810,8 +6815,8 @@ mod tests {
                 ("a write into an ignored directory", |root| {
                     std::fs::write(root.join("out/build.o"), "x").unwrap()
                 }),
-                ("git-internal noise", |root| {
-                    std::fs::write(root.join(".git/index.lock"), "").unwrap()
+                ("this checkout's merge state", |root| {
+                    std::fs::write(root.join(".git/MERGE_HEAD"), "").unwrap()
                 }),
             ];
             for (what, act) in cases {
@@ -6828,6 +6833,63 @@ mod tests {
                 poll(state, path);
                 assert_eq!(reads_of(reads), before + 1, "and the read is kept again");
             }
+            wait_for_a_still_epoch(filter.skip());
+            let (epoch, before) = (filter.skip().epoch_now(), reads_of(reads));
+            std::fs::write(root.join(".git/index.lock"), "").unwrap();
+            thread::sleep(Duration::from_millis(1500));
+            assert_eq!(filter.skip().epoch_now(), epoch, "a lock file");
+            poll(state, path);
+            assert_eq!(reads_of(reads), before, "a lock file reads nothing");
+            // The same stream was alive all along: what comes after is seen.
+            std::fs::write(root.join("after.txt"), "x").unwrap();
+            wait_for("an edit after the lock file", || {
+                filter.skip().epoch_now() != epoch
+            });
+            poll(state, path);
+            assert_eq!(reads_of(reads), before + 1);
+        });
+    }
+
+    /// With real Git: a stash and a linked worktree added, switched and removed
+    /// elsewhere refresh this checkout, and its sibling staging a file does not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stashes_and_linked_worktrees_refresh_and_a_siblings_index_does_not() {
+        watched_repo_counting_status_reads(|state, path, root, _| {
+            std::fs::write(root.join("a.txt"), "one\n").unwrap();
+            git_in(root, &["add", "a.txt"]);
+            git_in(root, &["commit", "-m", "seed"]);
+            let elsewhere = TempDir::new().unwrap();
+            let sibling = elsewhere.path().join("sibling");
+            let named = sibling.to_string_lossy().into_owned();
+            start_watch_inner(state, path.to_string(), |_| {}).unwrap();
+            let filter = skip_of(state, path);
+            let moves = |what: &str, act: &dyn Fn()| {
+                wait_for_a_still_epoch(filter.skip());
+                let epoch = filter.skip().epoch_now();
+                act();
+                wait_for(what, || filter.skip().epoch_now() != epoch);
+            };
+            moves("a worktree added", &|| {
+                git_in(root, &["worktree", "add", "--detach", &named]);
+            });
+            // Made in the sibling, so this checkout's files stay as they are.
+            std::fs::write(sibling.join("a.txt"), "two\n").unwrap();
+            moves("a stash made in the sibling", &|| {
+                git_in(&sibling, &["stash", "push"]);
+            });
+            moves("the sibling's HEAD", &|| {
+                git_in(&sibling, &["checkout", "-b", "topic"]);
+            });
+            wait_for_a_still_epoch(filter.skip());
+            let epoch = filter.skip().epoch_now();
+            std::fs::write(sibling.join("b.txt"), "b\n").unwrap();
+            git_in(&sibling, &["add", "b.txt"]);
+            thread::sleep(Duration::from_millis(1500));
+            assert_eq!(filter.skip().epoch_now(), epoch, "a sibling's index");
+            moves("a worktree removed", &|| {
+                git_in(root, &["worktree", "remove", "--force", &named]);
+            });
         });
     }
 

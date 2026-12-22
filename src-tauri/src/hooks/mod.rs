@@ -10239,12 +10239,14 @@ done
     /// Where each directory's spawn log and in-process status log stood, to
     /// count only what follows.
     #[cfg(unix)]
-    fn spawn_marks(dirs: &[std::path::PathBuf]) -> Vec<(usize, usize)> {
+    fn spawn_marks(dirs: &[std::path::PathBuf]) -> Vec<(usize, usize, usize)> {
+        use crate::engine::worktree::read_log;
         dirs.iter()
             .map(|dir| {
                 (
                     crate::engine::process::spawn_log::spawns_in(dir).len(),
                     crate::engine::worktree::status_reads::in_dir(dir).len(),
+                    read_log::in_process(read_log::Kind::Listing, dir).len(),
                 )
             })
             .collect()
@@ -10254,6 +10256,8 @@ done
     #[cfg(unix)]
     #[derive(Debug)]
     struct SpawnCost {
+        /// Worktree-list reads by either route: a `git worktree` child, or a
+        /// read made in-process, which leaves nothing in the spawn log.
         worktree_list: usize,
         /// Status reads by either backend: a `git status` child, or an
         /// unfiltered read made in-process by `gix` (no child, so the spawn
@@ -10271,31 +10275,39 @@ done
         }
     }
 
-    /// Git children started, and in-process status reads made, in `dirs`
-    /// since `marks`.
+    /// Git children started, and in-process status and worktree-list reads
+    /// made, in `dirs` since `marks`.
     #[cfg(unix)]
-    fn spawn_cost(dirs: &[std::path::PathBuf], marks: &[(usize, usize)]) -> SpawnCost {
+    fn spawn_cost(dirs: &[std::path::PathBuf], marks: &[(usize, usize, usize)]) -> SpawnCost {
+        use crate::engine::worktree::read_log;
         use crate::engine::worktree::status_reads::{self, StatusBackend};
         let argvs: Vec<Vec<String>> = dirs
             .iter()
             .zip(marks)
-            .flat_map(|(dir, (mark, _))| {
+            .flat_map(|(dir, (mark, _, _))| {
                 crate::engine::process::spawn_log::spawns_in(dir)[*mark..].to_vec()
             })
             .collect();
+        let listed_in_process: usize = dirs
+            .iter()
+            .zip(marks)
+            .map(|(dir, (_, _, mark))| {
+                read_log::in_process(read_log::Kind::Listing, dir).len() - mark
+            })
+            .sum();
         let in_process = dirs
             .iter()
             .zip(marks)
-            .flat_map(|(dir, (_, mark))| status_reads::in_dir(dir)[*mark..].to_vec())
+            .flat_map(|(dir, (_, mark, _))| status_reads::in_dir(dir)[*mark..].to_vec())
             .filter(|(backend, _)| *backend == StatusBackend::Gix)
             .count();
         let has = |argv: &[String], word: &str| argv.iter().any(|arg| arg == word);
-        let worktree_list = argvs.iter().filter(|a| has(a, "worktree")).count();
+        let worktree_children = argvs.iter().filter(|a| has(a, "worktree")).count();
         let status_children = argvs.iter().filter(|a| has(a, "status")).count();
         SpawnCost {
-            worktree_list,
+            worktree_list: worktree_children + listed_in_process,
             status: status_children + in_process,
-            other: argvs.len() - worktree_list - status_children,
+            other: argvs.len() - worktree_children - status_children,
         }
     }
 
@@ -17411,7 +17423,8 @@ done
 
         let facts = collision_facts(&risk, repo.path(), "cross.rs", &no_sessions);
 
-        // 1. Off -> advisory only.
+        // 1. Off -> the guard adds nothing. The lane declared this file, and a
+        //    declared claim asks in every mode (Settings says so).
         let (off_w, off_e) = claim_guard_decision(
             &facts,
             &notices,
@@ -17424,8 +17437,34 @@ done
                 .hook_specific_output
                 .as_ref()
                 .and_then(|s| s.permission_decision),
-            None
+            Some(PermissionDecision::Ask)
         );
+        assert!(
+            !said(&off_w).contains("is actively claimed in another worktree"),
+            "{}",
+            said(&off_w)
+        );
+
+        //    A live claim nobody declared is the guard's alone: Off says nothing.
+        let mut undeclared = claim_notices(repo.path(), &risk, "cross.rs", "session-b");
+        undeclared.declared_claims.clear();
+        assert!(undeclared.cross_worktree_holder.is_some());
+        for (mode, asks) in [
+            (SharedCheckoutGuardMode::Off, None),
+            (SharedCheckoutGuardMode::Ask, Some(PermissionDecision::Ask)),
+        ] {
+            let (output, enforced) =
+                claim_guard_decision(&facts, &undeclared, SharedCheckoutGuardMode::Ask, mode);
+            assert!(enforced.is_none());
+            assert_eq!(
+                output
+                    .hook_specific_output
+                    .as_ref()
+                    .and_then(|s| s.permission_decision),
+                asks,
+                "{mode:?}"
+            );
+        }
 
         // 2. Ask -> PermissionDecision::Ask naming lane, branch, and age (waived by bypassPermissions).
         let (ask_w, ask_e) = claim_guard_decision(

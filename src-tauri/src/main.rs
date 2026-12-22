@@ -82,8 +82,11 @@ fn main() {
         // did not finish ends this tick before the cleaner runs: cleaning an
         // empty Waylode/ profile is what aborting the migration prevents.
         // launchd runs the next tick in 60 s.
-        if let Err(reason) = waylode_lib::tool_config::migrate_profile_dir(None, |_| false) {
-            log::error!("Background cleanup skipped, profile migration blocked: {reason}");
+        if let Err(reason) = waylode_lib::tool_config::migrate_profile_dir(None, |_| {
+            waylode_lib::tool_config::MigrationAnswer::Quit
+        }) {
+            log::error!("Background cleanup skipped, {reason}");
+            eprintln!("{reason}");
             waylode_lib::procguard::exit(1);
         }
         let _signals = waylode_lib::procguard::install_signal_handlers();
