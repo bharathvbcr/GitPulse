@@ -794,6 +794,70 @@ mod tests {
         ACTIVE_WORKTREES_HIGHWATER.store(prev_high, Ordering::Relaxed);
     }
 
+    /// `git worktree add --relative-paths` leaves the repository at format
+    /// version 1 with `extensions.relativeWorktrees` set and relative links in
+    /// the worktree. gix opens it from both checkouts, so such a repository
+    /// keeps the in-process reads. Written by hand, so any git runs this.
+    #[test]
+    fn a_repository_with_relative_worktrees_opens_from_every_checkout() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical");
+        let (repo, linked) = (root.join("repo"), root.join("linked"));
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "lane",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        crate::test_support::trust_repo(&repo);
+        std::fs::write(
+            linked.join(".git"),
+            "gitdir: ../repo/.git/worktrees/linked\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".git/worktrees/linked/gitdir"),
+            "../../../../linked/.git\n",
+        )
+        .unwrap();
+        let config = repo.join(".git/config");
+        let v0 = std::fs::read_to_string(&config).unwrap();
+        assert!(v0.contains("repositoryformatversion = 0"), "{v0}");
+        let extension = "[extensions]\n\trelativeWorktrees = true\n";
+        let v1 = v0.replace("repositoryformatversion = 0", "repositoryformatversion = 1");
+        std::fs::write(&config, format!("{v1}{extension}")).unwrap();
+
+        for checkout in [&repo, &linked] {
+            let opened = open_repo(checkout, "test relative worktrees")
+                .expect("admitted")
+                .unwrap_or_else(|| panic!("gix did not open {}", checkout.display()));
+            assert_eq!(opened.head_id().expect("HEAD").to_string(), head);
+            assert_eq!(
+                opened.workdir().and_then(|dir| dir.canonicalize().ok()),
+                Some(checkout.clone())
+            );
+            let snapshot = opened.config_snapshot();
+            assert_eq!(snapshot.boolean("extensions.relativeWorktrees"), Some(true));
+            assert_eq!(snapshot.integer("core.repositoryformatversion"), Some(1));
+        }
+
+        // The control: gix does read the pair. The extension without format
+        // version 1 is refused, and the caller falls back to git.
+        std::fs::write(&config, format!("{v0}{extension}")).unwrap();
+        assert!(open_repo(&repo, "test control")
+            .expect("admitted")
+            .is_none());
+    }
+
     #[test]
     fn inprocess_ancestry_ahead_behind_and_config_snapshot_work_and_trim_idle_clears() {
         let tmp = tempfile::tempdir().expect("tempdir");
