@@ -451,7 +451,8 @@ fn match_segment_chars(pat: &[u8], s: &[u8]) -> bool {
 }
 
 /// Tokenizes a single simple shell command, returning `None` if it contains
-/// shell chaining, pipelines, subshell expansions, newlines, or redirections.
+/// shell chaining, pipelines, subshell expansions, newlines, or redirections, or an unquoted
+/// brace or glob: what those become is decided by the shell, after this looked.
 fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -472,6 +473,10 @@ fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
                 '"' => quote = None,
                 '\\' => {
                     let next = chars.next()?;
+                    // In double quotes a backslash is itself before anything else.
+                    if !matches!(next, '"' | '\\' | '$' | '`') {
+                        current.push('\\');
+                    }
                     current.push(next);
                 }
                 '$' | '`' => return None,
@@ -486,7 +491,8 @@ fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
                     }
                 }
                 '\n' | '\r' | '\0' | ';' | '|' | '&' | '<' | '>' | '`' => return None,
-                '$' => return None,
+                '$' | '{' | '}' | '*' | '?' | '[' | ']' | '(' | ')' => return None,
+                '#' | '!' if !in_token => return None,
                 '\'' => {
                     in_token = true;
                     quote = Some('\'');
@@ -719,6 +725,59 @@ fn extract_path_candidates(
     out
 }
 
+/// Every place the words after a grant's own (`rest`) may name, spelled from the repository
+/// root, or `None` when one of them could name a place this cannot read.
+///
+/// A word is an operand whether or not a file of that name exists, because a command may be
+/// about to make it. `known` is how many leading words the grant names itself.
+fn operands_after(tokens: &[String], known: usize, wd_rel: Option<&str>) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for token in tokens.iter().skip(known.max(1)) {
+        let named: Vec<&str> = match token.split_once('=') {
+            Some((_, value)) if token.starts_with('-') => vec![value],
+            Some((_, value)) => vec![token, value],
+            // `-tdocs` and `-t../docs` hold a value where `-rf` holds letters.
+            None if token.starts_with('-') => {
+                if token.starts_with("--") || token.len() <= 2 {
+                    continue;
+                }
+                return None;
+            }
+            None => vec![token],
+        };
+        for name in named {
+            let name = normalize_slash_path(name);
+            if name.is_empty() {
+                continue;
+            }
+            out.push(match wd_rel {
+                Some(wd) if !Path::new(&name).is_absolute() && !name.starts_with('~') => {
+                    format!("{wd}/{name}")
+                }
+                _ => name,
+            });
+        }
+    }
+    Some(out)
+}
+
+/// Whether a word after the grant's own holds a path this cannot read apart: a flag with a
+/// value attached to it, or a variable set in front of the program.
+fn hides_a_path(tokens: &[String], known: usize) -> bool {
+    let assigns = known == 0
+        && tokens.first().is_some_and(|first| {
+            first.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        });
+    assigns
+        || tokens.iter().skip(known.max(1)).any(|token| {
+            token.starts_with('-')
+                && !token.contains('=')
+                && (token.contains(['/', '\\', '~']) || token.contains(".."))
+        })
+}
+
 fn to_repo_relative(repo_root: &Path, candidate: &str) -> Option<String> {
     let normalized = normalize_slash_path(candidate);
     if normalized.is_empty() || normalized.contains('\0') {
@@ -772,7 +831,18 @@ pub(crate) fn check_grant_match_at(
         Ok(rel) => rel,
         Err(_) => return Ok(None),
     };
-    let path_candidates = extract_path_candidates(&cmd_tokens, &repo_root, wd_rel.as_deref());
+    let mut path_candidates = extract_path_candidates(&cmd_tokens, &repo_root, wd_rel.as_deref());
+    let assigned: Vec<String> = cmd_tokens
+        .iter()
+        .filter(|token| !token.starts_with('-'))
+        .filter_map(|token| token.split_once('=').map(|(_, value)| value.to_owned()))
+        .collect();
+    let program = vec![String::new()];
+    path_candidates.extend(extract_path_candidates(
+        &[program, assigned].concat(),
+        &repo_root,
+        wd_rel.as_deref(),
+    ));
     for cand in &path_candidates {
         if is_protected_path(&repo_root, cand) {
             return Ok(None);
@@ -789,15 +859,16 @@ pub(crate) fn check_grant_match_at(
         }
     }
     if targets.is_empty() {
-        if let Some(rel) = wd_rel {
+        if let Some(rel) = wd_rel.as_ref() {
             if !rel.is_empty() {
-                targets.push(rel);
+                targets.push(rel.clone());
             }
         }
     }
 
     let grants = list_active_grants_at(repo_path, now_secs)?;
     for grant in grants {
+        let mut known = 0usize;
         let matched_argv_prefix = if grant.argv_prefixes.is_empty() {
             None
         } else {
@@ -805,14 +876,48 @@ pub(crate) fn check_grant_match_at(
                 let Some(prefix_tokens) = tokenize_simple_command(prefix) else {
                     return false;
                 };
-                cmd_tokens.len() >= prefix_tokens.len()
-                    && cmd_tokens[..prefix_tokens.len()] == prefix_tokens[..]
+                let matches = cmd_tokens.len() >= prefix_tokens.len()
+                    && cmd_tokens[..prefix_tokens.len()] == prefix_tokens[..];
+                if matches {
+                    known = prefix_tokens.len();
+                }
+                matches
             });
             match found {
                 Some(p) => Some(p.clone()),
                 None => continue,
             }
         };
+
+        if hides_a_path(&cmd_tokens, known) {
+            continue;
+        }
+        let repo_wide = grant
+            .path_globs
+            .iter()
+            .find(|g| matches!(g.as_str(), "*" | "**" | "**/*" | "."))
+            .cloned();
+        // A grant for some folders has to know every place the command names. One for the
+        // whole repository only has to know that each is inside it, as checked above.
+        let mut targets = targets.clone();
+        if !grant.path_globs.is_empty() && repo_wide.is_none() {
+            let Some(operands) = operands_after(&cmd_tokens, known, wd_rel.as_deref()) else {
+                continue;
+            };
+            let named: Option<Vec<String>> = operands
+                .iter()
+                .map(|operand| {
+                    if is_protected_path(&repo_root, operand) {
+                        return None;
+                    }
+                    to_repo_relative(&repo_root, operand).filter(|rel| !rel.is_empty())
+                })
+                .collect();
+            let Some(named) = named else {
+                continue;
+            };
+            targets.extend(named);
+        }
 
         let matched_path_glob = if grant.path_globs.is_empty() {
             None
@@ -821,11 +926,6 @@ pub(crate) fn check_grant_match_at(
             // with no explicit path operand (protected paths were already
             // excluded above); narrower path globs like `src/**` require a
             // matching path operand or working_dir.
-            let repo_wide = grant
-                .path_globs
-                .iter()
-                .find(|g| matches!(g.as_str(), "*" | "**" | "**/*" | "."))
-                .cloned();
             match repo_wide {
                 Some(g) => Some(g),
                 None => continue,
@@ -1330,5 +1430,85 @@ mod tests {
             to_repo_relative(&alias_repo, &alias_ok).as_deref(),
             Some("src/new-file.rs")
         );
+    }
+
+    /// A grant for a folder covers a command only when every place it writes is known.
+    #[test]
+    fn a_folder_grant_does_not_cover_a_command_that_may_write_elsewhere() {
+        let repo = temp_repo();
+        let root = repo.path().canonicalize().unwrap();
+        let repo_str = root.to_str().unwrap();
+        for dir in ["src/sub", "docs"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let grant = |globs: &[&str], prefixes: &[&str]| {
+            create_grant_at(
+                repo_str,
+                CreateGrantRequest {
+                    granted_by: None,
+                    reason: "r".into(),
+                    path_globs: globs.iter().map(|g| (*g).into()).collect(),
+                    argv_prefixes: prefixes.iter().map(|p| (*p).into()).collect(),
+                    ttl_secs: 3600,
+                },
+                1_700_000_000,
+            )
+            .unwrap()
+        };
+        let granted = |command: &str, dir: Option<&str>| {
+            check_grant_match_at(repo_str, command, dir, 1_700_000_010)
+                .unwrap()
+                .is_some()
+        };
+        let folder = grant(&["src/**"], &[]);
+        for (command, dir) in [
+            ("rm src/{x,../docs/f}", None),
+            ("touch src/a{,/../../docs/b}", None),
+            ("rm src/*/f", None),
+            ("rm src/[ab]", None),
+            ("rm src/a?", None),
+            ("touch new.rs ../src/a.rs", Some("docs")),
+            ("touch src/a.rs new.rs", None),
+            ("cp -t../docs a.rs", Some("src")),
+            ("cp -tdocs src/a.rs", None),
+            ("cp --target-directory=docs src/a.rs", None),
+            ("cp --target-directory=new src/a.rs", None),
+            ("dd if=src/a of=docs/b", None),
+            ("dd if=a of=../docs/b", Some("src")),
+            ("GIT_DIR=../x rm src/a.rs", None),
+            ("rm -r . src/a.rs", None),
+        ] {
+            assert!(!granted(command, dir), "{command} in {dir:?}");
+        }
+        for (command, dir) in [
+            ("touch src/a.rs src/sub/new.rs", None),
+            ("touch 'src/{a}.rs' \"src/b*.rs\"", None),
+            ("rm -f src/a.rs", None),
+            ("rm -r -f -- src/sub", None),
+            ("cp --target-directory=src/sub src/a.rs", None),
+            ("touch new.rs", Some("src")),
+            ("touch ../src/a.rs", Some("docs")),
+        ] {
+            assert!(granted(command, dir), "{command} in {dir:?}");
+        }
+        revoke_grant(repo_str, &folder.id).unwrap();
+
+        // The words a grant names are the ones a person read, so they are not operands.
+        let named = grant(&["src/**"], &["rm -rf", "cargo test"]);
+        assert!(granted("rm -rf src/sub", None));
+        assert!(granted("cargo test --lib", Some("src")));
+        assert!(!granted("rm -rf src/sub docs", None));
+        revoke_grant(repo_str, &named.id).unwrap();
+
+        // A grant for the whole repository ends at the repository.
+        grant(&["**"], &[]);
+        assert!(granted("cp -r src docs/copy", None));
+        for command in [
+            "cp -t../elsewhere src/a",
+            "dd if=src/a of=../b",
+            "cp src/a {../b,c}",
+        ] {
+            assert!(!granted(command, None), "{command}");
+        }
     }
 }
