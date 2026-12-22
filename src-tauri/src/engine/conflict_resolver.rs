@@ -2785,6 +2785,7 @@ mod tests {
 
     #[test]
     fn tier1_toml_preserves_comments_spdx_multiline_arrays_and_bin_tables() {
+        // REUSE-IgnoreStart
         let base = "\
 # SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 # SPDX-License-Identifier: MIT OR Apache-2.0
@@ -2815,6 +2816,7 @@ path = \"src/bin/wl.rs\"
 # Core serialization
 serde = { version = \"1.0\", features = [\"derive\"] }
 ";
+        // REUSE-IgnoreEnd
 
         let ours = base.replace(
             "serde = { version = \"1.0\", features = [\"derive\"] }\n",
@@ -2836,8 +2838,10 @@ serde = { version = \"1.0\", features = [\"derive\"] }
         assert_eq!(res.verdict.outcome, FileResolutionOutcome::Resolved);
         let merged = String::from_utf8(res.verdict.resolved_bytes.unwrap()).unwrap();
 
+        // REUSE-IgnoreStart
         assert!(merged.contains("# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram"));
         assert!(merged.contains("# SPDX-License-Identifier: MIT OR Apache-2.0"));
+        // REUSE-IgnoreEnd
         assert!(merged.contains("name = \"demo\" # package name comment"));
         assert!(merged.contains("notes = \"\"\"\nmulti-line\ndescription\n\"\"\""));
         assert!(merged.contains("# Feature flags stay multi-line."));

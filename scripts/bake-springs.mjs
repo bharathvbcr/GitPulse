@@ -287,8 +287,10 @@ export function generate() {
   const lines = [
     // The REUSE header every first-party source file carries; emitted here so
     // regenerating keeps it and `--check` compares against the committed file.
+    // REUSE-IgnoreStart
     "// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram",
     "// SPDX-License-Identifier: MIT OR Apache-2.0",
+    // REUSE-IgnoreEnd
     "",
     "// GENERATED FILE - do not edit by hand.",
     "// Source: scripts/bake-springs.mjs (damped harmonic oscillator, unit mass, step response).",
