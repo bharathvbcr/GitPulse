@@ -88,16 +88,114 @@ describe("runBootSequence", () => {
     await runBootSequence(h.deps, [...RECENTS], {} as never);
     expect(h.log).toEqual([
       "subscribe-native-shell",
+      "listen-repo-changed",
+      "track",
       "track",
       "take-pending-open",
       "restore-workspace",
       "open-repo:/repos/external",
       "sync-recent-menu:[/repos/alpha|/repos/beta]",
-      "listen-repo-changed",
-      "track",
     ]);
     expect(h.errors).toEqual([]);
     expect(h.tracked).toHaveLength(2);
+  });
+
+  it("registers listenRepoChanged concurrently with subscribeNativeShell and bootSnapshot", async () => {
+    const events: string[] = [];
+    let releaseShell!: () => void;
+    let releaseRepoChanged!: () => void;
+    let releaseSnapshot!: () => void;
+
+    const h = createHarness({
+      subscribeNativeShell: () =>
+        new Promise<() => void>((resolve) => {
+          events.push("native-shell:start");
+          releaseShell = () => {
+            events.push("native-shell:end");
+            resolve(() => {});
+          };
+        }),
+      listenRepoChanged: () =>
+        new Promise<() => void>((resolve) => {
+          events.push("repo-changed:start");
+          releaseRepoChanged = () => {
+            events.push("repo-changed:end");
+            resolve(() => {});
+          };
+        }),
+      bootSnapshot: () =>
+        new Promise<BootSnapshot>((resolve) => {
+          events.push("boot-snapshot:start");
+          releaseSnapshot = () => {
+            events.push("boot-snapshot:end");
+            resolve(makeHealthySnapshot());
+          };
+        }),
+    });
+
+    const bootPromise = runBootSequence(h.deps, [...RECENTS], {} as never);
+    // All three tasks must start before any of them settles.
+    expect(events).toEqual([
+      "native-shell:start",
+      "repo-changed:start",
+      "boot-snapshot:start",
+    ]);
+
+    releaseRepoChanged();
+    releaseSnapshot();
+    releaseShell();
+    await bootPromise;
+    expect(events).toEqual([
+      "native-shell:start",
+      "repo-changed:start",
+      "boot-snapshot:start",
+      "repo-changed:end",
+      "boot-snapshot:end",
+      "native-shell:end",
+    ]);
+    expect(h.errors).toEqual([]);
+    expect(h.tracked).toHaveLength(2);
+  });
+
+  it("does not block bootPromise on syncRecentMenu and still reports late menu errors", async () => {
+    let resolveMenu!: () => void;
+    let menuFinished = false;
+    const h = createHarness({
+      syncRecentMenu: () =>
+        new Promise<void>((resolve) => {
+          h.log.push("sync-recent-menu:start");
+          resolveMenu = () => {
+            menuFinished = true;
+            h.log.push("sync-recent-menu:end");
+            resolve();
+          };
+        }),
+    });
+
+    await runBootSequence(h.deps, [...RECENTS], {} as never);
+    // bootPromise resolved while syncRecentMenu is still pending.
+    expect(h.log).toContain("sync-recent-menu:start");
+    expect(menuFinished).toBe(false);
+
+    resolveMenu();
+    await Promise.resolve();
+    expect(menuFinished).toBe(true);
+    expect(h.errors).toEqual([]);
+
+    // Late rejection from syncRecentMenu is reported via onError without throwing.
+    let rejectMenu!: (err: unknown) => void;
+    const lateErr = new Error("menu ipc failed late");
+    const h2 = createHarness({
+      syncRecentMenu: () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectMenu = reject;
+        }),
+    });
+    await runBootSequence(h2.deps, [...RECENTS], {} as never);
+    expect(h2.errors).toEqual([]);
+    rejectMenu(lateErr);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(h2.errors).toEqual([{ step: "recent-menu", err: lateErr }]);
   });
 
   it("skips open-pending when no external intent is queued", async () => {
@@ -533,20 +631,21 @@ describe("coalesced boot snapshot and 4-tab startup IPC budget", () => {
 
     expect(errors).toEqual([]);
     expect(appliedSnapshot).not.toBeNull();
-    // All 4 tabs are visible in the tab bar immediately.
+    // All 4 tabs are visible in the tab bar immediately, with the active tab
+    // showing its inline loading state until post-ready hydration finishes.
     const state = get(store);
     expect(state.openTabs).toHaveLength(4);
-    expect(state.openTabs.find((tab) => tab.id === state.activeTabId)?.path).toBe("/workspace/alpha");
+    const activeTab = state.openTabs.find((tab) => tab.id === state.activeTabId);
+    expect(activeTab?.path).toBe("/workspace/alpha");
+    expect(state.isLoading).toBe(true);
 
-    // Eager IPC budget before cmd_main_ready: <= 8 total IPCs.
+    // Eager IPC budget before cmd_main_ready: <= 8 total IPCs (only boot snapshot + active repo resolve).
     expect(ipcCalls.length).toBeLessThanOrEqual(8);
     expect(ipcCalls.filter((c) => c.cmd === "cmd_boot_snapshot")).toHaveLength(1);
 
-    // Exactly 1 tab (the active tab) hydrated; 0 background tabs hydrated.
-    const hydratedRepos = new Set(
-      ipcCalls.filter((c) => c.cmd === "cmd_get_status" && c.repoPath).map((c) => c.repoPath),
-    );
-    expect([...hydratedRepos]).toEqual(["/workspace/alpha"]);
+    // 0 repo status/branch scans before cmd_main_ready (active tab hydrates post-ready).
+    expect(ipcCalls.filter((c) => c.cmd === "cmd_get_status")).toHaveLength(0);
+    expect(ipcCalls.filter((c) => c.cmd === "cmd_list_branches")).toHaveLength(0);
 
     // 0 sidecar probes before cmd_main_ready.
     expect(sidecarLog).toEqual([]);
@@ -556,8 +655,16 @@ describe("coalesced boot snapshot and 4-tab startup IPC budget", () => {
       ),
     ).toEqual([]);
 
-    // Post-ready: cmd_main_ready releases sidecar probes and background tab hydration.
+    // Post-ready: cmd_main_ready releases sidecar probes, active tab hydration,
+    // and background tab hydration.
     markMainReady();
+    await store.hydrateActiveTab();
+    expect(get(store).isLoading).toBe(false);
+    const hydratedActive = new Set(
+      ipcCalls.filter((c) => c.cmd === "cmd_get_status" && c.repoPath).map((c) => c.repoPath),
+    );
+    expect([...hydratedActive]).toEqual(["/workspace/alpha"]);
+
     await store.hydrateBackgroundTabs();
     await Promise.resolve();
 

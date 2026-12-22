@@ -608,7 +608,11 @@ describe("coalesced boot snapshot and deferred startup wiring", () => {
     expect(postReadyBody).toContain("markMainReady()");
     expect(postReadyBody).toContain("runDeferredGitPreflight()");
     expect(postReadyBody).toContain("loadModsBoot()");
+    expect(postReadyBody).toContain("repoStore.hydrateActiveTab()");
     expect(postReadyBody).toContain("repoStore.hydrateBackgroundTabs()");
+    expect(postReadyBody.indexOf("repoStore.hydrateActiveTab()")).toBeLessThan(
+      postReadyBody.indexOf("repoStore.hydrateBackgroundTabs()"),
+    );
     expect(postReadyBody).toContain("ensureHarnessProbed()");
     expect(postReadyBody).toContain("ensureToolsStatusProbed()");
 
