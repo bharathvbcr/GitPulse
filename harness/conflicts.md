@@ -7,8 +7,8 @@ node node_modules/vite/bin/vite.js --config vite.config.ts --host 127.0.0.1 --po
 ```
 
 Open `http://127.0.0.1:5197/harness/conflicts.html` for the interactive preview.
-Add `?theme=light` for light mode or `?check=1` to run 43 browser regressions.
-The checks must report **43/43**, with no crashes or unconfigured IPC calls,
+Add `?theme=light` for light mode or `?check=1` to run 95 browser regressions.
+The checks must report **95/95**, with no crashes or unconfigured IPC calls,
 in `window.__gpResult` and the visible result badge. A missing result is not a pass.
 
 The harness mounts the production component and uses explicit IPC fixtures.
@@ -17,7 +17,9 @@ changes, empty output, preview/load retries, delayed responses, save locking,
 staging failure, automatic file advancement, and keyboard focus after conflict
 navigation. It also exercises undo/redo, bulk actions, 100 rapid inputs, binary
 and external resolution, draft export, 2,000 conflicts in 25-block pages,
-saves after unmount, and final staged review. Desktop dark and 600×700 light
+saves after unmount, and final staged review. The Pure-ODB proposal panel runs
+against fixtures too: hunk choices, unshown and one-sided files, late or stale
+tree builds, confirmation before edits are discarded, and CRLF text. Desktop dark and 600×700 light
 layouts were visually inspected.
 
 Native behavior is checked separately:
