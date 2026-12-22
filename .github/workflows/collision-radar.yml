@@ -124,6 +124,22 @@ jobs:
             cat radar-stderr.log >&2
           fi
 
+          # With --json the reason for a run that could not finish is in the
+          # report, not on stderr. 0, 3 and 10 are verdicts; anything else is
+          # a scan that failed, so say why.
+          case "$radar_code" in
+            0 | 3 | 10) ;;
+            *)
+              echo "collision radar could not run (exit $radar_code):" >&2
+              if [ -s radar-report.json ]; then
+                head -c 4000 radar-report.json >&2
+                echo >&2
+              else
+                echo "it wrote no report" >&2
+              fi
+              ;;
+          esac
+
           if [ -s radar-report.json ] && { [ "$radar_code" -eq 0 ] || [ "$radar_code" -eq 3 ] || [ "$radar_code" -eq 10 ]; }; then
             publish_args=(
               --json radar-publish
