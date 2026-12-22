@@ -283,7 +283,7 @@ pub async fn cmd_remote_change(
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let (policy, output) = crate::engine::remotes::apply_with(&repo_path, &change, |argv| {
-            guard(&repo_path, argv).map_err(CommandError::from)
+            guard_argv(&repo_path, argv).map_err(CommandError::from)
         })?;
         Ok(Guarded { policy, output })
     })
@@ -307,7 +307,7 @@ pub async fn cmd_submodule_change(
     off_thread(move || {
         let (policy, output) =
             crate::engine::submodules::apply_with(&repo_path, &change, |argv| {
-                guard(&repo_path, argv).map_err(CommandError::from)
+                guard_argv(&repo_path, argv).map_err(CommandError::from)
             })?;
         Ok(Guarded { policy, output })
     })
@@ -388,7 +388,7 @@ pub async fn cmd_repo_operation_action(
         // what actually ran.
         let (policy, output) =
             crate::engine::repo_op::run_action_with(&repo_path, action, |argv| {
-                guard(&repo_path, argv).map_err(CommandError::from)
+                guard_argv(&repo_path, argv).map_err(CommandError::from)
             })?;
         Ok(Guarded { policy, output })
     })

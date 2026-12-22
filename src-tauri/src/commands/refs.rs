@@ -156,7 +156,7 @@ pub async fn cmd_deadbranch_clean(
             force,
             create_backup,
             |argv| {
-                fold.record(guard(&repo_path, argv)?);
+                fold.record(guard_argv(&repo_path, argv)?);
                 Ok(())
             },
         )?;
@@ -188,7 +188,7 @@ pub async fn cmd_deadbranch_restore(
             &backup_path,
             branches,
             |argv| {
-                fold.record(guard(&repo_path, argv)?);
+                fold.record(guard_argv(&repo_path, argv)?);
                 Ok(())
             },
         )?;
@@ -356,7 +356,7 @@ pub async fn cmd_undo_op_snapshot(
     off_thread(move || {
         let fold = VerdictFold::default();
         let outcome = GitWriter::undo_op_snapshot_with_gate(&repo_path, &plan, &mut |argv| {
-            fold.record(guard(&repo_path, argv)?);
+            fold.record(guard_argv(&repo_path, argv)?);
             Ok(())
         })?;
         Ok(Guarded {
