@@ -76,7 +76,7 @@ mod unix_client {
     use serde::de::DeserializeOwned;
     use std::collections::HashMap;
     use std::io::{BufReader, Read, Write};
-    use std::process::{Child, ChildStdin};
+    use std::process::ChildStdin;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex, PoisonError};
     use std::time::Duration;
@@ -113,21 +113,27 @@ mod unix_client {
         views: Mutex<HashMap<String, ViewBinding>>,
         stderr_buf: Mutex<Vec<u8>>,
         alive: AtomicBool,
-        child: Mutex<Option<Child>>,
+        child: Mutex<Option<ssh::StreamChild>>,
     }
 
-    impl Drop for Inner {
-        fn drop(&mut self) {
+    impl Inner {
+        /// Closes the stream, then stops and reaps the process that carried it.
+        fn close(&self) {
             self.alive.store(false, Ordering::SeqCst);
             if let Ok(mut w) = self.writer.lock() {
                 let _ = w.take();
             }
             if let Ok(mut guard) = self.child.lock() {
-                if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if let Some((mut child, registration)) = guard.take() {
+                    let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
                 }
             }
+        }
+    }
+
+    impl Drop for Inner {
+        fn drop(&mut self) {
+            self.close();
         }
     }
 
@@ -175,7 +181,7 @@ mod unix_client {
         }
 
         fn from_child(
-            mut child: Child,
+            (mut child, registration): ssh::StreamChild,
             alias: &str,
             waylode_ptyd: &str,
         ) -> Result<Self, RunnerRefusal> {
@@ -202,7 +208,7 @@ mod unix_client {
                 views: Mutex::new(HashMap::new()),
                 stderr_buf: Mutex::new(Vec::new()),
                 alive: AtomicBool::new(true),
-                child: Mutex::new(Some(child)),
+                child: Mutex::new(Some((child, registration))),
             });
 
             if let Some(mut stderr_pipe) = stderr {
@@ -364,16 +370,7 @@ mod unix_client {
 
         /// Explicitly closes the stream and stops the SSH bridge process.
         pub fn close(&self) {
-            self.inner.alive.store(false, Ordering::SeqCst);
-            if let Ok(mut w) = self.inner.writer.lock() {
-                let _ = w.take();
-            }
-            if let Ok(mut guard) = self.inner.child.lock() {
-                if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
+            self.inner.close();
         }
 
         /// Underlying pointer identity for `TabTransport` equality checks.
@@ -471,8 +468,8 @@ mod unix_client {
         fn classify_disconnect(&self) -> RunnerRefusal {
             // Give stderr a brief moment if the child just exited.
             if let Ok(mut guard) = self.inner.child.lock() {
-                if let Some(child) = guard.as_mut() {
-                    let _ = child.try_wait();
+                if let Some((child, registration)) = guard.as_mut() {
+                    let _ = registration.poll(|| child.try_wait());
                 }
             }
             let tail = stderr_snapshot(&self.inner);

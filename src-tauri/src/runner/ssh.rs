@@ -838,11 +838,15 @@ pub fn write_provisioned_ssh_config(
     )
 }
 
+/// A stream's child with its place in the process registry, which stops and
+/// reaps it.
+pub type StreamChild = (std::process::Child, crate::procguard::Registration);
+
 /// Spawns a long-lived clean-pipe `ssh` child (stdin/stdout/stderr piped) with
 /// all `GITPULSE_*`, `WAYLODE_*`, and [`crate::runner::launch::STRIPPED_ENV`]
-/// variables scrubbed and spawned under `procguard::LockedSpawn`.
-pub fn spawn_stream(env: &SshEnv, argv: &[String]) -> Result<std::process::Child, RunnerRefusal> {
-    use crate::procguard::LockedSpawn as _;
+/// variables scrubbed. Registered with procguard: it lives as long as the
+/// connection it carries and never longer than this process.
+pub fn spawn_stream(env: &SshEnv, argv: &[String]) -> Result<StreamChild, RunnerRefusal> {
     use std::process::Stdio;
 
     if !env.available() {
@@ -855,7 +859,12 @@ pub fn spawn_stream(env: &SshEnv, argv: &[String]) -> Result<std::process::Child
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    cmd.spawn_locked().map_err(|error| {
+    crate::procguard::spawn(
+        &mut cmd,
+        "runner ssh stream",
+        crate::procguard::Ownership::Owned,
+    )
+    .map_err(|error| {
         RunnerRefusal::new(
             Code::RunnerUnreachable,
             format!("ssh stream could not start: {error}"),
@@ -866,11 +875,10 @@ pub fn spawn_stream(env: &SshEnv, argv: &[String]) -> Result<std::process::Child
 /// Spawns a long-lived clean-pipe child for a validated
 /// [`transport::via::TransportCommandSpec`] (such as `podman exec -i` or
 /// `docker exec -i`) with stdin/stdout/stderr piped and scrubbed environment,
-/// spawned under `procguard::LockedSpawn`.
+/// registered with procguard like [`spawn_stream`].
 pub fn spawn_transport_stream(
     spec: &transport::via::TransportCommandSpec,
-) -> Result<std::process::Child, RunnerRefusal> {
-    use crate::procguard::LockedSpawn as _;
+) -> Result<StreamChild, RunnerRefusal> {
     use std::process::Stdio;
 
     let path_var = std::env::var_os("PATH");
@@ -896,7 +904,12 @@ pub fn spawn_transport_stream(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    cmd.spawn_locked().map_err(|error| {
+    crate::procguard::spawn(
+        &mut cmd,
+        "runner transport stream",
+        crate::procguard::Ownership::Owned,
+    )
+    .map_err(|error| {
         RunnerRefusal::new(
             Code::RunnerUnreachable,
             format!("{} stream could not start: {error}", spec.program),

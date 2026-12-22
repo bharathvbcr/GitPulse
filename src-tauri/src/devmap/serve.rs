@@ -1172,83 +1172,23 @@ pub fn call_mcp_tool_uncached(
     arguments: serde_json::Value,
     timeout: Duration,
 ) -> Result<serde_json::Value, CommandError> {
-    use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
-
     let resolved = resolve_binary()?;
     let stdin_bytes = build_mcp_tool_call_stdin(tool_name, &arguments)?;
 
-    let mut cmd = Command::new(&resolved.path);
+    let mut cmd = std::process::Command::new(&resolved.path);
     cmd.current_dir(repo)
-        .args(["--root", &repo.to_string_lossy(), "mcp", "--tools", "all"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .args(["--root", &repo.to_string_lossy(), "mcp", "--tools", "all"]);
+    let label = format!("devmap mcp call '{tool_name}'");
+    let run = crate::engine::process::run_bounded_capped(
+        cmd,
+        &label,
+        timeout.max(Duration::from_millis(50)),
+        Some(&stdin_bytes),
+        MCP_MAX_STDOUT_BYTES,
+    )?
+    .require_complete(&label)?;
 
-    let (mut child, registration) =
-        crate::procguard::spawn(&mut cmd, "devmap mcp", crate::procguard::Ownership::Owned)
-            .map_err(|e| CommandError::from(format!("failed to spawn devmap mcp: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(&stdin_bytes) {
-            let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
-            return Err(format!("failed to write to devmap mcp stdin: {e}").into());
-        }
-        let _ = stdin.flush();
-    }
-
-    let stdout_pipe = match child.stdout.take() {
-        Some(p) => p,
-        None => {
-            let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
-            return Err(CommandError::from("devmap mcp stdout pipe unavailable"));
-        }
-    };
-
-    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
-    let reading =
-        crate::supervisor::spawn_one_of_many("devmap-mcp-call", "devmap mcp", move || {
-            let mut reader = stdout_pipe.take(MCP_MAX_STDOUT_BYTES as u64 + 1);
-            let mut out = Vec::new();
-            let res = reader
-                .read_to_end(&mut out)
-                .map(|_| out)
-                .map_err(|e| format!("failed reading devmap mcp stdout: {e}"));
-            let _ = tx.send(res);
-        });
-    if let Err(e) = reading {
-        let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
-        return Err(format!("devmap mcp output could not be read: {e}").into());
-    }
-
-    let effective_timeout = timeout.max(Duration::from_millis(50));
-    let raw_stdout = match rx.recv_timeout(effective_timeout) {
-        Ok(Ok(bytes)) => {
-            let _ = child.wait();
-            bytes
-        }
-        Ok(Err(err)) => {
-            let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
-            return Err(err.into());
-        }
-        Err(_) => {
-            let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
-            return Err(format!(
-                "devmap mcp call '{tool_name}' timed out after {}ms",
-                effective_timeout.as_millis()
-            )
-            .into());
-        }
-    };
-
-    if raw_stdout.len() > MCP_MAX_STDOUT_BYTES {
-        return Err(format!(
-            "devmap mcp call '{tool_name}' exceeded {MCP_MAX_STDOUT_BYTES}-byte stdout cap"
-        )
-        .into());
-    }
-
-    parse_mcp_tool_call_response(&raw_stdout, MCP_TOOL_CALL_ID)
+    parse_mcp_tool_call_response(&run.stdout, MCP_TOOL_CALL_ID)
 }
 
 /// Is a daemon maintaining this repository's index right now?

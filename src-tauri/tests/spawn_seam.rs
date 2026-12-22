@@ -23,6 +23,9 @@
 #[path = "../src/test_support/env.rs"]
 mod hermetic_env;
 
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -169,7 +172,42 @@ const ALLOWED: &[(&str, &str)] = &[
     (
         "src/runner/ssh.rs",
         "the canonical SSH seam: scrubs GITPULSE_* env vars and hands every \
-         Command to process::run_bounded_capped with strict timeouts and output caps",
+         Command to process::run_bounded_capped with strict timeouts and output \
+         caps, except the two long-lived streams (`spawn_stream`, \
+         `spawn_transport_stream`), which `procguard::spawn` starts and the \
+         connection they carry stops through their `Registration`",
+    ),
+    (
+        "src/tool_install/compat.rs",
+        "the DevCouncil component verifier, the same probe ladder as \
+         `tool_install/components.rs`: each of its three `Command`s (`dc-compat \
+         --version`, `dc-compat check`, a component's JSON probe) runs in a \
+         neutral directory and is handed to `process::run_bounded_capped` with \
+         its own timeout and output cap. Not git",
+    ),
+    (
+        "src/devmap/serve.rs",
+        "`devmap mcp`: one long-lived child per repository in the client pool, \
+         which reads requests on stdin until the pool drops it. A gate permit \
+         held for its life would starve every git call behind it, and an output \
+         cap would end it; each answer has its own deadline and size cap. \
+         `procguard::spawn` starts it and `Registration::stop_and_reap` stops \
+         it. The one-shot form goes through `process::run_bounded_capped`",
+    ),
+    (
+        "src/mavi/session.rs",
+        "Mavi's agent inside the OS sandbox: `apply_command_isolation` rebuilds \
+         the `Command` that `mavi/mod.rs`'s `command_for` made around the sandbox \
+         program and hands it back. It starts nothing: the caller starts it as \
+         before, by `procguard::spawn`, for the same long-lived conversation",
+    ),
+    (
+        "src/isolation/os_sandbox.rs",
+        "Linux `slirp4netns`, the network of one sandboxed terminal: it runs as \
+         long as that terminal, so a timeout would cut the sandbox off and a gate \
+         permit held for its life would starve every git call. `attach_slirp4netns` \
+         bounds its start, `procguard::spawn` starts it, and `Slirp4netnsGuard` \
+         stops it through its `Registration`",
     ),
 ];
 
@@ -1172,6 +1210,10 @@ fn normalize(path: &Path) -> PathBuf {
 /// truncating scan would report those files as clean without having read them.
 fn strip_test_items(src: &str) -> Vec<(usize, &str)> {
     let lines: Vec<&str> = src.lines().collect();
+    // Braces are counted in code only: a `'}'` or a "{" in a test is text, and
+    // counting it ended a test module early or ran past its end.
+    let code: String = slice_guard::blank_non_code(src).into_iter().collect();
+    let code: Vec<&str> = code.lines().collect();
     let mut kept = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -1183,16 +1225,16 @@ fn strip_test_items(src: &str) -> Vec<(usize, &str)> {
             let mut depth: i32 = 0;
             let mut opened = false;
             while j < lines.len() {
-                depth += lines[j].matches('{').count() as i32;
-                depth -= lines[j].matches('}').count() as i32;
-                if lines[j].contains('{') {
+                depth += code[j].matches('{').count() as i32;
+                depth -= code[j].matches('}').count() as i32;
+                if code[j].contains('{') {
                     opened = true;
                 }
                 if opened && depth <= 0 {
                     break;
                 }
                 // A `#[cfg(test)] use ...;` has no braces at all.
-                if !opened && lines[j].trim_end().ends_with(';') {
+                if !opened && code[j].trim_end().ends_with(';') {
                     break;
                 }
                 j += 1;
@@ -1218,6 +1260,21 @@ fn the_test_stripper_keeps_production_code_on_both_sides_of_a_test_module() {
                fn after() {}\n";
     let kept: Vec<&str> = strip_test_items(src).into_iter().map(|(_, l)| l).collect();
     assert_eq!(kept, vec!["fn before() {}", "fn after() {}"]);
+
+    // Braces inside literals and comments are not the module's own.
+    for text in [
+        "let _ = s.find('}');",
+        "let _ = s.find('{');",
+        "let _ = \"}}\";",
+        "let _ = r#\"{\"#;",
+        "// }",
+    ] {
+        let src = format!(
+            "fn before() {{}}\n#[cfg(test)]\nmod tests {{\n{text}\nfn hidden() {{}}\n}}\nfn after() {{}}\n"
+        );
+        let kept: Vec<&str> = strip_test_items(&src).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(kept, vec!["fn before() {}", "fn after() {}"], "{text}");
+    }
 
     let attr = "#[cfg(test)]\nuse std::process::Command;\nfn after() {}\n";
     let kept: Vec<&str> = strip_test_items(attr).into_iter().map(|(_, l)| l).collect();

@@ -1749,6 +1749,7 @@ mod linux_slirp4netns {
 
     struct Slirp4netnsState {
         child: Child,
+        registration: crate::procguard::Registration,
         exit_write: Option<OwnedFd>,
         bridge_shutdown: Option<std::sync::mpsc::Sender<()>>,
         bridge_handle: Option<std::thread::JoinHandle<()>>,
@@ -1781,22 +1782,11 @@ mod linux_slirp4netns {
             if let Some(tx) = state.bridge_shutdown.take() {
                 let _ = tx.send(());
             }
-            // Closing `--exit-fd` signals `slirp4netns` to shut down cleanly.
+            // Closing `--exit-fd` asks `slirp4netns` to shut down cleanly.
             state.exit_write.take();
-            let deadline = Instant::now() + Duration::from_millis(500);
-            loop {
-                match state.child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    _ => {
-                        let _ = state.child.kill();
-                        let _ = state.child.wait();
-                        break;
-                    }
-                }
-            }
+            let _ = state
+                .registration
+                .stop_and_reap(&mut state.child, Duration::from_millis(500));
             if let Some(handle) = state.bridge_handle.take() {
                 let _ = handle.join();
             }
@@ -2141,13 +2131,14 @@ mod linux_slirp4netns {
             });
         }
 
-        use crate::procguard::LockedSpawn;
-        let mut slirp_child = cmd.spawn_locked().map_err(|e| {
-            format!(
-                "Fail-closed: failed to spawn '{}': {e}",
-                slirp_bin.display()
-            )
-        })?;
+        let (mut slirp_child, registration) =
+            crate::procguard::spawn(&mut cmd, "slirp4netns", crate::procguard::Ownership::Owned)
+                .map_err(|e| {
+                    format!(
+                        "Fail-closed: failed to spawn '{}': {e}",
+                        slirp_bin.display()
+                    )
+                })?;
         let slirp_pid = slirp_child.id();
         drop(ready_write);
         drop(exit_read);
@@ -2155,8 +2146,7 @@ mod linux_slirp4netns {
         let ready_bytes = read_fd_until_eof_with_timeout(ready_read.as_raw_fd(), timeout);
         let ready_ok = matches!(&ready_bytes, Ok(bytes) if bytes == b"1");
         if !ready_ok {
-            let _ = slirp_child.kill();
-            let _ = slirp_child.wait();
+            let _ = registration.stop_and_reap(&mut slirp_child, Duration::ZERO);
             let mut stderr_msg = String::new();
             if let Some(mut err) = slirp_child.stderr.take() {
                 let _ = err.read_to_string(&mut stderr_msg);
@@ -2175,8 +2165,7 @@ mod linux_slirp4netns {
         let guest_listener = match bind_guest_proxy_listener_in_netns(child_pid, port) {
             Ok(listener) => listener,
             Err(e) => {
-                let _ = slirp_child.kill();
-                let _ = slirp_child.wait();
+                let _ = registration.stop_and_reap(&mut slirp_child, Duration::ZERO);
                 return Err(e);
             }
         };
@@ -2185,8 +2174,7 @@ mod linux_slirp4netns {
             match spawn_proxy_bridge_thread(guest_listener, host_proxy_addr) {
                 Ok(bridge) => bridge,
                 Err(e) => {
-                    let _ = slirp_child.kill();
-                    let _ = slirp_child.wait();
+                    let _ = registration.stop_and_reap(&mut slirp_child, Duration::ZERO);
                     return Err(e);
                 }
             };
@@ -2195,6 +2183,7 @@ mod linux_slirp4netns {
             pid: slirp_pid,
             state: Mutex::new(Some(Slirp4netnsState {
                 child: slirp_child,
+                registration,
                 exit_write: Some(exit_write),
                 bridge_shutdown: Some(bridge_shutdown),
                 bridge_handle: Some(bridge_handle),
