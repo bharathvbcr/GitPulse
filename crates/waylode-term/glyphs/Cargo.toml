@@ -1,0 +1,14 @@
+[package]
+name = "waylode-term-glyphs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Coverage masks for the characters a terminal draws itself: box drawing, blocks, braille, Powerline and sextants"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "waylode_term_glyphs"
+path = "src/lib.rs"
+
+[dependencies]
