@@ -101,6 +101,28 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
+- **A contained session can no longer plant the hooks or settings git reads next.** On
+  Linux it could create a missing `.git/commondir` or `.git/config.worktree`, or move a
+  folder aside, and git outside the sandbox would then run hooks of its choosing. Waylode
+  now adds the missing files before the session starts and holds the folders above them.
+  They stay in `.git` afterwards; `docs/SECURITY.md` says what they are. A symlinked
+  `.git` is refused on Linux and protected on macOS.
+- **Linux needs bubblewrap for a contained session in a repository.** Where only Landlock
+  was available, the session started with `.git/hooks` writable. It is now refused, and
+  the message says how to allow bwrap.
+- **Agents that share a role do not share its claims.** A role is a name a session gives
+  itself. While another running session holds the same role, only the session that made a
+  claim can release, transfer or replace it. Sending as a shared role still works.
+- **A session cannot take another's agent record** by registering with its terminal and an
+  invalid session id.
+- **Folder grants match less.** A grant for `src/**` no longer covers a command with
+  unquoted braces or globs, a flag with its value attached such as `-t../docs`, a variable
+  set in front of the program, or any word that is not a place inside the folder,
+  including files that do not exist yet. You are asked instead.
+- **The launch prompt masks secrets more exactly.** `DB_PASS` and `MYSQL_PWD` are hidden,
+  and a token inside `NODE_OPTIONS` no longer hides the rest of it.
+- **Unpacking a workspace checks both ends of a `.git` file,** so it cannot write into a
+  repository that does not know the checkout.
 - **The mobile OSV exception is removed.** `apps/mobile/osv-scanner.toml` and the
   bun patch for `decode-uri-component` are gone: Expo SDK 58's `expo-router`
   dropped `query-string`, so `decode-uri-component` no longer resolves in
