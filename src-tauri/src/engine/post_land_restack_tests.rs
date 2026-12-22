@@ -1535,6 +1535,37 @@ fn undo_after_a_crash_between_the_branch_and_its_worktree_moves_only_the_branch(
     assert_eq!(state(&repo, "feat/child", &at), before);
 }
 
+/// The same state without a crash: the checkout did not follow, and putting the
+/// branch back failed too. The undo can still do it later.
+#[cfg(unix)]
+#[test]
+fn undo_after_a_rollback_that_failed_moves_only_the_branch() {
+    let repo = Repo::new();
+    repo.child("feat/child", "feat/parent");
+    let at = repo.worktree("feat/child");
+    let before = state(&repo, "feat/child", &at);
+    let stack = repo.land_parent();
+    repo.commit("main", "later.txt", "later\n");
+    let (_dir, path) = wrapped_git(
+        r#"case " $* " in
+*" read-tree "*) exit 128;;
+*" update-ref --stdin"*) if [ -e "$here/moved" ]; then exit 1; fi; : > "$here/moved";;
+esac"#,
+    );
+    let after = crate::engine::git_cli::with_test_git_path(&path, || {
+        repo.after_with(PostLandRestackMode::Auto, Ok(stack), &FREE)
+    });
+    let (got, note) = status(&after, "feat/child");
+    assert_eq!(got, RestackStatus::Failed, "{note}");
+    assert!(note.contains("rollback was incomplete"), "{note}");
+    assert_ne!(repo.tip("feat/child"), before.0, "the branch stayed moved");
+
+    let id = after.record_id.expect("it can be undone");
+    let undone = undo(repo.arg(), repo.path(), &id, &FREE).unwrap();
+    assert!(undone.undone, "{undone:?}");
+    assert_eq!(state(&repo, "feat/child", &at), before);
+}
+
 /// The person has pushed the restacked branch. Putting it back would take the two
 /// apart as much as the restack would have before.
 #[test]
