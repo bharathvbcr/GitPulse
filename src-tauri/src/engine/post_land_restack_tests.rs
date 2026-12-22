@@ -270,53 +270,125 @@ fn the_landed_branch_is_kept_when_the_fork_point_cannot_be_saved() {
     assert!(kept.contains("the commit walk stopped"), "{kept}");
 }
 
+/// Lands `feat/parent` as a new commit on `main`, with `feat/child` and
+/// `feat/grandchild` stacked on it. `before` runs before the grandchild is cut,
+/// `during` between reading the stack and the landing. No checkout moves.
+fn landed_with_two_on_top(
+    before: impl Fn(&Repo),
+    during: impl Fn(&Repo),
+) -> (Repo, Vec<StackedBranchNode>) {
+    let repo = Repo::new();
+    repo.child("feat/child", "feat/parent");
+    before(&repo);
+    repo.child("feat/grandchild", "feat/child");
+    let stack = repo.stack();
+    during(&repo);
+    let landed = repo.git(&[
+        "commit-tree",
+        "feat/parent^{tree}",
+        "-p",
+        "main",
+        "-m",
+        "landed",
+    ]);
+    repo.git(&["update-ref", "refs/heads/main", &landed]);
+    (repo, stack)
+}
+
 /// Each reason to leave a branch alone, and that it really is: same tip, same
-/// files, no rebase under way, and its restack still on offer.
+/// files, no rebase under way, and its restack still on offer. It is for
+/// exactly `why`, and the grandchild waits for the child.
+fn left_alone((repo, stack): (Repo, Vec<StackedBranchNode>), expected: RestackStatus, why: &str) {
+    let before = (repo.tip("feat/child"), repo.files("feat/child"));
+    let grandchild = repo.tip("feat/grandchild");
+
+    let after = repo.after_with(PostLandRestackMode::Auto, Ok(stack), &FREE);
+    let (got, note) = status(&after, "feat/child");
+    assert_eq!(got, expected, "{note}");
+    assert!(note.contains(why), "another reason: {note}");
+    if why != MOVED {
+        assert_eq!((repo.tip("feat/child"), repo.files("feat/child")), before);
+    }
+    let (got, note) = status(&after, "feat/grandchild");
+    assert_eq!(got, RestackStatus::Skipped, "{note}");
+    assert!(note.contains("feat/child"), "{note}");
+    assert_eq!(repo.tip("feat/grandchild"), grandchild);
+    let meta = GitWriter::read_stack_metadata(repo.path()).unwrap();
+    assert_eq!(meta["feat/child"].parent_branch, "main");
+    assert!(after.keep_landed.is_none(), "the landing stands");
+}
+
+const MOVED: &str = "it moved after the restack was planned";
+
+/// The control: without anything in the way, both are rewritten.
 #[test]
-fn a_branch_that_may_not_be_rewritten_is_untouched() {
-    type Arrange = fn(&Repo);
-    let cases: [(&str, RestackStatus, &str, Arrange); 6] = [
-        (
-            "merge commit",
-            RestackStatus::Suggested,
-            "merge commit",
-            |repo| {
-                repo.child("side", "main");
-                let at = repo.worktree("feat/child");
-                git_text(&at, &["merge", "-q", "--no-ff", "--no-commit", "side"]).unwrap();
-                std::fs::write(at.join("only-in-merge.txt"), "by hand").unwrap();
-                git_text(&at, &["add", "-A"]).unwrap();
-                git_text(&at, &["commit", "-q", "-m", "merge side"]).unwrap();
-            },
-        ),
-        (
-            "pushed",
-            RestackStatus::Suggested,
-            "already on a remote",
-            |repo| {
-                let tip = repo.tip("feat/child");
-                repo.git(&["update-ref", "refs/remotes/origin/feat/child", &tip]);
-            },
-        ),
-        (
-            "main checkout",
-            RestackStatus::Skipped,
-            "main checkout",
-            |repo| {
-                // Landing into a branch that is not checked out.
-                repo.git(&["checkout", "-q", "feat/child"]);
-            },
-        ),
-        (
-            "uncommitted",
-            RestackStatus::Skipped,
-            "uncommitted changes",
-            |repo| {
-                let at = repo.worktree("feat/child");
-                std::fs::write(at.join("notes.txt"), "mine").unwrap();
-            },
-        ),
-        ("claimed", RestackStatus::Skipped, "claude:busy", |repo| {
+fn with_nothing_in_the_way_both_branches_are_restacked() {
+    let (repo, stack) = landed_with_two_on_top(|_| {}, |_| {});
+    let tips = [repo.tip("feat/child"), repo.tip("feat/grandchild")];
+    let after = repo.after_with(PostLandRestackMode::Auto, Ok(stack), &FREE);
+    for (branch, tip) in ["feat/child", "feat/grandchild"].iter().zip(tips) {
+        let (got, note) = status(&after, branch);
+        assert_eq!(got, RestackStatus::Restacked, "{branch}: {note}");
+        assert_ne!(repo.tip(branch), tip, "{branch}");
+    }
+}
+
+#[test]
+fn a_branch_with_a_merge_commit_is_left_alone() {
+    let stack = landed_with_two_on_top(
+        |repo| {
+            repo.child("side", "main");
+            let at = repo.worktree("feat/child");
+            git_text(&at, &["merge", "-q", "--no-ff", "--no-commit", "side"]).unwrap();
+            std::fs::write(at.join("only-in-merge.txt"), "by hand").unwrap();
+            git_text(&at, &["add", "-A"]).unwrap();
+            git_text(&at, &["commit", "-q", "-m", "merge side"]).unwrap();
+        },
+        |_| {},
+    );
+    left_alone(stack, RestackStatus::Suggested, "merge commit");
+}
+
+#[test]
+fn a_pushed_branch_is_left_alone() {
+    let stack = landed_with_two_on_top(
+        |_| {},
+        |repo| {
+            let tip = repo.tip("feat/child");
+            repo.git(&["update-ref", "refs/remotes/origin/feat/child", &tip]);
+        },
+    );
+    left_alone(stack, RestackStatus::Suggested, "already on a remote");
+}
+
+#[test]
+fn a_branch_in_the_main_checkout_is_left_alone() {
+    let stack = landed_with_two_on_top(
+        |_| {},
+        |repo| {
+            repo.git(&["checkout", "-q", "feat/child"]);
+        },
+    );
+    left_alone(stack, RestackStatus::Skipped, "main checkout");
+}
+
+#[test]
+fn a_branch_with_uncommitted_changes_is_left_alone() {
+    let stack = landed_with_two_on_top(
+        |_| {},
+        |repo| {
+            let at = repo.worktree("feat/child");
+            std::fs::write(at.join("notes.txt"), "mine").unwrap();
+        },
+    );
+    left_alone(stack, RestackStatus::Skipped, "uncommitted changes");
+}
+
+#[test]
+fn a_branch_an_agent_has_claimed_is_left_alone() {
+    let stack = landed_with_two_on_top(
+        |_| {},
+        |repo| {
             crate::engine::agent_bus::register_or_update_lane(
                 repo.arg(),
                 "claude:busy",
@@ -327,47 +399,25 @@ fn a_branch_that_may_not_be_rewritten_is_untouched() {
                 &[],
             )
             .unwrap();
-        }),
-        ("moved", RestackStatus::Skipped, "moved after", |repo| {
+        },
+    );
+    left_alone(stack, RestackStatus::Skipped, "claude:busy");
+}
+
+#[test]
+fn a_branch_that_moved_since_it_was_planned_is_left_alone() {
+    let stack = landed_with_two_on_top(
+        |_| {},
+        |repo| {
             let (path, tip) = (repo.path().to_path_buf(), repo.tip("main"));
             between(move |branch| {
                 let name = format!("refs/heads/{branch}");
                 git_text(&path, &["update-ref", &name, &tip]).unwrap();
             });
-        }),
-    ];
-    for (what, expected, why, arrange) in cases {
-        let repo = Repo::new();
-        repo.child("feat/child", "feat/parent");
-        // The merge is part of what the grandchild is cut from. Everything else
-        // happens to a stack that has already been read.
-        let merged = what == "merge commit";
-        if merged {
-            arrange(&repo);
-        }
-        repo.child("feat/grandchild", "feat/child");
-        let stack = repo.stack();
-        if !merged {
-            arrange(&repo);
-        }
-        // The target moves without a checkout, so any branch can be checked out.
-        repo.git(&["update-ref", "refs/heads/main", "feat/parent"]);
-        let before = (what != "moved").then(|| (repo.tip("feat/child"), repo.files("feat/child")));
-        let after = repo.after_with(PostLandRestackMode::Auto, Ok(stack), &FREE);
-        BETWEEN.with(|slot| slot.borrow_mut().take());
-        let (got, note) = status(&after, "feat/child");
-        assert_eq!(got, expected, "{what}: {note}");
-        assert!(note.contains(why), "{what}: {note}");
-        if let Some((tip, files)) = before {
-            assert_eq!(repo.tip("feat/child"), tip, "{what}");
-            assert_eq!(repo.files("feat/child"), files, "{what}");
-        }
-        let (grandchild, note) = status(&after, "feat/grandchild");
-        assert_eq!(grandchild, RestackStatus::Skipped, "{what}: {note}");
-        let meta = GitWriter::read_stack_metadata(repo.path()).unwrap();
-        assert_eq!(meta["feat/child"].parent_branch, "main", "{what}");
-        assert!(after.keep_landed.is_none(), "{what}: the landing stands");
-    }
+        },
+    );
+    left_alone(stack, RestackStatus::Skipped, MOVED);
+    BETWEEN.with(|slot| slot.borrow_mut().take());
 }
 
 /// An agent that starts after the check cannot get in: Waylode refuses its claim
