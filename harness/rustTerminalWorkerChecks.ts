@@ -68,6 +68,23 @@ function inked(term: RustTerminal): number {
   return other / (data.length / 4);
 }
 
+/** The background colours in the middle of every row as painted, clear ones left out. */
+function rowColours(term: RustTerminal): Set<string> {
+  const source = term.element.querySelector("canvas");
+  if (!source) return new Set();
+  const copy = Object.assign(document.createElement("canvas"), { width: 1, height: source.height });
+  const context = copy.getContext("2d", { willReadFrequently: true });
+  if (!context) return new Set();
+  context.drawImage(source, source.width / 2, 0, 1, source.height, 0, 0, 1, source.height);
+  const { data } = context.getImageData(0, 0, 1, source.height);
+  const found = new Set<string>();
+  for (let row = 0; row < term.rows; row += 1) {
+    const at = Math.floor(((row + 0.5) * source.height) / term.rows) * 4;
+    if (data[at + 3] > 64) found.add(`${data[at]},${data[at + 1]},${data[at + 2]}`);
+  }
+  return found;
+}
+
 const SCRIPTS: Record<string, string> = {
   "wrapped lines": `${"word ".repeat(60)}\r\nnext\r\n`,
   "wide characters and marks at the edge": `${"x".repeat(COLS - 1)}終端\r\ne\u0301e\u0301 🚀 한국어\r\n`,
@@ -135,6 +152,28 @@ export async function workerChecks(host: HTMLElement, report: Check) {
     check("keys and a paste come back as the program's bytes, in order", () => sent.join("") === "\x1bOA\rtwo\rlines", () => sent);
     await until(() => term.buffer.active.viewportY === term.buffer.active.baseY);
     check("typing returns to the prompt", () => term.buffer.active.viewportY === term.buffer.active.baseY);
+    term.dispose();
+  }
+
+  {
+    // A program redrawing its whole screen as one synchronized update a frame, each write ending
+    // in the middle of one. Every row of a frame has that frame's colour, so a picture with two is half drawn.
+    const { term } = open(host);
+    await written(term, "\x1b[?25l");
+    const rows = Array.from({ length: ROWS }, (_, i) => `\x1b[${i + 1};1H${" ".repeat(COLS)}`);
+    const half = (k: number, from: number, to: number) => `\x1b[48;5;${16 + (k % 200)}m${rows.slice(from, to).join("")}`;
+    const seen = new Set<string>();
+    let [mixed, pictures] = [0, 0];
+    void written(term, `\x1b[?2026h${half(0, 0, ROWS / 2)}`);
+    for (let k = 0; k < 90; k += 1) {
+      void written(term, `${half(k, ROWS / 2, ROWS)}\x1b[?2026l\x1b[?2026h${half(k + 1, 0, ROWS / 2)}`);
+      await frames(1);
+      const colours = rowColours(term);
+      if (colours.size > 1) mixed += 1;
+      if (colours.size > 0) { pictures += 1; seen.add([...colours].join()); }
+    }
+    check("synchronized frames that arrive in halves are never shown half drawn", () => pictures > 45 && mixed === 0, () => ({ pictures, mixed }));
+    check("and they keep being shown while the next is on its way", () => seen.size >= 22, () => ({ shown: seen.size, of: 90 }));
     term.dispose();
   }
 

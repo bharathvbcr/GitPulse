@@ -204,6 +204,8 @@ pub(crate) struct Screen {
     pub(crate) mouse_encoding: MouseEncoding,
     /// DEC 2026: the number of the open update.
     pub(crate) update: Option<u64>,
+    /// That update was opened by the last sequence handled: the rows are still the finished picture before it.
+    pub(crate) update_untouched: bool,
     pub(crate) updates: u64,
     pub(crate) links: Links,
     pub(crate) anchors: Anchors,
@@ -243,6 +245,7 @@ impl Screen {
             mouse: Mouse::Off,
             mouse_encoding: MouseEncoding::Bytes,
             update: None,
+            update_untouched: false,
             updates: 0,
             links: Links::default(),
             anchors: Anchors::default(),

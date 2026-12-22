@@ -67,9 +67,23 @@ impl Terminal {
     }
 
     /// Takes program output. It may be cut anywhere, inside a character or a sequence too.
-    pub fn feed(&mut self, bytes: &[u8]) {
-        self.parser.feed(&mut self.screen, bytes);
+    pub fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            bytes = &bytes[self.feed_to_update(bytes)..];
+        }
+    }
+
+    /// Takes output up to the sequence that opens a synchronized update, if one does, and returns
+    /// the bytes used. The rows are then the finished picture from before the update, and
+    /// [`is_torn`](waylode_term_core::grid::TermGrid::is_torn) says so until more is fed.
+    pub fn feed_to_update(&mut self, bytes: &[u8]) -> usize {
+        if bytes.is_empty() {
+            return 0;
+        }
+        self.screen.update_untouched = false;
+        let used = self.parser.feed(&mut self.screen, bytes);
         self.screen.revision += 1;
+        used
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {

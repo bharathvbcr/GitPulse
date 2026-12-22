@@ -13,7 +13,10 @@ import { createServer } from "vite";
 
 const run = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-export const BROWSER_HARNESSES = Object.freeze(["diagnostics", "devmap", "pull-requests", "search", "conflicts", "uncommitted", "diff-history", "sidebar-graph", "reflog", "coverage", "health", "blame", "branches", "hygiene", "palette", "status", "tasks", "task-materials", "task-runs", "onboarding", "firebase", "delivery", "terminal", "terminal-shift", "impact", "secrets", "markdown", "html-preview", "svg-preview", "repo-tabs", "scroll-cue", "agent-composer", "agents", "agent-capacity", "repo-churn", "diff", "file-tree", "file-viewer", "github-panel", "fleet", "tab-switch", "send-to-agent", "frame-rate", "mutation-routing", "browser-session", "primitives", "settings", "appearance", "hidden-pane", "overview", "rust-terminal"]);
+export const BROWSER_HARNESSES = Object.freeze(["diagnostics", "devmap", "pull-requests", "search", "conflicts", "uncommitted", "diff-history", "sidebar-graph", "reflog", "coverage", "health", "blame", "branches", "hygiene", "palette", "status", "tasks", "task-materials", "task-runs", "onboarding", "firebase", "delivery", "terminal", "terminal-shift", "impact", "secrets", "markdown", "html-preview", "svg-preview", "repo-tabs", "scroll-cue", "agent-composer", "agents", "agent-capacity", "repo-churn", "diff", "file-tree", "file-viewer", "github-panel", "fleet", "tab-switch", "send-to-agent", "frame-rate", "mutation-routing", "browser-session", "primitives", "settings", "appearance", "hidden-pane", "overview", "rust-terminal", "terminal-rust"]);
+
+/** `terminal-rust` is `terminal.html` on the engine the app uses by default; the page alone keeps xterm. */
+export const pageOf = (/** @type {string} */ harness) => (harness === "terminal-rust" ? "terminal" : harness);
 
 /**
  * How long one page may take, from server start to verdict.
@@ -47,7 +50,7 @@ export const BROWSER_HARNESSES = Object.freeze(["diagnostics", "devmap", "pull-r
  * still caught as fast.
  */
 export const DEFAULT_DEADLINE_SECONDS = 60;
-export const HARNESS_DEADLINE_SECONDS = Object.freeze(/** @type {Record<string, number>} */ ({ tasks: 360, health: 120, "tab-switch": 120, terminal: 300, "terminal-shift": 120, coverage: 120, "repo-tabs": 120 }));
+export const HARNESS_DEADLINE_SECONDS = Object.freeze(/** @type {Record<string, number>} */ ({ tasks: 360, health: 120, "tab-switch": 120, terminal: 300, "terminal-rust": 300, "terminal-shift": 120, coverage: 120, "repo-tabs": 120 }));
 
 /**
  * @param {string} harness
@@ -547,10 +550,10 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
   try {
     const sharedCache = Boolean(process.env.GITPULSE_VITE_CACHE_DIR || sharedViteCacheDir);
     const optimizeEntries = process.env.GITPULSE_HARNESS_ENTRIES_ONLY === "1"
-      ? [`harness/${harness}.html`]
+      ? [`harness/${pageOf(harness)}.html`]
       : sharedCache
         ? ["harness/*.html", "src/lib/components/**/*.svelte"]
-        : [`harness/${harness}.html`, "src/lib/components/**/*.svelte"];
+        : [`harness/${pageOf(harness)}.html`, "src/lib/components/**/*.svelte"];
     server = await createServer({
       plugins: [receiver],
       cacheDir: process.env.GITPULSE_VITE_CACHE_DIR || sharedViteCacheDir || path.join(profile, "vite-cache"),
@@ -572,14 +575,14 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
     // never left half-open. The page deadline starts once warmup finishes.
     if (engine === "webview") {
       try {
-        const htmlRes = await fetch(`http://127.0.0.1:${address.port}/harness/${harness}.html`, {
+        const htmlRes = await fetch(`http://127.0.0.1:${address.port}/harness/${pageOf(harness)}.html`, {
           signal: AbortSignal.timeout(180_000),
         });
         const htmlText = await htmlRes.text();
         const extraWarmPaths = ["/src/app.css"];
         if (/<script\b[^>]*type=["']module["'][^>]*>(?!\s*<\/script>)/i.test(htmlText)
           && !/<script\b[^>]*type=["']module["'][^>]*\bsrc=/i.test(htmlText)) {
-          extraWarmPaths.unshift(`/harness/${harness}.html?html-proxy&index=0.js`);
+          extraWarmPaths.unshift(`/harness/${pageOf(harness)}.html?html-proxy&index=0.js`);
         }
         for (const warmPath of extraWarmPaths) {
           const res = await fetch(`http://127.0.0.1:${address.port}${warmPath}`, {
@@ -601,7 +604,7 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
         ? await run(runnerBin, ["--version"], { timeout: 10_000 })
         : await run(chrome, ["--version"], { timeout: 10_000 });
     console.log(version.stdout.trim());
-    const url = `http://127.0.0.1:${address.port}/harness/${harness}.html?check=1&report=${reportPath}${harnessQuery(engine)}`;
+    const url = `http://127.0.0.1:${address.port}/harness/${pageOf(harness)}.html?check=1&report=${reportPath}${harness === "terminal-rust" ? "&engine=rust" : ""}${harnessQuery(engine)}`;
     /** The runner's own words, kept so an early exit can say why. */
     let stderr = "";
     if (engine === "webkit") {

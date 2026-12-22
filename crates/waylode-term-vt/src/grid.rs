@@ -146,6 +146,6 @@ impl TermGrid for Terminal {
     }
 
     fn is_torn(&self) -> bool {
-        self.screen.update.is_some()
+        self.screen.update.is_some() && !self.screen.update_untouched
     }
 }

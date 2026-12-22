@@ -392,7 +392,7 @@ pub unsafe extern "C" fn pane_rows(pane: *mut Pane, from: usize, to: usize, norm
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pane_serialize(pane: *mut Pane) {
     // SAFETY: this function's own contract.
-    let bytes = unsafe { &*pane }.term.serialize();
+    let bytes = unsafe { &mut *pane }.serialize();
     with(|io| io.out = bytes);
 }
 

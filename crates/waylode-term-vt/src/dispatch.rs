@@ -47,6 +47,10 @@ keys! {
 }
 
 impl Handler for Screen {
+    fn paused(&self) -> bool {
+        self.update_untouched
+    }
+
     #[inline]
     fn print_ascii(&mut self, text: &[u8]) {
         Self::print_ascii(self, text);
@@ -311,6 +315,7 @@ impl Screen {
             2026 if self.update.is_none() => {
                 self.updates += 1;
                 self.update = Some(self.updates);
+                self.update_untouched = true;
             }
             2031 => self.flags.color_reports = on,
             _ => {}

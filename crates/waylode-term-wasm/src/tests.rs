@@ -311,3 +311,105 @@ fn hostile_arguments_are_clamped_not_trusted() {
     pane.draw(1.0);
     assert!(!pane.set_metrics(0, 0, 0));
 }
+
+/// A program's whole screen as one synchronized update, every row naming the frame.
+fn update(frame: usize) -> Vec<u8> {
+    let rows: String = (1..=ROWS)
+        .map(|row| format!("\x1b[{row};1Hframe {frame:03}"))
+        .collect();
+    format!("\x1b[?2026h{rows}\x1b[?2026l").into_bytes()
+}
+
+/// The frame every row on screen belongs to, if it is the same one.
+fn whole(pane: &mut Pane) -> Option<String> {
+    let text = String::from_utf8(pane.term.serialize()).unwrap();
+    let mut names: Vec<_> = text
+        .match_indices("frame ")
+        .map(|(at, _)| &text[at + 6..at + 9])
+        .collect();
+    assert_eq!(names.len(), ROWS);
+    names.dedup();
+    (names.len() == 1).then(|| names[0].to_owned())
+}
+
+#[test]
+fn updates_that_never_pause_are_all_drawn_and_never_in_part() {
+    let size = update(0).len();
+    for cut in 1..size {
+        let mut pane = pane();
+        let output: Vec<u8> = (0..6).flat_map(update).collect();
+        pane.feed(&output[..size + cut], 0.0);
+        assert!(pane.draw(1.0), "cut {cut}");
+        assert_eq!(whole(&mut pane).as_deref(), Some("000"), "cut {cut}");
+        for frame in 1..5 {
+            let now = frame as f64 * 17.0;
+            pane.feed(&output[frame * size + cut..(frame + 1) * size + cut], now);
+            assert!(pane.draw(now), "cut {cut}, frame {frame}");
+            assert_eq!(whole(&mut pane), Some(format!("{frame:03}")), "cut {cut}");
+        }
+    }
+}
+
+#[test]
+fn an_update_that_stays_open_is_shown_as_it_stands() {
+    let mut pane = pane();
+    pane.feed(b"before\x1b[?2026h\r\nafter", 0.0);
+    pane.draw(0.0);
+    assert!(
+        !String::from_utf8(pane.term.serialize())
+            .unwrap()
+            .contains("after")
+    );
+    assert_eq!(pane.wake(0.0), Some(0.0));
+    pane.draw(100.0);
+    assert!(
+        !String::from_utf8(pane.term.serialize())
+            .unwrap()
+            .contains("after")
+    );
+    assert!(pane.draw(200.0));
+    assert!(
+        String::from_utf8(pane.term.serialize())
+            .unwrap()
+            .contains("after")
+    );
+
+    // The same for one too large to hold back, and for whoever asks for everything.
+    let mut large = b"\x1b[?2026h".to_vec();
+    large.resize(200 * 1024, b'x');
+    pane.feed(&large, 300.0);
+    assert!(
+        String::from_utf8(pane.term.serialize())
+            .unwrap()
+            .contains("xxx")
+    );
+    pane.feed(b"\x1b[?2026l\x1b[?2026hlast", 400.0);
+    assert!(
+        String::from_utf8(pane.serialize())
+            .unwrap()
+            .contains("last")
+    );
+}
+
+#[test]
+fn holding_output_back_changes_nothing_in_the_end() {
+    let output: Vec<u8> = [
+        &update(1)[..],
+        b"text\r\n\x1b[?25;2026hmore\x1b[6n\x1b[?2026l",
+        &update(2),
+        b"\x1b[?2026h\x1b[?2026h\x1b]0;name\x07\x1b[?2026l",
+    ]
+    .concat();
+    let mut plain = waylode_term_vt::Terminal::new(20, ROWS, 1000);
+    plain.feed(&output);
+    for step in 1..output.len() {
+        let mut pane = pane();
+        output.chunks(step).for_each(|part| pane.feed(part, 0.0));
+        assert_eq!(
+            pane.term.serialize(),
+            plain.serialize(),
+            "in pieces of {step}"
+        );
+        assert_eq!(sent(&mut pane), b"\x1b[10;5R", "in pieces of {step}");
+    }
+}

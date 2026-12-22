@@ -419,7 +419,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       // The checks read the grid back from xterm's DOM rows (hover targets,
       // row heights, rendered text), which only the DOM renderer writes. The
       // GPU block turns WebGL on for itself and off again when it is done.
-      interfaceStore.setTerminalGpu(false);
+      // They read xterm's own elements too, so the page keeps xterm, which must go
+      // on working as the fallback; `?engine=rust` runs it on the default engine.
+      const rustEngine = params.get("engine") === "rust";
+      if (rustEngine) (await import("./rustRowsMirror.ts")).mirrorRustRows();
+      interfaceStore.setTerminalRustEngine(rustEngine);
+      interfaceStore.setTerminalGpu(rustEngine);
       // Per repository tab: this opens the dock on /fixture/GitPulse, the tab
       // that is active, and deliberately NOT on /fixture/Other.
       repoStore.setTerminalOpen(true);
@@ -963,8 +968,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("returning restores this repository's own dock", () => visible("[data-terminal-dock]").length === 1);
 
           // ---- GPU renderer: a hold for the hidden, DOM after a loss that is
-          // recovered within a budget, DOM for good after the budget.
-          {
+          // recovered within a budget, DOM for good after the budget. All of it is
+          // xterm's; `rustTerminalWorkerChecks.ts` covers the Rust engine's contexts.
+          if (!rustEngine) {
             const { gpuPolicy } = await import("../src/lib/terminal/gpuRenderer.ts");
             const policyBefore = { ...gpuPolicy };
             const sessionsAll = () => [...document.querySelectorAll("[data-terminal-session]")];
@@ -1574,7 +1580,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           button("Toggle narrow layout").click(); await wait();
           check("narrow toolbar stays inside its panel", () => label("Dock").scrollWidth === label("Dock").clientWidth);
           button("Toggle theme").click(); await wait(); check("theme switch preserves sessions", () => report.spawned === beforeHide + 1);
-          check("terminal palette follows the completed theme transition", () => getComputedStyle(visible(".xterm-scrollable-element")[0]).backgroundColor === getComputedStyle(visible("[data-terminal-session]")[0]).backgroundColor);
+          check("terminal palette follows the completed theme transition", () => (rustEngine ? getComputedStyle(visible(".xterm-rows")[0]).outlineColor : getComputedStyle(visible(".xterm-scrollable-element")[0]).backgroundColor) === getComputedStyle(visible("[data-terminal-session]")[0]).backgroundColor,
+            () => JSON.stringify([visible(".xterm-rows")[0]?.style.outlineColor, getComputedStyle(visible("[data-terminal-session]")[0]).backgroundColor]));
           [...document.querySelectorAll('[data-testid="dock-section-console"]')].find((el) => el.getClientRects().length).click(); await wait();
           check("the console command field has an accessible name", () => !!label("Console command"));
           {
@@ -2467,7 +2474,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           button("Close split view").click(); await wait(400);
         });
 
-        await section(async (check) => {
+        // Reads the style sheet xterm writes its theme to; the Rust engine is sent colours instead.
+        if (!rustEngine) await section(async (check) => {
           const rules = [...document.styleSheets].filter((sheet) => dockHost().contains(sheet.ownerNode)).flatMap((sheet) => { try { return [...sheet.cssRules]; } catch { return []; } })
             .filter((rule) => rule.selectorText?.includes(".xterm-selection div") && !rule.selectorText.includes(".focus"));
           check("xterm resolved a selection colour for every session", () => rules.length >= 3);
@@ -2478,7 +2486,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             () => rules.every((rule) => { const [r, g, b] = channels(rule); return b - r >= 25 && b - g >= 20; }));
         });
 
-        await section(async (check) => {
+        // Reads the style sheet xterm writes its theme to; the Rust engine is sent colours instead.
+        if (!rustEngine) await section(async (check) => {
           const styles = [...dockHost().querySelectorAll("style")].filter((el) => el.textContent.includes(".xterm-selection"));
           check("every session has a theme style sheet to watch", () => styles.length >= 3);
           let writes = 0;
@@ -3028,10 +3037,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("a saved bypass default asks before anything spawns", () => !!overlay() && report.spawned === spawnedBefore);
           const host = overlay().parentElement.querySelector("[data-terminal-session]");
           const glDeadline = performance.now() + 3000;
-          while (performance.now() < glDeadline && !(host.dataset.renderer === "webgl" && host.querySelector("canvas.xterm-link-layer"))) await wait(20);
+          const drawsWithGpu = () => rustEngine ? host.dataset.engine === "rust" && !!host.querySelector("canvas")
+            : host.dataset.renderer === "webgl" && !!host.querySelector("canvas.xterm-link-layer");
+          while (performance.now() < glDeadline && !drawsWithGpu()) await wait(20);
           // Without this the hit tests below pass on the DOM renderer for free.
-          check("the waiting Claude tab draws through WebGL, with its full-size link layer",
-            () => host.dataset.renderer === "webgl" && !!host.querySelector("canvas.xterm-link-layer"));
+          check("the waiting Claude tab draws through WebGL, full size",
+            drawsWithGpu);
           const reaches = (el) => {
             const box = el.getBoundingClientRect();
             const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
@@ -4767,7 +4778,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             check(`${tag}: every byte received is acknowledged`, () => after.acked === after.received && before.acked === before.received);
           }
           // The real session on its DOM renderer: its output reaches xterm through the writer.
-          interfaceStore.setTerminalGpu(false);
+          // The Rust engine holds synchronized frames itself.
+          interfaceStore.setTerminalGpu(rustEngine);
           setTerminalSessionLimit(SESSION_LIMIT + 8);
           await wait();
           const spawnedBefore = report.spawned;
@@ -4779,7 +4791,6 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // Focused, as a session being typed into is: its cursor blinks and asks for redraws.
           visible("textarea.xterm-helper-textarea").at(-1)?.focus();
           const rowsNow = () => { const rows = visible(".xterm-rows").at(-1); return rows ? [...rows.children].map((row) => row.textContent ?? "") : []; };
-          const ackMark = acks.length;
           const ids = new Set();
           let partial = 0, samples = 0, running = true;
           const sample = () => {
@@ -4799,11 +4810,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const distinct = ids.size;
           running = false;
           await wait(400);
-          const repaid = acks.slice(ackMark).filter((row) => row.sessionId === id).reduce((sum, row) => sum + row.bytes, 0);
+          // Over the session's whole life: what it printed first may be acknowledged after the frames began.
+          const repaid = acks.filter((row) => row.sessionId === id).reduce((sum, row) => sum + row.bytes, 0);
+          pushed = pushedBytes(id);
           numbers.session = { id, distinctFrames: distinct, samples, partial, chunks: session.chunks, pushed, repaid };
-          check(`the real session (DOM renderer): continuous frames in mid-frame chunks reach the screen at the render rate (${distinct} distinct frames in 2 s)`, () => distinct >= 40);
-          check("the real session never shows a half-drawn frame", () => samples > 20 && partial === 0);
-          check(`the real session acknowledges every byte of the frames (${repaid}/${pushed})`, () => repaid === pushed);
+          // Read from the DOM, which only xterm draws in; `rustTerminalWorkerChecks.ts` reads the Rust engine's pixels.
+          if (!rustEngine) check(`the real session (DOM renderer): continuous frames in mid-frame chunks reach the screen at the render rate (${distinct} distinct frames in 2 s)`, () => distinct >= 40);
+          if (!rustEngine) check("the real session never shows a half-drawn frame", () => samples > 20 && partial === 0);
+          check(`the real session acknowledges every byte it was sent (${repaid}/${pushed})`, () => repaid === pushed);
           check("no runtime errors", () => report.errors.length === 0);
           if (params.has("syncbench")) {
             const size = Number(params.get("syncbench")) * 1024 * 1024;
@@ -4903,7 +4917,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("the shown tab is drawn by WebGL, as in the default configuration", () => visible("[data-pane-id] .xterm-screen canvas").length > 0);
           // What a user sees: the last line the ring held, and then what the program prints next. Rows are
           // read from the DOM renderer, so WebGL is turned off now that the grid checks are done.
-          interfaceStore.setTerminalGpu(false);
+          interfaceStore.setTerminalGpu(rustEngine);
           await wait(700);
           const screenHas = (needle) => visible(".xterm-rows > div").some((row) => row.textContent.includes(needle));
           const until = async (needle, ms) => { const end = performance.now() + ms; while (!screenHas(needle) && performance.now() < end) await wait(20); return screenHas(needle); };
@@ -4948,11 +4962,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // The find's re-run has happened (120 ms). Now the DOM viewport reports a stale position a few rows up,
             // as it does when it lags the buffer, with no wheel, pointer or key from the reader.
             await wait(300);
+            // The Rust engine has no viewport that could.
             const shownTerm = openedTerms.find((t) => t.element && t.element.getClientRects().length);
-            const topBefore = shownTerm.buffer.active.viewportY;
-            shownTerm.scrollLines(-3);
+            const topBefore = shownTerm?.buffer.active.viewportY;
+            if (!rustEngine) shownTerm.scrollLines(-3);
             await wait(30);
-            nudge = { topBefore, topAfter: shownTerm.buffer.active.viewportY, latestButton: [...document.querySelectorAll("button")].some((b) => b.textContent.includes("Latest output")) };
+            nudge = { topBefore, topAfter: shownTerm?.buffer.active.viewportY, latestButton: [...document.querySelectorAll("button")].some((b) => b.textContent.includes("Latest output")) };
             // Output keeps arriving while the pane is shown, as it does for a restored tab still draining.
             for (let i = 0; i < 6; i++) { pushOutput(warmedId, `${tag}-NOISE-${i}\r\n`); await wait(50); }
             await wait(900);
@@ -4963,6 +4978,20 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("a tab shown with find open on a query with no match still follows output after the show", () => sawNoMatch, () => JSON.stringify({ nudge, rows: visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4) }));
           const sawOnScreen = await tailAfterShow("NOISE-3", "LIVEMARK-ONSCREEN");
           check("and so does one whose match is already on screen", () => sawOnScreen, () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
+          if (rustEngine) {
+            // Drawing with the GPU is all the engine does, so turning that off hands the live session to xterm.
+            const pane = () => visible("[data-terminal-session]")[0];
+            await backToTail();
+            pushOutput(warmedId, "BEFORE THE SWAP\r\n"); await until("BEFORE THE SWAP", 1500);
+            const kept = visible(".xterm-rows > div").map((row) => row.textContent.trimEnd()).join("\n");
+            interfaceStore.setTerminalGpu(false); await wait(700);
+            check("turning GPU drawing off moves a live session to xterm", () => pane().dataset.engine === "xterm");
+            check("with every row it showed, down to the last", () => visible(".xterm-rows > div").map((row) => row.textContent.trimEnd()).join("\n") === kept,
+              () => JSON.stringify([kept.slice(-160), visible(".xterm-rows > div").map((row) => row.textContent.trimEnd()).join("\n").slice(-160)]));
+            pushOutput(warmedId, "AFTER THE SWAP\r\n");
+            const went = await until("AFTER THE SWAP", 1500);
+            check("and it goes on with what the program prints next", () => went);
+          }
         } catch (error) {
           stopped(error);
         }

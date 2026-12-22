@@ -442,10 +442,28 @@ fn focus_is_told_at_once_and_then_on_change() {
 }
 
 #[test]
+fn output_can_be_taken_up_to_the_update_it_opens() {
+    let mut t = term(9, 1, "");
+    let bytes = b"one\x1b[?25;2026htwo\x1b[?2026l";
+    let used = t.feed_to_update(bytes);
+    assert_eq!(&bytes[used..], b"two\x1b[?2026l");
+    assert!(t.open_update().is_some() && !t.is_torn());
+    assert_eq!(t.feed_to_update(&bytes[used..]), bytes.len() - used);
+    assert_eq!((t.open_update(), t.is_torn()), (None, false));
+    // The opening sequence may itself arrive in pieces, and an open update does not stop it again.
+    assert_eq!(t.feed_to_update(b"\x1b[?20"), 5);
+    assert_eq!(t.feed_to_update(b"26hx\x1b[?2026hy"), 3);
+    assert_eq!(t.feed_to_update(b"x\x1b[?2026hy"), 10);
+}
+
+#[test]
 fn an_update_is_open_until_it_ends() {
     let mut t = term(9, 1, "\x1b[?2026h");
     let first = t.open_update();
-    assert!(first.is_some() && t.is_torn());
+    // Nothing has been drawn over the picture from before it yet.
+    assert!(first.is_some() && !t.is_torn());
+    t.feed(b"x");
+    assert!(t.open_update() == first && t.is_torn());
     t.feed(b"\x1b[?2026h");
     assert_eq!(t.open_update(), first);
     t.feed(b"\x1b[?2026l\x1b[?2026h");

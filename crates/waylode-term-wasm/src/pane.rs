@@ -135,7 +135,15 @@ pub struct Pane {
     ticked_at: f64,
     thumb: Thumb,
     out: Vec<u8>,
+    /// Output from the opening of a synchronized update whose end has not arrived. Kept out of
+    /// `term`, so that the picture before it can still be drawn.
+    held: Vec<u8>,
 }
+
+/// Most output held back; an update larger than this is taken as it comes.
+const HELD_MAX: usize = 128 * 1024;
+/// How a program ends a synchronized update. One written another way ends at the view's time limit.
+const UPDATE_END: &[u8] = b"\x1b[?2026l";
 
 impl Pane {
     pub fn new(cols: usize, rows: usize, history: usize) -> Self {
@@ -161,6 +169,7 @@ impl Pane {
             ticked_at: 0.0,
             thumb: Thumb::default(),
             out: Vec::new(),
+            held: Vec::new(),
         }
     }
 
@@ -233,6 +242,7 @@ impl Pane {
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.release();
         self.term.resize(cols, rows);
         self.collect();
     }
@@ -254,18 +264,57 @@ impl Pane {
 
     // ---- From the program ------------------------------------------------------
 
+    /// A program that redraws all the time opens the next update as it ends the last, and its
+    /// output is cut anywhere. Taken as it comes, the grid would be part-way through an update at
+    /// every frame, and nothing would ever be drawn.
     pub fn feed(&mut self, bytes: &[u8], now: f64) {
-        self.term.feed(bytes);
         self.active_at = now;
+        if self.held.is_empty() {
+            self.take(bytes, 0);
+        } else {
+            // The end of the update may be cut in two as well.
+            let seen = self.held.len().saturating_sub(UPDATE_END.len() - 1);
+            let mut held = std::mem::take(&mut self.held);
+            held.extend_from_slice(bytes);
+            self.take(&held, seen);
+        }
         self.collect();
     }
 
+    /// Feeds `bytes`, except for the start of an update that does not end in them. The first
+    /// `seen` are known not to hold the end of the update that is open now.
+    fn take(&mut self, mut bytes: &[u8], mut seen: usize) {
+        while !bytes.is_empty() {
+            let opened = self.term.open_update().is_some() && !self.term.is_torn();
+            if opened && bytes.len() <= HELD_MAX && !contains(&bytes[seen..], UPDATE_END) {
+                self.held.extend_from_slice(bytes);
+                return;
+            }
+            seen = 0;
+            bytes = &bytes[self.term.feed_to_update(bytes)..];
+        }
+    }
+
+    /// The screen and history as output that brings them back.
+    pub fn serialize(&mut self) -> Vec<u8> {
+        self.release();
+        self.term.serialize()
+    }
+
+    /// Takes what is held back as it stands.
+    fn release(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        self.term.feed(&held);
+    }
+
     pub fn clear(&mut self) {
+        self.release();
         self.term.clear();
         self.collect();
     }
 
     pub fn reset(&mut self) {
+        self.held.clear();
         self.term.reset();
         self.link = None;
         self.collect();
@@ -696,6 +745,11 @@ impl Pane {
             self.view.end_scroll(&self.term);
         }
         self.view.tick(&mut self.term, now);
+        if !self.held.is_empty() && self.term.open_update().is_none() {
+            // The update has been open for too long.
+            self.release();
+            self.collect();
+        }
         let look = CursorLook {
             focused: self.focused,
             visible: self.blink(now).0,
@@ -826,6 +880,10 @@ impl Pane {
             offset.round() as i32,
         ])
     }
+}
+
+fn contains(bytes: &[u8], what: &[u8]) -> bool {
+    bytes.windows(what.len()).any(|at| at == what)
 }
 
 fn range((row, col, end_row, end_col): (usize, usize, usize, usize)) -> Range {

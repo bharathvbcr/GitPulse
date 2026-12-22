@@ -36,6 +36,10 @@ pub(crate) trait Handler {
     fn osc(&mut self, code: u32, payload: &[u8]);
     /// DECRQSS.
     fn request_status(&mut self, what: &[u8]);
+    /// Whether to stop after the sequence just handled. Asked after each one.
+    fn paused(&self) -> bool {
+        false
+    }
 }
 
 /// Parameters of a CSI sequence: at least one, which is 0 when none was given.
@@ -321,7 +325,8 @@ pub(crate) fn ascii_prefix(bytes: &[u8]) -> usize {
 }
 
 impl Parser {
-    pub(crate) fn feed(&mut self, handler: &mut impl Handler, bytes: &[u8]) {
+    /// Returns the bytes used: all of them, unless `handler` paused.
+    pub(crate) fn feed(&mut self, handler: &mut impl Handler, bytes: &[u8]) -> usize {
         let mut at = 0;
         while let Some(&byte) = bytes.get(at) {
             if self.state == State::Ground && self.partial.missing == 0 {
@@ -335,6 +340,9 @@ impl Parser {
                     }
                     0x1b => {
                         at += self.escape(handler, rest);
+                        if handler.paused() {
+                            return at;
+                        }
                         continue;
                     }
                     0..0x20 => {
@@ -362,7 +370,11 @@ impl Parser {
                 }
                 at += 1;
             }
+            if handler.paused() {
+                return at;
+            }
         }
+        at
     }
 
     /// An ESC in ground state. Returns the bytes used: the whole sequence when it is a CSI
@@ -704,7 +716,9 @@ mod tests {
             assert_eq!(log.0, expected, "cut at {cut} of {bytes:?}");
         }
         let (mut parser, mut log) = (Parser::default(), Log::default());
-        bytes.iter().for_each(|b| parser.feed(&mut log, &[*b]));
+        bytes.iter().for_each(|b| {
+            parser.feed(&mut log, &[*b]);
+        });
         assert_eq!(log.0, expected, "byte at a time: {bytes:?}");
         expected
     }
@@ -780,10 +794,9 @@ mod tests {
                 assert!(log.ends_with("end"));
                 // In small pieces, where the number arrives long before the limit is met.
                 let (mut parser, mut log) = (Parser::default(), Log::default());
-                input
-                    .as_bytes()
-                    .chunks(1000)
-                    .for_each(|c| parser.feed(&mut log, c));
+                input.as_bytes().chunks(1000).for_each(|c| {
+                    parser.feed(&mut log, c);
+                });
                 assert_eq!(
                     log.0.starts_with("<osc"),
                     kept,

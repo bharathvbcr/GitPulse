@@ -1451,7 +1451,8 @@
   /** The Rust engine when it is chosen, this webview can run it and nothing here rules it out; else xterm. */
   function buildTerm(): SessionTerminal {
     const prefs = get(interfaceStore);
-    if (!prefs.terminalRustEngine || rustRefused || prefs.terminalScreenReader || !rustTerminalSupported()) return buildXterm();
+    // It draws with WebGL and nothing else, so GPU drawing turned off rules it out too.
+    if (!prefs.terminalRustEngine || !prefs.terminalGpu || rustRefused || prefs.terminalScreenReader || !rustTerminalSupported()) return buildXterm();
     const { os } = get(hostPlatform);
     const created = new RustTerminal(terminalPort, {
       fontFamily: resolvedTermFontFamily(), fontSize, lineHeight: TERM_LINE_HEIGHT, scrollback: sessionScrollback(), theme: termTheme(),
@@ -1483,6 +1484,8 @@
     commandBlocks.clear();
     hasCompletedBlock = false;
     const next = buildTerm();
+    // The screen was saved at this size: written to any other, its last rows are cut off by the resize that follows.
+    next.resize(from.cols, from.rows);
     next.write(kept ?? "\x1b[2m[the terminal engine stopped; earlier output is gone]\x1b[0m\r\n");
     adoptTerm(next);
     mountTerm?.(next);
@@ -4043,7 +4046,10 @@
   $effect(() => {
     const enabled = $interfaceStore.terminalGpu;
     const want = opened && (onscreen || warming) && enabled;
-    if (term instanceof RustTerminal) term.setShown(onscreen);
+    if (term instanceof RustTerminal) {
+      if (enabled) term.setShown(onscreen);
+      else untrack(() => { void fallBackToXterm("GPU drawing was turned off"); });
+    }
     untrack(() => gpu?.sync(want, enabled));
   });
 </script>

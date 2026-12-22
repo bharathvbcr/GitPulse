@@ -123,6 +123,7 @@ export class RustTerminal {
   private hover: ILink | null = null;
   private hoverSeq = 0;
   private hoverBusy = false;
+  private hoverEvent: MouseEvent | null = null;
   private hoverNext: { line: number; col: number; event: MouseEvent } | null = null;
   private keyHandler: (event: KeyboardEvent) => boolean = () => true;
   private readonly osc = new Map<number, (payload: string) => boolean>();
@@ -472,7 +473,7 @@ export class RustTerminal {
       at.style.top = `${(state.baseY - state.viewportY + state.cursorY) * cell.height}px`;
       at.style.height = at.style.lineHeight = `${cell.height}px`;
     }
-    if (this.hover && (state.lines !== before.lines || state.viewportY !== before.viewportY)) this.unhover();
+    if (this.hover && (state.lines !== before.lines || state.viewportY !== before.viewportY)) this.relook();
     this.events.render.emit();
   }
 
@@ -567,7 +568,8 @@ export class RustTerminal {
       if (!held) return;
       held = false;
       send("up", event);
-      if (pressedOn && !moved && pressedOn === this.hover) pressedOn.activate(event, pressedOn.text);
+      // The link that was pressed, whatever has been printed since: pressing alone redraws the terminal.
+      if (pressedOn && !moved) pressedOn.activate(event, pressedOn.text);
     });
     this.on(this.screen, "mouseleave", () => this.unhover());
     this.on(this.element, "wheel", (event) => {
@@ -578,13 +580,27 @@ export class RustTerminal {
     }, { passive: false });
   }
 
-  private hoverAt(event: MouseEvent) {
+  private cellAt(event: MouseEvent) {
     const { x, y } = this.point(event);
-    const line = this.state.viewportY + Math.floor((y - this.state.offset) / this.metrics.cellH);
-    const col = Math.floor(x / this.metrics.cellW) + 1;
+    return {
+      line: this.state.viewportY + Math.floor((y - this.state.offset) / this.metrics.cellH),
+      col: Math.floor(x / this.metrics.cellW) + 1,
+    };
+  }
+
+  private hoverAt(event: MouseEvent) {
+    this.hoverEvent = event;
+    const { line, col } = this.cellAt(event);
     if (this.hover && inRange(this.hover.range, line + 1, col)) return;
     this.unhover();
     this.hoverNext = { line, col, event };
+    if (!this.hoverBusy) void this.lookForLink();
+  }
+
+  /** The terminal changed under a hovered link: it stays until the rows say what is there now. */
+  private relook() {
+    if (!this.hoverEvent) return;
+    this.hoverNext = { ...this.cellAt(this.hoverEvent), event: this.hoverEvent };
     if (!this.hoverBusy) void this.lookForLink();
   }
 
@@ -600,9 +616,11 @@ export class RustTerminal {
         await this.load(line - LINK_CONTEXT_ROWS, line + LINK_CONTEXT_ROWS + 1);
         if (seq !== this.hoverSeq || this.hoverNext) continue;
         const take = (link: ILink | undefined) => {
+          if (link && this.hover && sameLink(link, this.hover)) return;
+          this.unhover();
           if (!link) return;
           this.hover = link;
-          this.screen.style.cursor = "pointer";
+          this.screen.classList.add("xterm-cursor-pointer");
           this.underline(link.range);
           link.hover?.(event, link.text);
         };
@@ -624,7 +642,7 @@ export class RustTerminal {
     if (!this.hover) return;
     const link = this.hover;
     this.hover = null;
-    this.screen.style.cursor = "";
+    this.screen.classList.remove("xterm-cursor-pointer");
     this.post({ t: "underline", id: this.id, line: -1, from: 0, to: 0, endLine: -1 });
     link.leave?.(new MouseEvent("mouseleave"), link.text);
   }
@@ -636,7 +654,11 @@ export class RustTerminal {
 
 const LINK_CONTEXT_ROWS = 8;
 
-/** `row` and `col` from 1, the ends included, as xterm's link ranges are. */
+function sameLink(a: ILink, b: ILink): boolean {
+  return a.text === b.text && a.range.start.x === b.range.start.x && a.range.start.y === b.range.start.y
+    && a.range.end.x === b.range.end.x && a.range.end.y === b.range.end.y;
+}
+
 /**
  * CSS px of history a wheel event scrolls, as xterm has it (`mouseEvent.ts`,
  * `scrollableElement.ts`): 50 px a notch, five times that with Alt. A session
@@ -654,6 +676,7 @@ function cellsUsed({ text, columns, widths }: RowText): number {
   return columns && widths && last >= 0 ? columns[last] + widths[last] - 1 : text.length;
 }
 
+/** `row` and `col` from 1, the ends included, as xterm's link ranges are. */
 function inRange({ start, end }: LinkRange, row: number, col: number): boolean {
   return (row > start.y || (row === start.y && col >= start.x)) && (row < end.y || (row === end.y && col <= end.x));
 }
