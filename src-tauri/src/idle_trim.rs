@@ -287,18 +287,33 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn current_rss_bytes_decreases_after_dropping_large_buffer() {
         const ALLOC_BYTES: usize = 32 * 1024 * 1024;
-        let mut buf = vec![0u8; ALLOC_BYTES];
-        // Touch every page so the kernel backs the allocation with resident
+        // Mapped, not allocated: what is measured is the reading, and an
+        // allocator may keep a freed block. macOS 27's does: a freed 32 MB
+        // stays in the footprint, and `malloc_zone_pressure_relief` gives
+        // nothing back.
+        // SAFETY: a private anonymous mapping of its own, unmapped once below.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                ALLOC_BYTES,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        // Touch every page so the kernel backs the mapping with resident
         // physical memory before sampling.
-        for chunk in buf.chunks_mut(4096) {
-            chunk[0] = 0x5a;
+        for offset in (0..ALLOC_BYTES).step_by(4096) {
+            // SAFETY: `offset` is inside the mapping made above.
+            unsafe { map.cast::<u8>().add(offset).write_volatile(0x5a) };
         }
-        std::hint::black_box(&buf);
         let rss_peak = current_rss_bytes();
         assert!(rss_peak > 0, "expected non-zero peak RSS");
 
-        drop(buf);
-        let _ = trim_os_allocator();
+        // SAFETY: the whole mapping made above, which nothing else refers to.
+        assert_eq!(unsafe { libc::munmap(map, ALLOC_BYTES) }, 0);
 
         let rss_after = current_rss_bytes();
         assert!(rss_after > 0, "expected non-zero post-drop RSS");

@@ -1573,24 +1573,13 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::procguard::LockedSpawn;
     use std::fs;
-    use std::process::Command;
     use tempfile::TempDir;
 
     fn run_git(repo: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(repo)
-            .output_locked()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
+        crate::test_support::git_stdout(repo, args)
+            .trim()
+            .to_string()
     }
 
     fn init_repo_with_file(rel_path: &str, content: &str) -> (TempDir, String) {

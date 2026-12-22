@@ -2491,6 +2491,7 @@ rl.on("line", (line) => {
                                     "id": "run",
                                     "request_id": "managed_launch_run",
                                     "expected_revision": 1,
+                                    "kind": "managed",
                                     "owner_id": "owner_1",
                                     "session_id": "sess_1",
                                 })
@@ -2517,9 +2518,11 @@ rl.on("line", (line) => {
                         .with_store(|store| {
                             query(
                                 store,
-                                "runs.activate",
+                                "runs.started",
                                 &json!({
                                     "id": "run",
+                                    "request_id": "started",
+                                    "expected_revision": 2,
                                     "owner_id": "owner_1",
                                     "session_id": "sess_1",
                                     "process_id": 4242,
