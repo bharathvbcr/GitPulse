@@ -1435,12 +1435,16 @@ fn unit_text(
     imports: &[String],
     units: &[Unit],
     block: bool,
+    above: bool,
 ) -> (String, Vec<Function>) {
     let mut lines: Vec<String> = vec![];
     let py = l.path.ends_with("py");
     let go = l.path.ends_with("go");
     if go {
         lines.extend(["package a".into(), String::new()]);
+    }
+    if above {
+        lines.push(if py { "# group" } else { "// group" }.into());
     }
     if block {
         lines.push("import (".into());
@@ -1532,6 +1536,12 @@ fn gen_names(r: &mut Rng, l: &NameLang) -> ([String; 3], Vec<Function>) {
     if r.p(40) {
         imports.push(l.imports[1 + r.n(l.imports.len() - 1)].0.into());
     }
+    // Only a sorted group is sorted again, and a line right above it is about its
+    // first import.
+    if r.p(50) {
+        imports.sort();
+    }
+    let above = r.p(30);
     let block = l.path.ends_with("go") && r.p(60);
     let side = |r: &mut Rng| {
         let (mut imports, mut units) = (imports.clone(), base.clone());
@@ -1591,10 +1601,10 @@ fn gen_names(r: &mut Rng, l: &NameLang) -> ([String; 3], Vec<Function>) {
                 }
             }
         }
-        unit_text(l, &imports, &units, block).0
+        unit_text(l, &imports, &units, block, above).0
     };
     let sides = [side(r), side(r)];
-    let (base, symbols) = unit_text(l, &imports, &base, block);
+    let (base, symbols) = unit_text(l, &imports, &base, block, above);
     let [ours, theirs] = sides;
     ([base, ours, theirs], symbols)
 }
@@ -2085,6 +2095,45 @@ fn is_import(line: &str) -> bool {
         || line.starts_with("from ")
         || line.ends_with('"') && !line.contains([':', '=', '<'])
 }
+/// An attribute or comment right above an import is about that import, so it has
+/// to end up above the one that the sides put there.
+fn line_above_moved(sides: [&str; 4]) -> Option<String> {
+    let below = sides.map(|side| {
+        let lines: Vec<&str> = side.lines().collect();
+        let mut below: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for pair in lines.windows(2) {
+            below.entry(pair[0]).or_default().push(pair[1]);
+        }
+        below
+    });
+    let imports = |line: &str| is_import(line) && !line.starts_with("\"\"\"");
+    for (line, merged) in &below[3] {
+        if line.trim().is_empty() || imports(line) || line.ends_with('(') {
+            continue;
+        }
+        let [Some(base), Some(ours), Some(theirs)] = [0, 1, 2].map(|i| below[i].get(line)) else {
+            continue;
+        };
+        // The same line can be above several groups.
+        if [base, ours, theirs].iter().any(|b| b.len() != merged.len()) {
+            continue;
+        }
+        for (index, m) in merged.iter().enumerate() {
+            let [b, o, t] = [base[index], ours[index], theirs[index]];
+            let want = match () {
+                _ if o == t || t == b => Some(o),
+                _ if o == b => Some(t),
+                _ => None,
+            };
+            if [b, o, t, m].into_iter().any(imports) && want != Some(m) {
+                return Some(format!(
+                    "an attribute or comment is above another import, {line:?}"
+                ));
+            }
+        }
+    }
+    None
+}
 fn subseq(a: &[&str], b: &[&str]) -> bool {
     let mut i = b.iter();
     a.iter().all(|x| i.any(|y| x == y))
@@ -2483,13 +2532,23 @@ fn main() {
                     continue;
                 }
                 tl.n += 1;
+                let group: Vec<&str> = b.lines().filter(|line| is_import(line)).collect();
+                let shape = (b.contains(" group\n")
+                    && group.is_sorted()
+                    && group.iter().any(|line| line.contains('*')))
+                .then_some("a line above a sorted group with an unnamed import");
+                let bad_before = tl.bad;
                 let (_, new) = resolve(path, &symbols, [&b, &o, &t]);
-                let Some((m, tier)) = new else { continue };
+                let Some((m, tier)) = new else {
+                    tl.shape(shape, false, false);
+                    continue;
+                };
                 tl.new += 1;
                 tl.functions += (tier == ResolutionTier::Tier2DevMapSymbolDisjoint) as usize;
                 let sides = [b.as_str(), &o, &t, &m];
                 let why = lines_ok(sides, Some(by_function)).err();
-                if let Some(w) = why.or_else(|| meaning_changed(l, sides)) {
+                let why = why.or_else(|| meaning_changed(l, sides));
+                if let Some(w) = why.or_else(|| line_above_moved(sides)) {
                     tl.fail(&w);
                     if tl.ex.len() < 3 {
                         tl.ex.push(format!(
@@ -2497,6 +2556,7 @@ fn main() {
                         ));
                     }
                 }
+                tl.shape(shape, true, tl.bad > bad_before);
                 continue;
             }
             let mut docs: Option<[Doc; 3]> = None;
@@ -2587,6 +2647,9 @@ fn main() {
                     )
                     .err())
                 };
+                if lang.is_some() && why.is_none() {
+                    why = line_above_moved(sides);
+                }
                 if why.is_none() && !same_ends(&b, m) {
                     why = Some("line endings changed".into());
                 }
