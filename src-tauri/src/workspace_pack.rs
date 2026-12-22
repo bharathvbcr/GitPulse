@@ -14,9 +14,12 @@
 //!   and rebound via `devmap_store::seed::rebind_staged`)
 //! - `stack_lease.json` + `stack/base.sqlite` (+ optional `base.sqlite.csr`, `delta.sqlite`),
 //!   verified by content `sha256` and byte length on unpack
-//! - `repository-trust-v1/` portable trust key + signed repository grant
 //! - Optional local refs metadata when `--include-refs` is passed (never bundles
 //!   raw Git object history)
+//!
+//! Trust does not travel. An approval covers the directory a person approved, and an
+//! archive is whatever its author made it, so a pack holds no approval and no key, and
+//! unpacking one leaves the repository to be approved where it landed.
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -43,7 +46,10 @@ pub enum PackEntryKind {
     StackBaseSqlite,
     StackBaseCsr,
     StackDeltaSqlite,
+    /// The writer's trust-signing key. Packs made between 2026-12-19 and 2026-12-21 hold
+    /// one; it is never installed.
     TrustPortableKey,
+    /// An approval from those packs, never installed either.
     TrustPortableGrant,
     LocalRefsJson,
 }
@@ -102,6 +108,8 @@ pub struct UnpackReport {
     pub restored_entries: Vec<String>,
     pub rebound_terminal_rows: usize,
     pub includes_refs: bool,
+    /// Trust entries the archive held, none of which was installed.
+    pub trust_entries_ignored: usize,
 }
 
 fn now_unix_secs() -> u64 {
@@ -236,18 +244,6 @@ fn make_staging_dir(prefix: &str, parent: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(&dir)
         .map_err(|e| format!("cannot create staging directory {}: {e}", dir.display()))?;
     Ok(dir)
-}
-
-fn set_private_file_mode(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
 }
 
 fn set_readonly_file_mode(path: &Path) -> Result<(), String> {
@@ -432,40 +428,7 @@ pub fn pack_workspace(opts: &PackOptions) -> Result<PackReport, String> {
             }
         }
 
-        // 6. Portable repository trust key + grant
-        let trust_root = opts.profile_dir.join("repository-trust-v1");
-        if trust_root.is_dir() {
-            if let Ok(Some((key_path, grant_path))) =
-                crate::repository_trust::ensure_portable_grant_in(&trust_root, &repo_canon)
-            {
-                if key_path.is_file() {
-                    let dst_key = stage.join("portable-trust-key.v1");
-                    fs::copy(&key_path, &dst_key)
-                        .map_err(|e| format!("cannot copy trust key: {e}"))?;
-                    add_staged(
-                        PackEntryKind::TrustPortableKey,
-                        "repository-trust-v1/portable-trust-key.v1",
-                        dst_key,
-                    )?;
-                }
-                if grant_path.is_file() {
-                    let grant_name = grant_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("portable.portable-repo.json");
-                    let dst_grant = stage.join(grant_name);
-                    fs::copy(&grant_path, &dst_grant)
-                        .map_err(|e| format!("cannot copy trust grant: {e}"))?;
-                    add_staged(
-                        PackEntryKind::TrustPortableGrant,
-                        &format!("repository-trust-v1/{grant_name}"),
-                        dst_grant,
-                    )?;
-                }
-            }
-        }
-
-        // 7. Optional local refs metadata (no raw Git object packs)
+        // 6. Optional local refs metadata (no raw Git object packs)
         if opts.include_refs {
             let refs = collect_local_refs(&common_git_dir);
             let dst_refs = stage.join("refs.json");
@@ -742,7 +705,7 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
         // Phase 3: Atomically install verified staged artifacts into destination.
         let mut restored_entries = Vec::new();
         let mut rebound_terminal_rows = 0usize;
-        let trust_root = opts.profile_dir.join("repository-trust-v1");
+        let mut trust_entries_ignored = 0usize;
         let devmap_dest = devmap_extract::paths::store_path(&dest_canon);
         let lease_dest = devmap_extract::paths::stack_lease_path(&dest_canon);
         let delta_dest = devmap_extract::paths::stack_delta_path(&dest_canon);
@@ -818,20 +781,8 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                     install_file_atomic(path, &lease_dest)?;
                     restored_entries.push(entry.rel_path.clone());
                 }
-                PackEntryKind::TrustPortableKey => {
-                    let dest = trust_root.join("portable-trust-key.v1");
-                    install_file_atomic(path, &dest)?;
-                    set_private_file_mode(&dest);
-                    restored_entries.push(entry.rel_path.clone());
-                }
-                PackEntryKind::TrustPortableGrant => {
-                    let dest = crate::repository_trust::portable_repository_record(
-                        &trust_root,
-                        &manifest.repo_id,
-                    );
-                    install_file_atomic(path, &dest)?;
-                    set_private_file_mode(&dest);
-                    restored_entries.push(entry.rel_path.clone());
+                PackEntryKind::TrustPortableKey | PackEntryKind::TrustPortableGrant => {
+                    trust_entries_ignored += 1;
                 }
                 PackEntryKind::LocalRefsJson => {
                     let dest = dest_canon.join(".devcouncil").join("unpacked-refs.json");
@@ -847,6 +798,7 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
             restored_entries,
             rebound_terminal_rows,
             includes_refs: manifest.includes_refs,
+            trust_entries_ignored,
         })
     })();
 
@@ -922,11 +874,11 @@ mod tests {
         let git_a = make_git_dir(&repo_a);
         let repo_a_canon = repo_a.canonicalize().unwrap();
 
-        // 1. Trust repo A so a signed portable trust token & key are generated.
+        // 1. Trust repo A, which must not make anything the archive holds trusted.
         let trust_a = profile_a.join("repository-trust-v1");
         fs::create_dir_all(&trust_a).unwrap();
         repository_trust::grant_in_store_for_test(&trust_a, &repo_a_canon).unwrap();
-        let portable_id = crate::portable_repo_id::read_for_common_dir(&git_a).unwrap();
+        let portable_id = crate::portable_repo_id::ensure_for_common_dir(&git_a).unwrap();
 
         // 2. Seed workbench.sqlite, ledger.sqlite, terminal-sessions.v1.jsonl, devmap.sqlite,
         //    and stacked base.sqlite + stack_lease.json.
@@ -1056,16 +1008,23 @@ mod tests {
             Some(portable_id.as_str())
         );
 
-        // Verify portable trust admits Repo B without prompting.
-        #[cfg(unix)]
-        {
-            let trust_b = profile_b.join("repository-trust-v1");
-            assert!(
-                repository_trust::trusted_by_store_at(&trust_b, repo_b_canon.to_str().unwrap())
-                    .unwrap(),
-                "unpacked portable trust token must admit Repo B without prompting"
-            );
-        }
+        // Trust does not travel: Repo B is a directory nobody approved, and the archive
+        // holds neither the grant nor any key.
+        let trust_b = profile_b.join("repository-trust-v1");
+        assert!(
+            !repository_trust::trusted_by_store_at(&trust_b, repo_b_canon.to_str().unwrap())
+                .unwrap(),
+            "an unpacked repository asks"
+        );
+        assert!(
+            !trust_b.exists(),
+            "unpack writes nothing to the trust store"
+        );
+        assert!(
+            !pack_report.entries.iter().any(|e| e.contains("trust")),
+            "{:?}",
+            pack_report.entries
+        );
 
         // Verify terminal session row was rebound to Repo B.
         let term_b = fs::read_to_string(profile_b.join("terminal-sessions.v1.jsonl")).unwrap();
@@ -1230,5 +1189,136 @@ mod tests {
             "expected StackLease sha256 refusal, got: {err}"
         );
         assert!(!devmap_extract::paths::stack_lease_path(&repo_b).exists());
+    }
+
+    /// An archive that says its destination is trusted, signed by a key it brings along:
+    /// what a stranger could send, and what `workspace pack` itself wrote until 2026-12-21.
+    #[cfg(unix)]
+    #[test]
+    fn an_archive_cannot_trust_its_destination_or_replace_the_key() {
+        use ed25519_dalek::Signer;
+        use std::os::unix::fs::PermissionsExt;
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        make_git_dir(&repo);
+        fs::write(
+            repo.join(".git/config"),
+            "[core]\n\thooksPath = hooks-elsewhere\n",
+        )
+        .unwrap();
+        let repo = repo.canonicalize().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        make_git_dir(&elsewhere);
+        let identity: serde_json::Value = serde_json::from_str(
+            &repository_trust::inspect(elsewhere.to_str().unwrap())
+                .unwrap()
+                .identity,
+        )
+        .unwrap();
+
+        let repo_id = "repo:11111111-2222-4333-8444-555555555556";
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let signature = key.sign(format!("waylode-portable-trust-v1\n{repo_id}\n1").as_bytes());
+        let grant = serde_json::json!({
+            "version": 2,
+            "repository": identity["common_dir"],
+            "approved": identity["checkout"],
+            "portable": {
+                "version": 1,
+                "repo_id": repo_id,
+                "issuer_pubkey_hex": hex(key.verifying_key().as_bytes()),
+                "signature_hex": hex(&signature.to_bytes()),
+                "issued_at": 1,
+            },
+        })
+        .to_string();
+        let payloads = [
+            (
+                PackEntryKind::TrustPortableKey,
+                "repository-trust-v1/portable-trust-key.v1",
+                hex(&[9; 32]),
+            ),
+            (
+                PackEntryKind::TrustPortableGrant,
+                "repository-trust-v1/x.portable-repo.json",
+                grant,
+            ),
+        ];
+        let manifest = WorkspacePackManifest {
+            format_version: ARCHIVE_FORMAT_VERSION,
+            repo_id: repo_id.to_owned(),
+            repo_name: "repo".to_owned(),
+            source_repo_root: "/elsewhere".to_owned(),
+            source_common_git_dir: None,
+            created_at_unix_secs: 1,
+            includes_refs: false,
+            entries: payloads
+                .iter()
+                .map(|(kind, path, body)| PackEntry {
+                    kind: kind.clone(),
+                    rel_path: (*path).to_owned(),
+                    size: body.len() as u64,
+                    sha256: hex(&Sha256::digest(body.as_bytes())),
+                })
+                .collect(),
+        };
+        let archive = tmp.path().join("hostile.waylode-pack");
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let mut file = File::create(&archive).unwrap();
+        file.write_all(ARCHIVE_MAGIC).unwrap();
+        file.write_all(&(manifest.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&manifest).unwrap();
+        for (_, _, body) in &payloads {
+            file.write_all(body.as_bytes()).unwrap();
+        }
+        drop(file);
+
+        let profile = tmp.path().join("profile");
+        let trust = profile.join("repository-trust-v1");
+        fs::create_dir_all(&trust).unwrap();
+        let own_key = trust.join("portable-trust-key.v1");
+        fs::write(&own_key, "the owner's").unwrap();
+        fs::set_permissions(&own_key, fs::Permissions::from_mode(0o600)).unwrap();
+        let report = unpack_workspace(&UnpackOptions {
+            archive_path: archive,
+            dest_repo_path: repo.clone(),
+            profile_dir: profile,
+            force: false,
+        })
+        .unwrap();
+        assert!(
+            !repository_trust::trusted_by_store_at(&trust, repo.to_str().unwrap()).unwrap(),
+            "an archive must not trust its destination"
+        );
+        assert_eq!(fs::read_to_string(&own_key).unwrap(), "the owner's");
+        assert_eq!(
+            fs::read_dir(&trust).unwrap().count(),
+            1,
+            "no record was added"
+        );
+        let report = serde_json::to_value(report).unwrap();
+        assert_eq!(report["trust_entries_ignored"], 2, "{report}");
+
+        // What a build since 2026-12-19 would already have installed is not honoured either.
+        fs::write(&own_key, hex(&[9; 32])).unwrap();
+        fs::write(
+            repository_trust_record_by_id(&trust, repo_id),
+            &payloads[1].2,
+        )
+        .unwrap();
+        assert!(!repository_trust::trusted_by_store_at(&trust, repo.to_str().unwrap()).unwrap());
+    }
+
+    /// Where those builds filed a grant under a repository's ID.
+    #[cfg(unix)]
+    fn repository_trust_record_by_id(trust: &Path, repo_id: &str) -> PathBuf {
+        trust.join(format!(
+            "{:016x}.portable-repo.json",
+            crate::ledger::ids::fnv1a64(repo_id.as_bytes())
+        ))
     }
 }
