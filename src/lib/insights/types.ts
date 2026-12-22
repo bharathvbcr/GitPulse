@@ -525,5 +525,9 @@ export interface MergeConflicts {
   unknown: number;
   /** True when `pairs_checked + disjoint_skipped < pairs_total`: the counts are a floor. */
   truncated: boolean;
+  /**
+   * The pairs that conflict or are unknown. Clean ones are only counted, so a
+   * pair that is not here merges cleanly only if `truncated` is false.
+   */
   items: PairVerdict[];
 }

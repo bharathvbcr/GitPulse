@@ -35,7 +35,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_change_context` | Inspect one worktree's branch, dirty files, and parked merge/rebase before editing |
 | `waylode_collision_risk` | Overlapping dirty files across worktrees and shared checkouts (`path` for single-file pre-edit checks) |
 | `waylode_active_changes` | Detailed uncommitted file list across worktrees |
-| `waylode_merge_conflicts` | Pairwise ODB-quarantined conflict matrix (`clean`, `conflict` with paths, `unknown`; `not_tried` counts pairs the time ran out for; `truncated` above 8128 pairs) |
+| `waylode_merge_conflicts` | Pairwise ODB-quarantined conflict matrix (`items` lists `conflict` with paths and `unknown`, `clean` is a count; `not_tried` counts pairs the time ran out for; `truncated` above 8128 pairs) |
 | `waylode_status` | Narrower status snapshot (ledger + worktrees + codeintel) |
 | `waylode_ledger_events` | Policy verdicts and recorded mutations |
 | `waylode_provenance` | Verification freshness for a commit (`verified`, `confidence`, `verification.verdict`, `landed_on_base`, `ahead`, `behind`) |

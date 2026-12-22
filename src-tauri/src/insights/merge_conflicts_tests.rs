@@ -246,18 +246,28 @@ fn many_pairs_get_the_verdicts_one_merge_each_gives() {
     assert!(read.ok, "{read:?}");
     assert_eq!(read.pairs_checked, 28, "{read:?}");
     assert_eq!((read.clean, read.conflict), (25, 3), "{read:?}");
-    for item in &read.items {
-        let git = crate::engine::object_quarantine::merge_tree_candidate(
-            &root,
-            &item.a_head,
-            &item.b_head,
-            Instant::now() + Duration::from_secs(60),
-        );
-        match (&git, &item.verdict) {
-            (MergeCandidate::Clean { .. }, MergeCandidate::Clean { .. }) => {}
-            _ => assert_eq!(git, item.verdict, "{item:?}"),
+    // Each pair is listed with git's verdict, or not listed and clean to git.
+    let heads: Vec<String> = linked
+        .iter()
+        .map(|lane| crate::test_support::git_stdout(lane, &["rev-parse", "HEAD"]))
+        .map(|head| head.trim().to_string())
+        .collect();
+    for (at, a) in heads.iter().enumerate() {
+        for b in &heads[at + 1..] {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let git = crate::engine::object_quarantine::merge_tree_candidate(&root, a, b, deadline);
+            let listed = read
+                .items
+                .iter()
+                .find(|item| item.a_head == *a && item.b_head == *b)
+                .map(|item| &item.verdict);
+            match listed {
+                Some(verdict) => assert_eq!(*verdict, git),
+                None => assert!(matches!(git, MergeCandidate::Clean { .. }), "{git:?}"),
+            }
         }
     }
+    assert_eq!(read.items.len(), 3, "only the conflicts are listed");
 }
 
 #[test]

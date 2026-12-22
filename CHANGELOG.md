@@ -73,7 +73,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   however many pairs share it. A pair that takes more than that is still merged
   whole by Git. What was worked out is kept in memory, so a call that runs out of
   time leaves less for the next. The default cap rises from 1,024 to 8,128 pairs,
-  every pair of 128 checkouts; `not_tried` counts the pairs the time ran out for;
+  every pair of 128 checkouts. `items` lists only the pairs that conflict or are
+  `unknown`; the ones that merge are counted in `clean`. `not_tried` counts the pairs the time ran out for;
   and fetched pull requests are listed newest first, without those the default
   branch already contains. Comparing trees needs Git 2.45; with an older one every
   pair is still merged whole.

@@ -130,9 +130,8 @@ pub struct PairVerdict {
     pub b_path: String,
     pub a_head: String,
     pub b_head: String,
-    /// `state` is `clean` (the merged tree exists only in the quarantine that
-    /// has been deleted), `conflict` (with `paths` and `paths_total`) or
-    /// `unknown` (with `reason`).
+    /// `state` is `conflict` (with `paths` and `paths_total`) or `unknown` (with
+    /// `reason`).
     pub verdict: MergeCandidate,
 }
 
@@ -150,7 +149,8 @@ pub struct MergeConflicts {
     /// Pairs of those whose HEADs differ: the pairs a merge can say anything
     /// about.
     pub pairs_total: u32,
-    /// How many of those are in `items`: each has a verdict, `unknown` included.
+    /// How many of those were looked at: `clean`, `conflict` and `unknown` add up
+    /// to it.
     pub pairs_checked: u32,
     /// How many of `unknown` no merge was begun for: time ran out first.
     pub not_tried: u32,
@@ -166,6 +166,10 @@ pub struct MergeConflicts {
     /// listing was cut at the worktree cap: `items` and the counts are a floor,
     /// not the whole.
     pub truncated: bool,
+    /// The pairs that conflict and the ones that are unknown, most important
+    /// first. Clean pairs are only counted: a hundred checkouts make thousands
+    /// of them. So a pair that is not here merges cleanly only if `truncated` is
+    /// false.
     pub items: Vec<PairVerdict>,
 }
 
@@ -345,7 +349,7 @@ pub fn merge_conflicts_from_lanes(
     for (&(a, b), verdict) in selected.iter().zip(verdicts(repo, &heads, overall)) {
         record_verdict(&mut out, valid_lanes[a], valid_lanes[b], verdict);
     }
-    out.pairs_checked = out.items.len() as u32;
+    out.pairs_checked = out.clean + out.conflict + out.unknown;
     let capped = (out.pairs_checked as usize) < candidate_total;
     out.truncated = capped || cut_listing;
     if capped {
@@ -617,7 +621,10 @@ fn record_verdict(
     verdict: MergeCandidate,
 ) {
     match &verdict {
-        MergeCandidate::Clean { .. } => out.clean += 1,
+        MergeCandidate::Clean { .. } => {
+            out.clean += 1;
+            return;
+        }
         MergeCandidate::Conflict { .. } => out.conflict += 1,
         MergeCandidate::Unknown { reason } => {
             out.unknown += 1;

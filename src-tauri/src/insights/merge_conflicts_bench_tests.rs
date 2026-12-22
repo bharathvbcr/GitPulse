@@ -669,8 +669,9 @@ fn bench_matrix_against_a_merge_per_pair() {
 }
 
 /// The read itself on a repository of your own, four calls in a row under its
-/// real time limit: the first knows nothing. Then every fortieth verdict is
-/// checked against git merging that pair whole.
+/// real time limit: the first knows nothing. Then some pairs that are
+/// listed as conflicts, and some of the same commits that are not listed and so
+/// are clean, are checked against git merging each whole.
 ///
 /// `MERGE_CONFLICTS_REPO=/path cargo test --manifest-path src-tauri/Cargo.toml
 /// --lib -- --ignored --exact
@@ -709,24 +710,35 @@ fn calls_on_a_repository_of_your_own() {
         last = Some(read);
     }
     let read = last.expect("four calls");
-    let sample: Vec<_> = read
+    let listed: std::collections::HashMap<(&str, &str), &MergeCandidate> = read
         .items
         .iter()
-        .filter(|item| !matches!(item.verdict, MergeCandidate::Unknown { .. }))
-        .step_by(40)
+        .map(|item| ((&item.a_head[..], &item.b_head[..]), &item.verdict))
         .collect();
-    let pairs: Vec<(&str, &str)> = sample
+    let mut heads: Vec<&str> = listed.keys().map(|(a, _)| *a).collect();
+    heads.sort_unstable();
+    heads.dedup();
+    let is_listed = |a, b| listed.contains_key(&(a, b)) || listed.contains_key(&(b, a));
+    let conflicts = listed
         .iter()
-        .map(|item| (&item.a_head[..], &item.b_head[..]))
-        .collect();
+        .filter(|(_, verdict)| matches!(verdict, MergeCandidate::Conflict { .. }))
+        .map(|(pair, _)| *pair)
+        .take(40);
+    let clean = heads
+        .iter()
+        .enumerate()
+        .flat_map(|(at, a)| heads[at + 1..].iter().map(move |b| (*a, *b)))
+        .filter(|(a, b)| !is_listed(a, b))
+        .take(40);
+    let pairs: Vec<(&str, &str)> = conflicts.chain(clean).collect();
     let all: Vec<usize> = (0..pairs.len()).collect();
     let deadline = Instant::now() + Duration::from_secs(900);
     let whole = merge_whole_pairs(std::path::Path::new(&repo), &pairs, &all, deadline);
-    for (item, git) in sample.iter().zip(&whole) {
-        match (&item.verdict, git) {
-            (MergeCandidate::Clean { .. }, MergeCandidate::Clean { .. }) => {}
-            (mine, git) => assert_eq!(mine, git, "{} {}", item.a_head, item.b_head),
+    for (pair, git) in pairs.iter().zip(&whole) {
+        match (listed.get(pair), git) {
+            (None, MergeCandidate::Clean { .. }) => {}
+            (mine, git) => assert_eq!(mine.copied(), Some(git), "{pair:?}"),
         }
     }
-    println!("{} verdicts are the ones git gives", sample.len());
+    println!("{} verdicts are the ones git gives", pairs.len());
 }
