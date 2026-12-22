@@ -52,6 +52,18 @@ research-task-routing = []
 # and background train workers in `LandQueue`.
 # Disabled in both default (`gui`) and `--no-default-features` headless builds;
 # adds zero dependencies and requires `WAYLODE_RESEARCH_SPECULATIVE_TRAIN=1` at runtime.
+# Known defect: speculative slots and lookahead verify a candidate whose
+# objects exist only in the object quarantine, reached through
+# `GIT_ALTERNATE_OBJECT_DIRECTORIES`. CI steps run with that variable removed
+# (`engine/process/env.rs`), so a step that runs git in the scratch checkout
+# (`git status`, `git log`, `rev-parse HEAD^{tree}`) exits 128 there. A crash
+# that loses the quarantine would also leave a scratch worktree HEAD naming an
+# object that is gone, which `git gc` reports as a bad object (seen for the
+# same pattern elsewhere, not reproduced on this path). The default build
+# packs before verifying.
+# No CI job builds this feature yet, so its tests run only by hand:
+#   cargo test --manifest-path src-tauri/Cargo.toml --locked \
+#     --features research-speculative-train --lib land_queue
 research-speculative-train = []
 # Convenience umbrella feature enabling all five opt-in research prototypes
 # for multi-study soak trials (still requires each study's `WAYLODE_RESEARCH_*=1`
