@@ -4,6 +4,7 @@
 use super::*;
 use crate::engine::process::{mark_user_action, refusal_message, Refusal};
 use crate::engine::stash::STALE_STACK_HINT;
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -580,7 +581,13 @@ fn the_stash_engines_own_stale_refusal_is_typed_stale_stash() {
     let repo = crate::test_support::git_repo();
     let path = repo.path().to_str().expect("fixture path");
     let error = run_command(|| {
-        run_action_with(path, StashAction::Drop, 3, "abcdef12", |_: &[&str]| Ok(()))
+        run_action_with(
+            path,
+            StashAction::Drop,
+            3,
+            "abcdef12",
+            |_: &GateArgv<'_>| Ok(()),
+        )
     })
     .expect_err("an empty stack holds no entry 3");
     assert!(error.message.contains("no longer exists"), "{error}");

@@ -59,6 +59,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **The land queue no longer leaves out tests of code that is new on the target.** The
+  tests for a landing were picked from the code map of the checkout, which may not be
+  the commit being landed on: a caller added on the target was missed without a word.
+  The map is now used only while its content is that commit's. Otherwise the full suite
+  runs, and its scope says which file differs. This is checked again for every new base
+  in a queue.
+
+- **A lane that skips checks can no longer land content that just failed one.** In a
+  split batch, a lane that opted out of verification could publish the very tree
+  another lane's check had rejected. It now fails, and the message says so.
+
 - **A split batch lands its halves in order.** A failed batch is split and both
   halves are checked at once. Whichever half passed first was published first, so a
   later lane could land ahead of an earlier one that it is incompatible with, and the

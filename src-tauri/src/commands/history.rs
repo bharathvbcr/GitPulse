@@ -79,8 +79,7 @@ pub async fn cmd_merge_branch(
             &branch_name,
             mode.unwrap_or_default(),
             &mut |args| {
-                let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
-                fold.record(guard(&repo_path, &argv)?);
+                fold.record(guard_argv(&repo_path, args)?);
                 Ok(())
             },
         )?;
@@ -182,7 +181,7 @@ pub async fn cmd_stash_action(
             action,
             index,
             &expected_oid,
-            |argv| guard(&repo_path, argv).map_err(CommandError::from),
+            |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
         )?;
         Ok(Guarded { policy, output })
     })

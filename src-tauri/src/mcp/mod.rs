@@ -6983,9 +6983,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .map_err(CommandError::into_message)?;
             }
 
-            let mut gate = |args: &[&str]| -> Result<(), CommandError> {
-                let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
-                crate::harness::guard_command(&a.repo_path, &argv)
+            let mut gate = |args: &crate::harness::GateArgv<'_>| -> Result<(), CommandError> {
+                crate::harness::guard_argv(&a.repo_path, args)
                     .map(|_| ())
                     .map_err(CommandError::plain)
             };
@@ -10295,7 +10294,7 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
             &a.repo_path,
             &plan,
             &mut |argv| {
-                crate::harness::guard_command(&repo_for_gate, argv)
+                crate::harness::guard_argv(&repo_for_gate, argv)
                     .map(|_| ())
                     .map_err(CommandError::plain)
             },

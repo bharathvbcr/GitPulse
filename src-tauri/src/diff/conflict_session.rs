@@ -13,6 +13,7 @@ use crate::engine::git_cli::{
 use crate::engine::git_writer::{absent_oid_for_len, worktree_mutation_lock};
 use crate::engine::land_proposals::{self, ConflictFileKey};
 use crate::engine::process::MAX_OUTPUT_BYTES;
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -521,18 +522,25 @@ struct IndexLock {
 
 /// The gate receives the same argv that the subprocess executes. The private
 /// index is an internally derived environment override, never client input.
+/// `git hash-object -w --path=<file> --stdin`: stores the bytes as git would for
+/// `file`, through that path's clean filters.
+fn hash_object_filtered(file: &str) -> HostCommand {
+    HostCommand::git(["hash-object", "-w"])
+        .option_path("--path=", file)
+        .word("--stdin")
+}
+
 fn mutation(
     repo: &Path,
     index: Option<&Path>,
-    args: &[&str],
+    command: &HostCommand,
     input: &[u8],
-    judge: &mut impl FnMut(&[&str]) -> Result<(), CommandError>,
+    judge: &mut impl FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<Vec<u8>, CommandError> {
-    let argv: Vec<_> = std::iter::once("git").chain(args.iter().copied()).collect();
-    judge(&argv)?;
+    judge(&command.line())?;
     match index {
-        Some(index) => git_with_index(repo, index, &argv[1..], input),
-        None => git_with_stdin(repo, &argv[1..], input),
+        Some(index) => git_with_index(repo, index, &command.args(), input),
+        None => git_with_stdin(repo, &command.args(), input),
     }
 }
 impl IndexLock {
@@ -615,7 +623,7 @@ impl IndexTransaction {
         file: &str,
         mode: &str,
         oid: Option<&str>,
-        judge: &mut impl FnMut(&[&str]) -> Result<(), CommandError>,
+        judge: &mut impl FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<(), CommandError> {
         let width = match oid {
             Some(oid) => oid.len(),
@@ -634,7 +642,7 @@ impl IndexTransaction {
         mutation(
             repo,
             Some(&self.private.path),
-            &["update-index", "-z", "--index-info"],
+            &HostCommand::git(["update-index", "-z", "--index-info"]),
             input.as_bytes(),
             judge,
         )?;
@@ -785,7 +793,7 @@ fn desired(
     snap: &ConflictSnapshot,
     source: &Worktree,
     choice: &ConflictFileChoice,
-    judge: &mut impl FnMut(&[&str]) -> Result<(), CommandError>,
+    judge: &mut impl FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<(Worktree, Option<String>, bool), CommandError> {
     match choice {
         ConflictFileChoice::Ours | ConflictFileChoice::Theirs => {
@@ -869,12 +877,7 @@ fn desired(
             let oid = String::from_utf8(mutation(
                 repo,
                 None,
-                &[
-                    "hash-object",
-                    "-w",
-                    &format!("--path={}", snap.file_path),
-                    "--stdin",
-                ],
+                &hash_object_filtered(&snap.file_path),
                 &bytes,
                 judge,
             )?)
@@ -907,12 +910,7 @@ fn desired(
             let oid = String::from_utf8(mutation(
                 repo,
                 None,
-                &[
-                    "hash-object",
-                    "-w",
-                    &format!("--path={}", snap.file_path),
-                    "--stdin",
-                ],
+                &hash_object_filtered(&snap.file_path),
                 &bytes,
                 judge,
             )?)
@@ -944,21 +942,15 @@ fn desired(
             }
             let bytes = source.bytes.as_ref().ok_or("Missing working content")?;
             refuse_conflict_markers(repo, &snap.file_path, &source.mode, bytes)?;
-            let filter = if source.mode == "120000" {
-                "--no-filters".into()
+            let command = if source.mode == "120000" {
+                HostCommand::git(["hash-object", "-w", "--no-filters", "--stdin"])
             } else {
-                format!("--path={}", snap.file_path)
+                hash_object_filtered(&snap.file_path)
             };
-            let oid = String::from_utf8(mutation(
-                repo,
-                None,
-                &["hash-object", "-w", &filter, "--stdin"],
-                bytes,
-                judge,
-            )?)
-            .map_err(|e| e.to_string())?
-            .trim()
-            .to_owned();
+            let oid = String::from_utf8(mutation(repo, None, &command, bytes, judge)?)
+                .map_err(|e| e.to_string())?
+                .trim()
+                .to_owned();
             Ok((source.clone(), Some(oid), false))
         }
     }
@@ -1050,7 +1042,7 @@ pub fn save_with_gate(
     repo_path: &str,
     request: &ConflictSaveRequest,
     mut authorize_file: impl FnMut(&str, &str) -> Result<(), String>,
-    mut judge: impl FnMut(&[&str]) -> Result<(), CommandError>,
+    mut judge: impl FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<ConflictSaveOutcome, CommandError> {
     if let ConflictFileChoice::Chunks(choices) = &request.choice {
         let bytes = choices.iter().fold(0usize, |sum, choice| {
