@@ -60,6 +60,12 @@
 //! (`only_the_hook_command_reaches_the_pre_push_installer`), and the three writes
 //! are the `hooks/pre_push.rs` rows of [`APPROVED_WRITES`]. The same key written
 //! anywhere else still fails.
+//!
+//! Owner decision, 2026-12-22: clearing a remote's separate push address may remove
+//! `remote.<name>.pushurl` from the repository's config, because git has no other
+//! command for it. A person asks for it in the remotes panel and the command gate
+//! judges it. It is the `engine/remotes.rs` row of [`APPROVED_WRITES`], which holds
+//! the key as well: the same command for any other key still fails.
 
 mod common;
 
@@ -90,6 +96,9 @@ struct ApprovedWrite {
     call: &'static str,
     /// The argv after `"config",`, whitespace removed.
     argv: &'static str,
+    /// What follows the argv, whitespace removed: the rest of a command that is built
+    /// word by word. Empty where the argv is all of it.
+    after: &'static str,
 }
 
 /// The installer a person runs (owner decision, 2026-12-21, above).
@@ -104,48 +113,62 @@ const INSTALLER: &str = "git_captured_with_stdin_timeout(repo_root,&[";
 /// shows the user's config byte-identical and an existing repository refused.
 const OWN_CLONE: &str = "git_in_clone(clone_dir,&[";
 
-const APPROVED_WRITES: [ApprovedWrite; 7] = [
+const APPROVED_WRITES: [ApprovedWrite; 8] = [
+    ApprovedWrite {
+        file: "engine/remotes.rs",
+        function: "argv",
+        call: "RemoteChange::ClearPushUrl{name}=>{HostCommand::git([",
+        argv: r#""--unset-all""#,
+        after: "]).remote_pushurl_key(name)}",
+    },
     ApprovedWrite {
         file: "hooks/pre_push.rs",
         function: "install_pre_push_hook_with_options",
         call: INSTALLER,
         argv: r#""--local","core.hooksPath",&shim_str"#,
+        after: "",
     },
     ApprovedWrite {
         file: "hooks/pre_push.rs",
         function: "uninstall_pre_push_hook",
         call: INSTALLER,
         argv: r#""--local","core.hooksPath",previous"#,
+        after: "",
     },
     ApprovedWrite {
         file: "hooks/pre_push.rs",
         function: "uninstall_pre_push_hook",
         call: INSTALLER,
         argv: r#""--local","--unset","core.hooksPath""#,
+        after: "",
     },
     ApprovedWrite {
         file: "isolation/git_boundary.rs",
         function: "prepare_isolated_shallow_clone",
         call: OWN_CLONE,
         argv: r#""--local","remote.origin.pushurl","no_push""#,
+        after: "",
     },
     ApprovedWrite {
         file: "isolation/git_boundary.rs",
         function: "prepare_isolated_shallow_clone",
         call: OWN_CLONE,
         argv: r#""--local","commit.gpgsign","false""#,
+        after: "",
     },
     ApprovedWrite {
         file: "isolation/git_boundary.rs",
         function: "prepare_isolated_shallow_clone",
         call: OWN_CLONE,
         argv: r#""--local","user.name",name"#,
+        after: "",
     },
     ApprovedWrite {
         file: "isolation/git_boundary.rs",
         function: "prepare_isolated_shallow_clone",
         call: OWN_CLONE,
         argv: r#""--local","user.email",email"#,
+        after: "",
     },
 ];
 
@@ -277,6 +300,7 @@ fn violations_in(rel: &str, production: &str) -> (Vec<String>, Vec<usize>) {
                         && write.argv == argv
                         && write.function == enclosing_function(before)
                         && compact(before).ends_with(write.call)
+                        && compact(&rest[end..]).starts_with(write.after)
                 });
                 // Each row covers one write: a second one like it is flagged.
                 if let Some(row) = approved.filter(|row| !used.contains(row)) {
@@ -539,14 +563,24 @@ fn the_scan_flags_each_way_of_setting_these_keys_and_writing_config() {
 /// An approved write is approved in its own file, function, call and argv, once.
 #[test]
 fn an_approved_write_anywhere_else_or_changed_is_still_flagged() {
-    let source = |function: &str, call: &str, argv: &str| {
-        format!("pub fn {function}() {{\n    {call}\n        \"config\", {argv}],\n    );\n}}\n")
-    };
     for write in &APPROVED_WRITES {
+        let ending = |after: &str| match after {
+            "" => "],\n    );\n}\n".to_string(),
+            after => format!("{after}\n"),
+        };
+        let source = |function: &str, call: &str, argv: &str| {
+            let end = ending(write.after);
+            format!("pub fn {function}() {{\n    {call}\n        \"config\", {argv}{end}")
+        };
         let real = source(write.function, write.call, write.argv);
         let (found, used) = violations_in(write.file, &real);
         assert_eq!((found, used.len()), (Vec::new(), 1), "{real}");
-        let planted = [
+        let global = if write.argv.contains("--local") {
+            write.argv.replace("--local", "--global")
+        } else {
+            format!(r#""--global",{}"#, write.argv)
+        };
+        let mut planted = vec![
             ("hooks/mod.rs", real.clone()),
             ("terminal/mod.rs", real.clone()),
             (write.file, source("session_start", write.call, write.argv)),
@@ -562,17 +596,21 @@ fn an_approved_write_anywhere_else_or_changed_is_still_flagged() {
                     r#""--local", "core.sshCommand", x"#,
                 ),
             ),
-            (
-                write.file,
-                source(
-                    write.function,
-                    write.call,
-                    &write.argv.replace("--local", "--global"),
-                ),
-            ),
+            (write.file, source(write.function, write.call, &global)),
             // The approved write itself, a second time.
             (write.file, format!("{real}{real}")),
         ];
+        // The same start with another key, or with more words after it.
+        if !write.after.is_empty() {
+            for after in [
+                "]).setting(name)}",
+                "]).remote_pushurl_key(name).setting(name)}",
+            ] {
+                let changed = real.replace(&ending(write.after), &ending(after));
+                assert_ne!(changed, real);
+                planted.push((write.file, changed));
+            }
+        }
         for (file, text) in planted {
             assert_eq!(violations_in(file, &text).0.len(), 1, "{file}:\n{text}");
         }

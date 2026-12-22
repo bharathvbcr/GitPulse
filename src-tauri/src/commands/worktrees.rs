@@ -998,11 +998,18 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                 continue;
             };
             let mut safe_to_delete_branch = true;
+            // Asked here, after the restack, which may have taken a while.
+            let landed_oid = outcome.source_oid.clone().unwrap_or_default();
+            if let Err(moved) = GitWriter::landed_branch_unmoved(&repo, &outcome.branch, &landed_oid)
+            {
+                outcome.branch_error = Some(moved.into_message());
+                safe_to_delete_branch = false;
+            }
             if let Some(wt_path) = lane
                 .worktree_path
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| safe_to_delete_branch && !s.is_empty())
             {
                 let clean = crate::engine::worktree::user_changed_paths(wt_path)
                     .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
@@ -1037,7 +1044,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
             }
 
             if let Some(why) = &restacked.keep_landed {
-                outcome.branch_error = Some(why.clone());
+                outcome.branch_error.get_or_insert_with(|| why.clone());
                 safe_to_delete_branch = false;
             }
             if safe_to_delete_branch {
@@ -1048,12 +1055,16 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                         match judge(repo_path, &GateArgv::plain_line(&del_refs)) {
                             Ok(v) => {
                                 fold.record(v);
-                                match GitWriter::delete_branch(
+                                match GitWriter::delete_landed_branch(
                                     repo_path,
                                     &outcome.branch,
                                     force_del,
+                                    &landed_oid,
                                 ) {
-                                    Ok(_) => outcome.branch_deleted = true,
+                                    Ok(later) => {
+                                        outcome.branch_deleted = true;
+                                        outcome.branch_error = later;
+                                    }
                                     Err(err) => {
                                         outcome.branch_error = Some(err.message().to_string());
                                     }

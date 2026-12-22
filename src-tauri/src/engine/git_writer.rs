@@ -3297,6 +3297,40 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::delete_branch_confirmed(repo_path, branch_name, force).map(|(tip, _)| tip)
     }
 
+    /// Refuses unless `branch` is still at `landed`, the commit that was landed: a
+    /// later one is on no other branch, and clearing up after the landing would take it.
+    pub(crate) fn landed_branch_unmoved(
+        repo: &Path,
+        branch: &str,
+        landed: &str,
+    ) -> Result<(), CommandError> {
+        let tip = git_text(
+            repo,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )?;
+        if tip.trim() == landed {
+            return Ok(());
+        }
+        Err(CommandError::plain(format!(
+            "{branch} has moved since it landed, so nothing of it was removed."
+        )))
+    }
+
+    /// Deletes a branch that landed at `landed`, and only while it is still there. The
+    /// caller has judged [`Self::delete_branch_argv`]. `Some` says where a commit is kept
+    /// that was made between that check and the deletion.
+    pub(crate) fn delete_landed_branch(
+        repo_path: &str,
+        branch: &str,
+        force: bool,
+        landed: &str,
+    ) -> Result<Option<String>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        Self::landed_branch_unmoved(&repo, branch, landed)?;
+        let deleted = Self::delete_branch(repo_path, branch, force)?;
+        Ok(keep_commit_after_landing(&repo, branch, landed, &deleted))
+    }
+
     /// [`Self::delete_branch`], also saying whether the returned commit is the
     /// one Git said it deleted. `false` means that could not be read, and the
     /// commit is only where the branch was just before.
@@ -5925,6 +5959,28 @@ pub(crate) fn deleted_branch_tip(repo: &Path, said: &str) -> Option<String> {
     )
     .ok()?;
     is_full_oid(full.trim()).then(|| full.trim().to_string())
+}
+
+/// Keeps the commit `branch` was deleted at under a backup ref, if that is not the one
+/// that landed, and says where it is.
+fn keep_commit_after_landing(
+    repo: &Path,
+    branch: &str,
+    landed: &str,
+    deleted: &str,
+) -> Option<String> {
+    if deleted == landed {
+        return None;
+    }
+    // Not the name of a backup of the landed commit, which may be a second old.
+    let label = format!("{branch}-after-landing");
+    let kept = match crate::engine::worktree::create_branch_backup_ref(repo, &label, deleted) {
+        Ok(kept) => format!("is kept at {kept}"),
+        Err(why) => format!("could not be kept under a name: {}", why.into_message()),
+    };
+    Some(format!(
+        "{branch} was deleted at a commit made after the one that landed. That commit {kept}. To get the branch back, run: git branch {branch} {deleted}"
+    ))
 }
 
 /// Journals the tip SHA of a branch [`GitWriter::delete_branch`] just deleted.
@@ -14678,6 +14734,49 @@ mod bound_to_checked_state {
             result.is_err() && branch_exists(p, "trunk2"),
             "force-deleted the default branch after a failed remote-HEAD read: {result:?}"
         );
+    }
+
+    /// What landed is one commit, not the branch: work added to the branch since then is
+    /// on nothing else, and clearing up after the landing must leave it.
+    #[test]
+    fn a_landed_branch_with_newer_work_is_not_deleted() {
+        let dir = repo_on("main");
+        let p = dir.path();
+        let repo = p.to_str().unwrap();
+        let oid = |rev: &str| git_text(p, &["rev-parse", rev]).unwrap().trim().to_string();
+        git_in(p, &["checkout", "-q", "-b", "lane"]);
+        git_in(p, &["commit", "-q", "--allow-empty", "-m", "landed"]);
+        let landed = oid("lane");
+        git_in(p, &["commit", "-q", "--allow-empty", "-m", "newer work"]);
+        let newer = oid("lane");
+        git_in(p, &["checkout", "-q", "main"]);
+
+        for force in [false, true] {
+            let refused = GitWriter::delete_landed_branch(repo, "lane", force, &landed)
+                .expect_err("newer work went with the branch");
+            assert!(refused.message().contains("has moved"), "{refused:?}");
+            assert_eq!(oid("lane"), newer);
+        }
+
+        // Unchanged since the landing, it goes, and there is nothing to report.
+        let done = GitWriter::delete_landed_branch(repo, "lane", true, &newer).unwrap();
+        assert_eq!(done, None);
+        assert!(!branch_exists(p, "lane"));
+
+        // A commit made between the check and the deletion is kept and named.
+        assert_eq!(keep_commit_after_landing(p, "lane", &landed, &landed), None);
+        let said = keep_commit_after_landing(p, "lane", &landed, &newer).unwrap();
+        assert!(said.contains(&format!("git branch lane {newer}")), "{said}");
+        let kept = git_text(
+            p,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/gitpulse/backups/",
+            ],
+        )
+        .unwrap();
+        assert_eq!(kept.trim(), newer);
     }
 
     /// A refused `symbolic-ref HEAD` read is not "HEAD is detached": the

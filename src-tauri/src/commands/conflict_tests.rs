@@ -773,6 +773,28 @@ fn launch_mergetool_rejects_path_traversal_and_spawns_non_blocking() {
     );
 }
 
+/// An ended merge tool must not stay behind as a zombie for as long as the app runs.
+#[cfg(unix)]
+#[test]
+fn an_ended_merge_tool_is_reaped() {
+    let dir = init_conflicted_repo(1);
+    let pid = crate::engine::git_cli::git_spawn_detached(dir.path(), &["--version"])
+        .expect("start git")
+        .to_string();
+    let listed = || {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output_locked()
+            .expect("run ps");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert!(
+        crate::test_support::wait_until(std::time::Duration::from_secs(60), || listed().is_empty()),
+        "the ended git is still listed: {}",
+        listed()
+    );
+}
+
 /// The button's own route, gate included: Manvi has to accept the marked
 /// `git mergetool` line the app runs, or the external tool cannot be opened.
 #[test]

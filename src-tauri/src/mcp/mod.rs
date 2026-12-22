@@ -9678,11 +9678,19 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
 
                     if remove_worktrees {
                         let mut safe_to_delete_branch = true;
+                        if let Err(moved) = crate::engine::GitWriter::landed_branch_unmoved(
+                            &repo,
+                            branch,
+                            &landed.source_oid,
+                        ) {
+                            note = Some(moved.into_message());
+                            safe_to_delete_branch = false;
+                        }
                         if let Some(wt_path) = lane
                             .worktree_path
                             .as_deref()
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| safe_to_delete_branch && !s.is_empty())
                         {
                             if let Some(hold) = crate::engine::worktree::agent_hold(
                                 &a.repo_path,
@@ -9748,18 +9756,30 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                                     ) {
                                         Ok(ref_name) => {
                                             backup_ref = Some(ref_name);
-                                            if crate::harness::guard_command(
+                                            let deleted = crate::harness::guard_command(
                                                 &a.repo_path,
                                                 &["git", "branch", "-D", branch],
                                             )
-                                            .is_ok()
-                                                && crate::engine::git_cli::git_text(
-                                                    &repo,
-                                                    &["branch", "-D", branch],
+                                            .map_err(CommandError::plain)
+                                            .and_then(|_| {
+                                                crate::engine::GitWriter::delete_landed_branch(
+                                                    &a.repo_path,
+                                                    branch,
+                                                    true,
+                                                    &landed.source_oid,
                                                 )
-                                                .is_ok()
-                                            {
-                                                branch_deleted = true;
+                                            });
+                                            match deleted {
+                                                Ok(later) => {
+                                                    branch_deleted = true;
+                                                    note = later;
+                                                }
+                                                Err(why) => {
+                                                    note = Some(format!(
+                                                        "branch kept: {}",
+                                                        why.into_message()
+                                                    ));
+                                                }
                                             }
                                         }
                                         Err(err) => {
