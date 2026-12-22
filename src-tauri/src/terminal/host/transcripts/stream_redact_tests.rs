@@ -405,6 +405,26 @@ fn looking_at_what_is_held_changes_nothing() {
 
 const VALUE: &str = "hunter2secretvalue";
 
+#[test]
+fn a_passphrase_and_a_password_given_as_a_flag_are_hidden() {
+    for (text, expected) in [
+        ("passphrase: V ok", "passphrase: <redacted> ok"),
+        ("SSH_PASSPHRASE=V ok", "SSH_PASSPHRASE=<redacted> ok"),
+        (
+            "{\"keyPassphrase\":\"V\"}",
+            "{\"keyPassphrase\":\"<redacted>\"}",
+        ),
+        ("mysql --password=V db", "mysql --password=<redacted> db"),
+        (
+            "Enter passphrase for key '/u/id': ",
+            "Enter passphrase for key '/u/id': ",
+        ),
+    ] {
+        let text = text.replace('V', VALUE) + "\r\n";
+        assert_eq!(however_cut(&text), format!("{expected}\r\n"));
+    }
+}
+
 /// Eight lines like a private key's, of 64 characters.
 fn random_key() -> Vec<String> {
     let base64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

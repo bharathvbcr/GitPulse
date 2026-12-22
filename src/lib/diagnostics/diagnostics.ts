@@ -158,6 +158,7 @@ const DIAGNOSTIC_SECRET_MATCHERS = DIAGNOSTIC_SECRET_PREFIXES.map(spec => ({
 export const SECRET_FIELD_NAMES: readonly string[] = [
   "password",
   "passwd",
+  "passphrase",
   "api_key",
   "apikey",
   "access_token",
@@ -190,6 +191,7 @@ export const SECRET_FIELD_NAMES: readonly string[] = [
 export const SECRET_FIELD_SUFFIXES: readonly string[] = [
   "password",
   "passwd",
+  "passphrase",
   "secret",
   "token",
   "api_key",
