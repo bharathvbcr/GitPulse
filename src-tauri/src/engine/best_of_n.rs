@@ -15,6 +15,7 @@ use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir, val
 use crate::engine::git_writer::{
     record_commit_session_note, validate_ref_name, CommitSessionContext, GitWriter,
 };
+use crate::engine::index_notes::{index_notes, named};
 use crate::engine::land_queue::{global_land_queue, harness_policy_gate, LandError, LandRequest};
 use crate::engine::retired_lane::{
     retire_lane, save_and_remove_worktree, save_branch_tip, save_deleted_tip, saved_lane,
@@ -2851,6 +2852,17 @@ fn snapshot_dirty_winner_worktree(
         return Err(CommandError::plain(format!(
             "Cannot auto-snapshot winner '{}': worktree status exceeded scan cap; commit changes manually before promoting.",
             winner.id
+        )));
+    }
+    // Git neither adds nor merges these, so the winner would land without them.
+    let notes = index_notes(Path::new(&winner.worktree_path)).map_err(CommandError::plain)?;
+    if !notes.hidden.is_empty() {
+        let files: Vec<&str> = notes.hidden.iter().map(String::as_str).collect();
+        return Err(CommandError::plain(format!(
+            "Cannot promote '{}': these files are changed, but marked assume-unchanged or skip-worktree, so they would be left out: {}. \
+             Clear the marks with `git update-index`, or restore the files. Nothing was merged.",
+            winner.id,
+            named(&files)
         )));
     }
     let snapshot_paths: Vec<String> = dirty_paths

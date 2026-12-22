@@ -87,6 +87,16 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   read a lane's status, the comparison table showed no uncommitted files. It now says that
   they could not be checked, and promoting such a lane stops before anything is merged.
 
+- **A merge no longer deletes commits that only a submodule holds.** After a merge the
+  worktree was removed by force, and with it the repositories of its submodules. A commit
+  made in one of them and not pushed was lost, while the target branch pointed at it. Such
+  a worktree and its branch now stay, and Waylode says what to do.
+
+- **Removing a worktree sees changes that `git status` hides.** Changed files marked
+  assume-unchanged or skip-worktree, and submodule changes that a setting hides, now keep a
+  worktree unless its removal is forced. A file that a program writes while it is stopped
+  after a merge keeps the worktree too. Sparse checkouts are removed as before.
+
 - **A removal that is cut short no longer costs a worktree's files.** Waylode moves a
   worktree aside before it deletes it. If the app ended in between, a later cleanup could
   delete those files although the worktree was still in Git's list, and pruning stale

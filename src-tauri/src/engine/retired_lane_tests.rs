@@ -760,6 +760,28 @@ fn a_lane_with_a_broken_index_is_never_taken_for_a_clean_one() {
     assert_eq!(show(&root, &outcome.saved_refs[0], "work.txt"), "work\n");
 }
 
+#[test]
+fn a_winner_with_a_change_that_git_does_not_show_is_not_merged_without_it() {
+    let (_dir, root) = repository();
+    let coordinator = BestOfNCoordinator::new();
+    let race = race(&coordinator, &root);
+    let lane = &race.candidates[1];
+    let at = PathBuf::from(&lane.worktree_path);
+    std::fs::write(at.join("work.txt"), "work\n").unwrap();
+    commit_all(&at, "work");
+    git_in(&at, &["update-index", "--assume-unchanged", "lib.rs"]);
+    std::fs::write(at.join("lib.rs"), "pub fn v() -> i32 { 9 }\n").unwrap();
+    let main = out(&root, &["rev-parse", "main"]);
+
+    let error = coordinator
+        .promote_winner(&race.id, &lane.id, None, false, false, &mut allow)
+        .unwrap_err();
+
+    assert!(error.message().contains("lib.rs"), "{error:?}");
+    assert_eq!(out(&root, &["rev-parse", "main"]), main);
+    assert!(at.is_dir() && has_branch(&root, lane));
+}
+
 /// Cancels the race and lets `at_removal` act on `lane` each time its removal is
 /// asked for: after the save, before anything is removed.
 fn cancel_while(
