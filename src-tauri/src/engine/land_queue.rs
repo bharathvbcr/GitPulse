@@ -42,7 +42,7 @@ use crate::engine::git_writer::{
 use crate::engine::land_proposals::{
     decide_land, inspect_merge_conflicts_in_quarantine, materialize_resolved_tree_in_quarantine,
     read_blob_from_quarantine, ConflictFileKey, ConflictVerdictCache, FileResolutionVerdict,
-    LandAnswer, LandDecisionInput, ProposedFileInput, ScopedTreeVerificationCache,
+    LandAnswer, LandDecisionInput, ProposedFileInput, ScopedTreeVerificationCache, VerifiedTreeKey,
 };
 use crate::engine::merge_tree::{
     active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
@@ -1100,6 +1100,54 @@ impl std::ops::Deref for RegistryRef {
     }
 }
 
+/// Failed checks of one batch, keyed like the passed ones in
+/// [`ScopedTreeVerificationCache`].
+type FailedTrees = Mutex<HashMap<VerifiedTreeKey, LandError>>;
+
+/// Settles a lane whose worker thread is unwinding from a panic. Submitters wait
+/// for an outcome only that thread delivers, and later submissions join its lane,
+/// so without this both would wait forever.
+struct LaneWorkerGuard<'a> {
+    registry: &'a RegistryRef,
+    lane: &'a Arc<Lane>,
+    batch: Vec<Arc<QueueEntry>>,
+}
+
+impl Drop for LaneWorkerGuard<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        // Lock order: `inner`, then `lane.queue`. Retiring the lane first makes
+        // the next submission start a new worker.
+        let mut inner = self
+            .registry
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.lanes.remove(&self.lane.key);
+        let queued = std::mem::take(
+            &mut *self
+                .lane
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        drop(inner);
+        for entry in self.batch.iter().chain(&queued) {
+            entry.deliver(
+                Err(LandError::Failed {
+                    message: format!(
+                        "The land queue worker for `{target}` stopped on an internal error, so this landing has no confirmed result. Check whether it is on `{target}`, then submit it again.",
+                        target = self.lane.key.target_branch
+                    ),
+                }),
+                LandPlanMeta::default(),
+            );
+        }
+    }
+}
+
 /// Process-wide registry of per-`(repo_common_dir, target_branch)`
 /// batched landing lanes.
 pub struct LandQueueRegistry {
@@ -1259,14 +1307,6 @@ impl LandQueueRegistry {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn with_batch_gate(config: LandQueueConfig, gate: BatchUpdateGate) -> Self {
-        let mut reg = Self::new(config);
-        reg.batch_gate = Some(gate);
-        reg
-    }
-
-    #[cfg(test)]
     pub(crate) fn with_verifier(config: LandQueueConfig, verifier: ScratchVerifier) -> Self {
         let mut reg = Self::new(config);
         reg.scratch_verifier = Some(verifier);
@@ -1379,7 +1419,27 @@ impl LandQueueRegistry {
             .cloned()
     }
 
+    /// Runs the verifier on a scratch checkout. A verifier that panics is a
+    /// failed check, so it is isolated like any other and stops no other lane.
     fn verify_candidate(
+        &self,
+        scratch: &Path,
+        candidate: &str,
+        policy: ScratchVerificationPolicy,
+        pre_resolved: Option<&crate::ci_local::PreResolvedTestManifest>,
+    ) -> Result<ScratchVerifyOutcome, String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_verifier(scratch, candidate, policy, pre_resolved)
+        }))
+        .unwrap_or_else(|payload| {
+            Err(format!(
+                "the check panicked: {}",
+                crate::supervisor::payload_text(payload.as_ref())
+            ))
+        })
+    }
+
+    fn run_verifier(
         &self,
         scratch: &Path,
         candidate: &str,
@@ -1936,6 +1996,10 @@ impl LandQueueRegistry {
     /// cached verdict without invoking the scratch verifier; on a miss, runs
     /// scratch verification inside the bounded worktree pool and populates the
     /// scoped cache on pass.
+    ///
+    /// `failed_trees` is the same memory for failed checks, for one batch: the
+    /// error is reused only for the same tree under the same policy and runner
+    /// fingerprint. A check that could not run is not remembered.
     #[allow(clippy::too_many_arguments)]
     fn verify_or_reuse_cached_tree(
         &self,
@@ -1945,6 +2009,7 @@ impl LandQueueRegistry {
         candidate_tip: &str,
         candidate_tree_oid: Option<&str>,
         scoped_cache: &ScopedTreeVerificationCache,
+        failed_trees: &FailedTrees,
     ) -> Result<ScratchVerifyResult, LandError> {
         let policy = self.config.resolve_verification_policy(repo, target_branch);
         let manifest = match policy {
@@ -1989,11 +2054,24 @@ impl LandQueueRegistry {
                 });
             }
         }
+        let tree_key =
+            candidate_tree_oid.map(|oid| VerifiedTreeKey::new(oid, policy, runner_fp.as_str()));
+        if let Some(err) = tree_key.as_ref().and_then(|key| {
+            let failed = failed_trees
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            failed.get(key).cloned()
+        }) {
+            return Err(err);
+        }
 
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
+        let mut check_failed = false;
         let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
-            let outcome = self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
+            let outcome = self
+                .verify_candidate(scratch, candidate, policy, Some(&manifest))
+                .inspect_err(|_| check_failed = true)?;
             verify_outcome = Some(outcome);
             Ok(())
         };
@@ -2032,7 +2110,16 @@ impl LandQueueRegistry {
                     cache_hit: false,
                 })
             }
-            Err(failure) => Err(map_integrate_failure(failure)),
+            Err(failure) => {
+                let err = map_integrate_failure(failure);
+                if let Some(key) = tree_key.filter(|_| check_failed) {
+                    failed_trees
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(key, err.clone());
+                }
+                Err(err)
+            }
         }
     }
 
@@ -2881,11 +2968,14 @@ impl LandQueueRegistry {
         speculative_hits: usize,
         train_invalidations: usize,
     ) -> BatchExecutionNext {
-        #[cfg(not(feature = "research-speculative-train"))]
-        let _ = reg_ref;
         if batch.is_empty() {
             return BatchExecutionNext::None;
         }
+        let _guard = LaneWorkerGuard {
+            registry: reg_ref,
+            lane,
+            batch: batch.clone(),
+        };
         let key = &lane.key;
         let conflict_cache = &lane.conflict_cache;
         let scoped_cache = {
@@ -2899,7 +2989,7 @@ impl LandQueueRegistry {
         let mut remaining_all: Vec<usize> = (0..batch_size).collect();
         let mut final_outcomes: Vec<Option<Result<LandOutcome, LandError>>> =
             vec![None; batch_size];
-        let mut failed_trees: HashMap<String, LandError> = HashMap::new();
+        let failed_trees = FailedTrees::default();
         let mut lane_plan_meta: Vec<LandPlanMeta> = vec![LandPlanMeta::default(); batch_size];
         let mut external_conflicts: Vec<devmap_query::ExternalConflictPair> = Vec::new();
         let mut seen_conflict_pairs: BTreeSet<(String, String)> = BTreeSet::new();
@@ -3032,12 +3122,17 @@ impl LandQueueRegistry {
                 }
 
                 if sub.pre_split_parallel && sub.indices.len() > 1 {
-                    if self.can_parallel_bisect(&repo) {
+                    // A failed pair is checked in order instead: if the earlier
+                    // lane passes, the pair's own tree is already in
+                    // `failed_trees` and the later lane costs no check.
+                    let failed_pair = sub.indices.len() == 2 && !sub.from_hook_rejection;
+                    if !failed_pair && self.can_parallel_bisect(&repo) {
                         self.parallel_bisect_halves(
                             &repo,
                             key,
                             conflict_cache,
                             &scoped_cache,
+                            &failed_trees,
                             &batch,
                             &sub.indices,
                             sub.bisection_depth,
@@ -3293,79 +3388,6 @@ impl LandQueueRegistry {
                         .iter()
                         .any(|&idx| batch[idx].req.verify_in_scratch);
                 if any_verify {
-                    let cached_err = candidate_tree_oid
-                        .as_deref()
-                        .and_then(|oid| failed_trees.get(oid))
-                        .cloned();
-                    if let Some(err) = cached_err {
-                        drop(ticket_guard);
-                        disarm_speculation(lane, true);
-                        auto_resolved_attempted.extend(&attempt.auto_resolved_members);
-                        if attempt.members.len() > 1 && self.can_parallel_bisect(&repo) {
-                            finalize_prefix_and_queue_dependents(
-                                &sub,
-                                &attempt.members,
-                                &attempt.steps,
-                                &finalized_set,
-                                &batch,
-                                &tip,
-                                quarantine_runs,
-                                cas_attempts,
-                                batch_size,
-                                speculative_hits,
-                                train_invalidations,
-                                &lane_plan_meta,
-                                bisection_steps,
-                                tree_verify_cache_hits,
-                                &mut final_outcomes,
-                                &mut pending,
-                            );
-                            self.parallel_bisect_halves(
-                                &repo,
-                                key,
-                                conflict_cache,
-                                &scoped_cache,
-                                &batch,
-                                &attempt.members,
-                                sub.bisection_depth,
-                                sub.from_hook_rejection,
-                                batch_size,
-                                speculative_hits,
-                                train_invalidations,
-                                &lane_plan_meta,
-                                &mut quarantine_runs,
-                                &mut cas_attempts,
-                                &mut bisection_steps,
-                                &mut tree_verify_cache_hits,
-                                &mut auto_resolved_attempted,
-                                &mut pending,
-                                &mut final_outcomes,
-                            );
-                        } else {
-                            bisect_or_fail_sub_batch(
-                                &sub,
-                                &attempt.members,
-                                &attempt.steps,
-                                &finalized_set,
-                                &batch,
-                                &tip,
-                                err,
-                                quarantine_runs,
-                                cas_attempts,
-                                batch_size,
-                                speculative_hits,
-                                train_invalidations,
-                                sub.from_hook_rejection,
-                                true,
-                                &lane_plan_meta,
-                                &mut bisection_steps,
-                                tree_verify_cache_hits,
-                                &mut final_outcomes,
-                                &mut pending,
-                            );
-                        }
-                        continue;
-                    }
                     #[cfg(feature = "research-speculative-train")]
                     if !allow_speculation {
                         Self::arm_speculation(reg_ref, lane, &repo, &tip, &attempt.cur_tip);
@@ -3377,6 +3399,7 @@ impl LandQueueRegistry {
                         &attempt.cur_tip,
                         candidate_tree_oid.as_deref(),
                         &scoped_cache,
+                        &failed_trees,
                     ) {
                         Ok(res) => {
                             if res.cache_hit {
@@ -3392,9 +3415,6 @@ impl LandQueueRegistry {
                             drop(ticket_guard);
                             disarm_speculation(lane, true);
                             auto_resolved_attempted.extend(&attempt.auto_resolved_members);
-                            if let Some(ref tree_oid) = candidate_tree_oid {
-                                failed_trees.insert(tree_oid.clone(), err.clone());
-                            }
                             if attempt.members.len() > 1 && self.can_parallel_bisect(&repo) {
                                 finalize_prefix_and_queue_dependents(
                                     &sub,
@@ -3419,6 +3439,7 @@ impl LandQueueRegistry {
                                     key,
                                     conflict_cache,
                                     &scoped_cache,
+                                    &failed_trees,
                                     &batch,
                                     &attempt.members,
                                     sub.bisection_depth,
@@ -3520,6 +3541,7 @@ impl LandQueueRegistry {
                                 key,
                                 conflict_cache,
                                 &scoped_cache,
+                                &failed_trees,
                                 &batch,
                                 &attempt.members,
                                 sub.bisection_depth,
@@ -3738,6 +3760,7 @@ impl LandQueueRegistry {
                                 key,
                                 conflict_cache,
                                 &scoped_cache,
+                                &failed_trees,
                                 &batch,
                                 &attempt.members,
                                 sub.bisection_depth,
@@ -4202,6 +4225,15 @@ impl LandQueueRegistry {
         }
     }
 
+    /// Checks the two halves of a failed batch at the same time, then settles
+    /// them in queue order: the earlier half publishes or splits first, and the
+    /// later one publishes only on the base it was checked against, once every
+    /// lane of the earlier half has its outcome. Otherwise it is queued behind
+    /// the earlier half's remaining work and checked again. Without that order a
+    /// later lane could land first and get a valid earlier one rejected.
+    ///
+    /// Nothing waits while holding a scratch slot or the repository lock: both
+    /// checks have ended before the later half is held back.
     #[allow(clippy::too_many_arguments)]
     fn parallel_bisect_halves(
         &self,
@@ -4209,6 +4241,7 @@ impl LandQueueRegistry {
         key: &LaneKey,
         conflict_cache: &Mutex<ConflictVerdictCache>,
         scoped_cache: &ScopedTreeVerificationCache,
+        failed_trees: &FailedTrees,
         batch: &[Arc<QueueEntry>],
         members: &[usize],
         bisection_depth: usize,
@@ -4400,6 +4433,7 @@ impl LandQueueRegistry {
                     &attempt.cur_tip,
                     candidate_tree_oid.as_deref(),
                     scoped_cache,
+                    failed_trees,
                 ) {
                     Ok(res) => res,
                     Err(err) => {
@@ -4473,7 +4507,6 @@ impl LandQueueRegistry {
             }
         };
 
-        let mut tip_advanced = false;
         let publish_verified = |probe_indices: &[usize],
                                 attempt: AttemptState,
                                 verify_res: ScratchVerifyResult,
@@ -4798,7 +4831,6 @@ impl LandQueueRegistry {
 
         let process_probe =
             |probe: HalfProbe,
-             tip_advanced: &mut bool,
              quarantine_runs: &mut usize,
              cas_attempts: &mut usize,
              bisection_steps: &mut usize,
@@ -4812,7 +4844,7 @@ impl LandQueueRegistry {
                     }
                 }
                 if probe.indices.is_empty() {
-                    return;
+                    return false;
                 }
                 *quarantine_runs += 1;
                 match probe.outcome {
@@ -4860,31 +4892,18 @@ impl LandQueueRegistry {
                         if verify_res.cache_hit {
                             *tree_verify_cache_hits += 1;
                         }
-                        if !*tip_advanced {
-                            // Publish the first passing half immediately via serialized CAS.
-                            *tip_advanced = publish_verified(
-                                &probe.indices,
-                                attempt,
-                                verify_res,
-                                is_solo_fallback,
-                                quarantine_runs,
-                                cas_attempts,
-                                bisection_steps,
-                                *tree_verify_cache_hits,
-                                pending,
-                                final_outcomes,
-                            );
-                        } else {
-                            // Tip already moved when the other half landed: rebase this half
-                            // onto the updated tip (reusing cached tree verdicts if identical).
-                            pending.push_front(SubBatch {
-                                indices: probe.indices,
-                                bisection_depth: next_depth,
-                                from_hook_rejection,
-                                rebuilds: 0,
-                                pre_split_parallel: false,
-                            });
-                        }
+                        return publish_verified(
+                            &probe.indices,
+                            attempt,
+                            verify_res,
+                            is_solo_fallback,
+                            quarantine_runs,
+                            cas_attempts,
+                            bisection_steps,
+                            *tree_verify_cache_hits,
+                            pending,
+                            final_outcomes,
+                        );
                     }
                     HalfOutcome::VerifyFailed { attempt, err } => {
                         handle_failed_half(
@@ -4901,39 +4920,59 @@ impl LandQueueRegistry {
                         );
                     }
                 }
+                false
             };
 
-        std::thread::scope(|scope| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let tx_left = tx.clone();
-            let tx_right = tx;
+        let (left_probe, right_probe) = std::thread::scope(|scope| {
             let probe_ref = &probe_half;
-            scope.spawn(move || {
-                let _ = tx_left.send(probe_ref(left));
-            });
-            scope.spawn(move || {
-                let _ = tx_right.send(probe_ref(right));
-            });
-
-            // Receive and handle each half as soon as it finishes so the first
-            // passing half publishes immediately via serialized CAS while the
-            // remaining half finishes or rebases.
-            for _ in 0..2 {
-                if let Ok(probe) = rx.recv() {
-                    process_probe(
-                        probe,
-                        &mut tip_advanced,
-                        quarantine_runs,
-                        cas_attempts,
-                        bisection_steps,
-                        tree_verify_cache_hits,
-                        auto_resolved_attempted,
-                        pending,
-                        final_outcomes,
-                    );
-                }
-            }
+            let left = scope.spawn(move || probe_ref(left));
+            let right = scope.spawn(move || probe_ref(right));
+            (left.join(), right.join())
         });
+        // Not a check that failed (see `verify_candidate`): a fault in this code.
+        // `LaneWorkerGuard` answers every lane of the batch.
+        let left_probe = left_probe.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let right_probe = right_probe.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+
+        // Returns whether the base may have moved.
+        let mut settle = |probe: HalfProbe, hold: bool, half: &mut VecDeque<SubBatch>| {
+            // A lane canceled during its check is dropped where every sub-batch
+            // starts, so the rest of its half goes back there.
+            let canceled = probe.indices.iter().any(|&idx| batch[idx].is_canceled());
+            if (hold || canceled) && !probe.indices.is_empty() {
+                *quarantine_runs += 1;
+                for idx in probe.canceled {
+                    final_outcomes[idx] = Some(Err(LandError::Canceled));
+                }
+                half.push_back(SubBatch {
+                    // A half that failed is split without checking it whole again.
+                    pre_split_parallel: matches!(probe.outcome, HalfOutcome::VerifyFailed { .. }),
+                    indices: probe.indices,
+                    bisection_depth: next_depth,
+                    from_hook_rejection,
+                    rebuilds: 0,
+                });
+                return false;
+            }
+            process_probe(
+                probe,
+                quarantine_runs,
+                cas_attempts,
+                bisection_steps,
+                tree_verify_cache_hits,
+                auto_resolved_attempted,
+                half,
+                final_outcomes,
+            )
+        };
+        let (mut left_pending, mut right_pending) = (VecDeque::new(), VecDeque::new());
+        let base_moved = settle(left_probe, false, &mut left_pending);
+        // Work left over means an earlier lane has no outcome yet.
+        let hold = base_moved || !left_pending.is_empty();
+        settle(right_probe, hold, &mut right_pending);
+        left_pending.append(&mut right_pending);
+        left_pending.append(pending);
+        *pending = left_pending;
 
         drop(ticket_guard);
     }
@@ -8504,6 +8543,19 @@ mod tests {
         Arc::new(|_, _| Ok(()))
     }
 
+    /// Passes every candidate except one whose `file` contains `needle`, so
+    /// clean lanes land while an auto-resolved merge is parked as a proposal.
+    fn verifier_failing_on(file: &'static str, needle: &'static str) -> ScratchVerifier {
+        Arc::new(move |scratch, _| {
+            let text = std::fs::read_to_string(scratch.join(file)).map_err(|e| e.to_string())?;
+            if text.contains(needle) {
+                Err(format!("{file} contains {needle}"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     fn commit_minimal_ci_toml(repo: &Path) {
         std::fs::create_dir_all(repo.join(".waylode")).unwrap();
         std::fs::write(
@@ -9197,7 +9249,10 @@ mod tests {
         closer.join().unwrap();
         for h in handles {
             let res = h.join().unwrap();
-            assert!(res.is_ok() || matches!(res, Err(LandError::Canceled)));
+            assert!(
+                res.is_ok() || matches!(res, Err(LandError::Canceled)),
+                "{res:?}"
+            );
         }
     }
 
@@ -9465,7 +9520,10 @@ mod tests {
         let oid_theirs = git(repo, &["rev-parse", "HEAD"]);
         git(repo, &["checkout", "-q", "main"]);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            verifier_failing_on("src/index.ts", "./alpha"),
+        ));
         registry
             .submit(LandRequest::new(repo, "ours-mech", "main", &oid_ours))
             .expect("ours lands cleanly");
@@ -9601,7 +9659,10 @@ mod tests {
         let oid_theirs = git(repo, &["rev-parse", "HEAD"]);
         git(repo, &["checkout", "-q", "main"]);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            verifier_failing_on("src/imports.ts", "./theirs"),
+        ));
         registry
             .submit(LandRequest::new(repo, "ours-mixed", "main", &oid_ours))
             .expect("ours lands");
@@ -9673,7 +9734,10 @@ mod tests {
             &base,
         );
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            verifier_failing_on("src/index.ts", "./theirs"),
+        ));
         registry
             .submit(LandRequest::new(repo, "ours-cache", "main", &oid_ours))
             .expect("ours lands");
@@ -9768,7 +9832,7 @@ mod tests {
             matches!(err, LandError::Failed { .. }),
             "expected LandError::Failed, got {err:?}"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{err:?}");
         assert_eq!(
             git(repo, &["rev-parse", "refs/heads/main"]),
             base,
@@ -10987,13 +11051,20 @@ qa = "require_full_suite"
         });
 
         let registry = Arc::new(LandQueueRegistry::with_verifier(
-            LandQueueConfig::default(),
+            LandQueueConfig {
+                // One scratch slot, so bisection is sequential: the second half
+                // is checked on top of the first and reuses the failed tree.
+                // The parallel cost has its own bound in
+                // `four_branch_batch_bisection_isolates_single_verify_failure_and_lands_three_clean`.
+                scratch_pool_capacity: 1,
+                ..LandQueueConfig::default()
+            },
             verifier,
         ));
         let outcomes = registry.submit_batch(requests);
-        assert!(outcomes[0].is_ok());
-        assert!(outcomes[1].is_ok());
-        assert!(outcomes[2].is_ok());
+        assert!(outcomes[0].is_ok(), "{:?}", outcomes[0]);
+        assert!(outcomes[1].is_ok(), "{:?}", outcomes[1]);
+        assert!(outcomes[2].is_ok(), "{:?}", outcomes[2]);
         assert!(matches!(outcomes[3], Err(LandError::Failed { .. })));
         let total_calls = verify_calls.load(Ordering::SeqCst);
         assert!(
@@ -11054,6 +11125,555 @@ qa = "require_full_suite"
         assert!(tree_files.contains("b.txt"));
         assert!(!tree_files.contains("c.txt"));
         assert!(tree_files.contains("d.txt"));
+    }
+
+    /// The earlier lane wins even when its half has to split first: pair-a sits
+    /// in the failing left half and is incompatible with pair-c in the passing
+    /// right half, which must not publish before pair-a is settled.
+    #[test]
+    fn bisect_failing_left_half_keeps_priority_over_conflicting_right_half() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let reqs = [
+            ("pair-a", "a.txt"),
+            ("culprit", "bad.txt"),
+            ("pair-c", "c.txt"),
+            ("clean-d", "d.txt"),
+        ]
+        .map(|(branch, file)| {
+            let oid = make_branch_commit(repo, branch, file, "x\n", &base);
+            LandRequest::new(repo, branch, "main", oid)
+        })
+        .to_vec();
+
+        let verifier: ScratchVerifier = Arc::new(|scratch, _| {
+            let has = |file: &str| scratch.join(file).exists();
+            if has("bad.txt") {
+                Err("bad.txt failed".into())
+            } else if has("a.txt") && has("c.txt") {
+                Err("a.txt and c.txt are incompatible".into())
+            } else {
+                Ok(())
+            }
+        });
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            verifier,
+        ));
+
+        let outcomes = registry.submit_batch(reqs);
+        assert!(
+            registry.parallel_bisect_runs() >= 1,
+            "the halves must be checked in parallel: {outcomes:?}"
+        );
+        assert!(outcomes[0].is_ok(), "pair-a must land: {:?}", outcomes[0]);
+        assert!(
+            matches!(&outcomes[1], Err(LandError::Failed { message }) if message.contains("bad.txt failed")),
+            "{:?}",
+            outcomes[1]
+        );
+        assert!(
+            matches!(&outcomes[2], Err(LandError::Failed { message }) if message.contains("incompatible")),
+            "pair-c was submitted after pair-a and must lose: {:?}",
+            outcomes[2]
+        );
+        assert!(outcomes[3].is_ok(), "clean-d must land: {:?}", outcomes[3]);
+    }
+
+    /// Longest any lane may take to get an outcome in the tests below. Spent only
+    /// when a lane is stuck, so a stuck lane fails its test, not the suite.
+    const SETTLE_LIMIT: Duration = Duration::from_secs(60);
+
+    /// Runs `body` on its own thread and fails if it takes over [`SETTLE_LIMIT`].
+    fn within_limit<T: Send + 'static>(what: &str, body: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(body());
+        });
+        rx.recv_timeout(SETTLE_LIMIT)
+            .unwrap_or_else(|err| panic!("{what} got no answer within {SETTLE_LIMIT:?}: {err}"))
+    }
+
+    fn submit_batch_within_limit(
+        registry: &Arc<LandQueueRegistry>,
+        reqs: Vec<LandRequest>,
+    ) -> Vec<Result<LandOutcome, LandError>> {
+        let registry = Arc::clone(registry);
+        within_limit("the batch", move || registry.submit_batch(reqs))
+    }
+
+    /// `n` lanes, each adding `lane-<i>.txt`, that can be landed on any number of
+    /// target branches made with [`LaneSet::land`].
+    struct LaneSet {
+        dir: tempfile::TempDir,
+        base: String,
+        oids: Vec<String>,
+    }
+
+    impl LaneSet {
+        fn new(n: usize) -> Self {
+            let dir = init_repo();
+            let base = git(dir.path(), &["rev-parse", "refs/heads/main"]);
+            let oids = (0..n)
+                .map(|i| {
+                    let (branch, file) = (format!("lane-{i}"), format!("lane-{i}.txt"));
+                    make_branch_commit(dir.path(), &branch, &file, "x\n", &base)
+                })
+                .collect();
+            Self { dir, base, oids }
+        }
+
+        /// Creates `target` at the base and one request per lane for it.
+        fn requests(&self, target: &str) -> Vec<LandRequest> {
+            git(self.dir.path(), &["branch", target, &self.base]);
+            let request = |(i, oid): (usize, &String)| {
+                LandRequest::new(self.dir.path(), format!("lane-{i}"), target, oid)
+            };
+            self.oids.iter().enumerate().map(request).collect()
+        }
+
+        /// Lanes on `target`, in the order they landed.
+        fn landed(&self, target: &str) -> Vec<usize> {
+            let range = format!("{}..{target}", self.base);
+            let log = git(
+                self.dir.path(),
+                &[
+                    "log",
+                    "--reverse",
+                    "--first-parent",
+                    "-m",
+                    "--name-only",
+                    "--format=",
+                    &range,
+                ],
+            );
+            log.lines()
+                .filter_map(|line| {
+                    line.strip_prefix("lane-")?
+                        .strip_suffix(".txt")?
+                        .parse()
+                        .ok()
+                })
+                .collect()
+        }
+
+        /// Lands every lane as one batch where the lanes in `bad` always fail.
+        /// Returns how many checks that took.
+        fn land(&self, target: &str, bad: &[usize]) -> u64 {
+            let reqs = self.requests(target);
+            let checks = Arc::new(AtomicU64::new(0));
+            let (checks_ref, bad_files) = (Arc::clone(&checks), bad.to_vec());
+            let registry = Arc::new(LandQueueRegistry::with_verifier(
+                one_batch_of(reqs.len()),
+                Arc::new(move |scratch, _| {
+                    checks_ref.fetch_add(1, Ordering::SeqCst);
+                    match bad_files
+                        .iter()
+                        .find(|i| scratch.join(format!("lane-{i}.txt")).exists())
+                    {
+                        Some(i) => Err(format!("lane-{i} is bad")),
+                        None => Ok(()),
+                    }
+                }),
+            ));
+            let outcomes = submit_batch_within_limit(&registry, reqs);
+            for (i, outcome) in outcomes.iter().enumerate() {
+                assert_eq!(
+                    outcome.is_ok(),
+                    !bad.contains(&i),
+                    "bad {bad:?}, lane {i}: {outcome:?}"
+                );
+            }
+            let good: Vec<usize> = (0..self.oids.len()).filter(|i| !bad.contains(i)).collect();
+            assert_eq!(self.landed(target), good, "bad {bad:?}: submission order");
+            checks.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Collects exactly `n` lanes into one batch, however slowly they arrive.
+    fn one_batch_of(n: usize) -> LandQueueConfig {
+        LandQueueConfig {
+            window: SETTLE_LIMIT,
+            initial_max_size: n,
+            hard_cap: n,
+            ..LandQueueConfig::default()
+        }
+    }
+
+    /// Lands one batch per bad-lane position and asserts how many checks each
+    /// took. Each split costs two checks, and a third when the bad lane is in the
+    /// earlier half: the later half passed on a base the earlier one then moved. A
+    /// failed pair is checked in order, which costs one or two. So
+    /// 3 * log2(n), less one for each level the bad lane is in the later half.
+    fn assert_cost_and_order(n: usize, bad_positions: impl IntoIterator<Item = usize>) {
+        let lanes = LaneSet::new(n);
+        for bad in bad_positions {
+            assert_eq!(
+                lanes.land(&format!("t{bad}"), &[bad]),
+                u64::from(3 * n.ilog2() - bad.count_ones()),
+                "checks for {n} lanes with lane {bad} bad"
+            );
+        }
+    }
+
+    /// Every position for 4 and 8 lanes. For 16: the first, which is the worst
+    /// case, the last, and 11, which
+    /// `bisection_isolates_single_failing_branch_in_log_n_runs` bounds.
+    #[test]
+    fn bisection_cost_and_order_for_every_position_of_one_bad_lane() {
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_cost_and_order(4, 0..4));
+            scope.spawn(|| assert_cost_and_order(8, 0..8));
+            scope.spawn(|| assert_cost_and_order(16, [0, 11, 15]));
+        });
+    }
+
+    /// Measured on 2026-12-21, positions 0 to 15:
+    /// 12 11 11 10 11 10 10 9 11 10 10 9 10 9 9 8.
+    #[test]
+    #[ignore = "full 16-lane sweep: minutes of git work; run it when bisection changes"]
+    fn bisection_cost_and_order_for_all_sixteen_positions() {
+        assert_cost_and_order(16, 0..16);
+    }
+
+    /// Two bad lanes: every good lane still lands, in submission order.
+    #[test]
+    fn bisection_keeps_order_and_lands_every_good_lane_with_two_bad_lanes() {
+        // Every pair of four lanes. Of eight, one pair for each way two bad lanes
+        // can meet the splits: the same final pair, first and last (0-1, 6-7); the
+        // same half but different pairs (0-3, 4-6); different halves, at the same
+        // place (0-4), at the boundary (3-4) and apart (2-7).
+        let every_pair_of_four = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+        let some_pairs_of_eight = [(0, 1), (0, 3), (0, 4), (3, 4), (2, 7), (4, 6), (6, 7)];
+        for (n, pairs) in [(4, &every_pair_of_four[..]), (8, &some_pairs_of_eight[..])] {
+            let lanes = LaneSet::new(n);
+            for &(a, b) in pairs {
+                lanes.land(&format!("t{a}-{b}"), &[a, b]);
+            }
+        }
+    }
+
+    /// A later lane is failed without a check only for a tree that was itself
+    /// checked. Lane 3 needs lane 1, so the later half fails on the first base;
+    /// once lane 1 is on the branch the same lane is a different tree and lands.
+    #[test]
+    fn a_failed_later_half_is_checked_again_when_the_base_moved() {
+        let lanes = LaneSet::new(4);
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            one_batch_of(4),
+            Arc::new(|scratch, _| {
+                let has = |i: usize| scratch.join(format!("lane-{i}.txt")).exists();
+                if has(0) {
+                    Err("lane-0 is bad".into())
+                } else if has(3) && !has(1) {
+                    Err("lane-3 needs lane-1".into())
+                } else {
+                    Ok(())
+                }
+            }),
+        ));
+        let outcomes = submit_batch_within_limit(&registry, lanes.requests("train"));
+        assert!(outcomes[0].is_err(), "{:?}", outcomes[0]);
+        assert_eq!(lanes.landed("train"), [1, 2, 3], "{outcomes:?}");
+    }
+
+    /// A failed check is reused only for the same tree under the same policy and
+    /// runner, and a check that could not run is not a failed check.
+    #[test]
+    fn a_failed_tree_is_reused_only_for_the_same_tree_policy_and_runner() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let tip = make_branch_commit(repo, "lane", "lane.txt", "x\n", &base);
+        let tree = git(repo, &["rev-parse", &format!("{tip}^{{tree}}")]);
+        let checks = Arc::new(AtomicU64::new(0));
+        let checks_ref = Arc::clone(&checks);
+        let registry = LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(move |_, _| {
+                checks_ref.fetch_add(1, Ordering::SeqCst);
+                Err("bad".into())
+            }),
+        );
+        let (passed, failed) = (ScopedTreeVerificationCache::new(), FailedTrees::default());
+        let expect = |expected: u64, why: &str| {
+            let err = registry
+                .verify_or_reuse_cached_tree(
+                    repo,
+                    "main",
+                    &base,
+                    &tip,
+                    Some(&tree),
+                    &passed,
+                    &failed,
+                )
+                .map(|_| ())
+                .expect_err("the check must not pass");
+            assert_eq!(checks.load(Ordering::SeqCst), expected, "{why}: {err:?}");
+        };
+
+        crate::repository_trust::revoke(repo.to_str().unwrap()).expect("revoke trust");
+        expect(0, "the gate refuses the checkout: no check ran");
+        crate::test_support::trust_repo(repo);
+        expect(1, "a check that never ran is not remembered");
+        expect(1, "same tree, policy and runner");
+
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        let config = |text: &str| std::fs::write(repo.join(".waylode/ci.toml"), text).unwrap();
+        config("[[step]]\nname = \"T\"\nprogram = \"true\"\nargs = []\n");
+        expect(2, "another runner configuration");
+        config("[land_queue]\nscratch_verification_policy = \"require_full_suite\"\n");
+        expect(3, "another policy");
+    }
+
+    /// How the earlier half ends while the later half, already passed, is held.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum EarlierHalf {
+        Fails,
+        TimesOut,
+        Panics,
+        IsCanceled,
+        QueueCloses,
+        TargetMoves,
+        LaterLaneCanceled,
+    }
+
+    /// Whatever ends the earlier half, the later one is never stuck behind it:
+    /// each lane gets its own answer in bounded time, the later half publishes
+    /// nothing until then, and holding it keeps no scratch slot and no repository
+    /// lock. Lanes 0 and 3 are incompatible, so 3 may land only if 0 does not.
+    #[test]
+    fn the_later_half_settles_however_the_earlier_half_ends() {
+        use EarlierHalf::*;
+        const LANDS: &str = "lands";
+        const FAILS: &str = "fails";
+        const CANCELED: &str = "canceled";
+        for (end, expected) in [
+            (Fails, [LANDS, FAILS, LANDS, FAILS]),
+            (TimesOut, [LANDS, FAILS, LANDS, FAILS]),
+            (Panics, [LANDS, FAILS, LANDS, FAILS]),
+            (IsCanceled, [CANCELED, CANCELED, LANDS, LANDS]),
+            (QueueCloses, [LANDS, LANDS, LANDS, FAILS]),
+            (TargetMoves, [LANDS, LANDS, LANDS, FAILS]),
+            (LaterLaneCanceled, [LANDS, LANDS, CANCELED, FAILS]),
+        ] {
+            let lanes = LaneSet::new(4);
+            let repo = lanes.dir.path();
+            let mut reqs = lanes.requests("train");
+            let cancels: Vec<_> = (0..4).map(|_| Arc::new(AtomicBool::new(false))).collect();
+            for (req, cancel) in reqs.iter_mut().zip(&cancels) {
+                req.cancel = Some(Arc::clone(cancel));
+            }
+
+            // The first check of {0, 1} stops until {2, 3} has passed and the
+            // test has acted, then ends as `end` says.
+            let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let release_rx = Mutex::new(Some(release_rx));
+            let later_done = Arc::new((Mutex::new(false), Condvar::new()));
+            let verifier: ScratchVerifier = Arc::new(move |scratch, _| {
+                let has = |i: usize| scratch.join(format!("lane-{i}.txt")).exists();
+                let (done, changed) = &*later_done;
+                if has(0) && has(3) {
+                    return Err("lane-0 and lane-3 are incompatible".into());
+                }
+                if has(2) && has(3) && !has(1) {
+                    *done.lock().unwrap() = true;
+                    changed.notify_all();
+                }
+                if has(0) && has(1) && !has(2) {
+                    let Some(release) = release_rx.lock().unwrap().take() else {
+                        return Ok(());
+                    };
+                    let guard = done.lock().unwrap();
+                    drop(
+                        changed
+                            .wait_timeout_while(guard, SETTLE_LIMIT, |done| !*done)
+                            .unwrap(),
+                    );
+                    held_tx.send(()).unwrap();
+                    release.recv_timeout(SETTLE_LIMIT).unwrap();
+                    match end {
+                        Fails => return Err("the tests failed".into()),
+                        TimesOut => return Err("a step timed out".into()),
+                        Panics => panic!("the verifier broke"),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            });
+            let registry = Arc::new(LandQueueRegistry::with_verifier(one_batch_of(4), verifier));
+
+            // One waiter per lane, as with separate submitters, so an answer that
+            // arrives early is seen early.
+            let (tx, rx) = std::sync::mpsc::channel();
+            for (i, req) in reqs.into_iter().enumerate() {
+                let (lane, entry) = enqueue_entry(RegistryRef::Arc(Arc::clone(&registry)), req)
+                    .unwrap_or_else(|err| panic!("{end:?}: lane {i}: {err:?}"));
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send((i, wait_for_entry(lane, entry).0));
+                });
+            }
+            let answer = || {
+                rx.recv_timeout(SETTLE_LIMIT)
+                    .unwrap_or_else(|err| panic!("{end:?}: a lane got no answer: {err}"))
+            };
+            held_rx.recv_timeout(SETTLE_LIMIT).unwrap_or_else(|err| {
+                let early: Vec<_> = rx.try_iter().collect();
+                panic!("{end:?}: the halves never ran together: {err}; answers so far: {early:?}")
+            });
+
+            // The later half has passed and the earlier one is still running.
+            let common = resolve_git_common_dir(repo).unwrap();
+            // A slot no check has needed yet has no lock file and is free too.
+            let slot_is_free = || {
+                ["pool.lock", "pool-1.lock"].iter().any(|name| {
+                    let path = common.join("gitpulse/verify-scratch").join(name);
+                    match std::fs::File::open(path) {
+                        Ok(file) => file.try_lock().is_ok(),
+                        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+                    }
+                })
+            };
+            let deadline = Instant::now() + SETTLE_LIMIT;
+            while !slot_is_free() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{end:?}: the later half kept its scratch slot"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let locked_repo = repo.to_path_buf();
+            within_limit("the repository lock", move || {
+                drop(crate::engine::git_writer::repo_mutation_lock(&locked_repo).lock());
+            });
+            assert_eq!(
+                lanes.landed("train"),
+                [0usize; 0],
+                "{end:?}: nothing lands yet"
+            );
+
+            let mut answers: Vec<Option<Result<LandOutcome, LandError>>> = vec![None; 4];
+            match end {
+                IsCanceled => {
+                    cancels[0].store(true, Ordering::SeqCst);
+                    cancels[1].store(true, Ordering::SeqCst);
+                }
+                QueueCloses => registry.close(),
+                TargetMoves => {
+                    let tree = git(repo, &["rev-parse", "train^{tree}"]);
+                    let outside = git(
+                        repo,
+                        &["commit-tree", &tree, "-p", "train", "-m", "outside"],
+                    );
+                    git(repo, &["update-ref", "refs/heads/train", &outside]);
+                }
+                LaterLaneCanceled => {
+                    cancels[2].store(true, Ordering::SeqCst);
+                    // Answered while the earlier half is still being checked.
+                    let (i, outcome) = answer();
+                    assert_eq!(i, 2, "{outcome:?}");
+                    answers[i] = Some(outcome);
+                }
+                Fails | TimesOut | Panics => {}
+            }
+            release_tx.send(()).unwrap();
+            while answers.iter().any(Option::is_none) {
+                let (i, outcome) = answer();
+                answers[i] = Some(outcome);
+            }
+
+            let answers: Vec<_> = answers.into_iter().flatten().collect();
+            let kinds: Vec<&str> = answers
+                .iter()
+                .map(|answer| match answer {
+                    Ok(_) => LANDS,
+                    Err(LandError::Canceled) => CANCELED,
+                    Err(_) => FAILS,
+                })
+                .collect();
+            assert_eq!(kinds, expected, "{end:?}: {answers:?}");
+            let landed: Vec<usize> = (0..4).filter(|&i| expected[i] == LANDS).collect();
+            assert_eq!(lanes.landed("train"), landed, "{end:?}: {answers:?}");
+            if end == Panics {
+                let text = format!("{:?}", answers[1]);
+                assert!(
+                    text.contains("the check panicked: the verifier broke"),
+                    "{text}"
+                );
+            }
+            if end == TargetMoves {
+                let log = git(repo, &["log", "--format=%s", "train"]);
+                assert!(
+                    log.contains("outside"),
+                    "the outside commit must survive: {log}"
+                );
+            }
+        }
+    }
+
+    /// Neither half's check can start: the gate refuses the scratch checkout.
+    /// Every lane is told so, in bounded time, and nothing lands.
+    #[test]
+    fn halves_whose_checks_cannot_start_end_with_a_clear_error() {
+        let lanes = LaneSet::new(4);
+        let repo = lanes.dir.path().to_path_buf();
+        let revoke = repo.clone();
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            one_batch_of(4),
+            Arc::new(move |_, _| {
+                crate::repository_trust::revoke(revoke.to_str().unwrap()).expect("revoke trust");
+                Err("the whole batch failed".into())
+            }),
+        ));
+        let outcomes = submit_batch_within_limit(&registry, lanes.requests("train"));
+        crate::test_support::trust_repo(&repo);
+        for outcome in &outcomes {
+            let Err(LandError::Failed { message }) = outcome else {
+                panic!("a lane whose check could not start must fail: {outcomes:?}");
+            };
+            assert!(message.contains("trust"), "{message}");
+        }
+        assert_eq!(lanes.landed("train"), [0usize; 0]);
+    }
+
+    /// A panic outside the verifier ends the worker thread. Each lane of the batch
+    /// still gets an error, and the next submission to the branch gets a new
+    /// worker with every lock and scratch slot free.
+    #[test]
+    fn a_worker_panic_answers_every_lane_and_leaves_the_branch_usable() {
+        let lanes = LaneSet::new(3);
+        let mut reqs = lanes.requests("train");
+        let next = reqs.pop().unwrap();
+        let panicked = AtomicBool::new(false);
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(500),
+                scratch_pool_capacity: 1,
+                ..one_batch_of(2)
+            },
+            Arc::new(move |_| {
+                if !panicked.swap(true, Ordering::SeqCst) {
+                    panic!("a fault in the landing code");
+                }
+                BatchUpdateDecision::Allow
+            }),
+            passing_scratch_verifier(),
+        ));
+        for outcome in submit_batch_within_limit(&registry, reqs) {
+            let Err(LandError::Failed { message }) = &outcome else {
+                panic!("a lane of a panicked batch must fail: {outcome:?}");
+            };
+            assert!(message.contains("internal error"), "{message}");
+        }
+        let after = Arc::clone(&registry);
+        let landed = within_limit("the next submission", move || after.submit(next))
+            .expect("the branch must still accept landings");
+        // A leaked slot would show as a cold-checkout note.
+        assert_eq!(landed.green_ref_note, None);
+        assert_eq!(lanes.landed("train"), [2]);
     }
 
     #[test]
@@ -11286,7 +11906,7 @@ qa = "require_full_suite"
         assert!(
             note.contains("passed-affected")
                 && note.contains("refs/gitpulse/green/main")
-                && note.contains("accept_narrowed"),
+                && note.contains(NarrowedGreenRefPolicy::AdvanceGreenRef.as_str()),
             "unexpected green_ref_note: {note}"
         );
         assert!(outcome.would_refuse.is_none());
@@ -13201,17 +13821,34 @@ qa = "require_full_suite"
             reqs.push(LandRequest::new(repo, format!("pbi-{i}"), "main", oid));
         }
 
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let max_in_flight = Arc::new(AtomicUsize::new(0));
-        let in_flight_ref = Arc::clone(&in_flight);
-        let max_in_flight_ref = Arc::clone(&max_in_flight);
+        // The first two halves meet inside the verifier: each waits there until
+        // the other has arrived, so the proof is the meeting and not two sleeps
+        // that happen to overlap. The timeout is only ever spent on failure.
+        let halves_inside = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let met = Arc::new(AtomicBool::new(false));
+        let halves_inside_ref = Arc::clone(&halves_inside);
+        let met_ref = Arc::clone(&met);
 
         let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
-            let cur = in_flight_ref.fetch_add(1, Ordering::SeqCst) + 1;
-            max_in_flight_ref.fetch_max(cur, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(60));
-            in_flight_ref.fetch_sub(1, Ordering::SeqCst);
-            if scratch.join("bad_parallel.txt").exists() {
+            let is_bad = scratch.join("bad_parallel.txt").exists();
+            let has_first = scratch.join("good_parallel_0.txt").exists();
+            let whole_batch = is_bad && has_first;
+            if !whole_batch && !met_ref.load(Ordering::SeqCst) {
+                let (inside, arrived) = &*halves_inside_ref;
+                let mut inside = inside.lock().unwrap();
+                *inside += 1;
+                arrived.notify_all();
+                let (mut inside, _) = arrived
+                    .wait_timeout_while(inside, Duration::from_secs(30), |n| {
+                        *n < 2 && !met_ref.load(Ordering::SeqCst)
+                    })
+                    .unwrap();
+                if *inside >= 2 {
+                    met_ref.store(true, Ordering::SeqCst);
+                }
+                *inside -= 1;
+            }
+            if is_bad {
                 Err(format!("bad_parallel failed for {candidate}"))
             } else {
                 Ok(())
@@ -13242,9 +13879,8 @@ qa = "require_full_suite"
             "expected at least 1 parallel bisection run"
         );
         assert!(
-            max_in_flight.load(Ordering::SeqCst) >= 2,
-            "expected concurrent half-batch verification (max_in_flight >= 2), got {}",
-            max_in_flight.load(Ordering::SeqCst)
+            met.load(Ordering::SeqCst),
+            "both halves must be inside the verifier at the same time"
         );
         let main_tip = git(repo, &["rev-parse", "refs/heads/main"]);
         assert_eq!(
@@ -13705,15 +14341,15 @@ qa = "require_full_suite"
 
         let outcomes = registry.submit_batch(reqs);
         assert_eq!(outcomes.len(), 4);
-        assert!(outcomes[0].is_ok());
-        assert!(outcomes[1].is_ok());
+        assert!(outcomes[0].is_ok(), "{:?}", outcomes[0]);
+        assert!(outcomes[1].is_ok(), "{:?}", outcomes[1]);
         match &outcomes[2] {
             Err(LandError::Failed { message }) => {
                 assert!(message.contains("broken_verify.txt"), "{message}");
             }
             other => panic!("expected branch 2 to fail verification, got {other:?}"),
         }
-        assert!(outcomes[3].is_ok());
+        assert!(outcomes[3].is_ok(), "{:?}", outcomes[3]);
 
         // N=4 with 1 culprit: at most 2*log2(4)+1 = 5 verify calls.
         let calls = verify_calls.load(Ordering::SeqCst);
@@ -13743,7 +14379,7 @@ qa = "require_full_suite"
             };
             let oid = make_branch_commit(repo, &format!("four-h-{i}"), &file, "ok\n", &base);
             let mut req = LandRequest::new(repo, format!("four-h-{i}"), "main", oid);
-            req.verify_in_scratch = false;
+            req.verify_in_scratch = true;
             req.allow_solo_hook_fallback = true;
             reqs.push(req);
         }
@@ -13762,25 +14398,26 @@ qa = "require_full_suite"
             }
         });
 
-        let registry = Arc::new(LandQueueRegistry::with_batch_gate(
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(80),
                 ..LandQueueConfig::default()
             },
             gate,
+            passing_scratch_verifier(),
         ));
 
         let outcomes = registry.submit_batch(reqs);
         assert_eq!(outcomes.len(), 4);
-        assert!(outcomes[0].is_ok());
-        assert!(outcomes[1].is_ok());
+        assert!(outcomes[0].is_ok(), "{:?}", outcomes[0]);
+        assert!(outcomes[1].is_ok(), "{:?}", outcomes[1]);
         match &outcomes[2] {
             Err(LandError::Rejected { message }) => {
                 assert!(message.contains("hook_culprit.txt"), "{message}");
             }
             other => panic!("expected branch 2 Rejected, got {other:?}"),
         }
-        assert!(outcomes[3].is_ok());
+        assert!(outcomes[3].is_ok(), "{:?}", outcomes[3]);
 
         let solo_count = solo_attempts.load(Ordering::SeqCst);
         assert!(
@@ -13826,8 +14463,8 @@ qa = "require_full_suite"
 
         let outcomes = registry.submit_batch(reqs);
         assert!(matches!(outcomes[0], Err(LandError::Failed { .. })));
-        assert!(outcomes[1].is_ok());
-        assert!(outcomes[2].is_ok());
+        assert!(outcomes[1].is_ok(), "{:?}", outcomes[1]);
+        assert!(outcomes[2].is_ok(), "{:?}", outcomes[2]);
         assert!(matches!(outcomes[3], Err(LandError::Failed { .. })));
 
         let tree_files = git(repo, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
@@ -14673,7 +15310,20 @@ qa = "require_full_suite"
     #[test]
     fn effective_speculative_depth_honors_trusted_ci_toml_and_fails_closed_untrusted() {
         use crate::procguard::LockedSpawn;
-        let _serial = crate::test_support::env::env_serial();
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial).set(
+            crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
+            "1",
+        );
+        // The runtime flag alone never turns speculation on: without the
+        // feature every depth is 1, whatever `.waylode/ci.toml` asks for.
+        let with_feature = |depth: usize| {
+            if cfg!(feature = "research-speculative-train") {
+                depth
+            } else {
+                1
+            }
+        };
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         let init = std::process::Command::new("git")
@@ -14709,7 +15359,10 @@ qa = "require_full_suite"
             LandQueueConfig::default().resolve_speculative_train_config(repo),
             (true, 3)
         );
-        assert_eq!(default_reg.effective_speculative_depth(repo, "main"), 3);
+        assert_eq!(
+            default_reg.effective_speculative_depth(repo, "main"),
+            with_feature(3)
+        );
 
         // Trusted `.waylode/ci.toml` overrides `LandQueueConfig` depth (3),
         // while removing `.waylode/ci.toml` falls back to explicit `LandQueueConfig` (4).
@@ -14719,9 +15372,15 @@ qa = "require_full_suite"
             ..LandQueueConfig::default()
         });
         explicit_reg.free_space_override = Some(|_| crate::sysload::Reading::Value(u64::MAX));
-        assert_eq!(explicit_reg.effective_speculative_depth(repo, "main"), 3);
+        assert_eq!(
+            explicit_reg.effective_speculative_depth(repo, "main"),
+            with_feature(3)
+        );
         std::fs::remove_file(repo.join(".waylode/ci.toml")).unwrap();
-        assert_eq!(explicit_reg.effective_speculative_depth(repo, "main"), 4);
+        assert_eq!(
+            explicit_reg.effective_speculative_depth(repo, "main"),
+            with_feature(4)
+        );
 
         // Invalid `.waylode/ci.toml` fails closed to depth 1.
         std::fs::write(
@@ -15072,10 +15731,10 @@ qa = "require_full_suite"
             LandRequest::new(repo, "shed-ok-2", "main", o3),
             LandRequest::new(repo, "shed-ok-3", "main", o4),
         ]);
-        assert!(outcomes[0].is_ok());
-        assert!(outcomes[1].is_err());
-        assert!(outcomes[2].is_ok());
-        assert!(outcomes[3].is_ok());
+        assert!(outcomes[0].is_ok(), "{:?}", outcomes[0]);
+        assert!(outcomes[1].is_err(), "{:?}", outcomes[1]);
+        assert!(outcomes[2].is_ok(), "{:?}", outcomes[2]);
+        assert!(outcomes[3].is_ok(), "{:?}", outcomes[3]);
         assert_eq!(
             registry.parallel_bisect_runs(),
             0,
