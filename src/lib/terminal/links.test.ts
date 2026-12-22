@@ -7,6 +7,7 @@ import {
   isBlockedSystemPath,
   isOpenableUrl,
   resolveLinkAction,
+  splitAtHost,
   linksForRow,
   logicalLineAt,
   parseFileTarget,
@@ -969,5 +970,13 @@ describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home,
     expect(resolveLinkAction("file:///etc/passwd", gitpulse, null, opts).kind).toBe("refused");
     expect(resolveLinkAction("javascript:alert(1)", gitpulse, null, opts).kind).toBe("refused");
     expect(resolveLinkAction("vscode://file/Users/someone/Code/devtools/GitPulse", gitpulse, null, opts).kind).toBe("refused");
+  });
+});
+
+describe("splitAtHost", () => {
+  it("keeps together what says whose site it is", () => {
+    expect(splitAtHost("Open https://a.example/b//c?d=/ in your browser")).toEqual({ before: "Open https://", host: "a.example", after: "/b//c?d=/ in your browser" });
+    // The user name is meant to be taken for the host.
+    expect(splitAtHost(`Open ${new URL("https://bank.example:x@evil.example:81?q").href} here`)).toEqual({ before: "Open https://", host: "bank.example:x@evil.example:81", after: "/?q here" });
   });
 });

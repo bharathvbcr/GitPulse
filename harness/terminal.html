@@ -659,6 +659,22 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               () => footer().includes("Open https://elsewhere.example/login in your browser") && !footer().includes("bank.example"), footer);
             await hover("marked", 3);
             check("and leaving it takes the target away again", () => !footer().includes("elsewhere.example"), footer);
+            const longLabel = (name) => "abcdefghij".repeat(6) + name;
+            const longHost = `bank.example.${Array.from({ length: 12 }, (_, i) => longLabel(i)).join(".")}.evil.example`;
+            const targets = { "long-path": ["bank.example", `https://bank.example/${"path/".repeat(300)}`], "long-host": ["evil.example", `https://${longHost}/${"path/".repeat(20)}`] };
+            for (const id of sessions.keys()) await output(id, `\r\n${Object.entries(targets).map(([name, [, uri]]) => `\x1b]8;;${uri}\x07${name}\x1b]8;;\x07`).join(" ")}\r\n`);
+            await wait(300);
+            for (const [name, [end]] of Object.entries(targets)) {
+              await hover(name, 3);
+              const shownLink = visible("[data-terminal-link]")[0];
+              const host = shownLink?.querySelector("bdi");
+              const range = document.createRange();
+              if (host) { range.setStart(host.firstChild, host.textContent.length - end.length); range.setEnd(host.firstChild, host.textContent.length); }
+              // What is cut off has a place on the page as well, so every box around the letters is asked.
+              const letters = range.getBoundingClientRect(), box = shownLink?.getBoundingClientRect(), own = host?.parentElement.getBoundingClientRect();
+              check(`a link with a ${name} shows the end of its host`, () => host.textContent.endsWith(end) && letters.width > 20
+                && [box, own].every((around) => letters.left >= around.left - 1 && letters.right <= around.right + 1), () => JSON.stringify({ letters, box, own, host: host?.textContent.slice(-40) }));
+            }
           }
           await hover("file:///etc/passwd", 3);
           check("a refused scheme is not a link at all",
@@ -5359,6 +5375,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await emitExit("loss-ended", { exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false });
           await until(() => times("loss-1 on rust"), 3000);
           if (!neverRuns) check("both terminals run on the Rust engine", () => shown.every(Boolean) && pane().dataset.engine === "rust" && terminalWorkers.length === 1, () => JSON.stringify({ shown, engine: pane()?.dataset.engine, workers: terminalWorkers.length, text: text() }));
+          let named = "";
+          if (loss === "crash") {
+            printTo("loss-1", "\x1b]8;;https://left.example/\x07pointed at\x1b]8;;\x07\r\n");
+            await until(() => times("pointed at"), 3000);
+            await hover("pointed at", 3);
+            await until(() => footer().includes("left.example"), 2000);
+            named = footer();
+          }
           const before = { spawned: report.spawned, killed: report.killed, writes: report.writes };
           if (loss === "crash") terminalWorkers[0].dispatchEvent(new ErrorEvent("error", { message: "the module crashed" }));
           else terminalWorkers[0].postMessage("lose");
@@ -5379,6 +5403,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           }
           const went = await until(() => pane().dataset.engine === "xterm", 30000);
           await until(() => times("loss-1 into the silence"), 5000);
+          if (loss === "crash") check("the link that was under the pointer is no longer named", () => named.includes("left.example") && !footer().includes("left.example"), () => JSON.stringify([named, footer()]));
           check("a worker that stops answering is given up, and the terminal goes on in xterm", () => went, () => JSON.stringify(get(terminalEngineStatus)));
           check("it shows all the host kept, each line once, also what was printed into the silence", () => ["before the view", "on rust", "into the silence"].every((part) => times(`loss-1 ${part}`) === 1), text);
           const note = visible("[data-terminal-engine-note]")[0]?.textContent ?? "";

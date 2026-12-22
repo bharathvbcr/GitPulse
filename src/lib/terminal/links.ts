@@ -247,6 +247,16 @@ export function isOpenableUrl(url: string): boolean {
   return OPENABLE_URL_SCHEMES.has(parsed.protocol.slice(0, -1));
 }
 
+/**
+ * Cuts a sentence that names a parsed web address around the part that says whose site it is:
+ * a user name, if there is one, the host and the port. Its end decides, so that has to stay in sight.
+ */
+export function splitAtHost(title: string): { before: string; host: string; after: string } {
+  const from = title.indexOf("//") + 2;
+  const to = title.indexOf("/", from);
+  return { before: title.slice(0, from), host: title.slice(from, to), after: title.slice(to) };
+}
+
 function parsePositiveLineCol(digits: string): number | null {
   if (digits.length === 0 || digits.length > 9) return null;
   for (let i = 0; i < digits.length; i++) {

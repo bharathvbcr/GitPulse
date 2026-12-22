@@ -895,6 +895,14 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
     expect(cancelled.target).toBeNull();
   });
 
+  it("names a web address as the browser reads it, not as it looks", () => {
+    const title = (url: string) => formatTerminalLinkTitle({ kind: "url", url }, { os: "macos", canSplit: true });
+    // The first letter is Cyrillic.
+    expect(title("https://\u0430pple.example/a")).toBe("Open https://xn--pple-43d.example/a in your browser");
+    expect(title("https://e.example/\u202Egpj.exe")).toBe("Open https://e.example/%E2%80%AEgpj.exe in your browser");
+    expect(title("https:\\\\evil.example\\@bank.example")).toBe("Open https://evil.example/@bank.example in your browser");
+  });
+
   it("formats rich hover tooltips for current repo, cross-repo, repo root, external paths, and refusals", () => {
     expect(
       formatTerminalLinkTitle(

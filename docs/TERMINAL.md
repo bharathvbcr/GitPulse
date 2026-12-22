@@ -385,7 +385,9 @@ collects it within 30 seconds, so it cannot fire later when the same file is
 opened for an unrelated reason.
 
 The status row names where the link under the pointer goes. Hyperlinks a program
-embeds itself (OSC 8), whose text can say anything, are named there too. They obey
+embeds itself (OSC 8), whose text can say anything, are named there too. A web address
+is named as the browser reads it, with letters that only look like others spelled out
+(`xn--`), and the end of its host is always in sight. They obey
 the same allowlist, checked against the escape sequence's target rather than its
 display text.
 
@@ -636,7 +638,8 @@ when no period is given. `scripts/tui-redraw-bench.mjs` uses the probe. It
 reveals the page's frame timing only, stops itself after 120 s, and its
 sequences draw nothing. The answer is classed as a terminal reply, so it
 never counts as the reader answering an agent. A probe in replayed output is not
-answered.
+answered. In new output it is, so a file you print can have an answer typed for
+it: always in this format, without a Return, and without text the file could choose.
 
 ## Screen reader support
 

@@ -441,6 +441,9 @@ export class RustTerminal {
     for (const stop of this.stops.splice(0)) stop();
     if (this.opened) this.port.post({ t: "close", id: this.id });
     for (const emitter of Object.values(this.events)) emitter.clear();
+    // A look at the link under the pointer that is still under way finds nothing.
+    this.links = null;
+    this.hoverSeq += 1;
     this.settleAll();
     this.element.remove();
   }

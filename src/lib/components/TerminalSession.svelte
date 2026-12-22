@@ -270,9 +270,11 @@
     },
   ): string {
     if (action.kind === "url") {
+      // As the browser reads it: a letter that only looks like another, or that turns the text around, is spelled out.
+      const { href } = new URL(action.url);
       return options.browserSession
-        ? `Open ${action.url} in a browser session (the address bar's ↗ opens it in your browser)`
-        : `Open ${action.url} in your browser`;
+        ? `Open ${href} in a browser session (the address bar's ↗ opens it in your browser)`
+        : `Open ${href} in your browser`;
     }
     const chord = platformChord("⌘-click", "Ctrl+click", options.os);
     if (action.kind === "file") {
@@ -422,6 +424,7 @@
   import {
     linksForRow,
     resolveLinkAction,
+    splitAtHost,
     type LinkBuffer,
     type LinkRange,
     type ResolveLinkOptions,
@@ -754,7 +757,7 @@
   let scrollFeel: ScrollFeel | null = null;
   /** What the pointer is currently over, shown in the footer so the target is
    * readable before the click rather than only after it. */
-  let hoveredLink = $state<string | null>(null);
+  let hoveredLink = $state<{ title: string; before: string; host: string; after: string } | null>(null);
   let hoveredLinkRaw: string | null = null;
   let hoveredLinkRange: LinkRange | null = null;
   /** Set once xterm is open in its container; a renderer can only attach after. */
@@ -1354,13 +1357,14 @@
   }
 
   /** Hover text for a link, so the target is readable before it is clicked. */
-  function linkTitle(text: string): string {
+  function linkTitle(text: string) {
     const action = resolveLinkInSession(text);
-    return formatTerminalLinkTitle(action, {
+    const title = formatTerminalLinkTitle(action, {
       os: $hostPlatform.os,
       canSplit: Boolean(onOpenFileSplit),
       browserSession: action.kind === "url" && opensInBrowserSession(action.url),
     });
+    return { title, ...(action.kind === "url" ? splitAtHost(title) : { before: "", host: "", after: title }) };
   }
 
   /** The status row says where the link under the pointer goes; null: there is none. */
@@ -1523,6 +1527,7 @@
     const lost = from.unsentInput;
     leaving = null;
     from.dispose();
+    hoverLink(null);
     if (disposed) return;
     // Nothing below waits until the new terminal stands, so no output can fall between the two.
     const shownAgain = kept === null ? showAgain() : null;
@@ -4431,7 +4436,10 @@
       {:else if hoveredLink}
         <!-- Same row, so revealing a link target never resizes the grid. -->
         <ExternalLink size={11} class="text-accent shrink-0" aria-hidden="true" />
-        <span class="text-micro text-textMuted truncate" title={hoveredLink}>{hoveredLink}</span>
+        <!-- The path is cut first, then the host, from its left: its end says whose site it is. -->
+        <span data-terminal-link class="flex flex-1 min-w-0 text-micro text-textMuted" title={hoveredLink.title}>
+          <span class="flex shrink-0 max-w-full"><span class="shrink-0">{hoveredLink.before}</span><span dir="rtl" class="min-w-0 truncate"><bdi dir="ltr">{hoveredLink.host}</bdi></span></span><span class="flex-1 min-w-0 truncate">{hoveredLink.after}</span>
+        </span>
       {:else}
         {@const liveSubdir = activeCwdSubdir ?? startDir ?? ""}
         <span class="w-1.5 h-1.5 rounded-full {lastExitCode !== null && lastExitCode !== 0 ? 'bg-danger' : 'bg-ok'} shrink-0" aria-hidden="true"></span>
