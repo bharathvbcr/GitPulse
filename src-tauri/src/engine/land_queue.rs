@@ -19340,6 +19340,17 @@ qa = "require_full_suite"
 
     #[test]
     fn governor_clamp_reason_and_post_land_restack_mode_resolution() {
+        use crate::procguard::LockedSpawn;
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial).set(
+            crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
+            "1",
+        );
+        // Without the cargo feature there is no train, so nothing is clamped.
+        let names = |reason: Option<&str>, what: &str| match reason {
+            Some(reason) => cfg!(feature = "research-speculative-train") && reason.contains(what),
+            None => !cfg!(feature = "research-speculative-train"),
+        };
         let dir = init_repo();
         let repo = dir.path();
 
@@ -19353,10 +19364,7 @@ qa = "require_full_suite"
         let eff = reg.effective_speculative_depth_with_reason(repo, "main");
         assert_eq!(eff.effective_depth, 1);
         assert!(
-            eff.clamp_reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("LOW_DISK_FLOOR"),
+            names(eff.clamp_reason.as_deref(), "LOW_DISK_FLOOR"),
             "expected LOW_DISK_FLOOR clamp reason, got {:?}",
             eff.clamp_reason
         );
@@ -19375,11 +19383,7 @@ qa = "require_full_suite"
         let shed_eff = shed_reg.effective_speculative_depth_with_reason(repo, "main");
         assert_eq!(shed_eff.effective_depth, 1);
         assert!(
-            shed_eff
-                .clamp_reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("governor"),
+            names(shed_eff.clamp_reason.as_deref(), "governor"),
             "expected governor clamp reason, got {:?}",
             shed_eff.clamp_reason
         );
