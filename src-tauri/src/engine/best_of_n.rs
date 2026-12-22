@@ -15,9 +15,7 @@ use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir, val
 use crate::engine::git_writer::{
     record_commit_session_note, validate_ref_name, CommitSessionContext, GitWriter,
 };
-#[cfg(any(feature = "gui", test))]
-use crate::engine::land_queue::harness_policy_gate;
-use crate::engine::land_queue::{global_land_queue, LandError, LandRequest};
+use crate::engine::land_queue::{global_land_queue, harness_policy_gate, LandError, LandRequest};
 use crate::engine::worktree::{
     add_worktree_extended, remove_worktree, remove_worktree_argv, user_changed_paths,
     MergeTeardownResult,
@@ -2801,7 +2799,8 @@ impl MaviCandidateLauncher {
         }
     }
 
-    #[cfg(test)]
+    // The one test that uses this needs both.
+    #[cfg(all(test, unix, feature = "gui"))]
     pub(crate) fn with_test_overrides(
         mavi: crate::mavi::MaviState,
         program_override: Option<String>,

@@ -181,6 +181,7 @@ site | src/engine/land_queue.rs | hook_rejection_falls_back_to_solo_landing_and_
 site | src/engine/land_queue.rs | opposite_order_sqlite_fifo_tickets_are_deadlock_free | 0 | hold
 site | src/engine/land_queue.rs | opposite_order_sqlite_fifo_tickets_are_deadlock_free | 1 | hold
 site | src/engine/land_queue.rs | split_dependents_isolates_failed_member_and_retries_dependent_lane | 0 | race-widen
+site | src/engine/land_queue.rs | the_later_half_settles_however_the_earlier_half_ends | 0 | bounded-poll
 site | src/engine/land_queue.rs | acquire_batch_ticket_honors_cancel_while_waiting_for_held_ticket | 0 | race-widen   # lets the lane to be canceled submit first; both outcomes asserted hold in either order
 
 # src/engine/git_writer_commit_graph_adv_tests.rs
