@@ -20,6 +20,7 @@ use crate::engine::git_cli::{
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
 };
+use crate::harness::HostCommand;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -615,7 +616,7 @@ pub fn snapshot_work(
     let message = format!("waylode handoff {handoff_id}\n\nWaylode-Handoff: {handoff_id}\n");
     let commit = commit_snapshot_tree(repo, &tree, &base, &message)?;
 
-    let created = git_captured(repo, &create_ref_argv(&reference, &commit))
+    let created = git_captured(repo, &create_ref_argv(&reference, &commit).args())
         .map_err(crate::ipc_error::CommandError::into_message)?;
     if !created.success {
         return Err(format!(
@@ -662,13 +663,11 @@ fn commit_snapshot_tree(
 }
 
 /// The arguments that create `reference` at `commit`, and fail when it exists already.
-pub(crate) fn create_ref_argv<'a>(reference: &'a str, commit: &'a str) -> [&'a str; 4] {
-    [
-        "update-ref",
-        reference,
-        commit,
-        absent_oid_for_len(commit.len()),
-    ]
+pub(crate) fn create_ref_argv(reference: &str, commit: &str) -> HostCommand {
+    HostCommand::git(["update-ref"])
+        .reference(reference)
+        .oid(commit)
+        .oid(absent_oid_for_len(commit.len()))
 }
 
 /// A snapshot commit that no ref holds yet.

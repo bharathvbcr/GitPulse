@@ -56,7 +56,7 @@ fn race(coordinator: &BestOfNCoordinator, root: &Path) -> BestOfNRace {
         .expect("create race")
 }
 
-fn allow(_: &[&str]) -> Result<(), CommandError> {
+fn allow(_: &GateArgv<'_>) -> Result<(), CommandError> {
     Ok(())
 }
 
@@ -350,7 +350,7 @@ fn a_refusing_gate_keeps_the_lane_and_judges_what_runs() {
     let lane = &race.candidates[1];
     fill(lane);
     let mut asked: Vec<Vec<String>> = Vec::new();
-    let mut gate = |argv: &[&str]| {
+    let mut gate = |argv: &GateArgv<'_>| {
         asked.push(argv.iter().map(|arg| (*arg).to_string()).collect());
         if argv[0] == "update-ref" {
             return Err(CommandError::plain("the policy says no"));
@@ -572,7 +572,7 @@ fn a_number_taken_by_someone_else_at_the_same_time_is_not_replaced() {
     // before this one creates it.
     let keep_against = |prefix: &str, other: &str| {
         let mut asked = 0;
-        keep(&root, prefix, &work, &mut |argv: &[&str]| {
+        keep(&root, prefix, &work, &mut |argv: &GateArgv<'_>| {
             asked += 1;
             if asked == 1 {
                 git_in(&root, &["update-ref", argv[1], other]);

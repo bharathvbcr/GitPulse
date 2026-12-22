@@ -31,6 +31,7 @@ use crate::engine::git_writer::validate_ref_name;
 use crate::engine::handoff::{self, create_ref_argv, secret_like_reason};
 use crate::engine::turn_checkpoint::commit_tree_and_parent;
 use crate::engine::worktree::user_changed_paths;
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -213,12 +214,12 @@ fn create_saved_ref(
     repo: &Path,
     reference: &str,
     oid: &str,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<(), String> {
     validate_ref_name(reference).map_err(CommandError::into_message)?;
     let argv = create_ref_argv(reference, oid);
-    gate(&argv).map_err(CommandError::into_message)?;
-    let run = git_captured(repo, &argv).map_err(CommandError::into_message)?;
+    gate(&argv.args()).map_err(CommandError::into_message)?;
+    let run = git_captured(repo, &argv.args()).map_err(CommandError::into_message)?;
     if run.success {
         return Ok(());
     }
@@ -235,7 +236,7 @@ fn keep(
     repo: &Path,
     prefix: &str,
     work: &Work,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<(), String> {
     let mut taken = String::new();
     for _ in 0..MAX_REF_ATTEMPTS {
@@ -359,7 +360,7 @@ fn files_in(repo: &Path, oid: &str) -> Result<usize, String> {
 pub(crate) fn save_lane(
     repo: &Path,
     lane: &LaneToSave<'_>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<SavedLane, String> {
     let prefix = lane_prefix(lane.race_id, lane.candidate_id);
     let committed = |oid: String| Work {

@@ -3994,14 +3994,15 @@ fn scanned_by_app(_root: &str, _target: &str) -> Result<CollisionRisk, String> {
 type CommandJob = Box<dyn FnOnce() -> ScopedVerdict + Send>;
 
 // ref_guard:begin
-/// Bash git ref-mutation guard (`refs/gitpulse/*`, DWIM decoy prefixes, and
+/// Bash git ref-mutation guard (`refs/gitpulse/*`, `refs/waylode/retired/*`, DWIM decoy prefixes, and
 /// `> 1024`-byte ref targets), aligned with `git-ai` spec §6.
 ///
 /// Pure string inspection: never runs `git` or writes any ref.
 mod ref_guard {
     const MAX_REF_NAME_BYTES: usize = 1024;
-    const RESERVED_REF: &str = "refs/gitpulse";
-    const RESERVED_REF_PREFIX: &str = "refs/gitpulse/";
+    /// What only Waylode writes: its undo log, and the saved work of lanes that lost a race,
+    /// which nothing else holds.
+    const RESERVED_REFS: &[&str] = &["refs/gitpulse", "refs/waylode/retired"];
     const DWIM_DECOY_PREFIXES: &[&str] = &[
         "refs/refs/",
         "refs/tags/refs/",
@@ -4047,10 +4048,14 @@ mod ref_guard {
             return None;
         }
         let full = expand_ref(trimmed, default_prefix, always_prepend);
-        if full == RESERVED_REF || full.starts_with(RESERVED_REF_PREFIX) {
+        let reserved = RESERVED_REFS.iter().find(|name| {
+            full.strip_prefix(**name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+        if let Some(name) = reserved {
             return Some(format!(
                 "GitPulse blocked git ref mutation targeting reserved namespace `{full}`: \
-                 `refs/gitpulse/*` is managed exclusively by GitPulse."
+                 `{name}/*` is managed exclusively by GitPulse."
             ));
         }
         if !is_delete {
@@ -17064,6 +17069,9 @@ done
         let blocked_commands = [
             format!("git update-ref refs/gitpulse/ops/1 {oid}"),
             "git update-ref -d refs/gitpulse/green/main".to_string(),
+            "git update-ref -d refs/waylode/retired/race/lane/1".to_string(),
+            format!("git update-ref refs/waylode/retired/race/lane/1 {oid}"),
+            "git push origin :refs/waylode/retired/race/lane/1".to_string(),
             format!("git update-ref refs/heads/refs/heads/main {oid}"),
             format!("git update-ref refs/tags/refs/foo {oid}"),
             format!("git update-ref refs/remotes/refs/foo {oid}"),
@@ -17118,6 +17126,8 @@ done
             ),
             format!("git update-ref refs/heads/feat/ok {oid}"),
             "git branch feat/ok".to_string(),
+            // The way back to the work of a lane that lost a race.
+            "git branch restored/lane refs/waylode/retired/race/lane/1".to_string(),
             "git branch -a".to_string(),
             "git branch -D refs/heads/main".to_string(),
             "git tag v1.0.0".to_string(),
