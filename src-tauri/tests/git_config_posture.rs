@@ -39,12 +39,18 @@
 //! are asserted over the source (the way `tests/spawn_seam.rs` asserts the spawn
 //! seam). Reachability of the apply is pinned by `tests/tuning_apply_reach.rs`.
 //!
-//! One key is allowed (owner, 2026-11-03): `extensions.worktreeConfig = true`,
-//! and only as git's own side effect. A sparse worktree needs its cone kept per
-//! worktree, and `git sparse-checkout init` in a linked worktree writes that key
-//! to the shared config itself; GitPulse still builds no `git config` write. The
-//! engine test `a_sparse_creation_changes_the_shared_config_by_worktree_config_only`
-//! holds the shared config to exactly that one addition.
+//! Two changes are allowed, and only as git's own side effects; GitPulse still
+//! builds no `git config` write for either:
+//!
+//! - `extensions.worktreeConfig = true` (owner, 2026-11-03). A sparse worktree
+//!   needs its cone kept per worktree, and `git sparse-checkout init` in a linked
+//!   worktree writes that key to the shared config itself;
+//! - `extensions.relativeWorktrees = true` with `core.repositoryformatversion = 1`
+//!   (owner, 2026-12-21). `git worktree add` and `git worktree repair` write both
+//!   when given `--relative-paths`, which GitPulse passes to git 2.48 or newer.
+//!
+//! The engine test `a_sparse_creation_changes_the_shared_config_by_worktree_config_only`
+//! holds the shared config to exactly those changes.
 
 mod common;
 

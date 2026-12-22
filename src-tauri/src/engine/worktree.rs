@@ -840,10 +840,42 @@ pub(crate) struct ParsedWorktree {
 /// second read as an unknown line, or as a bogus entry), and a trailing space
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
+    #[cfg(test)]
+    listing_log::record(repo);
     if let Some(entries) = read_worktree_entries_in_process(repo)? {
         return Ok(entries);
     }
     read_worktree_entries_cli(repo)
+}
+
+/// How often each repository's worktree list was read, whichever route
+/// [`read_worktree_entries`] took: the in-process one leaves nothing in the
+/// process spawn log.
+#[cfg(test)]
+mod listing_log {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    static READS: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+
+    fn key(repo: &Path) -> PathBuf {
+        crate::engine::process::canonicalize_plain(repo).unwrap_or_else(|_| repo.to_path_buf())
+    }
+
+    pub(super) fn record(repo: &Path) {
+        let mut reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
+        *reads.get_or_insert_default().entry(key(repo)).or_default() += 1;
+    }
+
+    pub(super) fn reads_of(repo: &Path) -> usize {
+        let reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
+        reads
+            .as_ref()
+            .and_then(|reads| reads.get(&key(repo)))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 fn read_worktree_entries_cli(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
@@ -9996,7 +10028,8 @@ fn add_sparse_worktree_zero_copy_optional_branch(
         // `git sparse-checkout init` enables `extensions.worktreeConfig` itself
         // when it must keep the cone per worktree: GitPulse writes no repository
         // config of its own (owner decision ft-7450105d), so there is no
-        // `git config` here. When `extensions.worktreeConfig` is already enabled
+        // `git config` here. (`--relative-paths` above makes git set
+        // `extensions.relativeWorktrees` too: owner decision, 2026-12-21.) When `extensions.worktreeConfig` is already enabled
         // and `cone_dirs` is non-empty, `sparse-checkout set --cone -- <dirs>`
         // initializes the per-worktree cone without invoking `sparse-checkout init`
         // or rewriting shared repo config. Every write below is judged before it runs.
@@ -14854,14 +14887,27 @@ some-future-field whatever
         }
     }
 
-    /// `worktree list` processes run in `root`.
+    /// Reads of `root`'s worktree list so far, in-process or by `git`.
     fn listings_in(root: &Path) -> usize {
-        crate::engine::process::spawn_log::spawns_in(root)
-            .iter()
-            .filter(|argv| {
-                argv.iter().any(|a| a == "list") && argv.iter().any(|a| a == "--porcelain")
-            })
-            .count()
+        listing_log::reads_of(root)
+    }
+
+    /// The counter the sharing tests rely on moves by one for either route.
+    #[test]
+    fn a_read_of_the_worktree_list_is_counted_once_by_either_route() {
+        let (main, _parent, _linked) = repo_with_worktrees(1);
+        let root = plain(main.path());
+        let read = || {
+            let before = listings_in(&root);
+            let (entries, labels) =
+                crate::engine::process::spawn_labels_during(|| read_worktree_entries(&root));
+            assert_eq!(entries.expect("listed").len(), 2);
+            (listings_in(&root) - before, labels.len())
+        };
+        assert_eq!(read(), (1, 0), "in-process: one read, no git");
+        // A configured core.worktree is a layout the in-process reader leaves to git.
+        git_in(&root, &["config", "core.worktree", root.to_str().unwrap()]);
+        assert_eq!(read(), (1, 1), "through git: one read, one process");
     }
 
     /// Whether a listing of `root` is gathering callers right now.
@@ -18691,21 +18737,71 @@ some-future-field whatever
         assert!(Path::new(&created.path).join("src/lib.rs").is_file());
     }
 
-    /// The owner's one allowance under ft-7450105d: git's own sparse-checkout
-    /// may add `extensions.worktreeConfig = true` to the shared config. Nothing
-    /// else may change there; the cone itself lives in the lane's
-    /// `config.worktree`.
+    /// Whether a sparse creation turned the shared config `before` into
+    /// `after` by exactly the owner's allowances, and what else changed if not.
+    fn only_the_allowed_config_changes(
+        before: &str,
+        after: &str,
+        relative_paths: bool,
+    ) -> Result<(), String> {
+        // Lists, not sets: a line repeated elsewhere is a change too.
+        let lines = |text: &str| -> Vec<String> {
+            let mut lines: Vec<String> = text
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            lines.sort();
+            lines
+        };
+        let without = |from: &[String], these: &[String]| -> Vec<String> {
+            let mut left = from.to_vec();
+            for line in these {
+                if let Some(at) = left.iter().position(|l| l == line) {
+                    left.remove(at);
+                }
+            }
+            left
+        };
+        let (before, after) = (lines(before), lines(after));
+        let added = without(&after, &before);
+        let removed = without(&before, &after);
+        let (may_add, may_remove): (&[&str], &[&str]) = if relative_paths {
+            (
+                &[
+                    "[extensions]",
+                    "relativeWorktrees = true",
+                    "repositoryformatversion = 1",
+                    "worktreeConfig = true",
+                ],
+                &["repositoryformatversion = 0"],
+            )
+        } else {
+            (&["[extensions]", "worktreeConfig = true"], &[])
+        };
+        if added == may_add && removed == may_remove {
+            Ok(())
+        } else {
+            Err(format!("added {added:?}, removed {removed:?}"))
+        }
+    }
+
+    /// The owner's two allowances under ft-7450105d, and nothing else, may
+    /// change the shared config. Git writes every one of these lines itself;
+    /// Waylode runs no `git config` (the test above):
+    ///
+    /// - `extensions.worktreeConfig = true` (owner, 2026-11-03), written by
+    ///   `git sparse-checkout init`. The cone lives in the lane's
+    ///   `config.worktree`;
+    /// - `extensions.relativeWorktrees = true`, and with it
+    ///   `repositoryformatversion` going from 0 to 1 (owner, 2026-12-21),
+    ///   written by `git worktree add --relative-paths`. Waylode passes that
+    ///   flag only to Git 2.48 or newer, so below it neither line may change.
     #[test]
     fn a_sparse_creation_changes_the_shared_config_by_worktree_config_only() {
         let (_sandbox, anchor, target) = small_sparse_fixture();
         let shared = anchor.join(".git/config");
-        let lines = |text: String| -> std::collections::BTreeSet<String> {
-            text.lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect()
-        };
-        let before = lines(std::fs::read_to_string(&shared).unwrap());
+        let before = std::fs::read_to_string(&shared).unwrap();
         add_sparse_worktree_zero_copy(
             anchor.to_str().unwrap(),
             target.to_str().unwrap(),
@@ -18716,15 +18812,54 @@ some-future-field whatever
             &mut |_| Ok(()),
         )
         .expect("sparse worktree");
-        let after = lines(std::fs::read_to_string(&shared).unwrap());
-        let added: Vec<&String> = after.difference(&before).collect();
-        let removed: Vec<&String> = before.difference(&after).collect();
+        let after = std::fs::read_to_string(&shared).unwrap();
+        let relative = worktree_relative_paths_supported();
         assert_eq!(
-            added,
-            ["[extensions]", "worktreeConfig = true"],
-            "{after:?}"
+            only_the_allowed_config_changes(&before, &after, relative),
+            Ok(()),
+            "{after}"
         );
-        assert!(removed.is_empty(), "{removed:?}");
+
+        // The check goes red on anything else in the same real config: an extra
+        // key, an allowed key with another value, a repeated or a lost line.
+        let mut planted = vec![
+            format!("{after}[core]\n\thooksPath = /planted\n"),
+            format!("{after}[extensions]\n\tpartialClone = origin\n"),
+            format!("{after}[core]\n\tbare = false\n"),
+            after.replace("worktreeConfig = true", "worktreeConfig = false"),
+            after.replace("bare = false", ""),
+        ];
+        if relative {
+            planted.push(after.replace("relativeWorktrees = true", "relativeWorktrees = false"));
+            planted
+                .push(after.replace("repositoryformatversion = 1", "repositoryformatversion = 2"));
+        } else {
+            planted.push(format!("{after}\trelativeWorktrees = true\n"));
+        }
+        for text in planted {
+            assert_ne!(text, after, "the plant changed nothing");
+            assert!(
+                only_the_allowed_config_changes(&before, &text, relative).is_err(),
+                "allowed:\n{text}"
+            );
+        }
+        // Each Git version is held to its own list, whichever one runs this.
+        let old = "[core]\n\trepositoryformatversion = 0\n";
+        let below = format!("{old}[extensions]\n\tworktreeConfig = true\n");
+        let above = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\t\
+                     relativeWorktrees = true\n\tworktreeConfig = true\n";
+        for (text, relative, ok) in [
+            (below.as_str(), false, true),
+            (below.as_str(), true, false),
+            (above, true, true),
+            (above, false, false),
+        ] {
+            assert_eq!(
+                only_the_allowed_config_changes(old, text, relative).is_ok(),
+                ok,
+                "relative={relative}:\n{text}"
+            );
+        }
 
         // Creating a second sparse worktree when `extensions.worktreeConfig` is
         // already enabled must not invoke `sparse-checkout init` or mutate `.git/config`.

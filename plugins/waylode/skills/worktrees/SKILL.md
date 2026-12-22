@@ -37,6 +37,7 @@ Use Waylode's worktree tools instead of raw `git worktree` / `git rebase` plumbi
 - **New lane (`waylode_worktree_create`):**
   - Pass `repo_path`, `branch`, and optional `base_ref`, `layout` (`"nested"` under `.gitpulse/worktrees/<slug>` or `"sibling"` beside the repo — both are supported by `waylode_terminal_spawn` `cwd`), `share_cache: true` (CoW `target/`, `node_modules/`, `.venv`), `zero_copy: true` (lightweight `<512 B` DevMap base pointer + Blake3/CAS delta overlay), and `sparse_paths` (DevMap-guided `--cone` checkout).
   - After creating a lane, declare its file/symbol footprint with `waylode_worktree_claim` (see `waylode:collisions`).
+  - On git 2.48+ creating a worktree sets `extensions.relativeWorktrees` on the repository. It stays after the worktree is removed, and git older than 2.48 then refuses to open the repository; tell the user if they rely on an older git there.
 - **Isolate dirty edits (`waylode_worktree_isolate`):**
   - When uncommitted changes accidentally accumulated on `main` or a shared checkout, use `waylode_worktree_isolate` to move them cleanly into a dedicated branch/worktree instead of stashing across shared sessions.
 - **Switch branch (`waylode_worktree_switch`):**

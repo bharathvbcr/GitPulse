@@ -15,7 +15,9 @@
 //! as the code can make it: three changes, each one argv of a fixed shape
 //! ([`change_argv`]), accepted back only through [`is_apply_argv`]. The only
 //! config keys written are [`CONFIG_WRITE_KEYS`]; `tests/git_config_posture.rs`
-//! pins that, and that this file is the only one that builds such an argv.
+//! pins that, and that this file is the only one that builds such an argv. (Two
+//! `extensions.*` keys git sets by itself when it makes a worktree are listed in
+//! that test; GitPulse builds no argv for them.)
 //!
 //! # Thresholds
 //!

@@ -321,6 +321,15 @@ Install the `.deb` with your distribution's package tools, or mark the
 AppImage executable and run it. Then open Waylode and choose a repository. See
 [Troubleshooting](../wiki/Troubleshooting.md) for missing Git or native libraries.
 
+## Git version
+
+Waylode needs Git 2.36 or newer. With Git 2.48 or newer, creating a worktree sets
+`extensions.relativeWorktrees` on the repository. That stays after the worktree is
+removed, and Git older than 2.48 then refuses to open the repository. If you also
+use an older Git on the same repository, read
+[Relative worktree links and older Git](ZERO_COPY_AGENTIC_WORKTREES.md#relative-worktree-links-and-older-git),
+which has the steps to undo it.
+
 ## Optional tools
 
 | Tool | Adds |
