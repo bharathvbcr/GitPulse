@@ -158,24 +158,36 @@ pub(crate) fn plan_linux_common_dir_watches(common_dir: &Path, budget: usize) ->
     let mut plan = plan_linux_watches(common_dir, budget, true, &|_name, child_rel| {
         COMMON_DIR_PRUNED_DIRS.contains(&child_rel)
     });
-    let worktrees = common_dir.join("worktrees");
     let left = budget.saturating_sub(plan.descriptors_needed);
-    if !plan.budget_exceeded && left > 0 && worktrees.is_dir() {
-        let all = plan_linux_watches(
-            &worktrees,
-            left.min(WORKTREES_WATCH_LIMIT),
-            false,
-            &|_, _| false,
-        );
-        if all.budget_exceeded {
-            plan.paths.push((worktrees, RecursiveMode::NonRecursive));
-            plan.descriptors_needed += 1;
-        } else {
-            plan.paths.extend(all.paths);
-            plan.descriptors_needed += all.descriptors_needed;
+    if !plan.budget_exceeded {
+        if let Some((path, mode, descriptors)) = plan_linux_worktrees_watch(common_dir, left) {
+            plan.paths.push((path, mode));
+            plan.descriptors_needed += descriptors;
         }
     }
     plan
+}
+
+/// The watch on `<common_dir>/worktrees` that fits in `budget`, with its cost.
+pub(crate) fn plan_linux_worktrees_watch(
+    common_dir: &Path,
+    budget: usize,
+) -> Option<(PathBuf, RecursiveMode, usize)> {
+    let worktrees = common_dir.join("worktrees");
+    if budget == 0 || !worktrees.is_dir() {
+        return None;
+    }
+    let all = plan_linux_watches(
+        &worktrees,
+        budget.min(WORKTREES_WATCH_LIMIT),
+        false,
+        &|_, _| false,
+    );
+    Some(if all.budget_exceeded {
+        (worktrees, RecursiveMode::NonRecursive, 1)
+    } else {
+        (worktrees, RecursiveMode::Recursive, all.descriptors_needed)
+    })
 }
 
 fn plan_linux_watches(
