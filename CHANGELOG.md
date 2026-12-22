@@ -92,7 +92,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   made in one of them and not pushed was lost, while the target branch pointed at it. Such
   a worktree and its branch now stay, and Waylode says what to do. A removal that is not
   forced also refuses when a repository inside the worktree was committed without being set
-  up as a submodule, and discarding a task run says that commits in submodules go with it.
+  up as a submodule, and discarding a task run or a worktree with changed files says that commits in submodules
+  go with it.
 
 - **Removing a worktree sees changes that `git status` hides.** Changed files marked
   assume-unchanged or skip-worktree, and submodule changes that a setting hides, now keep a
