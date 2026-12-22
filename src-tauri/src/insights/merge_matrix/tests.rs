@@ -993,7 +993,7 @@ fn fuzz_disagreeing_bases(seed: u64, count: usize) -> [usize; 4] {
 
 #[test]
 fn disagreeing_merge_bases_get_the_verdict_git_gives_or_none() {
-    let [clean, conflicting, left, _] = fuzz_disagreeing_bases(5, 200);
+    let [clean, conflicting, left, _] = fuzz_disagreeing_bases(5, 600);
     assert!(
         clean + conflicting > 20 && left > 20,
         "{clean} {conflicting} {left}"

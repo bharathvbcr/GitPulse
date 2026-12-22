@@ -39,6 +39,9 @@ const EXECUTABLE: u32 = 0o100755;
 /// Most entries, of trees and of everything worked out from them, held at once:
 /// some hundreds of megabytes. Past this the rest of the pairs go to git.
 const MAX_HELD: usize = 6_000_000;
+/// Longest list of paths kept for a directory. A longer one is put together again
+/// from its parts: kept at every level above a file, paths took most of the memory.
+const MAX_KEPT: usize = 64;
 /// Deepest directory nesting walked.
 const MAX_DEPTH: usize = 512;
 /// A file larger than this is taken to resemble any file of like size.
@@ -390,7 +393,9 @@ impl Planner {
         }
         let walk = Rc::new(walk);
         // The walk of two whole trees is this pair's alone.
-        if depth > 0 {
+        let paths = walk.paths();
+        if depth > 0 && paths <= MAX_KEPT {
+            self.held += paths;
             self.walks.insert(roots, walk.clone());
         }
         Ok(walk)
@@ -429,9 +434,12 @@ impl Planner {
                 }
             }
         }
-        self.held += out.lost.len() + out.gained.len();
+        let paths = out.lost.len() + out.gained.len();
         let out = Rc::new(out);
-        self.moves.insert((from, to), out.clone());
+        if paths <= MAX_KEPT {
+            self.held += paths;
+            self.moves.insert((from, to), out.clone());
+        }
         Ok(out)
     }
 
@@ -645,6 +653,13 @@ impl Planner {
 }
 
 impl Walk {
+    /// How many paths it lists.
+    fn paths(&self) -> usize {
+        let files = self.content.len() + self.changed_and_gone.len() + self.gone_from_both.len();
+        let directories: usize = self.gone_dirs.iter().map(Vec::len).sum();
+        files + self.mode_conflict.len() + directories
+    }
+
     /// One path that is a file wherever it exists, and differs in all three.
     fn file(&mut self, name: &[u8], base: Option<Entry>, a: Option<Entry>, b: Option<Entry>) {
         match (base, a, b) {
@@ -892,6 +907,7 @@ fn line_weights(data: &[u8], is_text: bool) -> Weights {
         }
         same
     });
+    out.shrink_to_fit();
     out
 }
 
