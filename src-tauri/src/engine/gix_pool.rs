@@ -67,11 +67,11 @@ impl ConfigStamp {
             }
         }
         let mut entries = Vec::with_capacity(12);
-        let mut paths = Vec::with_capacity(3);
-        paths.push(common_dir.join("config"));
-        paths.push(git_dir.join("config.worktree"));
-        paths.push(common_dir.join("objects").join("info").join("alternates"));
-        for file in paths {
+        for file in [
+            common_dir.join("config"),
+            git_dir.join("config.worktree"),
+            common_dir.join("objects").join("info").join("alternates"),
+        ] {
             let id = FileIdentity::at(&file);
             entries.push((file, id));
         }
@@ -956,6 +956,27 @@ mod tests {
             assert_eq!(config.get("probe.counted"), None, "{from}");
         }
         reset_for_tests();
+    }
+
+    /// With `extensions.worktreeConfig` the main checkout has a
+    /// `config.worktree` too, and an edit to it must reach a pooled repository.
+    #[test]
+    fn an_edit_to_the_main_checkouts_config_worktree_is_seen() {
+        // Shared with the test that installs a capture hook.
+        let _guard = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        let name = |value: &str| {
+            git_in(&repo, &["config", "--worktree", "user.name", value]);
+            let config = config_snapshot(&repo).unwrap().expect("config snapshot");
+            config.get("user.name").cloned()
+        };
+        assert_eq!(name("Before").as_deref(), Some("Before"));
+        assert!(contains_worktree(&repo));
+        assert_eq!(name("After").as_deref(), Some("After"));
     }
 
     #[test]
