@@ -8502,15 +8502,22 @@ fn same_worktree_path(a: &str, b: &str) -> bool {
 }
 
 /// Reads uncommitted paths from `wt_path`, preferring in-process `gix_status`
-/// and falling back to `git status --porcelain=v1 -z` on unsupported worktrees
-/// or when an untracked path lies below a directory.
-/// Returns `(tracked_dirty, untracked)` relative paths, bounded to 256 entries.
-fn read_worktree_dirty_paths(wt_path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+/// and falling back to `git status --porcelain=v1 -z` on unsupported worktrees,
+/// when an untracked path lies below a directory, or when git may read other
+/// config than gix does.
+fn read_worktree_dirty_paths(wt_path: &Path) -> Result<DirtyPaths, String> {
     // The in-process status lists every untracked file, where git's `normal`
     // mode collapses a directory holding no tracked file into one `dir/`
     // entry. The two agree only while every untracked path is top-level, so
     // once one is nested git is asked, and the bounded list holds its answer.
-    let stdout: Vec<u8> = match crate::engine::gix_status::porcelain_v1_z(wt_path, None) {
+    let in_process = if gix_may_ignore_other_files_than_git(wt_path) {
+        Ok(crate::engine::gix_status::GixStatus::Fallback(
+            "divergent_config",
+        ))
+    } else {
+        crate::engine::gix_status::porcelain_v1_z(wt_path, None)
+    };
+    let stdout: Vec<u8> = match in_process {
         Ok(crate::engine::gix_status::GixStatus::Porcelain(s))
             if !s
                 .split('\0')
@@ -8535,10 +8542,15 @@ fn read_worktree_dirty_paths(wt_path: &Path) -> Result<(Vec<String>, Vec<String>
     };
     let mut tracked = BTreeSet::new();
     let mut untracked = BTreeSet::new();
+    let mut truncated = false;
     let mut iter = stdout.split(|&b| b == 0).peekable();
     while let Some(entry) = iter.next() {
         if entry.len() < 4 {
             continue;
+        }
+        if tracked.len() + untracked.len() >= MAX_PREFLIGHT_DIRTY_PATHS {
+            truncated = true;
+            break;
         }
         let x = entry[0];
         let y = entry[1];
@@ -8560,14 +8572,46 @@ fn read_worktree_dirty_paths(wt_path: &Path) -> Result<(Vec<String>, Vec<String>
                 }
             }
         }
-        if tracked.len() + untracked.len() >= 256 {
-            break;
-        }
     }
-    Ok((
-        tracked.into_iter().collect(),
-        untracked.into_iter().collect(),
-    ))
+    Ok(DirtyPaths {
+        tracked: tracked.into_iter().collect(),
+        untracked: untracked.into_iter().collect(),
+        truncated,
+    })
+}
+
+/// Most uncommitted paths one worktree contributes to a launch preflight.
+const MAX_PREFLIGHT_DIRTY_PATHS: usize = 256;
+
+/// Uncommitted paths of one worktree, relative to it.
+struct DirtyPaths {
+    tracked: Vec<String>,
+    untracked: Vec<String>,
+    /// More paths exist than are listed, so a path that is not listed may still
+    /// be dirty.
+    truncated: bool,
+}
+
+/// Whether gix could take `core.excludesFile` or another setting from config a
+/// git child would not, and so leave out a file git lists. Git children do not
+/// see this process's `GIT_CONFIG_*`, and the pooled gix repository is not
+/// reopened when a file its config includes changes.
+fn gix_may_ignore_other_files_than_git(wt_path: &Path) -> bool {
+    if std::env::var_os("GIT_CONFIG_GLOBAL").is_some()
+        || crate::engine::land_queue::process_git_env_diverges_from_git_children()
+    {
+        return true;
+    }
+    let Ok(Some(repo)) = crate::engine::gix_pool::open_repo(wt_path, "gix status") else {
+        return true;
+    };
+    let config = repo.config_snapshot();
+    ["include", "includeIf"].iter().any(|name| {
+        config
+            .plumbing()
+            .sections_by_name(name)
+            .is_some_and(|mut sections| sections.next().is_some())
+    })
 }
 
 fn holder_matches_exclusion(holder: &AgentLaneClaim, req: &LaunchPreflightRequest) -> bool {
@@ -8756,7 +8800,19 @@ pub fn evaluate_launch_preflight(
             continue;
         }
         match read_worktree_dirty_paths(Path::new(&wt.path)) {
-            Ok((tracked, untracked)) => {
+            Ok(DirtyPaths {
+                tracked,
+                untracked,
+                truncated,
+            }) => {
+                if truncated {
+                    report.scan_errors.push(RadarScanError {
+                        worktree: wt.path.clone(),
+                        error: format!(
+                            "only the first {MAX_PREFLIGHT_DIRTY_PATHS} uncommitted paths were compared"
+                        ),
+                    });
+                }
                 if unscoped_isolated {
                     if !tracked.is_empty() {
                         if let Some(ref b) = wt.branch {
@@ -15477,8 +15533,9 @@ mod tests {
         }
         fs::write(repo.join("zz_top.txt"), "untracked\n").unwrap();
 
-        let (tracked, untracked) =
-            read_worktree_dirty_paths(&repo).expect("read_worktree_dirty_paths");
+        let DirtyPaths {
+            tracked, untracked, ..
+        } = read_worktree_dirty_paths(&repo).expect("read_worktree_dirty_paths");
         assert_eq!(
             tracked,
             vec![
@@ -15494,9 +15551,154 @@ mod tests {
         );
     }
 
+    fn repo_with_untracked(dir: &Path, name: &str) -> PathBuf {
+        use crate::test_support::git_in;
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        fs::write(repo.join(name), "x\n").unwrap();
+        repo
+    }
+
+    /// Git reports an edit outside the cone of a sparse worktree once the file is
+    /// on disk, and so must every check that reads the status in process.
+    #[test]
+    fn an_edit_outside_a_sparse_cone_is_dirty() {
+        use crate::test_support::env::{bind_env, env_serial};
+        use crate::test_support::git_in;
+        let serial = env_serial();
+        let _env = bind_env(&serial).remove("GIT_CONFIG_GLOBAL");
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        for sub in ["a", "b"] {
+            fs::create_dir_all(repo.join(sub)).unwrap();
+            fs::write(repo.join(sub).join("f"), "one\n").unwrap();
+        }
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "init"]);
+        let sparse = dir.path().join("sparse");
+        let sparse_arg = sparse.to_str().unwrap();
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--no-checkout",
+                "-b",
+                "s",
+                sparse_arg,
+            ],
+        );
+        git_in(&sparse, &["sparse-checkout", "set", "--cone", "a"]);
+        git_in(&sparse, &["checkout", "-q", "s"]);
+        assert!(!sparse.join("b").exists(), "b must be outside the cone");
+        fs::create_dir_all(sparse.join("b")).unwrap();
+        fs::write(sparse.join("b/f"), "two\n").unwrap();
+
+        assert_eq!(read_worktree_dirty_paths(&sparse).unwrap().tracked, ["b/f"]);
+        assert_eq!(
+            check_dirty_files_in_worktree(sparse_arg, &["b/f".to_string()]),
+            ["b/f"]
+        );
+    }
+
+    /// Git children do not see `GIT_CONFIG_GLOBAL`, so a file only its
+    /// `core.excludesFile` ignores is still untracked.
+    #[test]
+    fn dirty_paths_list_a_file_only_git_config_global_ignores() {
+        use crate::test_support::env::{bind_env, env_serial, hermetic};
+        let serial = env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let excludes = dir.path().join("excludes");
+        fs::write(&excludes, "hidden.txt\n").unwrap();
+        let global = dir.path().join("gitconfig");
+        let pinned = fs::read_to_string(hermetic::pinned_git_config()).unwrap();
+        let path = excludes.to_string_lossy().replace('\\', "/");
+        fs::write(
+            &global,
+            format!("{pinned}\n[core]\n\texcludesFile = \"{path}\"\n"),
+        )
+        .unwrap();
+        let repo = repo_with_untracked(dir.path(), "hidden.txt");
+        let _env = bind_env(&serial).set("GIT_CONFIG_GLOBAL", &global);
+        let dirty = read_worktree_dirty_paths(&repo).unwrap();
+        assert_eq!(dirty.untracked, ["hidden.txt"]);
+    }
+
+    /// A file the repository's config includes is read again for each check.
+    #[test]
+    fn dirty_paths_follow_an_included_config_file_that_changed() {
+        use crate::test_support::env::{bind_env, env_serial};
+        let serial = env_serial();
+        let _env = bind_env(&serial).remove("GIT_CONFIG_GLOBAL");
+        let dir = tempfile::tempdir().unwrap();
+        let excludes = dir.path().join("excludes");
+        fs::write(&excludes, "hidden.txt\n").unwrap();
+        let included = dir.path().join("included");
+        let path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        fs::write(
+            &included,
+            format!("[core]\n\texcludesFile = \"{}\"\n", path(&excludes)),
+        )
+        .unwrap();
+        let repo = repo_with_untracked(dir.path(), "hidden.txt");
+        crate::test_support::git_in(&repo, &["config", "include.path", &path(&included)]);
+        assert!(read_worktree_dirty_paths(&repo)
+            .unwrap()
+            .untracked
+            .is_empty());
+        fs::write(&included, "").unwrap();
+        assert_eq!(
+            read_worktree_dirty_paths(&repo).unwrap().untracked,
+            ["hidden.txt"]
+        );
+    }
+
+    /// A worktree with more uncommitted paths than are compared makes the
+    /// preflight answer incomplete, not free of overlap.
+    #[test]
+    fn dirty_paths_beyond_the_limit_leave_the_preflight_undecided() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_untracked(dir.path(), "zz_last.txt");
+        assert!(!read_worktree_dirty_paths(&repo).unwrap().truncated);
+        for i in 0..MAX_PREFLIGHT_DIRTY_PATHS - 1 {
+            fs::write(repo.join(format!("f{i:03}.txt")), "x\n").unwrap();
+        }
+        assert!(
+            !read_worktree_dirty_paths(&repo).unwrap().truncated,
+            "exactly the limit is complete"
+        );
+        fs::write(repo.join("f999.txt"), "x\n").unwrap();
+        let dirty = read_worktree_dirty_paths(&repo).unwrap();
+        assert!(dirty.truncated);
+        assert!(!dirty.untracked.contains(&"zz_last.txt".to_string()));
+
+        let verdict = evaluate_launch_preflight(&LaunchPreflightRequest {
+            repo_path: repo.to_string_lossy().into_owned(),
+            checkout_path: Some(repo.to_string_lossy().into_owned()),
+            candidate_files: vec!["zz_last.txt".to_string()],
+            scope_source: PreflightScopeSource::Explicit,
+            ..LaunchPreflightRequest::default()
+        })
+        .unwrap();
+        assert!(
+            verdict
+                .scan_errors
+                .iter()
+                .any(|e| e.error.contains("uncommitted paths were compared")),
+            "{verdict:?}"
+        );
+        assert!(!verdict.ok, "{verdict:?}");
+    }
+
     #[test]
     fn read_worktree_dirty_paths_uses_gix_status_without_spawning_git() {
         use crate::test_support::git_in;
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial).remove("GIT_CONFIG_GLOBAL");
         let dir = tempfile::tempdir().expect("tempdir");
         let repo = dir.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -15512,8 +15714,9 @@ mod tests {
         fs::write(repo.join("new_file.txt"), "untracked\n").unwrap();
 
         let spawns_before = crate::engine::process::spawn_log::spawns_in(&repo).len();
-        let (tracked, untracked) =
-            read_worktree_dirty_paths(&repo).expect("read_worktree_dirty_paths");
+        let DirtyPaths {
+            tracked, untracked, ..
+        } = read_worktree_dirty_paths(&repo).expect("read_worktree_dirty_paths");
         let spawns_after = crate::engine::process::spawn_log::spawns_in(&repo).len();
 
         assert_eq!(tracked, vec!["tracked.txt".to_string()]);

@@ -343,6 +343,16 @@ fn fallbacks_for_shallow_replace_and_gpgsign_land_cleanly() {
 #[test]
 fn in_process_commit_matches_git_commit_tree_and_passes_fsck() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const AUTHOR_DATE: &str = "1700000000 +0530";
+    const COMMITTER_DATE: &str = "1700000100 -0300";
+    let env_serial = common::env::env_serial();
+    let _env = common::env::bind_env(&env_serial)
+        .remove("GIT_AUTHOR_NAME")
+        .remove("GIT_AUTHOR_EMAIL")
+        .remove("GIT_COMMITTER_NAME")
+        .remove("GIT_COMMITTER_EMAIL")
+        .set("GIT_AUTHOR_DATE", AUTHOR_DATE)
+        .set("GIT_COMMITTER_DATE", COMMITTER_DATE);
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -372,9 +382,10 @@ fn in_process_commit_matches_git_commit_tree_and_passes_fsck() {
         window: Duration::from_millis(20),
         ..LandQueueConfig::default()
     }));
+    let expected_tree = git(&repo, &["merge-tree", "--write-tree", &b1_oid, &b2_oid]);
     let mut r1 = LandRequest::new(&repo, b1_name, "integration", b1_oid);
     r1.verify_in_scratch = false;
-    let mut r2 = LandRequest::new(&repo, b2_name, "integration", b2_oid);
+    let mut r2 = LandRequest::new(&repo, b2_name, "integration", b2_oid.clone());
     r2.verify_in_scratch = false;
     r2.commit_message = Some("Custom merge message".to_string());
     let outcomes = registry.submit_batch(vec![r1, r2]);
@@ -384,56 +395,35 @@ fn in_process_commit_matches_git_commit_tree_and_passes_fsck() {
         .landed_oid
         .clone();
 
-    // Parse the migrated commit's exact tree, parents, author, committer, and message,
-    // then replay them through `git commit-tree` and assert identical SHA-1.
+    // What `git commit-tree` writes for the values this test chose. Only the
+    // message is taken from the landed commit: its trailers name the session.
+    let first_oid = outcomes[0]
+        .as_ref()
+        .expect("first branch must land")
+        .landed_oid
+        .clone();
     let raw = git(&repo, &["cat-file", "commit", &landed_oid]);
-    let (header_block, msg_block) = raw.split_once("\n\n").expect("commit header/body split");
-    let mut tree = "";
-    let mut parents = Vec::new();
-    let mut author_line = "";
-    let mut committer_line = "";
-    for line in header_block.lines() {
-        if let Some(rest) = line.strip_prefix("tree ") {
-            tree = rest;
-        } else if let Some(rest) = line.strip_prefix("parent ") {
-            parents.push(rest);
-        } else if let Some(rest) = line.strip_prefix("author ") {
-            author_line = rest;
-        } else if let Some(rest) = line.strip_prefix("committer ") {
-            committer_line = rest;
-        }
-    }
-    assert_eq!(parents.len(), 2, "merge commit must have 2 parents");
-
-    fn parse_ident(line: &str) -> (&str, &str, &str) {
-        let lt = line.find('<').unwrap();
-        let gt = line.find('>').unwrap();
-        let name = line[..lt].trim();
-        let email = &line[lt + 1..gt];
-        let date = line[gt + 1..].trim();
-        (name, email, date)
-    }
-    let (aname, aemail, adate) = parse_ident(author_line);
-    let (cname, cemail, cdate) = parse_ident(committer_line);
+    let (_, msg_block) = raw.split_once("\n\n").expect("commit header/body split");
+    assert!(msg_block.starts_with("Custom merge message\n"), "{raw}");
 
     let replayed = Command::new("git")
         .current_dir(&repo)
         .args([
             "commit-tree",
-            tree,
+            &expected_tree,
             "-p",
-            parents[0],
+            &first_oid,
             "-p",
-            parents[1],
+            &b2_oid,
             "-m",
             msg_block,
         ])
-        .env("GIT_AUTHOR_NAME", aname)
-        .env("GIT_AUTHOR_EMAIL", aemail)
-        .env("GIT_AUTHOR_DATE", adate)
-        .env("GIT_COMMITTER_NAME", cname)
-        .env("GIT_COMMITTER_EMAIL", cemail)
-        .env("GIT_COMMITTER_DATE", cdate)
+        .env("GIT_AUTHOR_NAME", "Waylode Parity")
+        .env("GIT_AUTHOR_EMAIL", "parity@waylode.dev")
+        .env("GIT_AUTHOR_DATE", AUTHOR_DATE)
+        .env("GIT_COMMITTER_NAME", "Waylode Parity")
+        .env("GIT_COMMITTER_EMAIL", "parity@waylode.dev")
+        .env("GIT_COMMITTER_DATE", COMMITTER_DATE)
         .output_locked()
         .expect("spawn git commit-tree");
     assert!(replayed.status.success());
