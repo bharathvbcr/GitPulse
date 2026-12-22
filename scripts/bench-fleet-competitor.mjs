@@ -3,6 +3,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
+ * @deprecated Prefer the native Rust competitor runner built directly into
+ * `src-tauri/benches/fleet_coordination.rs`, which executes `plain-git`,
+ * `git-town`, `wt`, and `gtr` inside the single interleaved schedule with
+ * identical `RUSAGE_SELF + RUSAGE_CHILDREN` CPU accounting and zero Node.js
+ * wrapper overhead:
+ *
+ *   cargo bench --manifest-path src-tauri/Cargo.toml --bench fleet_coordination -- \
+ *     --competitor <git-town|wt|gtr|plain-git|auto> \
+ *     --competitor-json <path> --competitor-markdown <path>
+ *
  * Local zero-paid-account multi-agent fleet competitor benchmark & adapter.
  *
  * Compares Waylode, plain Git, and locally installed free/open-source plain-Git
@@ -937,5 +947,8 @@ export function main(argv) {
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
 if (invokedPath === fileURLToPath(import.meta.url)) {
+  console.error(
+    "bench-fleet-competitor: deprecated — prefer `cargo bench --manifest-path src-tauri/Cargo.toml --bench fleet_coordination -- --competitor <git-town|wt|gtr|plain-git|auto>` for zero-wrapper-overhead Rust telemetry.",
+  );
   process.exitCode = main(process.argv.slice(2));
 }
