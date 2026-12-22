@@ -13346,7 +13346,8 @@ qa = "require_full_suite"
     }
 
     /// Lands `n` lanes on `target` with the real selection, `per_batch` at a time,
-    /// and returns for each check, in order, whether it ran a selection.
+    /// and returns for each check, in order, whether it ran a selection. Every lane
+    /// but `bad` must land: one refused before its check leaves no check to see.
     fn narrowed_checks(target: &str, n: usize, per_batch: usize, bad: Option<usize>) -> Vec<bool> {
         let files: Vec<(String, String, String)> = (0..n)
             .map(|i| {
@@ -13405,8 +13406,20 @@ qa = "require_full_suite"
             },
             verifier,
         ));
-        for batch in reqs.chunks(per_batch) {
-            submit_batch_within_limit(&registry, batch.to_vec());
+        let outcomes = reqs
+            .chunks(per_batch)
+            .flat_map(|batch| submit_batch_within_limit(&registry, batch.to_vec()));
+        for (i, outcome) in outcomes.enumerate() {
+            let as_expected = match &outcome {
+                Ok(_) => bad != Some(i),
+                Err(error) => {
+                    bad == Some(i) && error.to_string().contains(&format!("unit_{i} is bad"))
+                }
+            };
+            assert!(
+                as_expected,
+                "lane {i} on {target}, bad {bad:?}: {outcome:?}"
+            );
         }
         let checks = checks.lock().unwrap().clone();
         eprintln!("{n} lanes on {target}, {per_batch} at a time, bad {bad:?}: {checks:?}");

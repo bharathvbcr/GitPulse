@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use waylode_lib::engine::land_queue::{LandQueueConfig, LandQueueRegistry, LandRequest};
+use waylode_lib::engine::land_queue::{LandError, LandQueueConfig, LandQueueRegistry, LandRequest};
 use waylode_lib::procguard::LockedSpawn;
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -493,8 +493,9 @@ fn aborted_quarantine_batch_leaves_zero_orphan_packs() {
     req.verify_in_scratch = false;
     let outcomes = registry.submit_batch(vec![req]);
     assert!(
-        outcomes.len() == 1 && outcomes[0].is_err(),
-        "conflicting branch must fail without promoting: {outcomes:?}"
+        matches!(&outcomes[..], [Err(LandError::Conflict { paths, .. })]
+            if paths.iter().any(|path| path == "shared.txt")),
+        "the landing must stop at its conflict, not before it: {outcomes:?}"
     );
 
     let packs_after: Vec<String> = std::fs::read_dir(&pack_dir)
