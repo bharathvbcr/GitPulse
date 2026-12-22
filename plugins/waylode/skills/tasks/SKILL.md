@@ -24,6 +24,7 @@ window is shown otherwise.
 | `waylode_list_tasks` | read | List the board's tasks for a repository, in board order; `archived: true` lists the archive instead. |
 | `waylode_get_task` | read | Read one task with its canonical agent brief. |
 | `waylode_task_view` | read | Unified view combining profile `workbench.sqlite` board tasks/runs (`board`) with per-repo `.devcouncil/state.sqlite` leases, evidence, and gaps. |
+| `waylode_set_task_symbols` | write | Write structured `planned_symbols` directly to a task in `.devcouncil/state.sqlite` (`dc-store`) without modifying `agent_appended_symbols`. |
 | `waylode_complete_task` | write | Move your task to `done` when the work is finished (or `review`, or `in_progress`), with a summary. |
 | `waylode_delete_task` | write, destructive | Delete a task card that should not exist, with a reason. |
 | `waylode_merge_tasks` | write, destructive | Fold duplicate or overlapping tasks into one that stays, and delete the rest, with a reason. |

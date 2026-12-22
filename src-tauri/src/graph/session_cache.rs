@@ -572,9 +572,10 @@ fn partition_into_blocks(
         if rem > 0 {
             chunk_lens.push(rem);
         }
-        for _ in 0..(total / GRAPH_BLOCK_TARGET_ROWS) {
-            chunk_lens.push(GRAPH_BLOCK_TARGET_ROWS);
-        }
+        chunk_lens.extend(std::iter::repeat_n(
+            GRAPH_BLOCK_TARGET_ROWS,
+            total / GRAPH_BLOCK_TARGET_ROWS,
+        ));
     } else {
         let mut left = total;
         while left > 0 {

@@ -621,15 +621,32 @@ pub fn run(cmd: PrCommand) -> i32 {
                         emit_json(&plan)
                     } else {
                         let mut out = std::io::stdout().lock();
+                        let devmap_label = if plan.devmap_available {
+                            "active"
+                        } else {
+                            "unavailable"
+                        };
+                        let conflict_pairs = plan
+                            .conflicts
+                            .iter()
+                            .filter(|c| c.state == "conflict")
+                            .count();
                         let _ = writeln!(
                             out,
-                            "Dry-run plan for {} (plan_hash={}): {} merge, {} close_duplicate, {} skipped",
+                            "Dry-run plan for {} (plan_hash={}, devmap={}, deps={}, conflicts={}, cycles={}): {} merge, {} close_duplicate, {} skipped",
                             plan.base_ref,
                             plan.plan_hash,
+                            devmap_label,
+                            plan.dependencies.len(),
+                            conflict_pairs,
+                            plan.cycles.len(),
                             plan.ready_to_merge,
                             plan.duplicate_closures,
                             plan.skipped
                         );
+                        for warning in &plan.warnings {
+                            let _ = writeln!(out, "  warning: {warning}");
+                        }
                         for step in &plan.actions {
                             let label = match step.action {
                                 PrPlanActionKind::Merge => "merge",
@@ -638,10 +655,37 @@ pub fn run(cmd: PrCommand) -> i32 {
                                 PrPlanActionKind::SkipEmpty => "skip_empty",
                                 PrPlanActionKind::SkipUnknown => "skip_unknown",
                             };
+                            let mut tags = Vec::new();
+                            if !step.depends_on.is_empty() {
+                                let deps = step
+                                    .depends_on
+                                    .iter()
+                                    .map(|n| format!("#{n}"))
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                tags.push(format!("after {deps}"));
+                            }
+                            if !step.conflicts_with.is_empty() {
+                                let peers = step
+                                    .conflicts_with
+                                    .iter()
+                                    .map(|n| format!("#{n}"))
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                tags.push(format!("conflicts {peers}"));
+                            }
+                            if step.in_cycle {
+                                tags.push("cycle".to_string());
+                            }
+                            let suffix = if tags.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", tags.join("; "))
+                            };
                             let _ = writeln!(
                                 out,
-                                "  {}. #{} [{}] {}",
-                                step.order, step.pr_number, label, step.reason
+                                "  {}. #{} [{}] {}{}",
+                                step.order, step.pr_number, label, step.reason, suffix
                             );
                         }
                         0

@@ -871,7 +871,6 @@ fn tail_truncation_trims_long_continuation_and_drops_orphaned_merge_segments() {
 fn chunked_cow_structural_sharing_and_window_hash_parity_across_consecutive_updates() {
     let base_count = 1_500usize;
     let mut current_commits = synthetic_history(base_count);
-    let mut next_id = base_count + 1;
 
     let initial_hint = MainlineHint {
         branch_tips: vec![current_commits[0].id.clone()],
@@ -897,13 +896,12 @@ fn chunked_cow_structural_sharing_and_window_hash_parity_across_consecutive_upda
     ));
     assert!(session.block_count() >= 6);
 
-    for step in 1..=10usize {
+    for (next_id, step) in (base_count + 1..).zip(1..=10usize) {
         // Hold a concurrent reader Arc across the incremental update.
         let reader_snapshot = Arc::clone(&session);
         let old_mainline_id = current_commits[0].id.clone();
 
         let new_tip = node(next_id, vec![old_mainline_id.clone()]);
-        next_id += 1;
 
         let next_hint = MainlineHint {
             branch_tips: vec![new_tip.id.clone()],

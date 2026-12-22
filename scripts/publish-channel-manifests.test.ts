@@ -64,7 +64,7 @@ describe("the manifest", () => {
     };
     walk(manifest.waylode, "waylode");
     expect(Object.keys(manifest.waylode).sort()).toEqual(["channel", "halt_reason", "halted", "meta", "meta_sig", "notes_url", "rollout", "schema"]);
-    expect(manifest.waylode).toMatchObject({ schema: 1, channel: "stable", halted: false, halt_reason: "", rollout: { percent: 100 }, notes_url: "https://github.com/bharathvbcr/waylode-releases/releases/tag/v0.2.6" });
+    expect(manifest.waylode).toMatchObject({ schema: 1, channel: "stable", halted: false, halt_reason: "", rollout: { percent: 100 }, notes_url: "https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.6" });
     expect(Buffer.from(manifest.waylode.meta, "base64").toString()).toBe("{}\n");
   });
 
@@ -103,7 +103,7 @@ describe("the manifest", () => {
     expect(() => build({ signatures: sigs })).toThrow(/no signature for Waylode_0.2.6_x64-setup.exe/);
     expect(() => build({ pubDate: "yesterday" })).toThrow(/RFC 3339/);
     expect(() => build({ channel: "weekly" })).toThrow(/unknown channel/);
-    expect(downloadUrl("0.2.6", "a.exe")).toBe("https://github.com/bharathvbcr/waylode-releases/releases/download/v0.2.6/a.exe");
+    expect(downloadUrl("0.2.6", "a.exe")).toBe("https://github.com/bharathvbcr/GitPulse/releases/download/v0.2.6/a.exe");
     const doc = JSON.parse(JSON.stringify(build()));
     doc.platforms["darwin-aarch64-app"].url = "https://evil.example/a.tar.gz";
     expect(() => validateManifest(doc)).toThrow(/not a download of/);
@@ -541,7 +541,7 @@ describe("labs channel support", () => {
 
 describe("dedicated release repository allowlist", () => {
   it("supports publishing to bharathvbcr/waylode-releases, legacy bridge bharathvbcr/GitPulse, and bharathvbcr/GitPulse-labs while blocking unauthorized repos", () => {
-    const gReleases = setup();
+    const gReleases = setup({ repo: "bharathvbcr/waylode-releases" });
     add(gReleases, { version: "0.2.6" });
     const releasesRes = run(gReleases, { tag: "v0.2.6", repo: "bharathvbcr/waylode-releases" });
     expect(releasesRes.plan.some((p) => p.channel === "stable" && p.write)).toBe(true);

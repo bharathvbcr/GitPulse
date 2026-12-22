@@ -1816,8 +1816,14 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
                 }
                 chosen
             }
-            Some(selector) => agent_bus::resolve_provider_class(&reconciled, selector, from_clean)
-                .map_err(|e| e.into_command_error().into_message())?,
+            Some(selector) => crate::engine::research_runtime::resolve_a2a_provider_class(
+                &a.repo_path,
+                &reconciled,
+                selector,
+                from_clean,
+                &a.body,
+            )
+            .map_err(|e| e.into_command_error().into_message())?,
             None => reconciled
                 .iter()
                 .filter(|p| {

@@ -244,6 +244,21 @@ jobs:
           echo "WAYLODE_PTYD=$ptyd" >> "$GITHUB_ENV"
           echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
 
+      - name: Install pinned git-town (v24.3.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_dir="$RUNNER_TEMP/fleet-tools"
+          mkdir -p "$tool_dir"
+          cd "$tool_dir"
+          curl -fsSL -o git-town_macos_arm_64.tar.gz "https://github.com/git-town/git-town/releases/download/v24.3.0/git-town_macos_arm_64.tar.gz"
+          echo "9f4508ee0ff26abbbed0ad596303628f749d1a8b73e22ee62a2601052e10994d  git-town_macos_arm_64.tar.gz" | shasum -a 256 -c -
+          tar -xzf git-town_macos_arm_64.tar.gz git-town
+          chmod +x git-town
+          rm -f git-town_macos_arm_64.tar.gz
+          echo "$tool_dir" >> "$GITHUB_PATH"
+          ./git-town --version
+
       - name: Run all standard benches (full mode, manifest-discovered)
         shell: bash
         run: |
@@ -257,7 +272,12 @@ jobs:
           failed=0
           for bench in "${discovered[@]}"; do
             echo "::group::cargo bench --bench $bench (full)"
-            cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" || failed=1
+            if [[ "$bench" == "fleet_coordination" ]]; then
+              GITPULSE_BENCH_COMPETITOR_CMD="node $PWD/scripts/bench-fleet-competitor.mjs --tool git-town" \
+                cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" || failed=1
+            else
+              cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" || failed=1
+            fi
             echo "::endgroup::"
           done
           exit "$failed"
@@ -287,6 +307,9 @@ jobs:
           failed=0
           echo "::group::bench-competitor-parity"
           node scripts/bench-competitor-parity.mjs --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.md" || failed=1
+          echo "::endgroup::"
+          echo "::group::bench-fleet-competitor (git-town)"
+          node scripts/bench-fleet-competitor.mjs --tool git-town --rounds 7 --waylode-json "$GITPULSE_BENCH_JSON_DIR/fleet_coordination.json" --json "$WAYLODE_DEDICATED_REPORTS_DIR/fleet_competitor_oss.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/fleet_competitor_oss.md" || failed=1
           echo "::endgroup::"
           echo "::group::bench-startup"
           node scripts/bench-startup.mjs --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/startup.json" || failed=1

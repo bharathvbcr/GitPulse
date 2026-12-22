@@ -39,6 +39,13 @@ import { fileURLToPath } from "node:url";
 export const DEFAULT_RATIO = 1.5;
 export const DEFAULT_FLOOR_US = 50;
 export const SCHEMA = 1;
+export const RESOURCE_METRIC_KEYS = /** @type {const} */ (["cpu_ms", "rss_kib", "disk_bytes"]);
+export const PERSISTED_METRIC_KEYS = /** @type {const} */ ([
+  "cpu_ms",
+  "rss_kib",
+  "disk_bytes",
+  "noise_floor_ns",
+]);
 
 /** @param {unknown} error */
 const messageOf = (error) => (error instanceof Error ? error.message : String(error));
@@ -112,8 +119,27 @@ export function validateReport(report, where) {
 }
 
 /**
- * Collapse a run into a committed baseline: the min and counters per row, and
- * enough provenance to judge how much to trust it.
+ * Extracts persisted resource/telemetry metrics (`cpu_ms`, `rss_kib`,
+ * `disk_bytes`, `noise_floor_ns`) from a row when present.
+ * @param {any} row
+ * @returns {Record<string, number> | null}
+ */
+function pickPersistedMetrics(row) {
+  if (!row?.metrics || typeof row.metrics !== "object") return null;
+  /** @type {Record<string, number>} */
+  const picked = {};
+  for (const key of PERSISTED_METRIC_KEYS) {
+    const val = row.metrics[key];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      picked[key] = val;
+    }
+  }
+  return Object.keys(picked).length > 0 ? picked : null;
+}
+
+/**
+ * Collapse a run into a committed baseline: the min, counters, and resource
+ * metrics per row, and enough provenance to judge how much to trust it.
  * @param {Record<string, any>} results
  * @param {{ counterOnly?: boolean }} [options]
  */
@@ -130,11 +156,13 @@ export function buildBaseline(results, options = {}) {
     const rows = {};
     for (const [name, row] of Object.entries(report.rows)) {
       const r = /** @type {any} */ (row);
+      const metrics = pickPersistedMetrics(r);
       rows[name] = {
         n: r.n,
         time_gated: counterOnly ? false : r.time_gated !== false,
         min_ns: counterOnly ? 1 : r.min_ns,
         counters: r.counters ?? {},
+        ...(metrics ? { metrics } : {}),
       };
     }
     benches[report.bench] = {
@@ -201,13 +229,22 @@ function extractNoiseFloorNs(report) {
 }
 
 /**
- * @typedef {{ ratio?: number, floorUs?: number, strictNew?: boolean }} Options
+ * @typedef {{ ratio?: number, floorUs?: number, strictNew?: boolean, resourceRatio?: number }} Options
+ * @typedef {{
+ *   where: string,
+ *   metric: string,
+ *   baseline: number,
+ *   current: number,
+ *   delta: number,
+ *   ratio: number | null,
+ * }} ResourceDelta
  * @typedef {{
  *   benches: number,
  *   rows: number,
  *   max_p95_ns: number | null,
  *   max_spread_ns: number | null,
  *   max_noise_floor_ns: number | null,
+ *   resource_deltas: ResourceDelta[],
  * }} CompareSummary
  * @typedef {{ code: 0 | 1 | 2, failures: string[], notes: string[], summary: CompareSummary }} Verdict
  */
@@ -221,6 +258,7 @@ function extractNoiseFloorNs(report) {
 export function compare(baseline, results, options = {}) {
   const ratio = options.ratio ?? DEFAULT_RATIO;
   const floorNs = (options.floorUs ?? DEFAULT_FLOOR_US) * 1000;
+  const resourceRatio = options.resourceRatio;
   /** @type {string[]} */
   const failures = [];
   /** @type {string[]} */
@@ -232,6 +270,7 @@ export function compare(baseline, results, options = {}) {
     max_p95_ns: null,
     max_spread_ns: null,
     max_noise_floor_ns: null,
+    resource_deltas: [],
   };
   if (!baseline || baseline.schema !== SCHEMA || typeof baseline.benches !== "object") {
     return { code: 2, failures: ["the baseline is not a schema-1 baseline file"], notes, summary };
@@ -322,6 +361,47 @@ export function compare(baseline, results, options = {}) {
           );
         }
       }
+      if (b.metrics && typeof b.metrics === "object" && row.metrics && typeof row.metrics === "object") {
+        /** @type {string[]} */
+        const deltaParts = [];
+        for (const key of PERSISTED_METRIC_KEYS) {
+          const baseVal = b.metrics[key];
+          const curVal = row.metrics[key];
+          if (
+            typeof baseVal === "number" &&
+            Number.isFinite(baseVal) &&
+            typeof curVal === "number" &&
+            Number.isFinite(curVal)
+          ) {
+            const delta = curVal - baseVal;
+            const curRatio = baseVal > 0 ? curVal / baseVal : null;
+            summary.resource_deltas.push({
+              where,
+              metric: key,
+              baseline: baseVal,
+              current: curVal,
+              delta,
+              ratio: curRatio,
+            });
+            const pctStr = curRatio !== null ? `${curRatio.toFixed(2)}x` : "n/a";
+            deltaParts.push(`${key} ${fmtMetric(key, baseVal)} -> ${fmtMetric(key, curVal)} (${pctStr})`);
+            if (
+              resourceRatio !== undefined &&
+              RESOURCE_METRIC_KEYS.includes(/** @type {any} */ (key)) &&
+              baseVal > 0 &&
+              curVal > baseVal * resourceRatio
+            ) {
+              failures.push(
+                `${where}: resource ${key} ${fmtMetric(key, curVal)} vs baseline ${fmtMetric(key, baseVal)} ` +
+                  `(${(curVal / baseVal).toFixed(2)}x, limit ${resourceRatio}x)`,
+              );
+            }
+          }
+        }
+        if (deltaParts.length > 0) {
+          notes.push(`${where}: resource deltas ${deltaParts.join(", ")}`);
+        }
+      }
     }
     for (const name of Object.keys(run.rows)) {
       if (!(/** @type {any} */ (base).rows[name])) {
@@ -349,9 +429,21 @@ function fmt(ns) {
   return `${ns}ns`;
 }
 
+/**
+ * @param {string} key
+ * @param {number} value
+ */
+function fmtMetric(key, value) {
+  if (key === "noise_floor_ns") return fmt(value);
+  if (key === "cpu_ms") return `${value.toFixed(2)}ms`;
+  if (key === "rss_kib") return `${Math.round(value)}KiB`;
+  if (key === "disk_bytes") return `${Math.round(value)}B`;
+  return value.toFixed(2);
+}
+
 /** @param {string[]} argv */
 export function parseArgs(argv) {
-  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, strictNew: boolean, counterOnly: boolean }} */
+  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, resourceRatio?: number, strictNew: boolean, counterOnly: boolean }} */
   const out = { strictNew: false, counterOnly: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -365,6 +457,7 @@ export function parseArgs(argv) {
     else if (arg === "--write-baseline") out.writeBaseline = value();
     else if (arg === "--ratio") out.ratio = Number(value());
     else if (arg === "--floor-us") out.floorUs = Number(value());
+    else if (arg === "--resource-ratio") out.resourceRatio = Number(value());
     else if (arg === "--strict-new") out.strictNew = true;
     else if (arg === "--counter-only") out.counterOnly = true;
     else throw new Error(`unknown argument ${arg}`);
@@ -373,8 +466,13 @@ export function parseArgs(argv) {
   if (Boolean(out.baseline) === Boolean(out.writeBaseline)) {
     throw new Error("exactly one of --baseline <file> or --write-baseline <file> is required");
   }
-  for (const key of /** @type {const} */ (["ratio", "floorUs"])) {
-    if (out[key] !== undefined && !(out[key] > 0)) throw new Error(`--${key === "ratio" ? "ratio" : "floor-us"} must be positive`);
+  const flagNames = /** @type {const} */ ({
+    ratio: "ratio",
+    floorUs: "floor-us",
+    resourceRatio: "resource-ratio",
+  });
+  for (const key of /** @type {const} */ (["ratio", "floorUs", "resourceRatio"])) {
+    if (out[key] !== undefined && !(out[key] > 0)) throw new Error(`--${flagNames[key]} must be positive`);
   }
   return out;
 }
@@ -445,7 +543,12 @@ export function main(argv) {
     console.error(`bench-compare: ${baselinePath}: ${messageOf(error)}`);
     return 2;
   }
-  const verdict = compare(baseline, results, { ratio: args.ratio, floorUs: args.floorUs, strictNew: args.strictNew });
+  const verdict = compare(baseline, results, {
+    ratio: args.ratio,
+    floorUs: args.floorUs,
+    resourceRatio: args.resourceRatio,
+    strictNew: args.strictNew,
+  });
   for (const note of verdict.notes) console.log(`note: ${note}`);
   for (const failure of verdict.failures) console.error(`FAIL: ${failure}`);
   console.log(formatTelemetrySummary(verdict.summary));
