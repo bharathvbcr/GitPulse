@@ -89,6 +89,14 @@ impl DevMapFallbackBudget {
         }
     }
 
+    /// Nothing left: only Tier 1 and spans already in the store.
+    #[cfg(test)]
+    pub(crate) fn exhausted() -> Self {
+        Self {
+            remaining: Duration::ZERO,
+        }
+    }
+
     /// Runs `extract` with the time it may take and charges what it used.
     fn spend<T>(
         &mut self,
@@ -386,6 +394,18 @@ fn is_single_line_import(lang: ImportLanguage, trimmed: &str) -> bool {
     }
 }
 
+/// Whether moving this import can change what the program does. The merged
+/// block is sorted, so a block holding one of these is left as it is.
+fn import_order_matters(lang: ImportLanguage, trimmed: &str) -> bool {
+    match lang {
+        // `import './polyfill';` runs a module for its side effects.
+        ImportLanguage::JsTs => !trimmed.contains(" from "),
+        // Must stay the first statement of the file.
+        ImportLanguage::Python => trimmed.starts_with("from __future__ "),
+        ImportLanguage::Rust | ImportLanguage::Go => false,
+    }
+}
+
 fn balanced_delimiters(s: &str) -> bool {
     let mut brace = 0i32;
     let mut paren = 0i32;
@@ -587,6 +607,15 @@ fn merge_import_header(
     if base_lines[..b_sec.start_line] != ours_lines[..o_sec.start_line]
         || base_lines[..b_sec.start_line] != theirs_lines[..t_sec.start_line]
     {
+        return None;
+    }
+
+    if [&b_sec, &o_sec, &t_sec].iter().any(|section| {
+        section
+            .entries
+            .iter()
+            .any(|entry| import_order_matters(lang, entry.trim()))
+    }) {
         return None;
     }
 
@@ -1260,6 +1289,48 @@ fn parse_cargo_lock(text: &str) -> Option<(String, CargoLockPackages)> {
     Some((header, packages))
 }
 
+/// One package both sides changed: resolved only when each of them did nothing
+/// but add entries to its `dependencies`, as two branches adding a crate do.
+fn merge_cargo_lock_dependencies(
+    base: &str,
+    ours: &str,
+    theirs: &str,
+    eol: &str,
+) -> Option<String> {
+    /// The lines before the list, its entries, and the lines after it.
+    fn split(stanza: &str) -> Option<(Vec<&str>, BTreeSet<&str>, Vec<&str>)> {
+        let lines: Vec<&str> = stanza.lines().collect();
+        let Some(start) = lines.iter().position(|l| l.trim() == "dependencies = [") else {
+            return Some((lines, BTreeSet::new(), Vec::new()));
+        };
+        let end = start + lines[start..].iter().position(|l| l.trim() == "]")?;
+        Some((
+            lines[..start].to_vec(),
+            lines[start + 1..end].iter().copied().collect(),
+            lines[end + 1..].to_vec(),
+        ))
+    }
+    let (before, base_deps, after) = split(base)?;
+    let (ours_before, ours_deps, ours_after) = split(ours)?;
+    let (theirs_before, theirs_deps, theirs_after) = split(theirs)?;
+    if before != ours_before
+        || before != theirs_before
+        || after != ours_after
+        || after != theirs_after
+        || !base_deps.is_subset(&ours_deps)
+        || !base_deps.is_subset(&theirs_deps)
+    {
+        return None;
+    }
+
+    let mut lines = before;
+    lines.push("dependencies = [");
+    lines.extend(ours_deps.union(&theirs_deps));
+    lines.push("]");
+    lines.extend(after);
+    Some(lines.join(eol))
+}
+
 fn try_resolve_cargo_lock(base: &str, ours: &str, theirs: &str) -> Option<String> {
     let (b_hdr, b_pkgs) = parse_cargo_lock(base)?;
     let (o_hdr, o_pkgs) = parse_cargo_lock(ours)?;
@@ -1295,6 +1366,10 @@ fn try_resolve_cargo_lock(base: &str, ours: &str, theirs: &str) -> Option<String
                 if let Some(v) = tv {
                     merged.push(v.clone());
                 }
+            }
+            // Both sides changed the same package.
+            (Some(bv), Some(ov), Some(tv)) => {
+                merged.push(merge_cargo_lock_dependencies(bv, ov, tv, detect_eol(base))?);
             }
             _ => return None,
         }
@@ -2192,6 +2267,38 @@ mod tests {
         .verdict
         .resolved_bytes
         .map(|bytes| String::from_utf8(bytes).unwrap())
+    }
+
+    #[test]
+    fn tier1_leaves_order_sensitive_imports_as_written() {
+        let merge = |path: &str, file: &dyn Fn(&str) -> String| {
+            resolve_conflict_file_within(
+                Path::new("/nonexistent"),
+                &dummy_key(path),
+                Some(file("").as_bytes()),
+                Some(file("b").as_bytes()),
+                Some(file("c").as_bytes()),
+                &mut DevMapFallbackBudget::exhausted(),
+            )
+            .verdict
+            .resolved_bytes
+        };
+        // Sorting would run the polyfill after the module that needs it.
+        let ts = |add: &str| {
+            let line = format!("import {{ {add} }} from './{add}';\n");
+            let added = if add.is_empty() { "" } else { line.as_str() };
+            format!(
+                "import './polyfill';\nimport {{ a }} from './a';\n{added}\nexport const x = 1;\n"
+            )
+        };
+        assert_eq!(merge("src/index.ts", &ts), None);
+        // Sorting would put `Pkg` first, which is a syntax error.
+        let py = |add: &str| {
+            let line = format!("from Pkg import {add}\n");
+            let added = if add.is_empty() { "" } else { line.as_str() };
+            format!("from __future__ import annotations\nimport os\n{added}\nx = 1\n")
+        };
+        assert_eq!(merge("app/main.py", &py), None);
     }
 
     #[test]

@@ -15954,7 +15954,10 @@ qa = "require_full_suite"
         .unwrap();
         std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let _binding = crate::devmap::cli::bind_test_binary_for_worker(slow.to_string_lossy());
+        // Both locks, worker first: each kind of binding clears the one shared
+        // override when it drops, so with only one held another test could end this one.
+        let _worker = crate::devmap::cli::bind_test_binary_for_worker(slow.to_string_lossy());
+        let _binding = crate::devmap::cli::bind_test_binary(slow.to_string_lossy());
         crate::engine::conflict_resolver::set_test_fallback_deadline(Some(Duration::from_millis(
             400,
         )));

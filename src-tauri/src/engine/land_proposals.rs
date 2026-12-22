@@ -2283,7 +2283,9 @@ pub(crate) fn validate_resolved_bytes(repo: &Path, path: &str, bytes: &[u8]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::conflict_resolver::{resolve_conflict_file, ResolutionTier};
+    use crate::engine::conflict_resolver::{
+        resolve_conflict_file_within, DevMapFallbackBudget, ResolutionTier,
+    };
     use std::fs;
 
     fn init_test_repo() -> (tempfile::TempDir, PathBuf) {
@@ -2732,7 +2734,6 @@ mod tests {
         ours: &[u8],
         theirs: &[u8],
     ) -> Option<(ResolutionTier, Vec<u8>)> {
-        let _no_devmap = crate::devmap::cli::bind_test_binary("/nonexistent/devmap");
         let key = ConflictFileKey::new(
             path,
             "a".repeat(40),
@@ -2742,12 +2743,13 @@ mod tests {
             mode,
             mode,
         );
-        let out = resolve_conflict_file(
+        let out = resolve_conflict_file_within(
             Path::new("/nonexistent"),
             &key,
             Some(base),
             Some(ours),
             Some(theirs),
+            &mut DevMapFallbackBudget::exhausted(),
         );
         Some((out.tier?, out.verdict.resolved_bytes?))
     }
