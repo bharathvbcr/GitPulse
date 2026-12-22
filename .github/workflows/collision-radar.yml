@@ -82,6 +82,14 @@ jobs:
         run: |
           set -euo pipefail
 
+          # actions/checkout runs `git sparse-checkout disable`, which leaves a
+          # .git/config.worktree behind, then unsets extensions.worktreeConfig,
+          # so Git never reads the file. Waylode refuses to scan an untrusted
+          # repository that has one. Remove the leftover, never a live file.
+          if ! git config --local --get extensions.worktreeConfig >/dev/null; then
+            rm -f "$(git rev-parse --git-common-dir)/config.worktree"
+          fi
+
           # Fetch up to 30 open peer PR head refs into temporary local refs
           # without persisting credentials to .git/config.
           peer_args=()
