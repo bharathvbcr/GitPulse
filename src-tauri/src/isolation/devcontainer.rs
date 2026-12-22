@@ -258,29 +258,56 @@ fn has_path_traversal(source: &str) -> bool {
         .any(|segment| segment.trim() == "..")
 }
 
-/// The host path a local volume mounts through its driver options
-/// (`volume-opt=type=none,volume-opt=o=bind,volume-opt=device=/path`). Docker
-/// reads the fields as CSV, so one may be quoted; the last `device` wins there.
-fn volume_opt_device<'a>(fields: impl Iterator<Item = &'a str>) -> Option<String> {
-    let unquoted = |s: &str| s.trim().trim_matches('"').trim().to_owned();
-    fields
-        .filter_map(|field| {
-            let (key, option) = field.split_once('=')?;
-            let (name, device) = option.split_once('=')?;
-            (unquoted(key).eq_ignore_ascii_case("volume-opt")
-                && unquoted(name).eq_ignore_ascii_case("device"))
-            .then(|| unquoted(device))
-        })
-        .filter(|device| !device.is_empty())
-        .last()
+/// The host paths a local volume mounts through its driver options: the device of a bind
+/// (`volume-opt=type=none,volume-opt=o=bind,volume-opt=device=/path`), and every layer of an
+/// overlay (`volume-opt=o=lowerdir=/a:/b,upperdir=/c,workdir=/d`). A quoted option keeps its
+/// commas in Docker's CSV; here each piece is read on its own, so a layer is found with or
+/// without the option it belongs to.
+fn volume_opt_host_paths(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for piece in text.split(',') {
+        let mut piece = piece.trim().trim_matches('"').trim();
+        let mut in_option = false;
+        for prefix in ["volume-opt=", "o="] {
+            if let Some(head) = piece.get(..prefix.len()) {
+                if head.eq_ignore_ascii_case(prefix) {
+                    piece = &piece[prefix.len()..];
+                    in_option = true;
+                }
+            }
+        }
+        let Some((name, value)) = piece.split_once('=') else {
+            continue;
+        };
+        let name = name.trim().trim_end_matches('+').to_ascii_lowercase();
+        let value = value.trim().trim_matches('"').trim();
+        match name.as_str() {
+            "device" if in_option => paths.push(value.to_owned()),
+            "lowerdir" | "datadir" | "upperdir" | "workdir" => {
+                paths.extend(value.split(':').map(|layer| layer.trim().to_owned()));
+            }
+            _ => {}
+        }
+    }
+    paths.retain(|path| !path.is_empty());
+    paths
 }
 
-fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
+fn as_host_binds(paths: Vec<String>) -> Vec<(String, Option<String>)> {
+    paths
+        .into_iter()
+        .map(|path| (path, Some("bind".to_owned())))
+        .collect()
+}
+
+/// Every host path `mount` reaches, with the mount type it is judged as.
+fn extract_mount_sources(mount: &MountSpec) -> Vec<(String, Option<String>)> {
     match mount {
         MountSpec::Str(s) => {
             // A volume with a device is a bind mount of that device by another name.
-            if let Some(device) = volume_opt_device(s.split(',')) {
-                return Some((device, Some("bind".to_owned())));
+            let paths = volume_opt_host_paths(s);
+            if !paths.is_empty() {
+                return as_host_binds(paths);
             }
             let mut source = None;
             let mut mtype = None;
@@ -312,34 +339,35 @@ fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
                     source = Some(src.trim().to_owned());
                 }
             }
-            source.map(|src| (src, mtype))
+            source.map(|src| (src, mtype)).into_iter().collect()
         }
         MountSpec::Obj(map) => {
-            let options: Vec<String> = match map.get("volume-opt") {
-                Some(Value::String(option)) => option.split(',').map(str::to_owned).collect(),
-                Some(Value::Array(options)) => options
-                    .iter()
-                    .filter_map(|option| option.as_str().map(str::to_owned))
-                    .collect(),
+            let options = match map.get("volume-opt") {
+                Some(Value::String(option)) => vec![option.as_str()],
+                Some(Value::Array(options)) => options.iter().filter_map(Value::as_str).collect(),
                 _ => Vec::new(),
             };
-            let options: Vec<String> = options
+            let paths = options
                 .iter()
-                .map(|option| format!("volume-opt={option}"))
-                .collect();
-            if let Some(device) = volume_opt_device(options.iter().map(String::as_str)) {
-                return Some((device, Some("bind".to_owned())));
+                .flat_map(|option| option.split(','))
+                .flat_map(|piece| volume_opt_host_paths(&format!("volume-opt={piece}")))
+                .collect::<Vec<_>>();
+            if !paths.is_empty() {
+                return as_host_binds(paths);
             }
-            let src = map
+            let Some(src) = map
                 .get("source")
                 .or_else(|| map.get("src"))
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_owned())?;
+                .map(|s| s.to_owned())
+            else {
+                return Vec::new();
+            };
             let mtype = map
                 .get("type")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_ascii_lowercase());
-            Some((src, mtype))
+            vec![(src, mtype)]
         }
     }
 }
@@ -624,16 +652,19 @@ fn audit_container_flags(
         }
 
         if let Some(vol_val) = flag_val(&["-v", "--volume", "--mount"], i, &mut consumed_next) {
-            if let Some((source, mtype)) = extract_mount_source(&MountSpec::Str(vol_val.clone())) {
-                if let Some((sev, reason)) =
-                    classify_mount_source(&source, mtype.as_deref(), strict)
-                {
-                    findings.push(DevcontainerFinding {
-                        severity: sev,
-                        field: field.into(),
-                        value: vol_val,
-                        reason: reason.into(),
-                    });
+            let sources = extract_mount_sources(&MountSpec::Str(vol_val.clone()));
+            if !sources.is_empty() {
+                for (source, mtype) in sources {
+                    if let Some((sev, reason)) =
+                        classify_mount_source(&source, mtype.as_deref(), strict)
+                    {
+                        findings.push(DevcontainerFinding {
+                            severity: sev,
+                            field: field.into(),
+                            value: vol_val.clone(),
+                            reason: reason.into(),
+                        });
+                    }
                 }
             } else if is_valid_sourceless_mount(&vol_val) {
                 findings.push(DevcontainerFinding {
@@ -819,7 +850,7 @@ pub fn evaluate_devcontainer(spec: &DevcontainerSpec, strict: bool) -> Devcontai
 
     if let Some(wm) = &spec.workspace_mount {
         if !wm.trim().is_empty() {
-            if let Some((source, mtype)) = extract_mount_source(&MountSpec::Str(wm.clone())) {
+            for (source, mtype) in extract_mount_sources(&MountSpec::Str(wm.clone())) {
                 if let Some((sev, reason)) =
                     classify_mount_source(&source, mtype.as_deref(), strict)
                 {
@@ -835,7 +866,7 @@ pub fn evaluate_devcontainer(spec: &DevcontainerSpec, strict: bool) -> Devcontai
     }
 
     for mount in &spec.mounts {
-        if let Some((source, mtype)) = extract_mount_source(mount) {
+        for (source, mtype) in extract_mount_sources(mount) {
             if let Some((sev, reason)) = classify_mount_source(&source, mtype.as_deref(), strict) {
                 findings.push(DevcontainerFinding {
                     severity: sev,
@@ -1474,5 +1505,29 @@ mod tests {
             err.contains("not a regular file"),
             "unexpected error for FIFO: {err}"
         );
+    }
+
+    /// An overlay reads and writes the host directories its options name.
+    #[test]
+    fn an_overlay_volume_is_judged_by_the_host_folders_it_names() {
+        for spec in [
+            r#"{ "mounts": ["type=volume,target=/h,volume-opt=type=overlay,\"volume-opt=o=lowerdir=/etc,upperdir=/tmp/u,workdir=/tmp/w\",volume-opt=device=overlay"] }"#,
+            r#"{ "mounts": ["type=volume,target=/h,volume-opt=type=overlay,\"volume-opt=o=lowerdir=/opt/x:/etc,upperdir=/tmp/u,workdir=/tmp/w\",volume-opt=device=overlay"] }"#,
+            r#"{ "mounts": ["type=volume,target=/h,volume-opt=type=overlay,\"volume-opt=o=lowerdir=/opt/x,upperdir=/etc,workdir=/tmp/w\",volume-opt=device=overlay"] }"#,
+            r#"{ "mounts": ["type=volume,target=/h,volume-opt=type=overlay,\"volume-opt=o=upperdir=/tmp/u,workdir=/etc\",volume-opt=device=overlay"] }"#,
+            r#"{ "mounts": [{ "type": "volume", "target": "/h", "volume-opt": ["type=overlay", "o=lowerdir+=/etc,upperdir=/tmp/u", "device=overlay"] }] }"#,
+            r#"{ "workspaceMount": "type=volume,target=/h,volume-opt=type=overlay,\"volume-opt=o=lowerdir=/etc\",volume-opt=device=overlay" }"#,
+            r#"{ "runArgs": ["--mount", "type=volume,target=/h,volume-opt=type=overlay,\"volume-opt=o=lowerdir=/etc\",volume-opt=device=overlay"] }"#,
+        ] {
+            let audit = evaluate_devcontainer(&parse_devcontainer_jsonc(spec).unwrap(), false);
+            assert!(
+                audit
+                    .findings
+                    .iter()
+                    .any(|f| matches!(f.severity, FindingSeverity::Block)),
+                "{spec}: {:?}",
+                audit.findings
+            );
+        }
     }
 }

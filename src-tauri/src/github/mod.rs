@@ -2982,7 +2982,7 @@ fn classify_check_bucket(status: &str, conclusion: &str) -> String {
         "pending".into()
     } else if matches!(effective, "SKIPPED" | "NEUTRAL") {
         "skipping".into()
-    } else if matches!(effective, "SUCCESS" | "COMPLETED") {
+    } else if check_state_is_passing(effective) {
         "pass".into()
     } else {
         "unknown".into()
@@ -3007,21 +3007,13 @@ pub(crate) fn parse_check_runs(value: &Option<Value>) -> Vec<PullRequestCheckRun
             .and_then(Value::as_str)
             .map(sanitize_gh_title)
             .unwrap_or_default();
-        let raw_status = entry
-            .get("status")
-            .and_then(Value::as_str)
+        let raw_status = check_str(entry, "status")
             .unwrap_or("")
             .to_ascii_uppercase();
-        let raw_conclusion = entry
-            .get("conclusion")
-            .and_then(Value::as_str)
+        let raw_conclusion = check_str(entry, "conclusion")
             .unwrap_or("")
             .to_ascii_uppercase();
-        let raw_state = entry
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_uppercase();
+        let raw_state = check_str(entry, "state").unwrap_or("").to_ascii_uppercase();
 
         // StatusContext entries only carry `state` (`SUCCESS`, `FAILURE`, `PENDING`, `ERROR`).
         let (status, conclusion) = if raw_status.is_empty() && raw_conclusion.is_empty() {
@@ -4982,6 +4974,49 @@ mod tests {
             {"status": "COMPLETED", "conclusion": "SUCCESS"}
         ]));
         assert_eq!(summarize_checks(&skipped_neutral), "success");
+    }
+
+    /// The list of checks and the summary above it read the same states the same way.
+    #[test]
+    fn a_completed_check_with_no_conclusion_is_not_a_pass() {
+        let bucket = |check: serde_json::Value| {
+            parse_check_runs(&Some(serde_json::json!([check])))[0]
+                .bucket
+                .clone()
+        };
+        for conclusion in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!(" "),
+        ] {
+            let check = serde_json::json!({"status": "COMPLETED", "conclusion": conclusion});
+            assert_eq!(bucket(check), "unknown", "{conclusion}");
+        }
+        for (check, expected) in [
+            (
+                serde_json::json!({"status": "COMPLETED", "conclusion": "SUCCESS"}),
+                "pass",
+            ),
+            (serde_json::json!({"state": "SUCCESS"}), "pass"),
+            (
+                serde_json::json!({"status": "COMPLETED", "conclusion": "NEUTRAL"}),
+                "skipping",
+            ),
+            (
+                serde_json::json!({"status": "COMPLETED", "conclusion": "STALE"}),
+                "fail",
+            ),
+            (
+                serde_json::json!({"status": "IN_PROGRESS", "conclusion": ""}),
+                "pending",
+            ),
+            (
+                serde_json::json!({"status": "COMPLETED", "conclusion": "NEW"}),
+                "unknown",
+            ),
+        ] {
+            assert_eq!(bucket(check.clone()), expected, "{check}");
+        }
     }
 
     #[test]
