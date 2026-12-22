@@ -937,7 +937,9 @@ fn refuse_peer_takeover(
         if !matched || !bound || !matches!(peer.liveness.as_str(), "live" | "unknown") {
             continue;
         }
-        if caller_is_peer_process(caller, peer)
+        // The app's own process, as in `refuse_spoofed_sender`.
+        if held.pid == Some(std::process::id())
+            || caller_is_peer_process(caller, peer)
             || (proven_sid.is_some() && held.provider_session_id == proven_sid)
         {
             continue;
@@ -4246,13 +4248,22 @@ mod unit_tests {
             super::super::handle_tool_call("waylode_kickoff_agent", &args)
                 .expect("owning caller may kick off agent")
         };
-        // With no scope, in the checkout where this caller's own lane still claims files, the
-        // launch preflight (`evaluate_launch_preflight`, layer 1) holds the launch.
+        // With no scope, in the checkout where step 2 left the target claiming a file, the
+        // launch preflight (`evaluate_launch_preflight`, layer 1) holds the launch: the
+        // transfer recorded that claim under the target's run, which its own exclusion of
+        // the target does not name.
         let held = kickoff(None);
         assert_eq!(held["ok"], false, "{held}");
         assert_eq!(held["refused"], true, "{held}");
         assert_eq!(held["code"], "preflight_conflict", "{held}");
-        assert_eq!(held["preflight"]["claim_hits"][0]["holder"], "claude:owner", "{held}");
+        let hits = &held["preflight"]["claim_hits"];
+        assert_eq!(hits.as_array().map(Vec::len), Some(1), "{held}");
+        assert_eq!(hits[0]["holder"], "run:claude:other", "{held}");
+        assert_eq!(
+            hits[0]["overlapping_files"],
+            json!(["src/owned.rs"]),
+            "{held}"
+        );
         assert_eq!(held["task_updated"], false, "{held}");
         // With files nobody holds, it goes through.
         let res = kickoff(Some(json!(["src/kickoff.rs"])));
@@ -4356,7 +4367,12 @@ mod unit_tests {
         let mut peers = vec![
             holder("claude:one", READER_SID, 101),
             holder("claude:two", SECOND_SID, 102),
-            live_peer("claude:three", Some("99999999-9999-4999-8999-999999999903"), Some(103), "live"),
+            live_peer(
+                "claude:three",
+                Some("99999999-9999-4999-8999-999999999903"),
+                Some(103),
+                "live",
+            ),
         ];
         for pid in [101, 102] {
             refuse_spoofed_sender(&as_process(pid), &peers, "reviewer")
@@ -4369,10 +4385,18 @@ mod unit_tests {
         }
         // Sharing a role does not open the other holder's own names.
         for name in ["claude:two", SECOND_SID] {
-            assert!(refuse_spoofed_sender(&as_process(101), &peers, name).is_err(), "{name}");
+            assert!(
+                refuse_spoofed_sender(&as_process(101), &peers, name).is_err(),
+                "{name}"
+            );
         }
         // A peer called what the role is called keeps its name.
-        peers.push(live_peer("reviewer", Some("99999999-9999-4999-8999-999999999904"), Some(105), "live"));
+        peers.push(live_peer(
+            "reviewer",
+            Some("99999999-9999-4999-8999-999999999904"),
+            Some(105),
+            "live",
+        ));
         assert!(refuse_spoofed_sender(&as_process(101), &peers, "reviewer").is_err());
     }
 
