@@ -937,8 +937,9 @@ fn refuse_peer_takeover(
         if !matched || !bound || !matches!(peer.liveness.as_str(), "live" | "unknown") {
             continue;
         }
-        // The app's own process, as in `refuse_spoofed_sender`.
-        if held.pid == Some(std::process::id())
+        // The app's own process, as in `refuse_spoofed_sender`: only for a caller not
+        // proven to be some other session.
+        if (proven_sid.is_none() && held.pid == Some(std::process::id()))
             || caller_is_peer_process(caller, peer)
             || (proven_sid.is_some() && held.provider_session_id == proven_sid)
         {
@@ -4451,6 +4452,32 @@ mod unit_tests {
             let err = require_caller_is(&repo_str, "claude:victim")
                 .expect_err("the intruder is still not the victim");
             assert!(err.contains("sender_spoof_refused"), "{err}");
+        }
+
+        // A peer the app itself runs is no exception for a caller known to be another.
+        let hosted_sid = "55555555-5555-4555-8555-555555555504";
+        let known_sid = "55555555-5555-4555-8555-555555555505";
+        let app = std::process::id();
+        register_test_peer(
+            &repo_str,
+            "claude:hosted",
+            Some(hosted_sid),
+            app,
+            stamp(app),
+        );
+        let known = StandInProcess::spawn();
+        register_test_peer(
+            &repo_str,
+            "claude:known",
+            Some(known_sid),
+            known.pid(),
+            stamp(known.pid()),
+        );
+        {
+            let _ancestor = TestAncestor::bind(known.pid());
+            let err = register(json!({ "peer_id": "claude:hosted", "pid": known.pid() }))
+                .expect_err("another proven session must not take the app's peer");
+            assert!(err.contains("peer_takeover_refused"), "{err}");
         }
 
         // The same bindings again change nobody's identity.
