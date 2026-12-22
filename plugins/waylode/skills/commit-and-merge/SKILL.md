@@ -11,7 +11,7 @@ metadata:
 
 # Commit and merge
 
-Commit what is finished, verify it, and merge it into the default branch. Locked-in branches are kept exactly as they are.
+Commit what is finished, verify it, and merge it into the default branch. Locked-in branches stay as they are.
 
 **What this skill never does:**
 - push;
