@@ -67,10 +67,99 @@ export interface ReplayBundleExport {
   bundle_json: string;
 }
 
+/** Mirrors Rust engine::best_of_n::MaviCandidateLauncher::resolve_backend. */
+export const BEST_OF_N_PROVIDERS = ["claude", "codex"] as const;
+
+export type BestOfNProvider = (typeof BEST_OF_N_PROVIDERS)[number];
+
+/** Returns true when `value` matches a backend supported by `MaviCandidateLauncher`. */
+export function isBestOfNProvider(value: string): value is BestOfNProvider {
+  return (BEST_OF_N_PROVIDERS as readonly string[]).includes(value);
+}
+
 export interface BestOfNCandidateSpec {
   label: string;
-  provider: string;
+  provider: BestOfNProvider;
   model: string | null;
+}
+
+export interface CandidatePromotionState {
+  /** True only when the candidate completed and passed CI verification. */
+  canPromote: boolean;
+  /**
+   * True when the candidate completed without passing CI, allowing an explicit
+   * user-confirmed override (`requireCiPass: false`). Never true for in-flight,
+   * failed, promoted, or retired candidates.
+   */
+  canOverrideCi: boolean;
+  /** Short tooltip explaining why standard promotion is disabled, or null when ready. */
+  reason: string | null;
+}
+
+/**
+ * Mirrors the backend promotion gate in `promote_winner` so the UI disables
+ * ineligible candidates up front instead of letting users click through to a
+ * rejected or accidental merge.
+ */
+export function getCandidatePromotionState(candidate: {
+  status: CandidateStatus;
+  ci_passed: boolean | null;
+}): CandidatePromotionState {
+  if (candidate.status === "completed") {
+    if (candidate.ci_passed === true) {
+      return { canPromote: true, canOverrideCi: false, reason: null };
+    }
+    if (candidate.ci_passed === false) {
+      return {
+        canPromote: false,
+        canOverrideCi: true,
+        reason: "CI failed — fix and re-verify, or use Override CI",
+      };
+    }
+    return {
+      canPromote: false,
+      canOverrideCi: true,
+      reason: "Run Verify CI and pass checks before promoting",
+    };
+  }
+  switch (candidate.status) {
+    case "provisioned":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Candidate has not started running yet",
+      };
+    case "running":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Wait for candidate run to finish before promoting",
+      };
+    case "verifying":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "CI verification is currently in progress",
+      };
+    case "failed":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Candidate run failed and cannot be promoted",
+      };
+    case "promoted":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Candidate has already been promoted",
+      };
+    case "retired":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Candidate worktree has been retired",
+      };
+  }
 }
 
 export interface BestOfNCandidateResult {
@@ -278,11 +367,13 @@ export function promoteBestOfNWinner(
   repoPath: string,
   raceId: string,
   candidateId: string,
+  requireCiPass?: boolean,
 ): Promise<BestOfNPromoteResponse> {
   return invoke<BestOfNPromoteResponse>("cmd_best_of_n_promote", {
     repoPath,
     raceId,
     candidateId,
+    ...(requireCiPass !== undefined ? { requireCiPass } : {}),
   });
 }
 
@@ -425,16 +516,24 @@ export function formatDurationMs(ms: number): string {
 
 /**
  * Normalizes candidate specifications before invoking `startBestOfNRace`,
- * trimming labels/providers and converting blank model strings to `null`.
+ * trimming labels, trimming/lowercasing and validating providers against
+ * `BEST_OF_N_PROVIDERS` (matching `MaviCandidateLauncher::resolve_backend`),
+ * and converting blank model strings to `null`.
  */
 export function normalizeCandidateSpecs(
-  specs: readonly BestOfNCandidateSpec[],
+  specs: readonly { label: string; provider: string; model: string | null }[],
 ): BestOfNCandidateSpec[] {
   return specs.map((spec) => {
     const trimmedModel = spec.model?.trim() ?? "";
+    const normalizedProvider = spec.provider.trim().toLowerCase();
+    if (!isBestOfNProvider(normalizedProvider)) {
+      throw new Error(
+        `Unsupported Best-of-N provider "${spec.provider.trim() || "(empty)"}". Supported providers: ${BEST_OF_N_PROVIDERS.join(", ")}.`,
+      );
+    }
     return {
       label: spec.label.trim(),
-      provider: spec.provider.trim(),
+      provider: normalizedProvider,
       model: trimmedModel.length > 0 ? trimmedModel : null,
     };
   });
