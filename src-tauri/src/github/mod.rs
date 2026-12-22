@@ -5549,7 +5549,7 @@ mod tests {
         .into_iter()
         .map(String::from)
         .collect();
-        assert_eq!(validate_pr_action_argv(&valid_argv, true).unwrap(), true);
+        assert!(validate_pr_action_argv(&valid_argv, true).unwrap());
         // run_pr_action accepts the valid argv and proceeds to repo validation.
         let err = run_pr_action("/nonexistent", &valid_argv, Some(b"{}")).unwrap_err();
         assert!(
