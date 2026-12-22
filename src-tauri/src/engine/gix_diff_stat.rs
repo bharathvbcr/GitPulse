@@ -226,6 +226,9 @@ pub(crate) fn measure_diff_stat_inprocess(dir: &Path) -> Result<GixShortstat, Co
     if index.is_sparse() || index.link().is_some() {
         return Ok(GixShortstat::Fallback("split_or_sparse_index"));
     }
+    if super::gix_status::tracks_database(&index) {
+        return Ok(GixShortstat::Fallback("database_file"));
+    }
 
     let Ok(platform) = repo.status(gix::progress::Discard) else {
         return Ok(GixShortstat::Fallback("status_platform"));

@@ -26,6 +26,90 @@ pub(crate) fn strip_suffix_ascii_ci<'a>(text: &'a str, suffix: &str) -> Option<&
     text.get(..cut)
 }
 
+/// Why a file named like a database is not opened.
+pub(crate) const DATABASE_NOT_OPENED: &str =
+    "database file: not opened, because that could drop the locks of a program using it";
+
+/// Whether `name`, a path or a file name, is that of an SQLite database or of
+/// one of its `-wal`, `-shm` and `-journal` files.
+///
+/// On Unix, closing any descriptor on a file drops every `fcntl` lock this
+/// process holds on it, the locks of a live SQLite connection included; another
+/// process may then write over a transaction in progress. So a repository file
+/// is judged by its name BEFORE it is opened: looking at its header would
+/// already be the open and close this prevents.
+pub(crate) fn names_database(name: &[u8]) -> bool {
+    fn strip<'a>(name: &'a [u8], suffix: &str) -> Option<&'a [u8]> {
+        let cut = name.len().checked_sub(suffix.len())?;
+        name[cut..]
+            .eq_ignore_ascii_case(suffix.as_bytes())
+            .then_some(&name[..cut])
+    }
+    let stem = ["-wal", "-shm", "-journal"]
+        .iter()
+        .find_map(|suffix| strip(name, suffix))
+        .unwrap_or(name);
+    [".sqlite", ".sqlite3", ".db"]
+        .iter()
+        .any(|extension| strip(stem, extension).is_some())
+}
+
+/// [`names_database`] for a path.
+pub(crate) fn is_database_path(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| names_database(name.as_encoded_bytes()))
+}
+
+/// Refuses a path [`is_database_path`] names. Called by whatever opens a file
+/// of a repository for its content.
+pub(crate) fn refuse_database(path: &Path) -> io::Result<()> {
+    if is_database_path(path) {
+        return Err(io::Error::other(DATABASE_NOT_OPENED));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod database_name_tests {
+    use super::{is_database_path, names_database};
+    use std::path::Path;
+
+    #[test]
+    fn a_database_and_its_side_files_are_known_by_name() {
+        for name in [
+            "state.sqlite",
+            "state.sqlite-wal",
+            "ledger.sqlite-shm",
+            "a/b/devmap.SQLite",
+            "x.sqlite3",
+            "x.db",
+            "x.db-journal",
+            "X.DB-WAL",
+            ".sqlite",
+        ] {
+            assert!(names_database(name.as_bytes()), "{name}");
+        }
+        for name in [
+            "",
+            "db",
+            "sqlite",
+            "sqlite.rs",
+            "schema.sql",
+            "db.ts",
+            "notes-wal",
+            "daily-journal",
+            "state.sqlite.md",
+            "state.sqlite-backup",
+            "na\u{ef}ve",
+        ] {
+            assert!(!names_database(name.as_bytes()), "{name}");
+        }
+        // The file's own name counts, not a directory's.
+        assert!(!is_database_path(Path::new("fixtures.db/readme.md")));
+        assert!(is_database_path(Path::new("/r/.devcouncil/state.sqlite")));
+    }
+}
+
 #[cfg(test)]
 mod suffix_tests {
     use super::strip_suffix_ascii_ci;
@@ -1109,8 +1193,10 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> Result<(std::fs::File, u64),
 /// path would redirect the read outside the tree. Here the parent chain is
 /// pinned with a no-follow descriptor walk ([`pin_parent`]) and the leaf is
 /// opened with `openat(O_NOFOLLOW)` relative to it. The handle can still be any
-/// kind of file; the caller rechecks it with `fstat`.
+/// kind of file; the caller rechecks it with `fstat`. A database is refused by
+/// name ([`refuse_database`]).
 pub(crate) fn open_nofollow_pinned(path: &Path) -> io::Result<std::fs::File> {
+    refuse_database(path)?;
     #[cfg(unix)]
     {
         use std::ffi::CString;

@@ -195,6 +195,10 @@ pub struct Omissions {
     pub unreadable_or_special: usize,
     /// Files larger than [`MAX_SCAN_FILE_BYTES`]: never scanned, so never taken.
     pub too_large: usize,
+    /// Database files, which are not opened ([`crate::fs_entry::names_database`]):
+    /// never scanned, so never taken.
+    #[serde(default)]
+    pub database_files: usize,
     /// Nested repositories (listed by Git as a directory).
     pub nested_repos: usize,
     /// GitPulse's own `.devcouncil/` state.
@@ -222,13 +226,14 @@ impl Omissions {
 
     fn trailer(&self) -> String {
         format!(
-            "found={} admitted={} env={} flagged={} unreadable={} toolarge={} nested={} state={} wholesale={} cap_files={} cap_bytes={} found_bytes={}",
+            "found={} admitted={} env={} flagged={} unreadable={} toolarge={} database={} nested={} state={} wholesale={} cap_files={} cap_bytes={} found_bytes={}",
             self.untracked_found,
             self.untracked_admitted,
             self.env_files,
             self.secret_flagged,
             self.unreadable_or_special,
             self.too_large,
+            self.database_files,
             self.nested_repos,
             self.tool_state,
             self.wholesale.as_deref().unwrap_or("-"),
@@ -252,6 +257,7 @@ impl Omissions {
                 "flagged" => out.secret_flagged = number() as usize,
                 "unreadable" => out.unreadable_or_special = number() as usize,
                 "toolarge" => out.too_large = number() as usize,
+                "database" => out.database_files = number() as usize,
                 "nested" => out.nested_repos = number() as usize,
                 "state" => out.tool_state = number() as usize,
                 "wholesale" if val != "-" && !val.is_empty() => {
@@ -801,6 +807,10 @@ fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked 
         let name = entry.rsplit(|b| *b == b'/').next().unwrap_or(entry);
         if is_env_name(name) {
             om.env_files += 1;
+            continue;
+        }
+        if crate::fs_entry::names_database(name) {
+            om.database_files += 1;
             continue;
         }
         let Some(relative) = path_from_bytes(entry) else {
@@ -1763,6 +1773,7 @@ pub(crate) fn serve_turn_checkpoint_with(
             "secret_flagged": result.omissions.secret_flagged,
             "unreadable_or_special": result.omissions.unreadable_or_special,
             "too_large": result.omissions.too_large,
+            "database_files": result.omissions.database_files,
             "nested_repos": result.omissions.nested_repos,
             "tool_state": result.omissions.tool_state,
             "wholesale": result.omissions.wholesale,

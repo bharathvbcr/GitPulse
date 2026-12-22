@@ -6717,6 +6717,7 @@ const UNTRACKED_SOCKET: &str = "untracked file not line-counted: socket";
 const UNTRACKED_DEVICE: &str = "untracked file not line-counted: device node";
 const UNTRACKED_DIRECTORY: &str = "untracked file not line-counted: directory";
 const UNTRACKED_NOT_REGULAR: &str = "untracked file not line-counted: not a regular file";
+const UNTRACKED_DATABASE: &str = "untracked file not line-counted: database file, not opened";
 
 enum UntrackedLines {
     Counted(usize),
@@ -6885,6 +6886,10 @@ impl UntrackedScan {
             return UntrackedLines::NotCounted(UNTRACKED_NOT_REGULAR);
         }
 
+        if crate::fs_entry::is_database_path(full_path) {
+            return UntrackedLines::NotCounted(UNTRACKED_DATABASE);
+        }
+
         // Legitimate empty regular file: exactly 0 lines, no warning.
         if meta.len() == 0 {
             return UntrackedLines::Counted(0);
@@ -7013,8 +7018,10 @@ fn check_working_tree_size(path: &Path, max_bytes: u64) -> Result<(), CommandErr
 /// The one way a working-tree file is opened for reading: on Unix a final
 /// symlink is refused (`O_NOFOLLOW`) and a FIFO swapped in after the caller's
 /// `lstat` opens without waiting for a writer (`O_NONBLOCK`). The handle can
-/// still be anything, so the caller rechecks it with `fstat` before reading.
+/// still be anything, so the caller rechecks it with `fstat` before reading. A
+/// database is refused by name ([`crate::fs_entry::refuse_database`]).
 fn open_working_tree_file(path: &Path) -> std::io::Result<std::fs::File> {
+    crate::fs_entry::refuse_database(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -8548,6 +8555,9 @@ fn scan_one(
 /// A file past the cap is read only as far as [`LanguageDetector::looks_binary`]
 /// looks: a binary one is skipped exactly as a whole read would skip it.
 fn tally_file(path: &Path, len: u64, rel_path: &str, path_info: LanguageInfo) -> Option<FileTally> {
+    if crate::fs_entry::is_database_path(path) {
+        return Some(FileTally::Skipped);
+    }
     let oversized = len > LANG_MAX_FILE_BYTES;
     let limit = if oversized {
         LanguageDetector::BINARY_PROBE_BYTES as u64

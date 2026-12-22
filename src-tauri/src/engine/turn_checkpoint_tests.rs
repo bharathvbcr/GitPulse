@@ -980,6 +980,31 @@ fn a_fifo_a_symlink_an_unreadable_and_a_huge_file_among_the_untracked_do_not_sta
 }
 
 #[test]
+fn an_untracked_database_is_left_out_and_counted() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join("keep.txt"), "k\n").unwrap();
+    for name in ["app.db", "app.db-wal", "cache.sqlite"] {
+        std::fs::write(root.join(name), "not opened\n").unwrap();
+    }
+    let rig = rig(1_000_000);
+    let result = take(&dir, &rig.cfg);
+    assert_eq!(result.outcome, CaptureOutcome::Captured, "{result:?}");
+    assert_eq!(result.omissions.database_files, 3, "{:?}", result.omissions);
+    assert_eq!(
+        Omissions::from_trailer(&result.omissions.trailer()).database_files,
+        3
+    );
+    let names = tree_names(root, &result.commit.unwrap());
+    assert!(names.contains(&"keep.txt".to_string()), "{names:?}");
+    assert!(!names.iter().any(|name| name.contains("db")), "{names:?}");
+    assert!(
+        !names.iter().any(|name| name.contains("sqlite")),
+        "{names:?}"
+    );
+}
+
+#[test]
 fn an_untracked_file_that_vanishes_between_the_scan_and_the_staging_does_not_fail_the_capture() {
     let dir = init();
     let root = dir.path().to_path_buf();

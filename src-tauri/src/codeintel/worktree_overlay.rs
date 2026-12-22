@@ -1121,7 +1121,7 @@ pub(super) fn read_bounded_file(path: &Path, cap: u64) -> Result<Option<Vec<u8>>
             )))
         }
     };
-    if !meta.file_type().is_file() || meta.len() > cap {
+    if !meta.file_type().is_file() || meta.len() > cap || crate::fs_entry::is_database_path(path) {
         return Ok(None);
     }
     let mut file = fs::File::open(path)
@@ -2224,6 +2224,17 @@ mod tests {
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn a_database_is_not_read_for_the_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, read) in [("a.rs", true), ("state.sqlite", false), ("a.db-wal", false)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "x").unwrap();
+            let bytes = read_bounded_file(&path, 10).unwrap();
+            assert_eq!(bytes.is_some(), read, "{name}");
+        }
     }
 
     #[test]

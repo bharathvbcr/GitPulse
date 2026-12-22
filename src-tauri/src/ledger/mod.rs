@@ -8037,6 +8037,97 @@ mod tests {
         }
     }
 
+    /// Everything in Waylode that reads a repository's files for their content,
+    /// asked about a repository whose live ledger git does not ignore: first
+    /// untracked, then tracked and changed.
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_repositorys_files_keeps_a_live_connections_locks() {
+        use crate::engine::{gix_diff_stat, gix_status, GitReader};
+        use crate::leak_scan::worktree::{scan_worktree, WorktreeLimits};
+        use crate::test_support::{git_in, git_repo};
+        const FILE: &str = ".devcouncil/ledger.sqlite";
+
+        let dir = git_repo();
+        let root = dir.path().canonicalize().expect("canonical root");
+        let repo = root.to_string_lossy().into_owned();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git_in(&root, &["add", "a.txt"]);
+        git_in(&root, &["commit", "-q", "-m", "seed"]);
+
+        let db = ledger_path(&repo);
+        let shm = PathBuf::from(format!("{}-shm", db.display()));
+        let conn = open(&db).expect("open the ledger");
+        // The first open told git to ignore the ledger; a board has no such rule.
+        std::fs::write(root.join(".git/info/exclude"), "").unwrap();
+
+        let locks = || {
+            [
+                lock_seen_from_outside(&db, DB_SHARED_BYTE),
+                lock_seen_from_outside(&shm, SHM_DMS_BYTE),
+            ]
+        };
+        let held = [our_read_lock(), our_read_lock()];
+        assert_eq!(locks(), held, "before anything was read");
+
+        let read_everything = |state: &str| {
+            let readers: [(&str, &dyn Fn()); 8] = [
+                ("status", &|| {
+                    let rows = GitReader::get_status(&repo).expect("status");
+                    assert!(rows.iter().any(|row| row.path == FILE), "{rows:?}");
+                }),
+                ("gix status", &|| {
+                    gix_status::porcelain_v1_z(&root, None).expect("gix status");
+                }),
+                ("gix diff stat", &|| {
+                    gix_diff_stat::measure_diff_stat_inprocess(&root).expect("gix diff stat");
+                }),
+                ("file view", &|| {
+                    let refused = GitReader::get_file_blob(&repo, FILE, None)
+                        .err()
+                        .expect("a database is not shown");
+                    assert!(format!("{refused:?}").contains("database file"));
+                }),
+                ("diff", &|| {
+                    let _ = GitReader::get_file_diff(&repo, FILE, false, false);
+                }),
+                ("blame", &|| {
+                    let _ = GitReader::get_file_blame(&repo, FILE, None);
+                }),
+                ("language count", &|| {
+                    GitReader::get_repo_language_stats_bounded(&repo, None).expect("languages");
+                }),
+                ("secret scan", &|| {
+                    let scan = scan_worktree(&root, WorktreeLimits::DEFAULT).expect("scan");
+                    assert!(scan.tally.skipped.iter().any(|skip| skip.path == FILE
+                        && skip.reason == crate::leak_scan::SkipReason::Database));
+                }),
+            ];
+            for (reader, read) in readers {
+                read();
+                assert_eq!(locks(), held, "{reader} of the {state} ledger");
+            }
+        };
+        read_everything("untracked");
+
+        git_in(&root, &["add", "-f", FILE]);
+        git_in(&root, &["commit", "-q", "-m", "track the ledger"]);
+        conn.execute_batch("CREATE TABLE changed(x); PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("change the ledger");
+        read_everything("tracked and changed");
+
+        // The control: what every reader above must not do does lose the locks.
+        drop(std::fs::File::open(&db).unwrap());
+        drop(std::fs::File::open(&shm).unwrap());
+        for seen in locks() {
+            assert!(
+                seen.starts_with(&format!("PROBE type={} ", libc::F_UNLCK)),
+                "an open and close was expected to drop the lock: {seen}"
+            );
+        }
+        drop(conn);
+    }
+
     #[cfg(unix)]
     fn our_read_lock() -> String {
         format!("PROBE type={} pid={}", libc::F_RDLCK, std::process::id())

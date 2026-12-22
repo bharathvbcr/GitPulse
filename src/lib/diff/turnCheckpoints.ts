@@ -27,6 +27,7 @@ export interface Omissions {
   secret_flagged: number;
   unreadable_or_special: number;
   too_large: number;
+  database_files: number;
   nested_repos: number;
   tool_state: number;
   wholesale: string | null;
@@ -147,6 +148,7 @@ export function totalOmittedFiles(omissions: Omissions): number {
     omissions.secret_flagged +
     omissions.unreadable_or_special +
     omissions.too_large +
+    omissions.database_files +
     omissions.nested_repos +
     omissions.tool_state
   );
@@ -180,6 +182,11 @@ export function formatOmissionSummary(omissions: Omissions): string[] {
   }
   if (omissions.too_large > 0) {
     notes.push(`${omissions.too_large} oversized file${omissions.too_large === 1 ? "" : "s"} skipped`);
+  }
+  if (omissions.database_files > 0) {
+    notes.push(
+      `${omissions.database_files} database file${omissions.database_files === 1 ? "" : "s"} not included`,
+    );
   }
   if (omissions.nested_repos > 0) {
     notes.push(

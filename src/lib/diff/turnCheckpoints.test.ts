@@ -36,6 +36,7 @@ function baseOmissions(overrides: Partial<Omissions> = {}): Omissions {
     secret_flagged: 0,
     unreadable_or_special: 0,
     too_large: 0,
+    database_files: 0,
     nested_repos: 0,
     tool_state: 0,
     wholesale: null,
@@ -154,12 +155,14 @@ describe("turnCheckpoints helpers", () => {
       untracked_found: 4,
       untracked_admitted: 1,
       unreadable_or_special: 2,
+      database_files: 1,
       nested_repos: 1,
     });
-    expect(totalOmittedFiles(perFileOmissions)).toBe(6);
+    expect(totalOmittedFiles(perFileOmissions)).toBe(7);
     expect(formatOmissionSummary(perFileOmissions)).toEqual([
       "3 untracked files skipped by cap",
       "2 unreadable or special files skipped",
+      "1 database file not included",
       "1 nested repository skipped",
     ]);
   });

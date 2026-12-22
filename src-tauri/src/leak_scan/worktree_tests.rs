@@ -53,6 +53,20 @@ fn a_planted_credential_is_found_in_a_tracked_and_an_untracked_file() {
 }
 
 #[test]
+fn a_database_is_reported_as_not_scanned() {
+    let dir = repo();
+    write(dir.path(), "state.sqlite", &format!("{}\n", github_pat()));
+    let scan = scan_worktree(dir.path(), limits()).expect("scan runs");
+    assert_eq!(scan.tally.hits_total, 0);
+    let [skip] = scan.tally.skipped.as_slice() else {
+        panic!("one skip expected: {:?}", scan.tally.skipped);
+    };
+    assert_eq!(skip.path, "state.sqlite");
+    assert_eq!(skip.reason, SkipReason::Database);
+    assert!(!scan.tally.is_clean(), "a hole in the scan is not clean");
+}
+
+#[test]
 fn a_gitignored_file_is_not_read() {
     let dir = repo();
     write(dir.path(), ".gitignore", "secret.env\n");
