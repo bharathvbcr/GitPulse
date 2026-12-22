@@ -7,7 +7,7 @@
     <div id="host" style="position:absolute;left:0;top:0;width:1100px;height:720px"></div>
     <script type="module">
       import { createChecks, CheckFailed } from "./checks.ts";
-      import { armsFor, run } from "./scrollBench.ts";
+      import { armsFor, run, runTypingRound } from "./scrollBench.ts";
 
       const params = new URL(location.href).searchParams;
       const list = (name, fallback) => (params.get(name) ?? fallback).split(",").filter(Boolean);
@@ -40,7 +40,15 @@
         };
         try {
           if (arms.some((arm) => arm.renderer === "webgl")) check("this browser can create a WebGL2 context", () => !!document.createElement("canvas").getContext("webgl2"));
-          rows = await run(document.querySelector("#host"), arms, rounds, Number(params.get("lines") ?? 2), Number(params.get("from") ?? 0));
+          const host = document.querySelector("#host"), lines = Number(params.get("lines") ?? 2), from = Number(params.get("from") ?? 0);
+          // `typing=1` times typed letters too, and a control with no terminal, before each round.
+          if (params.get("typing") !== "1") rows = await run(host, arms, rounds, lines, from);
+          else for (let round = 0; round < rounds; round += 1) {
+            rows.push(...await runTypingRound(host, list("renderers", "webgl,dom"), from + round, lines));
+            rows.push(...await run(host, arms, 1, lines, from + round));
+          }
+          const typed = rows.filter((row) => row.kind === "typing");
+          if (typed.length) check("every typed letter was drawn, by the engine it was typed into", () => typed.every((row) => row.delayMs.length > 0 && row.state === row.renderer));
           const trials = rows.filter((row) => row.kind === "trial");
           check("every arm ran in every round", () => trials.length === arms.length * rounds);
           check("every WebGL trial drew through WebGL for the whole gesture", () => trials.filter((row) => row.renderer === "webgl").every((row) => row.state === "webgl"));

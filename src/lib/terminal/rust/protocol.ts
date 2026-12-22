@@ -95,6 +95,8 @@ export type FromWorker =
   /** The worker wants the page's next display frame. */
   | { t: "beat" }
   | { t: "pong"; id: null }
+  /** Said by the page's side of the connection: the worker is silent, or no longer. */
+  | { t: "slow"; id: number; slow: boolean }
   | { t: "opened"; id: number; cellW: number; cellH: number }
   /** `alive`: only the drawing is gone, so the screen and history can still be asked for. */
   | { t: "failed"; id: number | null; reason: string; alive: boolean }

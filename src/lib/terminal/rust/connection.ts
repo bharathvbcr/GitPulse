@@ -40,6 +40,7 @@ const listeners = new Map<number, (message: FromWorker) => void>();
 
 const watch = createAnswerWatch({
   ask: () => worker?.postMessage({ t: "ping", id: null } satisfies ToWorker),
+  slow: (slow) => { for (const [id, receive] of [...listeners]) receive({ t: "slow", id, slow }); },
   stuck: (ms) => die(`it did not answer for ${Math.round(ms / 1000)} seconds`),
   hidden: () => document.hidden,
 });
@@ -48,10 +49,15 @@ function die(reason: string) {
   if (dead !== null) return;
   dead = reason;
   watch.stop();
+  // What it already sent may still be on its way: a terminal is drawn by one engine only.
+  if (worker) worker.onmessage = worker.onerror = null;
   worker?.terminate();
   worker = null;
   for (const [id, receive] of [...listeners]) receive({ t: "failed", id, reason, alive: false });
 }
+
+/** The reader does not want to wait for a worker that is not answering. */
+export function giveUpRustEngine() { die("it was not answering, and you switched"); }
 
 function connect(): Worker | null {
   if (worker || dead !== null) return worker;

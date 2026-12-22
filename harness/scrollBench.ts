@@ -207,6 +207,10 @@ interface Subject {
   target: Element;
   cellPx(): number;
   read(): { shown: number; wanted: number; gap: number };
+  /** What typing needs: where keys land, what the program is sent, and when a picture has been drawn. */
+  textarea: HTMLTextAreaElement;
+  onData(run: (text: string) => void): unknown;
+  onRender(run: () => void): unknown;
   /** Drawn on another thread: what a frame drew is known by the end of it, not at its start. */
   elsewhere: boolean;
   state(): string;
@@ -225,6 +229,7 @@ function openXterm(host: HTMLElement, arm: Arm, scrollback: number): Subject {
       write: (data, parsed) => term.write(data, parsed),
       onScroll: (run) => term.onScroll(run),
       position: () => term.buffer.active,
+      textarea: term.textarea!, onData: (run) => term.onData(run), onRender: (run) => term.onRender(run),
       target, cellPx: shown.cellPx, read: shown.read, elsewhere: false, state: () => gpu.state(),
       close() { shown.dispose(); detachGuard(); close(); },
     };
@@ -250,6 +255,7 @@ async function openRust(host: HTMLElement, scrollback: number): Promise<Subject>
     write: (data, parsed) => term.write(data, parsed),
     onScroll: (run) => term.onScroll(run),
     position: () => term.buffer.active,
+    textarea: term.textarea, onData: (run) => term.onData(run), onRender: (run) => term.onRender(run),
     target: term.element, cellPx: () => term.dimensions.css.cell.height,
     read() { const top = term.shownTop(); return { shown: top, wanted: top, gap: 0 }; },
     elsewhere: true,
@@ -399,6 +405,75 @@ export async function runTrial(host: HTMLElement, arm: Arm, round: number, strea
     if (streamTimer !== undefined) clearInterval(streamTimer);
     term.close();
   }
+}
+
+/** The display's frames with nothing to draw: what this machine can do right now. */
+export interface Control { kind: "control"; round: number; frameMs: number[] }
+export interface Typing { kind: "typing"; renderer: Renderer; stream: boolean; round: number; delayMs: number[]; state: string }
+
+const nextFrame = () => new Promise<number>((resolve) => requestAnimationFrame(resolve));
+
+export async function runControl(round: number, frames = 90): Promise<Control> {
+  const frameMs: number[] = [];
+  let last = await nextFrame();
+  for (let i = 0; i < frames; i += 1) { const at = await nextFrame(); frameMs.push(at - last); last = at; }
+  return { kind: "control", round, frameMs };
+}
+
+/**
+ * How long a typed letter takes to come back, for a program that echoes it at once: from the
+ * keydown to the first picture drawn after the echo was read. Both ends are the page's, so the
+ * way from the keyboard and to the glass is left out, for either engine.
+ */
+export async function runTyping(host: HTMLElement, renderer: Renderer, stream: boolean, round: number, streamLines: number, keys = 30): Promise<Typing> {
+  const term = renderer === "rust" ? await openRust(host, SCROLLBACK)
+    : openXterm(host, { renderer, input: "wheel", stream, smooth: 150, sens: 1, guard: true, subrow: "css" }, SCROLLBACK);
+  let streamTimer: ReturnType<typeof setInterval> | undefined;
+  try {
+    await fill(term);
+    term.textarea.focus();
+    let echoed = false;
+    let drawn: (at: number) => void = () => {};
+    term.onRender(() => { if (echoed) drawn(performance.now()); });
+    term.onData((text) => term.write(text, () => { echoed = true; }));
+    if (stream) {
+      const next = rng(29);
+      let lines = 0;
+      streamTimer = setInterval(() => { term.write(STREAM_CHUNK(next, FILL_ROWS + lines, streamLines)); lines += streamLines; }, STREAM_INTERVAL_MS);
+    }
+    // At any point of a frame, as a person types.
+    const pause = rng(31 + round);
+    const delayMs: number[] = [];
+    for (let i = 0; i < keys; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 60 + pause() * 40));
+      const key = String.fromCharCode(97 + (i % 26));
+      const event = new KeyboardEvent("keydown", { key, code: `Key${key.toUpperCase()}`, bubbles: true, cancelable: true });
+      Object.defineProperty(event, "keyCode", { value: 65 + (i % 26) });
+      echoed = false;
+      const began = performance.now();
+      const at = new Promise<number>((resolve, reject) => {
+        const late = setTimeout(() => reject(new Error(`a typed letter was not drawn within 5 s (${renderer})`)), 5_000);
+        drawn = (when) => { clearTimeout(late); drawn = () => {}; resolve(when); };
+      });
+      term.textarea.dispatchEvent(event);
+      delayMs.push((await at) - began);
+    }
+    return { kind: "typing", renderer, stream, round, delayMs, state: term.state() };
+  } finally {
+    if (streamTimer !== undefined) clearInterval(streamTimer);
+    term.close();
+  }
+}
+
+/** Typing on every renderer with and without output, and the control, once a round, in an order that turns. */
+export async function runTypingRound(host: HTMLElement, renderers: Renderer[], round: number, streamLines: number): Promise<Array<Typing | Control>> {
+  const arms = renderers.flatMap((renderer) => [false, true].map((stream) => ({ renderer, stream })));
+  const rows: Array<Typing | Control> = [await runControl(round)];
+  for (let i = 0; i < arms.length; i += 1) {
+    const { renderer, stream } = arms[(i + round) % arms.length];
+    rows.push(await runTyping(host, renderer, stream, round, streamLines));
+  }
+  return rows;
 }
 
 /** `from` is the first round's number: a run split over pages keeps rotating the order. */

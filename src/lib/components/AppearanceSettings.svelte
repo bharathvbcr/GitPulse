@@ -773,7 +773,9 @@
       />
       <p class="text-micro text-textMuted">
         On by default. Applies to terminals you open from now on. With the screen-reader tree on, with GPU drawing
-        off, or on graphics hardware it can't use, a terminal gets the standard engine.
+        off, or on graphics hardware it can't use, a terminal gets the standard engine. So does one whose engine
+        stops: its program keeps running, but only its newest 512 KiB of output comes back, and nothing from a
+        session on another machine or one that has ended.
       </p>
       {#if enginesNow}<p class="text-micro text-textMuted" role="status" data-terminal-engines>{enginesNow}</p>{/if}
     </div>

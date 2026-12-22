@@ -14,7 +14,9 @@
  * check compares a hash of the sources with the one recorded at the build, so
  * a forgotten rebuild fails; it believes the record. `--rebuild` believes
  * nothing: the pinned toolchain gives the same bytes from any folder, because
- * no path of the machine that built it goes into the module.
+ * no path of the machine that built it goes into the module. That was seen on
+ * macOS, where CI runs it. Whether a Linux or Windows host gives the same bytes
+ * is not known, so a difference there says nothing about the module.
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";

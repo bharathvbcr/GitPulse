@@ -407,7 +407,7 @@
   import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { pinCellAdvance } from "../terminal/cellAdvance";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
-  import { rustTerminalRefusal, terminalPort } from "../terminal/rust/connection";
+  import { giveUpRustEngine, rustTerminalRefusal, terminalPort } from "../terminal/rust/connection";
   import { diagnostics } from "../diagnostics/diagnostics";
   import { countTerminal, noteEngineFallback } from "../terminal/engineStatus";
   import { RustTerminal } from "../terminal/rust/rustTerminal";
@@ -721,6 +721,8 @@
   let warning = $state<string | null>(null);
   /** Typing is queued behind a send the host has not answered; retracts itself, separate from `warning`. */
   let slowInput = $state<string | null>(null);
+  /** The Rust engine has not answered for a few seconds; it is given up by itself later (`answerWatch.ts`). */
+  let engineSilent = $state(false);
   let shellPath = $state("");
   /** Absolute directory the current process started in, as the backend reported it. */
   let startedIn = $state("");
@@ -1464,6 +1466,7 @@
       smooth: prefs.terminalSmoothWheel && !prefersReducedMotion(), mac: os === "macos",
       openLink: (event, uri) => { void activateLink(uri, event); },
     });
+    created.onSlow((slow) => { engineSilent = slow; });
     created.onFailure((reason) => { void fallBackToXterm(reason); });
     return created;
   }
@@ -1485,6 +1488,7 @@
     const from = term;
     if (!(from instanceof RustTerminal) || disposed) return;
     rustRefused = true;
+    engineSilent = false;
     if (!chosen) {
       diagnostics.warn("terminal:engine", `The Rust terminal engine stopped: ${reason}`);
       noteEngineFallback(reason);
@@ -4139,6 +4143,17 @@
       {/if}
       {#if slowInput}
         <div role="status" data-terminal-slow-input class="gp-card text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)] line-clamp-3 [overflow-wrap:anywhere]" title={slowInput}>{slowInput}</div>
+      {/if}
+      {#if engineSilent}
+        <div
+          role="group"
+          aria-label="Terminal not answering"
+          data-terminal-engine-silent
+          class="gp-card flex flex-wrap gap-2 items-center text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]"
+        >
+          <span role="status">The terminal engine isn't answering. Your program keeps running. Switching loses older output.</span>
+          <button type="button" class="gp-btn" data-size="sm" onclick={giveUpRustEngine}>Switch engine</button>
+        </div>
       {/if}
       {#if osc52Asking}
         <!-- A clipboard request floats with the other notes: as a row it would take grid height and resize the PTY. -->

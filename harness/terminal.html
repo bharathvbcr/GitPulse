@@ -435,20 +435,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       if (rustEngine) (await import("./rustRowsMirror.ts")).mirrorRustRows();
       /** The terminal workers the page started, so that one can be made to fall silent. */
       const terminalWorkers = [];
-      // `?only=loss&loss=` is how the engine is lost: `hang` (the gate's), `crash`, or a worker that is there and
-      // never says a word (`mute`) or may not compile its module (`refused`), from the first terminal on.
+      // `?only=loss&loss=` is how the engine is lost: `hang` (the gate's) or `trap` in a redraw, `crash` for an error
+      // nobody caught, or a worker that never gets going (`mute`) or may not compile its module (`refused`).
       const loss = params.get("loss") ?? "hang";
       const neverRuns = loss === "mute" || loss === "refused";
       if (rustEngine) window.Worker = class extends Worker {
         constructor(url, options) {
-          super(url, options);
-          if (options?.name !== "terminal") return;
-          terminalWorkers.push(this);
-          if (!neverRuns) return;
-          let hear = null;
-          Object.defineProperty(this, "onmessage", { get: () => hear, set: (run) => { hear = run; } });
-          this.postMessage = () => {};
-          if (loss === "refused") setTimeout(() => hear?.({ data: { t: "failed", id: null, reason: "CompileError: refused by the policy", alive: false } }), 50);
+          const terminal = options?.name === "terminal";
+          super(terminal ? `/harness/losingWorker.ts?loss=${loss}` : url, options);
+          if (terminal) terminalWorkers.push(this);
         }
       };
       interfaceStore.setTerminalRustEngine(rustEngine);
@@ -5271,10 +5266,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       async function runEngineLoss() {
         const { results, check, stopped } = createChecks();
         try {
-          const REPO = "/fixture/Loss", ids = ["loss-1", "loss-2"];
+          const REPO = "/fixture/Loss", ids = ["loss-1", "loss-2", "loss-ended"];
           ids.forEach((id) => { sessions.set(id, REPO); detachedIds.add(id); rings.set(id, `${id} before the view\r\n`); });
           localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip: {
-            activeId: "t1", order: ["t1", "t2"], leaves: Object.fromEntries(ids.map((id, i) => [`t${i + 1}`, { launcher: "shell", slotIndex: i, backendSessionId: id }])),
+            activeId: "t1", order: ids.map((_, i) => `t${i + 1}`), leaves: Object.fromEntries(ids.map((id, i) => [`t${i + 1}`, { launcher: "shell", slotIndex: i, backendSessionId: id }])),
           } }));
           const { adoptDetachedSessions } = await import("../src/lib/terminal/detachedSessions.ts");
           const { terminalEngineStatus } = await import("../src/lib/terminal/engineStatus.ts");
@@ -5303,16 +5298,27 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return tab ? document.getElementById(`terminal-tab-${tab}`) : null;
           };
           const show = async (id) => { await until(() => tabOf(id), 5000); tabOf(id).click(); return until(() => times(`${id} before the view`) > 0, 5000); };
-          const shown = [await show("loss-2"), await show("loss-1")];
+          const shown = [await show("loss-ended"), await show("loss-2"), await show("loss-1")];
           for (const id of ids) printTo(id, `${id} on rust\r\n`);
+          // The saved strip drops a tab whose session has ended, so it is found now.
+          const endedTab = tabOf("loss-ended").id;
+          // The host forgets a session whose program has ended, and what it printed.
+          sessions.delete("loss-ended");
+          await emitExit("loss-ended", { exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false });
           await until(() => times("loss-1 on rust"), 3000);
           if (!neverRuns) check("both terminals run on the Rust engine", () => shown.every(Boolean) && pane().dataset.engine === "rust" && terminalWorkers.length === 1, () => JSON.stringify({ shown, engine: pane()?.dataset.engine, workers: terminalWorkers.length, text: text() }));
           const before = { spawned: report.spawned, killed: report.killed, writes: report.writes };
           if (loss === "crash") terminalWorkers[0].dispatchEvent(new ErrorEvent("error", { message: "the module crashed" }));
-          // Deaf and mute, as a worker stuck in a loop is.
-          else terminalWorkers[0].postMessage = () => {};
-          terminalWorkers[0].onmessage = null;
-          for (const id of ids) printTo(id, `${id} into the silence\r\n`);
+          else terminalWorkers[0].postMessage("lose");
+          for (const id of ids.slice(0, 2)) printTo(id, `${id} into the silence\r\n`);
+          if (loss === "hang") {
+            const silent = () => visible("[data-terminal-engine-silent]")[0];
+            const lostAt = performance.now();
+            const warned = await until(silent, 10000);
+            const after = Math.round(performance.now() - lostAt);
+            check("a terminal that stands still says so within seconds, and offers the other engine", () => warned && pane().dataset.engine === "rust" && !!silent().querySelector("button"), () => JSON.stringify({ after }));
+            silent().querySelector("button").click();
+          }
           const went = await until(() => pane().dataset.engine === "xterm", 30000);
           await until(() => times("loss-1 into the silence"), 5000);
           check("a worker that stops answering is given up, and the terminal goes on in xterm", () => went, () => JSON.stringify(get(terminalEngineStatus)));
@@ -5323,10 +5329,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await show("loss-2");
           await until(() => times("loss-2 into the silence"), 5000);
           check("so does the terminal that was not on screen", () => pane().dataset.engine === "xterm" && ["before the view", "on rust", "into the silence"].every((part) => times(`loss-2 ${part}`) === 1), text);
+          document.getElementById(endedTab).click();
+          await until(() => /loss-ended|earlier output is gone/.test(text()), 5000);
+          check(neverRuns ? "a session that ended has its output, which no engine had taken yet" : "a session that had ended says that its output is gone, instead of being blank",
+            () => neverRuns ? times("loss-ended on rust") === 1 : times("earlier output is gone") === 1, text);
           check("the programs keep running and are typed nothing", () => report.spawned === before.spawned && report.killed === before.killed && report.writes === before.writes, () => JSON.stringify({ before, spawned: report.spawned, killed: report.killed, writes: report.writes }));
           check("no acknowledgement reaches the host after the old view let go", () => acks.some((ack) => ids.includes(ack.sessionId)) && refusedAcks.length === 0, () => JSON.stringify(refusedAcks));
           check("neither terminal reports an error", () => !/Couldn't show this terminal's output|acknowledgement failed|not painted/.test(document.body.textContent));
-          check("the reason is kept for Settings", () => ({ hang: /did not answer/, mute: /did not answer/, crash: /the module crashed/, refused: /refused by the policy/ })[loss].test(get(terminalEngineStatus).fallback ?? ""), () => JSON.stringify(get(terminalEngineStatus)));
+          check("the reason is kept for Settings", () => ({ hang: /you switched/, mute: /did not answer for 4 seconds/, trap: /RuntimeError/, crash: /the module crashed/, refused: /refused by the policy/ })[loss].test(get(terminalEngineStatus).fallback ?? ""), () => JSON.stringify(get(terminalEngineStatus)));
         } catch (error) {
           stopped(error);
         }

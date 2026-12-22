@@ -455,11 +455,22 @@ content. `data-engine` on
 `[data-terminal-session]` names the engine of one terminal.
 
 **When the engine fails.** An engine that can still answer hands over its screen
-and whole history. One that crashed cannot, nor one that stopped answering
-(`answerWatch.ts`: 15 seconds without a word, while the window is visible and the
-page itself is running). The view then detaches and attaches again, and the
-terminal host replays what it keeps, the newest 512 KiB of output. Older history
-is gone. The program is not told, and nothing is typed at it. A trap in the
+and whole history. One that crashed cannot, nor one that stopped answering. The
+page asks it once a second while it is used (`answerWatch.ts`), and counts only
+silence while the window is visible and the page itself is running:
+
+- never a word since it was started: given up after 4 seconds. Nothing is lost;
+- silent for 3 seconds after it had worked: the terminal says so and offers
+  **Switch engine**;
+- silent for 15 seconds: given up.
+
+The view then detaches and attaches again, and the terminal host replays what it
+keeps, the newest 512 KiB of output. Older history is gone. Two sessions get
+nothing back, and the terminal says that earlier output is gone: one that has
+ended, which the host has forgotten, and one on a runner
+(`attach_remote_ptyd_session`), which the local host does not hold. The remote one
+is not detached: it stays connected and what it prints next is shown. The program
+is not told, and nothing is typed at it. A trap in the
 WebAssembly module gives up every Rust terminal of the window, because the
 module's stack is not unwound by one. Windows that are open stay on xterm.js until
 they are reloaded.
@@ -476,6 +487,15 @@ compile it. That was checked in WKWebView on macOS, not yet in WebKitGTK or
 WebView2. `scripts/terminal-worker-csp-contract.test.ts` fails if the vendored
 framework starts to send the policy with scripts; if a web view refuses anyway,
 the refusal is the fallback reason.
+
+### Comparing the engines
+
+`node scripts/terminal-engines-bench.mjs` runs both in Chrome and WebKit, in turns,
+and prints the delay of a typed letter, the longest time the picture stood still in
+a scroll, and how even the movement is, with the spread and the number of rounds
+each engine won. It prints nothing on a busy machine. The keyboard, the compositor
+and the display are not in these times; `scripts/terminal-motion-bench.swift` films
+windows and has the last two.
 
 ### Looking at it by hand
 

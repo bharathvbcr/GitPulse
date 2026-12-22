@@ -12,15 +12,21 @@
  */
 
 /** Between checks. */
-export const WATCH_STEP_MS = 3000;
-/** Checks in a row without a word before the worker is given up. */
-export const WATCH_STEPS = 5;
+export const WATCH_STEP_MS = 1000;
+/** Checks in a row without a word before the reader is told, and offered the other engine. */
+export const SLOW_STEPS = 3;
+/** Before a worker that has worked is given up: what its terminals hold is lost with it. */
+export const STUCK_STEPS = 15;
+/** Before one that has never said a word is: nothing can be lost yet, and its terminals are blank. */
+export const START_STEPS = 4;
 /** A check this late says the page was not running either. */
-const LATE_MS = 1500;
+const LATE_MS = 500;
 
 export interface AnswerWatchOptions {
   /** Sends a question that the worker answers from its message queue. */
   ask(): void;
+  /** True when a started worker has been silent for a while, false once it speaks again. */
+  slow(slow: boolean): void;
   stuck(silentMs: number): void;
   hidden(): boolean;
   now?: () => number;
@@ -36,6 +42,8 @@ export function createAnswerWatch(options: AnswerWatchOptions) {
   let asked = false;
   /** Used since the last question, which the pause after its answer kept from asking another. */
   let again = false;
+  let started = false;
+  let slow = false;
   let silent = 0;
   let due = 0;
 
@@ -52,6 +60,12 @@ export function createAnswerWatch(options: AnswerWatchOptions) {
     arm();
   }
 
+  function setSlow(next: boolean) {
+    if (slow === next) return;
+    slow = next;
+    options.slow(next);
+  }
+
   function check() {
     timer = null;
     if (!asked) {
@@ -59,7 +73,8 @@ export function createAnswerWatch(options: AnswerWatchOptions) {
       return;
     }
     if (!options.hidden() && now() - due < LATE_MS) silent += 1;
-    if (silent >= WATCH_STEPS) { asked = false; options.stuck(silent * WATCH_STEP_MS); return; }
+    if (silent >= (started ? STUCK_STEPS : START_STEPS)) { asked = false; options.stuck(silent * WATCH_STEP_MS); return; }
+    if (started && silent >= SLOW_STEPS) setSlow(true);
     arm();
   }
 
@@ -70,9 +85,9 @@ export function createAnswerWatch(options: AnswerWatchOptions) {
       else question();
     },
     /** The worker said something: it is running, even if the answer is still behind other work. */
-    heard() { silent = 0; },
+    heard() { started = true; silent = 0; setSlow(false); },
     /** The answer. The next question waits for the check that is already set. */
-    answered() { asked = false; silent = 0; },
+    answered() { this.heard(); asked = false; },
     stop() {
       if (timer !== null) clearTimer(timer);
       timer = null;

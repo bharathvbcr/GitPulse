@@ -129,15 +129,19 @@ export class RustTerminal {
   private readonly osc = new Map<number, (payload: string) => boolean>();
   private readonly events = {
     data: new Emitter<string>(), binary: new Emitter<string>(), scroll: new Emitter<void>(), resize: new Emitter<{ cols: number; rows: number }>(),
-    title: new Emitter<string>(), selection: new Emitter<void>(), render: new Emitter<void>(), failure: new Emitter<string>(),
+    title: new Emitter<string>(), selection: new Emitter<void>(), render: new Emitter<void>(), slow: new Emitter<boolean>(), failure: new Emitter<string>(),
   };
 
   readonly onData = this.events.data.on;
   readonly onBinary = this.events.binary.on;
   readonly onScroll = this.events.scroll.on;
+  /** A frame that changed what the page mirrors (the cursor, the view, the size of the history) was drawn. */
+  readonly onRender = this.events.render.on;
   readonly onResize = this.events.resize.on;
   readonly onTitleChange = this.events.title.on;
   readonly onSelectionChange = this.events.selection.on;
+  /** The worker has not answered for a few seconds; false when it does again. */
+  readonly onSlow = this.events.slow.on;
   /** The worker cannot go on. `serialize` still answers if only the GPU is gone. */
   readonly onFailure = this.events.failure.on;
 
@@ -452,6 +456,7 @@ export class RustTerminal {
         this.answer(message.request, message);
         break;
       case "rows": case "serialized": this.answer(message.request, message); break;
+      case "slow": this.events.slow.emit(message.slow); break;
       case "failed":
         if (!message.alive) { this.failed = message.reason; this.settleAll(); }
         this.events.failure.emit(message.reason);

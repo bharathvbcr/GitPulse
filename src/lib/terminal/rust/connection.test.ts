@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FromWorker, ToWorker } from "./protocol";
-import { WATCH_STEP_MS, WATCH_STEPS } from "./answerWatch";
+import { START_STEPS, STUCK_STEPS, WATCH_STEP_MS } from "./answerWatch";
 
 /** What the page sees of a worker. `answers` is how this one treats a message. */
 class FakeWorker {
@@ -21,16 +21,17 @@ class FakeWorker {
 const healthy = (worker: FakeWorker, message: ToWorker) => { if (message.t === "ping") worker.say({ t: "pong", id: null }); };
 const clear = (id: number) => ({ t: "clear", id }) as ToWorker;
 /** Longer than the watch needs from any point: one pause, then a full run of silent checks. */
-const TOO_LONG = (WATCH_STEPS + 2) * WATCH_STEP_MS;
+const TOO_LONG = (STUCK_STEPS + 2) * WATCH_STEP_MS;
 
 let hidden = false;
 async function fresh() {
   vi.resetModules();
-  const { terminalPort, rustTerminalRefusal } = await import("./connection");
+  const { terminalPort, rustTerminalRefusal, giveUpRustEngine } = await import("./connection");
   const heard = new Map<number, FromWorker[]>([[1, []], [2, []]]);
   for (const [id, list] of heard) terminalPort.listen(id, (message) => list.push(message));
   const failures = () => [...heard.values()].map((list) => list.filter((message) => message.t === "failed"));
-  return { port: terminalPort, refusal: rustTerminalRefusal, failures };
+  const slow = () => [...heard.values()].map((list) => list.flatMap((message) => (message.t === "slow" ? [message.slow] : [])));
+  return { port: terminalPort, refusal: rustTerminalRefusal, giveUp: giveUpRustEngine, failures, slow };
 }
 
 beforeEach(() => {
@@ -56,8 +57,8 @@ describe("the terminals' worker", () => {
   });
 
   const ends: [string, () => void, (worker: FakeWorker | undefined) => void, RegExp][] = [
-    ["hangs in the middle of its work", () => {}, () => { FakeWorker.answers = () => {}; }, /did not answer for 15 seconds/],
-    ["never starts", () => { FakeWorker.answers = () => {}; }, () => {}, /did not answer/],
+    ["hangs in the middle of its work", () => {}, () => { FakeWorker.answers = () => {}; }, new RegExp(`did not answer for ${STUCK_STEPS} seconds`)],
+    ["never starts", () => { FakeWorker.answers = () => {}; }, () => {}, new RegExp(`did not answer for ${START_STEPS} seconds`)],
     ["crashes", () => {}, (worker) => worker?.onerror?.({ message: "out of memory" }), /out of memory/],
     ["traps in its module", () => {}, (worker) => worker?.say({ t: "failed", id: null, reason: "RuntimeError: unreachable", alive: false }), /unreachable/],
     ["may not compile its module", () => { FakeWorker.answers = (worker) => worker.say({ t: "failed", id: null, reason: "CompileError: blocked by Content Security Policy", alive: false }); }, () => {}, /Content Security Policy/],
@@ -81,6 +82,23 @@ describe("the terminals' worker", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(late).toEqual([expect.objectContaining({ t: "failed", id: 3, alive: false })]);
     expect(FakeWorker.made.length).toBeLessThanOrEqual(1);
+  });
+
+  it("tells every terminal when it falls silent and when it is back, and is given up at once if the reader says so", async () => {
+    const { port, giveUp, failures, slow } = await fresh();
+    port.post(clear(1));
+    FakeWorker.answers = () => {};
+    port.post(clear(1));
+    await vi.advanceTimersByTimeAsync(6 * WATCH_STEP_MS);
+    expect(slow()).toEqual([[true], [true]]);
+    FakeWorker.made[0].say({ t: "pong", id: null });
+    expect(slow()).toEqual([[true, false], [true, false]]);
+    giveUp();
+    giveUp();
+    expect(failures().map((list) => list.length)).toEqual([1, 1]);
+    // A worker that comes back late finds nobody: it is gone, and nothing it says is heard.
+    expect(FakeWorker.made[0].terminated).toBe(true);
+    expect(FakeWorker.made[0].onmessage).toBeNull();
   });
 
   it("is not blamed while the window is hidden", async () => {
