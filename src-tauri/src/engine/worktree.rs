@@ -10961,6 +10961,7 @@ mod tests {
             sparse_cone: Vec::new(),
             claimed_files: Vec::new(),
             claimed_symbols: Vec::new(),
+            file_symbols: std::collections::BTreeMap::new(),
             updated_at_ms: 0,
             expires_at_ms: None,
             owner_pid: None,

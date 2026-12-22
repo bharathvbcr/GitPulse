@@ -5149,6 +5149,7 @@ pub(crate) fn execute_with_shell_reads(
                     target_branch: worktree_branch.clone(),
                     candidate_files: claimed_files.unwrap_or_default(),
                     candidate_symbols: claimed_symbols.unwrap_or_default(),
+                    candidate_file_symbols: std::collections::BTreeMap::new(),
                     scope_source: crate::preflight_policy::PreflightScopeSource::default(),
                     exclude_agent_id: None,
                     exclude_session_id: caller_session_id.clone(),

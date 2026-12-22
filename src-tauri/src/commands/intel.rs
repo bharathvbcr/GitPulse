@@ -437,6 +437,7 @@ pub async fn cmd_launch_preflight(
                 target_branch: target_branch.clone(),
                 candidate_files: candidate_files.unwrap_or_default(),
                 candidate_symbols: candidate_symbols.unwrap_or_default(),
+                candidate_file_symbols: std::collections::BTreeMap::new(),
                 scope_source: crate::preflight_policy::PreflightScopeSource::default(),
                 exclude_agent_id: None,
                 exclude_session_id: None,
