@@ -7,15 +7,23 @@
 #[cfg(unix)]
 use super::protocol::LegacyPtydSummary;
 use super::protocol::{
-    clamp_timeout_ms, CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities,
-    HandshakeParams, HandshakeResult, HostPressureSummary, PingResult, PtydAvailability,
-    PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability,
-    WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
+    clamp_timeout_ms, BestOfNCandidateParams, BestOfNPromoteParams, BestOfNRaceParams,
+    BestOfNRecordRunParams, BestOfNStartParams, CodeintelImpactParams, CodeintelSearchParams,
+    DaemonCapabilities, HandshakeParams, HandshakeResult, HostPressureSummary, PingResult,
+    PtydAvailability, PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse,
+    ToolAvailability, WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
 use super::DaemonConfig;
 use crate::codeintel::{self, NameQueryOptions, WalkBounds};
+use crate::engine::best_of_n::{
+    shared_coordinator as shared_best_of_n_coordinator, validate_supported_provider,
+    BestOfNCoordinator, BestOfNPromoteResponse, BestOfNRaceView, CliCandidateLauncher, RaceConsent,
+    RaceLaunch,
+};
 use crate::engine::git_cli::validate_repo;
+use crate::engine::land_queue::harness_policy_gate;
 use crate::engine::worktree;
+use crate::harness::GateArgv;
 use crate::insights;
 use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::procguard::sandbox::probe_sandbox_support;
@@ -64,6 +72,13 @@ pub(crate) fn dispatch_request(
         "codeintel.search" => handle_codeintel_search(req.params, config),
         "codeintel.impact" => handle_codeintel_impact(req.params, config, timeout),
         "ptyd.list_sessions" => handle_ptyd_list_sessions(config, timeout),
+        "best_of_n.list" => handle_best_of_n_list(req.params, config),
+        "best_of_n.start" => handle_best_of_n_start(req.params, config),
+        "best_of_n.compare" => handle_best_of_n_compare(req.params, config),
+        "best_of_n.verify" => handle_best_of_n_verify(req.params, config),
+        "best_of_n.promote" => handle_best_of_n_promote(req.params, config),
+        "best_of_n.cancel" => handle_best_of_n_cancel(req.params, config),
+        "best_of_n.record_run" => handle_best_of_n_record_run(req.params, config),
         other => Err(RpcError::method_not_found(other)),
     };
 
@@ -272,6 +287,145 @@ fn handle_codeintel_impact(
     );
     codeintel::finish_cancellable_query(Some(&cancel_token));
     serde_json::to_value(response).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn best_of_n_coordinator(config: &DaemonConfig) -> &BestOfNCoordinator {
+    config
+        .best_of_n_coordinator
+        .as_deref()
+        .unwrap_or_else(|| shared_best_of_n_coordinator())
+}
+
+fn handle_best_of_n_list(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: RepoParams = parse_params(params, true)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let views: Vec<BestOfNRaceView> = best_of_n_coordinator(config)
+        .list_races(Some(&repo_str))
+        .into_iter()
+        .map(|r| r.to_view())
+        .collect();
+    serde_json::to_value(views).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_best_of_n_start(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: BestOfNStartParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let consent =
+        RaceConsent::from_acknowledgement(req.acknowledged).map_err(command_error_to_rpc)?;
+    for spec in &req.candidates {
+        validate_supported_provider(&spec.provider).map_err(command_error_to_rpc)?;
+    }
+
+    let default_launcher;
+    let launcher: &dyn crate::engine::best_of_n::CandidateLauncher =
+        match config.best_of_n_launcher.as_deref() {
+            Some(l) => l,
+            None => {
+                default_launcher = CliCandidateLauncher::new();
+                &default_launcher
+            }
+        };
+    let launch = RaceLaunch { launcher, consent };
+    let race = match config.best_of_n_coordinator.as_ref() {
+        Some(coord) => coord
+            .start_race_with_launcher(
+                &repo_str,
+                &req.title,
+                &req.prompt,
+                &req.candidates,
+                None,
+                launch,
+            )
+            .map_err(command_error_to_rpc)?,
+        None => shared_best_of_n_coordinator()
+            .start_race_with_launcher_static(
+                &repo_str,
+                &req.title,
+                &req.prompt,
+                &req.candidates,
+                None,
+                launch,
+            )
+            .map_err(command_error_to_rpc)?,
+    };
+    serde_json::to_value(race.to_view()).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_best_of_n_compare(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: BestOfNRaceParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let matrix = best_of_n_coordinator(config)
+        .comparison_matrix_in_repo(&repo_str, &req.race_id)
+        .map_err(command_error_to_rpc)?;
+    serde_json::to_value(matrix).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_best_of_n_verify(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: BestOfNCandidateParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let matrix = best_of_n_coordinator(config)
+        .verify_candidate_in_repo(&repo_str, &req.race_id, &req.candidate_id)
+        .map_err(command_error_to_rpc)?;
+    serde_json::to_value(matrix).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_best_of_n_promote(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: BestOfNPromoteParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let coord = best_of_n_coordinator(config);
+    let (expected_repo, _) = coord
+        .hydrate_and_verify_ownership(&repo_str, &req.race_id)
+        .map_err(command_error_to_rpc)?;
+    crate::repository_trust::require(&expected_repo).map_err(command_error_to_rpc)?;
+    let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&expected_repo, argv);
+    let report = coord
+        .promote_winner(
+            &req.race_id,
+            &req.candidate_id,
+            req.target_branch.as_deref(),
+            req.squash.unwrap_or(false),
+            req.require_ci_pass.unwrap_or(true),
+            &mut gate,
+        )
+        .map_err(command_error_to_rpc)?;
+    let updated = coord.get_race(&req.race_id).map_err(command_error_to_rpc)?;
+    let reply = BestOfNPromoteResponse {
+        race: updated.to_view(),
+        report,
+    };
+    serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_best_of_n_cancel(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: BestOfNRaceParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let updated = best_of_n_coordinator(config)
+        .cancel_race_in_repo(&repo_str, &req.race_id)
+        .map_err(command_error_to_rpc)?;
+    serde_json::to_value(updated.to_view()).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_best_of_n_record_run(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: BestOfNRecordRunParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let updated = best_of_n_coordinator(config)
+        .record_candidate_run_in_repo(
+            &repo_str,
+            &req.race_id,
+            &req.candidate_id,
+            req.duration_ms,
+            req.cost_usd,
+            req.error,
+        )
+        .map_err(command_error_to_rpc)?;
+    serde_json::to_value(updated.to_view()).map_err(|e| RpcError::internal(e.to_string()))
 }
 
 #[cfg(unix)]

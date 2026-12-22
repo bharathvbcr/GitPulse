@@ -20,6 +20,7 @@ import {
   formatPromotionOutcome,
   getBestOfNCandidateCompareDiff,
   getBestOfNCandidateCompareFiles,
+  hasUnretiredLosingLanes,
   listBestOfNRaces,
   listCampaigns,
   MAX_RACE_CANDIDATES,
@@ -28,6 +29,7 @@ import {
   promoteBestOfNWinner,
   recordBestOfNCandidateRun,
   startBestOfNRace,
+  SUPPORTED_RACE_PROVIDERS,
   syncMatrixWithRaceUpdate,
   verifyBestOfNCandidate,
   type BestOfNPromoteResponse,
@@ -340,5 +342,80 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     expect(withBoth.notice).toContain("3 commits merged into main");
     expect(withBoth.warning).toContain("Worktree locked by another process.");
     expect(withBoth.warning).toContain("Branch could not be deleted.");
+  });
+
+  it("forwards optional worktreePath to compare IPCs and detects unretired losing lanes", async () => {
+    expect(SUPPORTED_RACE_PROVIDERS).toEqual(["claude", "codex"]);
+
+    invokeMock.mockResolvedValueOnce({ files: [] });
+    await getBestOfNCandidateCompareFiles("/repo", "abc123", "race/r1/cand-1", "/repo/.wt/cand-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_get_compare_files", {
+      repoPath: "/repo",
+      from: "abc123",
+      to: "race/r1/cand-1",
+      worktreePath: "/repo/.wt/cand-1",
+    });
+
+    invokeMock.mockResolvedValueOnce({ text: "+dirty", truncated: false, truncation_reason: null });
+    await getBestOfNCandidateCompareDiff("/repo", "abc123", "race/r1/cand-1", "src/a.rs", "/repo/.wt/cand-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_get_compare_diff", {
+      repoPath: "/repo",
+      from: "abc123",
+      to: "race/r1/cand-1",
+      filePath: "src/a.rs",
+      worktreePath: "/repo/.wt/cand-1",
+    });
+
+    const baseRace: BestOfNRaceView = {
+      id: "race-1",
+      repo_path: "/repo",
+      base_oid: "abc123",
+      title: "Fix",
+      prompt: "Fix",
+      status: "promoted",
+      winner_id: "cand-1",
+      created_at: "100",
+      candidates: [
+        {
+          id: "cand-1",
+          label: "Claude",
+          provider: "claude",
+          model: null,
+          branch: "race/r1/c1",
+          worktree_path: "/repo/.wt/c1",
+          status: "promoted",
+          ci_passed: true,
+          files_changed: 1,
+          insertions: 2,
+          deletions: 0,
+          duration_ms: 100,
+          cost_usd: 0,
+          score: 90,
+        },
+        {
+          id: "cand-2",
+          label: "Codex",
+          provider: "codex",
+          model: null,
+          branch: "race/r1/c2",
+          worktree_path: "/repo/.wt/c2",
+          status: "completed",
+          ci_passed: false,
+          files_changed: 1,
+          insertions: 1,
+          deletions: 0,
+          duration_ms: 100,
+          cost_usd: 0,
+          score: 50,
+        },
+      ],
+    };
+    expect(hasUnretiredLosingLanes(baseRace)).toBe(true);
+    expect(
+      hasUnretiredLosingLanes({
+        ...baseRace,
+        candidates: [baseRace.candidates[0]!, { ...baseRace.candidates[1]!, status: "retired" }],
+      }),
+    ).toBe(false);
   });
 });

@@ -171,6 +171,8 @@ pub async fn cmd_get_range_diff(
 
 /// The direct change between two commits, `from..to` (see
 /// [`GitReader::get_compare_diff`]); with `file_path`, that one file of it.
+/// When `worktree_path` is provided, diffs `from` against a read-only ephemeral
+/// quarantined tree snapshot of that worktree (including uncommitted edits).
 #[tauri::command(async)]
 pub async fn cmd_get_compare_diff(
     repo_path: String,
@@ -179,11 +181,25 @@ pub async fn cmd_get_compare_diff(
     file_path: Option<String>,
     ignore_whitespace: Option<bool>,
     request_id: Option<String>,
+    worktree_path: Option<String>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
     let ignore_ws = ignore_whitespace.unwrap_or(false);
     off_thread(move || {
         let _cancellable = read.enter();
+        if let Some(wt) = worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return crate::engine::best_of_n::compare_worktree_diff_ephemeral(
+                &repo_path,
+                &from,
+                wt,
+                file_path.as_deref(),
+                ignore_ws,
+            );
+        }
         match file_path {
             Some(path) => GitReader::get_compare_file_diff_with_options(
                 &repo_path, &from, &to, &path, ignore_ws,
@@ -199,8 +215,21 @@ pub async fn cmd_get_compare_files(
     repo_path: String,
     from: String,
     to: String,
+    worktree_path: Option<String>,
 ) -> Result<CompareFiles, IpcError> {
-    off_thread(move || GitReader::get_compare_files(&repo_path, &from, &to)).await
+    off_thread(move || {
+        if let Some(wt) = worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return crate::engine::best_of_n::compare_worktree_files_ephemeral(
+                &repo_path, &from, wt,
+            );
+        }
+        GitReader::get_compare_files(&repo_path, &from, &to)
+    })
+    .await
 }
 
 /// Message bodies for a batch of commits, in input order: the hover card's

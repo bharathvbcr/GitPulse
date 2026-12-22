@@ -12,9 +12,11 @@ import {
   applyBestOfNRaceUpdate,
   BEST_OF_N_UPDATED_EVENT,
   formatPromotionOutcome,
+  hasUnretiredLosingLanes,
   MAX_RACE_CANDIDATES,
   MIN_RACE_CANDIDATES,
   normalizeCandidateSpecs,
+  SUPPORTED_RACE_PROVIDERS,
   syncMatrixWithRaceUpdate,
   type BestOfNCandidateSpec,
   type BestOfNRaceView,
@@ -441,5 +443,46 @@ describe("CampaignsMatrixPanel", () => {
     expect(outcome.notice).toContain("2 commits merged into main");
     expect(outcome.warning).toContain("Winner worktree could not be removed cleanly.");
     expect(outcome.warning).toContain("Branch could not be deleted.");
+  });
+
+  it("constrains race candidate provider input to a select with only claude and codex", () => {
+    expect(SUPPORTED_RACE_PROVIDERS).toEqual(["claude", "codex"]);
+    const { body } = render(CampaignsMatrixPanel, { props: { active: true, initialTab: "races" } });
+    expect(body).toMatch(/<select[^>]*data-testid="candidate-provider-input"[^>]*>/);
+    expect(body).not.toMatch(/<input[^>]*data-testid="candidate-provider-input"[^>]*>/);
+    expect(body).toContain('<option value="claude"');
+    expect(body).toContain('<option value="codex"');
+  });
+
+  it("shows Retry Cleanup on promoted races when unretired losing lanes remain", () => {
+    expect(source).toContain("hasUnretiredLosingLanes(race)");
+    expect(source).toContain('data-testid="retry-cleanup-btn"');
+    expect(source).toContain("Retry Cleanup");
+
+    const promotedWithDirtyLoser = makeRace({
+      status: "promoted",
+      winner_id: "cand-1",
+      candidates: [
+        { ...makeRace().candidates[0]!, status: "promoted" },
+        { ...makeRace().candidates[1]!, status: "completed" },
+      ],
+    });
+    expect(hasUnretiredLosingLanes(promotedWithDirtyLoser)).toBe(true);
+
+    const promotedAllRetired = makeRace({
+      status: "promoted",
+      winner_id: "cand-1",
+      candidates: [
+        { ...makeRace().candidates[0]!, status: "promoted" },
+        { ...makeRace().candidates[1]!, status: "retired" },
+      ],
+    });
+    expect(hasUnretiredLosingLanes(promotedAllRetired)).toBe(false);
+    expect(hasUnretiredLosingLanes(makeRace({ status: "running" }))).toBe(false);
+  });
+
+  it("passes candidate worktree_path into ephemeral compare helpers", () => {
+    expect(source).toContain("getBestOfNCandidateCompareFiles(repo, race.base_oid, row.branch, worktreePath)");
+    expect(source).toContain("getBestOfNCandidateCompareDiff(repo, race.base_oid, row.branch, undefined, worktreePath)");
   });
 });

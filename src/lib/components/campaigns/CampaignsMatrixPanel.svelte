@@ -33,6 +33,7 @@
     formatPromotionOutcome,
     getBestOfNCandidateCompareDiff,
     getBestOfNCandidateCompareFiles,
+    hasUnretiredLosingLanes,
     listBestOfNRaces,
     listCampaigns,
     MAX_RACE_CANDIDATES,
@@ -40,6 +41,7 @@
     normalizeCandidateSpecs,
     promoteBestOfNWinner,
     startBestOfNRace,
+    SUPPORTED_RACE_PROVIDERS,
     syncMatrixWithRaceUpdate,
     verifyBestOfNCandidate,
     type BestOfNCandidateSpec,
@@ -78,6 +80,7 @@
   let inspectedCandidateLabel = $state<string>("");
   let inspectedBranch = $state<string>("");
   let inspectedBaseOid = $state<string>("");
+  let inspectedWorktreePath = $state<string | null>(null);
   let inspectedFiles = $state<CompareFiles | null>(null);
   let inspectedSelectedFile = $state<string | null>(null);
   let inspectedDiff = $state<DiffPayload | null>(null);
@@ -449,6 +452,7 @@
     inspectedCandidateLabel = "";
     inspectedBranch = "";
     inspectedBaseOid = "";
+    inspectedWorktreePath = null;
     inspectedFiles = null;
     inspectedSelectedFile = null;
     inspectedDiff = null;
@@ -466,11 +470,14 @@
     diffGuard?.cancel();
     const guard = createAsyncGuard();
     diffGuard = guard;
+    const candidate = race.candidates.find((c) => c.id === row.candidate_id);
+    const worktreePath = candidate?.worktree_path || undefined;
     inspectedRaceId = race.id;
     inspectedCandidateId = row.candidate_id;
     inspectedCandidateLabel = row.label;
     inspectedBranch = row.branch;
     inspectedBaseOid = race.base_oid;
+    inspectedWorktreePath = worktreePath ?? null;
     inspectedSelectedFile = null;
     inspectedFiles = null;
     inspectedDiff = null;
@@ -478,8 +485,8 @@
     diffLoading = true;
     try {
       const [files, diff] = await Promise.all([
-        getBestOfNCandidateCompareFiles(repo, race.base_oid, row.branch),
-        getBestOfNCandidateCompareDiff(repo, race.base_oid, row.branch),
+        getBestOfNCandidateCompareFiles(repo, race.base_oid, row.branch, worktreePath),
+        getBestOfNCandidateCompareDiff(repo, race.base_oid, row.branch, undefined, worktreePath),
       ]);
       if (!guard.isLive() || $currentRepoPath !== repo) return;
       inspectedFiles = files;
@@ -512,6 +519,7 @@
         baseOid,
         branch,
         filePath ?? undefined,
+        inspectedWorktreePath ?? undefined,
       );
       if (!guard.isLive() || $currentRepoPath !== repo) return;
       inspectedDiff = diff;
@@ -787,7 +795,11 @@
         {#each raceCandidates as candidate, idx (`${idx}`)}
           <div class="gp-card px-2 py-1 text-micro flex items-center gap-1.5 bg-surface" data-testid="race-candidate-row">
             <input type="text" class="gp-field w-28" bind:value={raceCandidates[idx]!.label} aria-label="Candidate label" data-testid="candidate-label-input" />
-            <input type="text" class="gp-field w-20" bind:value={raceCandidates[idx]!.provider} aria-label="Candidate provider" data-testid="candidate-provider-input" />
+            <select class="gp-select" bind:value={raceCandidates[idx]!.provider} aria-label="Candidate provider" data-testid="candidate-provider-input">
+              {#each SUPPORTED_RACE_PROVIDERS as provider (provider)}
+                <option value={provider}>{provider}</option>
+              {/each}
+            </select>
             <input
               type="text"
               class="gp-field w-36"
@@ -863,6 +875,19 @@
                   >
                     <XCircle size={11} />
                     <span>{cancellingRaceId === race.id ? "Cancelling…" : "Cancel Race"}</span>
+                  </button>
+                {:else if hasUnretiredLosingLanes(race)}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="danger"
+                    data-size="sm"
+                    disabled={busy || cancellingRaceId === race.id}
+                    onclick={() => void handleCancelRace(race.id)}
+                    data-testid="retry-cleanup-btn"
+                  >
+                    <RefreshCw size={11} class={cancellingRaceId === race.id ? "animate-spin" : ""} />
+                    <span>{cancellingRaceId === race.id ? "Cleaning…" : "Retry Cleanup"}</span>
                   </button>
                 {/if}
               </div>

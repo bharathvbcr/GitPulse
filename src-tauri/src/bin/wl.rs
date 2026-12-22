@@ -24,7 +24,8 @@ SUBCOMMANDS:\n\
     open <path>                              Open a repository in the Waylode desktop app\n\
     worktree <args...>                       Delegate to the waylode-worktree engine\n\
     pr <sync|list|cluster|plan|execute>      Orchestrate PR refs, AST dedup, dry-run plans, and landing\n\
-    daemon --serve-stdio [--repo <path>]     Run Waylode as a headless workspace daemon over stdio\n\
+    best-of-n <list|start|compare|verify|promote|cancel|record-run>  Manage Best-of-N races via daemon\n\
+    daemon --serve-stdio|--listen [--repo <path>]  Run Waylode as a headless workspace daemon\n\
 \n\
 OPTIONS:\n\
     -h, --help                               Print this help message\n\

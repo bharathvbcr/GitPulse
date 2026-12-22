@@ -181,8 +181,20 @@ export function formatPromotionOutcome(
 export const MIN_RACE_CANDIDATES = 2;
 /** Mirrors Rust engine::best_of_n::MAX_RACE_CANDIDATES. */
 export const MAX_RACE_CANDIDATES = 8;
+/** Supported Best-of-N candidate providers (mirrors Rust SUPPORTED_RACE_PROVIDERS). */
+export const SUPPORTED_RACE_PROVIDERS = ["claude", "codex"] as const;
+export type SupportedRaceProvider = (typeof SUPPORTED_RACE_PROVIDERS)[number];
 /** Mirrors Rust engine::best_of_n::BEST_OF_N_UPDATED_EVENT. */
 export const BEST_OF_N_UPDATED_EVENT = "best-of-n-updated";
+
+/**
+ * Returns true when a promoted race still has losing candidate lanes that have
+ * not yet been retired (e.g. due to a transient cleanup failure or dirty lane).
+ */
+export function hasUnretiredLosingLanes(race: BestOfNRaceView): boolean {
+  if (race.status !== "promoted") return false;
+  return race.candidates.some((c) => c.id !== race.winner_id && c.status !== "retired");
+}
 
 /** Mirrors Rust engine::best_of_n::BestOfNUpdatedEvent. */
 export interface BestOfNUpdatedEvent {
@@ -340,11 +352,13 @@ export function getBestOfNCandidateCompareFiles(
   repoPath: string,
   from: string,
   to: string,
+  worktreePath?: string,
 ): Promise<CompareFiles> {
   return invoke<CompareFiles>("cmd_get_compare_files", {
     repoPath,
     from,
     to,
+    ...(worktreePath ? { worktreePath } : {}),
   });
 }
 
@@ -353,12 +367,14 @@ export function getBestOfNCandidateCompareDiff(
   from: string,
   to: string,
   filePath?: string,
+  worktreePath?: string,
 ): Promise<DiffPayload> {
   return invoke<DiffPayload>("cmd_get_compare_diff", {
     repoPath,
     from,
     to,
     ...(filePath ? { filePath } : {}),
+    ...(worktreePath ? { worktreePath } : {}),
   });
 }
 

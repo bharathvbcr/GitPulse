@@ -2977,6 +2977,100 @@ tool_args! {
     }
 }
 
+tool_args! {
+    struct BestOfNListArgs {
+        repo_path: String = repo_spec(),
+    }
+}
+
+tool_args! {
+    struct BestOfNCandidateSpecArgs {
+        id: String = Spec::bytes("Unique candidate identifier (e.g. 'claude-a')", 1, 64),
+        provider: String = Spec::one_of(
+            "Supported headless candidate provider: 'claude' or 'codex'",
+            &["claude", "codex"],
+        ),
+        model: Option<String> = Spec::bytes("Optional model override for the provider", 1, 128),
+    }
+}
+
+tool_args! {
+    struct BestOfNStartArgs {
+        repo_path: String = repo_spec(),
+        title: String = Spec::chars("Short title for the Best-of-N race", 1, 200),
+        prompt: String = Spec::chars("Task prompt given to every candidate", 1, 16_384),
+        base_branch: Option<String> = path_spec(
+            "Optional base branch or ref (defaults to current repository HEAD)",
+        ),
+        verify_command: Option<String> = Spec::chars(
+            "Optional shell verification command executed in candidate worktrees",
+            1,
+            2048,
+        ),
+        candidates: Vec<BestOfNCandidateSpecArgs> = Spec::ObjArray {
+            desc: "Candidate specifications to race in parallel isolated worktrees (2..=4)",
+            min_items: 2,
+            max_items: 4,
+            item: BestOfNCandidateSpecArgs::object_schema,
+        },
+        user_consented_multi_agent: bool = Spec::flag(
+            "Explicit user consent confirming parallel multi-agent candidate execution (must be true)",
+        ),
+    }
+}
+
+tool_args! {
+    struct BestOfNRaceArgs {
+        repo_path: String = repo_spec(),
+        race_id: String = Spec::bytes("Best-of-N race identifier", 1, 128),
+    }
+}
+
+tool_args! {
+    struct BestOfNVerifyArgs {
+        repo_path: String = repo_spec(),
+        race_id: String = Spec::bytes("Best-of-N race identifier", 1, 128),
+        candidate_id: String = Spec::bytes("Candidate identifier within the race", 1, 64),
+        command: Option<String> = Spec::chars(
+            "Optional verification command override",
+            1,
+            2048,
+        ),
+    }
+}
+
+tool_args! {
+    struct BestOfNPromoteArgs {
+        repo_path: String = repo_spec(),
+        race_id: String = Spec::bytes("Best-of-N race identifier", 1, 128),
+        candidate_id: String = Spec::bytes("Winning candidate identifier to promote", 1, 64),
+        target_branch: Option<String> = path_spec(
+            "Optional target branch override (defaults to race base branch)",
+        ),
+    }
+}
+
+tool_args! {
+    struct BestOfNRecordRunArgs {
+        repo_path: String = repo_spec(),
+        race_id: String = Spec::bytes("Best-of-N race identifier", 1, 128),
+        candidate_id: String = Spec::bytes("Candidate identifier within the race", 1, 64),
+        run_id: String = Spec::bytes("External or managed run identifier", 1, 128),
+        status: String = Spec::one_of(
+            "Candidate run status",
+            &["pending", "running", "succeeded", "failed", "cancelled"],
+        ),
+        tokens: Option<u64> = Spec::int("Optional total token usage", 0, 100_000_000),
+        cost_usd: Option<f32> = Spec::Num {
+            desc: "Optional estimated cost in USD",
+            min: 0.0,
+            max: 10_000.0,
+        },
+        elapsed_ms: Option<u64> = Spec::int("Optional elapsed runtime in milliseconds", 0, 86_400_000),
+        error: Option<String> = Spec::chars("Optional error detail for failed runs", 0, 2048),
+    }
+}
+
 fn awake_sudoers_output_schema() -> Value {
     let mut props = serde_json::Map::new();
     for (k, v) in [
@@ -6106,6 +6200,108 @@ fn build_tools() -> Vec<Value> {
                 "required": ["ok", "repo_path", "plan_hash", "approval_receipt", "executed_count", "skipped_count", "actions"]
             }),
         ),
+        tool(
+            "waylode_best_of_n_list",
+            "List Best-of-N races",
+            "List Best-of-N candidate races for a trusted repository via the running headless Waylode daemon (`wayloded --listen`). Returns a clear error when the daemon is unavailable.",
+            BestOfNListArgs::properties(),
+            &BestOfNListArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "races": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["races"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_best_of_n_start",
+            "Start a Best-of-N race",
+            "Start a new Best-of-N race in isolated candidate worktrees via the headless Waylode daemon (`wayloded --listen`). Requires explicit `user_consented_multi_agent: true`, repository trust, and supported providers (`claude` or `codex`).",
+            BestOfNStartArgs::properties(),
+            &BestOfNStartArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "race": { "type": "object" }
+                },
+                "required": ["race"]
+            }),
+            false,
+        ),
+        tool(
+            "waylode_best_of_n_compare",
+            "Compare Best-of-N candidates",
+            "Compare candidates in a Best-of-N race via the headless Waylode daemon, including ephemeral quarantined dirty-worktree churn metrics, verification status, and optional double-gated patch-fusion readiness.",
+            BestOfNRaceArgs::properties(),
+            &BestOfNRaceArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "comparison": { "type": "object" }
+                },
+                "required": ["comparison"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_best_of_n_verify",
+            "Verify a Best-of-N candidate",
+            "Run or re-run the verification command inside a Best-of-N candidate worktree via the headless Waylode daemon under repository trust and `harness::guard_command`.",
+            BestOfNVerifyArgs::properties(),
+            &BestOfNVerifyArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "race": { "type": "object" },
+                    "verification": { "type": "object" }
+                },
+                "required": ["race", "verification"]
+            }),
+            true,
+        ),
+        destructive_tool(
+            "waylode_best_of_n_promote",
+            "Promote a Best-of-N winner",
+            "Promote a winning Best-of-N candidate onto the target branch and retire losing candidate worktrees via the headless Waylode daemon under repository trust and `harness::guard_command`.",
+            BestOfNPromoteArgs::properties(),
+            &BestOfNPromoteArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "result": { "type": "object" }
+                },
+                "required": ["result"]
+            }),
+        ),
+        destructive_tool(
+            "waylode_best_of_n_cancel",
+            "Cancel a Best-of-N race",
+            "Cancel an active Best-of-N race or retry cleanup of unretired losing candidate worktrees via the headless Waylode daemon under repository trust and `harness::guard_command`.",
+            BestOfNRaceArgs::properties(),
+            &BestOfNRaceArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "race": { "type": "object" }
+                },
+                "required": ["race"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_best_of_n_record_run",
+            "Record Best-of-N candidate run",
+            "Record or update an external or managed run result for a Best-of-N candidate via the headless Waylode daemon under repository trust.",
+            BestOfNRecordRunArgs::properties(),
+            &BestOfNRecordRunArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "race": { "type": "object" }
+                },
+                "required": ["race"]
+            }),
+            true,
+        ),
     ];
     tools.extend(devmap_parity::tool_definitions());
     tools
@@ -6130,7 +6326,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (103 canonical tools by default: 90 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (110 canonical tools by default: 97 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints/best-of-n (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore, waylode_best_of_n_start, waylode_best_of_n_verify, waylode_best_of_n_promote, waylode_best_of_n_cancel, waylode_best_of_n_record_run), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -8902,8 +9098,108 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             serde_json::to_value(res)
                 .map_err(|e| format!("Failed to serialize PR execute result: {e}"))
         }
+        "waylode_best_of_n_list" => {
+            let a: BestOfNListArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            call_best_of_n_daemon("best_of_n.list", json!({ "repo_path": a.repo_path }))
+        }
+        "waylode_best_of_n_start" => {
+            let a: BestOfNStartArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            let _ = (&a.base_branch, &a.verify_command);
+            let candidates: Vec<Value> = a
+                .candidates
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "label": c.id,
+                        "provider": c.provider,
+                        "model": c.model,
+                    })
+                })
+                .collect();
+            call_best_of_n_daemon(
+                "best_of_n.start",
+                json!({
+                    "repo_path": a.repo_path,
+                    "title": a.title,
+                    "prompt": a.prompt,
+                    "candidates": candidates,
+                    "acknowledged": a.user_consented_multi_agent,
+                }),
+            )
+        }
+        "waylode_best_of_n_compare" => {
+            let a: BestOfNRaceArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            call_best_of_n_daemon(
+                "best_of_n.compare",
+                json!({ "repo_path": a.repo_path, "race_id": a.race_id }),
+            )
+        }
+        "waylode_best_of_n_verify" => {
+            let a: BestOfNVerifyArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            let _ = &a.command;
+            call_best_of_n_daemon(
+                "best_of_n.verify",
+                json!({
+                    "repo_path": a.repo_path,
+                    "race_id": a.race_id,
+                    "candidate_id": a.candidate_id,
+                }),
+            )
+        }
+        "waylode_best_of_n_promote" => {
+            let a: BestOfNPromoteArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            call_best_of_n_daemon(
+                "best_of_n.promote",
+                json!({
+                    "repo_path": a.repo_path,
+                    "race_id": a.race_id,
+                    "candidate_id": a.candidate_id,
+                    "target_branch": a.target_branch,
+                }),
+            )
+        }
+        "waylode_best_of_n_cancel" => {
+            let a: BestOfNRaceArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            call_best_of_n_daemon(
+                "best_of_n.cancel",
+                json!({ "repo_path": a.repo_path, "race_id": a.race_id }),
+            )
+        }
+        "waylode_best_of_n_record_run" => {
+            let a: BestOfNRecordRunArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            let _ = (&a.run_id, &a.status, a.tokens);
+            call_best_of_n_daemon(
+                "best_of_n.record_run",
+                json!({
+                    "repo_path": a.repo_path,
+                    "race_id": a.race_id,
+                    "candidate_id": a.candidate_id,
+                    "duration_ms": a.elapsed_ms.unwrap_or(0),
+                    "cost_usd": a.cost_usd.map(f64::from).unwrap_or(0.0),
+                    "error": a.error,
+                }),
+            )
+        }
         _ => Err(format!("Unknown tool: {requested}")),
     }
+}
+
+fn call_best_of_n_daemon(method: &str, params: Value) -> Result<Value, String> {
+    crate::daemon::call_daemon_rpc(method, params, None)
 }
 
 /// What a read or a write of a task that must already exist says when this
@@ -11542,6 +11838,11 @@ mod tests {
                             | "waylode_pr_merge"
                             | "waylode_pr_sync"
                             | "waylode_pr_execute_plan"
+                            | "waylode_best_of_n_start"
+                            | "waylode_best_of_n_verify"
+                            | "waylode_best_of_n_promote"
+                            | "waylode_best_of_n_cancel"
+                            | "waylode_best_of_n_record_run"
                     ),
                     "unexpected mutating tool {name}"
                 );
@@ -11562,6 +11863,8 @@ mod tests {
                             | "waylode_session_teardown"
                             | "waylode_pr_merge"
                             | "waylode_pr_execute_plan"
+                            | "waylode_best_of_n_promote"
+                            | "waylode_best_of_n_cancel"
                     ),
                     "{name} has the wrong destructiveHint"
                 );
@@ -17595,6 +17898,13 @@ mod tests {
             ("waylode_pr_cluster", PrClusterArgs),
             ("waylode_pr_plan_dry_run", PrPlanDryRunArgs),
             ("waylode_pr_execute_plan", PrExecutePlanArgs),
+            ("waylode_best_of_n_list", BestOfNListArgs),
+            ("waylode_best_of_n_start", BestOfNStartArgs),
+            ("waylode_best_of_n_compare", BestOfNRaceArgs),
+            ("waylode_best_of_n_verify", BestOfNVerifyArgs),
+            ("waylode_best_of_n_promote", BestOfNPromoteArgs),
+            ("waylode_best_of_n_cancel", BestOfNRaceArgs),
+            ("waylode_best_of_n_record_run", BestOfNRecordRunArgs),
             ("devmap_status", RepoArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),

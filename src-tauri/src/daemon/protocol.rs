@@ -35,6 +35,13 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "codeintel.search",
     "codeintel.impact",
     "ptyd.list_sessions",
+    "best_of_n.list",
+    "best_of_n.start",
+    "best_of_n.compare",
+    "best_of_n.verify",
+    "best_of_n.promote",
+    "best_of_n.cancel",
+    "best_of_n.record_run",
 ];
 
 /// Inbound NDJSON JSON-RPC request frame.
@@ -339,6 +346,63 @@ pub struct PtydSessionsResult {
     pub legacy_hosts: Vec<LegacyPtydSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// Parameters for `best_of_n.start`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BestOfNStartParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub title: String,
+    pub prompt: String,
+    pub candidates: Vec<crate::engine::best_of_n::BestOfNCandidateSpec>,
+    #[serde(default)]
+    pub acknowledged: Option<bool>,
+}
+
+/// Parameters for `best_of_n.compare` and `best_of_n.cancel`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BestOfNRaceParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub race_id: String,
+}
+
+/// Parameters for `best_of_n.verify`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BestOfNCandidateParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub race_id: String,
+    pub candidate_id: String,
+}
+
+/// Parameters for `best_of_n.promote`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BestOfNPromoteParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub race_id: String,
+    pub candidate_id: String,
+    #[serde(default)]
+    pub require_ci_pass: Option<bool>,
+    #[serde(default)]
+    pub squash: Option<bool>,
+    #[serde(default)]
+    pub target_branch: Option<String>,
+}
+
+/// Parameters for `best_of_n.record_run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BestOfNRecordRunParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub race_id: String,
+    pub candidate_id: String,
+    pub duration_ms: u64,
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// Clamps caller-supplied `timeout_ms` into `[MIN_TIMEOUT_MS, MAX_TIMEOUT_MS]`.

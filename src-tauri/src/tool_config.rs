@@ -3991,7 +3991,7 @@ pub fn mcp_tool_gate(tool_name: &str) -> Option<McpGate> {
     if tool_name.starts_with("waylode_terminal_") {
         return Some(McpGate::Families(TERMINAL));
     }
-    if tool_name.starts_with("waylode_worktree_") {
+    if tool_name.starts_with("waylode_worktree_") || tool_name.starts_with("waylode_best_of_n_") {
         return Some(McpGate::Families(WORKTREES));
     }
     if tool_name.starts_with("waylode_browser_") {
