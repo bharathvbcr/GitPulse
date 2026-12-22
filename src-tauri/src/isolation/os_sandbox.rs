@@ -2544,8 +2544,7 @@ mod tests {
             ..Default::default()
         };
         let mut spec = sample_spec(&repo, &repo.join(".git"), &parent.join("ssh"));
-        spec.allow_write =
-            crate::isolation::provider_sandbox::collect_allow_write(&repo, &policy);
+        spec.allow_write = crate::isolation::provider_sandbox::collect_allow_write(&repo, &policy);
 
         let args = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
         let git = repo.join(".git");
@@ -2565,15 +2564,25 @@ mod tests {
             .iter()
             .filter(|(_, path)| *path != git && git.starts_with(path))
             .collect();
-        assert_eq!(covering.len(), 3, "root, root again, and above it: {args:?}");
+        assert_eq!(
+            covering.len(),
+            3,
+            "root, root again, and above it: {args:?}"
+        );
         for (at, path) in covering {
-            assert!(*at < writable[pin].0, "{path:?} covers the .git mount: {args:?}");
+            assert!(
+                *at < writable[pin].0,
+                "{path:?} covers the .git mount: {args:?}"
+            );
         }
         let hooks = binds("--ro-bind")
             .into_iter()
             .find(|(_, path)| *path == git.join("hooks"))
             .expect("hooks are read-only");
-        assert!(writable[pin].0 < hooks.0, "the .git mount covers hooks: {args:?}");
+        assert!(
+            writable[pin].0 < hooks.0,
+            "the .git mount covers hooks: {args:?}"
+        );
     }
 
     #[test]

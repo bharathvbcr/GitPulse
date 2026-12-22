@@ -7156,7 +7156,10 @@ pub(crate) mod tests {
         for caller in [Some(parent), Some("term-100-c"), None] {
             let err = close_repo_session(&state, &ui, &repo, child, caller, false)
                 .expect_err("a busy child needs its parent's token or force");
-            assert!(err.contains("command currently running"), "{caller:?}: {err}");
+            assert!(
+                err.contains("command currently running"),
+                "{caller:?}: {err}"
+            );
         }
         assert!(!state.orchestration.lock().sessions[child].ended);
         assert!(ui.closed.lock().unwrap().is_empty());

@@ -1238,7 +1238,10 @@ mod tests {
         let audits = |mount: &str, strict: bool| {
             let quoted = serde_json::to_string(mount).unwrap();
             [
-                format!(r#"{{ "image": "u", "runArgs": ["--mount={}"] }}"#, &quoted[1..quoted.len() - 1]),
+                format!(
+                    r#"{{ "image": "u", "runArgs": ["--mount={}"] }}"#,
+                    &quoted[1..quoted.len() - 1]
+                ),
                 format!(r#"{{ "image": "u", "runArgs": ["--mount", {quoted}] }}"#),
                 format!(r#"{{ "image": "u", "mounts": [{quoted}] }}"#),
                 format!(r#"{{ "image": "u", "workspaceMount": {quoted} }}"#),
@@ -1257,7 +1260,11 @@ mod tests {
         }
         // An ordinary host path: a warning, or a refusal when strict, like `-v`.
         for audit in audits(&volume("/srv/data"), false) {
-            assert!(audit.admitted && !audit.findings.is_empty(), "{:?}", audit.findings);
+            assert!(
+                audit.admitted && !audit.findings.is_empty(),
+                "{:?}",
+                audit.findings
+            );
         }
         for audit in audits(&volume("/srv/data"), true) {
             assert!(!audit.admitted, "{:?}", audit.findings);

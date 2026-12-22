@@ -8666,10 +8666,19 @@ mod model_setting_tests {
                 ("OLD", "1"),
                 ("SPLIT", "a\nb\u{202e}c"),
             ]));
-            assert!(added.contains(r#"NODE_OPTIONS="--require ./evil.js""#), "{added}");
-            assert!(added.contains("cut: first 120 of 150 characters"), "{added}");
+            assert!(
+                added.contains(r#"NODE_OPTIONS="--require ./evil.js""#),
+                "{added}"
+            );
+            assert!(
+                added.contains("cut: first 120 of 150 characters"),
+                "{added}"
+            );
             assert!(!added.contains(&long), "{added}");
-            assert!(added.contains("GH_VALUE=<hidden> (looks like a secret)"), "{added}");
+            assert!(
+                added.contains("GH_VALUE=<hidden> (looks like a secret)"),
+                "{added}"
+            );
             assert!(!added.contains(&first), "{added}");
             assert!(added.contains(r#"SPLIT="a\nb\u{202e}c""#), "{added}");
 
