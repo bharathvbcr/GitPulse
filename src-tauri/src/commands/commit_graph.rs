@@ -1516,18 +1516,18 @@ impl StackWalkBudget {
     };
 }
 
+/// Resolves the local stack hierarchy for `repo_path` with production walk budgets.
+pub(crate) fn stack_hierarchy_for_repo(
+    repo_path: &str,
+) -> Result<crate::stack::StackHierarchyPayload, CommandError> {
+    stack_hierarchy(repo_path, STACK_HISTORY_WINDOW, StackWalkBudget::PRODUCTION)
+}
+
 #[tauri::command(async)]
 pub async fn cmd_get_stack_hierarchy(
     repo_path: String,
 ) -> Result<crate::stack::StackHierarchyPayload, IpcError> {
-    off_thread(move || {
-        stack_hierarchy(
-            &repo_path,
-            STACK_HISTORY_WINDOW,
-            StackWalkBudget::PRODUCTION,
-        )
-    })
-    .await
+    off_thread(move || stack_hierarchy_for_repo(&repo_path)).await
 }
 
 pub(super) fn stack_hierarchy(

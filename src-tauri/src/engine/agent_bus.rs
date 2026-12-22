@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod restack_hold;
 pub mod split_groups;
 
 pub const MAX_ACTIVE_LANES: usize = 128;
@@ -1471,7 +1472,7 @@ fn write_ephemeral_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Fsynced `0600` atomic write-and-rename for durable coordination state (`handoffs.json`, `receipts.json`).
-fn write_durable_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_durable_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_0600_inner(path, bytes, true)
 }
 
@@ -2035,6 +2036,7 @@ pub fn register_or_update_lane_with_owner(
             }
         });
     with_bus_lock(&lanes_dir, true, || {
+        restack_hold::refuse_held(&lanes_dir, Some(&branch_clean), worktree_path)?;
         let claims_path = lanes_dir.join(CLAIMS_FILE);
         let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
         let peers_state: PeersState =
@@ -2581,6 +2583,7 @@ fn transfer_lanes_claims_locked(
         .or_else(|| to_record.and_then(|r| r.branch.clone()))
         .or_else(|| head_branch_from_metadata(Path::new(&to_wt)))
         .unwrap_or_else(|| "main".to_string());
+    restack_hold::refuse_held(lanes_dir, Some(&to_branch), Some(&to_wt))?;
 
     let to_lane = if let Some(idx) = to_idx {
         let lane = &mut state.lanes[idx];
@@ -8517,7 +8520,7 @@ fn canonical_path_key(path: &str) -> String {
         .unwrap_or_else(|| crate::engine::process::plain_path_text(path))
 }
 
-fn same_worktree_path(a: &str, b: &str) -> bool {
+pub(crate) fn same_worktree_path(a: &str, b: &str) -> bool {
     a == b || canonical_path_key(a) == canonical_path_key(b)
 }
 

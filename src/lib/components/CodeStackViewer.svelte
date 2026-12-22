@@ -25,9 +25,10 @@
     type RestackStep,
   } from "../stack/tree";
   import { untrack } from "svelte";
-  import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore, type MutationTarget } from "../stores/repoStore";
   import { reportFailure } from "../stores/mutationOutcome";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
+  import { describeLeftOut, type LeftOutBranch, type StackRestack } from "../workbench/postLandRestack";
   import { askConfirm } from "../stores/modalStore";
   import Checkbox from "./Checkbox.svelte";
   import { invoke } from "../ipc/invoke";
@@ -85,6 +86,8 @@
   let isLoading = $state(false);
   let loadError = $state<string | null>(null);
   let restackError = $state<string | null>(null);
+  /** Branches the last restack left where they were, with the reason. */
+  let restackLeftOut = $state<string | null>(null);
   /** Progress line for the cascade in flight; null when idle. */
   let restackProgress = $state<string | null>(null);
   // Latch for the one mutating action on this page. A frontend guard cancel
@@ -295,7 +298,9 @@
 
   async function restack(node: StackedBranchNode) {
     const repoPath = $repoStore.currentPath;
-    if (!repoPath || !node.parent_branch_name) return;
+    // The repository the click was made in, held across the prompt and every step.
+    const target = repoStore.captureTarget();
+    if (!repoPath || !target || !node.parent_branch_name) return;
     if (restackingKey !== null) return;
     const steps = cascadePlan(stackNodes, node.branch_name);
     if (steps.length === 0) return;
@@ -315,11 +320,15 @@
     // The red banner from the previous attempt must not imply this attempt
     // already failed; clear before the await, not only on success.
     restackError = null;
+    restackLeftOut = null;
     const done: string[] = [];
+    const leftOut = new Map<string, LeftOutBranch>();
     try {
       for (const [index, step] of steps.entries()) {
         restackProgress = `${index + 1} of ${steps.length}: ${step.branch} onto ${step.onto}`;
-        await runStep(repoPath, step);
+        const { left_out } = await runStep(target, step);
+        for (const branch of left_out) leftOut.set(branch.branch, branch);
+        restackLeftOut = describeLeftOut([...leftOut.values()]);
         done.push(step.branch);
         if (!guard.isLive() || $repoStore.currentPath !== repoPath) return;
       }
@@ -353,42 +362,13 @@
     }
   }
 
-  /** One gated rebase, journalled whichever way it settles. */
-  async function runStep(repoPath: string, step: RestackStep): Promise<void> {
-    const actionLabel = `Restack ${step.branch} onto ${step.onto}`;
-    let completed = false;
-    try {
-      // NOTE: no generic parameter on invoke() itself — the IPC contract
-      // scanner only recognizes simple generics; the type rides on the const.
-      const result: Guarded<string> = await invoke("cmd_restack", {
-        repoPath,
-        branch: step.branch,
-        onto: step.onto,
-        forkPoint: step.forkPoint,
-      });
-      completed = true;
-      // README contract: mutating verdicts are recorded centrally and surface
-      // in the header badge. Restack used to bypass both.
-      harnessStore.recordVerdict(result.policy, repoPath);
-      harnessStore.recordAction({
-        repoPath,
-        kind: "restack",
-        label: actionLabel,
-        ok: true,
-        verdict: result.policy,
-      });
-    } catch (err) {
-      if (!completed) {
-        harnessStore.recordAction({
-          repoPath,
-          kind: "restack",
-          label: actionLabel,
-          ok: false,
-          verdict: null,
-        });
-      }
-      throw err;
-    }
+  /** One gated restack. The store journals it, with its verdict, whichever way it settles. */
+  async function runStep(target: MutationTarget, step: RestackStep): Promise<StackRestack> {
+    const request = { branch: step.branch, onto: step.onto, forkPoint: step.forkPoint };
+    const outcome = await repoStore.restackBranch(request, target, true);
+    if (!outcome.ok) throw outcome.cause ?? new Error(outcome.error);
+    if (!outcome.output) throw new Error(`Restacking ${step.branch} gave no answer.`);
+    return outcome.output;
   }
 
   // The stack reloads when the repository changes or its generation bumps
@@ -480,6 +460,10 @@
       <RefreshCw size={13} class="animate-spin shrink-0 text-accent" />
       <span>Updating stack — {restackProgress}</span>
     </div>
+  {/if}
+
+  {#if restackLeftOut}
+    <div role="status" class="gp-notice" data-testid="stack-left-out">{restackLeftOut}</div>
   {/if}
 
   {#if restackError}

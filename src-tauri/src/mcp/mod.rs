@@ -5581,10 +5581,10 @@ fn build_tools() -> Vec<Value> {
                 "required": ["ok", "repo_path", "default_branch", "total_branches", "truncated", "nodes"]
             }),
         ),
-        mutating_tool(
+        tool(
             "waylode_stack_restack",
-            "Restack a stacked branch onto its updated parent",
-            "Policy-gated branch restack under the repository mutation lock: computes the fork point (or uses explicit fork_point), checks harness::guard_command, and replays the branch onto `onto` via GitWriter::execute_restack",
+            "Propose restacking a stacked branch onto its updated parent",
+            "Proposal only: changes nothing. Computes the fork point (or uses explicit fork_point) and answers with the branches a restack onto `onto` would move, the ones it would leave where they are, and why. The person can run it with the Restack button in Waylode's Stack view; an agent cannot. An error is the reason the restack would be refused, such as a merge commit or a locked branch",
             StackRestackArgs::properties(),
             &StackRestackArgs::required(),
             json!({
@@ -5595,11 +5595,33 @@ fn build_tools() -> Vec<Value> {
                     "branch": { "type": "string" },
                     "onto": { "type": "string" },
                     "upstream": { "type": "string" },
+                    "changed": { "type": "boolean" },
+                    "would_move": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "branch": { "type": "string" },
+                                "old_tip": { "type": "string" }
+                            },
+                            "required": ["branch", "old_tip"]
+                        }
+                    },
+                    "left_out": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "branch": { "type": "string" },
+                                "why": { "type": "string" }
+                            },
+                            "required": ["branch", "why"]
+                        }
+                    },
                     "output": { "type": "string" }
                 },
-                "required": ["ok", "repo_path", "branch", "onto", "upstream", "output"]
+                "required": ["ok", "repo_path", "branch", "onto", "upstream", "changed", "would_move", "left_out", "output"]
             }),
-            false,
         ),
         destructive_tool(
             "waylode_checkpoint_restore",
@@ -6135,7 +6157,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (103 canonical tools by default: 90 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (103 canonical tools by default: 90 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -10208,8 +10230,8 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
     // repository. Everything below is a Git read (`list_branches`, the commit
     // history, the config list: each admits `require_git_safe`) or the bounded
     // plain read of `<common>/gitpulse/stacks.json`, which refuses a symlink or
-    // non-regular file and creates nothing. `waylode_stack_restack` writes and
-    // stays on `validate_repo`.
+    // non-regular file and creates nothing. `waylode_stack_restack` reads
+    // too, but was not part of that decision and still needs the approval.
     let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
         .map_err(CommandError::into_message)?;
     let branches = crate::engine::GitReader::list_branches(&a.repo_path)
@@ -10286,6 +10308,9 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
     }))
 }
 
+/// Answers with what the Restack button would do. An agent does not rewrite
+/// branches here: the person decides and presses the button. It is read-only, and
+/// needs the repository approved as it did when it wrote.
 fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -10293,12 +10318,6 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
         crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
     crate::engine::git_writer::validate_ref_name(&a.branch).map_err(CommandError::into_message)?;
     crate::engine::git_writer::validate_ref_name(&a.onto).map_err(CommandError::into_message)?;
-
-    let repo_lock = crate::engine::git_writer::repo_mutation_lock(&repo);
-    let _guard = repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
     let upstream = crate::engine::GitWriter::prepare_restack(
         &repo,
         &a.branch,
@@ -10306,24 +10325,27 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
         a.fork_point.as_deref(),
     )
     .map_err(CommandError::into_message)?;
-    let planned = [
-        "git",
-        "rebase",
-        "--onto",
-        a.onto.as_str(),
-        upstream.as_str(),
-        a.branch.as_str(),
-    ];
-    crate::harness::guard_command(&a.repo_path, &planned)?;
-    let output = crate::engine::GitWriter::execute_restack(&repo, &a.branch, &a.onto, &upstream)
+    let plan = crate::engine::stack_restack::plan(&repo, &a.branch, &a.onto, &upstream)
         .map_err(CommandError::into_message)?;
-
+    let output = if plan.moves.is_empty() {
+        format!("Nothing to do: '{}' is already on '{}'.", a.branch, a.onto)
+    } else {
+        format!(
+            "Nothing was changed. This is what restacking would do. The person can run it with \
+             the Restack button on '{}' in Waylode's Stack view; it checks again whether every \
+             branch may move.",
+            a.branch
+        )
+    };
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
         "branch": a.branch,
         "onto": a.onto,
         "upstream": upstream,
+        "changed": false,
+        "would_move": plan.moves,
+        "left_out": plan.left_out,
         "output": output,
     }))
 }
@@ -11608,7 +11630,6 @@ mod tests {
                             | "waylode_session_teardown"
                             | "waylode_worktree_overlay_sync"
                             | "waylode_land_proposals"
-                            | "waylode_stack_restack"
                             | "waylode_checkpoint_restore"
                             | "waylode_inbox_post"
                             | "waylode_inbox_withdraw"
@@ -12504,7 +12525,7 @@ mod tests {
         ),
         (
             "waylode_stack_restack",
-            "one branch restack receipt, no list",
+            "one restack proposal; its branches are bounded by the stack below one branch",
         ),
         ("waylode_provenance", "one provenance record, no list"),
         ("waylode_landed", "one landing record, no list"),

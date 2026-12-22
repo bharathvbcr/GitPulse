@@ -91,39 +91,37 @@ pub async fn cmd_merge_branch(
     .await
 }
 
+/// Restacks `branch` onto `onto`, with the branches below it that belong to the
+/// stack. The answer names the ones that moved and the ones left where they were.
 #[tauri::command(async)]
 pub async fn cmd_restack(
     repo_path: String,
     branch: String,
     onto: String,
     fork_point: Option<String>,
-) -> Result<Guarded<String>, IpcError> {
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<Guarded<crate::engine::stack_restack::StackRestack>, IpcError> {
+    let workbench = workbench.inner().clone();
     off_thread(move || {
-        // Plan, judge, and execute under ONE mutation-lock span: the upstream
-        // resolved here is frozen into both the argv the gate judges and the
-        // argv GitWriter executes, so the verdict can no longer describe a
-        // line that did not run (the old plan-then-lock TOCTOU).
         let repo = validate_repo(&repo_path)?;
-        let repo_lock = crate::engine::git_writer::repo_mutation_lock(&repo);
-        let _lock_guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         validate_ref_name(&branch)?;
         validate_ref_name(&onto)?;
         // A cascade supplies the parent tip it read the stack at; every other
         // caller passes none and gets the computed fork point.
         let upstream = GitWriter::prepare_restack(&repo, &branch, &onto, fork_point.as_deref())?;
-        let planned = [
-            "git",
-            "rebase",
-            "--onto",
-            onto.as_str(),
-            upstream.as_str(),
-            branch.as_str(),
-        ];
-        let policy = guard(&repo_path, &planned)?;
-        let output = GitWriter::execute_restack(&repo, &branch, &onto, &upstream)?;
-        Ok(Guarded { policy, output })
+        // Planned without the lock: `apply` checks under it that every branch is
+        // still where the plan found it, and shows the gate each command it runs.
+        let plan = crate::engine::stack_restack::plan(&repo, &branch, &onto, &upstream)?;
+        let fold = VerdictFold::default();
+        let checks = crate::engine::post_land_restack::Checks {
+            gate: &|argv| guard_argv(&repo_path, &argv.line()).map(|verdict| fold.record(verdict)),
+            worktree_free: &|path| super::restack::worktree_free(&workbench, &repo_path, path),
+        };
+        let output = crate::engine::stack_restack::apply(&repo_path, &repo, &plan, &checks)?;
+        Ok(Guarded {
+            policy: fold.finish().unwrap_or_else(no_git_verdict),
+            output,
+        })
     })
     .await
 }

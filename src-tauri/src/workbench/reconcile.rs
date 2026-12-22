@@ -798,6 +798,40 @@ pub(super) fn live_count(state: &WorkbenchState) -> Result<u64, WorkbenchError> 
     Ok(live)
 }
 
+/// The preparation, not yet expired, that would start an agent in `target` or
+/// inside it. As in [`working_in`], a listing cut short is an error.
+pub(super) fn prepared_in(
+    state: &WorkbenchState,
+    target: &std::path::Path,
+) -> Result<Option<Value>, WorkbenchError> {
+    let now = now_secs();
+    let mut found = None;
+    let complete = walk(state, "prepared", true, |run| {
+        // Newest first: every one after the first expired one has expired too.
+        if run["expires_at"].as_u64().is_some_and(|at| at <= now) {
+            return false;
+        }
+        if run["cwd"]
+            .as_str()
+            .is_some_and(|cwd| std::path::Path::new(cwd).starts_with(target))
+        {
+            found = Some(run.clone());
+        }
+        found.is_none()
+    })?;
+    if complete {
+        Ok(found)
+    } else {
+        Err(WorkbenchError::new(
+            "too_many_runs",
+            format!(
+                "more than {} prepared runs are recorded",
+                MAX_PAGES as u64 * PAGE
+            ),
+        ))
+    }
+}
+
 /// Gives back the worktrees of preparations that expired without ever being
 /// claimed (see `agent_worktree::reclaim`). The run rows are left as they
 /// are: an expired preparation already holds nothing, and the store keeps

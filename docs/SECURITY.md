@@ -202,8 +202,9 @@ flowchart TD
     `waylode_pr_view`, `waylode_pr_checks`, `waylode_pr_order`), which run
     `gh`. `waylode_stack_info` answers: it is Git reads plus
     one bounded plain read of the stack metadata file, and runs no repository
-    program (owner decision, 2026-11-30); `waylode_stack_restack` writes and is
-    refused. Refused with
+    program (owner decision, 2026-11-30); `waylode_stack_restack` is
+    read-only too, since it only proposes a restack, but still needs the approval, so
+    it is refused. Refused with
     `untrusted_repository`: the task board's reads, `waylode_list_tasks` and
     `waylode_get_task`, so a task read does not answer here even though it is
     read-only. On a machine with no task board at all, those two answer "no

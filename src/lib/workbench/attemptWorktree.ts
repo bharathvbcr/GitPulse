@@ -21,6 +21,7 @@
  * worktree, while the task sheet is open.
  */
 
+import type { PostLandRestackStep } from "./postLandRestack";
 import { get } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { interfaceStore } from "../stores/interfaceStore";
@@ -391,6 +392,51 @@ export interface WorktreeMergeBatchLane {
   verify_in_scratch: boolean | null;
 }
 
+export const LAND_QUEUE_TRAIN_EVENT = "land-queue-train-event";
+
+export interface LandQueueTrainSlot {
+  slot_index: number;
+  branches: string[];
+  state: string;
+  base_tip: string | null;
+  candidate_tip: string | null;
+}
+
+export interface LandQueueTrainEvent {
+  repo_path: string;
+  target_branch: string;
+  transition: string;
+  active: boolean;
+  effective_depth: number;
+  configured_depth: number;
+  governor_clamp_reason: string | null;
+  speculative_train_hits: number;
+  train_invalidations: number;
+  bisection_steps: number;
+  tree_verify_cache_hits: number;
+  cas_attempts: number;
+  slots: LandQueueTrainSlot[];
+  timestamp_ms: number;
+}
+
+export interface LandQueueStatusSnapshot {
+  repo_path: string;
+  target_branch: string;
+  active: boolean;
+  transition: string;
+  effective_depth: number;
+  configured_depth: number;
+  governor_clamp_reason: string | null;
+  speculative_train_hits: number;
+  train_invalidations: number;
+  bisection_steps: number;
+  tree_verify_cache_hits: number;
+  cas_attempts: number;
+  slots: LandQueueTrainSlot[];
+  post_land_restack_mode: string;
+  timestamp_ms: number;
+}
+
 export interface WorktreeMergeBatchOutcome {
   branch: string;
   worktree_path: string | null;
@@ -416,6 +462,12 @@ export interface WorktreeMergeBatchOutcome {
   plan_batch_index?: number | null;
   plan_degraded_reason?: string | null;
   proposal_ref?: string | null;
+  speculative_train_hits?: number;
+  train_invalidations?: number;
+  bisection_steps?: number;
+  bisection_depth?: number;
+  tree_verify_cache_hits?: number;
+  cas_attempts?: number;
 }
 
 export interface WorktreeMergeBatchResult {
@@ -425,6 +477,14 @@ export interface WorktreeMergeBatchResult {
   policy: PolicyVerdict;
   plan_applied?: boolean;
   plan_degraded_reason?: string | null;
+  effective_speculative_depth?: number;
+  governor_clamp_reason?: string | null;
+  post_land_restack_mode?: string;
+  restack_steps?: PostLandRestackStep[];
+  /** The restack that can be undone, when branches were rewritten. */
+  restack_id?: string | null;
+  /** Why nothing, or less than was asked for, was restacked. */
+  restack_note?: string | null;
   outcomes: WorktreeMergeBatchOutcome[];
 }
 
