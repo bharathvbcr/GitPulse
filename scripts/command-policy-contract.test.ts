@@ -67,7 +67,9 @@ describe("native mutation policy contract", () => {
       // those two, which the next test pins so it cannot become a bypass.
       // `guard_background` is the same gate for a command nobody clicked (the
       // auto-fetch timer); the next-but-one test pins that it is a real call.
-      const judged = body.includes("guard(") || body.includes("guard_file(") || body.includes("guard_move(")
+      // `guard_argv` is `guard` for the words a gate closure was handed, pinned
+      // the same way below. It is called, or passed as the gate itself.
+      const judged = body.includes("guard(") || /\bguard_argv\(|&guard_argv\b/.test(body) || body.includes("guard_file(") || body.includes("guard_move(")
         || body.includes("guard_background(");
       expect(judged, `${name} returns Guarded<..> but never calls the write gate`).toBe(true);
     }
@@ -80,6 +82,13 @@ describe("native mutation policy contract", () => {
     expect(body).toContain("guard(repo_path, &refs)");
     expect(body).toContain('guard_file(repo_path, from, "delete")');
     expect(body).toContain('guard_file(repo_path, to, "modify")');
+  });
+
+  it("keeps the gate-closure delegate a real gate call on the whole line", () => {
+    const start = source.indexOf("fn guard_argv(");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const body = source.slice(start, source.indexOf("\n}\n", start));
+    expect(body).toContain("guard(repo_path, &argv.full())");
   });
 
   it("keeps the background delegate a real gate call", () => {
@@ -100,7 +109,7 @@ describe("native mutation policy contract", () => {
       "cmd_stash_save",
     ]) {
       expect(commands).toContain(name);
-      expect(functionSource(name)).toContain("guard(");
+      expect(functionSource(name)).toMatch(/\bguard(?:_argv)?\(/);
     }
   });
 });

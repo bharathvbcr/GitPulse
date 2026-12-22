@@ -4,6 +4,7 @@
 use super::*;
 use crate::engine::resolve_repo;
 use crate::graph::{RefKind, MAINLINE_COLOR, MAINLINE_COLUMN};
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use crate::procguard::LockedSpawn;
 
@@ -519,7 +520,7 @@ fn a_stale_stash_refusal_is_typed_and_its_text_is_the_engines() {
         StashAction::Drop,
         3,
         "abcdef12",
-        |_: &[&str]| Ok(()),
+        |_: &GateArgv<'_>| Ok(()),
     )
     .expect_err("an empty stack holds no entry 3");
 

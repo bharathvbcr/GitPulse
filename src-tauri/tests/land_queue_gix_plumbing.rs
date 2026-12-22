@@ -243,7 +243,7 @@ fn fifty_branch_batch_under_production_spawn_gate_stays_below_burst_without_paci
         "expected < 30 git spawns for 50-branch batch (strictly below SPAWN_BURST=192), got {git_spawns} (elapsed={elapsed:?})"
     );
     assert!(
-        elapsed < Duration::from_secs(15),
+        elapsed < common::env::coverage_relaxed(Duration::from_secs(15)),
         "50-branch batch hit a rate-limit pacing stall: elapsed={elapsed:?}, git_spawns={git_spawns}"
     );
 

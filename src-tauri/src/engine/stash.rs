@@ -24,6 +24,7 @@
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::git_reader::DiffPayload;
 use crate::engine::git_writer::{repo_mutation_lock, validate_oid, worktree_mutation_lock};
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -232,7 +233,7 @@ pub(crate) fn stash_create_with_gate(
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    gate(&["stash", "create"])?;
+    gate(&HostCommand::git(["stash", "create"]).args())?;
     stash_create_in(&repo)
 }
 
@@ -266,8 +267,9 @@ pub(crate) fn apply_oid_with_gate(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    gate(&["stash", "apply", "--index", oid])?;
-    match git_text(&worktree, &["stash", "apply", "--index", oid]) {
+    let apply = HostCommand::git(["stash", "apply", "--index"]).stash_entry(oid);
+    gate(&apply.args())?;
+    match git_text(&worktree, &apply.args()) {
         Ok(_) => Ok(()),
         Err(apply_err) => {
             let rollback_err = rollback_clean_worktree(&worktree, &mut gate);
@@ -288,11 +290,11 @@ pub(crate) fn apply_oid_with_gate(
 
 fn rollback_clean_worktree(
     worktree: &Path,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<(), CommandError> {
-    gate(&["reset", "--hard", "HEAD"])?;
+    gate(&GateArgv::plain_args(&["reset", "--hard", "HEAD"]))?;
     git_text(worktree, &["reset", "--hard", "HEAD"])?;
-    gate(&["clean", "-fd"])?;
+    gate(&HostCommand::git(["clean", "-fd"]).args())?;
     git_text(worktree, &["clean", "-fd"])?;
     let residual = git_text(
         worktree,
@@ -389,11 +391,11 @@ pub fn show(repo_path: &str, oid: &str) -> Result<DiffPayload, CommandError> {
 /// line. `apply` is addressed by object id (git accepts one there) and the
 /// index-only verbs by selector, after the selector has been proven to still
 /// hold `oid`.
-pub fn action_argv<'a>(action: StashAction, selector: &'a str, oid: &'a str) -> Vec<&'a str> {
+pub fn action_argv(action: StashAction, selector: &str, oid: &str) -> HostCommand {
     match action {
-        StashAction::Apply => vec!["git", "stash", "apply", oid],
-        StashAction::Pop => vec!["git", "stash", "pop", selector],
-        StashAction::Drop => vec!["git", "stash", "drop", selector],
+        StashAction::Apply => HostCommand::git(["stash", "apply"]).stash_entry(oid),
+        StashAction::Pop => HostCommand::git(["stash", "pop"]).stash_entry(selector),
+        StashAction::Drop => HostCommand::git(["stash", "drop"]).stash_entry(selector),
     }
 }
 
@@ -411,7 +413,7 @@ pub fn run_action_with<J, V>(
     judge: J,
 ) -> Result<(V, String), CommandError>
 where
-    J: FnOnce(&[&str]) -> Result<V, CommandError>,
+    J: FnOnce(&GateArgv<'_>) -> Result<V, CommandError>,
 {
     let repo = validate_repo(repo_path)?;
     validate_oid(expected_oid)?;
@@ -452,11 +454,11 @@ where
     }
 
     let argv = action_argv(action, &entry.selector, &entry.oid);
-    let verdict = judge(&argv)?;
+    let verdict = judge(&argv.line())?;
     let output = match action {
-        StashAction::Apply => git_text(repo.as_path(), &argv[1..])?,
+        StashAction::Apply => git_text(repo.as_path(), &argv.args())?,
         StashAction::Drop => {
-            let output = git_text(repo.as_path(), &argv[1..])?;
+            let output = git_text(repo.as_path(), &argv.args())?;
             verify_dropped_entry(repo.as_path(), action, &entry.oid, &output)?;
             output
         }
@@ -757,7 +759,7 @@ mod tests {
 
             let repo = path.to_str().unwrap();
             let intruder = std::cell::RefCell::new(String::new());
-            let error = run_action_with(repo, action, 0, &confirmed, |_: &[&str]| {
+            let error = run_action_with(repo, action, 0, &confirmed, |_: &GateArgv<'_>| {
                 stash_of(path, "intruder", "outside work");
                 *intruder.borrow_mut() = git(path, &["rev-parse", "refs/stash"]);
                 Ok(())
@@ -1012,7 +1014,7 @@ mod tests {
                 StashAction::Drop,
                 0,
                 &oid,
-                |_: &[&str]| Ok(()),
+                |_: &GateArgv<'_>| Ok(()),
             )
             .expect("drop");
             assert!(output.contains(&oid), "{output}");

@@ -2414,6 +2414,107 @@ pub fn affected_tests(
     token_budget: Option<u32>,
     bounds: WalkBounds,
 ) -> CodeintelAffectedTests {
+    affected_tests_checked(repo_path, targets, token_budget, bounds, None)
+}
+
+/// [`affected_tests`] for a change that will be applied on top of `base`.
+///
+/// The map describes the checkout it was built from. Anything called, added or
+/// removed on `base` and not in that checkout is missing from the answer, so the
+/// answer counts only while the map's content is the content of `base`;
+/// otherwise it fails closed with the reason.
+pub(crate) fn affected_tests_on_base(
+    repo_path: &str,
+    targets: &[String],
+    bounds: WalkBounds,
+    base: &str,
+) -> CodeintelAffectedTests {
+    affected_tests_checked(repo_path, targets, None, bounds, Some(base))
+}
+
+/// Why the map in `store`, already found equal to the checkout at `repo`, does
+/// not describe commit `base`; `None` when it does.
+///
+/// Content decides, not the commit id the map carries: a map built from edited
+/// files carries the id of a commit it does not match.
+fn map_differs_from_commit(repo: &Path, store: &Store, base: &str) -> Option<String> {
+    let listed = |args: &[&str]| -> Result<Vec<String>, String> {
+        let out = crate::engine::git_cli::git_captured(repo, args)
+            .and_then(|out| out.require_complete("git"))
+            .map_err(CommandError::into_message)?;
+        if !out.success {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(out
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| String::from_utf8_lossy(entry).into_owned())
+            .collect())
+    };
+    let differing = || -> Result<Vec<String>, String> {
+        let mut paths = listed(&[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--ignore-submodules=dirty",
+            base,
+            "--",
+        ])?;
+        // Files git was told not to compare: a sparse checkout leaves them out,
+        // and an "assume unchanged" file can hold anything.
+        paths.extend(
+            listed(&["ls-files", "-v", "-z"])?
+                .iter()
+                .filter(|entry| entry.starts_with(|tag: char| tag == 'S' || tag.is_lowercase()))
+                .filter_map(|entry| entry.get(2..).map(str::to_string)),
+        );
+        // An untracked file matters only if the map took it in.
+        let indexed: std::collections::BTreeSet<String> = store
+            .latest_indexed_file_paths()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+        paths.extend(
+            listed(&["ls-files", "--others", "--exclude-standard", "-z"])?
+                .into_iter()
+                .filter(|path| {
+                    if path.ends_with('/') {
+                        indexed
+                            .range(path.clone()..)
+                            .next()
+                            .is_some_and(|known| known.starts_with(path.as_str()))
+                    } else {
+                        indexed.contains(path)
+                    }
+                }),
+        );
+        Ok(paths)
+    };
+    let short = base.get(..10).unwrap_or(base);
+    match differing() {
+        Ok(paths) => paths.first().map(|first| {
+            let more = match paths.len() - 1 {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            format!("the code map is of a checkout that differs from {short}, the commit being landed on, in {first}{more}")
+        }),
+        Err(error) => Some(format!(
+            "could not compare the code map with {short}, the commit being landed on: {error}"
+        )),
+    }
+}
+
+fn affected_tests_checked(
+    repo_path: &str,
+    targets: &[String],
+    token_budget: Option<u32>,
+    bounds: WalkBounds,
+    base: Option<&str>,
+) -> CodeintelAffectedTests {
     if targets.is_empty() {
         return CodeintelAffectedTests {
             available: false,
@@ -2476,16 +2577,38 @@ pub fn affected_tests(
     // picture of this checkout. Querying it and treating the answer as "these
     // are the tests to run" is the exact failure mode fail_closed prevents.
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
+    // The generation shown to describe `base`, when one was asked for.
+    let mut base_generation = None;
     let freshness_failure = match &opened {
         OpenedRepoStore::Local(store) => {
             let db_str = map_path(&repo).to_string_lossy().into_owned();
             match store.status(&db_str) {
-                Ok(summary) => summary
-                    .freshness_reason()
-                    .map(|reason| (true, format!("code map is stale or degraded: {reason}"))),
+                Ok(summary) => {
+                    base_generation = summary.latest_generation;
+                    summary
+                        .freshness_reason()
+                        .map(|reason| format!("code map is stale or degraded: {reason}"))
+                        .or_else(|| {
+                            let base = base?;
+                            if !summary.is_fresh() {
+                                return Some(
+                                    "code map is stale or degraded: it could not be verified against the checkout"
+                                        .to_string(),
+                                );
+                            }
+                            map_differs_from_commit(&repo, store, base)
+                        })
+                        .map(|reason| (true, reason))
+                }
                 Err(error) => Some((false, format!("code map freshness check failed: {error}"))),
             }
         }
+        // One map shared by several lanes plus this lane's own edits: it
+        // describes no single commit.
+        OpenedRepoStore::Stacked { .. } if base.is_some() => Some((
+            true,
+            "the code map is shared between worktrees and describes no single commit".to_string(),
+        )),
         OpenedRepoStore::Stacked {
             store,
             meta,
@@ -2564,14 +2687,28 @@ pub fn affected_tests(
             fail_closed_reason: Some(reason),
         };
     }
-    affected_tests_from_store(
+    let answer = affected_tests_from_store(
         opened.store(),
         opened.stacked(),
         targets,
         budget,
         min_confidence,
         max_depth,
-    )
+    );
+    // The checkout or the map may have moved while the answer was read.
+    if let Some(base) = base {
+        let moved = match opened.store().latest_generation_id() {
+            Ok(now) if now == base_generation => {
+                map_differs_from_commit(&repo, opened.store(), base)
+            }
+            Ok(_) => Some("the code map was rebuilt while it was being read".to_string()),
+            Err(error) => Some(format!("code map freshness check failed: {error}")),
+        };
+        if let Some(reason) = moved {
+            return affected_tests_unavailable(targets, reason);
+        }
+    }
+    answer
 }
 
 /// A refused affected-tests query: nothing was selected, so the caller must

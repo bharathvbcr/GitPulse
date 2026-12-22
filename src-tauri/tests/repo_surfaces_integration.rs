@@ -18,6 +18,7 @@ use waylode_lib::engine::repo_op;
 use waylode_lib::engine::stash::{self, StashAction};
 use waylode_lib::engine::submodules::{self, SubmoduleChange, SubmoduleState};
 use waylode_lib::engine::{remotes, GitWriter, RemoteChange, ResetMode};
+use waylode_lib::harness::GateArgv;
 use waylode_lib::ipc_error::CommandError;
 use waylode_lib::procguard::LockedSpawn;
 
@@ -89,7 +90,7 @@ fn commit(dir: &Path, file: &str, content: &str, message: &str) {
 }
 
 /// Approves whatever argv it is given, recording it.
-fn allow(argv: &[&str]) -> Result<Vec<String>, CommandError> {
+fn allow(argv: &GateArgv<'_>) -> Result<Vec<String>, CommandError> {
     Ok(argv.iter().map(|a| a.to_string()).collect())
 }
 
