@@ -431,6 +431,10 @@ fn plan_git_guard(spec: &IsolationSpawnSpec, writable: &[PathBuf]) -> Result<Git
     }
     git_guard::check_commondirs(&git_paths)?;
     let mut protected = git_paths.clone();
+    if let Some(repo) = &spec.repo_root {
+        let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
+        protected.extend(git_guard::included_config_files(&toplevel, writable)?);
+    }
     protected.extend(spec.deny_write.iter().map(PathBuf::from));
     Ok(git_guard::plan(
         &protected,
@@ -488,6 +492,8 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
     // A link is a name of its own: denying writes to what it leads to does not stop it being
     // replaced. So is a folder that does not exist yet above a protected path.
     deny_write_paths.extend(guard.links.iter().cloned());
+    deny_write_paths.extend(guard.read_only.iter().cloned());
+    deny_write_paths.extend(guard.absent.iter().map(|(path, _)| path.clone()));
     deny_write_paths.extend(guard.pins.iter().filter(|pin| !pin.exists()).cloned());
     if !deny_write_paths.is_empty() {
         sbpl.push_str("(deny file-write* file-write-unlink file-link file-clone\n");
@@ -2414,14 +2420,8 @@ mod tests {
         }
 
         // In-place `.git` pointer-file overwrite must fail when `.git` is a regular file.
-        let wt = tmp.path().join("linked-wt");
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(
-            wt.join(".git"),
-            format!("gitdir: {}\n", common.join("worktrees/wt1").display()),
-        )
-        .unwrap();
-        let wt_spec = sample_spec(&wt, &common, &ssh);
+        let (main, wt) = plantable_repo(&tmp.path().join("second"));
+        let wt_spec = sample_spec(&wt, &main.join(".git"), &ssh);
         let cmd_ptr = wrap_command(
             "/bin/sh",
             &[
@@ -2611,6 +2611,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let parent = canonicalize_for_sandbox(tmp.path());
         let repo = parent.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
         std::fs::create_dir_all(repo.join(".git").join("hooks")).unwrap();
         std::fs::create_dir_all(repo.join("nested")).unwrap();
         let policy = crate::isolation::policy::IsolationPolicy {
@@ -3733,6 +3735,30 @@ print("PROXIED_ALLOWED_OK")
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    /// A file the settings include is as good as the settings.
+    #[test]
+    fn an_included_settings_file_is_read_only_in_a_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = plantable_repo(tmp.path());
+        crate::test_support::git_in(&repo, &["config", "include.path", "../team.cfg"]);
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &repo.join("no-ssh"));
+        spec.egress.mode = EgressMode::DenyAll;
+        // Not there yet: Seatbelt denies the name, bwrap has nothing to hold.
+        let team = repo.join("team.cfg");
+        let profile = build_macos_sbpl_profile(&spec).unwrap();
+        assert!(profile.contains(&format!("(literal \"{}\")", team.display())));
+        let refused = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap_err();
+        assert!(refused.contains("team.cfg"), "{refused}");
+        std::fs::write(&team, "[user]\n\tx = 1\n").unwrap();
+        let args = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+        let name = team.to_str().unwrap();
+        assert!(
+            args.windows(3).any(|w| w == ["--ro-bind", name, name]),
+            "{args:?}"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn nothing_can_be_planted() {
         for (from_worktree, above) in [(false, false), (true, false), (false, true), (true, true)] {
             let tmp = tempfile::tempdir().unwrap();
@@ -3796,6 +3822,7 @@ print("PROXIED_ALLOWED_OK")
         let alias = tmp.path().canonicalize().unwrap().join("alias");
         std::fs::create_dir(&alias).unwrap();
         std::os::unix::fs::symlink(repo.join(".git"), alias.join(".git")).unwrap();
+        crate::test_support::trust_repo(&alias);
         let mut spec = sample_spec(&alias, &repo.join(".git"), &repo.join("no-ssh"));
         spec.egress.mode = EgressMode::DenyAll;
         let refused = wrap_command("/bin/true", &[], &spec).unwrap_err();
@@ -3862,6 +3889,7 @@ print("PROXIED_ALLOWED_OK")
         let alias = tmp.path().join("alias");
         std::fs::create_dir(&alias).unwrap();
         std::os::unix::fs::symlink(&git, alias.join(".git")).unwrap();
+        crate::test_support::trust_repo(&alias);
         let spec = sample_spec(&alias, &git, &tmp.path().join("ssh"));
         let refused = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap_err();
         assert!(refused.contains("symbolic link"), "{refused}");

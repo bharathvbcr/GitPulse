@@ -48,9 +48,9 @@ fn stand_in(path: &Path, is_hooks_path: bool, is_git_path: bool) -> Option<Stand
         return Some(StandIn::None);
     }
     let git_dir = path.parent()?;
-    if !git_dir.join("HEAD").is_file() {
-        // Not a Git directory, so git reads nothing from it.
-        return None;
+    if !has_head(git_dir) {
+        // Not a Git directory yet. Where there is a folder, a session could make it one.
+        return git_dir.is_dir().then_some(StandIn::None);
     }
     // A linked worktree's own directory: git reads hooks and config from the shared one, and
     // without a `commondir` the worktree is already broken.
@@ -65,13 +65,18 @@ fn stand_in(path: &Path, is_hooks_path: bool, is_git_path: bool) -> Option<Stand
     }
 }
 
+/// Whether git takes `git_dir` for a Git directory. A `HEAD` that is a link counts even when
+/// what it names does not exist: that is how git once wrote a branch with no commit.
+fn has_head(git_dir: &Path) -> bool {
+    std::fs::symlink_metadata(git_dir.join("HEAD")).is_ok_and(|meta| !meta.is_dir())
+}
+
 /// The shared Git directory of a linked worktree's own one, `<shared>/worktrees/<name>`. Told
 /// by where it is, not by the `gitdir` file in it, which a session could have written.
 fn shared_dir_of_worktree(git_dir: &Path) -> Option<PathBuf> {
     let holder = git_dir.parent()?;
     let shared = holder.parent()?;
-    (holder.file_name()? == "worktrees" && shared.join("HEAD").is_file())
-        .then(|| shared.to_path_buf())
+    (holder.file_name()? == "worktrees" && has_head(shared)).then(|| shared.to_path_buf())
 }
 
 /// Refuses a repository that is bare or keeps its files somewhere else.
@@ -89,11 +94,7 @@ fn check_layout(git_dir: &Path) -> Result<(), String> {
                 git_dir.display()
             )
         })?;
-    let set = crate::engine::git_reader::config_values_with_origin(
-        checkout,
-        &["core.bare", "core.worktree"],
-    )
-    .map_err(|error| {
+    let set = crate::engine::git_reader::config_entries_with_origin(checkout).map_err(|error| {
         format!(
             "git could not say whether core.bare or core.worktree is set in {}: {}",
             checkout.display(),
@@ -109,6 +110,7 @@ fn check_layout(git_dir: &Path) -> Result<(), String> {
     };
     match set
         .iter()
+        .filter(|(entry, _)| matches!(entry.key.as_str(), "core.bare" | "core.worktree"))
         .find(|(entry, _)| !ordinary(&entry.key, &entry.value))
     {
         None => Ok(()),
@@ -127,7 +129,7 @@ pub(crate) fn check_commondirs(git_paths: &[PathBuf]) -> Result<(), String> {
     for path in git_paths {
         let Some(git_dir) = path
             .parent()
-            .filter(|dir| path.ends_with("commondir") && dir.join("HEAD").is_file())
+            .filter(|dir| path.ends_with("commondir") && has_head(dir))
         else {
             continue;
         };
@@ -173,6 +175,82 @@ pub(crate) fn check_commondirs(git_paths: &[PathBuf]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Most files a chain of includes may have before it is refused as unreadable.
+const MAX_CONFIG_FILES: usize = 64;
+
+/// The files that `checkout`'s Git settings include from inside `writable`: a setting in one
+/// of them counts like one in `.git/config`. An include that is off now (`includeIf`) counts
+/// too, because what turns it on may be the session's to change. A file that is not there yet
+/// is listed; one that cannot be read is an error.
+pub(crate) fn included_config_files(
+    checkout: &Path,
+    writable: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let dot_git = checkout.join(".git");
+    if !dot_git.is_file() && !has_head(&dot_git) {
+        return Ok(Vec::new());
+    }
+    let refuse = |what: &Path, why: String| {
+        format!(
+            "Fail-closed: cannot tell which files the Git settings of {} include: {}: {why}",
+            checkout.display(),
+            what.display()
+        )
+    };
+    let mut queue: Vec<PathBuf> = crate::engine::git_reader::config_entries_with_origin(checkout)
+        .map_err(|error| refuse(checkout, CommandError::into_message(error)))?
+        .into_iter()
+        .filter_map(|(_, origin)| Some(checkout.join(origin.strip_prefix("file:")?)))
+        .collect();
+    let (mut seen, mut included) = (BTreeSet::new(), BTreeSet::new());
+    while let Some(file) = queue.pop() {
+        if !seen.insert(file.clone()) || !file.exists() {
+            continue;
+        }
+        if seen.len() > MAX_CONFIG_FILES {
+            return Err(refuse(&file, format!("more than {MAX_CONFIG_FILES} files")));
+        }
+        let config =
+            gix::config::File::from_path_no_includes(file.clone(), gix::config::Source::Local)
+                .map_err(|error| refuse(&file, error.to_string()))?;
+        for section in config.sections() {
+            let name = section.header().name().to_ascii_lowercase();
+            if name != b"include" && name != b"includeif" {
+                continue;
+            }
+            for value in section.values("path") {
+                let raw = value.to_string();
+                let target = if raw.starts_with("%(prefix)/") {
+                    // Beside git's own program, which no session writes.
+                    continue;
+                } else if raw.starts_with('~') {
+                    crate::isolation::policy::expand_tilde_path(&raw)
+                        .ok_or_else(|| refuse(&file, format!("cannot read the path {raw}")))?
+                } else {
+                    file.parent().unwrap_or(checkout).join(&raw)
+                };
+                included.insert(target.clone());
+                queue.push(target);
+            }
+        }
+    }
+    let writable: Vec<PathBuf> = writable
+        .iter()
+        .map(|root| canonicalize_for_sandbox(root))
+        .collect();
+    included.retain(|file| {
+        let real = canonicalize_for_sandbox(file);
+        let named = file
+            .parent()
+            .zip(file.file_name())
+            .map(|(dir, name)| canonicalize_for_sandbox(dir).join(name));
+        writable.iter().any(|root| {
+            real.starts_with(root) || named.as_ref().is_some_and(|path| path.starts_with(root))
+        })
+    });
+    Ok(included.into_iter().collect())
 }
 
 /// Plans the protection of `protected` against a session that may write inside `writable`.
@@ -672,5 +750,66 @@ mod tests {
         let error = guard.place_stand_ins().unwrap_err();
         assert!(error.contains("not-yet"), "{error}");
         assert!(!own.exists());
+    }
+
+    /// Git once wrote `HEAD` as a link to the branch, and the branch need not exist.
+    #[test]
+    fn a_head_that_is_a_link_to_nothing_is_still_a_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        let repo = repo.canonicalize().unwrap();
+        let git = repo.join(".git");
+        std::fs::remove_file(git.join("HEAD")).unwrap();
+        let writable = std::slice::from_ref(&repo);
+        assert!(
+            guard_for(&repo, writable).place_stand_ins().is_err(),
+            "a folder that lacks only a HEAD is refused"
+        );
+        std::os::unix::fs::symlink("refs/heads/main", git.join("HEAD")).unwrap();
+        // Waylode itself does not take this for a repository, so it cannot ask git.
+        assert!(guard_for(&repo, writable).place_stand_ins().is_err());
+        assert!(!git.join("commondir").exists());
+        std::fs::write(git.join("commondir"), "/elsewhere").unwrap();
+        let paths = crate::isolation::policy::expand_protected_git_paths(&repo, None);
+        assert!(check_commondirs(&paths).is_err());
+    }
+
+    #[test]
+    fn files_the_settings_include_are_found_wherever_they_are_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, linked) = repo_with_everything(tmp.path());
+        let above = tmp.path().canonicalize().unwrap();
+        let config = repo.join(".git/config");
+        let own = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "{own}[include]\n\tpath = ../team.cfg\n\tpath = {}\n[includeIf \"onbranch:x\"]\n\tpath = ../later.cfg\n[INCLUDE]\n\tPath = ../absent.cfg\n",
+                above.join("outside.cfg").display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(repo.join("team.cfg"), "[user]\n\tx = 1\n").unwrap();
+        std::fs::write(repo.join("later.cfg"), "[include]\n\tpath = sub.cfg\n").unwrap();
+        std::fs::write(
+            above.join("outside.cfg"),
+            format!("[include]\n\tpath = {}\n", repo.join("deep.cfg").display()),
+        )
+        .unwrap();
+        for checkout in [&repo, &linked] {
+            let found = included_config_files(checkout, std::slice::from_ref(&repo)).unwrap();
+            let names: Vec<_> = found
+                .iter()
+                .map(|path| path.file_name().unwrap().to_str().unwrap())
+                .collect();
+            assert_eq!(names.len(), 5, "{names:?}");
+            for name in ["team.cfg", "later.cfg", "absent.cfg", "sub.cfg", "deep.cfg"] {
+                assert!(names.contains(&name), "{name}: {names:?}");
+            }
+        }
+        std::fs::write(repo.join("team.cfg"), "[broken\n").unwrap();
+        assert!(included_config_files(&repo, std::slice::from_ref(&repo)).is_err());
     }
 }

@@ -910,7 +910,7 @@ fn resolve_gitdir_and_common_from_dot_git(repo_root: &Path) -> (Option<PathBuf>,
     (None, None)
 }
 
-fn expand_tilde_path(raw: &str) -> Option<PathBuf> {
+pub(crate) fn expand_tilde_path(raw: &str) -> Option<PathBuf> {
     if raw == "~" {
         return std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
