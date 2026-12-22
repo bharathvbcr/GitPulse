@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -193,12 +193,14 @@ pub fn validate_broker_socket_path(path: &Path) -> Result<PathBuf, String> {
             "Fail-closed: broker socket path must be absolute: {raw}"
         ));
     }
-    for comp in path.components() {
-        if matches!(comp, Component::ParentDir | Component::CurDir) {
-            return Err(format!(
-                "Fail-closed: broker socket path must not contain traversal components: {raw}"
-            ));
-        }
+    // On the text: `Path::components` drops a `.` anywhere but at the start.
+    if raw
+        .split(std::path::is_separator)
+        .any(|part| part == "." || part == "..")
+    {
+        return Err(format!(
+            "Fail-closed: broker socket path must not contain traversal components: {raw}"
+        ));
     }
     // Check every prefix along the path for symlinks so a symlinked parent
     // directory or symlinked socket entry cannot redirect the sandbox rule.
@@ -1309,6 +1311,13 @@ mod tests {
             let clean_canon = real_dir.canonicalize().unwrap().join("broker.sock");
             assert!(validate_broker_socket_path(&clean_canon).is_ok());
             let _ = clean;
+            // The same directory, no symlink in it: only the spelling is wrong.
+            let dir = real_dir.canonicalize().unwrap();
+            for spelled in ["./broker.sock", "../real/broker.sock", "broker.sock/."] {
+                let path = PathBuf::from(format!("{}/{spelled}", dir.display()));
+                let err = validate_broker_socket_path(&path).unwrap_err();
+                assert!(err.contains("traversal"), "{spelled}: {err}");
+            }
         }
     }
 
