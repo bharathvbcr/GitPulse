@@ -349,6 +349,22 @@ impl Resolver {
         })
     }
 
+    /// Whether the corpus declares a non-member symbol in `family` that shadows
+    /// a host-global object name (e.g., `class Date`, `class Document`,
+    /// `function process`, `const window = ...`).
+    ///
+    /// Member declarations (`SymbolKind::Field` and `SymbolKind::Method`) live
+    /// on a receiver object (`foo.location`, `worker.process()`) and do not
+    /// shadow the runtime's global object.
+    pub(super) fn host_global_is_shadowed(&self, family: LangFamily, name: &str) -> bool {
+        self.symbol_index.get(name).is_some_and(|hits| {
+            hits.iter().any(|(_, kind, candidate_family, _)| {
+                family.admits(*candidate_family)
+                    && !matches!(kind, SymbolKind::Field | SymbolKind::Method)
+            })
+        })
+    }
+
     /// Whether the Rust corpus declares its own type/trait/module symbol
     /// shadowing a prelude type name. Preserves real corpus shadowing while
     /// allowing non-type symbols (such as `SymbolKind::Method` named `Drop`)
@@ -910,9 +926,13 @@ impl Resolver {
         // `std::fs::write()` is evidence about `std`. Both separators are
         // handled because Rust's `scoped_identifier` receivers use `::`.
         let root = Self::path_root(receiver);
-        let receiver_binding = match position {
-            UsePosition::Value { receiver_binding } => receiver_binding,
-            UsePosition::Type { .. } => None,
+        let (receiver_binding, receiver_kind, receiver_dom_type) = match position {
+            UsePosition::Value {
+                receiver_binding,
+                receiver_kind,
+                receiver_dom_type,
+            } => (receiver_binding, receiver_kind, receiver_dom_type),
+            UsePosition::Type { .. } => (None, None, None),
         };
 
         let declared = |slot: &str| {
@@ -1259,9 +1279,23 @@ impl Resolver {
         // the defect tier, which is the veto `is_prelude_type` opens with. The
         // file's own imports needed no test here — an import of the root
         // returned `External` several rungs above.
-        if !root_is_a_value_here && receiver == root && Self::receiver_is_property_path(receiver) {
+        // With AST-derived `ReceiverKind::PropertyPath`, multi-segment pure
+        // property paths (`process.env.PWD`, `window.location`, `document.body`)
+        // are proven free of intermediate calls, while `CallResult` chains
+        // (`JSON.stringify(x).trim()`) stay guarded. Legacy payloads without
+        // `receiver_kind` keep the conservative `receiver == root` requirement.
+        //
+        // The corpus veto ignores `SymbolKind::Field` and `SymbolKind::Method`
+        // so object properties or class methods named `location`, `process`, or
+        // `document` do not shadow the runtime global object.
+        let host_global_path_ok = match receiver_kind {
+            Some(devmap_extract::model::ReceiverKind::PropertyPath) => true,
+            Some(_) => false,
+            None => receiver == root && Self::receiver_is_property_path(receiver),
+        };
+        if !root_is_a_value_here && host_global_path_ok {
             if let Some(environment) = crate::builtins::host_global_object(family, root) {
-                if !self.family_declares(family, root) {
+                if !self.host_global_is_shadowed(family, root) {
                     return UnresolvedClass::HostGlobal {
                         environment: environment.to_string(),
                     };
@@ -1269,14 +1303,55 @@ impl Resolver {
             }
         }
 
-        // JS/TS string-literal receivers (`"x".repeat(4)`, `'a,b'.split(',')`,
-        // `` `hi ${name}`.trim() ``): classified strictly by receiver literal
-        // syntax, never by `callee_name`.
-        if family == LangFamily::JsTs
-            && matches!(position, UsePosition::Value { .. })
-            && Self::is_jsts_string_literal_receiver(receiver)
-        {
-            return UnresolvedClass::Builtin;
+        // JS/TS literal receivers (`"x".repeat(4)`, `/foo/.test(s)`,
+        // `[...items].map(f)`): classified strictly by AST receiver kind (with
+        // string-literal text fallback for cached payloads predating v147),
+        // never by `callee_name`.
+        if family == LangFamily::JsTs && matches!(position, UsePosition::Value { .. }) {
+            let is_literal = match receiver_kind {
+                Some(
+                    devmap_extract::model::ReceiverKind::StringLiteral
+                    | devmap_extract::model::ReceiverKind::RegexLiteral
+                    | devmap_extract::model::ReceiverKind::ArrayLiteral,
+                ) => true,
+                Some(_) => false,
+                None => Self::is_jsts_string_literal_receiver(receiver),
+            };
+            if is_literal {
+                return UnresolvedClass::Builtin;
+            }
+        }
+
+        // JS/TS/Svelte/HTML DOM-typed receivers: either a direct DOM call or
+        // property-chain receiver (`document.querySelector(...).click()`,
+        // `btn.classList.add(...)`, `el.closest('.row').getAttribute(...)`) or
+        // a local/module variable initialized from an unshadowed `document`
+        // query/creation API (`const btn = document.getElementById('x'); btn.click()`).
+        //
+        // Disabled whenever `document` or `Document` (or the propagated DOM
+        // type itself) is shadowed by a corpus declaration or file import.
+        if family == LangFamily::JsTs && matches!(position, UsePosition::Value { .. }) {
+            let dom_type = receiver_dom_type.or_else(|| {
+                (receiver == root)
+                    .then(|| receiver_binding.and_then(|b| b.dom_type))
+                    .flatten()
+            });
+            if let Some(dom_type) = dom_type {
+                let dom_name = dom_type.as_str();
+                let vetoed_by_import = local_gap.is_some_and(|imports| {
+                    imports.contains_key("Document") || imports.contains_key(dom_name)
+                }) || external.is_some_and(|imports| {
+                    imports.contains_key("Document") || imports.contains_key(dom_name)
+                });
+                if !vetoed_by_import
+                    && !self.host_global_is_shadowed(family, "document")
+                    && !self.prelude_type_is_shadowed(family, "Document")
+                    && crate::builtins::is_prelude_type(family, dom_name)
+                    && !self.prelude_type_is_shadowed(family, dom_name)
+                {
+                    return UnresolvedClass::Builtin;
+                }
+            }
         }
 
         // Rust call-result and chained receivers returning `Result`, `Option`,

@@ -1211,7 +1211,7 @@ impl ResolutionBudgetGap {
     /// on the raw text would let the sentence outgrow it. Fewer names than that
     /// is reported as such by [`Self::describe`]'s "sample of N", so a sample cut
     /// short says so.
-    fn bounded_sample<'a>(names: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    pub(crate) fn bounded_sample<'a>(names: impl IntoIterator<Item = &'a String>) -> Vec<String> {
         let mut sample = Vec::new();
         let mut bytes = 0usize;
         for name in names.into_iter().take(Self::SAMPLE) {
@@ -1367,57 +1367,101 @@ impl ResolutionResult {
     /// One gap per exceeded budget, sorted by budget name; empty when nothing
     /// was capped. See [`ResolutionBudgetGap`].
     pub fn budget_gaps(&self) -> Vec<ResolutionBudgetGap> {
-        use std::collections::{BTreeMap, BTreeSet};
-        use std::hash::{Hash, Hasher};
-        #[derive(Default)]
-        struct Acc {
-            /// Per name, the distinct targets each of its capped lists lost,
-            /// keyed by the list (its true count and retained prefix) so the
-            /// sites that share one list count it once.
-            truncated: BTreeMap<String, BTreeMap<u64, usize>>,
-            skipped: BTreeSet<String>,
-            sites: usize,
-        }
-        let mut by_limit: BTreeMap<String, Acc> = BTreeMap::new();
+        let mut acc = UnresolvedBudgetGapAccumulator::default();
         for row in &self.unresolved {
-            let Resolution::CappedGlobal {
-                candidates,
-                total,
-                limit,
-                ..
-            } = row.resolution.as_ref()
-            else {
-                continue;
-            };
-            let acc = by_limit.entry(limit.to_string()).or_default();
-            acc.sites += 1;
-            match total {
-                Some(total) => {
-                    // One name can have several lists (a Go name per package
-                    // directory, a name per language family). Each loses its
-                    // own candidates, so the loss is summed over every list of
-                    // the name, and a list many sites share is counted once.
-                    // `candidates` is the retained prefix, so it is short and
-                    // cheap to hash; two lists with the same true count and the
-                    // same prefix are the same list.
-                    let lost = total.saturating_sub(candidates.len());
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    total.hash(&mut hasher);
-                    candidates.hash(&mut hasher);
-                    acc.truncated
-                        .entry(row.callee_name.clone())
-                        .or_default()
-                        .insert(hasher.finish(), lost);
-                }
-                None => {
-                    acc.skipped.insert(row.callee_name.clone());
-                }
+            acc.record(row);
+        }
+        acc.finish()
+    }
+}
+
+/// Counts of unresolved references across the 9 classification tiers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnresolvedTierCounts {
+    pub builtin: usize,
+    pub host_global: usize,
+    pub local_binding: usize,
+    pub external: usize,
+    pub uninferred_receiver: usize,
+    pub unresolved_member: usize,
+    pub no_namesake: usize,
+    pub module_path: usize,
+    pub unattributed: usize,
+}
+
+impl UnresolvedTierCounts {
+    pub fn record(&mut self, class: &UnresolvedClass) {
+        match class {
+            UnresolvedClass::Builtin => self.builtin += 1,
+            UnresolvedClass::HostGlobal { .. } => self.host_global += 1,
+            UnresolvedClass::LocalBinding => self.local_binding += 1,
+            UnresolvedClass::External { .. } => self.external += 1,
+            UnresolvedClass::UninferredReceiver => self.uninferred_receiver += 1,
+            UnresolvedClass::UnresolvedMember => self.unresolved_member += 1,
+            UnresolvedClass::NoNamesake => self.no_namesake += 1,
+            UnresolvedClass::ModulePath => self.module_path += 1,
+            UnresolvedClass::Unresolved => self.unattributed += 1,
+        }
+    }
+
+    pub fn from_unresolved(rows: &[UnresolvedReference]) -> Self {
+        let mut counts = Self::default();
+        for row in rows {
+            counts.record(&row.class);
+        }
+        counts
+    }
+}
+
+/// Streaming accumulator for [`ResolutionResult::budget_gaps`].
+#[derive(Debug, Default)]
+pub struct UnresolvedBudgetGapAccumulator {
+    by_limit: std::collections::BTreeMap<String, BudgetGapLimitAcc>,
+}
+
+#[derive(Debug, Default)]
+struct BudgetGapLimitAcc {
+    truncated: std::collections::BTreeMap<String, std::collections::BTreeMap<u64, usize>>,
+    skipped: std::collections::BTreeSet<String>,
+    sites: usize,
+}
+
+impl UnresolvedBudgetGapAccumulator {
+    pub fn record(&mut self, row: &UnresolvedReference) {
+        use std::hash::{Hash, Hasher};
+        let Resolution::CappedGlobal {
+            candidates,
+            total,
+            limit,
+            ..
+        } = row.resolution.as_ref()
+        else {
+            return;
+        };
+        let acc = self.by_limit.entry(limit.to_string()).or_default();
+        acc.sites += 1;
+        match total {
+            Some(total) => {
+                let lost = total.saturating_sub(candidates.len());
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                total.hash(&mut hasher);
+                candidates.hash(&mut hasher);
+                acc.truncated
+                    .entry(row.callee_name.clone())
+                    .or_default()
+                    .insert(hasher.finish(), lost);
+            }
+            None => {
+                acc.skipped.insert(row.callee_name.clone());
             }
         }
-        by_limit
+    }
+
+    pub fn finish(self) -> Vec<ResolutionBudgetGap> {
+        self.by_limit
             .into_iter()
             .map(|(limit, acc)| {
-                let names: BTreeSet<&String> =
+                let names: std::collections::BTreeSet<&String> =
                     acc.truncated.keys().chain(acc.skipped.iter()).collect();
                 ResolutionBudgetGap {
                     limit,
@@ -1434,6 +1478,207 @@ impl ResolutionResult {
                 }
             })
             .collect()
+    }
+}
+
+/// Compact record of an ambiguous/capped global call site needed by Stage 3 liveness.
+#[derive(Debug, Clone)]
+pub struct AmbiguousCallSite {
+    pub source_file: String,
+    pub source_symbol: String,
+    pub resolution: Arc<Resolution>,
+}
+
+/// Per-file unresolved counts needed by Stage 3 `resolution_rate`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileUnresolvedRateCounts {
+    pub total: usize,
+    pub explained: usize,
+    pub tiers: UnresolvedTierCounts,
+}
+
+/// Compact summary of all Stage 2 `UnresolvedReference` rows needed by Stage 3
+/// (`analyze_with_packages`) and Stage 4 (`unresolved_texts` deterministic
+/// interning + post-persist tier counts) without keeping all 1M+
+/// `UnresolvedReference` structs on heap.
+#[derive(Debug, Clone, Default)]
+pub struct UnresolvedAnalysisSummary {
+    pub total_unresolved: usize,
+    pub tier_counts: UnresolvedTierCounts,
+    pub budget_gaps: Vec<ResolutionBudgetGap>,
+    /// Per `source_file` unresolved totals, explained counts, and taxonomy tiers.
+    pub per_file_rates: std::collections::BTreeMap<String, FileUnresolvedRateCounts>,
+    /// Per namesake-veto `callee_name`: `(site_count, smallest (source_file, source_symbol))`.
+    pub namesake_veto_sites: std::collections::HashMap<String, (usize, (String, String))>,
+    /// `UnresolvedKind::Call` rows carrying `AmbiguousGlobal` or `CappedGlobal`.
+    pub ambiguous_call_sites: Vec<AmbiguousCallSite>,
+    /// `UnresolvedKind::Call` rows with reason
+    /// `"implicit receiver method is overridden by an indexed subtype"`:
+    /// `(source_file, source_symbol, callee_name)`.
+    pub implicit_override_sites: Vec<(String, String, String)>,
+    /// Distinct formatted `unresolved_texts` strings (`reason` debug format and
+    /// `class.label()`) observed across all streamed unresolved rows, for
+    /// deterministic sorted interning into `unresolved_texts` during Stage 4.
+    pub distinct_ledger_texts: std::collections::BTreeSet<String>,
+}
+
+/// The canonical namesake-veto predicate shared between streaming Stage 2
+/// accumulation and Stage 3 liveness analysis.
+pub fn is_namesake_veto_unresolved(row: &UnresolvedReference) -> bool {
+    matches!(
+        row.kind,
+        UnresolvedKind::Call | UnresolvedKind::Reference | UnresolvedKind::Route
+    ) && matches!(
+        row.class,
+        UnresolvedClass::UninferredReceiver
+            | UnresolvedClass::UnresolvedMember
+            | UnresolvedClass::Unresolved
+            | UnresolvedClass::LocalBinding
+    ) && match row.resolution.as_ref() {
+        Resolution::Unresolved { reason } => {
+            reason != "implicit receiver method is overridden by an indexed subtype"
+                && !(row.class == UnresolvedClass::LocalBinding
+                    && reason.starts_with("no resolution rung matched Type reference "))
+        }
+        _ => true,
+    }
+}
+
+/// Streaming accumulator that builds [`UnresolvedAnalysisSummary`] chunk-by-chunk
+/// during Stage 2 resolution.
+#[derive(Debug, Default)]
+pub struct UnresolvedAnalysisAccumulator {
+    total_unresolved: usize,
+    tier_counts: UnresolvedTierCounts,
+    budget_gaps: UnresolvedBudgetGapAccumulator,
+    per_file_rates: std::collections::BTreeMap<String, FileUnresolvedRateCounts>,
+    namesake_veto_sites: std::collections::HashMap<String, (usize, (String, String))>,
+    ambiguous_call_sites: Vec<AmbiguousCallSite>,
+    implicit_override_sites: Vec<(String, String, String)>,
+    distinct_ledger_texts: std::collections::BTreeSet<String>,
+    seen_reasons: std::collections::HashSet<String>,
+    scratch: String,
+}
+
+impl UnresolvedAnalysisAccumulator {
+    pub fn record(&mut self, row: &UnresolvedReference) {
+        use std::fmt::Write as _;
+        self.total_unresolved += 1;
+        self.tier_counts.record(&row.class);
+        self.budget_gaps.record(row);
+
+        let explained = row.class.is_explained();
+        let file_entry = self
+            .per_file_rates
+            .entry(row.source_file.clone())
+            .or_default();
+        file_entry.total += 1;
+        if explained {
+            file_entry.explained += 1;
+        }
+        file_entry.tiers.record(&row.class);
+
+        if is_namesake_veto_unresolved(row) && !row.callee_name.is_empty() {
+            match self.namesake_veto_sites.get_mut(row.callee_name.as_str()) {
+                Some((count, smallest)) => {
+                    *count += 1;
+                    let cmp = (row.source_file.as_str(), row.source_symbol.as_str())
+                        .cmp(&(smallest.0.as_str(), smallest.1.as_str()));
+                    if cmp == std::cmp::Ordering::Less {
+                        smallest.0.clear();
+                        smallest.0.push_str(&row.source_file);
+                        smallest.1.clear();
+                        smallest.1.push_str(&row.source_symbol);
+                    }
+                }
+                None => {
+                    self.namesake_veto_sites.insert(
+                        row.callee_name.clone(),
+                        (1, (row.source_file.clone(), row.source_symbol.clone())),
+                    );
+                }
+            }
+        }
+
+        if row.kind == UnresolvedKind::Call {
+            match row.resolution.as_ref() {
+                Resolution::AmbiguousGlobal { .. } | Resolution::CappedGlobal { .. } => {
+                    self.ambiguous_call_sites.push(AmbiguousCallSite {
+                        source_file: row.source_file.clone(),
+                        source_symbol: row.source_symbol.clone(),
+                        resolution: Arc::clone(&row.resolution),
+                    });
+                }
+                Resolution::Unresolved { reason }
+                    if reason == "implicit receiver method is overridden by an indexed subtype" =>
+                {
+                    self.implicit_override_sites.push((
+                        row.source_file.clone(),
+                        row.source_symbol.clone(),
+                        row.callee_name.clone(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        // Track distinct `unresolved_texts` strings for deterministic Stage 4 interning.
+        match row.resolution.as_ref() {
+            Resolution::Unresolved { reason } => {
+                if !self.seen_reasons.contains(reason.as_str()) {
+                    self.seen_reasons.insert(reason.clone());
+                    self.scratch.clear();
+                    let _ = write!(self.scratch, "Unresolved {{ reason: {reason:?} }}");
+                    self.distinct_ledger_texts.insert(self.scratch.clone());
+                }
+            }
+            other => {
+                self.scratch.clear();
+                let _ = write!(self.scratch, "{other:?}");
+                if !self.distinct_ledger_texts.contains(self.scratch.as_str()) {
+                    self.distinct_ledger_texts.insert(self.scratch.clone());
+                }
+            }
+        }
+        let label = row.class.label();
+        if !self.distinct_ledger_texts.contains(label) {
+            self.distinct_ledger_texts.insert(label.to_string());
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.total_unresolved = 0;
+        self.tier_counts = UnresolvedTierCounts::default();
+        self.budget_gaps = UnresolvedBudgetGapAccumulator::default();
+        self.per_file_rates.clear();
+        self.namesake_veto_sites.clear();
+        self.ambiguous_call_sites.clear();
+        self.implicit_override_sites.clear();
+        self.distinct_ledger_texts.clear();
+        self.seen_reasons.clear();
+    }
+
+    pub fn finish(self) -> UnresolvedAnalysisSummary {
+        UnresolvedAnalysisSummary {
+            total_unresolved: self.total_unresolved,
+            tier_counts: self.tier_counts,
+            budget_gaps: self.budget_gaps.finish(),
+            per_file_rates: self.per_file_rates,
+            namesake_veto_sites: self.namesake_veto_sites,
+            ambiguous_call_sites: self.ambiguous_call_sites,
+            implicit_override_sites: self.implicit_override_sites,
+            distinct_ledger_texts: self.distinct_ledger_texts,
+        }
+    }
+}
+
+impl UnresolvedAnalysisSummary {
+    pub fn from_unresolved(rows: &[UnresolvedReference]) -> Self {
+        let mut acc = UnresolvedAnalysisAccumulator::default();
+        for row in rows {
+            acc.record(row);
+        }
+        acc.finish()
     }
 }
 

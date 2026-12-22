@@ -23,6 +23,7 @@ pub mod gomod;
 pub mod gradle;
 #[cfg(feature = "parse")]
 pub mod heritage;
+pub mod intern;
 #[cfg(feature = "parse")]
 pub mod langcalls;
 #[cfg(feature = "parse")]
@@ -1944,6 +1945,27 @@ impl std::error::Error for ScanBudgetExceeded {}
 /// budget. Output order is the input order, so the result is independent of
 /// scheduling.
 #[cfg(feature = "parse")]
+pub fn extract_chunk_first_pass(
+    files: &[FileRef],
+    progress: Option<&progress::FileProgress>,
+    first_pass_budget: std::time::Duration,
+) -> Vec<Extraction> {
+    files
+        .par_iter()
+        .map(|f| {
+            let extraction = extract_file_with_budget(f.path, f.source, first_pass_budget);
+            // A budget refusal is not final yet; the retry reports it.
+            if let Some(progress) = progress {
+                if !extraction.is_budget_refusal() {
+                    progress.finish_file(false, extraction.is_parse_failure());
+                }
+            }
+            extraction
+        })
+        .collect()
+}
+
+#[cfg(feature = "parse")]
 pub fn extract_all_with_budgets(
     files: &[FileRef],
     progress: Option<&progress::FileProgress>,
@@ -1953,19 +1975,7 @@ pub fn extract_all_with_budgets(
     if let Some(progress) = progress {
         progress.start(files.len());
     }
-    let mut extractions: Vec<Extraction> = files
-        .par_iter()
-        .map(|f| {
-            let extraction = extract_file_with_budget(f.path, f.source, budgets.first_pass);
-            // A budget refusal is not final yet; the retry reports it.
-            if let Some(progress) = progress {
-                if !extraction.is_budget_refusal() {
-                    progress.finish_file(false, extraction.is_parse_failure());
-                }
-            }
-            extraction
-        })
-        .collect();
+    let mut extractions = extract_chunk_first_pass(files, progress, budgets.first_pass);
     let report = retry_budget_refusals(files, &mut extractions, progress, budgets, cancel);
     (extractions, report)
 }

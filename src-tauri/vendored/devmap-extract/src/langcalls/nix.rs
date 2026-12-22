@@ -81,6 +81,8 @@ pub fn extract_nix_call(
         callee_name,
         receiver_expr: receiver.or(inner_receiver),
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(node),
     });
 }

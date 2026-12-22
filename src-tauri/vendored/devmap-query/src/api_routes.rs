@@ -161,6 +161,126 @@ impl ScanReport {
     }
 }
 
+/// Convert a [`ScanReport`]'s incompleteness counters into structured honesty
+/// caveats so route commands emit the same `honesty` / `walk_incomplete`
+/// contract as every other query surface.
+pub fn scan_report_caveats(report: &ScanReport) -> crate::honesty::HonestySummary {
+    let mut summary = crate::honesty::HonestySummary::default();
+    if report.cancelled {
+        summary.push(crate::honesty::HonestyCaveat::WalkCap {
+            category: crate::honesty::HonestyCategory::CoverageGap,
+            count: (report.files_skipped_cancelled > 0).then_some(report.files_skipped_cancelled),
+            message: format!(
+                "client route scan was cancelled before completion ({} file(s) skipped); \
+                 counts are lower bounds",
+                report.files_skipped_cancelled
+            ),
+        });
+    }
+    if report.files_skipped_budget > 0 {
+        summary.push(crate::honesty::HonestyCaveat::WalkCap {
+            category: crate::honesty::HonestyCategory::NodeLimit,
+            count: Some(report.files_skipped_budget),
+            message: format!(
+                "client route scan skipped {} file(s) due to the file budget; consumer counts \
+                 are lower bounds",
+                report.files_skipped_budget
+            ),
+        });
+    }
+    if report.files_over_size > 0 {
+        summary.push_coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            Some(report.files_over_size),
+            format!(
+                "client route scan skipped {} file(s) exceeding the file size limit",
+                report.files_over_size
+            ),
+        );
+    }
+    if report.files_unreadable > 0 {
+        summary.push_coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            Some(report.files_unreadable),
+            format!(
+                "client route scan could not read {} file(s)",
+                report.files_unreadable
+            ),
+        );
+    }
+    if report.handler_sources_unavailable > 0 {
+        summary.push_coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            Some(report.handler_sources_unavailable),
+            format!(
+                "{} route handler source file(s) were unavailable or exceeded the scan budget",
+                report.handler_sources_unavailable
+            ),
+        );
+    }
+    if report.sites_dropped_budget > 0 {
+        summary.push(crate::honesty::HonestyCaveat::WalkCap {
+            category: crate::honesty::HonestyCategory::EdgeCap,
+            count: Some(report.sites_dropped_budget),
+            message: format!(
+                "client route scan dropped {} call site(s) due to the site budget; consumer \
+                 counts are lower bounds",
+                report.sites_dropped_budget
+            ),
+        });
+    }
+    if report.sites_unreadable_shape > 0 {
+        summary.push_coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            Some(report.sites_unreadable_shape),
+            format!(
+                "client route scan found {} call site(s) with dynamic or unreadable URL shapes \
+                 that could not be matched to routes",
+                report.sites_unreadable_shape
+            ),
+        );
+    }
+    summary
+}
+
+fn scan_json_caveats(scan: &Value) -> crate::honesty::HonestySummary {
+    let report = ScanReport {
+        cancelled: scan["cancelled"].as_bool().unwrap_or(false),
+        files_skipped_cancelled: scan["files_skipped_cancelled"].as_u64().unwrap_or(0) as usize,
+        files_skipped_budget: scan["files_skipped_budget"].as_u64().unwrap_or(0) as usize,
+        files_over_size: scan["files_over_size"].as_u64().unwrap_or(0) as usize,
+        files_unreadable: scan["files_unreadable"].as_u64().unwrap_or(0) as usize,
+        handler_sources_unavailable: scan["handler_sources_unavailable"].as_u64().unwrap_or(0)
+            as usize,
+        sites_dropped_budget: scan["sites_dropped_budget"].as_u64().unwrap_or(0) as usize,
+        sites_unreadable_shape: scan["sites_unreadable_shape"].as_u64().unwrap_or(0) as usize,
+        ..ScanReport::default()
+    };
+    scan_report_caveats(&report)
+}
+
+fn propagate_honesty_from_mapped(mapped: &Value, target: &mut Value) {
+    let Some(dst) = target.as_object_mut() else {
+        return;
+    };
+    if let Some(freshness) = mapped.get("source_freshness") {
+        dst.insert("source_freshness".to_string(), freshness.clone());
+        if let Some(reason) = mapped.get("walk_incomplete") {
+            dst.insert("walk_incomplete".to_string(), reason.clone());
+        }
+        if let Some(honesty) = mapped.get("honesty") {
+            dst.insert("honesty".to_string(), honesty.clone());
+        }
+    } else {
+        let scan_summary = scan_json_caveats(&mapped["scan"]);
+        crate::honesty::HonestyEnvelope::unverified(
+            "route map value has no store handle to verify working-tree freshness",
+        )
+        .with_summary(scan_summary)
+        .apply_to_json(dst);
+    }
+}
+
 /// Path parameters in every syntax the frameworks spell them.
 fn param_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
@@ -854,7 +974,7 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
         }));
     }
 
-    json!({
+    let mut out = json!({
         "routes": routes,
         "count": rows.len(),
         "scan": report.to_json(),
@@ -880,7 +1000,15 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
     middleware, which means not examined, never none. A named entry binds through a \
     `registers` edge; `symbol.resolution` says when it did not",
         },
-    })
+    });
+    if let Some(map) = out.as_object_mut() {
+        crate::honesty::HonestyEnvelope::unverified(
+            "in-memory graph value has no store handle to verify working-tree freshness",
+        )
+        .with_summary(scan_report_caveats(&report))
+        .apply_to_json(map);
+    }
+    out
 }
 
 /// Keep only routes matching `filter`, leaving the scan report intact.
@@ -1067,6 +1195,7 @@ pub fn shape_check_over(mapped: &Value, route_filter: Option<&str>) -> Value {
             out["recovery_action"] = rec.clone();
         }
     }
+    propagate_honesty_from_mapped(mapped, &mut out);
     out
 }
 
@@ -1175,11 +1304,18 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
     if !rows.iter().any(|row| route_row_matches_filter(row, target)) {
         // No route can match, so no client scan is needed; the miss still
         // names the close routes (from every row) like a scanned miss does.
-        return api_impact_miss(
+        let mut miss = api_impact_miss(
             target,
             &route_rows_for_hints(&rows),
             ScanReport::default().to_json(),
         );
+        if let Some(map) = miss.as_object_mut() {
+            crate::honesty::HonestyEnvelope::unverified(
+                "in-memory graph value has no store handle to verify working-tree freshness",
+            )
+            .apply_to_json(map);
+        }
+        return miss;
     }
     // One tree scan, not the Python's four.
     let mapped = route_map(root, graph, budget);
@@ -1203,7 +1339,9 @@ fn api_impact_over(mapped: &Value, target: &str) -> Value {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        return api_impact_miss(target, all_routes, mapped["scan"].clone());
+        let mut miss = api_impact_miss(target, all_routes, mapped["scan"].clone());
+        propagate_honesty_from_mapped(mapped, &mut miss);
+        return miss;
     };
 
     let shape = shape_check_over(mapped, route["path"].as_str().or(Some(target)));
@@ -1255,6 +1393,7 @@ fn api_impact_over(mapped: &Value, target: &str) -> Value {
             out["recovery_action"] = rec.clone();
         }
     }
+    propagate_honesty_from_mapped(mapped, &mut out);
     out
 }
 
@@ -1766,6 +1905,12 @@ pub fn route_map_from_store(
     if filter.is_some() {
         out["shown"] = json!(kept_rows.len());
     }
+    if let Some(map) = out.as_object_mut() {
+        crate::honesty::HonestyEnvelope::from_store(store)
+            .with_store_analysis_status(store)
+            .with_summary(scan_report_caveats(&report))
+            .apply_to_json(map);
+    }
     Ok(out)
 }
 
@@ -1807,11 +1952,13 @@ pub fn api_impact_from_store(
     if none_matched {
         // The filtered map is empty on a miss; the hints need every route.
         let (all_rows, _, _) = routes_from_store(root, store, &budget.cancel)?;
-        return Ok(api_impact_miss(
+        let mut miss = api_impact_miss(
             target,
             &route_rows_for_hints(&all_rows),
             mapped["scan"].clone(),
-        ));
+        );
+        propagate_honesty_from_mapped(&mapped, &mut miss);
+        return Ok(miss);
     }
     Ok(api_impact_over(&mapped, target))
 }

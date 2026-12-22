@@ -254,6 +254,8 @@ fn attribute_invocation(
             callee_name: stamp.macro_name.clone(),
             receiver_expr: None,
             receiver_chain: None,
+            receiver_kind: None,
+            receiver_dom_type: None,
             span: stamp.span.clone(),
         });
     }

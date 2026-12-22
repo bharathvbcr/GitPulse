@@ -1258,7 +1258,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// tuple fields) into `FieldType` references, `RUST_ELEMENT_SLOT`, `TypeQualifier`,
 /// `RUST_HELD_BY`, and `RUST_UPGRADE_SLOT`. A v145 Rust payload omits tuple-struct
 /// positional field types, leaving `self.0.method()` and `x.0.method()` unresolved.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "146";
+/// v147 adds AST-derived `ExtractedCall::receiver_kind` (`StringLiteral`,
+/// `RegexLiteral`, `ArrayLiteral`, `PropertyPath`, `CallResult`) and lightweight
+/// DOM type provenance (`ExtractedCall::receiver_dom_type`, `LocalBinding::dom_type`)
+/// for JS, TS, TSX, Svelte, and HTML so the resolver can distinguish pure
+/// host-global property paths from call results, classify regex/array literals,
+/// and resolve DOM-typed local bindings and property chains without matching by
+/// `callee_name` alone. A v146 payload omits those optional fields.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "147";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

@@ -38,11 +38,12 @@ use self::dependencies::{
     dependency_note, dependency_order, shadowed_symbol_count, DependencyFacts, InboundTarget,
 };
 use self::gaps::{
-    analysis_coverage_gap, analysis_status_gap, attribution_coverage_gap, empty_ask_gap,
-    empty_result_gap, empty_semantic_gap, empty_single_term_ask_note,
-    empty_single_term_search_note, empty_single_term_semantic_note, failed_parse_note,
-    file_edge_coverage_gap, qualify_response, query_file, rank_symbol_rows, ranking_coverage_gap,
-    search_coverage_gap, CallBlindStarts, RadiusSide, MAX_CALL_BLIND_FILES_CHECKED,
+    analysis_coverage_gap, analysis_status_gap, analysis_status_gap_from_status,
+    attribution_coverage_gap, empty_ask_gap, empty_result_gap, empty_semantic_gap,
+    empty_single_term_ask_note, empty_single_term_search_note, empty_single_term_semantic_note,
+    failed_parse_note, file_edge_coverage_gap, qualify_response, query_file, rank_symbol_rows,
+    ranking_coverage_gap, search_coverage_gap, CallBlindStarts, RadiusSide,
+    MAX_CALL_BLIND_FILES_CHECKED,
 };
 use self::hits::{
     cap_source_span, hit_from_stored, literal_site_tokens, resolve_skeleton_path,
@@ -63,6 +64,27 @@ use self::traversal::{
     TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges, BLAST_LAYER_NODE_SAMPLE};
+
+fn attach_composite_caveats<T>(
+    resp: &mut Response<T>,
+    corpus_gap: Option<&str>,
+    churn_caveat: Option<&str>,
+) {
+    if let Some(gap) = corpus_gap {
+        resp.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            None,
+            gap,
+        ));
+    }
+    if let Some(note) = churn_caveat {
+        resp.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            None,
+            note,
+        ));
+    }
+}
 
 fn validate_blast_cursor_bounds(cursor: Option<&BlastBandCursor>) -> anyhow::Result<()> {
     let Some(cursor) = cursor else {
@@ -1410,12 +1432,9 @@ impl<'a> StoreQueryEngine<'a> {
             ));
         };
         let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
-        let resolution = if walk.unresolved_seeds {
-            ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
-            }
-        } else {
-            ResolutionAvailability::Available
+        let resolution = match walk.unavailable_reason() {
+            Some(reason) => ResolutionAvailability::Unavailable { reason },
+            None => ResolutionAvailability::Available,
         };
         let mut honesty = walk.honesty_summary();
         let mut notes_sink = budget_take(Vec::<ResolvedEdge>::new(), 0, |_| EDGE_TOKENS);
@@ -1914,15 +1933,33 @@ path, or `file::symbol` for both `from` and `to`"
                 radius_side,
                 analysis_status_gap(index.analysis()),
             )?;
-            let coverage_gap = devmap_analyze::combine_reasons(
-                devmap_analyze::combine_reasons(corpus, attribution),
-                call_blind.reason(),
+            let mut envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                crate::model::SourceFreshness::default(),
             );
+            if let Some(gap) = corpus {
+                envelope.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, gap);
+            }
+            if let Some(gap) = attribution {
+                envelope.push_coverage_gap(
+                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    None,
+                    gap,
+                );
+            }
+            if let Some(caveat) = call_blind.honesty_caveat() {
+                envelope.push_caveat(caveat);
+            }
             let unavailable_with_recovery =
-                |reason: String, recovery: Option<crate::model::RecoveryHint>| {
+                |reason: String,
+                 recovery: Option<crate::model::RecoveryHint>,
+                 extra: Option<crate::honesty::HonestySummary>| {
                     let mut response =
                         unavailable_response(ResolutionAvailability::Unavailable { reason });
-                    response.walk_incomplete = coverage_gap.clone();
+                    let mut env = envelope.clone();
+                    if let Some(extra) = extra {
+                        env.extend_summary(extra);
+                    }
+                    env.apply_honesty_to_response(&mut response);
                     response.recovery = recovery;
                     response
                 };
@@ -1934,7 +1971,7 @@ path, or `file::symbol` for both `from` and `to`"
                 PathSearch::NoPath => {
                     if from_indexed && to_indexed {
                         let reason = format!("no indexed path from {from:?} to {to:?}");
-                        return Ok(unavailable_with_recovery(reason, None));
+                        return Ok(unavailable_with_recovery(reason, None, None));
                     }
                     let from_candidates = if from_indexed {
                         Vec::new()
@@ -2007,7 +2044,7 @@ path, or `file::symbol` for both `from` and `to`"
                         (!to_indexed).then_some(to),
                         suggestions,
                     );
-                    return Ok(unavailable_with_recovery(reason, Some(hint)));
+                    return Ok(unavailable_with_recovery(reason, Some(hint), None));
                 }
                 // A limit stopped the walk, so the graph was never asked. Saying
                 // "no path" here is how an agent concludes two symbols are
@@ -2033,11 +2070,32 @@ path, or `file::symbol` for both `from` and `to`"
                     };
                     let (reason, hint) =
                         crate::recovery::path_exhausted_hint(from, to, &limits, visited);
-                    return Ok(unavailable_with_recovery(reason, Some(hint)));
+                    let stop = TraversalStop {
+                        depth_capped,
+                        node_capped,
+                        ..TraversalStop::default()
+                    };
+                    let mut stop_summary = crate::honesty::HonestySummary::from_traversal_stop(
+                        &stop, max_depth, max_nodes,
+                    );
+                    if stop_summary.is_empty() {
+                        stop_summary.push(crate::honesty::HonestyCaveat::WalkCap {
+                            category: crate::honesty::HonestyCategory::NodeLimit,
+                            count: Some(visited),
+                            message: format!(
+                                "path search exhausted {limits} after visiting {visited} node(s)"
+                            ),
+                        });
+                    }
+                    return Ok(unavailable_with_recovery(
+                        reason,
+                        Some(hint),
+                        Some(stop_summary),
+                    ));
                 }
             };
             let mut response = atomic_budget_take(path, req.token_budget, |_| 25);
-            response.walk_incomplete = coverage_gap;
+            envelope.apply_honesty_to_response(&mut response);
             Ok(response)
         })
     }
@@ -3890,9 +3948,21 @@ path, or `file::symbol` for both `from` and `to`"
         // Nearest first, then alphabetically — ranked before the budgeter cuts.
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
         let mut response = budget_take(tests, list_budget, affected_test_tokens);
-        if walk.unresolved_seeds {
+        if let Some(reason) = walk.unavailable_reason() {
+            if walk.unresolved_seeds || response.items.is_empty() {
+                response.resolution = ResolutionAvailability::Unavailable { reason };
+            }
+        } else if walk.every_start_is_blind && response.items.is_empty() {
+            let detail = walk
+                .call_blind_caveat
+                .as_ref()
+                .map(|caveat| caveat.message())
+                .unwrap_or("target is in a language with no call extractor");
             response.resolution = ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
+                reason: format!(
+                    "{} has no measured affected tests: {detail}",
+                    targets.join(", ")
+                ),
             };
         }
         // A test list derived from a walk that stopped early is a lower bound,
@@ -3951,14 +4021,14 @@ path, or `file::symbol` for both `from` and `to`"
         let depth_cap = max_depth.min(MAX_TRAVERSAL_DEPTH);
         let mut seed_set: BTreeSet<(String, String)> = BTreeSet::new();
         let mut unmatched: Vec<String> = Vec::new();
+        let repo_root = self.latest_repo_root()?;
+        let normalized: Vec<String> = targets
+            .iter()
+            .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
+            .collect();
         let resolved_starts = match precomputed_starts {
             Some(starts) => starts,
             None => {
-                let repo_root = self.latest_repo_root()?;
-                let normalized: Vec<String> = targets
-                    .iter()
-                    .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
-                    .collect();
                 let target_refs: Vec<&str> = normalized.iter().map(|t| t.trim()).collect();
                 indexed_traversal_starts_batch(
                     index,
@@ -3969,13 +4039,24 @@ path, or `file::symbol` for both `from` and `to`"
                 )?
             }
         };
-        for (target, matched) in targets.iter().zip(resolved_starts) {
+        let mut unmatched_files: Vec<&str> = Vec::new();
+        for ((target, norm), matched) in targets.iter().zip(&normalized).zip(resolved_starts) {
             if matched.is_empty() {
                 unmatched.push(target.clone());
+                if let Some(file) = query_file(norm.trim()) {
+                    unmatched_files.push(file);
+                }
                 continue;
             }
             seed_set.extend(matched);
         }
+        let call_blind = self.call_blind_starts_with_summary(
+            seed_set
+                .iter()
+                .map(|(_, file)| file.as_str())
+                .chain(unmatched_files),
+            summary,
+        )?;
         let starts_dropped = seed_set.len().saturating_sub(TRAVERSAL_MAX_NODES);
         let seeds: Vec<(String, String)> = seed_set.into_iter().take(TRAVERSAL_MAX_NODES).collect();
         let mut walk = BlastWalk {
@@ -3992,9 +4073,18 @@ path, or `file::symbol` for both `from` and `to`"
             // The corpus half; the reached radius adds its own below.
             coverage_gap: analysis_status_gap(index.analysis()),
             attribution_gap: None,
+            call_blind_caveat: call_blind.honesty_caveat(),
+            call_blind_refusal: None,
+            every_start_is_blind: call_blind.every_start_is_blind(),
         };
         if walk.seeds.is_empty() {
             walk.unresolved_seeds = true;
+            if let Some(blind) = call_blind.reason() {
+                walk.call_blind_refusal = Some(format!(
+                    "{} has no indexed call edges: {blind}",
+                    targets.join(", ")
+                ));
+            }
             return Ok(walk);
         }
 
@@ -4127,6 +4217,14 @@ path, or `file::symbol` for both `from` and `to`"
         )?;
         walk.coverage_gap = corpus;
         walk.attribution_gap = radius;
+        if call_blind.every_start_is_blind() && walk.bands.is_empty() {
+            if let Some(blind) = call_blind.reason() {
+                walk.call_blind_refusal = Some(format!(
+                    "{} has no indexed call edges: {blind}",
+                    targets.join(", ")
+                ));
+            }
+        }
         Ok(walk)
     }
 
@@ -4668,7 +4766,11 @@ path, or `file::symbol` for both `from` and `to`"
                 )?;
                 if let Some(reason) = basis.delta_incomplete.clone() {
                     let mut groups = budget_take(Vec::new(), token_budget, clone_group_tokens);
-                    groups.walk_incomplete = Some(reason);
+                    crate::honesty::HonestyEnvelope::with_freshness(
+                        crate::model::SourceFreshness::default(),
+                    )
+                    .with_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, reason)
+                    .apply_honesty_to_response(&mut groups);
                     groups.delta_basis = Some(basis.clone());
                     let signed_symbols = candidates.iter().filter(|c| !c.is_block).count();
                     return Ok(CloneReport {
@@ -4701,7 +4803,15 @@ path, or `file::symbol` for both `from` and `to`"
                                 basis.delta_incomplete = Some(reason.clone());
                                 let mut groups =
                                     budget_take(Vec::new(), token_budget, clone_group_tokens);
-                                groups.walk_incomplete = Some(reason);
+                                crate::honesty::HonestyEnvelope::with_freshness(
+                                    crate::model::SourceFreshness::default(),
+                                )
+                                .with_coverage_gap(
+                                    crate::honesty::HonestyCategory::CoverageGap,
+                                    None,
+                                    reason,
+                                )
+                                .apply_honesty_to_response(&mut groups);
                                 groups.delta_basis = Some(basis.clone());
                                 let signed_symbols =
                                     candidates.iter().filter(|c| !c.is_block).count();
@@ -4803,7 +4913,11 @@ path, or `file::symbol` for both `from` and `to`"
                         basis.delta_incomplete = Some(reason.clone());
                     }
                     let mut groups = budget_take(Vec::new(), token_budget, clone_group_tokens);
-                    groups.walk_incomplete = Some(reason);
+                    crate::honesty::HonestyEnvelope::with_freshness(
+                        crate::model::SourceFreshness::default(),
+                    )
+                    .with_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, reason)
+                    .apply_honesty_to_response(&mut groups);
                     groups.delta_basis = delta_basis.clone();
                     return Ok(CloneReport {
                         index_state: IndexState::Ready,
@@ -4850,6 +4964,23 @@ path, or `file::symbol` for both `from` and `to`"
             }
 
             let mut groups = budget_take(matching, token_budget, clone_group_tokens);
+            let mut envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                crate::model::SourceFreshness::default(),
+            )
+            .with_store_analysis_status(self.store)
+            .with_store_pattern_recovered(self.store);
+            if summary.lsh_incomplete {
+                envelope.push_caveat(crate::honesty::HonestyCaveat::WalkCap {
+                    category: crate::honesty::HonestyCategory::CoverageGap,
+                    count: Some(summary.lsh_buckets_skipped),
+                    message: format!(
+                        "LSH near-clone scan skipped {} oversized bucket(s) affecting {} \
+                         candidate(s); clone groups are a lower bound",
+                        summary.lsh_buckets_skipped, summary.lsh_candidates_affected
+                    ),
+                });
+            }
+            envelope.apply_honesty_to_response(&mut groups);
             groups.delta_basis = delta_basis.clone();
             Ok(CloneReport {
                 index_state: IndexState::Ready,
@@ -4895,15 +5026,22 @@ path, or `file::symbol` for both `from` and `to`"
             let view = self.view();
             if view.latest_generation_id()?.is_none() {
                 let reason = "no persisted generation is available";
+                let oversized_symbols = unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.to_string(),
+                });
+                let god_files = unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.to_string(),
+                });
+                let completeness = CompositeCompleteness::from_responses([
+                    ResponseCompleteness::from(&oversized_symbols),
+                    ResponseCompleteness::from(&god_files),
+                ]);
                 return Ok(BloatReport {
                     index_state: IndexState::Ready,
                     recovery_action: None,
-                    oversized_symbols: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: reason.to_string(),
-                    }),
-                    god_files: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: reason.to_string(),
-                    }),
+                    completeness,
+                    oversized_symbols,
+                    god_files,
                     total_symbols: 0,
                     measured_symbols: 0,
                     unmeasured_symbols: 0,
@@ -4947,7 +5085,7 @@ path, or `file::symbol` for both `from` and `to`"
             };
 
             let mut edges = Vec::new();
-            if let Some((_, index)) = self.generation_edges_with_id()? {
+            let corpus_gap = if let Some((_, index)) = self.generation_edges_with_id()? {
                 for id in 0..index.len() as u32 {
                     if id & 4095 == 0 {
                         self.cancel.check()?;
@@ -4962,7 +5100,10 @@ path, or `file::symbol` for both `from` and `to`"
                     }
                     edges.push(resolved_edge_from_stored(stored)?);
                 }
-            }
+                analysis_status_gap(index.analysis())
+            } else {
+                analysis_status_gap(None)
+            };
             self.cancel.check()?;
 
             let churn = match repo_root.as_deref() {
@@ -4999,15 +5140,28 @@ path, or `file::symbol` for both `from` and `to`"
                 (sym, file)
             };
 
+            let mut oversized_symbols = budget_take(
+                summary.oversized_symbols,
+                symbol_budget,
+                oversized_symbol_tokens,
+            );
+            let mut god_files = budget_take(summary.god_files, file_budget, god_file_tokens);
+            let churn_caveat = summary.churn_truncated.then_some(
+                "git churn history window was truncated; churn counts and bloat scores are a lower bound",
+            );
+            attach_composite_caveats(&mut oversized_symbols, corpus_gap.as_deref(), churn_caveat);
+            attach_composite_caveats(&mut god_files, corpus_gap.as_deref(), churn_caveat);
+            let completeness = CompositeCompleteness::from_responses([
+                ResponseCompleteness::from(&oversized_symbols),
+                ResponseCompleteness::from(&god_files),
+            ]);
+
             Ok(BloatReport {
                 index_state: IndexState::Ready,
                 recovery_action: None,
-                oversized_symbols: budget_take(
-                    summary.oversized_symbols,
-                    symbol_budget,
-                    oversized_symbol_tokens,
-                ),
-                god_files: budget_take(summary.god_files, file_budget, god_file_tokens),
+                completeness,
+                oversized_symbols,
+                god_files,
                 total_symbols: summary.total_symbols,
                 measured_symbols: summary.measured_symbols,
                 unmeasured_symbols: summary.unmeasured_symbols,
@@ -5036,18 +5190,27 @@ path, or `file::symbol` for both `from` and `to`"
         self.exit(|| {
             let Some((gen_id, repo_root, files)) = self.latest_scope_inputs()? else {
                 let reason = "no persisted generation is available";
+                let god_nodes = unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.to_string(),
+                });
+                let circular_imports = unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.to_string(),
+                });
+                let hotspots = unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.to_string(),
+                });
+                let completeness = CompositeCompleteness::from_responses([
+                    ResponseCompleteness::from(&god_nodes),
+                    ResponseCompleteness::from(&circular_imports),
+                    ResponseCompleteness::from(&hotspots),
+                ]);
                 return Ok(GraphIntelReport {
                     index_state: IndexState::Ready,
                     recovery_action: None,
-                    god_nodes: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: reason.to_string(),
-                    }),
-                    circular_imports: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: reason.to_string(),
-                    }),
-                    hotspots: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: reason.to_string(),
-                    }),
+                    completeness,
+                    god_nodes,
+                    circular_imports,
+                    hotspots,
                     hotspots_computed: false,
                     hotspots_unavailable_reason: reason.to_string(),
                     hotspots_churn_truncated: false,
@@ -5185,21 +5348,36 @@ path, or `file::symbol` for both `from` and `to`"
                     }
                 };
 
+                let analysis_status = persisted.latest_analysis_status()?;
+                let corpus_gap = analysis_status_gap_from_status(analysis_status.as_ref());
+                let churn_caveat = churn.truncated.then_some(
+                    "git churn history window was truncated; hotspot churn counts and scores are a lower bound",
+                );
+                let mut god_nodes = budget_take_with_total(
+                    god_nodes,
+                    u32::try_from(god_nodes_total).unwrap_or(u32::MAX),
+                    god_budget,
+                    god_node_tokens,
+                );
+                let mut circular_imports =
+                    budget_take(circular_imports, cycle_budget, import_cycle_tokens);
+                let mut hotspots = budget_take(hotspots, hotspot_budget, hotspot_tokens);
+                attach_composite_caveats(&mut god_nodes, corpus_gap.as_deref(), None);
+                attach_composite_caveats(&mut circular_imports, corpus_gap.as_deref(), None);
+                attach_composite_caveats(&mut hotspots, corpus_gap.as_deref(), churn_caveat);
+                let completeness = CompositeCompleteness::from_responses([
+                    ResponseCompleteness::from(&god_nodes),
+                    ResponseCompleteness::from(&circular_imports),
+                    ResponseCompleteness::from(&hotspots),
+                ]);
+
                 return Ok(GraphIntelReport {
                     index_state: IndexState::Ready,
                     recovery_action: None,
-                    god_nodes: budget_take_with_total(
-                        god_nodes,
-                        u32::try_from(god_nodes_total).unwrap_or(u32::MAX),
-                        god_budget,
-                        god_node_tokens,
-                    ),
-                    circular_imports: budget_take(
-                        circular_imports,
-                        cycle_budget,
-                        import_cycle_tokens,
-                    ),
-                    hotspots: budget_take(hotspots, hotspot_budget, hotspot_tokens),
+                    completeness,
+                    god_nodes,
+                    circular_imports,
+                    hotspots,
                     hotspots_computed: churn.computed,
                     hotspots_unavailable_reason: churn.unavailable_reason,
                     hotspots_churn_truncated: churn.truncated,
@@ -5207,7 +5385,7 @@ path, or `file::symbol` for both `from` and `to`"
             }
 
             let mut edges = Vec::new();
-            if let Some((_, index)) = self.generation_edges_with_id()? {
+            let corpus_gap = if let Some((_, index)) = self.generation_edges_with_id()? {
                 for id in 0..index.len() as u32 {
                     if id & 4095 == 0 {
                         self.cancel.check()?;
@@ -5218,7 +5396,10 @@ path, or `file::symbol` for both `from` and `to`"
                     }
                     edges.push(resolved_edge_from_stored(index.stored_edge(id))?);
                 }
-            }
+                analysis_status_gap(index.analysis())
+            } else {
+                analysis_status_gap(None)
+            };
             self.cancel.check()?;
 
             let (symbol_sizes, _) = self.view().latest_symbol_sizes()?;
@@ -5300,12 +5481,29 @@ path, or `file::symbol` for both `from` and `to`"
                 }
             };
 
+            let mut god_nodes = budget_take(god_nodes, god_budget, god_node_tokens);
+            let mut circular_imports =
+                budget_take(circular_imports, cycle_budget, import_cycle_tokens);
+            let mut hotspots = budget_take(hotspots, hotspot_budget, hotspot_tokens);
+            let churn_caveat = intel.hotspots_churn_truncated.then_some(
+                "git churn history window was truncated; hotspot churn counts and scores are a lower bound",
+            );
+            attach_composite_caveats(&mut god_nodes, corpus_gap.as_deref(), None);
+            attach_composite_caveats(&mut circular_imports, corpus_gap.as_deref(), None);
+            attach_composite_caveats(&mut hotspots, corpus_gap.as_deref(), churn_caveat);
+            let completeness = CompositeCompleteness::from_responses([
+                ResponseCompleteness::from(&god_nodes),
+                ResponseCompleteness::from(&circular_imports),
+                ResponseCompleteness::from(&hotspots),
+            ]);
+
             Ok(GraphIntelReport {
                 index_state: IndexState::Ready,
                 recovery_action: None,
-                god_nodes: budget_take(god_nodes, god_budget, god_node_tokens),
-                circular_imports: budget_take(circular_imports, cycle_budget, import_cycle_tokens),
-                hotspots: budget_take(hotspots, hotspot_budget, hotspot_tokens),
+                completeness,
+                god_nodes,
+                circular_imports,
+                hotspots,
                 hotspots_computed: intel.hotspots_computed,
                 hotspots_unavailable_reason: intel.hotspots_unavailable_reason,
                 hotspots_churn_truncated: intel.hotspots_churn_truncated,

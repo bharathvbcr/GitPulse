@@ -842,6 +842,8 @@ pub(super) fn collect_site_bindings<'tree>(
         });
     let mut js_blocks = JsBlockIndex::default();
     let is_js_ts = matches!(lang, "javascript" | "typescript" | "tsx");
+    let has_js_dom_roots = is_js_ts && js_source_may_have_dom_roots(source);
+    let document_imported = has_js_dom_roots && js_file_imports_name(imports, "document");
     fn dotted_root(recv: &str) -> Option<&str> {
         let (first, _) = recv.split_once('.')?;
         (!first.is_empty()
@@ -969,6 +971,7 @@ pub(super) fn collect_site_bindings<'tree>(
                             held_by: None,
                             element_of,
                             lambda_param_of: None,
+                            dom_type: None,
                         });
                         break;
                     }
@@ -1103,6 +1106,18 @@ pub(super) fn collect_site_bindings<'tree>(
                             } else {
                                 None
                             };
+                            let dom_type = if has_js_dom_roots && declared_type.is_none() {
+                                js_dom_type_for_name(
+                                    node,
+                                    source,
+                                    name,
+                                    &mut js_blocks,
+                                    document_imported,
+                                    0,
+                                )
+                            } else {
+                                None
+                            };
                             sites.insert(LocalBinding {
                                 start_byte: span.start_byte,
                                 name: name.to_string(),
@@ -1112,6 +1127,7 @@ pub(super) fn collect_site_bindings<'tree>(
                                 held_by,
                                 element_of,
                                 lambda_param_of,
+                                dom_type,
                             });
                             emitted_binding = true;
                         }
@@ -1121,8 +1137,18 @@ pub(super) fn collect_site_bindings<'tree>(
             }
             ancestor = bounded_parent(scope);
         }
-        if !emitted_binding && has_js_elements {
-            if let Some(coll) = js_ts_element_of_at(node, None, source, name, &mut js_blocks) {
+        if !emitted_binding && (has_js_elements || has_js_dom_roots) {
+            let element_of = if has_js_elements {
+                js_ts_element_of_at(node, None, source, name, &mut js_blocks)
+            } else {
+                None
+            };
+            let dom_type = if has_js_dom_roots {
+                js_dom_type_for_name(node, source, name, &mut js_blocks, document_imported, 0)
+            } else {
+                None
+            };
+            if element_of.is_some() || dom_type.is_some() {
                 sites.insert(LocalBinding {
                     start_byte: span.start_byte,
                     name: name.to_string(),
@@ -1130,8 +1156,9 @@ pub(super) fn collect_site_bindings<'tree>(
                     declared_type: None,
                     initializer: None,
                     held_by: None,
-                    element_of: Some(coll),
+                    element_of,
                     lambda_param_of: None,
+                    dom_type,
                 });
             }
         }
@@ -1164,6 +1191,7 @@ pub(super) fn collect_site_bindings<'tree>(
                     held_by: None,
                     element_of: None,
                     lambda_param_of: None,
+                    dom_type: None,
                 });
             }
         }
@@ -3012,7 +3040,7 @@ pub(super) fn js_this_field_binding(
     }
     let object = left.child_by_field_name("object")?;
     let property = left.child_by_field_name("property")?;
-    if object.kind() != "this" || property.kind() != "property_identifier" {
+    if object.kind() != "this" || !is_js_property_ident_kind(property.kind()) {
         return None;
     }
     let mut right = assignment.child_by_field_name("right")?;
@@ -3033,7 +3061,7 @@ pub(super) fn js_this_field_binding(
         return None;
     }
     let field_name = get_node_text(property, source);
-    if !is_user_ident(&field_name) {
+    if !is_js_property_ident(&field_name) {
         return None;
     }
     (origin.id() == right.id()
@@ -3065,7 +3093,8 @@ fn js_field_initializer_binding(field_def: Node, origin: Node, source: &str) -> 
     }
     let name_node = field_def
         .child_by_field_name("name")
-        .filter(|n| n.kind() == "property_identifier")?;
+        .or_else(|| field_def.child_by_field_name("property"))
+        .filter(|n| is_js_property_ident_kind(n.kind()))?;
     let mut right = field_def.child_by_field_name("value")?;
     for _ in 0..4 {
         match right.kind() {
@@ -3093,7 +3122,7 @@ fn js_field_initializer_binding(field_def: Node, origin: Node, source: &str) -> 
         return None;
     }
     let field_name = get_node_text(name_node, source);
-    is_user_ident(&field_name).then(|| format!("this.{field_name}"))
+    is_js_property_ident(&field_name).then(|| format!("this.{field_name}"))
 }
 
 pub(super) fn js_field_is_static(node: Node, source: &str) -> bool {
@@ -3756,9 +3785,10 @@ pub(super) fn ts_field_bound_from_type(node: Node, source: &str) -> Option<Strin
     }
     let name_node = parent
         .child_by_field_name("name")
-        .filter(|n| n.kind() == "property_identifier")?;
+        .or_else(|| parent.child_by_field_name("property"))
+        .filter(|n| is_js_property_ident_kind(n.kind()))?;
     let field_name = get_node_text(name_node, source);
-    is_user_ident(&field_name).then(|| format!("this.{field_name}"))
+    is_js_property_ident(&field_name).then(|| format!("this.{field_name}"))
 }
 
 /// Builtin type name (`Array`, `string`, `number`, `boolean`, `bigint`, `symbol`)
@@ -4094,9 +4124,9 @@ fn js_collection_receiver_name(mut node: Node, source: &str) -> Option<String> {
         "member_expression" => {
             let obj = node.child_by_field_name("object")?;
             let prop = node.child_by_field_name("property")?;
-            if obj.kind() == "this" && prop.kind() == "property_identifier" {
+            if obj.kind() == "this" && is_js_property_ident_kind(prop.kind()) {
                 let field = get_node_text(prop, source);
-                is_user_ident(&field).then(|| format!("this.{field}"))
+                is_js_property_ident(&field).then(|| format!("this.{field}"))
             } else {
                 None
             }
@@ -4702,5 +4732,366 @@ pub(crate) fn node_span(node: Node) -> Span {
     Span {
         start_byte: node.start_byte(),
         end_byte: node.end_byte(),
+    }
+}
+
+/// Fast linear pre-check: a JS/TS file with no `document`, `Element`,
+/// `ShadowRoot`, or `DocumentFragment` token cannot produce any [`DomType`]
+/// binding or receiver hint, so DOM propagation skips it in O(n) bytes.
+fn js_source_may_have_dom_roots(source: &str) -> bool {
+    source.contains("document")
+        || source.contains("Element")
+        || source.contains("ShadowRoot")
+        || source.contains("DocumentFragment")
+}
+
+/// Whether `imports` binds `name` locally in this file (alias or named import).
+fn js_file_imports_name(imports: &[ExtractedImport], name: &str) -> bool {
+    imports.iter().any(|imp| {
+        imp.alias.as_deref() == Some(name) || imp.local_names.iter().any(|local| local == name)
+    })
+}
+
+/// Whether `name` is locally shadowed at `node` by a file import, enclosing
+/// callable parameter, local variable/function/class declaration, or preceding
+/// block declarator.
+fn js_name_is_locally_shadowed<'tree>(
+    node: Node<'tree>,
+    source: &str,
+    name: &str,
+    js_blocks: &mut JsBlockIndex<'tree>,
+    file_imported: bool,
+) -> bool {
+    if file_imported {
+        return true;
+    }
+    let use_byte = node.start_byte();
+    let mut cur = bounded_parent(node);
+    while let Some(scope) = cur {
+        if is_callable_node(scope)
+            && (js_callable_param_info(scope, source, name).is_some()
+                || with_scope_locals(scope, source, |locals| locals.contains(name)))
+        {
+            return true;
+        }
+        if matches!(
+            scope.kind(),
+            "statement_block"
+                | "program"
+                | "switch_case"
+                | "switch_default"
+                | "for_statement"
+                | "for_in_statement"
+        ) {
+            if js_blocks
+                .last_preceding_declarator(scope, use_byte, source, name)
+                .is_some()
+            {
+                return true;
+            }
+            if scope.kind() == "program" {
+                let mut cursor = scope.walk();
+                for stmt in scope.named_children(&mut cursor) {
+                    let decl = if stmt.kind() == "export_statement" {
+                        stmt.child_by_field_name("declaration").unwrap_or(stmt)
+                    } else {
+                        stmt
+                    };
+                    if matches!(
+                        decl.kind(),
+                        "function_declaration"
+                            | "generator_function_declaration"
+                            | "class_declaration"
+                    ) && get_child_text(decl, "name", source).as_deref() == Some(name)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        cur = bounded_parent(scope);
+    }
+    false
+}
+
+/// Extract a lightweight [`DomType`] from a TypeScript `type_annotation` node
+/// (including `HTMLElement | null` / `Element | undefined` unions).
+fn js_type_annotation_dom_type(type_ann: Node, source: &str) -> Option<DomType> {
+    let mut cur = type_ann.named_child(0)?;
+    for _ in 0..8 {
+        match cur.kind() {
+            "type_identifier" | "predefined_type" => {
+                return DomType::from_type_name(&get_node_text(cur, source));
+            }
+            "generic_type" => {
+                let name = cur.child_by_field_name("name")?;
+                return DomType::from_type_name(&get_node_text(name, source));
+            }
+            "parenthesized_type" | "readonly_type" => {
+                cur = cur.named_child(0)?;
+            }
+            "union_type" => {
+                let mut cursor = cur.walk();
+                let mut found: Option<DomType> = None;
+                for branch in cur.named_children(&mut cursor) {
+                    let text = get_node_text(branch, source);
+                    if matches!(text.as_str(), "null" | "undefined" | "void") {
+                        continue;
+                    }
+                    let dt = match branch.kind() {
+                        "type_identifier" | "predefined_type" => DomType::from_type_name(&text),
+                        "generic_type" => branch
+                            .child_by_field_name("name")
+                            .and_then(|n| DomType::from_type_name(&get_node_text(n, source))),
+                        _ => None,
+                    }?;
+                    match found {
+                        None => found = Some(dt),
+                        Some(prev) if prev == dt => {}
+                        Some(_) => return None,
+                    }
+                }
+                return found;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Infer a lightweight [`DomType`] for an identifier `name` used at `use_node`
+/// by walking outward through enclosing blocks and callables.
+fn js_dom_type_for_name<'tree>(
+    use_node: Node<'tree>,
+    source: &str,
+    name: &str,
+    js_blocks: &mut JsBlockIndex<'tree>,
+    document_imported: bool,
+    depth: usize,
+) -> Option<DomType> {
+    if depth > 4 || name == "document" || name.is_empty() {
+        return None;
+    }
+    let use_byte = use_node.start_byte();
+    let mut cur = bounded_parent(use_node);
+    while let Some(scope) = cur {
+        if is_callable_node(scope) {
+            if let Some((_, has_type, is_simple, param_node)) =
+                js_callable_param_info(scope, source, name)
+            {
+                if has_type && is_simple {
+                    if let Some(type_ann) = param_node.child_by_field_name("type") {
+                        return js_type_annotation_dom_type(type_ann, source);
+                    }
+                }
+                return None;
+            }
+        }
+        if matches!(
+            scope.kind(),
+            "statement_block"
+                | "program"
+                | "switch_case"
+                | "switch_default"
+                | "for_statement"
+                | "for_in_statement"
+        ) {
+            if let Some(decl) = js_blocks.last_preceding_declarator(scope, use_byte, source, name) {
+                let target = decl.child_by_field_name("name")?;
+                if target.kind() != "identifier" || use_byte < decl.end_byte() {
+                    return None;
+                }
+                if let Some(type_ann) = decl.child_by_field_name("type") {
+                    return js_type_annotation_dom_type(type_ann, source);
+                }
+                let value = decl.child_by_field_name("value")?;
+                return js_dom_expr_type(value, source, js_blocks, document_imported, depth + 1);
+            }
+        }
+        cur = bounded_parent(scope);
+    }
+    None
+}
+
+/// Infer a lightweight [`DomType`] for a JS/TS/TSX expression rooted in an
+/// unshadowed `document` query/creation API or a DOM-typed local/chain.
+fn js_dom_expr_type<'tree>(
+    expr: Node<'tree>,
+    source: &str,
+    js_blocks: &mut JsBlockIndex<'tree>,
+    document_imported: bool,
+    depth: usize,
+) -> Option<DomType> {
+    if depth > 6 {
+        return None;
+    }
+    let node = unwrap_js_transparent(expr);
+    match node.kind() {
+        "identifier" => {
+            let name = get_node_text(node, source);
+            if name == "document" {
+                return None;
+            }
+            js_dom_type_for_name(node, source, &name, js_blocks, document_imported, depth + 1)
+        }
+        "call_expression" => {
+            let mut func = unwrap_js_transparent(node.child_by_field_name("function")?);
+            if func.kind() == "generic_function" {
+                func = unwrap_js_transparent(func.child_by_field_name("function")?);
+            }
+            if func.kind() != "member_expression" {
+                return None;
+            }
+            let obj = unwrap_js_transparent(func.child_by_field_name("object")?);
+            let prop = get_child_text(func, "property", source)?;
+            if obj.kind() == "identifier" && get_node_text(obj, source) == "document" {
+                if js_name_is_locally_shadowed(
+                    obj,
+                    source,
+                    "document",
+                    js_blocks,
+                    document_imported,
+                ) {
+                    return None;
+                }
+                return match prop.as_str() {
+                    "getElementById" | "createElement" | "createElementNS" => {
+                        Some(DomType::HTMLElement)
+                    }
+                    "querySelector" | "elementFromPoint" => Some(DomType::Element),
+                    "querySelectorAll" => Some(DomType::NodeList),
+                    "getElementsByClassName"
+                    | "getElementsByTagName"
+                    | "getElementsByTagNameNS"
+                    | "getElementsByName" => Some(DomType::HTMLCollection),
+                    "createDocumentFragment" => Some(DomType::DocumentFragment),
+                    _ => None,
+                };
+            }
+            let base_ty = js_dom_expr_type(obj, source, js_blocks, document_imported, depth + 1)?;
+            if base_ty.is_element_like() {
+                return match prop.as_str() {
+                    "querySelector" | "closest" | "cloneNode" => Some(DomType::Element),
+                    "querySelectorAll" => Some(DomType::NodeList),
+                    "getElementsByClassName"
+                    | "getElementsByTagName"
+                    | "getElementsByTagNameNS" => Some(DomType::HTMLCollection),
+                    "getBoundingClientRect" => Some(DomType::DOMRect),
+                    _ => None,
+                };
+            }
+            None
+        }
+        "member_expression" => {
+            let obj = unwrap_js_transparent(node.child_by_field_name("object")?);
+            let prop = get_child_text(node, "property", source)?;
+            if obj.kind() == "identifier" && get_node_text(obj, source) == "document" {
+                if js_name_is_locally_shadowed(
+                    obj,
+                    source,
+                    "document",
+                    js_blocks,
+                    document_imported,
+                ) {
+                    return None;
+                }
+                return match prop.as_str() {
+                    "body" | "head" | "documentElement" | "activeElement" | "scrollingElement" => {
+                        Some(DomType::HTMLElement)
+                    }
+                    _ => None,
+                };
+            }
+            let base_ty = js_dom_expr_type(obj, source, js_blocks, document_imported, depth + 1)?;
+            if base_ty.is_element_like() {
+                return match prop.as_str() {
+                    "classList" => Some(DomType::DOMTokenList),
+                    "style" => Some(DomType::CSSStyleDeclaration),
+                    "dataset" => Some(DomType::DOMStringMap),
+                    "parentElement"
+                    | "firstElementChild"
+                    | "lastElementChild"
+                    | "nextElementSibling"
+                    | "previousElementSibling"
+                    | "offsetParent" => Some(DomType::HTMLElement),
+                    "children" => Some(DomType::HTMLCollection),
+                    "childNodes" => Some(DomType::NodeList),
+                    "shadowRoot" => Some(DomType::ShadowRoot),
+                    _ => None,
+                };
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Populate `ExtractedCall::receiver_dom_type` for JS/TS/TSX calls (including
+/// embedded Svelte and HTML scripts) whose receiver expression evaluates to a
+/// known DOM type (e.g. `document.querySelector(...).click()`, `btn.classList.add(...)`,
+/// `el.closest('.card').getAttribute('id')`).
+pub(super) fn stamp_js_dom_receiver_types<'tree>(
+    root: Node<'tree>,
+    source: &str,
+    imports: &[ExtractedImport],
+    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+    calls: &mut [ExtractedCall],
+) {
+    if !js_source_may_have_dom_roots(source) {
+        return;
+    }
+    let document_imported = js_file_imports_name(imports, "document");
+    let mut js_blocks = JsBlockIndex::default();
+    for call in calls.iter_mut() {
+        if walk_deadline_passed() {
+            break;
+        }
+        if call.receiver_expr.is_none()
+            || !matches!(
+                call.receiver_kind,
+                Some(ReceiverKind::CallResult | ReceiverKind::PropertyPath)
+            )
+        {
+            continue;
+        }
+        let Some(mut node) = site_nodes
+            .get(&(call.span.start_byte, call.span.end_byte))
+            .copied()
+            .or_else(|| root.descendant_for_byte_range(call.span.start_byte, call.span.end_byte))
+        else {
+            continue;
+        };
+        while node.kind() != "call_expression" {
+            let Some(parent) = bounded_parent(node) else {
+                break;
+            };
+            if parent.start_byte() == call.span.start_byte
+                && parent.end_byte() == call.span.end_byte
+            {
+                node = parent;
+            } else {
+                break;
+            }
+        }
+        if node.kind() != "call_expression" {
+            continue;
+        }
+        let Some(func) = node.child_by_field_name("function") else {
+            continue;
+        };
+        let mut target = unwrap_js_transparent(func);
+        if target.kind() == "generic_function" {
+            if let Some(inner) = target.child_by_field_name("function") {
+                target = unwrap_js_transparent(inner);
+            }
+        }
+        if target.kind() != "member_expression" {
+            continue;
+        }
+        let Some(object) = target.child_by_field_name("object") else {
+            continue;
+        };
+        call.receiver_dom_type =
+            js_dom_expr_type(object, source, &mut js_blocks, document_imported, 0);
     }
 }

@@ -695,14 +695,105 @@ pub struct PreviewCaller {
 /// as removed and every caller as breaking — the most alarming possible output,
 /// produced by a typo. `delta_available` is the gate, and `parse_status` says
 /// why when it is false.
+/// Borrowed completeness projection of any [`Response<T>`], erasing `T` so
+/// heterogeneous inner responses can be rolled up into one
+/// [`CompositeCompleteness`] summary.
+#[derive(Debug, Clone, Copy)]
+pub struct ResponseCompleteness<'a> {
+    pub truncated: bool,
+    pub walk_incomplete: Option<&'a str>,
+    pub honesty: &'a crate::honesty::HonestySummary,
+    pub source_freshness: &'a SourceFreshness,
+}
+
+impl<'a, T> From<&'a Response<T>> for ResponseCompleteness<'a> {
+    fn from(resp: &'a Response<T>) -> Self {
+        Self {
+            truncated: resp.truncated,
+            walk_incomplete: resp.walk_incomplete.as_deref(),
+            honesty: &resp.honesty,
+            source_freshness: &resp.source_freshness,
+        }
+    }
+}
+
+/// Shared top-level completeness and honesty contract embedded into composite
+/// report envelopes (`NeighborsReport`, `BloatReport`, `GraphIntelReport`) via
+/// `#[serde(flatten)]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompositeCompleteness {
+    /// True when any inner budgeted section was trimmed by the token budget.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Deduplicated incompleteness summary rolled up from inner sections;
+    /// omitted from JSON when complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_incomplete: Option<String>,
+    /// Deduplicated typed honesty caveats rolled up from inner sections;
+    /// omitted from JSON when empty.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::honesty::HonestySummary::is_empty"
+    )]
+    pub honesty: crate::honesty::HonestySummary,
+    /// Whole-tree source freshness for the generation behind this report.
+    #[serde(default)]
+    pub source_freshness: SourceFreshness,
+}
+
+impl CompositeCompleteness {
+    /// Roll up one or more inner [`Response`] values into a single
+    /// deduplicated top-level completeness summary.
+    pub fn from_responses<'a>(
+        responses: impl IntoIterator<Item = ResponseCompleteness<'a>>,
+    ) -> Self {
+        let mut truncated = false;
+        let mut honesty = crate::honesty::HonestySummary::default();
+        let mut source_freshness: Option<SourceFreshness> = None;
+
+        for resp in responses {
+            truncated |= resp.truncated;
+            if source_freshness.is_none() {
+                source_freshness = Some(resp.source_freshness.clone());
+            }
+            if !resp.honesty.is_empty() {
+                for caveat in &resp.honesty.caveats {
+                    if !honesty.caveats.contains(caveat) {
+                        honesty.push(caveat.clone());
+                    }
+                }
+                honesty.record_omitted_by_depth(resp.honesty.omitted_by_depth.clone());
+            } else if let Some(reason) = resp.walk_incomplete {
+                let legacy = crate::honesty::HonestySummary::from_legacy_reason(reason);
+                for caveat in legacy.caveats {
+                    if !honesty.caveats.contains(&caveat) {
+                        honesty.push(caveat);
+                    }
+                }
+            }
+        }
+
+        let walk_incomplete = honesty.legacy_walk_incomplete();
+        Self {
+            truncated,
+            walk_incomplete,
+            honesty,
+            source_freshness: source_freshness.unwrap_or_default(),
+        }
+    }
+}
+
 /// Top-level envelope for `devmap neighbors` / `devmap_neighbors` carrying
-/// typed index health alongside per-target neighbor entries.
+/// typed index health and rolled-up completeness alongside per-target neighbor
+/// entries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NeighborsReport {
     #[serde(default)]
     pub index_state: IndexState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub neighbors: Vec<Neighbors>,
 }
 
@@ -717,9 +808,17 @@ impl NeighborsReport {
                 )
             })
             .unwrap_or((IndexState::Ready, None));
+        let completeness =
+            CompositeCompleteness::from_responses(neighbors.iter().flat_map(|entry| {
+                [
+                    ResponseCompleteness::from(&entry.callers),
+                    ResponseCompleteness::from(&entry.callees),
+                ]
+            }));
         Self {
             index_state,
             recovery_action,
+            completeness,
             neighbors,
         }
     }
@@ -822,6 +921,8 @@ pub struct BloatReport {
     pub index_state: IndexState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub oversized_symbols: Response<devmap_analyze::OversizedSymbol>,
     pub god_files: Response<devmap_analyze::GodFile>,
     pub total_symbols: usize,
@@ -851,6 +952,8 @@ pub struct GraphIntelReport {
     pub index_state: IndexState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub god_nodes: Response<devmap_analyze::GodNode>,
     pub circular_imports: Response<devmap_analyze::ImportCycle>,
     pub hotspots: Response<devmap_analyze::Hotspot>,
@@ -1466,4 +1569,155 @@ pub struct SkeletonReport {
     pub resolution: ResolutionAvailability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryHint>,
+}
+
+#[cfg(test)]
+mod composite_completeness_tests {
+    use super::*;
+    use crate::honesty::{HonestyCategory, HonestyCaveat, HonestySummary};
+
+    fn blank_response<T>(freshness: SourceFreshness) -> Response<T> {
+        Response {
+            index_state: IndexState::Ready,
+            recovery_action: None,
+            source_freshness: freshness,
+            items: Vec::new(),
+            shown: 0,
+            hidden: 0,
+            total: 0,
+            truncated: false,
+            tokens_used: 0,
+            resolution: ResolutionAvailability::Available,
+            walk_incomplete: None,
+            honesty: HonestySummary::default(),
+            note: None,
+            rungs: None,
+            dead_clusters: None,
+            dead_clusters_truncated: 0,
+            dead_clusters_incomplete: None,
+            unreachable_files: None,
+            unreachable_files_detailed: None,
+            unwired_candidates: None,
+            unwired_candidates_detailed: None,
+            unwired_excluded: None,
+            unwired_incomplete: None,
+            excluded: None,
+            unresolved_namesakes: None,
+            scope: None,
+            recovery: None,
+            access_accounting: None,
+            delta_basis: None,
+        }
+    }
+
+    #[test]
+    fn clean_rollup_omits_empty_walk_incomplete_and_honesty_and_keeps_required_fields() {
+        let freshness = SourceFreshness::verified(true, 7);
+        let a: Response<u32> = blank_response(freshness.clone());
+        let b: Response<String> = blank_response(freshness.clone());
+
+        let completeness = CompositeCompleteness::from_responses([
+            ResponseCompleteness::from(&a),
+            ResponseCompleteness::from(&b),
+        ]);
+        assert!(!completeness.truncated);
+        assert!(completeness.walk_incomplete.is_none());
+        assert!(completeness.honesty.is_empty());
+        assert_eq!(completeness.source_freshness, freshness);
+
+        let value = serde_json::to_value(&completeness).expect("serialize completeness");
+        assert_eq!(value["truncated"], serde_json::json!(false));
+        assert_eq!(value["source_freshness"]["fresh"], serde_json::json!(true));
+        assert!(
+            value.get("walk_incomplete").is_none(),
+            "clean completeness must omit walk_incomplete: {value}"
+        );
+        assert!(
+            value.get("honesty").is_none(),
+            "clean completeness must omit empty honesty: {value}"
+        );
+    }
+
+    #[test]
+    fn rollup_deduplicates_caveats_merges_legacy_reasons_and_propagates_truncation() {
+        let freshness = SourceFreshness::verified(false, 9);
+        let mut a: Response<u32> = blank_response(freshness.clone());
+        a.truncated = true;
+        a.add_honesty_caveat(HonestyCaveat::coverage_gap(
+            HonestyCategory::CoverageGap,
+            None,
+            "the analysis is partial: 1 file failed to parse",
+        ));
+
+        let mut b: Response<String> = blank_response(freshness.clone());
+        b.add_honesty_caveat(HonestyCaveat::coverage_gap(
+            HonestyCategory::CoverageGap,
+            None,
+            "the analysis is partial: 1 file failed to parse",
+        ));
+        b.add_honesty_caveat(HonestyCaveat::coverage_gap(
+            HonestyCategory::CoverageGap,
+            None,
+            "git churn history window was truncated",
+        ));
+
+        let mut c: Response<i32> = blank_response(freshness.clone());
+        c.walk_incomplete = Some("legacy producer cap".to_string());
+
+        let completeness = CompositeCompleteness::from_responses([
+            ResponseCompleteness::from(&a),
+            ResponseCompleteness::from(&b),
+            ResponseCompleteness::from(&c),
+        ]);
+        assert!(completeness.truncated);
+        assert_eq!(completeness.source_freshness, freshness);
+        assert_eq!(
+            completeness.honesty.caveats.len(),
+            3,
+            "duplicate caveat must be deduplicated: {:?}",
+            completeness.honesty.caveats
+        );
+        let walk = completeness
+            .walk_incomplete
+            .as_deref()
+            .expect("walk_incomplete present");
+        assert!(walk.contains("1 file failed to parse"));
+        assert!(walk.contains("git churn history window was truncated"));
+        assert!(walk.contains("legacy producer cap"));
+    }
+
+    #[test]
+    fn neighbors_report_flattens_composite_completeness_from_inner_entries() {
+        let freshness = SourceFreshness::verified(true, 42);
+        let mut callers = blank_response(freshness.clone());
+        callers.truncated = true;
+        callers.add_honesty_caveat(HonestyCaveat::coverage_gap(
+            HonestyCategory::CoverageGap,
+            None,
+            "the analysis is partial: 2 files skipped",
+        ));
+        let mut callees = blank_response(freshness.clone());
+        callees.add_honesty_caveat(HonestyCaveat::coverage_gap(
+            HonestyCategory::CoverageGap,
+            None,
+            "the analysis is partial: 2 files skipped",
+        ));
+
+        let report = NeighborsReport::from_entries(vec![Neighbors {
+            target: "foo".to_string(),
+            callers,
+            callees,
+        }]);
+        let json = serde_json::to_value(&report).expect("serialize NeighborsReport");
+        assert_eq!(json["truncated"], serde_json::json!(true));
+        assert_eq!(json["source_freshness"]["fresh"], serde_json::json!(true));
+        assert_eq!(
+            json["honesty"]["caveats"].as_array().map(Vec::len),
+            Some(1),
+            "duplicate caveats across callers/callees must deduplicate: {json}"
+        );
+        assert!(json["walk_incomplete"]
+            .as_str()
+            .is_some_and(|s| s.contains("2 files skipped")));
+    }
 }

@@ -278,6 +278,308 @@ fn git_env(command: &mut Command) {
         .env("GIT_LITERAL_PATHSPECS", "1");
 }
 
+/// Prefix for scratch object directories created by [`ObjectQuarantine`].
+const QUARANTINE_NAME_PREFIX: &str = "dc-proc-quarantine-";
+
+/// A quarantine lives only for a single bounded read operation, so any leftover
+/// directory older than this belongs to a process that crashed or was SIGKILLed
+/// without running its `Drop` guard.
+const QUARANTINE_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// Upper bounds for one best-effort stale-quarantine sweep so a crowded temp
+/// directory never stalls setup.
+const QUARANTINE_SWEEP_REMOVALS: usize = 32;
+const QUARANTINE_SWEEP_ENTRIES: usize = 10_000;
+
+/// Attempts at a fresh scratch directory name before failing closed.
+const QUARANTINE_NAME_ATTEMPTS: usize = 8;
+
+/// Monotonic sequence counter for unique quarantine directory names.
+static QUARANTINE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A scratch Git object directory that is deleted when dropped.
+///
+/// Read-only commands that must write temporary Git objects (such as
+/// `git merge-tree --write-tree`) would otherwise write loose trees and blobs
+/// into the repository's `.git/objects`. Running them through this guard sets:
+///
+/// - `GIT_OBJECT_DIRECTORY` to a private scratch directory owned by this guard,
+///   so all object writes land outside the repository;
+/// - `GIT_ALTERNATE_OBJECT_DIRECTORIES` to the repository's common object
+///   directory, so Git can still read every existing object (including the
+///   repository's own `info/alternates`);
+/// - and removes the scratch directory on `Drop`.
+#[derive(Debug)]
+pub struct ObjectQuarantine {
+    dir: PathBuf,
+    alternates: std::ffi::OsString,
+}
+
+impl ObjectQuarantine {
+    /// Creates a new object quarantine for `repo` under the system temporary
+    /// directory.
+    ///
+    /// Resolves the repository's common object directory, validates it against
+    /// platform list separators, performs a best-effort sweep of stale
+    /// quarantine directories, and creates a private scratch directory. Fails
+    /// closed on any setup error so callers never fall back to mutating
+    /// `.git/objects`.
+    pub fn new(repo: &Path) -> Result<Self, Failure> {
+        Self::new_in(repo, &std::env::temp_dir())
+    }
+
+    /// Like [`Self::new`], placing the private scratch directory under
+    /// `temp_base` instead of `std::env::temp_dir()`.
+    pub fn new_in(repo: &Path, temp_base: &Path) -> Result<Self, Failure> {
+        let objects = resolve_common_objects_dir(repo)?;
+        // `join_paths` refuses a path holding the platform's list separator,
+        // which git could not read back as one directory. On Windows it does
+        // not refuse a `;`: it wraps the path in quotes, which git reads as a
+        // C-style string, where each `\` of the path starts an escape and the
+        // result names another directory. That is refused here instead.
+        let alternates = std::env::join_paths([&objects]).map_err(|e| Failure::Refused {
+            program: "git".to_string(),
+            reason: format!("object quarantine alternates path invalid: {e}"),
+        })?;
+        if cfg!(windows) && objects.to_string_lossy().contains(';') {
+            return Err(Failure::Refused {
+                program: "git".to_string(),
+                reason: format!(
+                    "object quarantine alternates path {} holds the list separator ';'",
+                    objects.display()
+                ),
+            });
+        }
+        // Best-effort sweep of stale directories left by crashed or killed
+        // processes; a sweep that cannot finish never blocks creating this one.
+        sweep_stale_quarantines(temp_base, QUARANTINE_STALE_AFTER);
+        let dir = create_private_quarantine_dir(temp_base)?;
+        Ok(Self { dir, alternates })
+    }
+
+    /// The private scratch directory receiving `GIT_OBJECT_DIRECTORY` writes.
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The `GIT_ALTERNATE_OBJECT_DIRECTORIES` value pointing at the
+    /// repository's common object directory.
+    pub fn alternates(&self) -> &OsStr {
+        &self.alternates
+    }
+
+    /// Applies `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+    /// to an existing [`Command`].
+    pub fn apply<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        command
+            .env("GIT_OBJECT_DIRECTORY", &self.dir)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.alternates)
+    }
+
+    /// Builds a guarded `git` command against `root` with object writes
+    /// redirected into this quarantine, preserving all [`git`] protections
+    /// including `GIT_NO_LAZY_FETCH=1` and partial-clone refusal.
+    pub fn git<I, S>(&self, root: &Path, args: I) -> Result<Command, Failure>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.git_with_program(OsStr::new("git"), root, args)
+    }
+
+    /// Like [`Self::git`] with an explicit `program` (for test doubles),
+    /// preserving all [`git_with_program`] protections.
+    pub fn git_with_program<I, S>(
+        &self,
+        program: &OsStr,
+        root: &Path,
+        args: I,
+    ) -> Result<Command, Failure>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut command = git_with_program(program, root, args)?;
+        self.apply(&mut command);
+        Ok(command)
+    }
+}
+
+impl Drop for ObjectQuarantine {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn resolve_common_objects_dir(repo: &Path) -> Result<PathBuf, Failure> {
+    let mut cmd = git(repo, ["rev-parse", "--git-common-dir"])?;
+    let captured = run_bounded(
+        &mut cmd,
+        Bounds {
+            deadline: GIT_HEAD_DEADLINE,
+            stdout_cap: 16 * 1024,
+            stderr_cap: 4096,
+        },
+    )?;
+    if !captured.status.success() || captured.stdout_truncated {
+        return Err(Failure::Refused {
+            program: "git".to_string(),
+            reason: format!(
+                "could not resolve git common dir for {} (exit {:?}): {}",
+                repo.display(),
+                captured.status.code(),
+                captured.stderr_trimmed()
+            ),
+        });
+    }
+    let raw_str = String::from_utf8(captured.stdout).map_err(|_| Failure::Refused {
+        program: "git".to_string(),
+        reason: format!(
+            "git rev-parse --git-common-dir returned non-UTF-8 output for {}",
+            repo.display()
+        ),
+    })?;
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Err(Failure::Refused {
+            program: "git".to_string(),
+            reason: format!(
+                "git rev-parse --git-common-dir returned empty path for {}",
+                repo.display()
+            ),
+        });
+    }
+    let raw_path = PathBuf::from(trimmed);
+    let common_dir = if raw_path.is_absolute() {
+        raw_path
+    } else {
+        repo.join(raw_path)
+    };
+    let objects_candidate = common_dir.join("objects");
+    let objects = std::fs::canonicalize(&objects_candidate).map_err(|error| Failure::Refused {
+        program: "git".to_string(),
+        reason: format!(
+            "repository object directory {} is not accessible: {error}",
+            objects_candidate.display()
+        ),
+    })?;
+    if !objects.is_absolute() || !objects.is_dir() {
+        return Err(Failure::Refused {
+            program: "git".to_string(),
+            reason: format!("{} is not a repository object directory", objects.display()),
+        });
+    }
+    Ok(objects)
+}
+
+fn create_private_quarantine_dir(base: &Path) -> Result<PathBuf, Failure> {
+    use std::sync::atomic::Ordering;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut last = String::new();
+    for _ in 0..QUARANTINE_NAME_ATTEMPTS {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_nanos();
+        let name = format!(
+            "{QUARANTINE_NAME_PREFIX}{}-{}-{nanos}",
+            std::process::id(),
+            QUARANTINE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = base.join(name);
+        #[cfg(unix)]
+        let builder = {
+            let mut builder = std::fs::DirBuilder::new();
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e.to_string(),
+            Err(error) => {
+                return Err(Failure::Refused {
+                    program: "git".to_string(),
+                    reason: format!(
+                        "could not create object quarantine directory {}: {error}",
+                        path.display()
+                    ),
+                });
+            }
+        }
+    }
+    Err(Failure::Refused {
+        program: "git".to_string(),
+        reason: format!(
+            "could not allocate unused object quarantine name under {} after {QUARANTINE_NAME_ATTEMPTS} attempts: {last}",
+            base.display()
+        ),
+    })
+}
+
+/// Best-effort removal of stale quarantine directories under `base` older than
+/// `older_than`: only real directories (never symlinks) matching
+/// [`QUARANTINE_NAME_PREFIX`] followed by ASCII digits and hyphens, owned by
+/// this user on Unix. Returns the number of directories removed.
+pub fn sweep_stale_quarantines(base: &Path, older_than: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.take(QUARANTINE_SWEEP_ENTRIES).flatten() {
+        if removed >= QUARANTINE_SWEEP_REMOVALS {
+            break;
+        }
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(QUARANTINE_NAME_PREFIX))
+        else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+            continue;
+        }
+        let path = entry.path();
+        // `symlink_metadata`: never follow a symlink planted under this name.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || !quarantine_owned_by_this_user(&meta) {
+            continue;
+        }
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= older_than);
+        if !old_enough {
+            continue;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "one audited libc::geteuid call to restrict stale quarantine sweeping to directories owned by this user"
+)]
+fn quarantine_owned_by_this_user(meta: &std::fs::Metadata) -> bool {
+    // SAFETY: `geteuid` reads this process's effective UID and cannot fail.
+    std::os::unix::fs::MetadataExt::uid(meta) == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn quarantine_owned_by_this_user(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
 /// The version a git binary reports, reduced to the numbers that decide what
 /// it honours.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3274,5 +3576,200 @@ mod tests {
         let _ = child.wait();
         let probe = signal_group(leader, Signal::Probe);
         assert!(probe.is_err());
+    }
+
+    fn count_loose_objects(objects_dir: &Path) -> usize {
+        let mut count = 0usize;
+        let Ok(entries) = std::fs::read_dir(objects_dir) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            if let Ok(sub) = std::fs::read_dir(entry.path()) {
+                count += sub.flatten().count();
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn object_quarantine_isolates_merge_tree_writes_and_cleans_up_on_drop() {
+        let root =
+            std::env::temp_dir().join(format!("dc-proc-quarantine-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let run_git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(["-C", root.to_str().unwrap()])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(root.join("shared.txt"), "base\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "base"]);
+        let base = run_git(&["rev-parse", "HEAD"]);
+
+        run_git(&["checkout", "-b", "br-a"]);
+        std::fs::write(root.join("shared.txt"), "branch a\n").unwrap();
+        run_git(&["commit", "-am", "a"]);
+        let sha_a = run_git(&["rev-parse", "HEAD"]);
+
+        run_git(&["checkout", &base]);
+        run_git(&["checkout", "-b", "br-b"]);
+        std::fs::write(root.join("shared.txt"), "branch b\n").unwrap();
+        run_git(&["commit", "-am", "b"]);
+        let sha_b = run_git(&["rev-parse", "HEAD"]);
+        run_git(&["checkout", "main"]);
+
+        let objects_dir = root.join(".git").join("objects");
+        let before_loose = count_loose_objects(&objects_dir);
+        let before_fsck = run_git(&["fsck", "--dangling", "--no-progress"]);
+
+        let scratch_dir: PathBuf;
+        {
+            let quarantine = ObjectQuarantine::new(&root).expect("quarantine setup");
+            scratch_dir = quarantine.path().to_path_buf();
+            assert!(scratch_dir.is_dir(), "scratch dir must exist while live");
+            let mut cmd = quarantine
+                .git(
+                    &root,
+                    [
+                        "merge-tree",
+                        "--write-tree",
+                        "--name-only",
+                        "--no-messages",
+                        "--stdin",
+                    ],
+                )
+                .expect("build quarantined git cmd");
+            let stdin = format!("{sha_a} {sha_b}\n");
+            let captured = run_bounded_with_stdin(
+                &mut cmd,
+                stdin.as_bytes(),
+                Bounds {
+                    deadline: Duration::from_secs(10),
+                    stdout_cap: 64 * 1024,
+                    stderr_cap: 16 * 1024,
+                },
+            )
+            .expect("quarantined merge-tree runs");
+            assert!(
+                captured.status.success(),
+                "merge-tree failed: {}",
+                captured.stderr_trimmed()
+            );
+            assert!(
+                count_loose_objects(&scratch_dir) > 0,
+                "quarantined merge-tree should write its temporary objects into the scratch dir"
+            );
+        }
+
+        assert!(
+            !scratch_dir.exists(),
+            "quarantine scratch dir must be deleted on drop"
+        );
+        let after_loose = count_loose_objects(&objects_dir);
+        let after_fsck = run_git(&["fsck", "--dangling", "--no-progress"]);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            after_loose, before_loose,
+            "quarantined merge-tree must not add loose objects to .git/objects"
+        );
+        assert_eq!(
+            after_fsck, before_fsck,
+            "quarantined merge-tree must not add dangling objects to .git/objects"
+        );
+    }
+
+    #[test]
+    fn object_quarantine_fails_closed_on_invalid_temp_base_and_non_repo() {
+        let tmp =
+            std::env::temp_dir().join(format!("dc-proc-quarantine-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Non-repo directory fails closed.
+        let non_repo = tmp.join("not-a-repo");
+        std::fs::create_dir_all(&non_repo).unwrap();
+        assert!(
+            ObjectQuarantine::new_in(&non_repo, &tmp).is_err(),
+            "non-repo must fail quarantine setup"
+        );
+
+        // Regular file as temp_base fails closed even on a valid repo.
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let status = Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "init", "-b", "main"])
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        let file_as_temp = tmp.join("not-a-dir");
+        std::fs::write(&file_as_temp, b"blocker").unwrap();
+        assert!(
+            ObjectQuarantine::new_in(&repo, &file_as_temp).is_err(),
+            "non-directory temp_base must fail quarantine setup"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sweep_stale_quarantines_removes_only_matching_stale_directories() {
+        let base =
+            std::env::temp_dir().join(format!("dc-proc-quarantine-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let matching_dir = base.join(format!("{QUARANTINE_NAME_PREFIX}12345-0-999"));
+        let non_matching_name = base.join("unrelated-dir");
+        let non_digit_suffix = base.join(format!("{QUARANTINE_NAME_PREFIX}abc"));
+        let target_dir = base.join("real-target");
+        std::fs::create_dir_all(&matching_dir).unwrap();
+        std::fs::create_dir_all(&non_matching_name).unwrap();
+        std::fs::create_dir_all(&non_digit_suffix).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        #[cfg(unix)]
+        let symlink_entry = {
+            let link = base.join(format!("{QUARANTINE_NAME_PREFIX}99999-1-111"));
+            std::os::unix::fs::symlink(&target_dir, &link).unwrap();
+            link
+        };
+
+        // Fresh directories are preserved when older_than is large.
+        assert_eq!(sweep_stale_quarantines(&base, Duration::from_secs(3600)), 0);
+        assert!(matching_dir.exists());
+
+        // With older_than = ZERO, only the matching real directory is removed.
+        assert_eq!(sweep_stale_quarantines(&base, Duration::ZERO), 1);
+        assert!(!matching_dir.exists());
+        assert!(non_matching_name.exists());
+        assert!(non_digit_suffix.exists());
+        assert!(target_dir.exists());
+        #[cfg(unix)]
+        assert!(symlink_entry.symlink_metadata().is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -256,15 +256,18 @@ pub fn reached_dynamically(path: &str, forms: &BTreeSet<&str>) -> bool {
 }
 
 /// Whether one resolved edge is evidence that another file depends on this one.
-fn is_wiring_evidence(edge: &ResolvedEdge) -> bool {
+fn is_wiring_evidence_fields(edge_kind: EdgeKind, confidence: f32) -> bool {
     if matches!(
-        edge.edge_kind,
+        edge_kind,
         EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf
     ) {
         return false;
     }
-    edge.edge_kind == EdgeKind::Imports
-        || confidence_millis(edge.confidence.0) >= EXTRACTED_FLOOR_MILLIS
+    edge_kind == EdgeKind::Imports || confidence_millis(confidence) >= EXTRACTED_FLOOR_MILLIS
+}
+
+fn is_wiring_evidence(edge: &ResolvedEdge) -> bool {
+    is_wiring_evidence_fields(edge.edge_kind, edge.confidence.0)
 }
 
 /// Iterative Tarjan's SCC over a file dependency graph.
@@ -451,6 +454,41 @@ pub fn extract_wiring_file_edges(
 /// production wiring evidence.
 pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) -> UnwiredScan {
     let (files, wiring_edges) = extract_unwired_repo_summary(extractions, edges);
+    unwired_candidates_from_summaries(&files, &wiring_edges)
+}
+
+/// [`unwired_candidates`] generalized over any [`devmap_resolve::interned::ResolutionView`].
+pub fn unwired_candidates_view<R: devmap_resolve::interned::ResolutionView>(
+    extractions: &[Extraction],
+    resolution: &R,
+) -> UnwiredScan {
+    let files: Vec<UnwiredFileSummary> = extractions
+        .iter()
+        .map(UnwiredFileSummary::from_extraction)
+        .collect();
+    let non_authoring: BTreeSet<&str> = files
+        .iter()
+        .filter(|f| f.is_non_authoring_importer)
+        .map(|f| f.file_path.as_str())
+        .collect();
+    let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+    let mut wiring_edges: Vec<(String, String)> = Vec::new();
+    for edge in resolution.edges_iter() {
+        if !is_wiring_evidence_fields(edge.edge_kind, edge.confidence.0)
+            || edge.source_file == edge.target_file
+        {
+            continue;
+        }
+        if non_authoring.contains(edge.source_file) {
+            continue;
+        }
+        if edge.target_file.starts_with("module:") {
+            continue;
+        }
+        if seen.insert((edge.source_file, edge.target_file)) {
+            wiring_edges.push((edge.source_file.to_string(), edge.target_file.to_string()));
+        }
+    }
     unwired_candidates_from_summaries(&files, &wiring_edges)
 }
 

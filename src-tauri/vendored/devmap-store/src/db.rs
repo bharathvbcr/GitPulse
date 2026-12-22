@@ -14,11 +14,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod breaking_cache;
 mod delta_reuse;
-pub use delta_reuse::DeltaGenerationPersist;
+#[cfg(feature = "parse")]
+pub(crate) use delta_reuse::{
+    encode_raw_deps_blob, encode_zst_bincode, release_freed_heap_pages, unique_temp_path,
+};
 #[cfg(feature = "parse")]
 pub use delta_reuse::{
-    encode_resolver_snapshot_zst, encode_seam_state_zst, serialize_delta_limits_json,
-    serialize_delta_usage_json,
+    encode_resolver_snapshot_zst, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,
+    serialize_delta_limits_json, serialize_delta_usage_json,
+};
+pub use delta_reuse::{
+    resolver_snapshot_sidecar_path, DeltaGenerationPersist, DeltaResolverPatchPersist,
+    StreamedDeltaFileState, TempBlobFile, DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD,
+    RESOLVER_SNAPSHOT_SIDECAR_NAME,
 };
 mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};
@@ -29,6 +37,8 @@ mod open;
 mod pending;
 mod query;
 mod write;
+#[cfg(feature = "parse")]
+pub(crate) use write::serialize_payload;
 
 /// A refusal this store raises itself — a future schema, a read-only file, a
 /// NUL in a search query, a Python-era database handed to `--db` — carried in
@@ -1106,6 +1116,17 @@ pub struct Store {
     /// unresolved calls are unchanged from the prior generation. Consumed and
     /// reset by the next `save_generation_*` call.
     trust_affected_resolution_scope: std::sync::atomic::AtomicBool,
+    /// One-shot hint set by incremental builders when `resolution` passed to
+    /// `save_generation_*` contains only the affected-file slice (plus all
+    /// `WiredTo` edges) rather than the full corpus. Consumed and reset by
+    /// the next `save_generation_*` call.
+    scoped_resolution_slice: std::sync::atomic::AtomicBool,
+    /// Number of `delta_file_state` rows decoded by
+    /// `load_delta_resolution_edges*` on this handle.
+    delta_file_state_rows_decoded: std::sync::atomic::AtomicU64,
+    /// Number of `file_payloads.extraction_json` rows decoded by
+    /// `latest_extractions_until` on this handle.
+    latest_extractions_rows_decoded: std::sync::atomic::AtomicU64,
     /// The latest generation's full edge set, kept for the life of that
     /// generation.
     ///
@@ -2401,8 +2422,8 @@ fn claim_matching_candidate<T: std::hash::Hash + PartialEq>(
 /// generation. Formatting per *edge* instead is 102,083 heap allocations held
 /// for the length of the write, for a value that takes one of a dozen values.
 #[cfg(feature = "parse")]
-fn edge_tuple<'a>(
-    edge: &'a ResolvedEdge,
+fn edge_tuple_ref<'a>(
+    edge: devmap_resolve::interned::EdgeRef<'a>,
     kind_labels: &'a std::collections::HashMap<EdgeKind, String>,
     source_file_id: u32,
     target_file_id: u32,
@@ -2410,8 +2431,8 @@ fn edge_tuple<'a>(
     EdgeTuple {
         source_file_id,
         target_file_id,
-        source_symbol: std::borrow::Cow::Borrowed(edge.source_symbol.as_str()),
-        target_symbol: std::borrow::Cow::Borrowed(edge.target_symbol.as_str()),
+        source_symbol: std::borrow::Cow::Borrowed(edge.source_symbol),
+        target_symbol: std::borrow::Cow::Borrowed(edge.target_symbol),
         edge_kind: std::borrow::Cow::Borrowed(kind_labels[&edge.edge_kind].as_str()),
         // Compared by bit pattern, which is what SQLite stores and what the read
         // path compares. `f64` has no `Eq`, and rounding the key would let two
@@ -2422,7 +2443,7 @@ fn edge_tuple<'a>(
         // resolution at all, which the resolver never produces —
         // `ResolvedEdge::new` takes one — and which the read path therefore
         // reports as `ResolutionSource::Reconstructed`.
-        resolution: edge.resolution.as_ref().map(|resolution| {
+        resolution: edge.resolution.map(|resolution| {
             std::borrow::Cow::Borrowed(crate::edge_index::resolution_kind_label(resolution))
         }),
         // How many candidates the ambiguous rung actually weighed, which since
@@ -2430,8 +2451,24 @@ fn edge_tuple<'a>(
         // produces. NULL for every other rung: a resolution that names one
         // target has no candidate list, and writing 1 there would make a certain
         // edge look like a one-candidate ambiguity.
-        candidate_total: crate::edge_index::ambiguous_candidate_total(edge.resolution.as_deref()),
+        candidate_total: crate::edge_index::ambiguous_candidate_total(edge.resolution),
     }
+}
+
+#[cfg(feature = "parse")]
+#[allow(dead_code)]
+fn edge_tuple<'a>(
+    edge: &'a ResolvedEdge,
+    kind_labels: &'a std::collections::HashMap<EdgeKind, String>,
+    source_file_id: u32,
+    target_file_id: u32,
+) -> EdgeTuple<'a> {
+    edge_tuple_ref(
+        devmap_resolve::interned::EdgeRef::from_resolved(edge),
+        kind_labels,
+        source_file_id,
+        target_file_id,
+    )
 }
 
 /// The same identity for one row of the unresolved-call ledger.
@@ -2583,6 +2620,34 @@ pub struct GenerationWriteOpts {
     /// Optional SQLite delta reuse metadata persisted atomically alongside the
     /// committed generation (`delta_resolution_meta` + `delta_file_state`).
     pub delta_state: Option<DeltaGenerationPersist>,
+}
+
+/// Optional temporary sidecar handles passed alongside [`GenerationWriteOpts`]
+/// on streaming cold/full builds so Stage 4 streams `file_payloads`,
+/// `unresolved_rows`, `delta_file_state`, and `resolver_snapshot_blob` directly
+/// from disk without keeping full-corpus buffers in RAM.
+#[derive(Debug, Clone, Default)]
+pub struct GenerationSidecars {
+    /// Optional temporary file holding the pre-compressed `resolver_snapshot_blob`
+    /// so cold builds do not keep the ~58 MiB buffer in memory across Stage 3/4.
+    pub resolver_snapshot_file: Option<std::sync::Arc<TempBlobFile>>,
+    /// Optional temporary Stage 2 sidecar holding pre-encoded `(file_path,
+    /// deps_blob, unresolved_blob)` chunks for streaming `delta_file_state`
+    /// inserts.
+    pub streamed_delta_file_state: Option<std::sync::Arc<StreamedDeltaFileState>>,
+    /// Optional Stage 1 extraction payload sidecar holding pre-serialized
+    /// `file_payloads` documents plus `literals`, `clone_blocks`, and
+    /// `source_code` so Stage 4 streams them directly into SQLite after
+    /// in-memory `Extraction` structs have shed those fields.
+    #[cfg(feature = "parse")]
+    pub streamed_extraction_payloads:
+        Option<std::sync::Arc<crate::reuse_cache::SpilledExtractionPayloads>>,
+    /// Optional Stage 2 unresolved sidecar streamed directly into
+    /// `unresolved_rows`, `generation_scoped_attribution_buckets`, and
+    /// `generation_summary_snapshots` without materializing
+    /// `Vec<UnresolvedReference>` on the heap.
+    #[cfg(feature = "parse")]
+    pub streamed_unresolved: Option<std::sync::Arc<crate::reuse_cache::StreamedUnresolvedSidecar>>,
 }
 
 /// Diagnostics from the most recent `save_generation_*` call on a [`Store`],
@@ -3430,12 +3495,16 @@ pub(crate) const OPTIONAL_RELATIONS: &[&str] = &[
     "generation_analysis_meta",
     "delta_resolution_meta",
     "delta_file_state",
+    "delta_bucket_deps",
+    "delta_resolver_patches",
+    "delta_patch_meta",
+    "delta_patch_prior_payloads",
 ];
 
 /// Serialise `ExtractedRoute::middleware` into the JSON array shape that
 /// `code_graph.rs` and `api_routes.rs` consume, or `None` when no middleware
 /// producer ran for this route (`None` vs `Some([])` is semantically distinct).
-pub(super) fn serialize_route_middleware(
+pub(crate) fn serialize_route_middleware(
     middleware: Option<&[devmap_extract::model::ExtractedMiddleware]>,
 ) -> Result<Option<String>> {
     let Some(entries) = middleware else {

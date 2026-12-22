@@ -282,6 +282,10 @@ impl<W: Write> ser::Serializer for &mut BinSerializer<W> {
     type SerializeStruct = Self;
     type SerializeStructVariant = Self;
 
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
     fn serialize_bool(self, v: bool) -> CodecResult<()> {
         self.push_byte(u8::from(v))
     }
@@ -689,6 +693,10 @@ impl<R: Read> BinDeserializer<R> {
 
 impl<'de, R: Read> de::Deserializer<'de> for &mut BinDeserializer<R> {
     type Error = CodecError;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
 
     fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> CodecResult<V::Value> {
         Err(CodecError("deserialize_any is not supported".to_string()))

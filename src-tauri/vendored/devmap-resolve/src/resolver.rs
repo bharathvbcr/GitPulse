@@ -186,9 +186,12 @@ fn evidence_bytes_of(candidates: &[(String, String)]) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UsePosition<'a> {
     /// A call or expression-position identifier, with its exact receiver
-    /// binding. Graph caller scopes cannot distinguish anonymous callbacks.
+    /// binding and optional AST receiver metadata. Graph caller scopes cannot
+    /// distinguish anonymous callbacks.
     Value {
         receiver_binding: Option<&'a LocalBinding>,
+        receiver_kind: Option<devmap_extract::model::ReceiverKind>,
+        receiver_dom_type: Option<devmap_extract::model::DomType>,
     },
     /// A type annotation. `types` names the value this annotation types — `t`
     /// for `t *testing.T` — when the extractor recorded one, because that is
@@ -209,6 +212,21 @@ impl<'a> UsePosition<'a> {
                     .local_binding_at(start_byte, Resolver::path_root(receiver))
                     .or_else(|| extraction.local_binding_at(start_byte, receiver))
             }),
+            receiver_kind: None,
+            receiver_dom_type: None,
+        }
+    }
+
+    fn call_at(extraction: &'a Extraction, call: &'a devmap_extract::model::ExtractedCall) -> Self {
+        let receiver = call.receiver_expr.as_deref();
+        Self::Value {
+            receiver_binding: receiver.and_then(|receiver| {
+                extraction
+                    .local_binding_at(call.span.start_byte, Resolver::path_root(receiver))
+                    .or_else(|| extraction.local_binding_at(call.span.start_byte, receiver))
+            }),
+            receiver_kind: call.receiver_kind,
+            receiver_dom_type: call.receiver_dom_type,
         }
     }
 }
@@ -1702,11 +1720,11 @@ mod index;
 
 mod resolve_all;
 pub use resolve_all::{
-    resolution_reuse_dir_name, ChunkFileOutput, DeltaResolutionPatch, ResolutionBudgetUsage,
-    ResolutionChunkSink, ResolutionEdgesSnapshot, ResolutionMetaSnapshot, ResolutionStateSnapshot,
-    ResolveReuse, ReuseBudgetReceipt, ReusedFileResolution, StreamedResolutionError,
-    StreamedResolutionSummary, DEFAULT_RESOLUTION_CHUNK_SIZE, RESOLUTION_REUSE_EPOCH,
-    RESOLUTION_REUSE_FORMAT,
+    resolution_reuse_dir_name, sort_file_unresolved, ChunkFileOutput, DeltaResolutionPatch,
+    ResolutionBudgetUsage, ResolutionChunkSink, ResolutionEdgesSnapshot, ResolutionMetaSnapshot,
+    ResolutionStateSnapshot, ResolveReuse, ReuseBudgetReceipt, ReusedFileResolution,
+    StreamedResolutionError, StreamedResolutionSummary, DEFAULT_RESOLUTION_CHUNK_SIZE,
+    RESOLUTION_REUSE_EPOCH, RESOLUTION_REUSE_FORMAT,
 };
 
 mod candidates;

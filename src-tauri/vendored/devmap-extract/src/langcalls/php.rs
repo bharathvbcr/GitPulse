@@ -146,6 +146,8 @@ pub(crate) fn extract_php_calls(
         callee_name,
         receiver_expr,
         receiver_chain,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(node),
     });
 }

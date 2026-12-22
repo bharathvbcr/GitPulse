@@ -103,6 +103,8 @@ pub fn extract_erlang_call(
         callee_name: site.callee,
         receiver_expr: site.receiver,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(site.span),
     });
 }

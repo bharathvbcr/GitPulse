@@ -25,6 +25,7 @@
 //!   keep out of verdicts.
 
 use devmap_extract::model::{EdgeKind, Extraction};
+use devmap_resolve::interned::{EdgeRef, ResolutionView};
 use devmap_resolve::model::{Resolution, ResolutionResult, ResolvedEdge};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -231,6 +232,23 @@ pub const DEAD_CLUSTER_MAX_NODES: usize = 400_000;
 /// edges connect file nodes only, liveness never reports a `SymbolKind::File`,
 /// and "a cluster of files" is not the claim this pass makes. It also shrinks
 /// the graph Tarjan walks by one node per file plus every import edge.
+fn is_symbol_edge_ref(edge: &EdgeRef<'_>) -> bool {
+    !matches!(
+        edge.edge_kind,
+        EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf | EdgeKind::Imports
+    )
+}
+
+fn is_reaching_edge_ref(edge: &EdgeRef<'_>) -> bool {
+    if !is_symbol_edge_ref(edge) {
+        return false;
+    }
+    !edge.resolution.is_some_and(|resolution| {
+        resolution.is_unproven_candidate_set()
+            || matches!(resolution, Resolution::Unresolved { .. })
+    })
+}
+
 fn is_symbol_edge(edge: &ResolvedEdge) -> bool {
     !matches!(
         edge.edge_kind,
@@ -269,24 +287,24 @@ fn is_reaching_edge(edge: &ResolvedEdge) -> bool {
 /// Both the qualified name and the short name are recorded, because a cluster
 /// member is identified by its full `file::Type.method` id while an unresolved
 /// row carries only the callee spelling.
-fn qualifying_symbols<'a>(
-    resolution: &'a ResolutionResult,
+fn qualifying_symbols<'a, R: ResolutionView>(
+    resolution: &'a R,
     unresolved_names: &'a BTreeSet<String>,
     test_scope: &crate::liveness::TestScopeIndex,
 ) -> BTreeSet<&'a str> {
     let mut named: BTreeSet<&'a str> = BTreeSet::new();
-    for edge in &resolution.edges {
-        if !is_symbol_edge(edge) {
+    for edge in resolution.edges_iter() {
+        if !is_symbol_edge_ref(&edge) {
             continue;
         }
-        if test_scope.is_test_source(&edge.source_file, &edge.source_symbol) {
+        if test_scope.is_test_source(edge.source_file, edge.source_symbol) {
             continue;
         }
-        if edge.resolution.as_deref().is_some_and(|resolution| {
+        if edge.resolution.is_some_and(|resolution| {
             resolution.is_unproven_candidate_set()
                 || matches!(resolution, Resolution::Unresolved { .. })
         }) {
-            named.insert(edge.target_symbol.as_str());
+            named.insert(edge.target_symbol);
         }
     }
     named.extend(unresolved_names.iter().map(String::as_str));
@@ -430,9 +448,9 @@ pub fn dead_clusters_with(
 /// peeled dead symbols across both `dead_symbols` and `dead_clusters`, and lets
 /// `unreachable_files` cover files made solely of dead chains, cycles, and
 /// cycle tails.
-pub(crate) fn dead_clusters_with_peeled(
+pub(crate) fn dead_clusters_with_peeled<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
     exempt: &BTreeSet<String>,
     unresolved_names: &BTreeSet<String>,
     peeled_dead: &BTreeSet<String>,
@@ -447,15 +465,15 @@ pub(crate) fn dead_clusters_with_peeled(
     let mut names: Vec<&str> = Vec::new();
     let mut reaching: Vec<(u32, u32)> = Vec::new();
 
-    for edge in &resolution.edges {
-        if !is_reaching_edge(edge) {
+    for edge in resolution.edges_iter() {
+        if !is_reaching_edge_ref(&edge) {
             continue;
         }
-        if test_scope.is_test_source(&edge.source_file, &edge.source_symbol) {
+        if test_scope.is_test_source(edge.source_file, edge.source_symbol) {
             continue;
         }
-        let source: &str = &edge.source_symbol;
-        let target: &str = &edge.target_symbol;
+        let source: &str = edge.source_symbol;
+        let target: &str = edge.target_symbol;
         if peeled_dead.contains(source) || peeled_dead.contains(target) {
             continue;
         }

@@ -2035,24 +2035,30 @@ impl<'a> QueryEngine<'a> {
 /// `ExtractionCoverage::degraded_reason` lands, so the counts it carries —
 /// files that failed to parse, were recovered by pattern, or were refused by
 /// discovery — come through verbatim from their one owner.
-pub(super) fn analysis_status_gap(
-    analysis: Option<&devmap_analyze::model::AnalysisDisclosure>,
+pub(super) fn analysis_status_gap_from_status(
+    status: Option<&devmap_analyze::model::AnalysisStatus>,
 ) -> Option<String> {
     use devmap_analyze::model::AnalysisStatus;
     // A generation exists but its analysis blob does not read back. That is a
     // check that could not run, and it must not answer like one that ran.
-    let Some(analysis) = analysis else {
+    let Some(status) = status else {
         return Some(
             "the analysis summary for this generation could not be read, so the coverage \
              behind this answer is unknown"
                 .to_string(),
         );
     };
-    match &analysis.status {
+    match status {
         AnalysisStatus::Ok => None,
         AnalysisStatus::Partial { reason } => Some(format!("the analysis is partial: {reason}")),
         AnalysisStatus::Timeout { reason } => Some(format!("the analysis timed out: {reason}")),
     }
+}
+
+pub(super) fn analysis_status_gap(
+    analysis: Option<&devmap_analyze::model::AnalysisDisclosure>,
+) -> Option<String> {
+    analysis_status_gap_from_status(analysis.map(|disclosure| &disclosure.status))
 }
 
 /// What a corpus-level gap means for a *search*, or `None` when there is none.

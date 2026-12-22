@@ -213,6 +213,61 @@ pub fn repository_output_schema() -> Value {
     })
 }
 
+/// JSON Schema for [`crate::honesty::HonestySummary`].
+pub fn honesty_summary_schema() -> Value {
+    json!({
+        "type": ["object", "null"],
+        "description": "Typed honesty caveats rolled up from inner sections; omitted when there are no caveats.",
+        "properties": {
+            "caveats": { "type": "array" },
+            "omitted_by_depth": { "type": "object" }
+        }
+    })
+}
+
+/// Attach the shared top-level [`crate::model::CompositeCompleteness`] fields
+/// (`truncated`, `walk_incomplete`, `honesty`, `source_freshness`) to a
+/// composite tool's `outputSchema`.
+///
+/// Marks `truncated` and `source_freshness` as required while keeping
+/// `walk_incomplete` and `honesty` optional so clean answers can omit them.
+pub fn with_composite_completeness_schema(mut schema: Value) -> Value {
+    let Some(object) = schema.as_object_mut() else {
+        return schema;
+    };
+    if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert(
+            "truncated".into(),
+            json!({
+                "type": "boolean",
+                "description": "True when any inner budgeted section was trimmed by the token budget."
+            }),
+        );
+        properties.insert(
+            "walk_incomplete".into(),
+            json!({
+                "type": ["string", "null"],
+                "description": "Deduplicated incompleteness summary rolled up from inner sections; omitted when complete."
+            }),
+        );
+        properties.insert("honesty".into(), honesty_summary_schema());
+        properties.insert("source_freshness".into(), source_freshness_schema());
+    }
+    match object.get_mut("required") {
+        Some(Value::Array(required)) => {
+            for field in ["truncated", "source_freshness"] {
+                if !required.iter().any(|value| value.as_str() == Some(field)) {
+                    required.push(json!(field));
+                }
+            }
+        }
+        _ => {
+            object.insert("required".into(), json!(["truncated", "source_freshness"]));
+        }
+    }
+    schema
+}
+
 /// Attach `repository` attribution as a required property on a tool's `outputSchema`.
 pub fn with_repository_output(mut schema: Value) -> Value {
     let Some(object) = schema.as_object_mut() else {
@@ -1376,5 +1431,71 @@ mod tests {
         stamp_json_index_health(&mut non_store, root, None);
         assert_eq!(non_store["index_state"], json!("ready"));
         assert!(non_store.get("recovery_action").is_none());
+    }
+
+    #[test]
+    fn with_composite_completeness_schema_enforces_required_and_optional_fields() {
+        let schema = with_composite_completeness_schema(json!({
+            "type": "object",
+            "properties": {
+                "index_state": {"type": "string"},
+                "neighbors": {"type": "array"}
+            },
+            "required": ["index_state", "neighbors"],
+            "additionalProperties": true
+        }));
+        let props = schema["properties"].as_object().expect("properties");
+        let required = schema["required"].as_array().expect("required");
+        for field in [
+            "truncated",
+            "walk_incomplete",
+            "honesty",
+            "source_freshness",
+        ] {
+            assert!(props.contains_key(field), "missing property {field}");
+        }
+        assert!(required.iter().any(|v| v.as_str() == Some("truncated")));
+        assert!(required
+            .iter()
+            .any(|v| v.as_str() == Some("source_freshness")));
+        assert!(!required
+            .iter()
+            .any(|v| v.as_str() == Some("walk_incomplete")));
+        assert!(!required.iter().any(|v| v.as_str() == Some("honesty")));
+
+        let clean = json!({
+            "index_state": "ready",
+            "neighbors": [],
+            "truncated": false,
+            "source_freshness": {"fresh": true, "generation_id": 1}
+        });
+        assert_eq!(
+            validate_output_against_schema("devmap_neighbors", &schema, &clean),
+            None
+        );
+
+        let degraded = json!({
+            "index_state": "ready",
+            "neighbors": [],
+            "truncated": true,
+            "walk_incomplete": "the analysis is partial: 1 file failed to parse",
+            "honesty": {"caveats": [{"kind": "coverage_gap", "category": "coverage_gap", "message": "the analysis is partial: 1 file failed to parse"}]},
+            "source_freshness": {"fresh": null, "reason": "unverified"}
+        });
+        assert_eq!(
+            validate_output_against_schema("devmap_neighbors", &schema, &degraded),
+            None
+        );
+
+        let missing_truncated = json!({
+            "index_state": "ready",
+            "neighbors": [],
+            "source_freshness": {"fresh": true}
+        });
+        assert!(
+            validate_output_against_schema("devmap_neighbors", &schema, &missing_truncated)
+                .is_some(),
+            "missing required truncated must fail validation"
+        );
     }
 }

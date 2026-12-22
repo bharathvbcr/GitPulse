@@ -397,7 +397,363 @@ impl GenerationSummarySnapshot {
     pub fn symbol_name_count(&self) -> usize {
         self.symbol_names.len()
     }
+}
 
+/// Compact interned record for one retained unattributed site in
+/// [`GenerationSummarySnapshotBuilder`].
+#[derive(Clone, Copy, Debug)]
+struct StreamedSummarySite {
+    file_raw_id: u32,
+    source_symbol_raw_id: u32,
+    callee_raw_id: u32,
+    ord: usize,
+    is_qualified_path: bool,
+}
+
+#[derive(Default)]
+struct BoundedStreamedTopSites {
+    entries: Vec<StreamedSummarySite>,
+    truncated: bool,
+}
+
+impl BoundedStreamedTopSites {
+    fn push(
+        &mut self,
+        entry: StreamedSummarySite,
+        files_raw: &[String],
+        source_symbols_raw: &[String],
+    ) {
+        let key_of = |e: &StreamedSummarySite| {
+            (
+                files_raw[e.file_raw_id as usize].as_str(),
+                source_symbols_raw[e.source_symbol_raw_id as usize].as_str(),
+                e.ord,
+            )
+        };
+        let new_key = key_of(&entry);
+        if self.entries.len() == SUMMARY_UNATTRIBUTED_SITES_PER_KEY {
+            self.truncated = true;
+            if let Some(last) = self.entries.last() {
+                if new_key >= key_of(last) {
+                    return;
+                }
+            }
+            let pos = self
+                .entries
+                .binary_search_by(|existing| key_of(existing).cmp(&new_key))
+                .unwrap_or_else(|p| p);
+            if pos < SUMMARY_UNATTRIBUTED_SITES_PER_KEY {
+                self.entries.insert(pos, entry);
+                self.entries.truncate(SUMMARY_UNATTRIBUTED_SITES_PER_KEY);
+            }
+        } else {
+            let pos = self
+                .entries
+                .binary_search_by(|existing| key_of(existing).cmp(&new_key))
+                .unwrap_or_else(|p| p);
+            self.entries.insert(pos, entry);
+        }
+    }
+}
+
+/// Streaming builder for [`GenerationSummarySnapshot`] that ingests unresolved
+/// references in bounded chunks without allocating a full-corpus
+/// `Vec<SummaryUnresolvedInput>`.
+///
+/// Produces a [`GenerationSummarySnapshot`] identical to
+/// [`GenerationSummarySnapshot::build`].
+pub struct GenerationSummarySnapshotBuilder {
+    generation_id: u32,
+    live_file_inputs: Vec<SummaryFileInput>,
+    live_symbol_names: BTreeSet<String>,
+    symbol_set: HashSet<String>,
+    files_raw: Vec<String>,
+    file_raw_ids: HashMap<String, u32>,
+    callees_raw: Vec<String>,
+    callee_raw_ids: HashMap<String, u32>,
+    source_symbols_raw: Vec<String>,
+    source_symbol_raw_ids: HashMap<String, u32>,
+    by_callee_map: HashMap<u32, BoundedStreamedTopSites>,
+    by_source_symbol_map: HashMap<u32, BoundedStreamedTopSites>,
+    by_source_file_map: HashMap<u32, BoundedStreamedTopSites>,
+    next_ord: usize,
+}
+
+impl GenerationSummarySnapshotBuilder {
+    pub fn new(
+        generation_id: u32,
+        live_file_inputs: Vec<SummaryFileInput>,
+        live_symbol_names: BTreeSet<String>,
+    ) -> Self {
+        let symbol_set: HashSet<String> = live_symbol_names.iter().cloned().collect();
+        Self {
+            generation_id,
+            live_file_inputs,
+            live_symbol_names,
+            symbol_set,
+            files_raw: Vec::new(),
+            file_raw_ids: HashMap::new(),
+            callees_raw: Vec::new(),
+            callee_raw_ids: HashMap::new(),
+            source_symbols_raw: Vec::new(),
+            source_symbol_raw_ids: HashMap::new(),
+            by_callee_map: HashMap::new(),
+            by_source_symbol_map: HashMap::new(),
+            by_source_file_map: HashMap::new(),
+            next_ord: 0,
+        }
+    }
+
+    fn intern(table: &mut Vec<String>, map: &mut HashMap<String, u32>, value: &str) -> u32 {
+        if let Some(&id) = map.get(value) {
+            return id;
+        }
+        let id = table.len() as u32;
+        table.push(value.to_string());
+        map.insert(value.to_string(), id);
+        id
+    }
+
+    /// Ingest one unresolved site into the streaming summary builder.
+    pub fn push_site(&mut self, site: SummaryUnresolvedInput<'_>) {
+        let ord = self.next_ord;
+        self.next_ord += 1;
+
+        if site.is_explained
+            || (site.receiver.is_some() && !self.symbol_set.contains(site.callee_name))
+        {
+            return;
+        }
+
+        let file_raw_id = Self::intern(
+            &mut self.files_raw,
+            &mut self.file_raw_ids,
+            site.source_file,
+        );
+        let source_symbol_raw_id = Self::intern(
+            &mut self.source_symbols_raw,
+            &mut self.source_symbol_raw_ids,
+            site.source_symbol,
+        );
+        let callee_raw_id = Self::intern(
+            &mut self.callees_raw,
+            &mut self.callee_raw_ids,
+            site.callee_name,
+        );
+        let entry = StreamedSummarySite {
+            file_raw_id,
+            source_symbol_raw_id,
+            callee_raw_id,
+            ord,
+            is_qualified_path: site.receiver.is_some_and(|r| r.contains("::")),
+        };
+
+        self.by_callee_map.entry(callee_raw_id).or_default().push(
+            entry,
+            &self.files_raw,
+            &self.source_symbols_raw,
+        );
+        self.by_source_symbol_map
+            .entry(source_symbol_raw_id)
+            .or_default()
+            .push(entry, &self.files_raw, &self.source_symbols_raw);
+        self.by_source_file_map
+            .entry(file_raw_id)
+            .or_default()
+            .push(entry, &self.files_raw, &self.source_symbols_raw);
+    }
+
+    /// Finalize the builder into a [`GenerationSummarySnapshot`].
+    pub fn finish(self) -> Result<GenerationSummarySnapshot, String> {
+        let mut file_set: BTreeSet<&str> = BTreeSet::new();
+        for f in &self.live_file_inputs {
+            file_set.insert(f.path.as_str());
+        }
+        for &raw_id in self.by_source_file_map.keys() {
+            file_set.insert(self.files_raw[raw_id as usize].as_str());
+        }
+        if file_set.len() > ID_MASK as usize {
+            return Err("file count exceeds 31-bit snapshot index limit".to_string());
+        }
+        let files: Vec<String> = file_set.into_iter().map(str::to_string).collect();
+        let file_id_of: HashMap<&str, u32> = files
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| (s.as_str(), idx as u32))
+            .collect();
+
+        let mut lang_map: BTreeMap<String, u16> = BTreeMap::new();
+        let mut languages: Vec<String> = Vec::new();
+        let mut get_lang_id = |lang: &str| -> Result<u16, String> {
+            if let Some(&id) = lang_map.get(lang) {
+                return Ok(id);
+            }
+            let id = u16::try_from(languages.len())
+                .map_err(|_| "language count exceeds u16::MAX".to_string())?;
+            languages.push(lang.to_string());
+            lang_map.insert(lang.to_string(), id);
+            Ok(id)
+        };
+
+        let mut live_files: Vec<FileMetaEntry> = Vec::with_capacity(self.live_file_inputs.len());
+        for f in &self.live_file_inputs {
+            let file_id = file_id_of[f.path.as_str()];
+            let language_id = get_lang_id(&f.language)?;
+            let display_language_id = get_lang_id(&f.display_language)?;
+            let mut flags = 0u8;
+            if f.is_clean {
+                flags |= FLAG_IS_CLEAN;
+            }
+            if f.is_call_blind {
+                flags |= FLAG_IS_CALL_BLIND;
+            }
+            live_files.push(FileMetaEntry {
+                file_id,
+                language_id,
+                display_language_id,
+                flags,
+            });
+        }
+        live_files.sort_by_key(|e| e.file_id);
+        live_files.dedup_by_key(|e| e.file_id);
+
+        let symbol_names: Vec<String> = self.live_symbol_names.into_iter().collect();
+
+        let mut callee_set: BTreeSet<&str> = BTreeSet::new();
+        for &raw_id in self.by_callee_map.keys() {
+            callee_set.insert(self.callees_raw[raw_id as usize].as_str());
+        }
+        for top in self.by_source_symbol_map.values() {
+            for entry in &top.entries {
+                callee_set.insert(self.callees_raw[entry.callee_raw_id as usize].as_str());
+            }
+        }
+        for top in self.by_source_file_map.values() {
+            for entry in &top.entries {
+                callee_set.insert(self.callees_raw[entry.callee_raw_id as usize].as_str());
+            }
+        }
+        if callee_set.len() > ID_MASK as usize {
+            return Err("callee name count exceeds 31-bit snapshot index limit".to_string());
+        }
+        let callee_names: Vec<String> = callee_set.into_iter().map(str::to_string).collect();
+        let callee_id_of: HashMap<&str, u32> = callee_names
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| (s.as_str(), idx as u32))
+            .collect();
+
+        let mut by_callee_offsets: Vec<u32> = Vec::with_capacity(callee_names.len() + 1);
+        let mut by_callee_truncated: Vec<u8> = vec![0u8; callee_names.len().div_ceil(8)];
+        let mut by_callee_sites: Vec<u32> = Vec::new();
+        by_callee_offsets.push(0);
+        for (idx, callee) in callee_names.iter().enumerate() {
+            if let Some(&raw_id) = self.callee_raw_ids.get(callee.as_str()) {
+                if let Some(top) = self.by_callee_map.get(&raw_id) {
+                    if top.truncated {
+                        by_callee_truncated[idx / 8] |= 1u8 << (idx % 8);
+                    }
+                    for entry in &top.entries {
+                        let file_id =
+                            file_id_of[self.files_raw[entry.file_raw_id as usize].as_str()];
+                        let qual_bit = if entry.is_qualified_path {
+                            QUALIFIED_PATH_BIT
+                        } else {
+                            0
+                        };
+                        by_callee_sites.push(file_id | qual_bit);
+                    }
+                }
+            }
+            let offset = u32::try_from(by_callee_sites.len())
+                .map_err(|_| "by_callee_sites exceeds u32::MAX".to_string())?;
+            by_callee_offsets.push(offset);
+        }
+
+        let mut source_symbols: Vec<String> = self
+            .by_source_symbol_map
+            .keys()
+            .map(|&raw_id| self.source_symbols_raw[raw_id as usize].clone())
+            .collect();
+        source_symbols.sort();
+        let mut by_source_symbol_offsets: Vec<u32> = Vec::with_capacity(source_symbols.len() + 1);
+        let mut by_source_symbol_truncated: Vec<u8> = vec![0u8; source_symbols.len().div_ceil(8)];
+        let mut by_source_symbol_sites: Vec<(u32, u32)> = Vec::new();
+        by_source_symbol_offsets.push(0);
+        for (idx, sym) in source_symbols.iter().enumerate() {
+            if let Some(&raw_id) = self.source_symbol_raw_ids.get(sym.as_str()) {
+                if let Some(top) = self.by_source_symbol_map.get(&raw_id) {
+                    if top.truncated {
+                        by_source_symbol_truncated[idx / 8] |= 1u8 << (idx % 8);
+                    }
+                    for entry in &top.entries {
+                        let file_id =
+                            file_id_of[self.files_raw[entry.file_raw_id as usize].as_str()];
+                        let callee_id =
+                            callee_id_of[self.callees_raw[entry.callee_raw_id as usize].as_str()];
+                        let qual_bit = if entry.is_qualified_path {
+                            QUALIFIED_PATH_BIT
+                        } else {
+                            0
+                        };
+                        by_source_symbol_sites.push((file_id | qual_bit, callee_id));
+                    }
+                }
+            }
+            let offset = u32::try_from(by_source_symbol_sites.len())
+                .map_err(|_| "by_source_symbol_sites exceeds u32::MAX".to_string())?;
+            by_source_symbol_offsets.push(offset);
+        }
+
+        let mut by_source_file_offsets: Vec<u32> = Vec::with_capacity(files.len() + 1);
+        let mut by_source_file_truncated: Vec<u8> = vec![0u8; files.len().div_ceil(8)];
+        let mut by_source_file_sites: Vec<u32> = Vec::new();
+        by_source_file_offsets.push(0);
+        for (idx, path) in files.iter().enumerate() {
+            if let Some(&raw_id) = self.file_raw_ids.get(path.as_str()) {
+                if let Some(top) = self.by_source_file_map.get(&raw_id) {
+                    if top.truncated {
+                        by_source_file_truncated[idx / 8] |= 1u8 << (idx % 8);
+                    }
+                    for entry in &top.entries {
+                        let callee_id =
+                            callee_id_of[self.callees_raw[entry.callee_raw_id as usize].as_str()];
+                        let qual_bit = if entry.is_qualified_path {
+                            QUALIFIED_PATH_BIT
+                        } else {
+                            0
+                        };
+                        by_source_file_sites.push(callee_id | qual_bit);
+                    }
+                }
+            }
+            let offset = u32::try_from(by_source_file_sites.len())
+                .map_err(|_| "by_source_file_sites exceeds u32::MAX".to_string())?;
+            by_source_file_offsets.push(offset);
+        }
+
+        Ok(GenerationSummarySnapshot {
+            generation_id: self.generation_id,
+            files,
+            languages,
+            symbol_names,
+            callee_names,
+            source_symbols,
+            live_files,
+            by_callee_offsets,
+            by_callee_truncated,
+            by_callee_sites,
+            by_source_symbol_offsets,
+            by_source_symbol_truncated,
+            by_source_symbol_sites,
+            by_source_file_offsets,
+            by_source_file_truncated,
+            by_source_file_sites,
+        })
+    }
+}
+
+impl GenerationSummarySnapshot {
     /// Number of live files with metadata in this generation.
     pub fn live_file_count(&self) -> usize {
         self.live_files.len()

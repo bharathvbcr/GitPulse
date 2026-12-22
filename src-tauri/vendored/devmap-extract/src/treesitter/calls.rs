@@ -217,6 +217,88 @@ pub(crate) fn receiver_identity(node: Node, source: &str, depth: usize) -> Strin
     fallback()
 }
 
+/// Unwrap transparent expression wrappers in JS/TS/TSX ASTs.
+pub(super) fn unwrap_js_transparent(mut node: Node) -> Node {
+    for _ in 0..16 {
+        match node.kind() {
+            "parenthesized_expression"
+            | "non_null_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion" => {
+                let next = node
+                    .child_by_field_name("expression")
+                    .or_else(|| node.named_child(0));
+                match next {
+                    Some(inner) => node = inner,
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+/// Classify a JS/TS/TSX receiver AST node directly from its syntax shape,
+/// before structural receiver reduction strips call parentheses.
+pub(super) fn js_classify_receiver_node(node: Node, depth: usize) -> Option<ReceiverKind> {
+    if depth > 16 {
+        return None;
+    }
+    let node = unwrap_js_transparent(node);
+    match node.kind() {
+        "string" | "template_string" => Some(ReceiverKind::StringLiteral),
+        "regex" => Some(ReceiverKind::RegexLiteral),
+        "array" => Some(ReceiverKind::ArrayLiteral),
+        "identifier" | "this" | "super" => Some(ReceiverKind::PropertyPath),
+        "call_expression" | "new_expression" | "await_expression" => Some(ReceiverKind::CallResult),
+        "member_expression" => {
+            let object = node.child_by_field_name("object")?;
+            match js_classify_receiver_node(object, depth + 1) {
+                Some(ReceiverKind::PropertyPath) => Some(ReceiverKind::PropertyPath),
+                Some(ReceiverKind::CallResult) => Some(ReceiverKind::CallResult),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Structural receiver kind for a JS/TS/TSX call target (`function` or
+/// `constructor` field of `call_expression` / `new_expression`).
+pub(super) fn js_receiver_kind(function_node: Node) -> Option<ReceiverKind> {
+    let mut target = function_node;
+    for _ in 0..16 {
+        match target.kind() {
+            "await_expression"
+            | "parenthesized_expression"
+            | "non_null_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion" => {
+                let next = target
+                    .child_by_field_name("expression")
+                    .or_else(|| target.named_child(0));
+                match next {
+                    Some(inner) => target = inner,
+                    None => break,
+                }
+            }
+            "generic_function" => match target.child_by_field_name("function") {
+                Some(inner) => target = inner,
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    if target.kind() == "member_expression" {
+        let object = target.child_by_field_name("object")?;
+        return js_classify_receiver_node(object, 0);
+    }
+    None
+}
+
 /// The receiver named by `field` on `node`, as an identity.
 pub(super) fn receiver_from_field(
     node: Node,
@@ -554,6 +636,8 @@ pub(super) fn rust_collect_implicit_calls(
                 callee_name: callee.to_string(),
                 receiver_expr: Some(receiver),
                 receiver_chain: None,
+                receiver_kind: None,
+                receiver_dom_type: None,
                 span: node_span(node),
             });
         }
@@ -706,6 +790,8 @@ pub(super) fn rust_collect_try_conversions(
                             callee_name: "from".to_string(),
                             receiver_expr: Some(error.clone()),
                             receiver_chain: None,
+                            receiver_kind: None,
+                            receiver_dom_type: None,
                             span: node_span(node),
                         });
                     }
@@ -825,6 +911,8 @@ pub(super) fn rust_calls_through_fn_pointer_items(
                 callee_name,
                 receiver_expr,
                 receiver_chain: None,
+                receiver_kind: None,
+                receiver_dom_type: None,
                 span: call.span.clone(),
             })
         })
@@ -983,6 +1071,8 @@ pub(super) fn rust_expand_local_macros(
                 callee_name: callee_name.clone(),
                 receiver_expr,
                 receiver_chain: None,
+                receiver_kind: None,
+                receiver_dom_type: None,
                 span,
             });
         }

@@ -77,7 +77,7 @@ impl SeamIndexState {
         self.http_clients.remove(path);
     }
 
-    fn insert_file(&mut self, ext: &Extraction) {
+    pub fn insert_file(&mut self, ext: &Extraction) {
         let is_test = devmap_extract::is_test_path(&ext.file_path);
         if ext.language == "go" && !is_test && !ext.go_binary_hints.is_empty() {
             if let Some(pkg) = go_package_name_of(ext) {

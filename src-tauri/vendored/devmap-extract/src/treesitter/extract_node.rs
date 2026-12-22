@@ -253,6 +253,8 @@ pub(super) fn extract_node(
                             callee_name,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind: None,
+                            receiver_dom_type: None,
                             span,
                         });
                     }
@@ -286,6 +288,8 @@ pub(super) fn extract_node(
                         callee_name: "__enter__".to_string(),
                         receiver_expr: Some(class_name),
                         receiver_chain: None,
+                        receiver_kind: None,
+                        receiver_dom_type: None,
                         span,
                     });
                 }
@@ -381,10 +385,11 @@ pub(super) fn extract_node(
                 if kind != "pair" && !js_field_is_static(node, source) {
                     if let Some(name_node) = node
                         .child_by_field_name("name")
-                        .filter(|n| n.kind() == "property_identifier")
+                        .or_else(|| node.child_by_field_name("property"))
+                        .filter(|n| is_js_property_ident_kind(n.kind()))
                     {
                         let field_name = get_node_text(name_node, source);
-                        if is_user_ident(&field_name) {
+                        if is_js_property_ident(&field_name) {
                             let binding = format!("this.{field_name}");
                             if let Some(type_ann) = node.child_by_field_name("type") {
                                 if let Some(builtin) =
@@ -1050,10 +1055,11 @@ pub(super) fn extract_node(
                                     match (obj, prop) {
                                         (Some(o), Some(p))
                                             if o.kind() == "this"
-                                                && p.kind() == "property_identifier" =>
+                                                && is_js_property_ident_kind(p.kind()) =>
                                         {
                                             let field = get_node_text(p, source);
-                                            is_user_ident(&field).then(|| format!("this.{field}"))
+                                            is_js_property_ident(&field)
+                                                .then(|| format!("this.{field}"))
                                         }
                                         _ => None,
                                     }
@@ -1178,12 +1184,15 @@ pub(super) fn extract_node(
                         // call so the namespace lands in the receiver, where
                         // import evidence can recognise it — otherwise the tag
                         // names a symbol nothing declares and joins to nothing.
-                        let (callee_name, receiver_expr) = match tag_name.rsplit_once('.') {
-                            Some((object, property)) if !property.is_empty() => {
-                                (property.to_string(), Some(object.to_string()))
-                            }
-                            _ => (tag_name, None),
-                        };
+                        let (callee_name, receiver_expr, receiver_kind) =
+                            match tag_name.rsplit_once('.') {
+                                Some((object, property)) if !property.is_empty() => (
+                                    property.to_string(),
+                                    Some(object.to_string()),
+                                    Some(ReceiverKind::PropertyPath),
+                                ),
+                                _ => (tag_name, None, None),
+                            };
                         calls.push(ExtractedCall {
                             caller_symbol: enclosing_callable_qualified(
                                 node,
@@ -1193,6 +1202,8 @@ pub(super) fn extract_node(
                             callee_name,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind,
+                            receiver_dom_type: None,
                             span,
                         });
                     }
@@ -1259,14 +1270,16 @@ pub(super) fn extract_node(
                             // `goBack()` after `const { goBack } = useNav()` is
                             // `useNav().goBack()`: the member of the call's
                             // result, which the receiver rungs bind.
-                            let (callee_name, receiver_expr) = match receiver_expr {
+                            let (callee_name, receiver_expr, receiver_kind) = match receiver_expr {
                                 None if f.kind() == "identifier" => {
                                     match js_destructured_call_member(f, source) {
-                                        Some((member, receiver)) => (member, Some(receiver)),
-                                        None => (callee_name, None),
+                                        Some((member, receiver)) => {
+                                            (member, Some(receiver), Some(ReceiverKind::CallResult))
+                                        }
+                                        None => (callee_name, None, None),
                                     }
                                 }
-                                receiver_expr => (callee_name, receiver_expr),
+                                receiver_expr => (callee_name, receiver_expr, js_receiver_kind(f)),
                             };
                             calls.push(ExtractedCall {
                                 caller_symbol: enclosing_callable_qualified(
@@ -1277,6 +1290,8 @@ pub(super) fn extract_node(
                                 callee_name,
                                 receiver_expr,
                                 receiver_chain: None,
+                                receiver_kind,
+                                receiver_dom_type: None,
                                 span,
                             });
                         }
@@ -1325,6 +1340,8 @@ pub(super) fn extract_node(
                             callee_name,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind: js_receiver_kind(f),
+                            receiver_dom_type: None,
                             span,
                         });
                     }
@@ -1493,6 +1510,8 @@ pub(super) fn extract_node(
                         callee_name,
                         receiver_expr,
                         receiver_chain: None,
+                        receiver_kind: None,
+                        receiver_dom_type: None,
                         span: span.clone(),
                     });
                 }
@@ -1685,6 +1704,8 @@ pub(super) fn extract_node(
                             callee_name: callee,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind: None,
+                            receiver_dom_type: None,
                             span,
                         });
                     }
@@ -2098,6 +2119,8 @@ pub(super) fn extract_node(
                             callee_name,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind: None,
+                            receiver_dom_type: None,
                             span,
                         });
                     }
