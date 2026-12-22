@@ -37,7 +37,7 @@ export const TARGET_ARG_INDEX: Readonly<Record<string, number>> = {
   deletePath: 1,
   pruneWorktrees: 0,
   addWorktree: 1,
-  restackBranch: 1,
+  restackBranch: 2,
   undoPostLandRestack: 1,
   removeWorktree: 2,
   lockWorktree: 1,

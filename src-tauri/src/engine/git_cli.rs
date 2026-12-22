@@ -948,6 +948,14 @@ fn git_command(repo: Option<&Path>, args: &[&str]) -> Command {
     git_command_with_env(repo, args, path_var.as_deref(), home.as_deref())
 }
 
+/// The `git` that [`git_command`] starts now, to name it to a person.
+pub(crate) fn git_program() -> String {
+    git_command(None, &[])
+        .get_program()
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn git_command_with_env(
     repo: Option<&Path>,
     args: &[&str],

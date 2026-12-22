@@ -54,7 +54,15 @@ impl Hold {
 }
 
 fn read_live(lanes_dir: &Path) -> Result<HoldsState, CommandError> {
-    let mut state: HoldsState = read_json_bounded(&lanes_dir.join(HOLDS_FILE), HOLDS_CAP_BYTES)?;
+    let mut state: HoldsState = read_json_bounded(&lanes_dir.join(HOLDS_FILE), HOLDS_CAP_BYTES)
+        .map_err(|error| {
+            CommandError::from(format!(
+                "{}. It says which branches Waylode is restacking right now, so nothing can be \
+                 claimed or restacked until it can be read. When no restack is running, move that \
+                 file away; the next restack writes a new one",
+                error.message()
+            ))
+        })?;
     state.holds.retain(Hold::is_live);
     Ok(state)
 }

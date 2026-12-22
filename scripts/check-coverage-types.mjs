@@ -431,7 +431,7 @@ export const CONTRACTS = Object.freeze([
   { label: "turn-checkpoints", rustPath: rust("engine", "turn_checkpoint.rs"), tsPath: ts("diff", "turnCheckpoints.ts"), structs: ["TurnCheckpointList", "TurnCheckpointSummary", "Omissions", "TurnCheckpointDiff", "TurnCheckpointRestore"] },
   { label: "worktree-merge-batch", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("workbench", "attemptWorktree.ts"), structs: ["WorktreeMergeBatchLane", "WorktreeMergeBatchOutcome", "WorktreeMergeBatchResult"] },
   { label: "post-land-restack", rustPath: rust("engine", "post_land_restack.rs"), tsPath: ts("workbench", "postLandRestack.ts"), structs: ["PostLandRestackStep", "RestackRecord"] },
-  { label: "stack-restack", rustPath: rust("engine", "stack_restack.rs"), tsPath: ts("workbench", "postLandRestack.ts"), structs: ["MovedBranch", "LeftOutBranch", "StackRestack"] },
+  { label: "stack-restack", rustPath: rust("engine", "stack_restack.rs"), tsPath: ts("workbench", "postLandRestack.ts"), structs: ["PlannedMove", "RestackRequest", "StackRestackPlan", "MovedBranch", "LeftOutBranch", "StackRestack"] },
   { label: "land-queue-train", rustPath: rust("engine", "land_queue.rs"), tsPath: ts("workbench", "attemptWorktree.ts"), structs: ["LandQueueTrainSlot", "LandQueueTrainEvent", "LandQueueStatusSnapshot"] },
   { label: "conflict-proposal-session", rustPath: rust("diff", "conflict_session.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalSessionFile", "ProposalSessionSnapshot", "ResolvedProposalTree"] },
   { label: "conflict-proposal-request", rustPath: rust("commands", "conflict.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalFileResolutionInput", "BuildProposalTreeInput"] },

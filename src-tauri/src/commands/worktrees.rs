@@ -887,7 +887,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
         Ok(Vec::new())
     } else {
         crate::commands::commit_graph::stack_hierarchy_for_repo(repo_path)
-            .map(|payload| payload.nodes)
+            .and_then(crate::engine::post_land_restack::complete_stack)
     };
 
     let mut landed_branches: std::collections::HashSet<String> = std::collections::HashSet::new();

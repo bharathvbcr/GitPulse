@@ -549,6 +549,17 @@ describe("WorktreesPanel live merge-train stream and post-land restack", () => {
     }
   });
 
+  // One click used to rewrite the branch and everything below it.
+  it("restacks only through the question, and says when Git is too old", () => {
+    const start = source.indexOf("async function runRestack(");
+    const body = source.slice(start, source.indexOf("\n  }\n", start));
+    expect(body).toContain("await askAndRestack([request], {");
+    expect(source.match(/restackBranch\(/g)).toHaveLength(1);
+    expect(body).toContain("repoStore.restackBranch(request, agreed, target, true)");
+    expect(source).toContain('data-testid="worktrees-restack-unavailable"');
+    expect(source).toContain("unavailable={restackUnavailable}");
+  });
+
   // Until then a kept worktree looked like a removed one: nothing in the panel said why.
   it("shows a landed branch whose worktree was kept as landed, with the reason", () => {
     expect(source).toMatch(/\{#if out\.ok && !out\.worktree_removed && out\.removal_error\}/);
