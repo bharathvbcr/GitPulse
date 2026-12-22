@@ -189,94 +189,93 @@
   );
 </script>
 
+{#snippet commitSearchTools()}
+  <div
+    class="gp-segmented"
+    role="group"
+    aria-label="Grep match options"
+    data-size="sm"
+  >
+    {#each GREP_MODE_FLAGS as option (option.flag)}
+      {@const active = isGrepFlagActive(option.flag)}
+      <button
+        type="button"
+        onclick={() => toggleGrepFlag(option.flag)}
+        aria-pressed={active}
+        data-active={active ? "true" : "false"}
+        class="gp-seg-btn"
+        title={option.title}
+      >
+        {option.label}
+      </button>
+    {/each}
+  </div>
+  <div class="flex items-center gap-1" role="group" aria-label="Pickaxe diff search">
+    <SettingSegment
+      size="sm"
+      ariaLabel="Pickaxe mode"
+      options={PICKAXE_MODES}
+      value={pickaxeMode}
+      onselect={selectPickaxeMode}
+    />
+    <input
+      type="search"
+      aria-label="Pickaxe diff search query"
+      placeholder={pickaxeMode === "regex" ? "Diff regex (-G)…" : "Diff text (-S)…"}
+      title={pickaxeMode === "regex"
+        ? "Search repository-wide diffs by regex (-G:). Press Enter to apply."
+        : "Search repository-wide diffs by string (-S:). Press Enter to apply."}
+      bind:value={pickaxeDraft}
+      oninput={() => {
+        if (pickaxeDraft === "" && activePickaxe.value !== "") {
+          applyPickaxe(pickaxeMode, "");
+        }
+      }}
+      onchange={() => applyPickaxe(pickaxeMode, pickaxeDraft)}
+      onkeydown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          applyPickaxe(pickaxeMode, pickaxeDraft);
+        } else if (e.key === "Escape" && pickaxeDraft !== "") {
+          e.preventDefault();
+          pickaxeDraft = "";
+          applyPickaxe(pickaxeMode, "");
+        }
+      }}
+      class="gp-field w-36"
+      data-size="sm"
+    />
+  </div>
+  <SettingSegment
+    size="sm"
+    ariaLabel="History coarsening"
+    options={COARSEN_MODES}
+    value={$graphStore.coarsenMode}
+    onselect={(next) => {
+      const path = $currentRepoPath;
+      if (!path) return;
+      void graphStore.setCoarsenMode(
+        path,
+        next,
+        $filterStore.searchQuery,
+        $filterStore.selectedBranch,
+      );
+    }}
+  />
+{/snippet}
+
 <div class="flex-1 flex flex-col min-h-0">
   {#if section === "graph"}
     <!-- Graph's three lists. The commit filter that used to sit beside them is
          the view bar's search field now; the Suspects list's question lives in
          that list, so the bar holds exactly one search field. -->
-    <ViewContextBar label="Graph list">
+    <ViewContextBar label="Graph list" stays={list === "commits" ? commitSearchTools : undefined}>
       <SettingSegment
         ariaLabel="Graph list"
         options={HISTORY_LISTS}
         value={list}
         onselect={(next) => repoStore.setHistoryList(next)}
       />
-      {#if list === "commits"}
-        <div class="flex min-w-0 items-center gap-2 ml-auto">
-          <div
-            class="gp-segmented"
-            role="group"
-            aria-label="Grep match options"
-            data-size="sm"
-          >
-            {#each GREP_MODE_FLAGS as option (option.flag)}
-              {@const active = isGrepFlagActive(option.flag)}
-              <button
-                type="button"
-                onclick={() => toggleGrepFlag(option.flag)}
-                aria-pressed={active}
-                data-active={active ? "true" : "false"}
-                class="gp-seg-btn"
-                title={option.title}
-              >
-                {option.label}
-              </button>
-            {/each}
-          </div>
-          <div class="flex items-center gap-1" role="group" aria-label="Pickaxe diff search">
-            <SettingSegment
-              size="sm"
-              ariaLabel="Pickaxe mode"
-              options={PICKAXE_MODES}
-              value={pickaxeMode}
-              onselect={selectPickaxeMode}
-            />
-            <input
-              type="search"
-              aria-label="Pickaxe diff search query"
-              placeholder={pickaxeMode === "regex" ? "Diff regex (-G)…" : "Diff text (-S)…"}
-              title={pickaxeMode === "regex"
-                ? "Search repository-wide diffs by regex (-G:). Press Enter to apply."
-                : "Search repository-wide diffs by string (-S:). Press Enter to apply."}
-              bind:value={pickaxeDraft}
-              oninput={() => {
-                if (pickaxeDraft === "" && activePickaxe.value !== "") {
-                  applyPickaxe(pickaxeMode, "");
-                }
-              }}
-              onchange={() => applyPickaxe(pickaxeMode, pickaxeDraft)}
-              onkeydown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  applyPickaxe(pickaxeMode, pickaxeDraft);
-                } else if (e.key === "Escape" && pickaxeDraft !== "") {
-                  e.preventDefault();
-                  pickaxeDraft = "";
-                  applyPickaxe(pickaxeMode, "");
-                }
-              }}
-              class="gp-field w-36"
-              data-size="sm"
-            />
-          </div>
-          <SettingSegment
-            size="sm"
-            ariaLabel="History coarsening"
-            options={COARSEN_MODES}
-            value={$graphStore.coarsenMode}
-            onselect={(next) => {
-              const path = $currentRepoPath;
-              if (!path) return;
-              void graphStore.setCoarsenMode(
-                path,
-                next,
-                $filterStore.searchQuery,
-                $filterStore.selectedBranch,
-              );
-            }}
-          />
-        </div>
-      {/if}
     </ViewContextBar>
   {/if}
   <ViewSectionPanel {view} {section}>

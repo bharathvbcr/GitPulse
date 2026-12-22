@@ -19,14 +19,21 @@
    * the group moves into the bar's slot (`ui/headerSlots`) and the pane's row
    * collapses. It is the same DOM node either way: the controls inside keep
    * their state, focus and handlers across the move.
+   *
+   * `stays` is for controls too wide for that slot (History's commit search
+   * tools). They keep the pane's row at every width: folded as well, they took
+   * the width of the search field and cut the view switcher off.
    */
   import { foldTarget } from "../ui/headerSlots";
 
   let {
     children,
+    stays,
     label,
   }: {
     children: import("svelte").Snippet;
+    /** Drawn at the row's end, and never moved into the header. */
+    stays?: import("svelte").Snippet;
     /** What the row is, for assistive tech: "History filter", "Blame file". */
     label: string;
   } = $props();
@@ -45,7 +52,8 @@
       // Back to the pane's row first: when the whole bar is being torn down
       // the row goes with it, and the node must not outlive its owner in the
       // header's slot.
-      row.appendChild(node);
+      // First in the row, ahead of whatever `stays`.
+      row.prepend(node);
     };
   });
 </script>
@@ -56,7 +64,7 @@
 <div
   bind:this={home}
   data-context-row
-  class="shrink-0 px-3 pt-1 select-none min-w-0 {folded ? 'hidden' : 'h-10 flex items-center'}"
+  class="shrink-0 px-3 pt-1 select-none min-w-0 {folded && !stays ? 'hidden' : 'h-10 flex items-center'}"
 >
   <div
     bind:this={content}
@@ -66,4 +74,9 @@
   >
     {@render children()}
   </div>
+  {#if stays}
+    <div class="ml-auto flex min-w-0 items-center gap-2" data-context-stays>
+      {@render stays()}
+    </div>
+  {/if}
 </div>

@@ -160,6 +160,14 @@
         // No other agents in either repository.
         cmd_agent_peers: (a) => ({ ok: true, repo_path: a.repoPath, peers: [], handoffs: [] }),
         cmd_resolve_repo: (a) => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: `${a.repoPath}/.git` }),
+        // Boot resolves the tabs it left in the background in one call, per path as above.
+        cmd_resolve_repo_paths_batch: (a) => a.repoPaths.map((path) => ({
+          inputPath: path, ok: true, resolved: fixtures.cmd_resolve_repo({ repoPath: path }), error: null, errorKind: null,
+        })),
+        // An empty keybindings.json on disk: nothing rebound, and nothing to migrate into it.
+        cmd_keybindings_read: () => ({
+          config_dir: "/fixture/home/.waylode", file_exists: true, ui: {}, keys: { global: {}, terminal: {}, tasks: {}, diff: {}, views: {}, leader: {} }, errors: [], migrated: false, revision: 1,
+        }),
         // The missing-tool notice: no code index (the tool calls are in QUIET).
         cmd_codeintel_status: () => ({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture"}),
         cmd_list_branches: (a) => DATA[a.repoPath]?.branches ?? [],
@@ -267,6 +275,8 @@
           runs: [], runs_truncated: false, error: "",
         }),
         cmd_worktree_task: () => null,
+        // The view's local facets arrive in one call, assembled from the per-facet fixtures here.
+        cmd_work_snapshot: async (a) => (await import("./workSnapshotFixture.ts")).workSnapshotFixture(fixtures, a),
         cmd_collision_risk: () => ({
           ok: true, truncated: false, overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 1, unscanned_worktrees: 0,
           failed_worktrees: 0, shared_worktree_files: 0, sessions_ok: true, sessions_error: "", shared_worktrees: [], items: [], error: "",
@@ -1360,6 +1370,23 @@
               return !!segment && $$("[data-page-search]").length === 1 &&
                 segment.getBoundingClientRect().right <= field().getBoundingClientRect().left + 0.5;
             });
+            check("search: folded, the commit search tools stay in the pane's own row, on screen", () => {
+              const tools = $("[data-context-stays]");
+              return !!tools && !row2.contains(tools) && tools.getBoundingClientRect().height > 0 &&
+                !!$('[aria-label="Grep match options"]', tools) && !!$('[aria-label="Pickaxe diff search query"]', tools);
+            });
+            // The width the fold starts at: what it brings in must fit beside the switcher.
+            row2.style.minWidth = `${FOLD_MIN_WIDTH}px`;
+            await settle();
+            await animationsEnded(row2);
+            check("search: at the width the fold starts, the switcher still shows in full beside the folded segment", () => {
+              const strip = $(".gp-header-scroll", row2);
+              const slot = $("[data-viewbar-context]", row2);
+              if (strip.scrollWidth <= strip.clientWidth + 1 && slot.scrollWidth <= slot.clientWidth + 1) return true;
+              throw new Error(`switcher ${strip.clientWidth}/${strip.scrollWidth}, slot ${slot.clientWidth}/${slot.scrollWidth}, field ${Math.round(field().getBoundingClientRect().width)}`);
+            });
+            row2.style.minWidth = "";
+            await settle();
             // With the switcher hidden the row has free width; the claim is where it
             // goes: to the field, with the drag zone at its floor share.
             const dragZone = $("[data-viewbar-controls] > [data-tauri-drag-region]:not([data-viewbar-context])", row2);
