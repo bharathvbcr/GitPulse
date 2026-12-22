@@ -97,10 +97,11 @@ fn collect_deny_write(
         .iter()
         .map(PathBuf::from)
         .collect();
-    let included = crate::isolation::git_guard::included_config_files(repo_root, &writable)?;
+    let included = crate::isolation::git_guard::named_by_settings(repo_root, &writable)?;
     let mut deny_write: Vec<String> = expand_protected_git_paths(repo_root, git_common_dir)
         .into_iter()
-        .chain(included)
+        .chain(included.files)
+        .chain(included.hooks)
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     deny_write.extend(policy.deny_write.iter().cloned());

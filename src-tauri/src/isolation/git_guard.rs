@@ -180,17 +180,24 @@ pub(crate) fn check_commondirs(git_paths: &[PathBuf]) -> Result<(), String> {
 /// Most files a chain of includes may have before it is refused as unreadable.
 const MAX_CONFIG_FILES: usize = 64;
 
-/// The files that `checkout`'s Git settings include from inside `writable`: a setting in one
-/// of them counts like one in `.git/config`. An include that is off now (`includeIf`) counts
+/// What `checkout`'s Git settings name inside `writable`.
+#[derive(Debug, Default)]
+pub(crate) struct Named {
+    /// Files they include.
+    pub files: Vec<PathBuf>,
+    /// Folders they take hooks from (`core.hooksPath`).
+    pub hooks: Vec<PathBuf>,
+}
+
+/// The files that `checkout`'s Git settings include from inside `writable`, and the hooks
+/// folders any of its settings name, whichever file sets them. A setting in an included file
+/// counts like one in `.git/config`. An include that is off now (`includeIf`) counts
 /// too, because what turns it on may be the session's to change. A file that is not there yet
 /// is listed; one that cannot be read is an error.
-pub(crate) fn included_config_files(
-    checkout: &Path,
-    writable: &[PathBuf],
-) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn named_by_settings(checkout: &Path, writable: &[PathBuf]) -> Result<Named, String> {
     let dot_git = checkout.join(".git");
     if !dot_git.is_file() && !has_head(&dot_git) {
-        return Ok(Vec::new());
+        return Ok(Named::default());
     }
     let refuse = |what: &Path, why: String| {
         format!(
@@ -199,12 +206,30 @@ pub(crate) fn included_config_files(
             what.display()
         )
     };
-    let mut queue: Vec<PathBuf> = crate::engine::git_reader::config_entries_with_origin(checkout)
-        .map_err(|error| refuse(checkout, CommandError::into_message(error)))?
-        .into_iter()
+    // Where a setting's path leads, `None` for one beside git's own program.
+    let resolve = |file: &Path, base: &Path, raw: &str| -> Result<Option<PathBuf>, String> {
+        if raw.starts_with("%(prefix)/") {
+            return Ok(None);
+        }
+        if raw.starts_with('~') {
+            return crate::isolation::policy::expand_tilde_path(raw)
+                .map(Some)
+                .ok_or_else(|| refuse(file, format!("cannot read the path {raw}")));
+        }
+        Ok(Some(base.join(raw)))
+    };
+    let entries = crate::engine::git_reader::config_entries_with_origin(checkout)
+        .map_err(|error| refuse(checkout, CommandError::into_message(error)))?;
+    let (mut seen, mut included, mut hooks) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    // The effective values, so one from the environment counts too.
+    for (entry, _) in entries.iter().filter(|(e, _)| e.key == "core.hookspath") {
+        // Git takes a relative one from the folder it runs hooks in, the checkout's.
+        hooks.extend(resolve(checkout, checkout, &entry.value)?);
+    }
+    let mut queue: Vec<PathBuf> = entries
+        .iter()
         .filter_map(|(_, origin)| Some(checkout.join(origin.strip_prefix("file:")?)))
         .collect();
-    let (mut seen, mut included) = (BTreeSet::new(), BTreeSet::new());
     while let Some(file) = queue.pop() {
         if !seen.insert(file.clone()) || !file.exists() {
             continue;
@@ -217,22 +242,21 @@ pub(crate) fn included_config_files(
                 .map_err(|error| refuse(&file, error.to_string()))?;
         for section in config.sections() {
             let name = section.header().name().to_ascii_lowercase();
+            // In a file whose include is off now, too.
+            if name == b"core" {
+                for value in section.values("hooksPath") {
+                    hooks.extend(resolve(&file, checkout, &value.to_string())?);
+                }
+            }
             if name != b"include" && name != b"includeif" {
                 continue;
             }
             for value in section.values("path") {
-                let raw = value.to_string();
-                let target = if raw.starts_with("%(prefix)/") {
-                    // Beside git's own program, which no session writes.
-                    continue;
-                } else if raw.starts_with('~') {
-                    crate::isolation::policy::expand_tilde_path(&raw)
-                        .ok_or_else(|| refuse(&file, format!("cannot read the path {raw}")))?
-                } else {
-                    file.parent().unwrap_or(checkout).join(&raw)
-                };
-                included.insert(target.clone());
-                queue.push(target);
+                let base = file.parent().unwrap_or(checkout);
+                if let Some(target) = resolve(&file, base, &value.to_string())? {
+                    included.insert(target.clone());
+                    queue.push(target);
+                }
             }
         }
     }
@@ -240,7 +264,7 @@ pub(crate) fn included_config_files(
         .iter()
         .map(|root| canonicalize_for_sandbox(root))
         .collect();
-    included.retain(|file| {
+    let inside = |file: &PathBuf| {
         let real = canonicalize_for_sandbox(file);
         let named = file
             .parent()
@@ -249,17 +273,22 @@ pub(crate) fn included_config_files(
         writable.iter().any(|root| {
             real.starts_with(root) || named.as_ref().is_some_and(|path| path.starts_with(root))
         })
-    });
-    Ok(included.into_iter().collect())
+    };
+    included.retain(inside);
+    hooks.retain(inside);
+    Ok(Named {
+        files: included.into_iter().collect(),
+        hooks: hooks.into_iter().collect(),
+    })
 }
 
 /// Plans the protection of `protected` against a session that may write inside `writable`.
-/// `git_paths` are the ones Waylode derived from the repository, and `hooks_path` is
-/// `core.hooksPath` when it is set; any other is the person's own setting.
+/// `git_paths` are the ones Waylode derived from the repository, and `hooks_paths` the folders
+/// `core.hooksPath` names; any other is the person's own setting.
 pub(crate) fn plan(
     protected: &[PathBuf],
     git_paths: &[PathBuf],
-    hooks_path: Option<&Path>,
+    hooks_paths: &[PathBuf],
     writable: &[PathBuf],
 ) -> GitGuard {
     let writable: Vec<PathBuf> = writable
@@ -293,7 +322,7 @@ pub(crate) fn plan(
         if path.exists() {
             read_only.insert(path.clone());
         } else if inside(&path) {
-            let is_hooks_path = hooks_path.is_some_and(|hooks| hooks == raw);
+            let is_hooks_path = hooks_paths.contains(raw);
             match stand_in(&path, is_hooks_path, git_paths.contains(raw)) {
                 Some(kind) if !absent.iter().any(|(known, _)| *known == path) => {
                     absent.push((path.clone(), kind));
@@ -532,7 +561,7 @@ mod tests {
     fn guard_for(repo: &Path, writable: &[PathBuf]) -> GitGuard {
         let git = crate::isolation::policy::expand_protected_git_paths(repo, None);
         let hooks = crate::isolation::policy::resolve_core_hooks_path(repo, None);
-        plan(&git, &git, hooks.as_deref(), writable)
+        plan(&git, &git, hooks.as_slice(), writable)
     }
 
     /// The stand-ins go into someone's repository, so everything has to read it as before.
@@ -744,7 +773,7 @@ mod tests {
         let mut guard = plan(
             std::slice::from_ref(&own),
             &[],
-            None,
+            &[],
             std::slice::from_ref(&repo),
         );
         let error = guard.place_stand_ins().unwrap_err();
@@ -791,15 +820,32 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::write(repo.join("team.cfg"), "[user]\n\tx = 1\n").unwrap();
-        std::fs::write(repo.join("later.cfg"), "[include]\n\tpath = sub.cfg\n").unwrap();
+        std::fs::write(repo.join("team.cfg"), "[core]\n\thooksPath = tools/hooks\n").unwrap();
+        std::fs::write(
+            repo.join("later.cfg"),
+            format!(
+                "[include]\n\tpath = sub.cfg\n[Core]\n\tHooksPath = {}\n",
+                repo.join("later-hooks").display()
+            ),
+        )
+        .unwrap();
         std::fs::write(
             above.join("outside.cfg"),
             format!("[include]\n\tpath = {}\n", repo.join("deep.cfg").display()),
         )
         .unwrap();
         for checkout in [&repo, &linked] {
-            let found = included_config_files(checkout, std::slice::from_ref(&repo)).unwrap();
+            let named = named_by_settings(checkout, std::slice::from_ref(&repo)).unwrap();
+            assert_eq!(
+                named.hooks,
+                [checkout.join("tools/hooks"), repo.join("later-hooks")]
+                    .into_iter()
+                    .filter(|path| path.starts_with(&repo))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
+            let found = named.files;
             let names: Vec<_> = found
                 .iter()
                 .map(|path| path.file_name().unwrap().to_str().unwrap())
@@ -810,6 +856,6 @@ mod tests {
             }
         }
         std::fs::write(repo.join("team.cfg"), "[broken\n").unwrap();
-        assert!(included_config_files(&repo, std::slice::from_ref(&repo)).is_err());
+        assert!(named_by_settings(&repo, std::slice::from_ref(&repo)).is_err());
     }
 }

@@ -422,24 +422,27 @@ fn writable_roots(spec: &IsolationSpawnSpec) -> Vec<PathBuf> {
 
 /// How `spec`'s protected paths are to be held; see [`git_guard`](crate::isolation::git_guard).
 fn plan_git_guard(spec: &IsolationSpawnSpec, writable: &[PathBuf]) -> Result<GitGuard, String> {
-    let (mut git_paths, mut hooks_path) = (Vec::new(), None);
+    let (mut git_paths, mut hooks_paths) = (Vec::new(), Vec::new());
     if let Some(repo) = &spec.repo_root {
         let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
         let common = spec.git_common_dir.as_deref().map(Path::new);
         git_paths = expand_protected_git_paths(&toplevel, common);
-        hooks_path = resolve_core_hooks_path(&toplevel, common);
+        hooks_paths.extend(resolve_core_hooks_path(&toplevel, common));
     }
     git_guard::check_commondirs(&git_paths)?;
     let mut protected = git_paths.clone();
     if let Some(repo) = &spec.repo_root {
         let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
-        protected.extend(git_guard::included_config_files(&toplevel, writable)?);
+        let named = git_guard::named_by_settings(&toplevel, writable)?;
+        protected.extend(named.files);
+        protected.extend(named.hooks.iter().cloned());
+        hooks_paths.extend(named.hooks);
     }
     protected.extend(spec.deny_write.iter().map(PathBuf::from));
     Ok(git_guard::plan(
         &protected,
         &git_paths,
-        hooks_path.as_deref(),
+        &hooks_paths,
         writable,
     ))
 }
