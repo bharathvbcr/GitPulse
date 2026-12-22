@@ -3066,19 +3066,6 @@ fn check_legacy_locks(legacy_dir: &Path) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// Whether `instance.lock` in `target_dir` is held by this very process.
-///
-/// The app migrates after it has claimed single instance (`desktop::instance`
-/// writes its pid into `instance.lock` and serves `instance.sock` in the
-/// profile directory), so a target lock naming this process is its own claim,
-/// not a live competitor. Any other holder still blocks migration.
-fn target_instance_lock_is_ours(target_dir: &Path) -> Result<bool, String> {
-    Ok(
-        crate::daemon_lock::running_named(target_dir, "instance.lock")?
-            .is_some_and(|owner| owner.pid == Some(std::process::id())),
-    )
-}
-
 fn check_target_locks(target_dir: &Path) -> Result<Option<String>, String> {
     if let Some(owner) = crate::daemon_lock::running_named(target_dir, "instance.lock")? {
         // This process's own single-instance claim is not a competitor: the
