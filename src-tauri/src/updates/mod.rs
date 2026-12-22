@@ -14,11 +14,11 @@
 
 pub use crate::desktop::updater::{
     apply_staged_update_with_health_check, assert_not_placeholder_pubkey, channel_status,
-    check_channel_manifest_async, check_channel_manifest_with_broker_async,
-    check_channel_manifest_with_options_async, check_for_update_with_options,
-    compiled_updater_endpoints, compiled_updater_keyring, compiled_updater_pubkey,
-    configured_broker_config, configured_broker_origin, current_updater_target,
-    default_channel_path, default_staging_dir, detect_install_method,
+    check_channel_manifest_async, check_channel_manifest_with_broker_and_target_async,
+    check_channel_manifest_with_broker_async, check_channel_manifest_with_options_async,
+    check_for_update_with_options, compiled_updater_endpoints, compiled_updater_keyring,
+    compiled_updater_pubkey, configured_broker_config, configured_broker_origin,
+    current_updater_target, default_channel_path, default_staging_dir, detect_install_method,
     detect_linux_install_method_with, download_and_stage_update,
     download_and_stage_update_with_keyring, evaluate_channel_manifest,
     evaluate_channel_manifest_with_keyring, evaluate_channel_manifest_with_keyring_and_broker,
@@ -42,9 +42,10 @@ pub use crate::desktop::updater::{
     SignedUpdateMeta, StagedUpdate, SuiteLockAsset, SuiteLockComponent, SuiteLockSchemas,
     SuiteLockTarget, SuiteLockfile, SuiteSwappedBinary, SwapJournal, UpdateCheck, UpdateManifest,
     UpdateReadiness, UpdaterBrokerConfig, UpdaterChannelStatus, UpdaterError, UpdaterKeyring,
-    ValidatedUpdate, VerifiedUpdaterTarget, WaylodeExtension, WaylodeManifestBlock, WaylodeRollout,
-    CURRENT_VERSION, EMBEDDED_UPDATER_NEXT_PUBKEY, EMBEDDED_UPDATER_PUBKEY,
-    ENV_ACCOUNT_SESSION_TOKEN, ENV_UPDATER_BROKER_URL, KEYCHAIN_PRESERVED_SERVICES, REPOSITORY_URL,
+    UpdaterSessionPhase, UpdaterSessionState, UpdaterStatusEvent, ValidatedUpdate,
+    VerifiedUpdaterTarget, WaylodeExtension, WaylodeManifestBlock, WaylodeRollout, CURRENT_VERSION,
+    EMBEDDED_UPDATER_NEXT_PUBKEY, EMBEDDED_UPDATER_PUBKEY, ENV_ACCOUNT_SESSION_TOKEN,
+    ENV_UPDATER_BROKER_URL, KEYCHAIN_PRESERVED_SERVICES, REPOSITORY_URL, UPDATER_STATUS_EVENT,
     UPDATE_CHANNELS_TAG, WAYLODE_MANIFEST_SCHEMA,
 };
 

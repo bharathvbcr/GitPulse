@@ -957,6 +957,225 @@ pub struct ChannelUpdateDecision {
     pub notes_url: String,
     pub installer_file: String,
     pub validated: ValidatedUpdate,
+    /// Verified target materialized from the signed manifest when `offer_update`
+    /// is true. Stored inside the Rust updater session state machine so frontend
+    /// IPC callers never pass download URLs, digests, or signatures back to Rust.
+    pub verified_target: Option<VerifiedUpdaterTarget>,
+}
+
+/// Tauri event emitted whenever the Rust updater session state machine changes
+/// phase (check, stage, readiness, apply, rollback, or channel change).
+pub const UPDATER_STATUS_EVENT: &str = "updater-status-changed";
+
+/// Lifecycle phase of the in-app Rust updater state machine.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdaterSessionPhase {
+    #[default]
+    Idle,
+    Checking,
+    UpdateAvailable,
+    UpToDate,
+    Staging,
+    Staged,
+    Applying,
+    Applied,
+    RollingBack,
+    RolledBack,
+    Error,
+}
+
+/// Snapshot emitted over Tauri event [`UPDATER_STATUS_EVENT`] to keep Settings
+/// and menu UI synchronized without exposing raw download URLs or signatures for
+/// round-tripping.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterStatusEvent {
+    pub phase: UpdaterSessionPhase,
+    pub channel: ReleaseChannel,
+    pub latest_version: Option<String>,
+    pub staged_version: Option<String>,
+    pub ready_to_restart: Option<bool>,
+    pub defer_reasons: Vec<String>,
+    pub message: Option<String>,
+    pub is_downgrade: bool,
+}
+
+#[derive(Debug, Default)]
+struct UpdaterSessionInner {
+    phase: UpdaterSessionPhase,
+    last_verified_target: Option<VerifiedUpdaterTarget>,
+    last_verified_is_downgrade: bool,
+    last_staged_version: Option<String>,
+    last_status_event: Option<UpdaterStatusEvent>,
+}
+
+/// Status message for a Labs-to-OSS downgrade that a check found but nobody
+/// confirmed: the check only notifies and nothing is cached for staging.
+pub const UNCONFIRMED_DOWNGRADE_NOTICE: &str =
+    "Moving this install from Labs to the open-source build needs your confirmation; \
+     an update check only notifies";
+
+/// Thread-safe Rust-owned updater session state machine.
+///
+/// Owns the last cryptographically verified [`VerifiedUpdaterTarget`] so
+/// `cmd_updater_download_and_stage` and `cmd_updater_apply` never trust target
+/// URLs, digests, or signatures supplied by frontend IPC arguments.
+#[derive(Debug, Default)]
+pub struct UpdaterSessionState {
+    inner: std::sync::Mutex<UpdaterSessionInner>,
+}
+
+impl UpdaterSessionState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records an update check. A Labs-to-OSS downgrade target is cached for
+    /// staging only when `downgrade_confirmed` (a manual check the person
+    /// confirmed); otherwise the check only notifies, and any target cached by
+    /// an earlier check is dropped so nothing stale can be staged in its place.
+    pub fn record_check_result(
+        &self,
+        channel: ReleaseChannel,
+        check: &UpdateCheck,
+        verified_target: Option<VerifiedUpdaterTarget>,
+        is_downgrade: bool,
+        downgrade_confirmed: bool,
+    ) -> UpdaterStatusEvent {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let phase = if !check.checked {
+            UpdaterSessionPhase::Error
+        } else if check.update_available && verified_target.is_some() {
+            UpdaterSessionPhase::UpdateAvailable
+        } else {
+            UpdaterSessionPhase::UpToDate
+        };
+        inner.phase = phase;
+        let mut message = check.error.clone();
+        let mut notify_only_downgrade = false;
+        if let Some(target) = verified_target {
+            if is_downgrade && !downgrade_confirmed {
+                inner.last_verified_target = None;
+                inner.last_verified_is_downgrade = false;
+                notify_only_downgrade = true;
+                message.get_or_insert_with(|| UNCONFIRMED_DOWNGRADE_NOTICE.to_string());
+            } else {
+                inner.last_verified_target = Some(target);
+                inner.last_verified_is_downgrade = is_downgrade;
+            }
+        } else if check.checked && !check.update_available {
+            inner.last_verified_target = None;
+            inner.last_verified_is_downgrade = false;
+        }
+        let event = UpdaterStatusEvent {
+            phase,
+            channel,
+            latest_version: (!check.latest_version.is_empty())
+                .then(|| check.latest_version.clone()),
+            staged_version: inner.last_staged_version.clone(),
+            ready_to_restart: None,
+            defer_reasons: Vec::new(),
+            message,
+            is_downgrade: notify_only_downgrade || inner.last_verified_is_downgrade,
+        };
+        inner.last_status_event = Some(event.clone());
+        event
+    }
+
+    pub fn cached_verified_target(&self) -> Option<(VerifiedUpdaterTarget, bool)> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .last_verified_target
+            .clone()
+            .map(|t| (t, inner.last_verified_is_downgrade))
+    }
+
+    pub fn transition(
+        &self,
+        phase: UpdaterSessionPhase,
+        channel: ReleaseChannel,
+        staged_version: Option<String>,
+        ready_to_restart: Option<bool>,
+        defer_reasons: Vec<String>,
+        message: Option<String>,
+    ) -> UpdaterStatusEvent {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.phase = phase;
+        if let Some(ref staged) = staged_version {
+            inner.last_staged_version = Some(staged.clone());
+        } else if matches!(
+            phase,
+            UpdaterSessionPhase::Applied | UpdaterSessionPhase::RolledBack
+        ) {
+            inner.last_staged_version = None;
+            inner.last_verified_target = None;
+            inner.last_verified_is_downgrade = false;
+        }
+        let event = UpdaterStatusEvent {
+            phase,
+            channel,
+            latest_version: inner
+                .last_verified_target
+                .as_ref()
+                .map(|t| t.version.clone()),
+            staged_version: inner.last_staged_version.clone(),
+            ready_to_restart,
+            defer_reasons,
+            message,
+            is_downgrade: inner.last_verified_is_downgrade,
+        };
+        inner.last_status_event = Some(event.clone());
+        event
+    }
+
+    pub fn clear_for_channel_change(&self, channel: ReleaseChannel) -> UpdaterStatusEvent {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.phase = UpdaterSessionPhase::Idle;
+        inner.last_verified_target = None;
+        inner.last_verified_is_downgrade = false;
+        let event = UpdaterStatusEvent {
+            phase: UpdaterSessionPhase::Idle,
+            channel,
+            latest_version: None,
+            staged_version: inner.last_staged_version.clone(),
+            ready_to_restart: None,
+            defer_reasons: Vec::new(),
+            message: Some(format!("Switched channel to {}", channel.as_str())),
+            is_downgrade: false,
+        };
+        inner.last_status_event = Some(event.clone());
+        event
+    }
+
+    pub fn last_status(&self) -> Option<UpdaterStatusEvent> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.last_status_event.clone()
+    }
+
+    #[cfg(test)]
+    pub fn reset(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *inner = UpdaterSessionInner::default();
+    }
 }
 
 /// Legacy single-platform signed update manifest (retained for direct Ed25519 tests).
@@ -2040,6 +2259,21 @@ pub fn evaluate_channel_manifest_with_keyring_and_broker(
             }
         };
 
+    let version = manifest.version.trim().to_string();
+    let notes_url = manifest.waylode.notes_url;
+    let installer_file = meta_platform.file.clone();
+    let verified_target = offer_update.then(|| VerifiedUpdaterTarget {
+        version: version.clone(),
+        channel: effective_channel,
+        platform: target_platform.to_string(),
+        url: url.clone(),
+        signature: platform_entry.signature.clone(),
+        sha256: sha256.clone(),
+        file_name: installer_file.clone(),
+        notes_url: notes_url.clone(),
+        critical: meta.critical,
+    });
+
     Ok(ChannelUpdateDecision {
         offer_update,
         is_newer,
@@ -2051,15 +2285,16 @@ pub fn evaluate_channel_manifest_with_keyring_and_broker(
         critical: meta.critical,
         min_supported: meta.min_supported,
         notes: manifest.notes,
-        notes_url: manifest.waylode.notes_url,
-        installer_file: meta_platform.file.clone(),
+        notes_url,
+        installer_file,
         validated: ValidatedUpdate {
-            version: manifest.version.trim().to_string(),
+            version,
             channel: effective_channel,
             sha256,
             url,
             signature_verified: true,
         },
+        verified_target,
     })
 }
 
@@ -2572,31 +2807,43 @@ pub fn parse_broker_entitlement_response(
 /// `labs-beta`) query the authenticated entitlement broker when configured,
 /// while still verifying the original CI-produced Ed25519 minisign signature
 /// and SHA-256 hash against the compiled dual-key keyring.
-pub async fn check_channel_manifest_with_broker_async(
+/// Fetches and verifies the signed channel manifest over `rustls`-backed HTTPS,
+/// returning both the user-facing [`UpdateCheck`] and (when an update is
+/// offered) the cryptographically verified [`VerifiedUpdaterTarget`] plus
+/// whether the transition is a cross-track downgrade.
+pub async fn check_channel_manifest_with_broker_and_target_async(
     current_channel: ReleaseChannel,
     requested_channel: ReleaseChannel,
     manual: bool,
     entitlement: &LabsEntitlementState,
     downgrade_policy: DowngradePolicy,
     broker: Option<&UpdaterBrokerConfig>,
-) -> UpdateCheck {
+) -> (UpdateCheck, Option<VerifiedUpdaterTarget>, bool) {
     let policy_outcome = load_enterprise_policy();
     let custom_base = match &policy_outcome {
         PolicyLoadOutcome::Rejected { reason, .. } => {
-            return UpdateCheck::failed_on(
-                requested_channel,
-                UpdaterError::UpdatesDisabledByPolicy(reason.clone()).to_string(),
+            return (
+                UpdateCheck::failed_on(
+                    requested_channel,
+                    UpdaterError::UpdatesDisabledByPolicy(reason.clone()).to_string(),
+                ),
+                None,
+                false,
             );
         }
         PolicyLoadOutcome::Loaded { policy, path } => {
             if policy.updates_disabled == Some(true) {
-                return UpdateCheck::failed_on(
-                    requested_channel,
-                    UpdaterError::UpdatesDisabledByPolicy(format!(
-                        "updates_disabled is true in '{}'",
-                        path.display()
-                    ))
-                    .to_string(),
+                return (
+                    UpdateCheck::failed_on(
+                        requested_channel,
+                        UpdaterError::UpdatesDisabledByPolicy(format!(
+                            "updates_disabled is true in '{}'",
+                            path.display()
+                        ))
+                        .to_string(),
+                    ),
+                    None,
+                    false,
                 );
             }
             policy.custom_update_base_url.as_deref()
@@ -2614,12 +2861,22 @@ pub async fn check_channel_manifest_with_broker_async(
     };
 
     if let Err(err) = enforce_channel_entitlement(effective_channel, entitlement, now_unix_secs()) {
-        return UpdateCheck::failed_on(effective_channel, err.to_string());
+        return (
+            UpdateCheck::failed_on(effective_channel, err.to_string()),
+            None,
+            false,
+        );
     }
 
     let keyring = match compiled_updater_keyring() {
         Ok(k) => k,
-        Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
+        Err(err) => {
+            return (
+                UpdateCheck::failed_on(effective_channel, err.to_string()),
+                None,
+                false,
+            )
+        }
     };
 
     let use_broker = effective_channel.requires_labs_entitlement() && custom_base.is_none();
@@ -2641,12 +2898,22 @@ pub async fn check_channel_manifest_with_broker_async(
     if let Err(err) =
         validate_updater_url(&manifest_url, effective_channel, custom_base, broker_origin)
     {
-        return UpdateCheck::failed_on(effective_channel, err.to_string());
+        return (
+            UpdateCheck::failed_on(effective_channel, err.to_string()),
+            None,
+            false,
+        );
     }
 
     let client = match updater_http_client(MANIFEST_FETCH_TIMEOUT) {
         Ok(c) => c,
-        Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
+        Err(err) => {
+            return (
+                UpdateCheck::failed_on(effective_channel, err.to_string()),
+                None,
+                false,
+            )
+        }
     };
 
     let mut request = client.get(&manifest_url);
@@ -2658,11 +2925,17 @@ pub async fn check_channel_manifest_with_broker_async(
 
     let response = match request.send().await {
         Ok(resp) => resp,
-        Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
+        Err(err) => {
+            return (
+                UpdateCheck::failed_on(effective_channel, err.to_string()),
+                None,
+                false,
+            )
+        }
     };
 
     if response.status().as_u16() == 404 {
-        return map_manifest_http_404(effective_channel);
+        return (map_manifest_http_404(effective_channel), None, false);
     }
     if response.status().as_u16() == 403 && use_broker {
         let header_revoked = response
@@ -2672,34 +2945,48 @@ pub async fn check_channel_manifest_with_broker_async(
             .is_some_and(|v| v.eq_ignore_ascii_case("revoked"));
         let err_body = response.text().await.unwrap_or_default();
         let state = parse_broker_entitlement_response(403, header_revoked, &err_body);
-        return UpdateCheck::failed_on(
-            effective_channel,
-            UpdaterError::EntitlementRequired {
-                channel: effective_channel,
-                reason: match state {
-                    LabsEntitlementState::Revoked { reason } => format!("revoked: {reason}"),
-                    LabsEntitlementState::NotEntitled { reason } => reason,
-                    LabsEntitlementState::Entitled { .. } => {
-                        "entitlement denied by broker".to_string()
-                    }
-                },
-            }
-            .to_string(),
+        return (
+            UpdateCheck::failed_on(
+                effective_channel,
+                UpdaterError::EntitlementRequired {
+                    channel: effective_channel,
+                    reason: match state {
+                        LabsEntitlementState::Revoked { reason } => format!("revoked: {reason}"),
+                        LabsEntitlementState::NotEntitled { reason } => reason,
+                        LabsEntitlementState::Entitled { .. } => {
+                            "entitlement denied by broker".to_string()
+                        }
+                    },
+                }
+                .to_string(),
+            ),
+            None,
+            false,
         );
     }
     if !response.status().is_success() {
-        return UpdateCheck::failed_on(
-            effective_channel,
-            format!(
-                "channel manifest request failed with HTTP {}",
-                response.status()
+        return (
+            UpdateCheck::failed_on(
+                effective_channel,
+                format!(
+                    "channel manifest request failed with HTTP {}",
+                    response.status()
+                ),
             ),
+            None,
+            false,
         );
     }
 
     let body = match response.text().await {
         Ok(text) => text,
-        Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
+        Err(err) => {
+            return (
+                UpdateCheck::failed_on(effective_channel, err.to_string()),
+                None,
+                false,
+            )
+        }
     };
 
     let mode = if manual {
@@ -2734,9 +3021,41 @@ pub async fn check_channel_manifest_with_broker_async(
         downgrade_policy,
         broker_origin,
     ) {
-        Ok(decision) => decision_to_update_check(effective_channel, decision),
-        Err(err) => UpdateCheck::failed_on(effective_channel, err.to_string()),
+        Ok(mut decision) => {
+            let target = decision.verified_target.take();
+            let is_downgrade = decision.is_downgrade;
+            (
+                decision_to_update_check(effective_channel, decision),
+                target,
+                is_downgrade,
+            )
+        }
+        Err(err) => (
+            UpdateCheck::failed_on(effective_channel, err.to_string()),
+            None,
+            false,
+        ),
     }
+}
+
+pub async fn check_channel_manifest_with_broker_async(
+    current_channel: ReleaseChannel,
+    requested_channel: ReleaseChannel,
+    manual: bool,
+    entitlement: &LabsEntitlementState,
+    downgrade_policy: DowngradePolicy,
+    broker: Option<&UpdaterBrokerConfig>,
+) -> UpdateCheck {
+    check_channel_manifest_with_broker_and_target_async(
+        current_channel,
+        requested_channel,
+        manual,
+        entitlement,
+        downgrade_policy,
+        broker,
+    )
+    .await
+    .0
 }
 
 /// Fetches and verifies the signed channel manifest over `rustls`-backed HTTPS

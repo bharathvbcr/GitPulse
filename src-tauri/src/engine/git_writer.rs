@@ -72,6 +72,15 @@ fn assert_canonical_lock_order(tier: LockTier) {
     }
 }
 
+static ACTIVE_GIT_MUTATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of in-process repository or worktree Git mutation guards currently
+/// held. Consulted by the updater readiness gate before restarting.
+pub fn active_git_mutation_count() -> usize {
+    ACTIVE_GIT_MUTATIONS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub struct RepoMutationLock {
     tier: LockTier,
     in_proc: Mutex<()>,
@@ -92,6 +101,7 @@ impl<'a> RepoMutationGuard<'a> {
         cross_proc: Option<AdvisoryFileLock>,
         in_proc: std::sync::MutexGuard<'a, ()>,
     ) -> Self {
+        ACTIVE_GIT_MUTATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if tier == LockTier::Common {
             COMMON_LOCK_DEPTH.with(|d| d.set(d.get() + 1));
         }
@@ -109,6 +119,7 @@ impl Drop for RepoMutationGuard<'_> {
         if self.tier == LockTier::Common {
             COMMON_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         }
+        ACTIVE_GIT_MUTATIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
