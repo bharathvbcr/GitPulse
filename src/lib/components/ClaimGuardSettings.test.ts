@@ -33,13 +33,14 @@ describe("ClaimGuardSettings", () => {
     expect(pressed).toEqual(["Ask", "Ask"]);
   });
 
-  // The hook asks about a declared claim in every mode
-  // (`cross_worktree_claim_guard_enforces_live_claims…` in hooks/mod.rs), so the
-  // Off choice must not promise an edit without a prompt.
-  it("says that a declared claim still asks when the guard is off", () => {
+  // The hook asks about a declared claim whichever guard is chosen
+  // (`cross_worktree_claim_guard_enforces_live_claims…` in hooks/mod.rs), with
+  // two exceptions: `declared_claim_escalates_to_ask_and_disjoint_symbols…` and
+  // `bypassPermissions`.
+  it("says when a declared claim is asked about although the guard is off", () => {
     const { body } = render(ClaimGuardSettings, { props: { active: false } });
     expect(body.replace(/<[^>]*>/g, "").replace(/\s+/g, " ")).toContain(
-      "Off does neither. Whatever is chosen, Waylode still asks before an edit to a file that an agent in another worktree has declared as its own.",
+      "Off does neither. A file that an agent in another worktree has declared as its own is asked about even then, unless both have named the symbols they change and these differ, or your agent runs without permission prompts.",
     );
     expect(body).not.toContain("without prompting");
   });

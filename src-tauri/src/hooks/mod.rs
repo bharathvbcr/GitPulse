@@ -17445,6 +17445,27 @@ done
             said(&off_w)
         );
 
+        //    A live claim nobody declared is the guard's alone: Off says nothing.
+        let mut undeclared = claim_notices(repo.path(), &risk, "cross.rs", "session-b");
+        undeclared.declared_claims.clear();
+        assert!(undeclared.cross_worktree_holder.is_some());
+        for (mode, asks) in [
+            (SharedCheckoutGuardMode::Off, None),
+            (SharedCheckoutGuardMode::Ask, Some(PermissionDecision::Ask)),
+        ] {
+            let (output, enforced) =
+                claim_guard_decision(&facts, &undeclared, SharedCheckoutGuardMode::Ask, mode);
+            assert!(enforced.is_none());
+            assert_eq!(
+                output
+                    .hook_specific_output
+                    .as_ref()
+                    .and_then(|s| s.permission_decision),
+                asks,
+                "{mode:?}"
+            );
+        }
+
         // 2. Ask -> PermissionDecision::Ask naming lane, branch, and age (waived by bypassPermissions).
         let (ask_w, ask_e) = claim_guard_decision(
             &facts,
