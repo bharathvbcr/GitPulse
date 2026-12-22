@@ -8029,7 +8029,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     scope_source: crate::preflight_policy::PreflightScopeSource::default(),
                     exclude_agent_id: Some(a.to_agent.clone()),
                     exclude_session_id: None,
-                    exclude_run_id: None,
+                    // A transferred claim is recorded under the target's name
+                    // as a run, so the claim made for this launch reads
+                    // `run:<to_agent>` and would otherwise hold it back.
+                    exclude_run_id: Some(a.to_agent.clone()),
                     isolate_worktree: a.isolate_worktree.unwrap_or(true),
                 },
                 task_id: Some(a.task_id.clone()),
@@ -20701,6 +20704,75 @@ mod deferral_retry_tests {
             kickoff_forced.get("refused").is_none(),
             "forced kickoff must not be refused: {kickoff_forced}"
         );
+    }
+
+    /// Kicks `to_agent` off on src/main.rs after that file's claim was moved
+    /// from `claude:lead` to `claimant` by the real transfer.
+    fn kickoff_after_transfer(to_agent: &str, claimant: &str) -> Value {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        crate::engine::agent_bus::register_or_update_lane(
+            repo_path,
+            "claude:lead",
+            "feat/lead",
+            None,
+            &[],
+            &["src/main.rs".to_string()],
+            &[],
+        )
+        .unwrap();
+        let moved = handle_tool_call(
+            "waylode_claim_transfer",
+            &json!({
+                "repo_path": repo_path,
+                "from_peer": "claude:lead",
+                "to_peer": claimant,
+                "files": ["src/main.rs"],
+            }),
+        )
+        .expect("the claim transfer succeeds");
+        assert_eq!(moved["file_claims_updated"], 1, "{moved}");
+        handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo_path,
+                "from_agent": "claude:lead",
+                "to_agent": to_agent,
+                "task_id": "task-1",
+                "branch": "feat/new",
+                "claimed_files": ["src/main.rs"],
+            }),
+        )
+        .expect("the kickoff answers")
+    }
+
+    /// The claim moved to the target is for this launch, not against it, with or
+    /// without a session id in the target's name.
+    #[test]
+    fn a_claim_transferred_to_the_kickoff_target_does_not_hold_its_launch() {
+        for target in [
+            "claude:other",
+            "claude:3f2b8c1e-5a4d-4c6b-9e7f-0a1b2c3d4e5f",
+        ] {
+            let answer = kickoff_after_transfer(target, target);
+            assert!(answer.get("refused").is_none(), "{target}: {answer}");
+        }
+    }
+
+    /// Another agent's claim still holds the launch, however alike the names.
+    #[test]
+    fn a_claim_transferred_to_another_agent_still_holds_the_launch() {
+        for claimant in [
+            "codex:worker",
+            "claude:other-2",
+            "claude:othe",
+            "codex:other",
+            "lane:claude:other",
+        ] {
+            let answer = kickoff_after_transfer("claude:other", claimant);
+            assert_eq!(answer["refused"], true, "{claimant}: {answer}");
+            assert_eq!(answer["code"], "preflight_conflict", "{claimant}: {answer}");
+        }
     }
 
     #[test]
