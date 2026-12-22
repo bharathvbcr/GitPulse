@@ -773,7 +773,8 @@ impl HostClient {
                 }
             }
         }
-        if dirs.is_empty() {
+        // The host of this protocol there is this app's own, not an earlier one.
+        if dirs.is_empty() && protocol != PROTOCOL {
             dirs.push(self.inner.config.dir.clone());
         }
         dirs
@@ -2494,15 +2495,19 @@ impl Inner {
     /// is a parameter so a test can be the app of a later protocol without
     /// this build bumping its own.
     fn probe_other_protocols_for(&self, current: u32) {
-        let legacy_dir = if super::default_dir().as_ref() == Some(&self.config.dir) {
-            super::legacy_dir().filter(|dir| *dir != self.config.dir)
+        let earlier = if super::default_dir().as_ref() == Some(&self.config.dir) {
+            super::earlier_dirs()
         } else {
-            None
+            Vec::new()
         };
-        self.probe_other_protocols_in(current, legacy_dir.as_deref());
+        self.probe_other_protocols_in(current, earlier.iter().map(PathBuf::as_path));
     }
 
-    fn probe_other_protocols_in(&self, current: u32, legacy_dir: Option<&std::path::Path>) {
+    fn probe_other_protocols_in<'a>(
+        &self,
+        current: u32,
+        earlier: impl IntoIterator<Item = &'a std::path::Path>,
+    ) {
         let mut legacy = Vec::new();
         let dir = self.config.dir.as_path();
         if let Ok(entries) = std::fs::read_dir(dir) {
@@ -2558,12 +2563,12 @@ impl Inner {
                 }
             }
         }
-        // The pre-rename `GitPulse/pty-host/` directory, when it is not this
-        // app's own: live sessions started before the GitPulse -> Waylode
-        // rename stay discoverable under Legacy Sessions. Every socket there is
-        // looked at, the current protocol's too, each greeted in its own
-        // protocol (`probe_legacy_dir_for`).
-        if let Some(legacy_dir) = legacy_dir.filter(|dir| *dir != self.config.dir) {
+        // The host directories of earlier versions, when they are not this
+        // app's own: live sessions started before the update stay discoverable
+        // under Legacy Sessions. Every socket there is looked at, the current
+        // protocol's too, each greeted in its own protocol
+        // (`probe_legacy_dir_for`).
+        for legacy_dir in earlier.into_iter().filter(|dir| *dir != self.config.dir) {
             self.probe_legacy_dir_for(legacy_dir, current, &mut legacy);
         }
         *lock(&self.legacy) = legacy;
@@ -2678,7 +2683,12 @@ fn saves_plain_text(hello: &Hello) -> &'static str {
 fn skew(current: u32, protocol: u32, hello: &Hello, sessions: usize, listed: bool) -> String {
     let Hello { build, pid, .. } = hello;
     let head = format!(
-        "A terminal host from another Waylode version (protocol {protocol}, build {build}, pid {pid}) is still running {sessions} session(s). This version speaks protocol {current}"
+        "A terminal host from another Waylode version (protocol {protocol}, build {build}, pid {pid}) is still running {sessions} session(s). {}",
+        if protocol == current {
+            "This app runs a host of its own".to_owned()
+        } else {
+            format!("This version speaks protocol {current}")
+        }
     );
     let plain = saves_plain_text(hello);
     if listed {

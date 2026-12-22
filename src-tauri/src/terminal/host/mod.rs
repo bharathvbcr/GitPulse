@@ -48,8 +48,44 @@ pub fn default_dir() -> Option<PathBuf> {
 /// The folders of the one-owner lock of the host in `dir`
 /// (`daemon_lock::acquire_in`): the person's own host locks in
 /// `path_layout::lock_dir`, any other in `dir`.
+///
+/// Not the [`settings_dir`], where the app and the daemon do look: a host there
+/// keeps its sessions, receipts, saved output and key in its own folder and
+/// shares none with this one, and to refuse beside it would leave the person
+/// without terminals until its last session ended. It is one of the
+/// [`earlier_dirs`] instead.
 pub fn lock_dirs(dir: &std::path::Path) -> Vec<PathBuf> {
-    crate::path_layout::owner_lock_dirs(dir, default_dir(), DIR)
+    let settings = settings_dir();
+    let mut dirs = crate::path_layout::owner_lock_dirs(dir, default_dir(), DIR);
+    dirs.retain(|place| place == dir || Some(place) != settings.as_ref());
+    dirs
+}
+
+/// Where 0.2.0-beta.2 has its host on Linux: in the settings folder. `None` where
+/// that is the folder of this version's host.
+pub(crate) fn settings_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    crate::path_layout::config_dir()
+        .map(|dir| dir.join(DIR))
+        .filter(|dir| default_dir().as_ref() != Some(dir))
+}
+
+/// The folders where a host of an earlier version may still run sessions. One
+/// speaks to it as to any host it leaves behind: it is listed and can be
+/// stopped, or asked to exit when idle. The settings folder is held to the same
+/// rule as this version's own (`local_socket::private_dir`).
+pub fn earlier_dirs() -> Vec<PathBuf> {
+    let settings = settings_dir().filter(|dir| {
+        dir.is_dir()
+            && crate::local_socket::private_dir(dir)
+                .inspect_err(|why| {
+                    log::warn!(target: "terminal", "an earlier terminal host is not looked for: {why}")
+                })
+                .is_ok()
+    });
+    settings.into_iter().chain(legacy_dir()).collect()
 }
 
 /// The pre-rename `gitpulse-ptyd` host directory (`GitPulse/pty-host` or `gitpulse/pty-host`).

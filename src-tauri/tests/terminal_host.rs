@@ -525,6 +525,100 @@ fn a_host_of_another_protocol_is_reported_with_its_sessions_or_retired_when_idle
     assert_eq!(*idle.lock().unwrap(), vec!["hello", "retire"]);
 }
 
+/// 0.2.0-beta.2 has its host in the settings folder on Linux, and the same
+/// protocol. The profile is a throwaway one, in a process of its own because its
+/// folders are named by the environment.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn an_earlier_host_in_the_settings_folder_does_not_keep_new_terminals_away() {
+    let home = host_dir();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "upgraded_app", "--ignored", "--nocapture"])
+        .env(CHILD_ENV, "1")
+        .envs(common::env::profile_vars(home.path()))
+        .env("XDG_RUNTIME_DIR", home.path().join("r"))
+        .status_locked()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[ignore = "run only as the app of the upgrade test"]
+fn upgraded_app() {
+    use waylode_lib::terminal::host::{self, legacy::LegacyStatus, PROTOCOL};
+    if std::env::var(CHILD_ENV).as_deref() != Ok("1") {
+        return;
+    }
+    let repo = repo();
+    let own = host::default_dir().unwrap();
+    let settings = waylode_lib::path_layout::config_dir()
+        .unwrap()
+        .join("pty-host");
+    assert_ne!(own, settings);
+
+    // An idle one is asked to exit, long before it would by itself.
+    let idle = std::process::Command::new(host_binary())
+        .arg("--dir")
+        .arg(&settings)
+        .args(["--idle-exit-ms", "60000"])
+        .spawn_locked()
+        .unwrap();
+    let socket = settings.join(host::socket_name(PROTOCOL));
+    assert!(wait_for(Duration::from_secs(10), || {
+        std::os::unix::net::UnixStream::connect(&socket).is_ok()
+    }));
+    let app = App::new(&own);
+    app.state.connect_host().unwrap();
+    let idle = std::cell::RefCell::new(idle);
+    let retired = wait_for(Duration::from_secs(20), || {
+        idle.borrow_mut().try_wait().unwrap().is_some()
+    });
+    if !retired {
+        let _ = idle.borrow_mut().kill();
+        let _ = idle.borrow_mut().wait();
+    }
+    assert!(retired, "the idle host was not retired");
+    assert!(app.state.legacy_hosts().is_empty());
+    assert!(app.state.host_trouble().is_empty());
+    app.state.disconnect_host();
+    drop(app);
+
+    // One with a session keeps it, and new terminals open beside it.
+    let before = App::new(&settings);
+    let earlier = before.shell(repo.path(), "sleep 60");
+    before.state.disconnect_host();
+    let app = App::new(&own);
+    let _stop = Stop(app.state.clone());
+    let fresh = app.shell(repo.path(), "printf 'new\\n'; read line");
+    assert!(
+        wait_for(Duration::from_secs(10), || app.text(&fresh).contains("new")),
+        "{:?}",
+        app.state.host_trouble()
+    );
+    let listed: Vec<_> = list_sessions(&app.state)
+        .unwrap()
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    assert_eq!(listed, [fresh], "its sessions are not mixed with these");
+    let held = || -> Vec<String> {
+        let hosts = app.state.legacy_hosts();
+        assert!(hosts.iter().all(|host| host.socket == socket), "{hosts:?}");
+        hosts
+            .into_iter()
+            .flat_map(|host| match host.status {
+                LegacyStatus::Listed { sessions, .. } => sessions,
+                other => panic!("the earlier host was not listed: {other:?}"),
+            })
+            .map(|session| session.id)
+            .collect()
+    };
+    assert_eq!(held(), [earlier.clone()]);
+    app.state.legacy_kill(PROTOCOL, &earlier).unwrap();
+    assert!(held().is_empty());
+}
+
 /// A host that answers with another protocol on this version's own socket is
 /// refused, and every call says why.
 #[test]

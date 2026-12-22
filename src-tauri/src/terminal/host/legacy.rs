@@ -240,15 +240,18 @@ pub fn discover_all(dir: &Path) -> LegacyScan {
     discover_in(&[(dir, None)])
 }
 
-/// Scans `primary` (skipping `current`) alongside an optional `legacy` host
-/// directory (such as `GitPulse/pty-host`), every socket of which is looked
-/// at as [`discover_all`] does, so surviving pre-rename `gitpulse-ptyd` hosts
-/// remain discoverable after profile migration.
-pub fn discover_with_legacy(primary: &Path, legacy: Option<&Path>, current: u32) -> LegacyScan {
-    match legacy.filter(|dir| *dir != primary) {
-        Some(legacy_dir) => discover_in(&[(primary, Some(current)), (legacy_dir, None)]),
-        None => discover_in(&[(primary, Some(current))]),
-    }
+/// Scans `primary` (skipping `current`) alongside the host directories of
+/// earlier versions (`super::earlier_dirs`), every socket of which is looked
+/// at as [`discover_all`] does, so their surviving hosts remain discoverable.
+pub fn discover_with_legacy<'a>(
+    primary: &'a Path,
+    legacy: impl IntoIterator<Item = &'a Path>,
+    current: u32,
+) -> LegacyScan {
+    let mut dirs = vec![(primary, Some(current))];
+    let others = legacy.into_iter().filter(|dir| *dir != primary);
+    dirs.extend(others.map(|dir| (dir, None)));
+    discover_in(&dirs)
 }
 
 /// The one scan behind [`discover`], [`discover_all`] and
