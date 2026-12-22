@@ -870,3 +870,43 @@ it("bundles waylode-rustc as a Tauri externalBin sidecar and in headless, CLI, a
   expect(headlessSuite).toContain("waylode-rustc");
 });
 
+
+it("requires public WAYLODE_SIDECAR_VERIFYING_KEYS on official releases and never references the private signing key", () => {
+  const syncWorkflow = readFileSync(new URL("../.github/workflows/sync-release-train.yml", import.meta.url), "utf8");
+
+  // Preflight fails closed when vars.WAYLODE_SIDECAR_VERIFYING_KEYS is unset/empty.
+  const preflight = job("preflight");
+  expect(preflight).toContain("WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}");
+  expect(preflight).toContain("exit 1");
+
+  // Release build caller enables require-sidecar-verifying-keys on build-installers.yml.
+  expect(job("release")).toContain("require-sidecar-verifying-keys: true");
+  expect(buildWorkflow).toContain("require-sidecar-verifying-keys:");
+  expect(buildJob("build")).toContain("WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}");
+  expect(buildJob("macos-arch")).toContain("WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}");
+
+  // Headless release jobs also require and pass the public verifying keys.
+  for (const name of ["headless-cli", "headless-suite"]) {
+    expect(job(name), name).toContain("WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}");
+  }
+
+  // Release tests job runs the compiled verifying-keys smoke test.
+  const tests = job("tests");
+  expect(tests).toContain("WAYLODE_REQUIRE_SIDECAR_VERIFYING_KEYS: \"1\"");
+  expect(tests).toContain("compiled_production_verifying_keys_smoke_test");
+
+  // sync-release-train.yml populates and checks waylode-dist-manifest.json.
+  expect(syncWorkflow).toContain("WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}");
+  expect(syncWorkflow).toContain("node scripts/sync-sidecar-manifest.mjs");
+  expect(syncWorkflow).toContain("waylode-dist-manifest.json");
+
+  // Private signing key must never appear in any non-comment line of GitPulse release/build/sync workflows.
+  for (const [name, text] of [
+    ["release.yml", workflow],
+    ["build-installers.yml", buildWorkflow],
+    ["sync-release-train.yml", syncWorkflow],
+  ] as const) {
+    const nonComment = text.replace(/^\s*#.*$/gm, "");
+    expect(nonComment, name).not.toContain("WAYLODE_RELEASE_MANIFEST_SIGNING_KEY");
+  }
+});
