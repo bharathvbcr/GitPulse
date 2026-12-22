@@ -507,6 +507,215 @@ fn is_plain_import(lang: ImportLanguage, line: &str, in_go_block: bool) -> bool 
     }
 }
 
+/// The names one import line touches.
+#[derive(Debug, Default)]
+struct ImportNames {
+    /// What the rest of the file can call because of it.
+    binds: HashSet<String>,
+    /// What it looks up on the way, or sets as well: the first part of a Rust
+    /// path, and the submodule `a` of `from .a import b`, which an
+    /// `__init__.py` gains as an attribute.
+    also: HashSet<String>,
+}
+
+/// The names of a plain import, or `None` when the line does not say them, as
+/// with `import *`, or when it does more than import.
+fn import_names(lang: ImportLanguage, line: &str) -> Option<ImportNames> {
+    let line = line.trim();
+    let in_go_block = lang == ImportLanguage::Go && !line.starts_with("import ");
+    if !is_plain_import(lang, line, in_go_block) {
+        return None;
+    }
+    let mut names = ImportNames::default();
+    match lang {
+        ImportLanguage::Python => {
+            let from = line.strip_prefix("from ").map(|l| l.split_once(" import "));
+            if let Some(Some((module, items))) = from {
+                let submodule = module.trim().strip_prefix('.').unwrap_or_default();
+                let submodule = submodule.split('.').next().unwrap_or_default().trim();
+                names
+                    .also
+                    .extend((!submodule.is_empty()).then(|| submodule.to_string()));
+                for item in items.split(',') {
+                    names.binds.insert(bound_name(item)?);
+                }
+            } else {
+                for item in line.strip_prefix("import ")?.split(',') {
+                    // `import a.b` brings in `a`.
+                    let item = match item.split_whitespace().count() {
+                        1 => item.split('.').next()?,
+                        _ => item,
+                    };
+                    names.binds.insert(bound_name(item)?);
+                }
+            }
+        }
+        ImportLanguage::JsTs => {
+            let body = line.strip_suffix(';').unwrap_or(line).trim_end();
+            let quote = body.chars().next_back()?;
+            let module = body[..body.len() - 1].rfind(quote)?;
+            let clause = body[..module].trim_end().strip_suffix(" from")?;
+            let clause = clause.strip_prefix("import ")?.trim();
+            let clause = clause.strip_prefix("type ").unwrap_or(clause).trim();
+            let (whole, named) = match clause.split_once('{') {
+                Some((whole, named)) => {
+                    let whole = whole.trim();
+                    let whole = match whole {
+                        "" => whole,
+                        _ => whole.strip_suffix(',')?,
+                    };
+                    (whole, named.strip_suffix('}')?)
+                }
+                None => (clause, ""),
+            };
+            for item in whole.split(',').filter(|_| !whole.is_empty()) {
+                let item = item.trim();
+                names
+                    .binds
+                    .insert(bound_name(item.strip_prefix("* as ").unwrap_or(item))?);
+            }
+            for item in named.split(',').filter(|item| !item.trim().is_empty()) {
+                let words: Vec<&str> = item.split_whitespace().collect();
+                let words = match words[..] {
+                    // `type a` and `type a as b`, but not `type as b`.
+                    ["type", _] | ["type", _, _, _] => &words[1..],
+                    _ => &words[..],
+                };
+                names.binds.insert(bound_name(&words.join(" "))?);
+            }
+        }
+        ImportLanguage::Rust => {
+            let tree = line.strip_prefix("use ")?.strip_suffix(';')?;
+            rust_import_names(tree, None, &mut names)?;
+        }
+        ImportLanguage::Go => {
+            let spec = line.strip_prefix("import ").unwrap_or(line).trim();
+            let name = match spec.split_once(' ') {
+                Some((alias, _)) => alias,
+                None => {
+                    let mut parts = spec.trim_matches('"').rsplit('/');
+                    let last = parts.next()?;
+                    let version = last.strip_prefix('v').is_some_and(|digits| {
+                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                    });
+                    // `math/rand/v2` is `rand`. A last part that is no name, as
+                    // in `gopkg.in/yaml.v3`, does not say what the package is.
+                    match version {
+                        true => parts.next().unwrap_or(last),
+                        false => last,
+                    }
+                }
+            };
+            names.binds.insert(bound_name(name)?);
+        }
+    }
+    Some(names)
+}
+
+/// The name that `a` or `a as b` brings in.
+fn bound_name(item: &str) -> Option<String> {
+    let words: Vec<&str> = item.split_whitespace().collect();
+    let name = match words[..] {
+        [name] | [_, "as", name] => name,
+        _ => return None,
+    };
+    let part_of_name = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let starts = name.chars().next().is_some_and(|c| !c.is_numeric());
+    (starts && name.chars().all(part_of_name)).then(|| name.to_string())
+}
+
+/// Adds what `tree` of a `use` brings in. `parent` is the path in front of it.
+/// `*` and `as _` bring in names that are not written there.
+fn rust_import_names(tree: &str, parent: Option<&str>, names: &mut ImportNames) -> Option<()> {
+    let tree = tree.trim();
+    let (path, group) = match tree.split_once('{') {
+        Some((path, group)) => (path.trim(), Some(group.strip_suffix('}')?)),
+        None => (tree, None),
+    };
+    if parent.is_none() && (group.is_some() || path.contains("::")) {
+        // Another import can bring in what this path starts with.
+        let root = path.split("::").next().unwrap_or_default().trim();
+        if !matches!(root, "" | "crate" | "self" | "super") {
+            names.also.insert(root.to_string());
+        }
+    }
+    let Some(group) = group else {
+        let name = match path.rsplit("::").next()? {
+            "self" => parent?.to_string(),
+            last => bound_name(last)?,
+        };
+        return (name != "_").then(|| {
+            names.binds.insert(name);
+        });
+    };
+    let parent = match path.strip_suffix("::") {
+        Some(path) => path.rsplit("::").next(),
+        None if path.is_empty() => None,
+        None => return None,
+    };
+    let mut depth = 0;
+    let parts = group.split(|c| {
+        depth += (c == '{') as i32 - (c == '}') as i32;
+        c == ',' && depth == 0
+    });
+    for part in parts.filter(|part| !part.trim().is_empty()) {
+        rust_import_names(part, parent, names)?;
+    }
+    Some(())
+}
+
+/// The names that only ours, and only theirs, newly imports.
+///
+/// `None` when a line that a side added or removed does not say its names, or when
+/// the two sides bring in one name from two places: whichever import came last
+/// would serve both.
+fn new_import_names(
+    lang: ImportLanguage,
+    base: &[&str],
+    ours: &[&str],
+    theirs: &[&str],
+) -> Option<[HashSet<String>; 2]> {
+    let imports_nothing = |line: &&&str| {
+        let line = line.trim();
+        // Code can follow a comment that ends on its line.
+        let comment = !line.contains("*/") || line.find("*/") == Some(line.len() - 2);
+        is_preamble_line(lang, line) && comment
+            || lang == ImportLanguage::Go && matches!(line, "import (" | ")")
+    };
+    if ours == theirs {
+        return Some(Default::default());
+    }
+    let changed = |from: &[&str], to: &[&str]| -> Option<Vec<(String, ImportNames)>> {
+        to.iter()
+            .filter(|line| !from.contains(line) && !imports_nothing(line))
+            .map(|line| Some((line.to_string(), import_names(lang, line)?)))
+            .collect()
+    };
+    for side in [ours, theirs] {
+        changed(side, base)?;
+    }
+    let (ours, theirs) = (changed(base, ours)?, changed(base, theirs)?);
+    let clash = |a: &ImportNames, b: &ImportNames| {
+        !a.binds.is_disjoint(&b.binds)
+            || !a.binds.is_disjoint(&b.also)
+            || !a.also.is_disjoint(&b.binds)
+    };
+    if ours
+        .iter()
+        .any(|(line, a)| theirs.iter().any(|(other, b)| line != other && clash(a, b)))
+    {
+        return None;
+    }
+    // A line both sides added means the same to both.
+    let alone = |side: &[(String, ImportNames)], other: &[(String, ImportNames)]| {
+        side.iter()
+            .filter(|(line, _)| other.iter().all(|(known, _)| known != line))
+            .flat_map(|(_, names)| names.binds.iter().cloned())
+            .collect()
+    };
+    Some([alone(&ours, &theirs), alone(&theirs, &ours)])
+}
+
 fn balanced_delimiters(s: &str) -> bool {
     let mut brace = 0i32;
     let mut paren = 0i32;
@@ -628,8 +837,9 @@ fn looks_like_import_start(lang: ImportLanguage, trimmed: &str) -> bool {
 /// same group, a run of imports with no blank line or anything else in it.
 ///
 /// The imports already there keep their order and nothing leaves its group. New
-/// lines are sorted into a group that is already sorted, and otherwise stay after
-/// the import they were written behind. Every other shape is `None`.
+/// lines are sorted into a group that is already sorted, unless their order means
+/// something, and otherwise stay after the import they were written behind. Every
+/// other shape is `None`.
 fn merge_added_imports<'a>(
     lang: ImportLanguage,
     base: &[&'a str],
@@ -694,8 +904,17 @@ fn merge_added_imports<'a>(
     {
         return None;
     }
+    new_import_names(lang, &was, &ours, &theirs)?;
 
-    let merged = if was.is_sorted() {
+    // In Python the last import of a name wins, and `import *` may hold any name.
+    let order_matters = |group: &Vec<&str>| {
+        let mut bound = HashSet::new();
+        group.iter().any(|line| {
+            import_names(lang, line)
+                .is_none_or(|names| names.binds.into_iter().any(|name| !bound.insert(name)))
+        })
+    };
+    let merged = if was.is_sorted() && !order_matters(&ours) && !order_matters(&theirs) {
         let all: BTreeSet<&str> = ours.iter().chain(&theirs).copied().collect();
         all.into_iter().collect()
     } else {
@@ -1835,6 +2054,8 @@ enum Tier2Failure {
 #[derive(Debug, Clone)]
 struct SymbolNode {
     name: String,
+    /// A function or method, rather than a class or module around some.
+    is_function: bool,
     span: Span,
     start_line: usize, // 0-based inclusive
     end_line: usize,   // 0-based inclusive
@@ -1876,7 +2097,7 @@ fn build_symbol_tree(
         ));
     }
 
-    let mut raw_spans: Vec<(Span, &str)> = Vec::new();
+    let mut raw_spans: Vec<(Span, &str, bool)> = Vec::new();
     for row in rows {
         if row.kind.eq_ignore_ascii_case("file") {
             continue;
@@ -1904,6 +2125,9 @@ fn build_symbol_tree(
                 end_byte: row.span_start + text.len(),
             },
             &row.name,
+            ["function", "method"]
+                .iter()
+                .any(|kind| row.kind.eq_ignore_ascii_case(kind)),
         ));
     }
     if raw_spans.is_empty() {
@@ -1913,7 +2137,7 @@ fn build_symbol_tree(
     }
 
     // Sort by start ascending, then end descending so enclosing containers come first.
-    raw_spans.sort_by(|(a, _), (b, _)| {
+    raw_spans.sort_by(|(a, ..), (b, ..)| {
         a.start_byte
             .cmp(&b.start_byte)
             .then_with(|| b.end_byte.cmp(&a.end_byte))
@@ -1923,7 +2147,7 @@ fn build_symbol_tree(
     let mut roots: Vec<usize> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
 
-    for (span, name) in raw_spans {
+    for (span, name, is_function) in raw_spans {
         while let Some(&top_idx) = stack.last() {
             if nodes[top_idx].span.end_byte <= span.start_byte {
                 stack.pop();
@@ -1956,6 +2180,7 @@ fn build_symbol_tree(
         let idx = nodes.len();
         nodes.push(SymbolNode {
             name: name.rsplit([':', '.']).next().unwrap_or(name).to_string(),
+            is_function,
             span,
             start_line: (start_1 - 1) as usize,
             end_line: (end_1 - 1) as usize,
@@ -2180,6 +2405,16 @@ fn merge_disjoint_symbols(
             (Vec::new(), 0, 0, 0)
         };
 
+    let headers = [
+        &base_lines[..base_body_start],
+        &ours_lines[..ours_body_start],
+        &theirs_lines[..theirs_body_start],
+    ];
+    let [ours_imported, theirs_imported] = match import_lang {
+        Some(lang) => new_import_names(lang, headers[0], headers[1], headers[2])?,
+        None => Default::default(),
+    };
+
     // Ensure no symbol overlaps the import prefix we already merged.
     if tree
         .roots
@@ -2256,45 +2491,79 @@ fn merge_disjoint_symbols(
     // Each side was written without seeing the other. When one names what the
     // other changed or added, such as a caller of a function whose result now
     // differs, text that merges cleanly can still be wrong.
-    let base_header: HashSet<&str> = base_lines[..base_body_start].iter().copied().collect();
-    let names_and_code = |touched: &HashSet<usize>,
-                          hunks: &[LineHunk],
-                          new_symbols: &[&LineHunk],
-                          header: &[&str]| {
-        let mut names = extract_declared_symbol_names(new_symbols).unwrap_or_default();
-        let mut code: Vec<String> = hunks.iter().flat_map(|h| h.replacement.clone()).collect();
-        let new_imports = header.iter().filter(|line| !base_header.contains(*line));
-        code.extend(new_imports.map(|line| line.to_string()));
-        // What a removed or rewritten import used to bring in.
-        let removed = base_lines[..base_body_start]
-            .iter()
-            .filter(|line| !header.contains(line));
-        names.extend(removed.flat_map(|line| imported_words(line)));
-        for &idx in touched {
-            let node = &tree.nodes[idx];
-            names.insert(node.name.clone());
-            let body = &base_lines[node.start_line..=node.end_line];
-            code.extend(body.iter().map(|line| line.to_string()));
-        }
-        (names, code)
-    };
-    let (ours_names, ours_code) = names_and_code(
-        &ours_touched_symbols,
-        &ours_hunks,
-        &ours_new_symbols,
-        &ours_lines[..ours_body_start],
-    );
-    let (theirs_names, theirs_code) = names_and_code(
-        &theirs_touched_symbols,
-        &theirs_hunks,
-        &theirs_new_symbols,
-        &theirs_lines[..theirs_body_start],
-    );
+    struct Side {
+        /// What it changed, added or removed.
+        names: HashSet<String>,
+        /// What its new imports bring in. Another import is no use of these.
+        imported: HashSet<String>,
+        /// The code it changed or added.
+        code: Vec<String>,
+        imports: Vec<String>,
+    }
     let refers = |code: &[String], names: &HashSet<String>| {
         code.iter()
             .any(|line| names.iter().any(|name| mentions(line, name)))
     };
-    if refers(&ours_code, &theirs_names) || refers(&theirs_code, &ours_names) {
+    let body = |node: &SymbolNode| -> Vec<String> {
+        let body = &base_lines[node.start_line..=node.end_line];
+        body.iter().map(|line| line.to_string()).collect()
+    };
+    let side = |touched: &HashSet<usize>,
+                hunks: &[LineHunk],
+                new_symbols: &[&LineHunk],
+                header: &[&str],
+                imported: HashSet<String>| {
+        let mut names = extract_declared_symbol_names(new_symbols).unwrap_or_default();
+        // What a removed or rewritten import used to bring in.
+        let removed = headers[0].iter().filter(|line| !header.contains(line));
+        for line in removed {
+            names.extend(imported_words(line));
+            let bound = import_lang.and_then(|lang| import_names(lang, line));
+            names.extend(bound.into_iter().flat_map(|names| names.binds));
+        }
+        // A function that already used such a name now does something else.
+        let rebound: HashSet<String> = names.union(&imported).cloned().collect();
+        let uses_rebound = |node: &&SymbolNode| refers(&body(node), &rebound);
+        names.extend(
+            tree.nodes
+                .iter()
+                .filter(uses_rebound)
+                .map(|n| n.name.clone()),
+        );
+
+        let mut code: Vec<String> = hunks.iter().flat_map(|h| h.replacement.clone()).collect();
+        for &idx in touched {
+            code.extend(body(&tree.nodes[idx]));
+            // Whoever uses what the symbol is part of uses the symbol.
+            let enclosing = std::iter::successors(Some(idx), |&idx| tree.nodes[idx].parent);
+            names.extend(enclosing.map(|idx| tree.nodes[idx].name.clone()));
+        }
+        let imports = header.iter().filter(|line| !headers[0].contains(line));
+        Side {
+            names,
+            imported,
+            code,
+            imports: imports.map(|line| line.to_string()).collect(),
+        }
+    };
+    let ours_side = side(
+        &ours_touched_symbols,
+        &ours_hunks,
+        &ours_new_symbols,
+        headers[1],
+        ours_imported,
+    );
+    let theirs_side = side(
+        &theirs_touched_symbols,
+        &theirs_hunks,
+        &theirs_new_symbols,
+        headers[2],
+        theirs_imported,
+    );
+    let uses = |a: &Side, b: &Side| {
+        refers(&a.code, &b.names) || refers(&a.imports, &b.names) || refers(&a.code, &b.imported)
+    };
+    if uses(&ours_side, &theirs_side) || uses(&theirs_side, &ours_side) {
         return None;
     }
 
@@ -2376,7 +2645,8 @@ fn symbols_conflict(tree: &SymbolTree, a: usize, b: usize) -> bool {
     is_ancestor_or_same(tree, a, b) || is_ancestor_or_same(tree, b, a)
 }
 
-/// Maps `hunk` to its innermost enclosing leaf symbol node in `tree`.
+/// Maps `hunk` to the symbol of `tree` it changes: the innermost one around it,
+/// or the outermost function around that one, whose callers get the change too.
 ///
 /// Fails closed (`None`) if `hunk` overlaps multiple siblings, crosses a symbol
 /// boundary, or lands inside a container node outside its child symbols (such
@@ -2390,6 +2660,10 @@ fn classify_hunk_against_tree(
 ) -> Option<usize> {
     let idx = classify_hunk_in_candidates(hunk, &tree.roots, &tree.nodes, base_lines.len())?;
     let node = &tree.nodes[idx];
+    let changed = std::iter::successors(Some(idx), |&idx| tree.nodes[idx].parent)
+        .filter(|&idx| tree.nodes[idx].is_function)
+        .last()
+        .unwrap_or(idx);
     let declaration = base_lines[node.start_line];
     if node.start_line == node.end_line {
         // `fn a() -> i32 { 1 }`: only what is between its braces may differ.
@@ -2402,7 +2676,7 @@ fn classify_hunk_against_tree(
             return None;
         };
         let same = around(declaration).is_some_and(|was| around(line) == Some(was));
-        return (same && hunk.base_end == hunk.base_start + 1).then_some(idx);
+        return (same && hunk.base_end == hunk.base_start + 1).then_some(changed);
     }
     let opens = body_opening_line(&base_lines[node.start_line..=node.end_line])?;
     // A line no deeper than the declaration ends the body, so the hunk also
@@ -2412,7 +2686,7 @@ fn classify_hunk_against_tree(
         .replacement
         .iter()
         .all(|line| line.trim().is_empty() || indent(line) > indent(declaration));
-    (inside && hunk.base_start > node.start_line + opens).then_some(idx)
+    (inside && hunk.base_start > node.start_line + opens).then_some(changed)
 }
 
 /// The line of a declaration that opens its body: the first one that ends in
@@ -3857,6 +4131,47 @@ mod tests {
             }
         }
         assert_eq!(wrong, [""; 0], "merged all the same");
+    }
+
+    #[test]
+    fn imports_keep_a_written_order_that_decides_a_name() {
+        // Sorted, `from marshal` would come first and lose to the module.
+        let twice = "import marshal as dumps\nfrom marshal import dumps";
+        assert_eq!(
+            add_to_group("a.py", "import abc", twice, "import re").as_deref(),
+            Some("import abc\nimport marshal as dumps\nfrom marshal import dumps\nimport re\n\nbody\n")
+        );
+        // `from gzip import *` may bring in an `open` of its own.
+        assert_eq!(
+            add_to_group(
+                "a.py",
+                "from gzip import *\nimport abc",
+                "from codecs import open",
+                "import re"
+            )
+            .as_deref(),
+            Some("from gzip import *\nimport abc\nfrom codecs import open\nimport re\n\nbody\n")
+        );
+    }
+
+    #[test]
+    fn a_removed_star_import_or_a_name_imported_again_goes_to_a_person() {
+        // Nobody can say what the removed line brought in.
+        let base = PYTHON.file("app.py", "from gzip import *", "1", "2");
+        let ours = PYTHON.file("app.py", "", "3", "2");
+        let theirs = PYTHON.file("app.py", "from gzip import *", "1", "open(p)");
+        let functions = ["read_a", "read_b"];
+        assert_eq!(
+            merge_functions("app.py", &base, &functions, &ours, &theirs),
+            None
+        );
+        // Both add one line, and theirs then imports its name again.
+        let both = "from json import dumps";
+        let again = "from json import dumps\nfrom marshal import dumps";
+        assert_eq!(
+            PYTHON.merge("app.py", [both, "dumps(p)"], [again, "4"]),
+            None
+        );
     }
 
     #[test]
