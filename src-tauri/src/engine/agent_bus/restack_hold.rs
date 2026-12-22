@@ -277,7 +277,17 @@ mod tests {
         drop(take(repo, "feat/child", None).unwrap());
         let (_, lanes_dir) = lanes_dir_for_repo(repo).unwrap();
         std::fs::write(lanes_dir.join(HOLDS_FILE), b"not json").unwrap();
-        take(repo, "feat/child", None).expect_err("unreadable is not free");
-        claim(repo, "claude:one", "feat/child").expect_err("unreadable is not free");
+        let store = lanes_dir.join(HOLDS_FILE);
+        for refused in [
+            take(repo, "feat/child", None).expect_err("unreadable is not free"),
+            claim(repo, "claude:one", "feat/child").expect_err("unreadable is not free"),
+        ] {
+            for told in [store.to_str().unwrap(), "move that file away"] {
+                assert!(refused.message().contains(told), "{told}: {refused:?}");
+            }
+        }
+        // What it says to do works.
+        std::fs::remove_file(&store).unwrap();
+        claim(repo, "claude:one", "feat/child").unwrap();
     }
 }

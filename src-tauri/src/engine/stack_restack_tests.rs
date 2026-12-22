@@ -328,6 +328,7 @@ fn the_plan_says_what_is_lost() {
     let landed = repo.tip("feat/parent");
     let lost = repo.commit("feat/parent", "handed-over.txt", "a2\n");
     repo.child("feat/a", "feat/parent");
+    repo.commit("main", "later.txt", "later\n");
     repo.git(&["cherry-pick", &landed]);
     let quiet = plan(repo.path(), "feat/a", "main", &landed).unwrap();
     assert_eq!(quiet.warnings, Vec::<String>::new());

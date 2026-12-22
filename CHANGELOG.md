@@ -18,13 +18,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   where each was cut, so a restack does not repeat the landed commits. By default it
   only suggests: each branch has a Restack button. "Automatic" is a setting of your
   own that a repository can lower but not raise, and turning it on asks in a system
-  dialog, because it rewrites branches. It leaves alone branches that are in use,
-  have uncommitted changes or a merge commit, are checked out in the main checkout,
-  are already on a remote, or are protected, locked or under `archive/`. A conflict
-  stops that branch and the ones on top of it, not the others. Every automatic
-  restack can be undone, and one that a crash cut short is reported, not continued.
-  It needs a Git with `git replay --ref-action`. Landings through MCP or the command
-  line do not do any of this yet.
+  dialog, because it rewrites branches. It leaves alone, and says why, branches that
+  are in use, are in the middle of a rebase or bisect, have uncommitted changes, a
+  merge commit or signed commits, are checked out in the main checkout, are already
+  pushed, or are protected, locked or under `archive/`. It also leaves a branch alone
+  when a restack would drop a commit that was never landed, and names that commit. A
+  conflict stops that branch and the ones on top of it, not the others. Every
+  automatic restack can be undone, and one that a crash cut short is reported, not
+  continued. It needs Git 2.53 or newer. Landings through MCP or the command line do
+  not do any of this yet.
 - **The merge train is shown live** in the Worktrees panel. The events go to every
   open window.
 - **Homebrew cask.** Publishing a stable or beta release runs `publish-homebrew.yml`,
@@ -34,6 +36,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **Restacking needs Git 2.53 or newer.** On an older Git, Restack used to fall back to
+  `git rebase`, which could write the new base's version over an ignored file. It is now
+  refused, and the panel says so before you click: which Git Waylode found, where, and
+  what to do. This affects, for example, the Git that Ubuntu 22.04, 24.04 and 25.10 and
+  Debian 12 and 13 come with.
+- **Restacking a pushed branch is refused.** The Stack view used to rewrite it without
+  a warning, which leaves the pull request on the old commits. The message has the
+  commands to do it by hand; the forced push that follows is yours to make.
+- **Restack asks first, with the whole plan:** every branch that moves, the ones that
+  stay, commits that are not copied, and signatures and notes that are lost. Only what
+  was shown is moved.
 - **Restacking a branch that contains a merge commit is refused.** It used to be
   flattened without a word, and anything resolved or added in the merge could be
   lost. The message names the merge and what to run instead.
@@ -43,7 +56,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   branch that is in use or has uncommitted changes stops the restack instead of being
   left behind, and Manvi is shown each command that really runs.
 - **`waylode_stack_restack` proposes a restack and changes nothing.** An agent gets the
-  branches that would move, the ones that would stay and why; the person runs it with
+  branches that would move, the ones that would stay and why, and what would be lost;
+  the person runs it with
   the Restack button. Name and input are the same. It is now marked read-only, so
   `waylode-mcp call` no longer asks for `--write`; the repository must still be approved.
 
