@@ -25,6 +25,8 @@ fn main() {
     let mut bundle_fd: Option<i32> = None;
     let mut require_mlock = false;
     let mut extra_binaries: Vec<String> = Vec::new();
+    let mut trusted_dirs: Vec<PathBuf> = Vec::new();
+    let mut pinned_binaries: Vec<PathBuf> = Vec::new();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -57,9 +59,23 @@ fn main() {
                     }
                 }
             }
+            "--trusted-dir" => {
+                let Some(dir) = args.next().filter(|d| !d.is_empty()) else {
+                    eprintln!("waylode-cred-broker: --trusted-dir requires a directory path");
+                    std::process::exit(2);
+                };
+                trusted_dirs.push(PathBuf::from(dir));
+            }
+            "--pin-binary" => {
+                let Some(path) = args.next().filter(|p| !p.is_empty()) else {
+                    eprintln!("waylode-cred-broker: --pin-binary requires an executable path");
+                    std::process::exit(2);
+                };
+                pinned_binaries.push(PathBuf::from(path));
+            }
             "--help" | "-h" => {
                 println!(
-                    "waylode-cred-broker --socket <PATH> (--stdin | --bundle-fd <FD>) [--require-mlock]"
+                    "waylode-cred-broker --socket <PATH> (--stdin | --bundle-fd <FD>) [--require-mlock] [--allow-binary <NAME>] [--trusted-dir <DIR>] [--pin-binary <PATH>]"
                 );
                 return;
             }
@@ -109,6 +125,8 @@ fn main() {
 
     let mut policy = PeerPolicy::for_current_user();
     policy.extra_allowed_binaries = extra_binaries;
+    policy.trusted_binary_dirs.extend(trusted_dirs);
+    policy.pinned_binary_paths = pinned_binaries;
 
     let store = Arc::new(SecretStore::new(bundle));
     let server = match BrokerServer::bind(socket_path, store, Arc::new(policy)) {
