@@ -1465,7 +1465,11 @@
       if (listeners.disposed) return;
       markMainReady();
       bootCoordinator.enterPostReadyIdle();
-      void repoStore.hydrateBackgroundTabs();
+      void repoStore.hydrateActiveTab().then(() => {
+        if (!listeners.disposed) {
+          void repoStore.hydrateBackgroundTabs();
+        }
+      });
       runDeferredGitPreflight();
       if (isTauri()) {
         loadModsBoot()
