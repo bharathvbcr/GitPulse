@@ -2560,9 +2560,13 @@ pub(crate) mod mechanical_resolver {
             suffix_len += 1;
         }
 
-        let base_mid = &base_lines[prefix_len..base_lines.len() - suffix_len];
-        let ours_mid = &ours_lines[prefix_len..ours_lines.len() - suffix_len];
-        let theirs_mid = &theirs_lines[prefix_len..theirs_lines.len() - suffix_len];
+        // Line counts, not byte offsets; `max_suffix` keeps each past the prefix.
+        let base_end = base_lines.len() - suffix_len;
+        let ours_end = ours_lines.len() - suffix_len;
+        let theirs_end = theirs_lines.len() - suffix_len;
+        let base_mid = &base_lines[prefix_len..base_end];
+        let ours_mid = &ours_lines[prefix_len..ours_end];
+        let theirs_mid = &theirs_lines[prefix_len..theirs_end];
 
         // Require a genuine two-sided change.
         if ours_mid == base_mid || theirs_mid == base_mid {
@@ -2571,10 +2575,7 @@ pub(crate) mod mechanical_resolver {
 
         // Determine whether this is a Go parenthesized `import (...)` block context.
         let in_go_block = lang == ImportLang::Go
-            && is_inside_go_import_block(
-                &base_lines[..prefix_len],
-                &base_lines[base_lines.len() - suffix_len..],
-            );
+            && is_inside_go_import_block(&base_lines[..prefix_len], &base_lines[base_end..]);
 
         // Every line in the changed region across all three stages must be a valid
         // single-line sortable import statement. Any edit outside imports fails closed.
@@ -2638,9 +2639,8 @@ pub(crate) mod mechanical_resolver {
         for &line in theirs_mid {
             merged_imports.insert(line);
         }
-        for &line in
-            &base_lines[base_lines.len() - suffix_len..base_lines.len() - block_end_from_end]
-        {
+        let block_end = base_lines.len() - block_end_from_end;
+        for &line in &base_lines[base_end..block_end] {
             merged_imports.insert(line);
         }
 
@@ -2648,7 +2648,7 @@ pub(crate) mod mechanical_resolver {
             Vec::with_capacity(block_start + merged_imports.len() + block_end_from_end);
         out_lines.extend_from_slice(&base_lines[..block_start]);
         out_lines.extend(merged_imports);
-        out_lines.extend_from_slice(&base_lines[base_lines.len() - block_end_from_end..]);
+        out_lines.extend_from_slice(&base_lines[block_end..]);
 
         let mut output = out_lines.join(eol.as_str());
         if base_trailing || ours_trailing || theirs_trailing {
@@ -2658,8 +2658,8 @@ pub(crate) mod mechanical_resolver {
     }
 
     fn leading_whitespace(line: &str) -> &str {
-        let trimmed_len = line.trim_start_matches([' ', '\t']).len();
-        &line[..line.len() - trimmed_len]
+        let end = line.find(|c| !matches!(c, ' ' | '\t'));
+        &line[..end.unwrap_or(line.len())]
     }
 
     fn is_inside_go_import_block(prefix: &[&str], suffix: &[&str]) -> bool {
@@ -2765,6 +2765,11 @@ pub(crate) mod mechanical_resolver {
         }
     }
 
+    /// What is between the double quotes around `text`, if it has both.
+    fn unquoted(text: &str) -> Option<&str> {
+        text.strip_prefix('"')?.strip_suffix('"')
+    }
+
     fn is_go_import_spec(spec: &str) -> bool {
         if spec.is_empty() || spec == "(" || spec == ")" {
             return false;
@@ -2773,17 +2778,13 @@ pub(crate) mod mechanical_resolver {
         if spec.starts_with("_ ") || spec.starts_with(". ") {
             return false;
         }
-        if spec.starts_with('"') && spec.ends_with('"') && spec.len() >= 2 {
-            return !spec[1..spec.len() - 1].contains('"');
+        if let Some(path) = unquoted(spec) {
+            return !path.contains('"');
         }
         if let Some((alias, path)) = spec.split_once(' ') {
-            let path = path.trim();
             !alias.is_empty()
                 && alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && path.starts_with('"')
-                && path.ends_with('"')
-                && path.len() >= 2
-                && !path[1..path.len() - 1].contains('"')
+                && unquoted(path.trim()).is_some_and(|path| !path.contains('"'))
         } else {
             false
         }
@@ -3125,11 +3126,7 @@ pub(crate) mod mechanical_resolver {
     }
 
     fn parse_toml_quoted_string(raw: &str) -> Option<String> {
-        let trimmed = raw.trim();
-        if trimmed.len() < 2 || !trimmed.starts_with('"') || !trimmed.ends_with('"') {
-            return None;
-        }
-        let inner = &trimmed[1..trimmed.len() - 1];
+        let inner = unquoted(raw.trim())?;
         if inner.contains('"') {
             return None;
         }

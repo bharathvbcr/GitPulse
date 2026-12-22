@@ -693,13 +693,11 @@ fn audit_container_flags(
         let is_dangling_mount_flag = lower == "-v"
             || lower == "--volume"
             || lower == "--mount"
-            || (arg.starts_with('-')
-                && !arg.starts_with("--")
-                && arg.len() > 2
-                && arg.as_bytes()[1..arg.len() - 1]
-                    .iter()
-                    .all(|&b| matches!(b, b'd' | b'i' | b't' | b'P' | b'q'))
-                && arg.as_bytes()[arg.len() - 1].eq_ignore_ascii_case(&b'v'));
+            || matches!(arg.as_bytes(), [b'-', flags @ .., b'v' | b'V']
+                if !flags.is_empty()
+                    && flags
+                        .iter()
+                        .all(|&b| matches!(b, b'd' | b'i' | b't' | b'P' | b'q')));
         if is_dangling_mount_flag {
             findings.push(DevcontainerFinding {
                 severity: FindingSeverity::Block,
