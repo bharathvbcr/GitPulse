@@ -485,8 +485,15 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
             opts.dest_repo_path.display()
         )
     })?;
-    let common_git_dir = crate::portable_repo_id::resolve_common_git_dir_fs(&dest_canon)
-        .ok_or_else(|| format!("{} is not a Git repository checkout", dest_canon.display()))?;
+    // Both sides have to agree: a `.git` file can name any repository, and what this writes
+    // there, its ID first, would replace that repository's own.
+    let common_git_dir = devmap_extract::paths::registered_common_git_dir(&dest_canon)
+        .ok_or_else(|| {
+            format!(
+                "{} is not a checkout that its Git directory knows; unpack into a repository or one of its worktrees",
+                dest_canon.display()
+            )
+        })?;
 
     // Guardrail: never silently overwrite an existing live workspace without
     // explicit `--force` confirmation.
@@ -1365,6 +1372,53 @@ mod tests {
                 !git.join("waylode-repo-id").exists(),
                 "refused before any write"
             );
+        }
+    }
+
+    /// A `.git` file is part of a checkout someone may have been sent, and can name any
+    /// repository on this computer.
+    #[test]
+    fn unpack_does_not_write_into_a_repository_a_git_file_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, victim, dest) = (
+            tmp.path().join("source"),
+            tmp.path().join("victim"),
+            tmp.path().join("dest"),
+        );
+        for dir in [&source, &victim, &dest] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        make_git_dir(&source);
+        let victim_git = make_git_dir(&victim).canonicalize().unwrap();
+        let own = "repo:11111111-2222-4333-8444-555555555557\n";
+        fs::write(victim_git.join("waylode-repo-id"), own).unwrap();
+        let archive = tmp.path().join("ws.waylode-pack");
+        pack_workspace(&PackOptions {
+            repo_path: source,
+            profile_dir: tmp.path().join("p"),
+            out_path: archive.clone(),
+            include_refs: false,
+        })
+        .unwrap();
+        // Named directly, and through a worktree entry that names nobody back.
+        let planted = dest.join("admin");
+        fs::create_dir_all(&planted).unwrap();
+        fs::write(planted.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(planted.join("commondir"), victim_git.to_str().unwrap()).unwrap();
+        for target in [&victim_git, &planted.canonicalize().unwrap()] {
+            fs::write(dest.join(".git"), format!("gitdir: {}\n", target.display())).unwrap();
+            let result = unpack_workspace(&UnpackOptions {
+                archive_path: archive.clone(),
+                dest_repo_path: dest.clone(),
+                profile_dir: tmp.path().join("p2"),
+                force: true,
+            });
+            assert_eq!(
+                fs::read_to_string(victim_git.join("waylode-repo-id")).unwrap(),
+                own,
+                "{target:?}: {result:?}"
+            );
+            assert!(result.is_err(), "{target:?}");
         }
     }
 }
