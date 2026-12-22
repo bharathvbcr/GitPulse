@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use waylode_lib::procguard::LockedSpawn;
 
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_waylode-worktree")
 }

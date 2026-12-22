@@ -3604,6 +3604,10 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -2194,7 +2194,10 @@ fn oci_remote_runner_probes_runs_git_and_tears_down_through_ssh_then_exec() {
             .current_dir(dir)
             .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                crate::test_support::env::hermetic::pinned_git_config(),
+            )
             .output_locked()
             .unwrap();
         assert!(

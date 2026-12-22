@@ -458,7 +458,7 @@ done
         let stop_start = std::time::Instant::now();
         reaper.stop();
         assert!(
-            stop_start.elapsed() < Duration::from_secs(2),
+            stop_start.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
             "reaper stop must wake promptly via condvar"
         );
         // After reaping, the pool should already be empty.

@@ -514,6 +514,8 @@ describe("check-edition-parity (GitPulse Primary)", () => {
   // 20). So the vendored constants are held to that declaration, and the crate
   // version plays no part.
   describe("vendored dc-store constants against schema-versions/v1.json", () => {
+    // Fixed on purpose: the crate and the declaration are both invented here and
+    // compared only with each other.
     const seed = (
       root: string,
       opts: { version?: string; schema?: string | null; workbench?: string | null; manifest?: string | null },

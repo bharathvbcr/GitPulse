@@ -305,6 +305,19 @@ pub(crate) const GIT_MAINTENANCE_PIN: &str = "[maintenance]\n\tauto = false\n[gc
 pub(crate) const GIT_IDENTITY_PIN: &str =
     "[user]\n\tname = GitPulse\n\temail = gitpulse@test.local\n";
 
+/// The names that point the tests at a Manvi build, in the order production
+/// reads them (`harness::sidecar`): the new one wins.
+pub(crate) const MANVI_UNDER_TEST_ENVS: [&str; 2] = ["WAYLODE_MANVI_BIN", "GITPULSE_MANVI_BIN"];
+
+/// The Manvi build a developer named, and the variable that named it. Like
+/// production, an empty value names nothing.
+pub(crate) fn manvi_under_test() -> Option<(&'static str, String)> {
+    MANVI_UNDER_TEST_ENVS.into_iter().find_map(|name| {
+        let path = std::env::var(name).ok()?;
+        (!path.is_empty()).then_some((name, path))
+    })
+}
+
 /// Writes `path` as a git config holding [`GIT_MAINTENANCE_PIN`] followed by
 /// `extra` (more git config text, or empty).
 pub(crate) fn write_git_config(path: &std::path::Path, extra: &str) -> std::io::Result<()> {
@@ -458,6 +471,9 @@ pub(crate) mod hermetic {
         // prefers: a test would otherwise resolve to whatever their shell names.
         "VISUAL",
         "EDITOR",
+        // Names an external verifier whose verdict is added to every companion
+        // check, so a developer's own build could fail or stall those tests.
+        "DC_COMPAT_BINARY",
     ];
 
     /// The desktop-session variables in `SCRUBBED`. Removing them keeps a test's
@@ -516,6 +532,50 @@ pub(crate) mod hermetic {
             "the devmap build under test (`cli_e2e` zero-copy tests); read by the test itself",
         ),
         (
+            "WAYLODE_REQUIRE_PRIVATE_GROUP_TEST",
+            "`linux-podman.mjs` sets it so the private-group check fails instead of skipping",
+        ),
+        (
+            "WAYLODE_REQUIRE_LIVE_DCGREP",
+            "makes the live dcgrep check fail instead of skipping",
+        ),
+        (
+            "WAYLODE_LIVE_REQUIRE_BINARIES",
+            "makes the live companion check fail instead of skipping",
+        ),
+        (
+            "WAYLODE_LIVE_DC_COMPAT_BIN",
+            "the dc-compat build the live companion check runs",
+        ),
+        (
+            "WAYLODE_LIVE_DEVMAP_BIN",
+            "the devmap build the live companion checks run",
+        ),
+        (
+            "WAYLODE_LIVE_DCSTORE_BIN",
+            "the dcstore build the live companion checks run",
+        ),
+        (
+            "WAYLODE_LIVE_MANVI_BIN",
+            "the manvi build the live companion check runs",
+        ),
+        (
+            "WAYLODE_BENCH_100K_REPO",
+            "the repository `real_repo_commit_graph` measures",
+        ),
+        (
+            "WAYLODE_BENCH_FETCH_100K",
+            "lets `real_repo_commit_graph` fetch that repository, or stops it",
+        ),
+        (
+            "WAYLODE_SOAK_WINDOW_MS",
+            "how long `idle_trim_soak` runs; `bench-idle-soak.mjs` sets it",
+        ),
+        (
+            "WAYLODE_SOAK_EMIT_MARKERS",
+            "makes `idle_trim_soak` print the markers `bench-idle-soak.mjs` reads",
+        ),
+        (
             "GITPULSE_TEST_",
             "opt-in suite switches and the hermetic markers",
         ),
@@ -537,9 +597,13 @@ pub(crate) mod hermetic {
              read by the test itself, not state (it skips when the directory is absent)",
         ),
         (
+            "WAYLODE_MANVI_BIN",
+            "the manvi under test, by the name production prefers; without it a \
+             developer who names a build silently tests the installed one",
+        ),
+        (
             "GITPULSE_MANVI_BIN",
-            "the manvi a developer points `hook_scope_fence` and the real-Manvi \
-             tests at; read by the test itself, not state",
+            "the same under its older name; tests read both through `manvi_under_test`",
         ),
         (
             "GITPULSE_DEVMAP_BIN",
@@ -567,6 +631,11 @@ pub(crate) mod hermetic {
         ("GITPULSE_HOOK_STRESS_GRANT_REPO", "hook stress suite input"),
         ("GITPULSE_MCP_BIN", "path of the binary an MCP suite drives"),
     ];
+
+    /// What `sysload::free_bytes` reports in a test process and the debug
+    /// binaries it starts, and the space every test may count on.
+    pub(crate) const FREE_BYTES: &str = "WAYLODE_TEST_FREE_BYTES";
+    pub(crate) const PLENTY_FREE: u64 = 100 << 30;
 
     /// Whether the constructor removes `name` from the test process. The
     /// canary and the env-name contract test ask the same question, so there is
@@ -767,6 +836,13 @@ pub(crate) mod hermetic {
                 .unwrap_or_else(|error| panic!("hermetic tmp {}: {error}", tmp.display()));
             for key in ["TMPDIR", "TEMP", "TMP"] {
                 std::env::set_var(key, &tmp);
+            }
+            // Free space is the machine's too. Below 10 GiB the caches a new
+            // worktree gets are skipped, which failed 27 tests that copy a few
+            // bytes. A test about low disk injects its own reader; exporting
+            // the variable shows which tests depend on the reading.
+            if std::env::var_os(FREE_BYTES).is_none() {
+                std::env::set_var(FREE_BYTES, PLENTY_FREE.to_string());
             }
             std::env::set_var(super::OWNER_MARKER, std::process::id().to_string());
             std::env::set_var(super::ROOT_MARKER, &root);
@@ -1077,16 +1153,33 @@ pub(crate) mod diskio {
     /// adds them in, which charged a test for every `git` it ran.
     #[cfg(target_os = "linux")]
     pub(crate) fn bytes_written() -> Option<u64> {
-        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        extern "C" {
+            fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+        }
+        const RUSAGE_SELF: i32 = 0;
+        let mut usage = Rusage::default();
         // SAFETY: `usage` is a writable `rusage`; the kernel fills it for
         // this process and returns 0, or leaves it and returns -1.
-        let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
-        if status != 0 {
-            return None;
-        }
-        // SAFETY: zeroed and then filled by a successful `getrusage`.
-        let blocks = unsafe { usage.assume_init() }.ru_oublock;
-        u64::try_from(blocks).ok().map(|blocks| blocks * 512)
+        let status = unsafe { getrusage(RUSAGE_SELF, &mut usage) };
+        (status == 0)
+            .then(|| u64::try_from(usage.oublock).ok())
+            .flatten()
+            .map(|blocks| blocks * 512)
+    }
+
+    /// `struct rusage` from `<sys/resource.h>`, written out because crates
+    /// without `libc` include this file too. `test_support` checks it against
+    /// `libc`'s.
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Default)]
+    pub(crate) struct Rusage {
+        times: [std::ffi::c_long; 4],
+        before_oublock: [std::ffi::c_long; 8],
+        pub(crate) oublock: std::ffi::c_long,
+        after_oublock: [std::ffi::c_long; 5],
+        /// musl keeps room here; glibc writes nothing past `ru_nivcsw`.
+        reserved: [std::ffi::c_long; 16],
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

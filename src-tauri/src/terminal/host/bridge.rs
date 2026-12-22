@@ -333,10 +333,11 @@ mod tests {
                 wakeups: None,
             })
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !socket.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(5), || socket.exists()),
+            "the test server never opened {}",
+            socket.display()
+        );
         (handle, socket)
     }
 

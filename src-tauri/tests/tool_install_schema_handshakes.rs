@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use waylode_lib::tool_install::components::suite_status;
@@ -16,47 +18,35 @@ fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-struct EnvRestore {
-    saved: Vec<(String, Option<std::ffi::OsString>)>,
-}
-
-impl EnvRestore {
-    fn new(keys: &[&str]) -> Self {
-        let saved = keys
-            .iter()
-            .map(|k| ((*k).to_string(), std::env::var_os(k)))
-            .collect();
-        Self { saved }
-    }
-}
-
-impl Drop for EnvRestore {
-    fn drop(&mut self) {
-        for (k, v) in &self.saved {
-            match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
-            }
-        }
-    }
+/// A dcstore of store schema `schema` whose workbench schema is current, so a
+/// refusal can only be about the store schema.
+fn dcstore_stub(schema: u32) -> String {
+    let workbench = dc_store::workbench::WORKBENCH_SCHEMA;
+    format!(
+        r#"#!/bin/sh
+printf '%s\n' '{{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.5","schema_version":{schema},"workbench_schema":{workbench}}}'
+"#
+    )
 }
 
 #[test]
-fn devmap_verify_connected_enforces_all_five_canonical_schema_fields() {
-    let _guard = EnvRestore::new(&[
-        "WAYLODE_DEVMAP_BIN",
-        "GITPULSE_DEVMAP_BIN",
-        "DC_COMPAT_BINARY",
-    ]);
-    std::env::remove_var("DC_COMPAT_BINARY");
+fn devmap_verify_connected_enforces_every_canonical_schema_field() {
+    let serial = common::env::env_serial();
+    let devmap_is = |stub: &Path| {
+        common::env::bind_env(&serial)
+            .remove("DC_COMPAT_BINARY")
+            .remove("GITPULSE_DEVMAP_BIN")
+            .set("WAYLODE_DEVMAP_BIN", stub)
+    };
     let tmp = tempfile::tempdir().expect("tempdir");
 
     let valid_json = serde_json::json!({
         "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
-        "code_graph_schema_version": 2,
+        "code_graph_schema_version": devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION,
         "csr_graph_version": devmap_store::csr::DC_GRAPH_VERSION,
         "extraction_schema_version": devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
         "resolution_reuse_epoch": devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
+        "host_contract_version": devmap_query::contract::HOST_CONTRACT_VERSION,
     })
     .to_string();
     let valid = write_stub(
@@ -66,8 +56,7 @@ fn devmap_verify_connected_enforces_all_five_canonical_schema_fields() {
             "#!/bin/sh\nif [ \"$1\" = \"doctor\" ]; then\n  printf '%s\\n' '{valid_json}'\n  exit 0\nfi\nexit 1\n"
         ),
     );
-    std::env::set_var("WAYLODE_DEVMAP_BIN", &valid);
-    std::env::remove_var("GITPULSE_DEVMAP_BIN");
+    let _env = devmap_is(&valid);
     let report = verify_connected(ExternalTool::Devmap);
     assert!(
         report.ok,
@@ -78,15 +67,19 @@ fn devmap_verify_connected_enforces_all_five_canonical_schema_fields() {
     let legacy = write_stub(
         tmp.path(),
         "devmap-legacy",
-        r#"#!/bin/sh
+        &format!(
+            r#"#!/bin/sh
 if [ "$1" = "doctor" ]; then
-  printf '%s\n' '{"expected_schema_version":45,"code_graph_schema_version":2}'
+  printf '%s\n' '{{"expected_schema_version":{},"code_graph_schema_version":{}}}'
   exit 0
 fi
 exit 1
 "#,
+            devmap_store::CURRENT_SCHEMA_VERSION,
+            devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION,
+        ),
     );
-    std::env::set_var("WAYLODE_DEVMAP_BIN", &legacy);
+    let _env = devmap_is(&legacy);
     let report = verify_connected(ExternalTool::Devmap);
     assert!(
         !report.ok,
@@ -101,10 +94,11 @@ exit 1
 
     let mixed_json = serde_json::json!({
         "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
-        "code_graph_schema_version": 2,
+        "code_graph_schema_version": devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION,
         "csr_graph_version": devmap_store::csr::DC_GRAPH_VERSION,
         "extraction_schema_version": "0",
         "resolution_reuse_epoch": devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
+        "host_contract_version": devmap_query::contract::HOST_CONTRACT_VERSION,
     })
     .to_string();
     let mixed = write_stub(
@@ -114,7 +108,7 @@ exit 1
             "#!/bin/sh\nif [ \"$1\" = \"doctor\" ]; then\n  printf '%s\\n' '{mixed_json}'\n  exit 0\nfi\nexit 1\n"
         ),
     );
-    std::env::set_var("WAYLODE_DEVMAP_BIN", &mixed);
+    let _env = devmap_is(&mixed);
     let report = verify_connected(ExternalTool::Devmap);
     assert!(
         !report.ok,
@@ -130,38 +124,25 @@ exit 1
 
 #[test]
 fn suite_status_enforces_dcstore_dcverify_dcgrep_and_devcouncil_handshakes() {
-    let _guard = EnvRestore::new(&[
-        "PATH",
-        "DC_COMPAT_BINARY",
-        "WAYLODE_DCSTORE_BIN",
-        "WAYLODE_DCVERIFY_BIN",
-        "WAYLODE_DCGREP_BIN",
-        "WAYLODE_DEVCOUNCIL_BIN",
-    ]);
-    for key in [
-        "DC_COMPAT_BINARY",
-        "WAYLODE_DCSTORE_BIN",
-        "WAYLODE_DCVERIFY_BIN",
-        "WAYLODE_DCGREP_BIN",
-        "WAYLODE_DEVCOUNCIL_BIN",
-    ] {
-        std::env::remove_var(key);
-    }
-
+    let serial = common::env::env_serial();
     let tmp = tempfile::tempdir().expect("tempdir");
     let orig_path = std::env::var_os("PATH").unwrap_or_default();
     let mut joined = std::ffi::OsString::from(tmp.path().as_os_str());
     joined.push(":");
     joined.push(&orig_path);
-    std::env::set_var("PATH", &joined);
+    let _env = common::env::bind_env(&serial)
+        .remove("DC_COMPAT_BINARY")
+        .remove("WAYLODE_DCSTORE_BIN")
+        .remove("WAYLODE_DCVERIFY_BIN")
+        .remove("WAYLODE_DCGREP_BIN")
+        .remove("WAYLODE_DEVCOUNCIL_BIN")
+        .set("PATH", &joined);
 
     // 1. All four healthy
     write_stub(
         tmp.path(),
         "dcstore",
-        r#"#!/bin/sh
-printf '%s\n' '{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.5","schema_version":11,"workbench_schema":19}'
-"#,
+        &dcstore_stub(dc_store::SCHEMA_VERSION),
     );
     write_stub(
         tmp.path(),
@@ -189,7 +170,7 @@ exit 1
         tmp.path(),
         "devcouncil",
         r#"#!/bin/sh
-if [ "$1" = "--version" ] && [ "$2" = "--json" ]; then
+if [ "$1 $2" = "--version --json" ] || [ "$1 $2" = "version --json" ]; then
   printf '%s\n' '{"ok":true,"id":"host","component":"devcouncil","version":"0.2.5","protocol_version":1}'
   exit 0
 fi
@@ -215,9 +196,7 @@ exit 1
     write_stub(
         tmp.path(),
         "dcstore",
-        r#"#!/bin/sh
-printf '%s\n' '{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.5","schema_version":10,"workbench_schema":19}'
-"#,
+        &dcstore_stub(dc_store::SCHEMA_VERSION - 1),
     );
     write_stub(
         tmp.path(),
@@ -245,7 +224,7 @@ exit 1
         tmp.path(),
         "devcouncil",
         r#"#!/bin/sh
-if [ "$1" = "--version" ] && [ "$2" = "--json" ]; then
+if [ "$1 $2" = "--version --json" ] || [ "$1 $2" = "version --json" ]; then
   printf '%s\n' '{"ok":true,"id":"host","component":"devcouncil","version":"0.2.5","protocol_version":2}'
   exit 0
 fi

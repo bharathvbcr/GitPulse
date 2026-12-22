@@ -2516,7 +2516,8 @@ mod tests {
         }
 
         let spawned = || crate::engine::process::spawn_log::spawns_in(&repo);
-        let listings = || crate::engine::worktree::worktree_list_reads::count(&repo);
+        use crate::engine::worktree::read_log;
+        let listings = || read_log::reads_of(read_log::Kind::Listing, &repo);
         let default_bases = || crate::engine::git_reader::default_base_computations_in(&repo);
         let before = spawned().len();
         let (listings_before, default_bases_before) = (listings(), default_bases());

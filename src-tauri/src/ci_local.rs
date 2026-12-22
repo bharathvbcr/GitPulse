@@ -4588,7 +4588,7 @@ speculative_train_depth = 1
 
     #[test]
     fn finish_run_injects_waylode_rustc_cache_vars_and_preserves_overrides() {
-        let _serial = crate::test_support::env::env_serial();
+        let serial = crate::test_support::env::env_serial();
         let dir = crate::test_support::git_repo();
         let repo = dir.path();
         crate::test_support::trust_repo(repo);
@@ -4604,21 +4604,13 @@ speculative_train_depth = 1
         });
         std::fs::write(&fake_wrapper, "#!/bin/sh\nexit 0\n").unwrap();
 
-        let prev_bin = std::env::var_os("WAYLODE_RUSTC_BIN");
-        let prev_legacy = std::env::var_os("GITPULSE_RUSTC_BIN");
-        let prev_wrapper = std::env::var_os("RUSTC_WRAPPER");
-        let prev_inc = std::env::var_os("CARGO_INCREMENTAL");
-        let prev_cache = std::env::var_os("WAYLODE_BUILD_CACHE_DIR");
-        let prev_root = std::env::var_os("WAYLODE_WORKTREE_ROOT");
-        // SAFETY: guarded by `env_serial()` for the duration of this test.
-        unsafe {
-            std::env::set_var("WAYLODE_RUSTC_BIN", &fake_wrapper);
-            std::env::remove_var("GITPULSE_RUSTC_BIN");
-            std::env::remove_var("RUSTC_WRAPPER");
-            std::env::remove_var("CARGO_INCREMENTAL");
-            std::env::remove_var("WAYLODE_BUILD_CACHE_DIR");
-            std::env::remove_var("WAYLODE_WORKTREE_ROOT");
-        }
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_RUSTC_BIN", &fake_wrapper)
+            .remove("GITPULSE_RUSTC_BIN")
+            .remove("RUSTC_WRAPPER")
+            .remove("CARGO_INCREMENTAL")
+            .remove("WAYLODE_BUILD_CACHE_DIR")
+            .remove("WAYLODE_WORKTREE_ROOT");
 
         let env_pairs = ci_step_env_with(repo, |_| None);
         let env_map: std::collections::HashMap<&str, String> = env_pairs.into_iter().collect();
@@ -4709,34 +4701,6 @@ speculative_train_depth = 1
                 detail.contains(&format!("ROOT={}", repo.to_string_lossy())),
                 "finish_run step must receive WAYLODE_WORKTREE_ROOT, got detail: {detail:?}"
             );
-        }
-
-        // Restore environment variables.
-        unsafe {
-            match prev_bin {
-                Some(v) => std::env::set_var("WAYLODE_RUSTC_BIN", v),
-                None => std::env::remove_var("WAYLODE_RUSTC_BIN"),
-            }
-            match prev_legacy {
-                Some(v) => std::env::set_var("GITPULSE_RUSTC_BIN", v),
-                None => std::env::remove_var("GITPULSE_RUSTC_BIN"),
-            }
-            match prev_wrapper {
-                Some(v) => std::env::set_var("RUSTC_WRAPPER", v),
-                None => std::env::remove_var("RUSTC_WRAPPER"),
-            }
-            match prev_inc {
-                Some(v) => std::env::set_var("CARGO_INCREMENTAL", v),
-                None => std::env::remove_var("CARGO_INCREMENTAL"),
-            }
-            match prev_cache {
-                Some(v) => std::env::set_var("WAYLODE_BUILD_CACHE_DIR", v),
-                None => std::env::remove_var("WAYLODE_BUILD_CACHE_DIR"),
-            }
-            match prev_root {
-                Some(v) => std::env::set_var("WAYLODE_WORKTREE_ROOT", v),
-                None => std::env::remove_var("WAYLODE_WORKTREE_ROOT"),
-            }
         }
     }
 }

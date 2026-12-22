@@ -2966,7 +2966,14 @@ exit 2
         if stacked {
             let lease = devmap_query::paths::stack_lease_path(&canonical);
             fs::create_dir_all(lease.parent().unwrap()).unwrap();
-            fs::write(&lease, r#"{"format_version":1}"#).unwrap();
+            fs::write(
+                &lease,
+                format!(
+                    r#"{{"format_version":{}}}"#,
+                    devmap_query::stacked::STACK_FORMAT_VERSION
+                ),
+            )
+            .unwrap();
         }
         write_stub_artifacts(repo.path());
         let _devmap = bind_recording_devmap(repo.path());
@@ -3071,7 +3078,14 @@ exit 2
         let canonical = repo.path().canonicalize().unwrap();
         let lease = devmap_query::paths::stack_lease_path(&canonical);
         fs::create_dir_all(lease.parent().unwrap()).unwrap();
-        fs::write(&lease, r#"{"format_version":1}"#).unwrap();
+        fs::write(
+            &lease,
+            format!(
+                r#"{{"format_version":{}}}"#,
+                devmap_query::stacked::STACK_FORMAT_VERSION
+            ),
+        )
+        .unwrap();
         let _devmap = bind_recording_devmap(repo.path());
         let path = canonical.to_str().unwrap();
         let budget: &'static ReadBudget = Box::leak(Box::new(ReadBudget::new(2, 2)));

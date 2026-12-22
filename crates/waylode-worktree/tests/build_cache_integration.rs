@@ -14,6 +14,11 @@
 //!    and prevents stale compilation artifacts while keeping unchanged crates cached.
 //! 4. `cache-stats --prune --max-bytes` evicts blobs and invalidated manifests cleanly.
 
+/// The test home, set up before `main`: this crate links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

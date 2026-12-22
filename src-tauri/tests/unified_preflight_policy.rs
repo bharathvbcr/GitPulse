@@ -2,6 +2,8 @@
 //! and deterministic local scope inference across PR merge, LaunchCoordinator,
 //! workbench preparation, and MCP callers.
 
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};

@@ -6394,6 +6394,7 @@ while IFS= read -r line; do handle "$line" & done
     fn broken_manvi_bin_override_is_named_not_silent_absent() {
         let serial = test_serial();
         let _env = crate::test_support::env::bind_env(&serial)
+            .remove("WAYLODE_MANVI_BIN")
             .set("GITPULSE_MANVI_BIN", "/no/such/manvi-override");
         let msg = resolve_binary_absence();
         assert!(
