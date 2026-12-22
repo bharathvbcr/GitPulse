@@ -15921,6 +15921,7 @@ qa = "require_full_suite"
     #[cfg(unix)]
     #[test]
     fn parking_many_conflicts_bounds_devmap_extraction_across_all_files() {
+        use crate::procguard::LockedSpawn;
         use std::os::unix::fs::PermissionsExt;
 
         const FILES: usize = 6;
@@ -15949,18 +15950,27 @@ qa = "require_full_suite"
         let slow = tools.path().join("slow-devmap.sh");
         std::fs::write(
             &slow,
-            format!("#!/bin/sh\necho run >> '{}'\nexec sleep 5\n", log.display()),
+            format!(
+                "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\necho run >> '{}'\nexec sleep 10\n",
+                log.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // macOS checks a new executable the first time it runs, which on a busy
+        // host outlasts the deadline: the script would be killed before it logs.
+        assert!(std::process::Command::new(&slow)
+            .arg("warm")
+            .status_locked()
+            .unwrap()
+            .success());
 
         // Both locks, worker first: each kind of binding clears the one shared
         // override when it drops, so with only one held another test could end this one.
         let _worker = crate::devmap::cli::bind_test_binary_for_worker(slow.to_string_lossy());
         let _binding = crate::devmap::cli::bind_test_binary(slow.to_string_lossy());
-        crate::engine::conflict_resolver::set_test_fallback_deadline(Some(Duration::from_millis(
-            400,
-        )));
+        crate::engine::conflict_resolver::set_test_fallback_deadline(Some(Duration::from_secs(1)));
         let parked = create_conflict_proposal_best_effort(
             repo,
             "main",
