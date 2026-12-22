@@ -8,12 +8,14 @@ use waylode_lib::procguard::LockedSpawn;
 
 /// The variables every platform reads GitPulse's profile from, pointed into
 /// `home`. A process that should see an [`approve`]d repository needs all of
-/// them: Linux prefers `XDG_CONFIG_HOME` to `HOME`, and CI runners set it.
-pub fn profile_env(home: &Path) -> [(&'static str, std::path::PathBuf); 3] {
+/// them: Linux prefers `XDG_CONFIG_HOME` and `XDG_STATE_HOME` to `HOME`. The
+/// same as `profile_vars` in `src/test_support/env.rs`.
+pub fn profile_env(home: &Path) -> [(&'static str, std::path::PathBuf); 4] {
     [
         ("HOME", home.to_path_buf()),
         ("APPDATA", home.join("AppData")),
         ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_STATE_HOME", home.join(".local").join("state")),
     ]
 }
 

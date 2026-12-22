@@ -46,6 +46,7 @@ fn toolchain_and_profile_env(home: &Path) -> Vec<(&'static str, PathBuf)> {
         ("HOME", home.to_path_buf()),
         ("APPDATA", home.join("AppData")),
         ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_STATE_HOME", home.join(".local").join("state")),
         ("CARGO_HOME", home.join(".cargo-home")),
         ("RUSTUP_HOME", rustup_home),
     ]

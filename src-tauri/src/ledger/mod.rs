@@ -1129,9 +1129,11 @@ fn announce_coalescer() -> &'static AnnounceCoalescer {
             state: Mutex::new(AnnounceState::default()),
             cv: std::sync::Condvar::new(),
         };
-        let _ = std::thread::Builder::new()
-            .name("ledger-announce".into())
-            .spawn(run_announce_coalescer);
+        if let Err(error) =
+            crate::supervisor::spawn_service("ledger-announce", run_announce_coalescer)
+        {
+            crate::supervisor::note_degraded("ledger-announce", &error.to_string());
+        }
         coalescer
     })
 }
@@ -2435,13 +2437,15 @@ fn batch_pool_if_initialized() -> Option<&'static BatchPool> {
 fn batch_pool() -> &'static BatchPool {
     BATCH_POOL.get_or_init(|| {
         let mut shards = Vec::with_capacity(BATCH_FLUSHER_SHARDS);
-        for idx in 0..BATCH_FLUSHER_SHARDS {
+        for _ in 0..BATCH_FLUSHER_SHARDS {
             let shard = std::sync::Arc::new(BatchShard::new());
             let worker_shard = std::sync::Arc::clone(&shard);
-            std::thread::Builder::new()
-                .name(format!("ledger-batch-flusher-{idx}"))
-                .spawn(move || run_shard_flusher(worker_shard))
-                .expect("could not spawn ledger batch flusher worker");
+            // Started again after a panic: the batch in hand is lost, the other
+            // repositories of the shard go on being written.
+            crate::supervisor::spawn_service("ledger-batch-flusher", move || {
+                run_shard_flusher(std::sync::Arc::clone(&worker_shard))
+            })
+            .expect("could not spawn ledger batch flusher worker");
             BATCH_FLUSHER_THREADS_SPAWNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             shards.push(shard);
         }
@@ -3159,6 +3163,66 @@ pub(crate) fn portable_worktree_key(repo_path: &Path, worktree_path: &Path) -> S
     transcript_key(worktree_path)
 }
 
+/// The tables that keep something per worktree, by its key.
+const WORKTREE_KEYED: [&str; 4] = [
+    "transcript_cursors",
+    "reflog_watermarks",
+    "catch_up_state",
+    "transcript_baselines",
+];
+
+/// How one worktree is named in the [`WORKTREE_KEYED`] tables of the ledger of
+/// `repo_path`. Every reader and writer of those tables asks here: one that
+/// spelled the key itself would miss what the others wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorktreeKey {
+    /// What rows are written under ([`portable_worktree_key`]).
+    pub key: String,
+    /// What rows were written under before the repository had a portable id, if
+    /// that is another key. A reader falls back to it; a writer first moves
+    /// those rows ([`Self::adopt_legacy`]).
+    pub legacy: Option<String>,
+}
+
+impl WorktreeKey {
+    pub(crate) fn of(repo_path: &Path, worktree_path: &Path) -> Self {
+        let key = portable_worktree_key(repo_path, worktree_path);
+        let legacy = Some(transcript_key(worktree_path)).filter(|legacy| *legacy != key);
+        Self { key, legacy }
+    }
+
+    /// Every spelling a row of this worktree can have.
+    pub(crate) fn spellings(self) -> impl Iterator<Item = String> {
+        std::iter::once(self.key).chain(self.legacy)
+    }
+
+    /// Moves this worktree's rows to its present key, inside the caller's
+    /// transaction. Where both keys have a row the present one stands.
+    pub(crate) fn adopt_legacy(&self, conn: &Connection) -> Result<(), LedgerError> {
+        let Some(legacy) = &self.legacy else {
+            return Ok(());
+        };
+        let failed =
+            |e: rusqlite::Error| LedgerError::new("migrate_portable_failed", e.to_string());
+        for table in WORKTREE_KEYED {
+            if !has_table(conn, table)? {
+                continue;
+            }
+            conn.execute(
+                &format!("UPDATE OR IGNORE {table} SET worktree_key = ?1 WHERE worktree_key = ?2"),
+                params![self.key, legacy],
+            )
+            .map_err(failed)?;
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE worktree_key = ?1"),
+                params![legacy],
+            )
+            .map_err(failed)?;
+        }
+        Ok(())
+    }
+}
+
 /// In-place dual-read migration of legacy host-path keys in `ledger.sqlite` to
 /// portable repository IDs and repo-relative worktree keys. Safe to call
 /// repeatedly (idempotent).
@@ -3198,28 +3262,7 @@ pub(crate) fn migrate_portable_keys_in_conn(
         .map_err(failed)?;
     }
     for wt in worktree_paths {
-        let legacy_key = transcript_key(wt);
-        let portable_key = portable_worktree_key(repo_path, wt);
-        if legacy_key == portable_key {
-            continue;
-        }
-        for table in [
-            "transcript_cursors",
-            "reflog_watermarks",
-            "catch_up_state",
-            "transcript_baselines",
-        ] {
-            if !has_table(conn, table)? {
-                continue;
-            }
-            let update_sql =
-                format!("UPDATE OR IGNORE {table} SET worktree_key = ?1 WHERE worktree_key = ?2");
-            conn.execute(&update_sql, params![portable_key, legacy_key])
-                .map_err(failed)?;
-            let delete_sql = format!("DELETE FROM {table} WHERE worktree_key = ?1");
-            conn.execute(&delete_sql, params![legacy_key])
-                .map_err(failed)?;
-        }
+        WorktreeKey::of(repo_path, wt).adopt_legacy(conn)?;
     }
     Ok(())
 }
@@ -3308,12 +3351,9 @@ pub(crate) fn transcript_progress_many(
     worktree_paths: &[&str],
 ) -> Result<Vec<TranscriptProgress>, LedgerError> {
     let repo_root = Path::new(repo_path);
-    let key_pairs: Vec<(String, String)> = worktree_paths
+    let keys: Vec<WorktreeKey> = worktree_paths
         .iter()
-        .map(|path| {
-            let wt = Path::new(path);
-            (portable_worktree_key(repo_root, wt), transcript_key(wt))
-        })
+        .map(|path| WorktreeKey::of(repo_root, Path::new(path)))
         .collect();
     with_conn(repo_path, |conn| {
         let failed = |e: rusqlite::Error| LedgerError::new("query_failed", e.to_string());
@@ -3326,33 +3366,22 @@ pub(crate) fn transcript_progress_many(
                  WHERE worktree_key = ?1",
             )
             .map_err(failed)?;
-        key_pairs
-            .iter()
-            .map(|(portable, legacy)| {
-                let mut baseline = baseline_stmt
-                    .query_row(params![portable], |row| row.get::<_, String>(0))
-                    .optional()
-                    .map_err(failed)?;
-                if baseline.is_none() && legacy != portable {
-                    baseline = baseline_stmt
-                        .query_row(params![legacy], |row| row.get::<_, String>(0))
-                        .optional()
-                        .map_err(failed)?;
-                }
-                let mut rows = offsets_stmt
-                    .query_map(params![portable], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                        ))
-                    })
-                    .map_err(failed)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(failed)?;
-                if rows.is_empty() && legacy != portable {
-                    rows = offsets_stmt
-                        .query_map(params![legacy], |row| {
+        keys.iter()
+            .map(|keys| {
+                let mut baseline = None;
+                let mut offsets = HashMap::new();
+                let mut fingerprints = HashMap::new();
+                // The present key first: its rows stand, and the earlier one
+                // adds what only it has, as `adopt_legacy` would leave them.
+                for worktree in std::iter::once(&keys.key).chain(&keys.legacy) {
+                    if baseline.is_none() {
+                        baseline = baseline_stmt
+                            .query_row(params![worktree], |row| row.get::<_, String>(0))
+                            .optional()
+                            .map_err(failed)?;
+                    }
+                    let rows = offsets_stmt
+                        .query_map(params![worktree], |row| {
                             Ok((
                                 row.get::<_, String>(0)?,
                                 row.get::<_, i64>(1)?,
@@ -3362,14 +3391,15 @@ pub(crate) fn transcript_progress_many(
                         .map_err(failed)?
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(failed)?;
-                }
-                let mut offsets = HashMap::new();
-                let mut fingerprints = HashMap::new();
-                for (key, offset, fingerprint) in rows {
-                    if let Some(fingerprint) = fingerprint {
-                        fingerprints.insert(key.clone(), fingerprint);
+                    for (file, offset, fingerprint) in rows {
+                        if offsets.contains_key(&file) {
+                            continue;
+                        }
+                        if let Some(fingerprint) = fingerprint {
+                            fingerprints.insert(file.clone(), fingerprint);
+                        }
+                        offsets.insert(file, u64::try_from(offset).unwrap_or(0));
                     }
-                    offsets.insert(key, u64::try_from(offset).unwrap_or(0));
                 }
                 Ok(TranscriptProgress {
                     offsets,
@@ -3389,21 +3419,26 @@ pub(crate) fn freeze_transcript_baseline(
     worktree_path: &str,
     since: &str,
 ) -> Result<String, LedgerError> {
-    let worktree = portable_worktree_key(Path::new(repo_path), Path::new(worktree_path));
+    let worktree = WorktreeKey::of(Path::new(repo_path), Path::new(worktree_path));
     with_conn(repo_path, |conn| {
         let failed = |e: rusqlite::Error| LedgerError::new("baseline_failed", e.to_string());
-        conn.execute(
+        let tx = write_tx(conn).map_err(failed)?;
+        worktree.adopt_legacy(&tx)?;
+        tx.execute(
             "INSERT INTO transcript_baselines (worktree_key, since_utc) VALUES (?1, ?2)
              ON CONFLICT(worktree_key) DO NOTHING",
-            params![worktree, since],
+            params![worktree.key, since],
         )
         .map_err(failed)?;
-        conn.query_row(
-            "SELECT since_utc FROM transcript_baselines WHERE worktree_key = ?1",
-            params![worktree],
-            |row| row.get(0),
-        )
-        .map_err(failed)
+        let frozen = tx
+            .query_row(
+                "SELECT since_utc FROM transcript_baselines WHERE worktree_key = ?1",
+                params![worktree.key],
+                |row| row.get(0),
+            )
+            .map_err(failed)?;
+        tx.commit().map_err(failed)?;
+        Ok(frozen)
     })
 }
 
@@ -3582,9 +3617,12 @@ pub(crate) fn advance_transcripts_family(
     repo_path: &str,
     advances: Vec<(&str, Vec<TranscriptAdvance>)>,
 ) -> Result<TranscriptCommit, LedgerError> {
-    let advances: Vec<(String, Vec<TranscriptAdvance>)> = advances
+    let advances: Vec<(WorktreeKey, Vec<TranscriptAdvance>)> = advances
         .into_iter()
-        .map(|(path, advances)| (transcript_key(Path::new(path)), advances))
+        .map(|(path, advances)| {
+            let worktree = WorktreeKey::of(Path::new(repo_path), Path::new(path));
+            (worktree, advances)
+        })
         .collect();
     let prepared = advances
         .iter()
@@ -3604,12 +3642,13 @@ pub(crate) fn advance_transcripts_family(
         let mut refused = 0i64;
         let mut newest = None;
         for ((worktree, advances), prepared) in advances.iter().zip(&prepared) {
+            worktree.adopt_legacy(&tx)?;
             for (advance, events) in advances.iter().zip(prepared) {
                 let stored = tx
                     .query_row(
                         "SELECT byte_offset FROM transcript_cursors
                          WHERE worktree_key = ?1 AND file_key = ?2",
-                        params![worktree, advance.file_key],
+                        params![worktree.key, advance.file_key],
                         |row| row.get::<_, i64>(0),
                     )
                     .optional()
@@ -3646,7 +3685,7 @@ pub(crate) fn advance_transcripts_family(
                         byte_offset = excluded.byte_offset,
                         fingerprint = excluded.fingerprint",
                     params![
-                        worktree,
+                        worktree.key,
                         advance.file_key,
                         i64::try_from(advance.to).unwrap_or(i64::MAX),
                         advance.fingerprint
@@ -3684,14 +3723,15 @@ pub(crate) fn forget_transcripts(
     if file_keys.is_empty() {
         return Ok(());
     }
-    let worktree = transcript_key(Path::new(worktree_path));
+    let worktree = WorktreeKey::of(Path::new(repo_path), Path::new(worktree_path));
     with_conn(repo_path, |conn| {
         let failed = |e: rusqlite::Error| LedgerError::new("forget_failed", e.to_string());
         let tx = write_tx(conn).map_err(failed)?;
+        worktree.adopt_legacy(&tx)?;
         for key in file_keys {
             tx.execute(
                 "DELETE FROM transcript_cursors WHERE worktree_key = ?1 AND file_key = ?2",
-                params![worktree, key],
+                params![worktree.key, key],
             )
             .map_err(failed)?;
         }
@@ -5475,12 +5515,13 @@ pub(crate) fn reflog_watermark(
     worktree_path: &str,
     ref_name: &str,
 ) -> Result<Option<ReflogWatermark>, LedgerError> {
-    let key = transcript_key(Path::new(worktree_path));
+    let worktree = WorktreeKey::of(Path::new(repo_path), Path::new(worktree_path));
     with_conn(repo_path, |conn| {
         conn.query_row(
             "SELECT last_entry_unix, last_entry_oid, last_entry_msg_hash, last_entry_ordinal
-             FROM reflog_watermarks WHERE worktree_key = ?1 AND ref_name = ?2",
-            params![key, ref_name],
+             FROM reflog_watermarks WHERE worktree_key IN (?1, ?2) AND ref_name = ?3
+             ORDER BY worktree_key = ?1 DESC LIMIT 1",
+            params![worktree.key, worktree.legacy, ref_name],
             |row| {
                 Ok((
                     row.get::<_, Option<i64>>(0)?,
@@ -5536,7 +5577,7 @@ pub(crate) fn record_reflog_batch(
     ref_name: &str,
     rows: Vec<ReflogRow>,
 ) -> Result<Vec<Option<Recorded>>, LedgerError> {
-    let key = transcript_key(Path::new(worktree_path));
+    let worktree = WorktreeKey::of(Path::new(repo_path), Path::new(worktree_path));
     let prepared: Vec<Option<Result<Prepared, LedgerError>>> = rows
         .iter()
         .map(|row| row.draft.as_ref().map(prepare))
@@ -5594,7 +5635,8 @@ pub(crate) fn record_reflog_batch(
             settled = Some(&row.mark);
         }
         if let Some(mark) = settled {
-            upsert_reflog_watermark(&tx, &key, ref_name, mark)
+            worktree.adopt_legacy(&tx)?;
+            upsert_reflog_watermark(&tx, &worktree.key, ref_name, mark)
                 .map_err(|e| LedgerError::new("watermark_write_failed", e.to_string()))?;
         }
         tx.commit().map_err(failed)?;

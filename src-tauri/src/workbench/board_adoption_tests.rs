@@ -722,7 +722,9 @@ fn the_host_adopts_and_other_processes_wait_for_it() {
     use crate::test_support::env::{bind_env, env_serial};
     let serial = env_serial();
     let home = tempfile::tempdir().unwrap();
-    let _env = bind_env(&serial).set("HOME", home.path());
+    let _env = bind_env(&serial)
+        .set("HOME", home.path())
+        .set("XDG_CONFIG_HOME", home.path().join(".config"));
     let earlier = earlier_boards();
     assert!(earlier.iter().all(|board| board.starts_with(home.path())));
     board(earlier.last().unwrap(), &["mine"]);
@@ -740,10 +742,12 @@ fn the_host_adopts_and_other_processes_wait_for_it() {
 /// tried again when the person asks for it, not at every request.
 #[test]
 fn a_request_during_the_copy_is_told_and_a_failed_copy_can_be_retried() {
-    use crate::test_support::env::{bind_env, env_serial};
+    use crate::test_support::env::{bind_env, coverage_relaxed, env_serial};
     let serial = env_serial();
     let home = tempfile::tempdir().unwrap();
-    let _env = bind_env(&serial).set("HOME", home.path());
+    let _env = bind_env(&serial)
+        .set("HOME", home.path())
+        .set("XDG_CONFIG_HOME", home.path().join(".config"));
     let old = earlier_boards().pop().unwrap();
     board(&old, &["mine"]);
     let good = fs::read(&old).unwrap();
@@ -754,7 +758,7 @@ fn a_request_during_the_copy_is_told_and_a_failed_copy_can_be_retried() {
     let list = || host.request("items.list", "{}");
     let asked = std::time::Instant::now();
     assert_eq!(list().unwrap_err().code, "board_adopting");
-    assert!(asked.elapsed() < Duration::from_secs(20));
+    assert!(asked.elapsed() < coverage_relaxed(Duration::from_secs(20)));
     fs::write(&old, b"not a database").unwrap();
     drop(running);
     let settled = || loop {

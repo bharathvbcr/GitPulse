@@ -170,9 +170,10 @@ pub fn run_bridge(cfg: BridgeConfig) -> i32 {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let socket_path = cfg.socket_path.clone();
 
-    let relay_thread = match std::thread::Builder::new()
-        .name("waylode-egress-bridge".to_owned())
-        .spawn(move || {
+    let relay_thread = match crate::supervisor::spawn_once(
+        "waylode-egress-bridge",
+        "egress bridge",
+        move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -216,7 +217,8 @@ pub fn run_bridge(cfg: BridgeConfig) -> i32 {
                     }
                 }
             });
-        }) {
+        },
+    ) {
         Ok(handle) => handle,
         Err(err) => {
             eprintln!(

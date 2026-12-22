@@ -188,16 +188,52 @@ pub(crate) fn bind_env_owned(serial: EnvGuard) -> EnvBinding<'static> {
     }
 }
 
+/// The variables that say where the profile of someone whose home is `home` is,
+/// on every system: for a child process that is to be that person.
+pub(crate) fn profile_vars(home: &std::path::Path) -> [(&'static str, std::path::PathBuf); 4] {
+    [
+        ("HOME", home.to_path_buf()),
+        ("APPDATA", home.join("AppData")),
+        ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_STATE_HOME", home.join(".local").join("state")),
+    ]
+}
+
+/// What `ask` answers for the person of [`profile_vars`]. A test that needs a
+/// folder of a child's profile asks the product's own function in here, so that
+/// it looks where the child does and not where the folder once was.
+pub(crate) fn in_profile<T>(home: &std::path::Path, ask: impl FnOnce() -> T) -> T {
+    let serial = env_serial();
+    let mut env = bind_env(&serial).remove("XDG_RUNTIME_DIR");
+    for name in ["HOME", "CONFIG_DIR", "STATE_DIR", "RUNTIME_DIR"] {
+        env = env.remove(format!("WAYLODE_{name}"));
+    }
+    for (name, value) in profile_vars(home) {
+        env = env.set(name, value);
+    }
+    let answer = ask();
+    drop(env);
+    answer
+}
+
 impl EnvBinding<'_> {
     /// Set `key` to `value` until this binding is dropped.
     ///
     /// Setting `HOME` moves the whole home on Windows: the per-user config and
     /// cache directories there come from `USERPROFILE`, `APPDATA` and
     /// `LOCALAPPDATA`, not from `HOME`, so a test that bound only `HOME` kept
-    /// writing GitPulse's state into the one directory every test shares.
+    /// writing GitPulse's state into the one directory every test shares. On
+    /// Linux the state folder is `XDG_STATE_HOME` before it is under `HOME`, so
+    /// that is unset, unless this binding has named one itself.
     pub(crate) fn set(self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
         let (key, value) = (key.as_ref(), value.as_ref());
         let mut this = self.set_one(key, value);
+        if !cfg!(windows)
+            && key == "HOME"
+            && !this.saved.iter().any(|(name, _)| name == "XDG_STATE_HOME")
+        {
+            this = this.remove("XDG_STATE_HOME");
+        }
         if cfg!(windows) && key == "HOME" {
             let home = std::path::Path::new(value);
             this = this

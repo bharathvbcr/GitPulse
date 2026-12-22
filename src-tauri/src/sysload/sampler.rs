@@ -488,17 +488,19 @@ fn active_agent_terminals_present(dir: &Path) -> bool {
         // an update left running (its sessions outlive the app that started
         // them). A lock that could not be examined counts as held: letting
         // the machine sleep under a running agent costs more than staying up.
-        let host_dir = dir.join("pty-host");
+        // In the person's own profile that host is not under `dir` on Linux.
+        let host_dir = (crate::path_layout::state_dir().as_deref() == Some(dir))
+            .then(crate::terminal::host::default_dir)
+            .flatten()
+            .unwrap_or_else(|| dir.join("pty-host"));
+        let lock_dirs = crate::terminal::host::lock_dirs(&host_dir);
         let protocols = std::iter::once(crate::terminal::host::PROTOCOL).chain(
             crate::terminal::host::legacy::COMPAT_PROTOCOLS
                 .iter()
                 .copied(),
         );
         let mut held = protocols.map(|protocol| {
-            crate::daemon_lock::running_named(
-                &host_dir,
-                &crate::terminal::host::lock_name(protocol),
-            )
+            crate::daemon_lock::running_in(&lock_dirs, &crate::terminal::host::lock_name(protocol))
         });
         if !held.any(|owner| !matches!(owner, Ok(None))) {
             return false;

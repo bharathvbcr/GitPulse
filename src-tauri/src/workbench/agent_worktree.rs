@@ -923,7 +923,7 @@ mod tests {
         else {
             panic!("an agent worktree whose setup hook failed was provisioned");
         };
-        assert_eq!(refused.code, "worktree_unavailable");
+        assert_eq!(refused.code, "worktree_unavailable", "{}", refused.message);
         assert!(
             refused.message.contains("post_create") && refused.message.contains("npm ci failed"),
             "{}",

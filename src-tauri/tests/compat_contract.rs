@@ -40,6 +40,7 @@ struct GoldenVector {
 
 #[test]
 fn embedded_manifest_matches_shared_contracts() {
+    common::unmetered_spawns();
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let v1_disk = std::fs::read_to_string(
         repo_root.join("packages/shared-contracts/schema-versions/v1.json"),
@@ -63,6 +64,7 @@ fn embedded_manifest_matches_shared_contracts() {
 #[cfg(unix)]
 #[test]
 fn golden_vectors_match_embedded_verifier_without_dc_compat() {
+    common::unmetered_spawns();
     use std::os::unix::fs::PermissionsExt;
 
     let serial = common::env::env_serial();
@@ -126,6 +128,7 @@ fn golden_vectors_match_embedded_verifier_without_dc_compat() {
 
 #[test]
 fn live_companion_binaries_verify_without_dc_compat() {
+    common::unmetered_spawns();
     let serial = common::env::env_serial();
     let _env = common::env::bind_env(&serial)
         .remove(ENV_COMPAT_BINARY)

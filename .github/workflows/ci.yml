@@ -719,7 +719,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         env:
-          WAYLODE_REQUIRE_BWRAP: '1'
+          WAYLODE_TEST_REQUIRE_LIVE_BWRAP: '1'
         run: |
           set -euo pipefail
           sudo apt-get install -y bubblewrap

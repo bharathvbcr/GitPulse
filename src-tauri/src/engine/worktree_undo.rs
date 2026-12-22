@@ -206,7 +206,7 @@ fn whole_listing(worktree: &Path, args: &[&str], cap: usize) -> Result<Vec<u8>, 
 
 fn named(files: &[String]) -> String {
     let more = files.len().saturating_sub(NAMED);
-    let shown = files[..files.len() - more].join(", ");
+    let shown = files[..files.len().min(NAMED)].join(", ");
     if more == 0 {
         shown
     } else {

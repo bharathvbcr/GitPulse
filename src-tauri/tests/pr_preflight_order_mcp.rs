@@ -44,6 +44,7 @@ fn init_temp_repo() -> (tempfile::TempDir, PathBuf) {
 
 #[test]
 fn pr_preflight_detects_ready_and_conflict_without_mutating_repo() {
+    common::unmetered_spawns();
     let (_dir, repo) = init_temp_repo();
 
     // Branch 1: clean mergeable commit with ci_local verification note.
@@ -106,6 +107,10 @@ fn pr_preflight_detects_ready_and_conflict_without_mutating_repo() {
 fn call_mcp_stdio(requests: &[Value]) -> Vec<Value> {
     let bin = env!("CARGO_BIN_EXE_waylode-mcp");
     let mut child = Command::new(bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            common::env::hermetic::root().join("logs"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -135,6 +140,7 @@ fn call_mcp_stdio(requests: &[Value]) -> Vec<Value> {
 
 #[test]
 fn mcp_advertises_all_eight_pr_tools_and_matches_schema_snapshot() {
+    common::unmetered_spawns();
     let responses = call_mcp_stdio(&[
         json!({
             "jsonrpc": "2.0",
@@ -235,6 +241,7 @@ fn mcp_advertises_all_eight_pr_tools_and_matches_schema_snapshot() {
 
 #[test]
 fn mcp_pr_preflight_executes_locally_and_pr_merge_refuses_untrusted_repo() {
+    common::unmetered_spawns();
     let (_dir, repo) = init_temp_repo();
     git(&repo, &["checkout", "-b", "feat/mcp"]);
     std::fs::write(repo.join("mcp.txt"), "ok\n").unwrap();
@@ -287,6 +294,7 @@ fn mcp_pr_preflight_executes_locally_and_pr_merge_refuses_untrusted_repo() {
 
 #[test]
 fn mcp_advertises_pr_orchestration_tools_and_runs_local_pipeline() {
+    common::unmetered_spawns();
     let (_dir, repo) = init_temp_repo();
 
     // Create PR #10 and identical-patch duplicate PR #11, plus independent PR #12.
@@ -447,6 +455,7 @@ fn mcp_advertises_pr_orchestration_tools_and_runs_local_pipeline() {
 
 #[test]
 fn pr_coordinator_gate_policy_blocks_and_allows_with_override_and_policy_file() {
+    common::unmetered_spawns();
     use waylode_lib::github::pr_coordinator::{
         evaluate_preflight_gate, load_repo_gate_policy, PrGateAction, PrGatePolicy,
     };
@@ -567,6 +576,7 @@ fn pr_coordinator_gate_policy_blocks_and_allows_with_override_and_policy_file() 
 
 #[test]
 fn pr_coordinator_log_parser_and_lru_cache_and_unavailable_job_id() {
+    common::unmetered_spawns();
     use waylode_lib::github::pr_coordinator::{
         fetch_check_run_logs_cached, parse_actions_job_log, PrCoordinator, MAX_JOB_LOG_BYTES,
     };
@@ -620,6 +630,7 @@ fn pr_coordinator_log_parser_and_lru_cache_and_unavailable_job_id() {
 
 #[test]
 fn pr_coordinator_enforce_create_gate_blocks_conflicting_branch_and_allows_override() {
+    common::unmetered_spawns();
     use waylode_lib::github::pr_coordinator::PrCoordinator;
 
     let (_dir, repo) = init_temp_repo();
@@ -680,6 +691,7 @@ fn untrusted_repo_with_plan_inputs() -> (tempfile::TempDir, PathBuf, String) {
 
 #[test]
 fn pr_execute_plan_refuses_an_untrusted_repo_on_every_surface() {
+    common::unmetered_spawns();
     let (_dir, repo, plan_hash) = untrusted_repo_with_plan_inputs();
     let repo_str = repo.to_str().unwrap().to_string();
     let receipt = format!("approve plan {}", &plan_hash[..12]);

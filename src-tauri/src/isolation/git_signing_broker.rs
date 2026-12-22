@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -193,12 +193,14 @@ pub fn validate_broker_socket_path(path: &Path) -> Result<PathBuf, String> {
             "Fail-closed: broker socket path must be absolute: {raw}"
         ));
     }
-    for comp in path.components() {
-        if matches!(comp, Component::ParentDir | Component::CurDir) {
-            return Err(format!(
-                "Fail-closed: broker socket path must not contain traversal components: {raw}"
-            ));
-        }
+    // On the text: `Path::components` drops a `.` anywhere but at the start.
+    if raw
+        .split(std::path::is_separator)
+        .any(|part| part == "." || part == "..")
+    {
+        return Err(format!(
+            "Fail-closed: broker socket path must not contain traversal components: {raw}"
+        ));
     }
     // Check every prefix along the path for symlinks so a symlinked parent
     // directory or symlinked socket entry cannot redirect the sandbox rule.
@@ -797,20 +799,20 @@ pub async fn start_signing_broker_unix(
 }
 
 impl SigningBrokerServer {
+    /// Answers until the lane's handle is shut down or dropped. The connections
+    /// are this future's: those still open end with it, and one that is done is
+    /// let go of while it runs.
     pub async fn serve(mut self) {
+        let mut open = tokio::task::JoinSet::new();
         loop {
             match &self.listener {
                 BrokerListener::Tcp(listener) => {
                     tokio::select! {
                         _ = &mut self.shutdown_rx => break,
+                        Some(ended) = open.join_next(), if !open.is_empty() => note_ended(ended),
                         res = listener.accept() => {
                             if let Ok((stream, _)) = res {
-                                let cfg = Arc::clone(&self.config);
-                                let sem = Arc::clone(&self.conn_sem);
-                                tokio::spawn(async move {
-                                    let Ok(_permit) = sem.acquire_owned().await else { return; };
-                                    handle_signing_connection(stream, cfg).await;
-                                });
+                                open.spawn(self.connection(stream));
                             }
                         }
                     }
@@ -819,19 +821,38 @@ impl SigningBrokerServer {
                 BrokerListener::Unix(listener) => {
                     tokio::select! {
                         _ = &mut self.shutdown_rx => break,
+                        Some(ended) = open.join_next(), if !open.is_empty() => note_ended(ended),
                         res = listener.accept() => {
                             if let Ok((stream, _)) = res {
-                                let cfg = Arc::clone(&self.config);
-                                let sem = Arc::clone(&self.conn_sem);
-                                tokio::spawn(async move {
-                                    let Ok(_permit) = sem.acquire_owned().await else { return; };
-                                    handle_signing_connection(stream, cfg).await;
-                                });
+                                open.spawn(self.connection(stream));
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn connection<S>(&self, stream: S) -> impl std::future::Future<Output = ()> + Send + 'static
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let cfg = Arc::clone(&self.config);
+        let sem = Arc::clone(&self.conn_sem);
+        async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            handle_signing_connection(stream, cfg).await;
+        }
+    }
+}
+
+/// A connection that panicked is said in Diagnostics like any other thread.
+fn note_ended(ended: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = ended {
+        if error.is_panic() {
+            crate::supervisor::note_stopped("git signing broker", &*error.into_panic());
         }
     }
 }
@@ -1309,6 +1330,13 @@ mod tests {
             let clean_canon = real_dir.canonicalize().unwrap().join("broker.sock");
             assert!(validate_broker_socket_path(&clean_canon).is_ok());
             let _ = clean;
+            // The same directory, no symlink in it: only the spelling is wrong.
+            let dir = real_dir.canonicalize().unwrap();
+            for spelled in ["./broker.sock", "../real/broker.sock", "broker.sock/."] {
+                let path = PathBuf::from(format!("{}/{spelled}", dir.display()));
+                let err = validate_broker_socket_path(&path).unwrap_err();
+                assert!(err.contains("traversal"), "{spelled}: {err}");
+            }
         }
     }
 

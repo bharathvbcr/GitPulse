@@ -553,6 +553,7 @@ fn snapshot_tree(roots: &[&Path]) -> BTreeMap<PathBuf, String> {
 
 #[test]
 fn export_import_rebind_end_to_end_across_vm_roots() {
+    common::unmetered_spawns();
     let tmp = TestDir::new();
 
     // VM A setup
@@ -811,6 +812,7 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
 
 #[test]
 fn same_path_vm_rebuild_refreshes_stack_lease_stamps_and_asks_again() {
+    common::unmetered_spawns();
     let tmp = TestDir::new();
     let cfg = tmp.path().join("config");
     let repo = tmp.path().join("same-mount/repo");
@@ -867,6 +869,7 @@ fn same_path_vm_rebuild_refreshes_stack_lease_stamps_and_asks_again() {
 
 #[test]
 fn truncated_or_corrupt_archive_aborts_without_modifying_destination() {
+    common::unmetered_spawns();
     let tmp = tempfile::tempdir().unwrap();
     let repo_a = tmp.path().join("a/repo");
     let cfg_a = tmp.path().join("a/cfg");
@@ -908,6 +911,7 @@ fn truncated_or_corrupt_archive_aborts_without_modifying_destination() {
 
 #[test]
 fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
+    common::unmetered_spawns();
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     let cfg = tmp.path().join("cfg");
@@ -1028,6 +1032,7 @@ fn add_trust_records(archive: &Path, config_dir: &Path) {
 /// taken back. So nothing it holds reaches the store, and nothing in the store is lost.
 #[test]
 fn import_and_rebind_leave_every_approval_exactly_as_it_was() {
+    common::unmetered_spawns();
     let tmp = TestDir::new();
     let repo = tmp.path().join("repo");
     let cfg = tmp.path().join("cfg");
@@ -1106,6 +1111,7 @@ fn import_and_rebind_leave_every_approval_exactly_as_it_was() {
 /// An archive says where its stores go; only the places Waylode keeps them are accepted.
 #[test]
 fn an_archive_cannot_choose_which_file_an_import_overwrites() {
+    common::unmetered_spawns();
     let exported = exported_format3_workspace();
     let entries = read_archive(&exported.archive);
     for (index, (field, target)) in [
@@ -1140,6 +1146,7 @@ fn an_archive_cannot_choose_which_file_an_import_overwrites() {
 #[cfg(unix)]
 #[test]
 fn an_import_does_not_write_through_a_link() {
+    common::unmetered_spawns();
     let exported = exported_format3_workspace();
     for (index, link) in [".devcouncil", ".devmap", ".git/devmap"]
         .into_iter()
@@ -1168,6 +1175,7 @@ fn an_import_does_not_write_through_a_link() {
 
 #[test]
 fn refuses_stack_lease_rebind_on_base_sha256_mismatch() {
+    common::unmetered_spawns();
     let tmp = TestDir::new();
     let repo = tmp.path().join("repo");
     let cfg = tmp.path().join("cfg");
@@ -1197,6 +1205,7 @@ fn refuses_stack_lease_rebind_on_base_sha256_mismatch() {
 
 #[test]
 fn legacy_format2_lane_still_exports_imports_and_rebinds() {
+    common::unmetered_spawns();
     let tmp = TestDir::new();
     let repo_a = tmp.path().join("a/repo");
     let cfg_a = tmp.path().join("a/cfg");
@@ -1247,6 +1256,7 @@ fn legacy_format2_lane_still_exports_imports_and_rebinds() {
 #[cfg(unix)]
 #[test]
 fn a_linked_format2_base_stops_a_rebind_before_it_starts() {
+    common::unmetered_spawns();
     let tmp = TestDir::new();
     let repo = tmp.path().join("a/repo");
     let cfg = tmp.path().join("a/cfg");
@@ -1288,6 +1298,7 @@ fn a_linked_format2_base_stops_a_rebind_before_it_starts() {
 
 #[test]
 fn export_refuses_a_format3_lane_whose_blob_is_missing() {
+    common::unmetered_spawns();
     let tmp = TestDir::new();
     let repo = tmp.path().join("repo");
     let cfg = tmp.path().join("cfg");
@@ -1492,6 +1503,7 @@ fn rewrite_entry(
 
 #[test]
 fn format3_import_errors_fire_before_any_live_file_is_touched() {
+    common::unmetered_spawns();
     let exported = exported_format3_workspace();
     let entries = read_archive(&exported.archive);
     let case = |name: &str, entries: &[(String, Vec<u8>)], expect: &str| {
@@ -1625,6 +1637,7 @@ fn imported_format3_destination(exported: &ExportedWorkspace, name: &str) -> (Pa
 
 #[test]
 fn format3_rebind_errors_fire_before_any_live_file_is_touched() {
+    common::unmetered_spawns();
     let exported = exported_format3_workspace();
     let blob_of = |canon_b: &Path| {
         let lease = StackLease::read_from(&stack_lease_path(canon_b)).unwrap();

@@ -274,7 +274,7 @@ describe("check:workflows", () => {
     const jobs = jobsOf(ci);
     expect(jobs.get("rust-test-linux-extras")).toContain("Descriptor inheritance under concurrent spawns");
     // Everywhere else the sandbox test may pass by saying NOT CHECKED.
-    expect(jobs.get("rust-test-linux-extras")).toContain("WAYLODE_REQUIRE_BWRAP: '1'");
+    expect(jobs.get("rust-test-linux-extras")).toContain("WAYLODE_TEST_REQUIRE_LIVE_BWRAP: '1'");
     expect(jobs.get("rust-test-macos-extras")).toContain("Descriptor inheritance under concurrent spawns");
     expect(jobs.get("rust-test-windows-extras")).not.toContain("Descriptor inheritance under concurrent spawns");
   });

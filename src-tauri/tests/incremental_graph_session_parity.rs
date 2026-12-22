@@ -242,6 +242,7 @@ fn decode_ipc_payload(resp: tauri::ipc::Response) -> waylode_lib::graph::CommitG
 
 #[test]
 fn hundred_k_session_stays_cached_within_memory_budget() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let commits = synthetic_history(100_000);
     let hint = MainlineHint {
         branch_tips: vec![commits[0].id.clone()],
@@ -290,6 +291,7 @@ fn hundred_k_session_stays_cached_within_memory_budget() {
 
 #[test]
 fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_updates() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let base_count = 300;
     let base_commits = synthetic_history(base_count);
     let base_hint = MainlineHint {
@@ -453,6 +455,7 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
 
 #[test]
 fn prefix_solve_falls_back_when_budget_exceeded_or_mainline_anchor_changes() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let base_count = MAX_PREFIX_CONVERGENCE_ROWS + 64;
     let base_commits = synthetic_history(base_count);
     let base_hint = MainlineHint {
@@ -510,6 +513,7 @@ fn prefix_solve_falls_back_when_budget_exceeded_or_mainline_anchor_changes() {
 
 #[test]
 fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let temp = tempfile::tempdir().expect("tempdir");
 
     // Part A: Multi-tip incremental reload parity via `cmd_get_commit_graph`.
@@ -759,6 +763,7 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
 
 #[test]
 fn tail_truncation_trims_long_continuation_and_drops_orphaned_merge_segments() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     // Build a 320-commit graph containing:
     // 1. A long-span continuation/first-parent edge whose target lies near the tail
     //    (row 290 -> row 318, spanning 28 rows).
@@ -869,6 +874,7 @@ fn tail_truncation_trims_long_continuation_and_drops_orphaned_merge_segments() {
 
 #[test]
 fn chunked_cow_structural_sharing_and_window_hash_parity_across_consecutive_updates() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let base_count = 1_500usize;
     let mut current_commits = synthetic_history(base_count);
 

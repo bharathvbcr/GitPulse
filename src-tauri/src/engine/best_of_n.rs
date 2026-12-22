@@ -2534,9 +2534,10 @@ fn start_race_with_launcher_inner(
                     let wd_race_id = race.id.clone();
                     let wd_cand_id = cand.id.clone();
                     let wd_completed = Arc::clone(&completed);
-                    let _ = std::thread::Builder::new()
-                        .name(format!("best-of-n-timeout-{}", cand.id))
-                        .spawn(move || {
+                    let _ = crate::supervisor::spawn_one_of_many(
+                        format!("best-of-n-timeout-{}", cand.id),
+                        "best-of-N time limit",
+                        move || {
                             if matches!(
                                 done_rx.recv_timeout(timeout),
                                 Err(mpsc::RecvTimeoutError::Timeout)
@@ -2565,7 +2566,8 @@ fn start_race_with_launcher_inner(
                                     )),
                                 );
                             }
-                        });
+                        },
+                    );
                 }
                 if !completed.load(Ordering::Acquire) {
                     coord

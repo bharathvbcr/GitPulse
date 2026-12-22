@@ -33,6 +33,8 @@ pub const BINARY: &str = "waylode-ptyd";
 pub const BINARY_ENV: &str = "WAYLODE_PTYD";
 /// Legacy environment variable for [`BINARY_ENV`].
 pub const LEGACY_BINARY_ENV: &str = "GITPULSE_PTYD";
+/// The host's folder inside a profile.
+const DIR: &str = "pty-host";
 /// Where receipts live inside the host directory.
 const RECEIPTS_DIR: &str = "receipts";
 /// Where each session's saved output lives inside the host directory.
@@ -40,7 +42,14 @@ const TRANSCRIPTS_DIR: &str = "transcripts";
 
 /// The host directory in Waylode's runtime directory.
 pub fn default_dir() -> Option<PathBuf> {
-    crate::path_layout::runtime_subdir_validated("pty-host", 24)
+    crate::path_layout::runtime_subdir_validated(DIR, 24)
+}
+
+/// The folders of the one-owner lock of the host in `dir`
+/// (`daemon_lock::acquire_in`): the person's own host locks in
+/// `path_layout::lock_dir`, any other in `dir`.
+pub fn lock_dirs(dir: &std::path::Path) -> Vec<PathBuf> {
+    crate::path_layout::owner_lock_dirs(dir, default_dir(), DIR)
 }
 
 /// The pre-rename `gitpulse-ptyd` host directory (`GitPulse/pty-host` or `gitpulse/pty-host`).

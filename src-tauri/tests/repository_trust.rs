@@ -666,21 +666,18 @@ fn status_read_does_not_execute_an_untrusted_repository_fsmonitor() {
 
 /* ── The pre-repository approval, end to end ──────────────────────────────── */
 
-/// Where an isolated profile keeps its approvals. Mirrors
-/// `tool_config::default_config_dir`, which is private; the plant below is
-/// asserted to have taken effect, so a drift in that layout fails loudly here
-/// rather than leaving this test passing over a record nothing ever read.
+/// Where an isolated profile keeps its approvals. The plant below is asserted
+/// to have taken effect, so a store that moves fails loudly here rather than
+/// leaving this test passing over a record nothing ever read.
 fn trust_store(home: &Path) -> std::path::PathBuf {
-    trust_store_of(home, "Waylode")
+    trust_store_in(home, waylode_lib::path_layout::state_dir)
 }
 
-/// The same for the profile called `name`: this build's, or GitPulse's.
-fn trust_store_of(home: &Path, name: &str) -> std::path::PathBuf {
-    #[cfg(target_os = "macos")]
-    let base = home.join("Library").join("Application Support").join(name);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let base = home.join(".config").join(name.to_lowercase());
-    base.join("repository-trust-v1")
+/// The same in the folder of that profile that `folder` names.
+fn trust_store_in(home: &Path, folder: fn() -> Option<std::path::PathBuf>) -> std::path::PathBuf {
+    hermetic_env::in_profile(home, folder)
+        .expect("a profile folder")
+        .join("repository-trust-v1")
 }
 
 /// The filename `legacy_record` derives. Private there, replicated here for
@@ -733,9 +730,7 @@ fn a_pre_repository_approval_loses_every_worktree_until_it_is_extended() {
             "--ignored",
             "--nocapture",
         ])
-        .env("HOME", home.path())
-        .env("APPDATA", home.path().join("AppData"))
-        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .envs(hermetic_env::profile_vars(home.path()))
         .env("GITPULSE_E2E_MAIN", repo.path())
         .env("GITPULSE_E2E_WORKTREE", &linked)
         .status_locked()
@@ -850,10 +845,7 @@ fn a_pre_repository_approval_subprocess() {
 }
 
 fn isolated_profile(command: &mut Command, home: &Path) {
-    command
-        .env("HOME", home)
-        .env("APPDATA", home.join("AppData"))
-        .env("XDG_CONFIG_HOME", home.join(".config"));
+    command.envs(hermetic_env::profile_vars(home));
 }
 
 fn spawn_exact(test: &str, home: &Path, main: &Path, worktree: Option<&Path>) -> Command {
@@ -1171,9 +1163,7 @@ fn approvals_left_in_the_gitpulse_profile_admit_nothing() {
                 "--ignored",
                 "--nocapture",
             ])
-            .env("HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path().join(".config"))
-            .env("XDG_STATE_HOME", home.path().join(".config"))
+            .envs(hermetic_env::profile_vars(home.path()))
             .env("WAYLODE_E2E_OLD", old.path())
             .env("WAYLODE_E2E_NEW", new.path())
             .env("WAYLODE_E2E_RECORD", record)
@@ -1191,7 +1181,8 @@ fn approvals_left_in_the_gitpulse_profile_subprocess() {
     let new = std::env::var("WAYLODE_E2E_NEW").expect("new repository");
     let record = std::env::var("WAYLODE_E2E_RECORD").unwrap();
     let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
-    let (store, gitpulse) = (trust_store(&home), trust_store_of(&home, "GitPulse"));
+    let store = trust_store(&home);
+    let gitpulse = trust_store_in(&home, waylode_lib::tool_config::legacy_config_dir);
     let approve = |repo: &str| {
         let identity = repository_trust::inspect(repo).unwrap().identity;
         repository_trust::grant(repo, &identity, true).unwrap();
@@ -1204,8 +1195,11 @@ fn approvals_left_in_the_gitpulse_profile_subprocess() {
     std::fs::create_dir_all(gitpulse.parent().unwrap()).unwrap();
     std::fs::rename(&store, &gitpulse).unwrap();
     if !record.is_empty() {
+        // The settings folder, which on Linux is not the one of the approvals.
+        let settled = trust_store_in(&home, waylode_lib::path_layout::config_dir);
+        std::fs::create_dir_all(settled.parent().unwrap()).unwrap();
         std::fs::write(
-            store.with_file_name("profile-migration.json"),
+            settled.with_file_name("profile-migration.json"),
             format!(r#"{{"state":"{record}","from":"/"}}"#),
         )
         .unwrap();

@@ -467,7 +467,8 @@ fn approved_post_create_hooks_run_with_the_gitpulse_environment() {
     let path = created(&fixture, "hooked");
 
     assert_eq!(
-        fs::read_to_string(path.join("hooked.txt")).unwrap(),
+        fs::read_to_string(path.join("hooked.txt"))
+            .expect("the approved hook ran; if it did not, the log above names what refused it"),
         format!("{}:{}", path.to_str().unwrap(), path.to_str().unwrap())
     );
 }

@@ -10567,7 +10567,11 @@ mod tests {
         let dirty_err =
             merge_worktree_pipeline(repo_str, "feat/clean", Some("main"), true, None, true)
                 .expect_err("dirty worktree must be refused");
-        assert!(dirty_err.message().contains("uncommitted"));
+        assert!(
+            dirty_err.message().contains("uncommitted"),
+            "{}",
+            dirty_err.message()
+        );
         std::fs::remove_file(wt_clean.join("uncommitted.txt")).unwrap();
 
         // Clean squash merge preserves BOTH `main_progress.txt` and `agent_feature.txt`
@@ -10625,7 +10629,11 @@ mod tests {
         let conflict_err =
             merge_worktree_pipeline(repo_str, "feat/conflict", Some("main"), true, None, true)
                 .expect_err("conflicting merge must fail closed");
-        assert!(conflict_err.message().contains("conflicting"));
+        assert!(
+            conflict_err.message().contains("conflicting"),
+            "{}",
+            conflict_err.message()
+        );
         let (main_dirty_after, _) = user_changed_paths(repo_str).unwrap();
         assert!(main_dirty_after.is_empty());
         assert!(

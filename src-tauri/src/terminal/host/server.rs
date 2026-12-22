@@ -877,8 +877,8 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         eprintln!("waylode-ptyd: {error}");
         return exit_code::FAILED;
     }
-    let _lock = match crate::daemon_lock::acquire_named(
-        &config.dir,
+    let _lock = match crate::daemon_lock::acquire_in(
+        &super::lock_dirs(&config.dir),
         &super::lock_name(PROTOCOL),
         crate::updates::CURRENT_VERSION,
     ) {

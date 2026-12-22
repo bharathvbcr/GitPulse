@@ -3038,9 +3038,15 @@ pub enum ProfileMigrationOutcome {
     BlockedByLiveProcess(String),
 }
 
-fn check_pty_host_locks(base_dir: &Path, label: &str) -> Result<Option<String>, String> {
-    let pty_host_dir = base_dir.join("pty-host");
-    let entries = match fs::read_dir(&pty_host_dir) {
+/// A live host whose lock is in `pty_host_dir`; its socket is in `socket_dir`.
+fn check_pty_host_locks(
+    pty_host_dir: &Path,
+    socket_dir: &Path,
+    label: &str,
+) -> Result<Option<String>, String> {
+    #[cfg(not(unix))]
+    let _ = socket_dir;
+    let entries = match fs::read_dir(pty_host_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("cannot scan {}: {err}", pty_host_dir.display())),
@@ -3058,7 +3064,7 @@ fn check_pty_host_locks(base_dir: &Path, label: &str) -> Result<Option<String>, 
                 // permanently block first-run profile migration.
                 #[cfg(unix)]
                 if let Some(stem) = name_str.strip_suffix(".lock") {
-                    let sock = pty_host_dir.join(format!("{stem}.sock"));
+                    let sock = socket_dir.join(format!("{stem}.sock"));
                     if sock.exists() && crate::terminal::host::client::try_retire_idle_socket(&sock)
                     {
                         let deadline =
@@ -3112,8 +3118,52 @@ fn check_legacy_locks(legacy_dir: &Path) -> Result<Option<String>, String> {
     Ok(None)
 }
 
+/// Where whoever uses the profile `target_dir` holds its locks: inside it, and
+/// for the person's own profile also in the folders the owners themselves use,
+/// which on Linux are elsewhere.
+struct OwnerPlaces {
+    app: Vec<PathBuf>,
+    daemon: Vec<PathBuf>,
+    terminal_hosts: Vec<PathBuf>,
+    /// The sockets of the hosts that do not lock inside `target_dir`.
+    terminal_sockets: PathBuf,
+}
+
+impl OwnerPlaces {
+    fn of(target_dir: &Path) -> Self {
+        let own = (crate::path_layout::config_dir().as_deref() == Some(target_dir))
+            .then(crate::path_layout::runtime_dir)
+            .flatten();
+        let hosts_inside = target_dir.join("pty-host");
+        let mut places = Self {
+            app: Vec::new(),
+            daemon: Vec::new(),
+            terminal_hosts: Vec::new(),
+            terminal_sockets: hosts_inside.clone(),
+        };
+        if let Some(dir) = own {
+            places.app = crate::path_layout::owner_lock_dirs(&dir, Some(dir.clone()), "");
+            places.daemon = crate::daemon_lock::default_dirs();
+            #[cfg(unix)]
+            if let Some(hosts) = crate::terminal::host::default_dir() {
+                places.terminal_hosts = crate::terminal::host::lock_dirs(&hosts);
+                places.terminal_sockets = hosts;
+            }
+        }
+        for (dirs, inside) in [
+            (&mut places.app, target_dir.to_path_buf()),
+            (&mut places.daemon, target_dir.join(crate::daemon_lock::DIR)),
+            (&mut places.terminal_hosts, hosts_inside),
+        ] {
+            crate::path_layout::push_folder(dirs, inside);
+        }
+        places
+    }
+}
+
 fn check_target_locks(target_dir: &Path) -> Result<Option<String>, String> {
-    if let Some(owner) = crate::daemon_lock::running_named(target_dir, "instance.lock")? {
+    let places = OwnerPlaces::of(target_dir);
+    if let Some(owner) = crate::daemon_lock::running_in(&places.app, "instance.lock")? {
         // This process's own single-instance claim is not a competitor: the
         // app claims `instance.lock` before it migrates.
         if owner.pid != Some(std::process::id()) {
@@ -3123,9 +3173,8 @@ fn check_target_locks(target_dir: &Path) -> Result<Option<String>, String> {
             )));
         }
     }
-    let daemon_dir = target_dir.join("wayloded");
     if let Some(owner) =
-        crate::daemon_lock::running_named(&daemon_dir, crate::daemon_lock::LOCK_FILE)?
+        crate::daemon_lock::running_in(&places.daemon, crate::daemon_lock::LOCK_FILE)?
     {
         return Ok(Some(format!(
             "target {} held by pid {:?}",
@@ -3133,7 +3182,17 @@ fn check_target_locks(target_dir: &Path) -> Result<Option<String>, String> {
             owner.pid
         )));
     }
-    check_pty_host_locks(target_dir, "target")
+    for dir in &places.terminal_hosts {
+        let sockets = if dir.starts_with(target_dir) {
+            dir
+        } else {
+            &places.terminal_sockets
+        };
+        if let Some(holder) = check_pty_host_locks(dir, sockets, "target")? {
+            return Ok(Some(holder));
+        }
+    }
+    Ok(None)
 }
 
 fn is_transient_socket_or_lock(name: &std::ffi::OsStr) -> bool {
@@ -3467,7 +3526,10 @@ fn profile_use(dirs: &[&Path]) -> Result<ProfileUse, String> {
                 || HELPER_ENTRIES.contains(&name.as_str())
                 || is_install_record_file(&name)
                 || name.starts_with("spawn-budget.")
-                || (name == "pty-host" && !pty_host_has_persisted_state(&dir.join(&name)));
+                || (name == "pty-host" && !pty_host_has_persisted_state(&dir.join(&name)))
+                // The locks, and without XDG_RUNTIME_DIR the host's folder too.
+                || (name == crate::path_layout::LOCKS
+                    && !pty_host_has_persisted_state(&dir.join(&name).join("pty-host")));
             if !helper {
                 found = ProfileUse::Unclear;
             }
@@ -9666,6 +9728,75 @@ mod model_setting_tests {
             "unexpected outcome: {outcome:?}"
         );
         assert!(!target.join("tools.json").exists());
+    }
+
+    /// The person's own profile, on every system: the locks are looked for where
+    /// the app, the daemon and the terminal host take them.
+    #[cfg(unix)]
+    #[test]
+    fn profile_migration_finds_the_owners_of_the_real_profile_where_they_lock() {
+        use crate::test_support::env::{bind_env, env_serial};
+        let serial = env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let _env = bind_env(&serial)
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", home.path().join(".config"))
+            .set("XDG_STATE_HOME", home.path().join(".local/state"))
+            .set("XDG_RUNTIME_DIR", home.path().join("run"))
+            .remove(crate::path_layout::WAYLODE_HOME_ENV)
+            .remove(crate::path_layout::WAYLODE_CONFIG_DIR_ENV)
+            .remove(crate::path_layout::WAYLODE_STATE_DIR_ENV)
+            .remove(crate::path_layout::WAYLODE_RUNTIME_DIR_ENV);
+        let target = crate::path_layout::config_dir().unwrap();
+        assert!(target.starts_with(home.path()));
+        let runtime = crate::path_layout::runtime_dir().unwrap();
+        let hosts = crate::terminal::host::default_dir().unwrap();
+        let in_use = |dirs: Vec<PathBuf>, file: &str| {
+            for dir in dirs {
+                assert_eq!(check_target_locks(&target), Ok(None));
+                let held = crate::daemon_lock::acquire_named(&dir, file, "0.2.0");
+                assert!(matches!(held, crate::daemon_lock::Acquire::Held(_)));
+                // Our own `instance.lock` does not count; name another process.
+                fs::write(dir.join(file), format!("{}\n", std::process::id() + 1)).unwrap();
+                let found = check_target_locks(&target).unwrap();
+                assert!(
+                    found.as_deref().is_some_and(|why| why.contains(file)),
+                    "{file} in {}: {found:?}",
+                    dir.display()
+                );
+            }
+        };
+        in_use(
+            crate::path_layout::owner_lock_dirs(&runtime, Some(runtime.clone()), ""),
+            "instance.lock",
+        );
+        in_use(
+            crate::daemon_lock::default_dirs(),
+            crate::daemon_lock::LOCK_FILE,
+        );
+        in_use(crate::terminal::host::lock_dirs(&hosts), "ptyd-v5.lock");
+
+        // 0.2.0-beta.2 has them in the profile itself. Each round starts with
+        // the file the one before left behind, which must not count.
+        in_use(vec![target.clone()], "instance.lock");
+        in_use(vec![target.join("wayloded")], crate::daemon_lock::LOCK_FILE);
+        in_use(vec![target.join("pty-host")], "ptyd-v5.lock");
+        assert_eq!(check_target_locks(&target), Ok(None));
+    }
+
+    /// The folder of the locks says nothing about whether the app was used; the
+    /// terminal host's saved output in it does.
+    #[test]
+    fn a_folder_with_only_locks_does_not_make_a_profile_used() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let run = state.join(crate::path_layout::LOCKS);
+        fs::create_dir_all(run.join("wayloded")).unwrap();
+        fs::write(run.join("instance.lock"), "1").unwrap();
+        assert_eq!(profile_use(&[&state]), Ok(ProfileUse::Untouched));
+        fs::create_dir_all(run.join("pty-host/receipts")).unwrap();
+        fs::write(run.join("pty-host/receipts/r1.json"), "{}").unwrap();
+        assert_eq!(profile_use(&[&state]), Ok(ProfileUse::Unclear));
     }
 
     #[test]

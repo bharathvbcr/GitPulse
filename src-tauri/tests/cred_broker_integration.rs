@@ -124,6 +124,7 @@ fn handle_conn(stream: &mut UnixStream, required_token: &str) {
 
 #[test]
 fn broker_client_serves_claude_and_forge_tokens_and_fails_closed_when_stopped() {
+    common::unmetered_spawns();
     let dir = tempfile::TempDir::new().unwrap();
     let mut broker = MiniBroker::start(dir.path(), "tok-test-broker");
 

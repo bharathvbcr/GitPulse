@@ -304,6 +304,7 @@ fn assert_solver_invariants(
 
 #[test]
 fn coarsened_randomized_dags_satisfy_all_invariants_and_round_trip() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     const SEEDS: u64 = 160;
     for seed in 10_000..10_000 + SEEDS {
         let commits = generate_dag(seed, 160);
@@ -399,6 +400,7 @@ fn coarsened_randomized_dags_satisfy_all_invariants_and_round_trip() {
 
 #[test]
 fn partial_expansion_materializes_only_selected_span_and_preserves_other_span_ids() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let commits = synthetic_window_history(120);
     let head_id = commits[0].id.clone();
     let opts = CoarsenOptions {
@@ -466,6 +468,7 @@ fn partial_expansion_materializes_only_selected_span_and_preserves_other_span_id
 
 #[test]
 fn coarsened_100k_fixture_hits_payload_target_and_satisfies_invariants() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let commits = synthetic_window_history(100_000);
     let head_id = commits[0].id.clone();
     let payload = assemble_commit_graph_with_coarsening(

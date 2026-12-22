@@ -443,12 +443,12 @@ fn branch_matches_pattern(branch: &str, pattern: &str) -> bool {
         rest = &rest[first.len()..];
     }
     if let Some(last) = parts.last() {
-        if !rest.ends_with(last) {
+        let Some(before) = rest.strip_suffix(last) else {
             return false;
-        }
-        rest = &rest[..rest.len() - last.len()];
+        };
+        rest = before;
     }
-    for mid in &parts[1..parts.len().saturating_sub(1)] {
+    for mid in parts.iter().skip(1).take(parts.len().saturating_sub(2)) {
         if let Some(idx) = rest.find(mid) {
             rest = &rest[idx + mid.len()..];
         } else {
@@ -2295,11 +2295,9 @@ impl LandQueueRegistry {
         let worker_lane = Arc::clone(lane);
         let worker_job = Arc::clone(&job);
         let thread_name = format!("land-speculate-{}", lane.key.target_branch);
-        match std::thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || {
-                worker_registry.run_speculative_prefix(&worker_lane, &worker_job, snapshot);
-            }) {
+        match crate::supervisor::spawn_one_of_many(thread_name, "land speculation", move || {
+            worker_registry.run_speculative_prefix(&worker_lane, &worker_job, snapshot);
+        }) {
             Ok(handle) => {
                 let mut slot = job
                     .handle
@@ -3090,7 +3088,8 @@ impl LandQueueRegistry {
         let mut spawned_spec: Option<(
             Arc<AtomicBool>,
             String,
-            std::thread::JoinHandle<Option<SpeculativePrepared>>,
+            std::thread::JoinHandle<()>,
+            std::sync::mpsc::Receiver<Option<SpeculativePrepared>>,
         )> = None;
         #[cfg(feature = "research-speculative-train")]
         let mut front_succeeded_cleanly = false;
@@ -3439,15 +3438,23 @@ impl LandQueueRegistry {
                     let spec_tip_for_thread = spec_tip.clone();
                     let reg_clone = reg_ref.clone();
                     let lane_clone = Arc::clone(lane);
-                    let handle = std::thread::spawn(move || {
-                        reg_clone.run_speculative_slot(
+                    let (slot_tx, slot_rx) = std::sync::mpsc::sync_channel(1);
+                    let run_slot = move || {
+                        let _ = slot_tx.send(reg_clone.run_speculative_slot(
                             &lane_clone,
                             &spec_tip_for_thread,
                             1,
                             &stop_clone,
-                        )
-                    });
-                    spawned_spec = Some((stop_flag, spec_tip, handle));
+                        ));
+                    };
+                    // Speculation is optional: without a thread the batch just verifies.
+                    spawned_spec = crate::supervisor::spawn_one_of_many(
+                        "land-train-slot",
+                        "land speculation",
+                        run_slot,
+                    )
+                    .ok()
+                    .map(|handle| (stop_flag, spec_tip, handle, slot_rx));
                 }
 
                 // verify_in_scratch runs the scratch verifier (CI:local by default)
@@ -3933,7 +3940,7 @@ impl LandQueueRegistry {
         // Reconcile any spawned speculative train slot against the front
         // batch's real outcome.
         #[cfg(feature = "research-speculative-train")]
-        if let Some((stop_flag, spec_tip, handle)) = spawned_spec {
+        if let Some((stop_flag, spec_tip, handle, slot_rx)) = spawned_spec {
             stop_flag.store(true, Ordering::Release);
             {
                 let _q = lane
@@ -3942,7 +3949,8 @@ impl LandQueueRegistry {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 lane.cv.notify_all();
             }
-            if let Ok(Some(spec)) = handle.join() {
+            let _ = handle.join();
+            if let Ok(Some(spec)) = slot_rx.try_recv() {
                 let mut detail = std::collections::BTreeMap::new();
                 detail.insert("batch_len".to_string(), serde_json::json!(spec.batch.len()));
                 detail.insert(
@@ -8343,10 +8351,11 @@ fn enqueue_entry(
     if spawn_worker {
         let worker_registry = registry.clone();
         let worker_lane = Arc::clone(&lane);
-        if let Err(e) = std::thread::Builder::new()
-            .name(format!("land-queue-{}", key.target_branch))
-            .spawn(move || LandQueueRegistry::run_lane(worker_registry, worker_lane))
-        {
+        if let Err(e) = crate::supervisor::spawn_one_of_many(
+            format!("land-queue-{}", key.target_branch),
+            "land queue",
+            move || LandQueueRegistry::run_lane(worker_registry, worker_lane),
+        ) {
             inner.lanes.remove(&key);
             if let Some(ks) = prev_key_state {
                 inner.key_states.insert(key.clone(), ks);

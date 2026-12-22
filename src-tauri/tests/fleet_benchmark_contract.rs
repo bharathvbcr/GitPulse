@@ -419,6 +419,10 @@ fn fleet_10_branch_waylode_materializes_all_worktrees_and_isolates_conflicts() {
         .iter()
         .filter(|r| matches!(r, Err(LandError::Conflict { .. })))
         .count();
-    assert_eq!(landed, 8, "8 non-conflicting branches should land");
+    let refused: Vec<_> = outcomes.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert_eq!(
+        landed, 8,
+        "8 non-conflicting branches should land: {refused:?}"
+    );
     assert_eq!(conflicts, 2, "2 conflicting branches should be isolated");
 }

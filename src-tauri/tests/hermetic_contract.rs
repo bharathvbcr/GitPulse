@@ -221,6 +221,10 @@ fn integration_tests_resolve_state_under_the_per_process_root() {
 /// or it is listed here with a reason.
 const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
     (
+        "GITHUB_STEP_SUMMARY",
+        "written to, never read from: a sandbox test that could not run says NOT CHECKED in the CI summary, where a passing test's output is not shown; no result depends on it",
+    ),
+    (
         "HOME",
         "rewritten to the per-process root by the constructor",
     ),
@@ -614,6 +618,18 @@ const SET_FOR_A_CHILD: &[(&str, &str)] = &[
     (
         "GITPULSE_E2E_WORKTREE",
         "repository_trust passes the linked worktree to its isolated subprocess",
+    ),
+    (
+        "WAYLODE_E2E_OLD",
+        "repository_trust passes the earlier repository to its isolated subprocess",
+    ),
+    (
+        "WAYLODE_E2E_NEW",
+        "repository_trust passes the repository made in its place to its isolated subprocess",
+    ),
+    (
+        "WAYLODE_E2E_RECORD",
+        "repository_trust passes the name of the trust record to its isolated subprocess",
     ),
     (
         "GITPULSE_E2E_READY",

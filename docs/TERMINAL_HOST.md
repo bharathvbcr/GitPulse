@@ -152,7 +152,10 @@ Today `OutputFlow::reserve` blocks the reader until the webview repays the
   (the one hardened bind the agent bridge and the instance mailbox already
   share). A path too long for `sun_path` is reported by name, as it is there.
 * **Single instance per protocol:** the host holds the `daemon_lock` lock on
-  `ptyd-v<PROTOCOL>.lock` in that directory for its whole life. A second host
+  `ptyd-v<PROTOCOL>.lock` in that directory for its whole life. On Linux, where
+  the socket follows `XDG_RUNTIME_DIR`, the lock is in `<state dir>/run/pty-host`
+  instead, so a start without that variable finds the same one; the folders where
+  earlier versions took it are looked in too. A second host
   started for the same protocol exits at once and says who holds it.
 * **Start:** the app connects at startup (before it reconciles task runs) and
   on its first terminal call; when nothing answers, it starts `waylode-ptyd`
