@@ -178,6 +178,34 @@ impl App {
         .id
     }
 
+    /// Everything this app and its host know, for a failure that says only that
+    /// output did not come.
+    fn what_happened(&self, dir: &Path) -> String {
+        let sessions =
+            list_sessions(&self.state).map(|all| all.into_iter().map(|l| l.id).collect::<Vec<_>>());
+        let mut logs = String::new();
+        for file in [dir.join("ptyd.log")].into_iter().chain(
+            std::fs::read_dir(dir.join("logs"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path()),
+        ) {
+            let text = std::fs::read(&file).unwrap_or_default();
+            logs.push_str(&format!(
+                "\n--- {}\n{}",
+                file.display(),
+                String::from_utf8_lossy(&text)
+            ));
+        }
+        format!(
+            "output {:?}; losses {:?}; exit {:?}; the host lists {sessions:?}; its logs:{logs}",
+            self.output.lock().unwrap(),
+            self.losses.lock().unwrap(),
+            self.exits.try_recv(),
+        )
+    }
+
     fn text(&self, session: &str) -> String {
         let output = self.output.lock().unwrap();
         let bytes: Vec<u8> = output
@@ -428,9 +456,13 @@ fn a_quit_that_leaves_sessions_running_disconnects_and_the_next_app_finds_them()
     let repo = repo();
     let first = App::new(dir.path());
     let id = first.shell(repo.path(), "printf 'still-here\\n'; read x");
-    assert!(wait_for(Duration::from_secs(10), || first
-        .text(&id)
-        .contains("still-here")));
+    assert!(
+        wait_for(Duration::from_secs(10), || first
+            .text(&id)
+            .contains("still-here")),
+        "{}",
+        first.what_happened(dir.path())
+    );
     assert!(
         first.state.leaves_sessions_running(),
         "the default for a host"
