@@ -17,11 +17,15 @@ use waylode_lib::enterprise_policy::PolicyLoadOutcome;
 use waylode_lib::procguard::LockedSpawn;
 use waylode_lib::updates::{
     apply_staged_update_with_health_check, check_readonly_fallback_from_manifest,
-    detect_linux_install_method_with, extract_suite_tar_gz_safe, load_swap_journal,
-    parse_and_validate_suite_lockfile, rollback_last_swap, stage_verified_payload,
-    updater_target_for, BusyWorkloadSnapshot, ChannelManifest, InstallKind, LabsEntitlementState,
-    PlatformTarget, ReleaseChannel, RolloutConfig, SignedPlatformHash, SignedUpdateMeta,
-    UpdaterError, UpdaterKeyring, VerifiedUpdaterTarget, WaylodeManifestBlock,
+    detect_linux_install_method_with, detect_linux_install_method_with_bin_dir,
+    evaluate_channel_manifest_with_keyring_and_broker, extract_suite_tar_gz_safe,
+    load_swap_journal, parse_and_validate_suite_lockfile, resolve_verified_suite_lockfile_asset,
+    rollback_last_swap, stage_and_extract_verified_suite_archive, stage_verified_payload,
+    suite_lockfile_workflow_identity, updater_target_for, verify_suite_lockfile_with_cosign_binary,
+    BusyWorkloadSnapshot, ChannelCheckMode, ChannelManifest, DowngradePolicy, InstallKind,
+    LabsEntitlementState, PlatformTarget, ReleaseChannel, RolloutConfig, SignedPlatformHash,
+    SignedUpdateMeta, StagedUpdate, SuiteLockAsset, UpdaterError, UpdaterKeyring,
+    VerifiedUpdaterTarget, WaylodeManifestBlock, SIGSTORE_GITHUB_OIDC_ISSUER,
 };
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -889,4 +893,567 @@ fn archive_extraction_and_suite_lockfile_reject_unsafe_inputs() {
         assert!(swap_err.is_err(), "symlink target binary must be refused");
         assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
     }
+}
+
+/// Builds a desktop-only signed channel manifest (containing only desktop
+/// installer keys such as `linux-x86_64-appimage`, matching live releases).
+fn build_desktop_only_manifest(
+    signing: &SigningKey,
+    key_id: &[u8; 8],
+    version: &str,
+    halted: bool,
+    rollout_percent: u8,
+) -> (ChannelManifest, String) {
+    let notes = format!("Desktop-only signed release {version}");
+    let appimage_file = format!("Waylode_{version}_amd64.AppImage");
+    let appimage_bytes = b"fake-appimage-bytes";
+    let mut meta_platforms = BTreeMap::new();
+    meta_platforms.insert(
+        "linux-x86_64-appimage".to_string(),
+        SignedPlatformHash {
+            file: appimage_file.clone(),
+            sha256: sha256_hex(appimage_bytes),
+        },
+    );
+    let meta = SignedUpdateMeta {
+        schema: 1,
+        version: version.to_string(),
+        channels: vec!["oss-stable".to_string()],
+        min_supported: None,
+        critical: false,
+        notes_sha256: sha256_hex(notes.as_bytes()),
+        platforms: meta_platforms,
+    };
+    let meta_json = serde_json::to_string(&meta).unwrap();
+    let meta_sig = minisign_ed(
+        signing,
+        key_id,
+        &format!("Waylode_{version}_update-meta.json"),
+        version,
+        meta_json.as_bytes(),
+    );
+
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        "linux-x86_64-appimage".to_string(),
+        PlatformTarget {
+            url: format!(
+                "https://github.com/bharathvbcr/GitPulse/releases/download/v{version}/{appimage_file}"
+            ),
+            signature: minisign_ed(signing, key_id, &appimage_file, version, appimage_bytes),
+        },
+    );
+
+    let manifest = ChannelManifest {
+        version: version.to_string(),
+        notes,
+        pub_date: "2026-12-20T00:00:00Z".to_string(),
+        platforms,
+        waylode: WaylodeManifestBlock {
+            schema: 1,
+            channel: "oss-stable".to_string(),
+            halted,
+            halt_reason: if halted {
+                "halted for test".to_string()
+            } else {
+                String::new()
+            },
+            rollout: RolloutConfig {
+                percent: rollout_percent,
+            },
+            notes_url: format!("https://github.com/bharathvbcr/GitPulse/releases/tag/v{version}"),
+            meta: base64::engine::general_purpose::STANDARD.encode(meta_json.as_bytes()),
+            meta_sig,
+        },
+    };
+    let raw = serde_json::to_string(&manifest).unwrap();
+    (manifest, raw)
+}
+
+#[test]
+fn desktop_only_manifest_routes_headless_suite_through_sigstore_verified_lockfile() {
+    let (sk, key_id, pubkey) = test_minisign_keypair();
+    let keyring = UpdaterKeyring::new(pubkey.clone(), None).unwrap();
+    let not_entitled = LabsEntitlementState::NotEntitled {
+        reason: String::new(),
+    };
+
+    // 1. Desktop-only manifest evaluates cleanly for x86_64 and aarch64 headless suites
+    //    without returning MissingPlatform, while preserving desktop MissingPlatform behavior.
+    let (manifest, manifest_json) = build_desktop_only_manifest(&sk, &key_id, "0.9.0", false, 100);
+    assert!(!manifest
+        .platforms
+        .contains_key("linux-x86_64-headless-suite"));
+    assert!(!manifest
+        .platforms
+        .contains_key("linux-aarch64-headless-suite"));
+
+    let dec_x64 = evaluate_channel_manifest_with_keyring_and_broker(
+        &manifest_json,
+        "0.2.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::OssStable,
+        "linux-x86_64-headless-suite",
+        &keyring,
+        "install-x64",
+        ChannelCheckMode::Automatic,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+        None,
+    )
+    .expect("x86_64 headless suite must evaluate desktop-only manifest");
+    assert!(dec_x64.offer_update);
+    assert_eq!(
+        dec_x64.installer_file,
+        "waylode-suite-0.9.0-x86_64-unknown-linux-musl.tar.gz"
+    );
+    assert_eq!(
+        dec_x64.validated.url,
+        "https://github.com/bharathvbcr/GitPulse/releases/download/v0.9.0/suite-lock.json"
+    );
+    assert!(dec_x64.validated.sha256.is_empty());
+
+    let dec_arm = evaluate_channel_manifest_with_keyring_and_broker(
+        &manifest_json,
+        "0.2.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::OssStable,
+        "linux-aarch64-headless-suite",
+        &keyring,
+        "install-arm",
+        ChannelCheckMode::Automatic,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+        None,
+    )
+    .expect("aarch64 headless suite must evaluate desktop-only manifest");
+    assert!(dec_arm.offer_update);
+    assert_eq!(
+        dec_arm.installer_file,
+        "waylode-suite-0.9.0-aarch64-unknown-linux-musl.tar.gz"
+    );
+
+    // Desktop target absent from manifest still fails with MissingPlatform.
+    let missing_desktop = evaluate_channel_manifest_with_keyring_and_broker(
+        &manifest_json,
+        "0.2.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::OssStable,
+        "linux-aarch64-appimage",
+        &keyring,
+        "install-desk",
+        ChannelCheckMode::Automatic,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+        None,
+    );
+    assert!(matches!(
+        missing_desktop,
+        Err(UpdaterError::MissingPlatform(_))
+    ));
+
+    // Halt state, rollout 0%, and downgrade refusal remain enforced.
+    let (_, halted_json) = build_desktop_only_manifest(&sk, &key_id, "0.9.0", true, 100);
+    let halted = evaluate_channel_manifest_with_keyring_and_broker(
+        &halted_json,
+        "0.2.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::OssStable,
+        "linux-x86_64-headless-suite",
+        &keyring,
+        "install-x64",
+        ChannelCheckMode::Automatic,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+        None,
+    )
+    .unwrap();
+    assert!(halted.halted);
+    assert!(!halted.offer_update);
+
+    let (_, rollout0_json) = build_desktop_only_manifest(&sk, &key_id, "0.9.0", false, 0);
+    let rollout0 = evaluate_channel_manifest_with_keyring_and_broker(
+        &rollout0_json,
+        "0.2.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::OssStable,
+        "linux-x86_64-headless-suite",
+        &keyring,
+        "install-x64",
+        ChannelCheckMode::Automatic,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+        None,
+    )
+    .unwrap();
+    assert!(!rollout0.offer_update);
+
+    // 2. Read-only fallback recommends the published musl suite archive name.
+    let fallback_x64 = check_readonly_fallback_from_manifest(
+        &manifest,
+        "0.2.0",
+        ReleaseChannel::OssStable,
+        "linux",
+        "x86_64",
+        "linux_headless_suite",
+        "install-x64",
+        true,
+        &pubkey,
+        &PolicyLoadOutcome::Absent,
+    );
+    assert!(fallback_x64.checked);
+    assert!(fallback_x64.update_available);
+    assert_eq!(
+        fallback_x64.recommended_asset.as_deref(),
+        Some("waylode-suite-0.9.0-x86_64-unknown-linux-musl.tar.gz")
+    );
+
+    let fallback_arm = check_readonly_fallback_from_manifest(
+        &manifest,
+        "0.2.0",
+        ReleaseChannel::OssStable,
+        "linux",
+        "aarch64",
+        "linux_headless_suite",
+        "install-arm",
+        true,
+        &pubkey,
+        &PolicyLoadOutcome::Absent,
+    );
+    assert!(fallback_arm.checked);
+    assert!(fallback_arm.update_available);
+    assert_eq!(
+        fallback_arm.recommended_asset.as_deref(),
+        Some("waylode-suite-0.9.0-aarch64-unknown-linux-musl.tar.gz")
+    );
+}
+
+#[test]
+fn sigstore_lockfile_verification_sha256_staging_and_atomic_swap_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive_bytes = build_tar_gz(&[
+        ("waylode-suite-0.9.0/wl", b"#!/bin/sh\necho wl-0.9.0\n"),
+        ("waylode-suite-0.9.0/wayloded", b"#!/bin/sh\necho d-0.9.0\n"),
+    ]);
+    let archive_sha = sha256_hex(&archive_bytes);
+    let arm_sha = "b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0a1";
+
+    let valid_lock = serde_json::json!({
+        "schema_version": 1,
+        "suite_version": "v0.9.0",
+        "repo": "bharathvbcr/GitPulse",
+        "schemas": {
+            "devmap_store_schema": 45,
+            "dc_store_schema": 1,
+            "workbench_schema": 1
+        },
+        "components": {
+            "waylode": { "repo": "bharathvbcr/GitPulse", "tag": "v0.9.0", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
+            "devcouncil": { "repo": "bharathvbcr/DevCouncil", "rev": "16e0926224bb537b1d18ffaee1f6bcc63293dc6a", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
+            "manvi": { "repo": "bharathvbcr/Manvi", "rev": "5260fa88a6c67c52204b2b6436bb780f1164a9aa", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } }
+        },
+        "targets": {
+            "x86_64-unknown-linux-musl": {
+                "assets": [{
+                    "name": "waylode-suite-0.9.0-x86_64-unknown-linux-musl.tar.gz",
+                    "url": "https://github.com/bharathvbcr/GitPulse/releases/download/v0.9.0/waylode-suite-0.9.0-x86_64-unknown-linux-musl.tar.gz",
+                    "sha256": archive_sha,
+                    "format": "tar.gz",
+                    "binaries": ["wl", "wayloded"]
+                }]
+            },
+            "aarch64-unknown-linux-musl": {
+                "assets": [{
+                    "name": "waylode-suite-0.9.0-aarch64-unknown-linux-musl.tar.gz",
+                    "url": "https://github.com/bharathvbcr/GitPulse/releases/download/v0.9.0/waylode-suite-0.9.0-aarch64-unknown-linux-musl.tar.gz",
+                    "sha256": arm_sha,
+                    "format": "tar.gz",
+                    "binaries": ["wl", "wayloded"]
+                }]
+            }
+        }
+    });
+    let lock_bytes = serde_json::to_vec(&valid_lock).unwrap();
+    let digest_b64 = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&lock_bytes));
+    let bundle_bytes = serde_json::to_vec(&serde_json::json!({
+        "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.3",
+        "verificationMaterial": { "certificate": { "rawBytes": "AA==" } },
+        "messageSignature": {
+            "messageDigest": { "algorithm": "SHA2_256", "digest": digest_b64 },
+            "signature": "AQ=="
+        }
+    }))
+    .unwrap();
+
+    // 1. Tampered lockfile fails closed before verifier runs.
+    let mut tampered = lock_bytes.clone();
+    tampered.push(b'\n');
+    let tampered_err = resolve_verified_suite_lockfile_asset(
+        &tampered,
+        &bundle_bytes,
+        "0.9.0",
+        "x86_64",
+        ReleaseChannel::OssStable,
+        None,
+        None,
+        |_, _, _, _| panic!("verifier must not run when messageDigest mismatches"),
+    );
+    assert!(matches!(
+        tampered_err,
+        Err(UpdaterError::InvalidSignature(_))
+    ));
+
+    // 2. Incompatible cross-repo schema fails closed before any archive download.
+    let mut bad_schema = valid_lock.clone();
+    bad_schema["components"]["manvi"]["schemas"]["devmap_store_schema"] = serde_json::json!(999);
+    let bad_schema_bytes = serde_json::to_vec(&bad_schema).unwrap();
+    let bad_schema_digest =
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&bad_schema_bytes));
+    let bad_schema_bundle = serde_json::to_vec(&serde_json::json!({
+        "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.3",
+        "verificationMaterial": { "certificate": { "rawBytes": "AA==" } },
+        "messageSignature": {
+            "messageDigest": { "algorithm": "SHA2_256", "digest": bad_schema_digest },
+            "signature": "AQ=="
+        }
+    }))
+    .unwrap();
+    let schema_err = resolve_verified_suite_lockfile_asset(
+        &bad_schema_bytes,
+        &bad_schema_bundle,
+        "0.9.0",
+        "x86_64",
+        ReleaseChannel::OssStable,
+        None,
+        None,
+        |_, _, _, _| Ok(()),
+    );
+    assert!(matches!(
+        schema_err,
+        Err(UpdaterError::InvalidManifestJson(_))
+    ));
+
+    // 3. Non-allowlisted URL anywhere in lockfile fails closed.
+    let mut evil_lock = valid_lock.clone();
+    evil_lock["targets"]["aarch64-unknown-linux-musl"]["assets"][0]["url"] =
+        serde_json::json!("https://evil.example.com/waylode-suite.tar.gz");
+    let evil_bytes = serde_json::to_vec(&evil_lock).unwrap();
+    let evil_digest = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&evil_bytes));
+    let evil_bundle = serde_json::to_vec(&serde_json::json!({
+        "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.3",
+        "verificationMaterial": { "certificate": { "rawBytes": "AA==" } },
+        "messageSignature": {
+            "messageDigest": { "algorithm": "SHA2_256", "digest": evil_digest },
+            "signature": "AQ=="
+        }
+    }))
+    .unwrap();
+    let url_err = resolve_verified_suite_lockfile_asset(
+        &evil_bytes,
+        &evil_bundle,
+        "0.9.0",
+        "x86_64",
+        ReleaseChannel::OssStable,
+        None,
+        None,
+        |_, _, _, _| Ok(()),
+    );
+    assert!(matches!(url_err, Err(UpdaterError::InsecureUrl(_))));
+
+    // 4. Cosign binary invocation passes pinned identity & issuer, fails closed on error/missing.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let args_log = dir.path().join("cosign-args.log");
+        let stub = dir.path().join("cosign-stub");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexit 0\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let asset = resolve_verified_suite_lockfile_asset(
+            &lock_bytes,
+            &bundle_bytes,
+            "0.9.0",
+            "x86_64",
+            ReleaseChannel::OssStable,
+            None,
+            None,
+            |lock, bundle, identity, issuer| {
+                verify_suite_lockfile_with_cosign_binary(
+                    stub.to_str().unwrap(),
+                    lock,
+                    bundle,
+                    identity,
+                    issuer,
+                )
+            },
+        )
+        .expect("stub cosign verification must resolve x86_64 musl asset");
+        assert_eq!(asset.sha256, archive_sha);
+
+        let lines: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines[0], "verify-blob");
+        assert_eq!(lines[1], "--bundle");
+        assert_eq!(lines[3], "--certificate-identity");
+        assert_eq!(lines[4], suite_lockfile_workflow_identity("v0.9.0"));
+        assert_eq!(lines[5], "--certificate-oidc-issuer");
+        assert_eq!(lines[6], SIGSTORE_GITHUB_OIDC_ISSUER);
+
+        // Missing cosign binary fails closed.
+        let missing = dir.path().join("no-such-cosign");
+        let missing_err = verify_suite_lockfile_with_cosign_binary(
+            missing.to_str().unwrap(),
+            &lock_bytes,
+            &bundle_bytes,
+            &suite_lockfile_workflow_identity("v0.9.0"),
+            SIGSTORE_GITHUB_OIDC_ISSUER,
+        );
+        assert!(matches!(
+            missing_err,
+            Err(UpdaterError::InvalidSignature(_))
+        ));
+
+        // 5. SHA-256 mismatch fails closed before extraction; valid SHA-256 extracts & swaps.
+        let staging_dir = dir.path().join("staging");
+        let bad_asset = SuiteLockAsset {
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            ..asset.clone()
+        };
+        let digest_err =
+            stage_and_extract_verified_suite_archive(&staging_dir, &bad_asset, &archive_bytes)
+                .unwrap_err();
+        assert!(matches!(
+            digest_err,
+            UpdaterError::PayloadDigestMismatch { .. }
+        ));
+        assert!(!staging_dir.join("suite-lock-extracted").exists());
+
+        let extracted_dir =
+            stage_and_extract_verified_suite_archive(&staging_dir, &asset, &archive_bytes)
+                .expect("matching sha256 must extract safely");
+        assert!(extracted_dir.join("wl").is_file());
+        assert!(extracted_dir.join("wayloded").is_file());
+
+        let bin_dir = dir.path().join("custom-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("wl"), b"#!/bin/sh\necho wl-0.2.0\n").unwrap();
+        std::fs::write(bin_dir.join("wayloded"), b"#!/bin/sh\necho d-0.2.0\n").unwrap();
+        std::fs::set_permissions(bin_dir.join("wl"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::set_permissions(
+            bin_dir.join("wayloded"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let (_, _, pubkey) = test_minisign_keypair();
+        let keyring = UpdaterKeyring::new(pubkey, None).unwrap();
+        let staged = StagedUpdate {
+            version: "0.9.0".to_string(),
+            channel: ReleaseChannel::OssStable,
+            platform: "linux-x86_64-headless-suite".to_string(),
+            file_name: asset.name,
+            sha256: asset.sha256,
+            signature: String::new(),
+            staged_path: extracted_dir,
+            size_bytes: archive_bytes.len() as u64,
+            staged_at_unix: 0,
+            is_downgrade: false,
+        };
+        apply_staged_update_with_health_check(
+            &staging_dir,
+            &staged,
+            InstallKind::LinuxHeadlessSuite,
+            &bin_dir,
+            "0.2.0",
+            &keyring,
+            &BusyWorkloadSnapshot::default(),
+            &PolicyLoadOutcome::Absent,
+            |_| Ok(()),
+        )
+        .expect("verified lockfile extraction must swap atomically");
+        assert_eq!(
+            std::fs::read_to_string(bin_dir.join("wl")).unwrap(),
+            "#!/bin/sh\necho wl-0.9.0\n"
+        );
+    }
+}
+
+#[test]
+fn custom_prefix_detection_uses_absolute_waylode_bin_dir_or_colocated_companions() {
+    let dir = tempfile::tempdir().unwrap();
+    let custom_bin = dir.path().join("srv/waylode/bin");
+    std::fs::create_dir_all(&custom_bin).unwrap();
+    let exe = custom_bin.join("wl");
+    std::fs::write(&exe, b"bin").unwrap();
+
+    // Matching absolute WAYLODE_BIN_DIR -> linux_headless_suite.
+    assert_eq!(
+        detect_linux_install_method_with_bin_dir(
+            None,
+            false,
+            false,
+            false,
+            Some(&exe),
+            None,
+            Some(&custom_bin),
+        ),
+        "linux_headless_suite"
+    );
+
+    // Relative WAYLODE_BIN_DIR must be ignored.
+    assert_eq!(
+        detect_linux_install_method_with_bin_dir(
+            None,
+            false,
+            false,
+            false,
+            Some(&exe),
+            None,
+            Some(std::path::Path::new("srv/waylode/bin")),
+        ),
+        "unknown"
+    );
+
+    // Co-located suite companion binary -> linux_headless_suite.
+    std::fs::write(custom_bin.join("wayloded"), b"bin").unwrap();
+    assert_eq!(
+        detect_linux_install_method_with_bin_dir(None, false, false, false, Some(&exe), None, None,),
+        "linux_headless_suite"
+    );
+
+    // Cargo target/<profile> directory with sibling binaries -> unknown.
+    let cargo_target = dir.path().join("target/debug");
+    std::fs::create_dir_all(cargo_target.join(".fingerprint")).unwrap();
+    std::fs::create_dir_all(cargo_target.join("deps")).unwrap();
+    let cargo_exe = cargo_target.join("wl");
+    std::fs::write(&cargo_exe, b"bin").unwrap();
+    std::fs::write(cargo_target.join("wayloded"), b"bin").unwrap();
+    assert_eq!(
+        detect_linux_install_method_with_bin_dir(
+            None,
+            false,
+            false,
+            false,
+            Some(&cargo_exe),
+            None,
+            None,
+        ),
+        "unknown"
+    );
 }

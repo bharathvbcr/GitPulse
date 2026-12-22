@@ -19,33 +19,40 @@ pub use crate::desktop::updater::{
     compiled_updater_endpoints, compiled_updater_keyring, compiled_updater_pubkey,
     configured_broker_config, configured_broker_origin, current_updater_target,
     default_channel_path, default_staging_dir, detect_install_method,
-    detect_linux_install_method_with, download_and_stage_update,
+    detect_linux_install_method_with, detect_linux_install_method_with_bin_dir,
+    download_and_extract_verified_suite_asset_async, download_and_stage_update,
     download_and_stage_update_with_keyring, evaluate_channel_manifest,
     evaluate_channel_manifest_with_keyring, evaluate_channel_manifest_with_keyring_and_broker,
     evaluate_channel_manifest_with_options, evaluate_update_readiness,
     evaluate_update_readiness_with_policy, extract_suite_tar_gz_safe,
-    headless_suite_platform_candidates, load_channel, load_channel_from, load_channel_with_policy,
-    load_staged_update, load_swap_journal, local_install_id, map_manifest_http_404,
-    parse_and_validate_suite_lockfile, parse_broker_entitlement_response, parse_minisign_pubkey,
-    preflight_verify_channel_manifest, preflight_verify_channel_manifest_with_options,
-    query_broker_entitlement, resolve_headless_suite_target_key, rollback_last_swap,
-    rollout_bucket, save_channel, save_channel_to, save_channel_with_policy,
+    fetch_and_verify_headless_suite_asset_async, headless_suite_arch_for_platform,
+    headless_suite_archive_name, headless_suite_musl_target, headless_suite_platform_candidates,
+    load_channel, load_channel_from, load_channel_with_policy, load_staged_update,
+    load_swap_journal, local_install_id, map_manifest_http_404, parse_and_validate_suite_lockfile,
+    parse_broker_entitlement_response, parse_minisign_pubkey, preflight_verify_channel_manifest,
+    preflight_verify_channel_manifest_with_options, query_broker_entitlement,
+    release_tag_for_version, resolve_headless_suite_target_key,
+    resolve_verified_suite_lockfile_asset, rollback_last_swap, rollout_bucket, save_channel,
+    save_channel_to, save_channel_with_policy, stage_and_extract_verified_suite_archive,
     stage_verified_payload, stage_verified_payload_with_keyring_and_space_check,
-    updater_target_for, validate_https_url, validate_manifest, validate_manifest_json,
-    validate_manifest_with_policy, validate_updater_url, verify_dual_layer_update,
+    suite_lockfile_urls, suite_lockfile_workflow_identity, updater_target_for, validate_https_url,
+    validate_manifest, validate_manifest_json, validate_manifest_with_policy,
+    validate_sigstore_bundle_structure, validate_updater_url, verify_dual_layer_update,
     verify_minisign_signature, verify_minisign_signature_box,
     verify_minisign_signature_box_with_keyring, verify_minisign_signature_with_keyring,
-    ApplySwapOutcome, BusyWorkloadSnapshot, ChannelCheckMode, ChannelManifest,
-    ChannelPlatformEntry, ChannelUpdateDecision, DowngradePolicy, DowngradeReason, DualLayerError,
-    InstallKind, LabsEntitlementState, PlatformTarget, PreflightDecision, ReleaseChannel,
-    ReleaseTrack, RollbackOutcome, RolloutConfig, SignedMetaPlatform, SignedPlatformHash,
-    SignedUpdateMeta, StagedUpdate, SuiteLockAsset, SuiteLockComponent, SuiteLockSchemas,
-    SuiteLockTarget, SuiteLockfile, SuiteSwappedBinary, SwapJournal, UpdateCheck, UpdateManifest,
-    UpdateReadiness, UpdaterBrokerConfig, UpdaterChannelStatus, UpdaterError, UpdaterKeyring,
-    ValidatedUpdate, VerifiedUpdaterTarget, WaylodeExtension, WaylodeManifestBlock, WaylodeRollout,
-    CURRENT_VERSION, EMBEDDED_UPDATER_NEXT_PUBKEY, EMBEDDED_UPDATER_PUBKEY,
-    ENV_ACCOUNT_SESSION_TOKEN, ENV_UPDATER_BROKER_URL, KEYCHAIN_PRESERVED_SERVICES, REPOSITORY_URL,
-    UPDATE_CHANNELS_TAG, WAYLODE_MANIFEST_SCHEMA,
+    verify_suite_lockfile_sigstore_bundle, verify_suite_lockfile_sigstore_bundle_with_verifier,
+    verify_suite_lockfile_with_cosign_binary, ApplySwapOutcome, BusyWorkloadSnapshot,
+    ChannelCheckMode, ChannelManifest, ChannelPlatformEntry, ChannelUpdateDecision,
+    DowngradePolicy, DowngradeReason, DualLayerError, InstallKind, LabsEntitlementState,
+    PlatformTarget, PreflightDecision, ReleaseChannel, ReleaseTrack, RollbackOutcome,
+    RolloutConfig, SignedMetaPlatform, SignedPlatformHash, SignedUpdateMeta, StagedUpdate,
+    SuiteLockAsset, SuiteLockComponent, SuiteLockSchemas, SuiteLockTarget, SuiteLockfile,
+    SuiteSwappedBinary, SwapJournal, UpdateCheck, UpdateManifest, UpdateReadiness,
+    UpdaterBrokerConfig, UpdaterChannelStatus, UpdaterError, UpdaterKeyring, ValidatedUpdate,
+    VerifiedUpdaterTarget, WaylodeExtension, WaylodeManifestBlock, WaylodeRollout, CURRENT_VERSION,
+    EMBEDDED_UPDATER_NEXT_PUBKEY, EMBEDDED_UPDATER_PUBKEY, ENV_ACCOUNT_SESSION_TOKEN,
+    ENV_UPDATER_BROKER_URL, KEYCHAIN_PRESERVED_SERVICES, REPOSITORY_URL,
+    SIGSTORE_GITHUB_OIDC_ISSUER, UPDATE_CHANNELS_TAG, WAYLODE_MANIFEST_SCHEMA,
 };
 
 /// Alias for [`ReleaseChannel`] kept for call-site compatibility.
@@ -158,10 +165,7 @@ pub fn check_readonly_fallback_from_manifest(
                         {
                             Some(target.file_name.clone())
                         } else {
-                            Some(format!(
-                                "waylode-headless-v{}-x86_64-unknown-linux-gnu.tar.gz",
-                                target.version
-                            ))
+                            headless_suite_archive_name(&target.version, "x86_64")
                         }
                     }
                     ("linux", "aarch64", "linux_headless_suite") => {
@@ -171,10 +175,7 @@ pub fn check_readonly_fallback_from_manifest(
                         {
                             Some(target.file_name.clone())
                         } else {
-                            Some(format!(
-                                "waylode-headless-v{}-aarch64-unknown-linux-gnu.tar.gz",
-                                target.version
-                            ))
+                            headless_suite_archive_name(&target.version, "aarch64")
                         }
                     }
                     ("linux", "x86_64", "linux_deb") => {
@@ -601,5 +602,105 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .ends_with(".AppImage"));
+    }
+
+    #[test]
+    fn check_readonly_fallback_recommends_musl_suite_archive_for_desktop_only_manifest() {
+        let (sk, key_id, pub_b64) = test_keypair();
+        let version = "0.9.0";
+        let notes = "Desktop-only signed release manifest";
+        let appimage_file = "Waylode_0.9.0_amd64.AppImage";
+        let appimage_payload = b"appimage-bytes";
+
+        let mut meta_platforms = BTreeMap::new();
+        meta_platforms.insert(
+            "linux-x86_64-appimage".to_string(),
+            SignedPlatformHash {
+                file: appimage_file.to_string(),
+                sha256: sha256_hex(appimage_payload),
+            },
+        );
+        let meta = SignedUpdateMeta {
+            schema: 1,
+            version: version.to_string(),
+            channels: vec!["oss-stable".to_string()],
+            min_supported: None,
+            critical: false,
+            notes_sha256: sha256_hex(notes.as_bytes()),
+            platforms: meta_platforms,
+        };
+        let meta_json = serde_json::to_string(&meta).unwrap();
+        let meta_sig = sign_box(
+            &sk,
+            &key_id,
+            &format!("Waylode_{version}_update-meta.json"),
+            version,
+            meta_json.as_bytes(),
+        );
+
+        let mut platforms = BTreeMap::new();
+        platforms.insert(
+            "linux-x86_64-appimage".to_string(),
+            PlatformTarget {
+                url: format!("https://github.com/bharathvbcr/GitPulse/releases/download/v{version}/{appimage_file}"),
+                signature: sign_box(&sk, &key_id, appimage_file, version, appimage_payload),
+            },
+        );
+        let manifest = ChannelManifest {
+            version: version.to_string(),
+            notes: notes.to_string(),
+            pub_date: "2026-12-20T00:00:00Z".to_string(),
+            platforms,
+            waylode: WaylodeManifestBlock {
+                schema: 1,
+                channel: "oss-stable".to_string(),
+                halted: false,
+                halt_reason: String::new(),
+                rollout: RolloutConfig { percent: 100 },
+                notes_url: format!(
+                    "https://github.com/bharathvbcr/GitPulse/releases/tag/v{version}"
+                ),
+                meta: base64::engine::general_purpose::STANDARD.encode(meta_json.as_bytes()),
+                meta_sig,
+            },
+        };
+
+        let check_x64 = check_readonly_fallback_from_manifest(
+            &manifest,
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            "linux",
+            "x86_64",
+            "linux_headless_suite",
+            "install-1",
+            true,
+            &pub_b64,
+            &PolicyLoadOutcome::Absent,
+        );
+        assert!(check_x64.checked);
+        assert!(check_x64.update_available);
+        assert_eq!(
+            check_x64.recommended_asset.as_deref(),
+            Some("waylode-suite-0.9.0-x86_64-unknown-linux-musl.tar.gz")
+        );
+
+        let check_arm64 = check_readonly_fallback_from_manifest(
+            &manifest,
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            "linux",
+            "aarch64",
+            "linux_headless_suite",
+            "install-1",
+            true,
+            &pub_b64,
+            &PolicyLoadOutcome::Absent,
+        );
+        assert!(check_arm64.checked);
+        assert!(check_arm64.update_available);
+        assert_eq!(
+            check_arm64.recommended_asset.as_deref(),
+            Some("waylode-suite-0.9.0-aarch64-unknown-linux-musl.tar.gz")
+        );
     }
 }
