@@ -17,12 +17,12 @@ use crate::ipc_error::CommandError;
 /// as "you are up to date".
 ///
 /// `async fn` + [`off_thread`]: a sync body under `(async)` still runs on an
-/// async runtime worker, and this one is a network `git ls-remote` that may
-/// take its full timeout — holding a worker every other command needs.
+/// async runtime worker, and this one is a network request that may take its
+/// full timeout — holding a worker every other command needs.
 ///
 /// `include_betas` is the user's "include beta releases" preference. Absent
 /// means stable only, so a caller that predates the preference never offers
-/// a beta. It filters the tag list locally and is never sent anywhere.
+/// a beta. It chooses which channel manifest is fetched.
 /// `manual` is true for user-initiated "Check now" / menu actions and bypasses
 /// the 24h fail-closed backoff cache so a newly published release is detected
 /// immediately.
