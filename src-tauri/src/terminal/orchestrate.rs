@@ -3002,10 +3002,15 @@ fn gate_lines(cwd: &str, text: &str) -> Result<(bool, Option<String>), String> {
     Ok((checked_all, combined))
 }
 
+fn admit_trusted_repo(repo_path: &str) -> Result<crate::repository_trust::TrustedRepoRoot, String> {
+    let trusted = crate::repository_trust::TrustedRepoRoot::require(Path::new(repo_path))
+        .map_err(|e| e.into_message())?;
+    let _ = validate_repo(repo_path).map_err(|e| e.into_message())?;
+    Ok(trusted)
+}
+
 fn canonical_trusted_repo(repo_path: &str) -> Result<std::path::PathBuf, String> {
-    crate::repository_trust::require(Path::new(repo_path)).map_err(|e| e.into_message())?;
-    let validated = validate_repo(repo_path).map_err(|e| e.into_message())?;
-    Ok(std::fs::canonicalize(&validated).unwrap_or(validated))
+    admit_trusted_repo(repo_path).map(|trusted| trusted.path().to_path_buf())
 }
 
 /// Returns `true` when two checkout paths are identical or belong to the same
@@ -3914,6 +3919,7 @@ fn spawn_child_internal(
     state: &TerminalSessions,
     ui: &dyn OrchestrateUiSink,
     caller: &CallerIdentity,
+    trusted_repo: &crate::repository_trust::TrustedRepoRoot,
     repo_buf: &Path,
     canonical_repo: &str,
     params: SpawnParams,
@@ -4250,10 +4256,16 @@ fn spawn_child_internal(
     )?;
 
     let child_env = if launcher != "shell" {
+        let target_trusted = if target_wt_root == trusted_repo.path() {
+            trusted_repo.clone()
+        } else {
+            crate::repository_trust::TrustedRepoRoot::require(&target_wt_root)
+                .map_err(|e| e.into_message())?
+        };
         let collision_hook = crate::workbench::claude_hook::for_collision_guard(&launcher);
         let collision_env = crate::workbench::terminal_command::apply_provider_collision_gate(
             &launcher,
-            &target_wt_root,
+            &target_trusted,
             collision_hook.binary(),
         );
         crate::workbench::terminal_command::merge_env_overrides(None, collision_env)
@@ -5120,7 +5132,8 @@ pub(crate) fn execute_with_shell_reads(
             claimed_symbols,
             force,
         } => {
-            let repo_buf = canonical_trusted_repo(&repo_path)?;
+            let trusted_repo = admit_trusted_repo(&repo_path)?;
+            let repo_buf = trusted_repo.path().to_path_buf();
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
             let caller = authorize_caller(
                 &state.orchestration,
@@ -5171,7 +5184,7 @@ pub(crate) fn execute_with_shell_reads(
             };
             if let Err(refusal) =
                 crate::preflight_policy::LaunchCoordinator::for_repo(&canonical_repo)
-                    .enforce_launch_gate(gate_req)
+                    .enforce_launch_gate(&trusted_repo, gate_req)
             {
                 // A directory that is not a Git checkout has no worktrees,
                 // claims or branches for the gate to read: its evaluation
@@ -5184,6 +5197,7 @@ pub(crate) fn execute_with_shell_reads(
                 state,
                 ui,
                 &caller,
+                &trusted_repo,
                 &repo_buf,
                 &canonical_repo,
                 SpawnParams {
@@ -5241,7 +5255,8 @@ pub(crate) fn execute_with_shell_reads(
             title,
             max_lines,
         } => {
-            let repo_buf = canonical_trusted_repo(&repo_path)?;
+            let trusted_repo = admit_trusted_repo(&repo_path)?;
+            let repo_buf = trusted_repo.path().to_path_buf();
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
             let caller = authorize_caller(
                 &state.orchestration,
@@ -5283,6 +5298,7 @@ pub(crate) fn execute_with_shell_reads(
                     state,
                     ui,
                     &caller,
+                    &trusted_repo,
                     &repo_buf,
                     &canonical_repo,
                     SpawnParams {

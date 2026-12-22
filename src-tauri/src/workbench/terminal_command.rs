@@ -694,10 +694,11 @@ pub(crate) fn launch_collision_plan(
     Ok(Some(plan))
 }
 
-/// Environment variable carrying the materialized `<git-common-dir>/waylode-hooks`
-/// shim directory from collision-gate setup into `terminal::spawn_at_with_isolation`,
-/// which attaches it session-scoped via `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*`
-/// after `normalize_task_environment` and merged with any isolation `GIT_CONFIG_*` entries.
+/// Environment variable carrying the materialized runtime shim directory
+/// (`<runtime-dir>/waylode-hooks/<repo-hash>`) from collision-gate setup into
+/// `terminal::spawn_at_with_isolation`, which attaches it session-scoped via
+/// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` after
+/// `normalize_task_environment` and merged with any isolation `GIT_CONFIG_*` entries.
 pub(crate) const COLLISION_HOOKS_PATH_ENV: &str = "WAYLODE_COLLISION_HOOKS_PATH";
 
 /// Merges key-value overrides into an optional process environment map.
@@ -716,13 +717,16 @@ pub(crate) fn merge_env_overrides(
     Some(merged)
 }
 
-/// Applies non-CLI collision-guard wiring for `provider` in `repo_root`
-/// (materializing the untracked `<git-common-dir>/waylode-hooks` shim directory
+/// Applies non-CLI collision-guard wiring for `provider` in `trusted_repo`
+/// (materializing the runtime shim directory under `path_layout::runtime_dir()`
 /// when required by the provider's transport) and returns the environment
 /// overrides to attach to the launch.
+///
+/// Requires a [`crate::repository_trust::TrustedRepoRoot`] proof token so
+/// untrusted repositories cannot trigger hook shim materialization.
 pub(crate) fn apply_provider_collision_gate(
     provider: &str,
-    repo_root: &Path,
+    trusted_repo: &crate::repository_trust::TrustedRepoRoot,
     hook_binary: Option<&Path>,
 ) -> Vec<(String, String)> {
     let opts = LaunchOptions {
@@ -733,7 +737,7 @@ pub(crate) fn apply_provider_collision_gate(
         return Vec::new();
     };
     if plan.install_pre_push_gate {
-        match crate::hooks::pre_push::materialize_hooks_shim_dir(repo_root, hook_binary) {
+        match crate::hooks::pre_push::materialize_hooks_shim_dir(trusted_repo, hook_binary) {
             Ok(shim_dir) => {
                 plan.env_overrides.push((
                     COLLISION_HOOKS_PATH_ENV.to_owned(),
@@ -744,7 +748,7 @@ pub(crate) fn apply_provider_collision_gate(
                 log::warn!(
                     target: "workbench",
                     "could not materialize local pre-push collision shim for {provider} in {}: {err}",
-                    repo_root.display()
+                    trusted_repo.path().display()
                 );
             }
         }
@@ -4255,15 +4259,23 @@ mod hook_launch_tests {
             );
         }
 
-        // Applying the gate for Codex materializes the untracked shim directory
-        // under `<git-common-dir>/waylode-hooks` and returns `WAYLODE_COLLISION_HOOKS_PATH`.
+        // Applying the gate for Codex materializes the shim directory under
+        // `path_layout::runtime_dir()` (leaving `<git-common-dir>/waylode-hooks`
+        // uncreated) and returns `WAYLODE_COLLISION_HOOKS_PATH`.
         let repo = crate::test_support::git_repo();
-        let env = super::apply_provider_collision_gate("codex", repo.path(), Some(Path::new(HOOK)));
+        let trusted = crate::repository_trust::TrustedRepoRoot::require(repo.path()).unwrap();
+        let env = super::apply_provider_collision_gate("codex", &trusted, Some(Path::new(HOOK)));
         assert!(env.iter().any(|(k, _)| k == "WAYLODE_HOOK_PATH"));
         assert!(env
             .iter()
             .any(|(k, v)| k == "WAYLODE_COLLISION_GUARD_MODE" && v == "pre-push"));
         let expected_shim_dir = crate::hooks::pre_push::shim_hooks_dir(repo.path()).unwrap();
+        assert!(
+            !crate::hooks::pre_push::legacy_shim_hooks_dir(repo.path())
+                .unwrap()
+                .exists(),
+            "session collision gate must not create <git-common-dir>/waylode-hooks"
+        );
         assert!(
             env.iter().any(|(k, v)| k == super::COLLISION_HOOKS_PATH_ENV
                 && v == expected_shim_dir.to_string_lossy().as_ref()),
