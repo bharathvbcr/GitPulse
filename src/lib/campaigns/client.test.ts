@@ -10,6 +10,7 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   applyBestOfNRaceUpdate,
+  BEST_OF_N_PROVIDERS,
   BEST_OF_N_UPDATED_EVENT,
   cancelBestOfNRace,
   compareBestOfNRace,
@@ -20,6 +21,7 @@ import {
   formatPromotionOutcome,
   getBestOfNCandidateCompareDiff,
   getBestOfNCandidateCompareFiles,
+  getCandidatePromotionState,
   listBestOfNRaces,
   listCampaigns,
   MAX_RACE_CANDIDATES,
@@ -30,6 +32,7 @@ import {
   startBestOfNRace,
   syncMatrixWithRaceUpdate,
   verifyBestOfNCandidate,
+  type BestOfNCandidateSpec,
   type BestOfNPromoteResponse,
   type BestOfNRaceView,
   type ComparisonMatrix,
@@ -88,7 +91,7 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     await listBestOfNRaces("/repo");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_list", { repoPath: "/repo" });
 
-    const candidates = [{ label: "A", provider: "claude", model: "sonnet" }];
+    const candidates: BestOfNCandidateSpec[] = [{ label: "A", provider: "claude", model: "sonnet" }];
     invokeMock.mockResolvedValueOnce({ id: "race-1" });
     await startBestOfNRace("/repo", "Fix bug", "Fix it cleanly", candidates, true);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_start", {
@@ -147,6 +150,15 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       repoPath: "/repo",
       raceId: "race-1",
       candidateId: "cand-1",
+    });
+
+    invokeMock.mockResolvedValueOnce(promoteResponse);
+    await promoteBestOfNWinner("/repo", "race-1", "cand-1", false);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_promote", {
+      repoPath: "/repo",
+      raceId: "race-1",
+      candidateId: "cand-1",
+      requireCiPass: false,
     });
     expect(promoted.race.winner_id).toBe("cand-1");
     expect(promoted.report.merge.commits_merged).toBe(1);
@@ -215,22 +227,54 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     });
   });
 
-  it("normalizes blank candidate models to null and enforces Rust candidate limits", () => {
+  it("normalizes blank candidate models to null, validates providers, and enforces Rust candidate limits", () => {
     expect(MIN_RACE_CANDIDATES).toBe(2);
     expect(MAX_RACE_CANDIDATES).toBe(8);
     expect(BEST_OF_N_UPDATED_EVENT).toBe("best-of-n-updated");
+    expect(BEST_OF_N_PROVIDERS).toEqual(["claude", "codex"]);
 
     expect(
       normalizeCandidateSpecs([
-        { label: " Claude ", provider: " claude ", model: "  sonnet  " },
+        { label: " Claude ", provider: " CLAUDE ", model: "  sonnet  " },
         { label: " Codex ", provider: " codex ", model: "   " },
-        { label: "Grok", provider: "grok", model: null },
       ]),
     ).toEqual([
       { label: "Claude", provider: "claude", model: "sonnet" },
       { label: "Codex", provider: "codex", model: null },
-      { label: "Grok", provider: "grok", model: null },
     ]);
+
+    expect(() =>
+      normalizeCandidateSpecs([{ label: "Grok", provider: "grok", model: null }]),
+    ).toThrow(/Unsupported Best-of-N provider "grok"/);
+
+    expect(() =>
+      normalizeCandidateSpecs([{ label: "Empty", provider: "   ", model: null }]),
+    ).toThrow(/Unsupported Best-of-N provider "\(empty\)"/);
+  });
+
+  it("computes candidate promotion readiness and CI-override eligibility across all statuses", () => {
+    expect(getCandidatePromotionState({ status: "completed", ci_passed: true })).toEqual({
+      canPromote: true,
+      canOverrideCi: false,
+      reason: null,
+    });
+
+    const unverified = getCandidatePromotionState({ status: "completed", ci_passed: null });
+    expect(unverified.canPromote).toBe(false);
+    expect(unverified.canOverrideCi).toBe(true);
+    expect(unverified.reason).toContain("Verify CI");
+
+    const ciFailed = getCandidatePromotionState({ status: "completed", ci_passed: false });
+    expect(ciFailed.canPromote).toBe(false);
+    expect(ciFailed.canOverrideCi).toBe(true);
+    expect(ciFailed.reason).toContain("CI failed");
+
+    for (const status of ["provisioned", "running", "verifying", "failed", "promoted", "retired"] as const) {
+      const state = getCandidatePromotionState({ status, ci_passed: null });
+      expect(state.canPromote, `${status} cannot be promoted`).toBe(false);
+      expect(state.canOverrideCi, `${status} cannot override CI`).toBe(false);
+      expect(state.reason, `${status} must explain why`).toBeTruthy();
+    }
   });
 
   it("updates matching races in place and syncs cached matrix rows on push events", () => {
