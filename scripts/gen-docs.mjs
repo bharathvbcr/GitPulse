@@ -21,6 +21,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyReleaseTrainManifest } from "../packages/shared-contracts/index.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -73,47 +74,24 @@ export function loadStackManifest(manifestRoot = DEFAULT_ROOT) {
   const train = JSON.parse(readUtf8(trainPath));
   const schemaVersions = JSON.parse(readUtf8(schemaPath));
 
-  if (train.schema_version !== 1) {
-    throw new Error(`Unsupported release-train manifest schema_version: ${train.schema_version}`);
-  }
-  if (!Array.isArray(train.release_order) || train.release_order.join(",") !== VALID_REPOS.join(",")) {
-    throw new Error(
-      `release-train/v1.json release_order must be ${JSON.stringify(VALID_REPOS)}; got ${JSON.stringify(train.release_order)}`,
-    );
-  }
-
-  const expectedSchemas = {
-    devmap_store_current: schemaVersions?.devmap_store?.current_schema_version,
-    min_reader_schema_version: schemaVersions?.devmap_store?.min_reader_schema_version,
-    extraction_schema_version: String(schemaVersions?.devmap_formats?.extraction_schema_version ?? ""),
-    dc_store_schema: schemaVersions?.dc_store?.schema_version,
-    workbench_schema: schemaVersions?.dc_store?.workbench_schema,
-    host_contract_version: schemaVersions?.devmap_formats?.host_contract_version,
-    dc_verify_schema: schemaVersions?.dc_verify?.schema_version,
-  };
-
-  for (const [key, val] of Object.entries(expectedSchemas)) {
-    if (val === undefined || val === null || val === "") {
-      throw new Error(`protocols/schema-versions/v1.json is missing ${key}`);
-    }
-    if (train.schemas?.[key] !== val) {
-      throw new Error(
-        `protocols/release-train/v1.json schemas.${key} (${train.schemas?.[key]}) disagrees with protocols/schema-versions/v1.json (${val})`,
-      );
-    }
-  }
-
-  for (const name of VALID_REPOS) {
-    if (!train.repositories?.[name]) {
-      throw new Error(`protocols/release-train/v1.json missing repositories.${name}`);
-    }
+  const pkgDir = path.join(manifestRoot, "packages/shared-contracts");
+  const hasBundledTrain = fs.existsSync(path.join(pkgDir, "release-train/v1.json"));
+  const check = verifyReleaseTrainManifest({
+    pkgDir,
+    train,
+    schemaVersions,
+    ...(hasBundledTrain ? { repoReleaseTrainPath: trainPath } : {}),
+  });
+  if (!check.ok) {
+    throw new Error(check.errors.join("; "));
   }
 
   return {
     train,
     schemaVersions,
-    schemas: expectedSchemas,
+    schemas: check.expectedSchemas,
     repos: train.repositories,
+    resolvedSchemas: check.resolvedSchemas,
   };
 }
 

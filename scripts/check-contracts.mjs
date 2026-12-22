@@ -20,6 +20,7 @@ import {
   readSchemaVersions,
   readServeOpsSchema,
   verifyManifest,
+  verifyReleaseTrainManifest,
 } from "../packages/shared-contracts/index.mjs";
 import { gitpulseToolNames } from "./check-schema-parity.mjs";
 
@@ -137,29 +138,10 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
     }
   }
 
-  const releaseTrainPath = path.join(root, "protocols", "release-train", "v1.json");
-  if (!existsSync(releaseTrainPath)) {
-    errors.push("missing protocols/release-train/v1.json");
-  } else {
-    const releaseTrain = JSON.parse(readFileSync(releaseTrainPath, "utf8"));
-    const topHostContract = releaseTrain?.schemas?.host_contract_version;
-    if (topHostContract !== expectedHostContract) {
-      errors.push(
-        `protocols/release-train/v1.json: schemas.host_contract_version is ${JSON.stringify(topHostContract)}, shared contracts v1.json pins ${JSON.stringify(expectedHostContract)}`,
-      );
-    }
-    const repos = releaseTrain?.repositories;
-    if (repos && typeof repos === "object") {
-      for (const [repoName, cfg] of Object.entries(repos)) {
-        const reqHostContract = cfg?.required_schemas?.host_contract_version;
-        if (reqHostContract !== undefined && reqHostContract !== expectedHostContract) {
-          errors.push(
-            `protocols/release-train/v1.json: repositories.${repoName}.required_schemas.host_contract_version is ${JSON.stringify(reqHostContract)}, shared contracts v1.json pins ${JSON.stringify(expectedHostContract)}`,
-          );
-        }
-      }
-    }
-  }
+  const releaseTrainResult = verifyReleaseTrainManifest(pkgDir, {
+    repoReleaseTrainPath: path.join(root, "protocols", "release-train", "v1.json"),
+  });
+  errors.push(...releaseTrainResult.errors);
 
   // Verify compat.rs derives COMPAT_MANIFEST_DIGEST from build.rs rather than hardcoding a hex digest
   const compatPath = path.join(root, "src-tauri", "src", "tool_install", "compat.rs");

@@ -23,7 +23,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readManifest, verifyManifest } from "../packages/shared-contracts/index.mjs";
+import { readManifest, verifyManifest, verifyReleaseTrainManifest } from "../packages/shared-contracts/index.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -42,6 +42,7 @@ export function syncSharedContracts({
   expectedVersion = "",
   expectedManifestDigest = "",
   expectedSchemaVersionsDigest = "",
+  expectedReleaseTrainDigest = "",
 }) {
   if (!upstreamDir) {
     throw new Error("missing required --from <upstreamDir>");
@@ -50,6 +51,10 @@ export function syncSharedContracts({
   const check = verifyManifest(srcPkgDir);
   if (!check.ok) {
     throw new Error(`fail-closed: upstream @bharathvbcr/shared-contracts invalid: ${check.errors.join("; ")}`);
+  }
+  const rtCheck = verifyReleaseTrainManifest(srcPkgDir);
+  if (!rtCheck.ok) {
+    throw new Error(`fail-closed: upstream release-train/v1.json invalid: ${rtCheck.errors.join("; ")}`);
   }
   const manifest = readManifest(srcPkgDir);
   if (expectedVersion && manifest.version !== expectedVersion) {
@@ -74,14 +79,25 @@ export function syncSharedContracts({
       `fail-closed: expected schema_versions_digest=${expectedSchemaVersionsDigest}, upstream has ${v1Digest}`,
     );
   }
+  const rtDigest = manifest.files?.["release-train/v1.json"] ?? "";
+  if (!rtDigest) {
+    throw new Error("fail-closed: upstream manifest.json missing release-train/v1.json digest");
+  }
+  if (expectedReleaseTrainDigest && rtDigest !== expectedReleaseTrainDigest) {
+    throw new Error(
+      `fail-closed: expected release_train_digest=${expectedReleaseTrainDigest}, upstream has ${rtDigest}`,
+    );
+  }
 
   const copies = [
     ["packages/shared-contracts/manifest.json", "packages/shared-contracts/manifest.json"],
     ["packages/shared-contracts/package.json", "packages/shared-contracts/package.json"],
     ["packages/shared-contracts/schema-versions/v1.json", "packages/shared-contracts/schema-versions/v1.json"],
+    ["packages/shared-contracts/release-train/v1.json", "packages/shared-contracts/release-train/v1.json"],
     ["packages/shared-contracts/devmap-tools.json", "packages/shared-contracts/devmap-tools.json"],
     ["packages/shared-contracts/serve.ops.schema.json", "packages/shared-contracts/serve.ops.schema.json"],
     ["packages/shared-contracts/schema-versions/v1.json", "protocols/schema-versions/v1.json"],
+    ["packages/shared-contracts/release-train/v1.json", "protocols/release-train/v1.json"],
   ];
 
   const goldenRel = "protocols/schema-versions/compat-golden-vectors.json";
@@ -110,6 +126,7 @@ export function syncSharedContracts({
     version: manifest.version,
     digest: manifest.digest,
     schema_versions_digest: v1Digest,
+    release_train_digest: rtDigest,
     updated,
   };
 }
@@ -121,6 +138,7 @@ function main(argv) {
   let expectedVersion = "";
   let expectedManifestDigest = "";
   let expectedSchemaVersionsDigest = "";
+  let expectedReleaseTrainDigest = "";
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--root") root = path.resolve(argv[++i] ?? "");
@@ -128,6 +146,7 @@ function main(argv) {
     else if (arg === "--expected-version") expectedVersion = argv[++i] ?? "";
     else if (arg === "--expected-manifest-digest") expectedManifestDigest = argv[++i] ?? "";
     else if (arg === "--expected-schema-versions-digest") expectedSchemaVersionsDigest = argv[++i] ?? "";
+    else if (arg === "--expected-release-train-digest") expectedReleaseTrainDigest = argv[++i] ?? "";
     else throw new Error(`unknown argument: ${arg}`);
   }
   const result = syncSharedContracts({
@@ -136,6 +155,7 @@ function main(argv) {
     expectedVersion,
     expectedManifestDigest,
     expectedSchemaVersionsDigest,
+    expectedReleaseTrainDigest,
   });
   console.log(JSON.stringify(result, null, 2));
 }
