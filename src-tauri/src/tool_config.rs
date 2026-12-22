@@ -4672,6 +4672,32 @@ pub fn agent_defaults() -> AgentDefaults {
     defaults
 }
 
+/// `next` in place of `stored`, with what a newer build stored and this one
+/// cannot show: its keys inside an entry, and entries of launchers this build
+/// gives no model. The caller may never have seen them, so it cannot mean to
+/// remove them.
+fn replace_models(
+    stored: &std::collections::BTreeMap<String, ModelChoice>,
+    mut next: std::collections::BTreeMap<String, ModelChoice>,
+) -> std::collections::BTreeMap<String, ModelChoice> {
+    let known = crate::workbench::terminal_command::model_launchers();
+    for (launcher, old) in stored {
+        if !known.contains_key(launcher) {
+            next.entry(launcher.clone()).or_insert_with(|| old.clone());
+        } else if !old.extra.is_empty() {
+            let choice = next.entry(launcher.clone()).or_default();
+            for (key, value) in &old.extra {
+                choice
+                    .extra
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+    }
+    next.retain(|_, choice| !choice.is_empty());
+    next
+}
+
 pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
     next.validate()?;
     let sources = match &next.claude_setting_sources {
@@ -4694,16 +4720,8 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
             max_terminal_sessions: next.max_terminal_sessions,
             keep_terminals_running: next.keep_terminals_running,
             allow_agent_shell_reads: next.allow_agent_shell_reads,
-            models: next
-                .models
-                .into_iter()
-                .filter(|(_, choice)| !choice.is_empty())
-                .collect(),
-            commit_models: next
-                .commit_models
-                .into_iter()
-                .filter(|(_, choice)| !choice.is_empty())
-                .collect(),
+            models: replace_models(&cfg.agent_launch.models, next.models),
+            commit_models: replace_models(&cfg.agent_launch.commit_models, next.commit_models),
         };
         Ok(())
     })
@@ -7717,6 +7735,44 @@ mod model_setting_tests {
                     "{models} cost the saved devmap path"
                 );
             }
+        });
+    }
+
+    /// The settings page sends back only what it can show.
+    #[test]
+    fn a_save_that_leaves_out_a_newer_builds_settings_does_not_delete_them() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"agent_launch":{"models":{"claude":{"model":"opus","thinking":"on"},"newcli":{"model":"x"}},"commit_models":{"codex":{"thinking":"on"}}}}"#,
+            );
+            let choice = |model: &str| ModelChoice {
+                model: Some(model.into()),
+                ..Default::default()
+            };
+            let written = || -> serde_json::Value {
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+            };
+            set_agent_defaults(AgentDefaults {
+                models: [("claude".to_string(), choice("sonnet"))].into(),
+                ..Default::default()
+            })
+            .unwrap();
+            let launch = &written()["agent_launch"];
+            assert_eq!(
+                launch["models"]["claude"],
+                serde_json::json!({"model":"sonnet","thinking":"on"})
+            );
+            assert_eq!(launch["models"]["newcli"]["model"], "x");
+            assert_eq!(launch["commit_models"]["codex"]["thinking"], "on");
+
+            // What the page can show is still removed when it is left out.
+            invalidate_cache();
+            set_agent_defaults(AgentDefaults::default()).unwrap();
+            assert_eq!(
+                written()["agent_launch"]["models"]["claude"],
+                serde_json::json!({"thinking":"on"})
+            );
         });
     }
 
