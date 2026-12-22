@@ -22,15 +22,16 @@
 //!   under the same write rule, under [`MAX_CONFIG_BYTES`], parseable, with no
 //!   `include` or `includeIf` and nothing outside [`allowed`] (a remote URL must
 //!   be a shape Git speaks itself, and a branch's remote a plain name);
-//! * no `config.worktree` exists in the common directory or in any
-//!   `<common>/worktrees/<name>/`. Any such file at all is not inert, which is
-//!   simpler than reading it and fails closed;
+//! * no `config.worktree` with anything in it exists in the common directory or
+//!   in any `<common>/worktrees/<name>/`, and one that is there is a plain
+//!   private file. An empty one sets nothing: a contained session on Linux
+//!   leaves one (`isolation::git_guard`);
 //! * `<common>/hooks` is absent, or a real directory of regular files that all
 //!   end in `.sample`;
 //! * `<common>/objects/pack` is absent, or a real directory owned by this user
 //!   containing no symlinks and no `.promisor` pack markers (a partial clone
 //!   can initiate outbound network fetches on read-only Git commands);
-//! * `<common>/modules` does not exist;
+//! * `<common>/modules` is absent, or a real, private and empty directory;
 //! * the working tree has no `.gitmodules`, and its index holds no gitlink (an
 //!   embedded repository or submodule) and is in a shape this can read
 //!   ([`assess_repository`]). Git reads a nested repository's own configuration
@@ -175,7 +176,17 @@ pub(crate) fn assess_with(
     owned_and_private(&meta, "the Git directory")?;
 
     // `config.worktree` anywhere, then the registry of linked worktrees.
-    if exists(&common.join("config.worktree"))? {
+    let empty_settings = |dir: &Path| -> Result<bool, NotInert> {
+        let path = dir.join("config.worktree");
+        if !exists(&path)? {
+            return Ok(true);
+        }
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| NotInert(format!("cannot inspect {}: {e}", path.display())))?;
+        owned_and_private(&meta, "config.worktree")?;
+        Ok(meta.is_file() && meta.len() == 0)
+    };
+    if !empty_settings(common)? {
         return no("the repository has a config.worktree file");
     }
     let registry = common.join("worktrees");
@@ -198,7 +209,7 @@ pub(crate) fn assess_with(
                     return no("a worktree registry entry is not a plain directory");
                 }
                 owned_and_private(&entry_meta, "a worktree registry entry")?;
-                if exists(&entry.path().join("config.worktree"))? {
+                if !empty_settings(&entry.path())? {
                     return no("a linked worktree has a config.worktree file");
                 }
             }
@@ -207,8 +218,19 @@ pub(crate) fn assess_with(
         Err(error) => return no(format!("cannot list worktrees: {error}")),
     }
 
-    if exists(&common.join("modules"))? {
-        return no("the repository has submodules (a modules directory)");
+    let modules = common.join("modules");
+    if exists(&modules)? {
+        let meta = fs::symlink_metadata(&modules)
+            .map_err(|e| NotInert(format!("cannot inspect modules: {e}")))?;
+        owned_and_private(&meta, "the modules directory")?;
+        let empty = meta.is_dir()
+            && fs::read_dir(&modules)
+                .map_err(|e| NotInert(format!("cannot list modules: {e}")))?
+                .next()
+                .is_none();
+        if !empty {
+            return no("the repository has submodules (a modules directory)");
+        }
     }
 
     hooks(common, &owned_and_private)?;
@@ -1052,7 +1074,7 @@ mod tests {
     #[test]
     fn a_config_worktree_anywhere_is_not_inert() {
         let repo = repo();
-        std::fs::write(repo.common.join("config.worktree"), "").unwrap();
+        std::fs::write(repo.common.join("config.worktree"), "\n").unwrap();
         assert!(assess(&repo.common)
             .unwrap_err()
             .0
@@ -1069,10 +1091,36 @@ mod tests {
             .contains("linked worktree"));
     }
 
+    /// What a contained session leaves on Linux, exactly, and nothing that only looks like it.
+    #[test]
+    fn what_a_contained_session_leaves_does_not_make_a_repository_ask() {
+        let repo = repo();
+        let linked = repo.common.join("worktrees").join("w");
+        std::fs::create_dir_all(&linked).unwrap();
+        for dir in [&repo.common, &linked] {
+            std::fs::write(dir.join("config.worktree"), "").unwrap();
+        }
+        std::fs::write(repo.common.join("commondir"), ".\n").unwrap();
+        std::fs::create_dir(repo.common.join("modules")).unwrap();
+        assess(&repo.common).expect("nothing here names a program");
+        let empty = repo.common.join("empty");
+        std::fs::write(&empty, "").unwrap();
+        for dir in [&repo.common, &linked] {
+            let file = dir.join("config.worktree");
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&empty, &file).unwrap();
+            assert!(assess(&repo.common).is_err(), "a link to an empty file");
+            std::fs::remove_file(&file).unwrap();
+            std::fs::write(&file, "").unwrap();
+        }
+        std::fs::write(repo.common.join("modules/.x"), "").unwrap();
+        assert!(assess(&repo.common).is_err());
+    }
+
     #[test]
     fn a_modules_directory_is_not_inert() {
         let repo = repo();
-        std::fs::create_dir_all(repo.common.join("modules")).unwrap();
+        std::fs::create_dir_all(repo.common.join("modules/sub")).unwrap();
         assert!(assess(&repo.common).unwrap_err().0.contains("modules"));
     }
 
