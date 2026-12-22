@@ -505,6 +505,8 @@ Not yet bounded, or not yet told (known limits):
   as before. And you are at the bottom, although the history is still there, if the width
   changed and changed back, if you used **Clear**, or if the window became lower while the
   history was full.
+- The line the cursor is on is not wrapped anew, as in xterm.js. If it is a very long one
+  and you read far up in it, making the window narrower can move you towards the bottom.
 - A prompt of one line from the composer is not followed like a paste: if the engine
   dies in that moment, Return may reach the program without the text.
 - If you switch the engine yourself and the old one does not hand over its screen

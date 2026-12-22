@@ -501,7 +501,10 @@ fn a_line_is_found_again_after_a_resize() {
         let (cols, rows) = (9 + next(120), 1 + next(50));
         let line = -1 - next(t.history_rows()) as i32;
         let text = row(&t, (t.history_rows() as i32 + line) as usize).0;
-        let at = t.resize_from(cols, rows, line).expect("still there");
+        let at = t
+            .resize_from(cols, rows, line, None)
+            .expect("still there")
+            .0;
         let shown = row(&t, (t.history_rows() as i32 + at) as usize).0;
         let Some(first) = text
             .chars()
@@ -523,7 +526,7 @@ fn a_line_is_found_again_after_a_resize() {
     for _ in 0..24 {
         t.feed(format!("\r\n{}", "y".repeat(70)).as_bytes());
     }
-    assert_eq!(t.resize_from(10, 5, -20), None);
+    assert_eq!(t.resize_from(10, 5, -20, None), None);
     t.feed(b"\x1b[?1049h");
-    assert_eq!(t.resize_from(20, 5, 0), None);
+    assert_eq!(t.resize_from(20, 5, 0, None), None);
 }

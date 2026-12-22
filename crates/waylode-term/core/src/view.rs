@@ -129,6 +129,11 @@ impl View {
         self.scroll.position()
     }
 
+    /// The same, but the bottom while the view is on its way there.
+    pub fn place(&self) -> ScrollPosition {
+        self.scroll.place()
+    }
+
     pub fn is_at_bottom(&self) -> bool {
         self.position() == ScrollPosition::default()
     }
@@ -153,7 +158,7 @@ impl View {
                 let left = if before.alt {
                     self.left
                 } else {
-                    Some((self.scroll.place(), before))
+                    Some((self.place(), before))
                 };
                 self.left = left.filter(|_| now.alt);
                 self.scroll.jump_to_row(0, max);

@@ -122,6 +122,8 @@ pub struct Pane {
     options: Options,
     focused: bool,
     drag: Drag,
+    /// The absolute row at the top after a resize, and the cells of its line in front of what is read.
+    reading: Option<(i64, usize)>,
     link: Option<(i32, i32, i32, i32)>,
     notices: Vec<Notice>,
     had_selection: bool,
@@ -163,6 +165,7 @@ impl Pane {
             },
             focused: false,
             drag: Drag::None,
+            reading: None,
             link: None,
             notices: Vec::new(),
             had_selection: false,
@@ -250,15 +253,21 @@ impl Pane {
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.release();
         self.view.follow(&self.term);
-        let above = self.view.position().rows;
+        let above = self.view.place().rows;
+        let row = self.term.origin() - above as i64;
+        // Still the same row: nobody has scrolled since.
+        let read = self.reading.take().filter(|(at, _)| *at == row);
         if above == 0 {
             self.term.resize(cols, rows);
         } else {
             // Someone reads further up: the same text stays at the top, or the oldest there is.
-            match self.term.resize_from(cols, rows, -(above as i32)) {
-                Some(line @ ..0) => self
-                    .view
-                    .move_to_row(&self.term, line.unsigned_abs() as usize),
+            let read = read.map(|(_, cells)| cells);
+            match self.term.resize_from(cols, rows, -(above as i32), read) {
+                Some((line @ ..0, cells)) => {
+                    self.view
+                        .move_to_row(&self.term, line.unsigned_abs() as usize);
+                    self.reading = Some((self.term.origin() + i64::from(line), cells));
+                }
                 Some(_) => self.view.jump_to_row(&self.term, 0),
                 None => self.view.jump_to_row(&self.term, usize::MAX),
             }

@@ -611,3 +611,53 @@ fn a_window_that_grew_under_a_full_screen_program_shows_the_same_rows_after_it()
         assert_eq!(pane.term.history_rows() - rows_up(&pane), from as usize);
     }
 }
+
+#[test]
+fn a_long_line_read_in_its_middle_does_not_creep_while_the_window_is_dragged() {
+    let mut pane = Pane::new(59, ROWS, 5000);
+    // Forty rows, each character once.
+    let line: String = (0x4e00..0x4e00 + 40 * 29)
+        .filter_map(char::from_u32)
+        .collect();
+    pane.feed(format!("before\r\n{line}\r\n").as_bytes(), 0.0);
+    pane.feed("after\r\n".repeat(50).as_bytes(), 0.0);
+    let top = |pane: &Pane| {
+        let mut text = String::new();
+        let row = pane.term.history_rows() - rows_up(pane);
+        pane.term.row_text(row, false, &mut text, &mut Vec::new());
+        text
+    };
+    pane.scroll(ScrollTo::Line(21), 0.0);
+    let read = top(&pane);
+    let first = read.chars().next().unwrap();
+    assert!(line.contains(first) && !line.starts_with(first));
+    for cols in (20..59).rev().chain(20..90).chain((59..89).rev()) {
+        pane.resize(cols, ROWS);
+        assert!(top(&pane).contains(first), "{cols} columns");
+        // Output does not move it either.
+        pane.feed(b"more\r\n", 0.0);
+        pane.state();
+    }
+    assert_eq!(top(&pane), read);
+    // Scrolled on: from there.
+    pane.scroll(ScrollTo::By(1), 0.0);
+    let next = top(&pane);
+    pane.resize(30, ROWS);
+    pane.resize(59, ROWS);
+    assert_eq!(top(&pane), next);
+}
+
+#[test]
+fn a_resize_on_the_way_to_the_bottom_does_not_stop_it() {
+    let mut pane = filled(100);
+    pane.scroll(ScrollTo::Line(50), 0.0);
+    pane.view.glide_to_bottom(&pane.term, 0.0);
+    pane.draw(16.0);
+    assert!(!pane.view.is_at_bottom());
+    pane.resize(15, ROWS);
+    for frame in 2..60 {
+        pane.feed(b"more\r\n", 0.0);
+        pane.draw(f64::from(frame) * 16.0);
+    }
+    assert!(pane.view.is_at_bottom());
+}
