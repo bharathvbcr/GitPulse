@@ -1273,7 +1273,6 @@ fn answer_command_line() -> Option<Vec<String>> {
 }
 
 fn main() {
-    waylode_lib::cred_broker::declare_broker_reader();
     // Agent and scheduled work: shed before the app the user is looking at is
     // deferred, on every thread this process starts. First, so no thread has
     // already been given the app's default.
@@ -1286,6 +1285,8 @@ fn main() {
     // And from the per-user spawn budget every GitPulse process shares, before
     // any spawn builds the gate.
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
+    // A flag as well, asked when a credential is first read.
+    waylode_lib::cred_broker::declare_broker_reader();
     // Both switches above only set a flag. Everything below logs, spawns or
     // arms a handler, and none of it applies to printing a usage line.
     let command = answer_command_line();
