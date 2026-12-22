@@ -1208,6 +1208,14 @@ impl StreamRedactor {
                 let last = if ended { last + 1 } else { shown.len() };
                 found.push(mask(from + first..from + last));
             }
+            // A key in it is hidden with it, but may go on after it.
+            self.key_line(shown);
+            if self.key.is_none()
+                && shown.contains("-----")
+                && opens_key(&shown.to_ascii_lowercase())
+            {
+                self.key = Some(KeyLines::default());
+            }
             if end.is_none() {
                 if ended {
                     nested.next_line();

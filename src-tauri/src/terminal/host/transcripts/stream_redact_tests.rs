@@ -607,6 +607,35 @@ fn a_block_of_values_is_hidden_whatever_follows_its_bracket() {
     }
 }
 
+/// A block is hidden for 16 KiB at most, and a key that starts in it may be longer.
+#[test]
+fn a_private_key_is_hidden_past_the_end_of_the_block_it_starts_in() {
+    // Three times the same lines, each time turned by a few characters.
+    let body: Vec<String> = [0, 11, 23]
+        .iter()
+        .flat_map(|by| {
+            random_key()
+                .into_iter()
+                .map(|line| format!("{}{}", &line[*by..], &line[..*by]))
+        })
+        .collect();
+    let key = format!(
+        "-----BEGIN PRIVATE KEY-----\r\n{}\r\n-----END PRIVATE KEY-----",
+        body.join("\r\n")
+    );
+    let note = format!("  note: \"{}\",\r\n", "n".repeat(60));
+    for opening in ["credentials: {", "credentials: {  // prod"] {
+        for before in [0, 190, 205, 215, 230, 240] {
+            let notes = note.repeat(before);
+            let text = format!("{opening}\r\n{notes}  pem: `{key}`\r\n}}\r\nshown\r\n");
+            let out = whole(&text);
+            let left = body.iter().filter(|line| out.contains(*line)).count();
+            assert_eq!(left, 0, "{opening}, {before} lines before: lines are left");
+            assert!(out.ends_with("shown\r\n"), "{}", &out[out.len() - 80..]);
+        }
+    }
+}
+
 #[test]
 fn names_that_aws_prints_are_known_in_every_casing() {
     let aws = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
