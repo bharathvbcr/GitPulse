@@ -3,6 +3,7 @@
 
 <script lang="ts">
   import { interfaceStore } from "../stores/interfaceStore";
+  import { surfaceForCoachMark } from "../tools/onboardingCoordinator";
   import { Sparkles, X } from "@lucide/svelte";
   import { fade, scale } from "svelte/transition";
   import { backdropFadeOut, cardScale } from "../ui/transitions";
@@ -33,14 +34,17 @@
   const shownShortcut = $derived(shortcut ? shortcutTextLabel(shortcut, $hostPlatform.os) : shortcut);
   const shownDescription = $derived(shortcutTextLabel(description, $hostPlatform.os));
 
-  let isSeen = $derived(Boolean($interfaceStore.seenCoachMarks?.[id]));
+  // Justified: a coach mark's `id` is fixed for its lifetime, and `$activeSurface`
+  // needs a plain store binding to subscribe to the single onboarding coordinator.
+  // svelte-ignore state_referenced_locally
+  const activeSurface = surfaceForCoachMark(id);
 
   function dismiss() {
     interfaceStore.dismissCoachMark(id);
   }
 </script>
 
-{#if !isSeen}
+{#if $activeSurface === "coach-mark"}
   <div
     class="gp-pop gp-card fixed rounded-2xl p-3 border border-accent/35 bg-surface shadow-float max-w-xs select-none {extraClass}"
     style="z-index: {LAYERS.TOUR}"
