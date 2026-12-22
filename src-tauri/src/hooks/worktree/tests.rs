@@ -356,6 +356,43 @@ fn a_git_failure_is_told_apart_from_a_gitpulse_failure() {
     );
 }
 
+/// Another tool makes a worktree at the path after the check and before the
+/// add. Git's add then fails, and what stands there is a ready worktree, but
+/// not one this hook made.
+#[test]
+fn a_failed_add_never_removes_a_worktree_somebody_else_made_there() {
+    let fixture = fixture();
+    let target = fixture.root.join(".gitpulse/worktrees/raced");
+    let gate = Recorder::answering(PolicyStatus::Allowed);
+    let finished = create(
+        &input_for_create(&fixture.root, "raced"),
+        &|r, a| {
+            if a.contains(&"add") {
+                git_in(
+                    &fixture.root,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        "theirs",
+                        target.to_str().unwrap(),
+                    ],
+                );
+                fs::write(target.join("work.txt"), "theirs").unwrap();
+            }
+            gate.judge(r, a)
+        },
+        &progress(),
+    );
+    assert_eq!(finished.exit_code, EXIT_FAILED, "{finished:?}");
+    assert!(target.join("work.txt").is_file(), "{finished:?}");
+    assert!(
+        finished.notes.iter().any(|n| n.starts_with("git failed")),
+        "{finished:?}"
+    );
+}
+
 #[test]
 fn names_that_could_escape_or_break_the_branch_are_refused() {
     let fixture = fixture();

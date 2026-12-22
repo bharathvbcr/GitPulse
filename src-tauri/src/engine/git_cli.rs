@@ -1389,7 +1389,7 @@ pub(crate) fn read_batch_answers<T>(
     }
 }
 
-fn git_captured_inner(
+pub(crate) fn git_captured_inner(
     repo: &Path,
     args: &[&str],
     stdin_bytes: Option<&[u8]>,

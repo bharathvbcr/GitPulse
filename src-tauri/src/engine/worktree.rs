@@ -19,6 +19,7 @@ use crate::engine::git_writer::validate_oid_or_revision;
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::git_writer::{GitWriter, MergeMode, SquashFailure};
 use crate::engine::process::plain_path_text;
+use crate::engine::worktree_undo::{refuse_if_worked_in, undo_new_worktree, MadeWorktree};
 use crate::ipc_error::CommandError;
 use crate::lru_map::LruMap;
 use serde::{Deserialize, Serialize};
@@ -4324,6 +4325,70 @@ pub fn add_worktree(
     start_point: Option<&str>,
     detach: bool,
 ) -> Result<String, CommandError> {
+    add_worktree_noting(
+        repo_path,
+        target_path,
+        new_branch,
+        start_point,
+        detach,
+        TargetDir::Any,
+        &mut None,
+    )
+}
+
+/// Whose directory a new worktree goes into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetDir {
+    /// Whatever git accepts, and nothing is recorded: the caller never undoes
+    /// the add.
+    Any,
+    /// This call makes it, in one step that fails if anything is at the path.
+    /// `git worktree add` accepts an empty directory somebody else made, and an
+    /// undo would then delete it.
+    New,
+    /// As [`Self::New`], or an empty directory a person chose, which an undo
+    /// gives back empty.
+    NewOrEmpty,
+}
+
+/// Makes the directory a worktree goes into. `true` when it was already there
+/// ([`TargetDir::NewOrEmpty`]; git refuses one that is not empty).
+fn claim_target_dir(target: &Path, dir: TargetDir) -> Result<bool, CommandError> {
+    let made = target
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::create_dir(target));
+    match made {
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if dir == TargetDir::NewOrEmpty {
+                Ok(true)
+            } else {
+                Err(CommandError::plain(format!(
+                    "Worktree path already exists: {}",
+                    target.display()
+                )))
+            }
+        }
+        Err(error) => Err(CommandError::plain(format!(
+            "Cannot create the worktree directory {}: {error}",
+            target.display()
+        ))),
+    }
+}
+
+/// [`add_worktree`] for a caller that may have to undo it. `made` is set the
+/// moment git has made the worktree, so it is there even when a later step
+/// returns an error, and stays `None` when git made none.
+fn add_worktree_noting(
+    repo_path: &str,
+    target_path: &str,
+    new_branch: Option<&str>,
+    start_point: Option<&str>,
+    detach: bool,
+    dir: TargetDir,
+    made: &mut Option<MadeWorktree>,
+) -> Result<String, CommandError> {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
     let _guard = _repo_lock
@@ -4343,30 +4408,63 @@ pub fn add_worktree(
     let target_path = plain_path_text(target_path);
     let target_path = target_path.as_str();
 
-    #[cfg(target_os = "macos")]
-    if let Some(created_path) =
-        try_add_worktree_cow_macos(&repo, target_path, new_branch, start_point, detach)?
-    {
-        propagate_claude_account_marker(&repo, Path::new(&created_path));
-        return Ok(created_path);
-    }
+    let target = Path::new(target_path);
+    let found_dir = match dir {
+        TargetDir::Any => None,
+        dir => Some(claim_target_dir(target, dir)?),
+    };
+    let mut git_made_it = || {
+        if let Some(found_dir) = found_dir {
+            *made = Some(MadeWorktree::new(target_path, found_dir));
+        }
+    };
+    let added = (|| {
+        #[cfg(target_os = "macos")]
+        if try_add_worktree_cow_macos(
+            &repo,
+            target_path,
+            new_branch,
+            start_point,
+            detach,
+            found_dir == Some(false),
+            &mut git_made_it,
+        )?
+        .is_some()
+        {
+            return Ok(());
+        }
 
-    let mut args: Vec<&str> = vec!["worktree", "add"];
-    if worktree_relative_paths_supported() {
-        args.push("--relative-paths");
+        let mut args: Vec<&str> = vec!["worktree", "add"];
+        if worktree_relative_paths_supported() {
+            args.push("--relative-paths");
+        }
+        if let Some(branch) = new_branch {
+            args.push("-b");
+            args.push(branch);
+        } else if detach {
+            args.push("--detach");
+        }
+        args.push(target_path);
+        if let Some(start) = start_point {
+            args.push(start);
+        }
+        git_text(&repo, &args)?;
+        git_made_it();
+        Ok(())
+    })();
+    if let Err(error) = added {
+        // Git clears its own failed add. This takes the directory made above
+        // if that is still there, and `remove_dir` takes only an empty one.
+        if made.is_none() && found_dir == Some(false) {
+            let _ = std::fs::remove_dir(target);
+        }
+        return Err(error);
     }
-    if let Some(branch) = new_branch {
-        args.push("-b");
-        args.push(branch);
-    } else if detach {
-        args.push("--detach");
+    if propagate_claude_account_marker(&repo, target) {
+        if let Some(made) = made {
+            made.place(CLAUDE_ACCOUNT_FILE, crate::engine::worktree_undo::now_ns());
+        }
     }
-    args.push(target_path);
-    if let Some(start) = start_point {
-        args.push(start);
-    }
-    git_text(&repo, &args)?;
-    propagate_claude_account_marker(&repo, Path::new(target_path));
     Ok(target_path.to_string())
 }
 
@@ -4405,7 +4503,7 @@ fn read_validated_claude_account(path: &Path) -> Option<Vec<u8>> {
 /// created linked worktree after confirming `$GIT_COMMON_DIR/info/exclude`
 /// hides `/.claude-account`, so `git status --porcelain` stays clean in both
 /// main and linked checkouts without ever touching tracked `.gitignore`.
-fn propagate_claude_account_marker(source_repo: &Path, new_worktree: &Path) {
+fn propagate_claude_account_marker(source_repo: &Path, new_worktree: &Path) -> bool {
     use std::io::Write;
 
     let common_anchor_file = crate::engine::git_cli::resolve_git_common_dir(source_repo)
@@ -4428,14 +4526,14 @@ fn propagate_claude_account_marker(source_repo: &Path, new_worktree: &Path) {
         })
     };
     let Some(bytes) = raw else {
-        return;
+        return false;
     };
 
     let dst = new_worktree.join(CLAUDE_ACCOUNT_FILE);
     match std::fs::symlink_metadata(&dst) {
-        Ok(_) => return,
+        Ok(_) => return false,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return,
+        Err(_) => return false,
     }
 
     let exclude = crate::devmap::init::ensure_file_excluded(
@@ -4444,7 +4542,7 @@ fn propagate_claude_account_marker(source_repo: &Path, new_worktree: &Path) {
         CLAUDE_ACCOUNT_EXCLUDE_MARKER,
     );
     if !exclude.is_clean() {
-        return;
+        return false;
     }
 
     let mut opts = std::fs::OpenOptions::new();
@@ -4457,7 +4555,9 @@ fn propagate_claude_account_marker(source_repo: &Path, new_worktree: &Path) {
     if let Ok(mut file) = opts.open(&dst) {
         let _ = file.write_all(&bytes);
         let _ = file.flush();
+        return true;
     }
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -4835,6 +4935,8 @@ fn try_add_worktree_cow_macos(
     new_branch: Option<&str>,
     start_point: Option<&str>,
     detach: bool,
+    target_is_ours: bool,
+    git_made_it: &mut dyn FnMut(),
 ) -> Result<Option<String>, CommandError> {
     use std::os::unix::fs::MetadataExt;
 
@@ -4849,7 +4951,7 @@ fn try_add_worktree_cow_macos(
         return Ok(None);
     }
     let target = Path::new(target_path);
-    if target.symlink_metadata().is_ok() {
+    if !target_is_ours && target.symlink_metadata().is_ok() {
         return Ok(None);
     }
     let Some(mut ancestor) = target.parent() else {
@@ -4943,6 +5045,7 @@ fn try_add_worktree_cow_macos(
         no_checkout_args.push(start);
     }
     git_text(repo, &no_checkout_args)?;
+    git_made_it();
 
     let materialize = (|| -> Result<(), CommandError> {
         git_text(target, &["read-tree", "HEAD"])?;
@@ -5328,7 +5431,76 @@ pub fn add_worktree_with_devmap(
     run_hooks: bool,
     devmap: DevmapMode,
 ) -> Result<WorktreeCreated, CommandError> {
-    let path = add_worktree(repo_path, target_path, new_branch, start_point, detach)?;
+    make_worktree(
+        repo_path,
+        target_path,
+        new_branch,
+        start_point,
+        detach,
+        caches,
+        run_hooks,
+        devmap,
+        TargetDir::Any,
+        &mut None,
+    )
+}
+
+/// [`add_worktree_with_devmap`] for a caller that may have to undo it with
+/// [`undo_new_worktree`]. `made` is `Some` exactly when git made the worktree,
+/// whatever this returns, and lists what was put in it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_worktree(
+    repo_path: &str,
+    target_path: &str,
+    new_branch: Option<&str>,
+    start_point: Option<&str>,
+    detach: bool,
+    caches: Option<&crate::engine::cow_clone::CacheSelection>,
+    run_hooks: bool,
+    devmap: DevmapMode,
+    dir: TargetDir,
+    made: &mut Option<MadeWorktree>,
+) -> Result<WorktreeCreated, CommandError> {
+    let result = make_worktree_steps(
+        repo_path,
+        target_path,
+        new_branch,
+        start_point,
+        detach,
+        caches,
+        run_hooks,
+        devmap,
+        dir,
+        made,
+    );
+    if let Some(made) = made {
+        made.note_tip();
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_worktree_steps(
+    repo_path: &str,
+    target_path: &str,
+    new_branch: Option<&str>,
+    start_point: Option<&str>,
+    detach: bool,
+    caches: Option<&crate::engine::cow_clone::CacheSelection>,
+    run_hooks: bool,
+    devmap: DevmapMode,
+    dir: TargetDir,
+    made: &mut Option<MadeWorktree>,
+) -> Result<WorktreeCreated, CommandError> {
+    let path = add_worktree_noting(
+        repo_path,
+        target_path,
+        new_branch,
+        start_point,
+        detach,
+        dir,
+        made,
+    )?;
     let mut created = WorktreeCreated {
         path,
         cache_error: None,
@@ -5395,6 +5567,7 @@ pub fn add_worktree_with_devmap(
             crate::codeintel::provision_worktree_devmap(&anchor, target),
         ),
     };
+    let mut placed = Vec::new();
     if let Some(selection) = caches {
         let repo = validate_repo(repo_path)?;
         let (cache_outcome, devmap_outcome) = std::thread::scope(|scope| {
@@ -5421,6 +5594,7 @@ pub fn add_worktree_with_devmap(
                 created.low_disk = report.low_disk;
                 created.disk_unknown = report.disk_unknown;
                 created.clone_budget = report.clone_budget;
+                placed = report.placed;
             }
             Err(error) => created.cache_error = Some(error.into_message()),
         }
@@ -5436,6 +5610,15 @@ pub fn add_worktree_with_devmap(
         );
         created.cache_error = report.error();
         created.low_disk = report.low_disk;
+        placed = report.placed;
+    }
+    if let Some(made) = made {
+        for (path, until) in placed {
+            made.place(path, until);
+        }
+        if devmap != DevmapMode::None {
+            made.place_devmap();
+        }
     }
     if run_hooks {
         let repo = validate_repo(repo_path)?;
@@ -5640,42 +5823,32 @@ fn resolve_fork_base_record(
     Ok(None)
 }
 
+/// Undoes a fork that failed after git made it, and says what is still there.
+/// The branch goes only with the worktree, and only while nobody has committed
+/// on it.
 fn teardown_failed_fork(
     repo_path: &str,
-    created_path: &str,
+    made: &MadeWorktree,
     new_branch: Option<&str>,
     gate: GitWriteGate<'_>,
 ) -> Option<String> {
-    let mut problems = Vec::new();
-    let plain_target = plain_path_text(created_path);
-    let remove_args = ["worktree", "remove", "--force", plain_target.as_str()];
-    let worktree_removed = match gate(&remove_args)
-        .and_then(|()| remove_worktree(repo_path, created_path, true).map(drop))
-    {
-        Ok(()) => true,
-        Err(e) => {
-            problems.push(format!(
-                "worktree {plain_target} was not removed: {}",
-                e.message()
-            ));
-            false
-        }
-    };
-    if worktree_removed {
-        if let Some(branch) = new_branch {
-            let delete_args = ["branch", "-D", branch];
-            if let Err(e) = gate(&delete_args)
+    let mut judge = |argv: &[&str]| gate(&argv[1..]).map_err(CommandError::into_message);
+    if let Err(why) = undo_new_worktree(repo_path, made, &mut judge) {
+        return Some(format!(
+            "worktree {} was kept: {}",
+            made.path,
+            why.message()
+        ));
+    }
+    let branch = new_branch?;
+    made.branch_unmoved(Path::new(repo_path), branch)
+        .and_then(|()| {
+            gate(&["branch", "-D", branch])
                 .and_then(|()| GitWriter::delete_branch(repo_path, branch, true).map(drop))
-            {
-                problems.push(format!("branch {branch} was not deleted: {}", e.message()));
-            }
-        }
-    }
-    if problems.is_empty() {
-        None
-    } else {
-        Some(problems.join("; "))
-    }
+                .map_err(CommandError::into_message)
+        })
+        .err()
+        .map(|why| format!("the worktree was removed, but branch {branch} was kept: {why}"))
 }
 
 /// Forks an existing checkout/lane (`source_worktree_path`) into a new linked
@@ -5687,6 +5860,8 @@ fn teardown_failed_fork(
 /// Stated rollback rule: if carrying uncommitted changes conflicts or setup
 /// fails after creation, the fork worktree is reset clean (`stash::apply_oid_with_gate`)
 /// and removed along with its newly created branch, reporting the conflict reason.
+/// It is kept, and the error says so, when it holds files this call did not
+/// put there, or edits already carried into it ([`undo_new_worktree`]).
 #[allow(clippy::too_many_arguments)]
 pub fn fork_worktree_extended(
     repo_path: &str,
@@ -5729,54 +5904,52 @@ pub fn fork_worktree_extended(
     let add_args: Vec<&str> = add_argv.iter().skip(1).map(String::as_str).collect();
     gate(&add_args)?;
 
-    let mut created = add_worktree_configured(
+    let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
+    let mut made = None;
+    let result = make_worktree(
         repo_path,
         target_path,
         new_branch,
         Some(&source_head_oid),
         detach,
-        cow_caches,
+        cow_caches.then_some(&selection),
         run_hooks,
         devmap,
-        None,
-        gate,
-    )?;
-
-    let fail_with_teardown =
-        |reason: CommandError, created_path: &str, gate: GitWriteGate<'_>| -> CommandError {
-            match teardown_failed_fork(repo_path, created_path, new_branch, gate) {
-                None => reason,
-                Some(rb) => CommandError::plain(format!(
-                    "{} (fork cleanup also failed: {rb})",
-                    reason.message()
-                )),
-            }
-        };
+        TargetDir::NewOrEmpty,
+        &mut made,
+    );
+    let Some(made) = made else {
+        // Git made nothing, so there is nothing to undo.
+        return result;
+    };
+    let fail_with_teardown = |reason: CommandError, gate: GitWriteGate<'_>| -> CommandError {
+        match teardown_failed_fork(repo_path, &made, new_branch, gate) {
+            None => reason.wrap(|reason| format!("{reason} The fork worktree was removed.")),
+            Some(kept) => reason.wrap(|reason| format!("{reason} ({kept})")),
+        }
+    };
+    let mut created = match result {
+        Ok(created) => created,
+        Err(error) => return Err(fail_with_teardown(error, gate)),
+    };
 
     if let Some(hook_err) = created.hook_error.take() {
         return Err(fail_with_teardown(
-            CommandError::plain(format!(
-                "Fork post_create hook failed, so the fork worktree was removed: {hook_err}"
-            )),
-            &created.path,
+            CommandError::plain(format!("Fork post_create hook failed: {hook_err}")),
             gate,
         ));
     }
 
     if let Some((ref base_branch, ref base_oid)) = base_record {
         if let Err(err) = write_base_record(Path::new(&created.path), base_branch, base_oid) {
-            return Err(fail_with_teardown(err, &created.path, gate));
+            return Err(fail_with_teardown(err, gate));
         }
     }
 
     if let Some(ref oid) = stash_oid {
         if let Err(err) = crate::engine::stash::apply_oid_with_gate(&created.path, oid, gate) {
             return Err(fail_with_teardown(
-                CommandError::plain(format!(
-                    "{} Fork worktree was reset cleanly and removed.",
-                    err
-                )),
-                &created.path,
+                CommandError::plain(err.to_string()),
                 gate,
             ));
         }
@@ -5784,11 +5957,7 @@ pub fn fork_worktree_extended(
 
     if !untracked.is_empty() {
         if let Err(err) = restore_untracked_files(Path::new(&created.path), &untracked) {
-            return Err(fail_with_teardown(
-                CommandError::plain(format!("{} Fork worktree was removed.", err.message())),
-                &created.path,
-                gate,
-            ));
+            return Err(fail_with_teardown(err, gate));
         }
     }
 
@@ -7418,7 +7587,10 @@ pub(crate) fn still_listed(repo: &Path, worktree_text: &str) -> Result<bool, Com
 /// repository, including a lane on a volume that is unmounted right now. The
 /// record is found by its `gitdir` file pointing at this worktree, and a
 /// locked one is left, since a lock is somebody's statement that it stays.
-fn remove_own_worktree_record(repo: &Path, worktree_text: &str) -> Result<(), CommandError> {
+pub(crate) fn remove_own_worktree_record(
+    repo: &Path,
+    worktree_text: &str,
+) -> Result<(), CommandError> {
     let Some(record) = find_own_worktree_record(repo, worktree_text)? else {
         return Ok(());
     };
@@ -10058,7 +10230,13 @@ fn add_sparse_worktree_zero_copy_optional_branch(
                 // what is still there when an undo is refused or fails.
                 let mut left_behind = Vec::new();
                 let remove: Vec<&str> = vec!["worktree", "remove", "--force", &target_plain];
-                if let Err(e) = gate(&remove).and_then(|()| git_text(&repo, &remove).map(drop)) {
+                // Forced, because git counts every file the checkout had not
+                // reached yet as a deletion and would refuse; so what somebody
+                // has put there meanwhile is looked for here.
+                if let Err(e) = gate(&remove)
+                    .and_then(|()| refuse_if_worked_in(target))
+                    .and_then(|()| git_text(&repo, &remove).map(drop))
+                {
                     left_behind.push(format!(
                         "worktree {target_plain} was not removed: {}",
                         e.message()
@@ -20924,6 +21102,101 @@ mod scan_once_adversarial_tests {
             src_porcelain
         );
         assert_eq!(git_text(repo, &["stash", "list"]).unwrap(), stash_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_fork_keeps_a_file_it_did_not_put_there() {
+        let (dir, src_wt) = super::tests::teardown_fixture(Some(
+            r#"{"worktree":{"post_create":["echo work > notes.txt; exit 7"]}}"#,
+        ));
+        let holder = tempfile::tempdir().unwrap();
+        let target = holder.path().join("fork");
+        let err = fork_worktree_extended(
+            dir.path().to_str().unwrap(),
+            src_wt.path().to_str().unwrap(),
+            target.to_str().unwrap(),
+            Some("feature-x-fork"),
+            false,
+            true,
+            DevmapMode::None,
+            &mut |_| Ok(()),
+        )
+        .expect_err("the hook failed");
+        assert!(target.join("notes.txt").is_file(), "{}", err.message());
+        assert!(err.message().contains("was kept"), "{}", err.message());
+        assert!(super::tests::branch_exists(dir.path(), "feature-x-fork"));
+    }
+
+    /// Somebody commits in the fork while it is being set up. The branch is
+    /// the only thing holding that commit.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_fork_keeps_a_branch_somebody_has_committed_to() {
+        let (dir, src_wt) = super::tests::teardown_fixture(None);
+        std::fs::write(src_wt.path().join("README.md"), "carried\n").unwrap();
+        let holder = tempfile::tempdir().unwrap();
+        let target = holder.path().join("fork");
+        let mut committed = false;
+        let err = fork_worktree_extended(
+            dir.path().to_str().unwrap(),
+            src_wt.path().to_str().unwrap(),
+            target.to_str().unwrap(),
+            Some("feature-x-fork"),
+            false,
+            false,
+            DevmapMode::None,
+            &mut |args| {
+                if target.exists() && args.contains(&"apply") {
+                    std::fs::write(target.join("theirs.txt"), "work\n").unwrap();
+                    crate::test_support::git_in(&target, &["add", "theirs.txt"]);
+                    crate::test_support::git_in(&target, &["commit", "-q", "-m", "theirs"]);
+                    committed = true;
+                    return Err(CommandError::plain("apply refused"));
+                }
+                Ok(())
+            },
+        )
+        .expect_err("the apply was refused");
+        assert!(committed, "{}", err.message());
+        assert!(
+            super::tests::branch_exists(dir.path(), "feature-x-fork"),
+            "the commit was deleted with its branch: {}",
+            err.message()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_sparse_add_keeps_a_file_it_did_not_put_there() {
+        let (dir, _src) = super::tests::teardown_fixture(None);
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/a.md"), "a\n").unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "docs"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "docs"]);
+        let holder = tempfile::tempdir().unwrap();
+        let target = holder.path().join("sparse");
+        let err = add_worktree_configured(
+            dir.path().to_str().unwrap(),
+            target.to_str().unwrap(),
+            Some("sparse-lane"),
+            None,
+            false,
+            false,
+            false,
+            DevmapMode::None,
+            Some(&["docs".to_string()]),
+            &mut |args| {
+                if args.first() == Some(&"checkout") {
+                    std::fs::write(target.join("notes.txt"), "work\n").unwrap();
+                    return Err(CommandError::plain("checkout refused"));
+                }
+                Ok(())
+            },
+        )
+        .expect_err("the checkout was refused");
+        assert!(target.join("notes.txt").is_file(), "{}", err.message());
+        assert!(err.message().contains("notes.txt"), "{}", err.message());
     }
 
     #[cfg(unix)]

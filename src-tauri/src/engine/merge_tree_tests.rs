@@ -474,6 +474,51 @@ fn a_hook_that_refuses_the_panels_squash_keeps_the_lane() {
     assert_eq!(git(repo, &["diff", "--cached", "--name-only"]), "README.md");
 }
 
+/// Making the pooled checkout clears its own stale record. The record of a
+/// worktree whose directory is away (an unmounted disk) is not its to clear.
+#[test]
+fn making_the_pooled_checkout_keeps_the_record_of_a_worktree_that_is_away() {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    let repo = dir.path();
+    let holder = tempfile::tempdir().unwrap();
+    let other = holder.path().join("other");
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            other.to_str().unwrap(),
+        ],
+    );
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let verify = |repo: &Path| {
+        let mut pooled = None;
+        crate::engine::merge_tree::verify_in_scratch(
+            repo,
+            &head,
+            &mut |scratch, _| {
+                pooled = Some(scratch.to_path_buf());
+                Ok(())
+            },
+            &mut allow_all,
+        )
+        .unwrap();
+        pooled.unwrap()
+    };
+    std::fs::rename(&other, holder.path().join("away")).unwrap();
+    let pooled = verify(repo);
+    let listed = || git(repo, &["worktree", "list", "--porcelain"]);
+    assert!(listed().contains("refs/heads/other"), "{}", listed());
+    // Its own directory gone, its own record stale: made again, in the pool.
+    std::fs::remove_dir_all(&pooled).unwrap();
+    assert_eq!(verify(repo), pooled);
+    assert!(listed().contains("refs/heads/other"), "{}", listed());
+}
+
 #[test]
 fn verify_in_scratch_reuses_pooled_cow_worktree_and_preserves_target_and_node_modules() {
     let dir = tempfile::tempdir().unwrap();
