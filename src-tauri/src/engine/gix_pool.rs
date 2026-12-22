@@ -832,6 +832,27 @@ mod tests {
         assert!(!contains_worktree(&repo));
     }
 
+    /// With `extensions.worktreeConfig` the main checkout has a
+    /// `config.worktree` too, and an edit to it must reach a pooled repository.
+    #[test]
+    fn an_edit_to_the_main_checkouts_config_worktree_is_seen() {
+        // Shared with the test that installs a capture hook.
+        let _guard = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        let name = |value: &str| {
+            git_in(&repo, &["config", "--worktree", "user.name", value]);
+            let config = config_snapshot(&repo).unwrap().expect("config snapshot");
+            config.get("user.name").cloned()
+        };
+        assert_eq!(name("Before").as_deref(), Some("Before"));
+        assert!(contains_worktree(&repo));
+        assert_eq!(name("After").as_deref(), Some("After"));
+    }
+
     #[test]
     fn open_repo_does_not_hold_pool_mutex_during_config_stamp_capture_and_invalidates() {
         use std::sync::{Arc, Barrier};
