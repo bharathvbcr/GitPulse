@@ -119,6 +119,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       /** `cmd_terminal_write` waits for `heldWrites` to be released instead of answering. */
       let writesHang = false;
       const heldWrites = [];
+      /** What the host keeps of a session's output, for sessions that have a ring here: replayed by an attach. */
+      const rings = new Map();
+      /** Prints on a session with a ring. */
+      const printTo = (id, text) => { rings.set(id, rings.get(id) + text); pushOutput(id, text); };
+      /** Acknowledgements the host would refuse: they came while no view held the session. */
+      const refusedAcks = [];
       const livePty = new Map();
       let livePtyDefault = null;
       /** Attach-time resizes the modelled host performed: `{ id, from, to }`. */
@@ -202,6 +208,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return { defaults: { permission: { claude: "bypass" } }, modes: ["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"], launchers: ["claude", "codex", "grok", "agy"] };
           case "cmd_terminal_ack":
             acks.push({ sessionId: args.sessionId, bytes: args.bytes });
+            if (rings.has(args.sessionId) && detachedIds.has(args.sessionId)) refusedAcks.push(args);
             return null;
           case "cmd_terminal_set_title":
             // A flag-only call (no title) is the protection toggle; the host answers true once it stored it.
@@ -285,7 +292,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           case "cmd_terminal_attach": {
             adoptOutput(args.sessionId, args);
             report.attaches = [...(report.attaches ?? []), { sessionId: args.sessionId, rows: args.rows, cols: args.cols }];
-            if (args.sessionId.startsWith("warm-")) {
+            if (rings.has(args.sessionId)) {
+              detachedIds.delete(args.sessionId);
+              pushOutput(args.sessionId, rings.get(args.sessionId));
+            } else if (args.sessionId.startsWith("warm-")) {
               livePtyDefault ??= { rows: args.rows, cols: args.cols };
               const was = livePty.get(args.sessionId) ?? livePtyDefault;
               if (was.rows !== args.rows || was.cols !== args.cols) {
@@ -300,7 +310,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               for (let at = 0; at < ring.length; at += 16384) pushOutput(args.sessionId, ring.subarray(at, at + 16384));
             }
             sessions.set(args.sessionId, "/fixture/GitPulse");
-            if (!args.sessionId.startsWith("warm-")) setTimeout(() => void output(args.sessionId, "\r\n/fixture/GitPulse $ "), 50);
+            if (!args.sessionId.startsWith("warm-") && !rings.has(args.sessionId)) setTimeout(() => void output(args.sessionId, "\r\n/fixture/GitPulse $ "), 50);
             showReport();
             return { id: args.sessionId, cwd: "/fixture/GitPulse", shell: "/bin/zsh" };
           }
@@ -423,6 +433,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       // on working as the fallback; `?engine=rust` runs it on the default engine.
       const rustEngine = params.get("engine") === "rust";
       if (rustEngine) (await import("./rustRowsMirror.ts")).mirrorRustRows();
+      /** The terminal workers the page started, so that one can be made to fall silent. */
+      const terminalWorkers = [];
+      if (rustEngine) window.Worker = class extends Worker {
+        constructor(url, options) { super(url, options); if (options?.name === "terminal") terminalWorkers.push(this); }
+      };
       interfaceStore.setTerminalRustEngine(rustEngine);
       interfaceStore.setTerminalGpu(rustEngine);
       // Per repository tab: this opens the dock on /fixture/GitPulse, the tab
@@ -497,6 +512,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       async function runChecks() {
         const { results, check, stopped } = createChecks();
         try {
+          // Said first, so that no run on another engine passes for one on this.
+          if (rustEngine) check("the terminals of this run are drawn by the Rust engine", () => visible("[data-terminal-session]")[0]?.dataset.engine === "rust", () => visible("[data-terminal-session]")[0]?.dataset.engine);
           let writesBefore = report.writes;
           const status = () => visible('[role="search"] [role="status"]')[0]?.textContent;
           const input = async (text) => {
@@ -4893,6 +4910,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             await wait(100);
           }
           const real = warmAttaches()[0];
+          // The session was listed as running with no tab until the strip came back. The tab it is shown in must get what
+          // it printed before: whoever else took it, the host would wait for credit that nobody owes back.
+          const repaid = () => acks.filter((ack) => ack.sessionId === "warm-1").reduce((sum, ack) => sum + ack.bytes, 0);
+          for (const end = performance.now() + 5000; repaid() < pushedBytes("warm-1") && performance.now() < end;) await wait(50);
+          check("the tab shown after a reload takes the output from before it, and repays the host", () => pushedBytes("warm-1") > 0 && repaid() === pushedBytes("warm-1"), () => JSON.stringify({ pushed: pushedBytes("warm-1"), repaid: repaid() }));
+          // xterm draws with the GPU here and keeps no rows to read.
+          if (rustEngine) check("and shows its last line", () => visible(".xterm-rows > div").some((row) => row.textContent.includes("warm-1 ring line 4246 ")), () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
           check("the shown tab attaches at the grid it is drawn at, not the 24x80 default", () => real && !(real.rows === 24 && real.cols === 80), () => JSON.stringify(real));
           check(`one deferred tab was warmed, the one nearest the shown tab, and no more than PREWARM_MAX (${PREWARM_MAX}) of the seven`, () => deferredAttaches().length > 0 && deferredAttaches().length <= PREWARM_MAX && deferredAttaches()[0].sessionId === "warm-2", () => JSON.stringify(deferredAttaches()));
           check("every warmed tab attached at that same grid", () => deferredAttaches().every((row) => row.rows === real.rows && row.cols === real.cols), () => JSON.stringify(deferredAttaches()));
@@ -5226,6 +5250,75 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         return results;
       }
 
+      /**
+       * The engine's worker stops answering, as one that loops would, with two terminals open: both go on in
+       * xterm with what the host kept, nothing twice, nothing lost, and the program is never told.
+       * Last, because the window's worker is given up for good.
+       */
+      async function runEngineLoss() {
+        const { results, check, stopped } = createChecks();
+        try {
+          const REPO = "/fixture/Loss", ids = ["loss-1", "loss-2"];
+          ids.forEach((id) => { sessions.set(id, REPO); detachedIds.add(id); rings.set(id, `${id} before the view\r\n`); });
+          localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip: {
+            activeId: "t1", order: ["t1", "t2"], leaves: Object.fromEntries(ids.map((id, i) => [`t${i + 1}`, { launcher: "shell", slotIndex: i, backendSessionId: id }])),
+          } }));
+          const { adoptDetachedSessions } = await import("../src/lib/terminal/detachedSessions.ts");
+          const { terminalEngineStatus } = await import("../src/lib/terminal/engineStatus.ts");
+          const { get } = await import("svelte/store");
+          interfaceStore.setTerminalGpu(true);
+          await adoptDetachedSessions();
+          await repoStore.openRepo(REPO);
+          repoStore.setTerminalOpen(true);
+          const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return !!predicate(); };
+          const pane = () => visible("[data-terminal-session]")[0];
+          // xterm draws with the GPU here and leaves no rows in the page: its buffer is read instead.
+          const xterms = [];
+          const { Terminal: XTerm } = await import("@xterm/xterm");
+          const openXterm = XTerm.prototype.open;
+          XTerm.prototype.open = function (...args) { xterms.push(this); return openXterm.apply(this, args); };
+          const text = () => {
+            const xterm = xterms.find((t) => t.element?.getClientRects().length);
+            if (!xterm) return visible(".xterm-rows > div").map((row) => row.textContent.trimEnd()).join("\n");
+            const { active } = xterm.buffer;
+            return Array.from({ length: active.length }, (_, y) => active.getLine(y)?.translateToString(true) ?? "").join("\n");
+          };
+          const times = (needle) => text().split(needle).length - 1;
+          const tabOf = (id) => {
+            const saved = JSON.parse(localStorage.getItem(`gitpulse.terminal.splitLayout:${REPO}`) ?? "null");
+            const tab = Object.entries(saved?.strip?.leaves ?? {}).find(([, leaf]) => leaf?.backendSessionId === id)?.[0];
+            return tab ? document.getElementById(`terminal-tab-${tab}`) : null;
+          };
+          const show = async (id) => { await until(() => tabOf(id), 5000); tabOf(id).click(); return until(() => times(`${id} before the view`) > 0, 5000); };
+          const shown = [await show("loss-2"), await show("loss-1")];
+          for (const id of ids) printTo(id, `${id} on rust\r\n`);
+          await until(() => times("loss-1 on rust"), 3000);
+          check("both terminals run on the Rust engine", () => shown.every(Boolean) && pane().dataset.engine === "rust" && terminalWorkers.length === 1, () => JSON.stringify({ shown, engine: pane()?.dataset.engine, workers: terminalWorkers.length, text: text() }));
+          const before = { spawned: report.spawned, killed: report.killed, writes: report.writes };
+          // Deaf and mute, as a worker stuck in a loop is.
+          terminalWorkers[0].postMessage = () => {};
+          terminalWorkers[0].onmessage = null;
+          for (const id of ids) printTo(id, `${id} into the silence\r\n`);
+          const went = await until(() => pane().dataset.engine === "xterm", 30000);
+          await until(() => times("loss-1 into the silence"), 5000);
+          check("a worker that stops answering is given up, and the terminal goes on in xterm", () => went, () => JSON.stringify(get(terminalEngineStatus)));
+          check("it shows all the host kept, each line once, also what was printed into the silence", () => ["before the view", "on rust", "into the silence"].every((part) => times(`loss-1 ${part}`) === 1), text);
+          printTo("loss-1", "loss-1 after\r\n");
+          const follows = await until(() => times("loss-1 after") === 1, 3000);
+          check("and what is printed next", () => follows, text);
+          await show("loss-2");
+          await until(() => times("loss-2 into the silence"), 5000);
+          check("so does the terminal that was not on screen", () => pane().dataset.engine === "xterm" && ["before the view", "on rust", "into the silence"].every((part) => times(`loss-2 ${part}`) === 1), text);
+          check("the programs keep running and are typed nothing", () => report.spawned === before.spawned && report.killed === before.killed && report.writes === before.writes, () => JSON.stringify({ before, spawned: report.spawned, killed: report.killed, writes: report.writes }));
+          check("no acknowledgement reaches the host after the old view let go", () => acks.some((ack) => ids.includes(ack.sessionId)) && refusedAcks.length === 0, () => JSON.stringify(refusedAcks));
+          check("neither terminal reports an error", () => !/Couldn't show this terminal's output|acknowledgement failed|not painted/.test(document.body.textContent));
+          check("the reason is kept for Settings", () => /did not answer/.test(get(terminalEngineStatus).fallback ?? ""), () => JSON.stringify(get(terminalEngineStatus)));
+        } catch (error) {
+          stopped(error);
+        }
+        return results;
+      }
+
       document.querySelector("#checks").onclick = async (event) => { event.currentTarget.disabled = true; await runChecks(); };
       document.querySelector("#stress").onclick = async (event) => { event.currentTarget.disabled = true; await runStress(); };
       document.querySelector("#checks").disabled = false;
@@ -5272,6 +5365,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const composerOnly = await runComposer();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: composerOnly, errors: report.errors, diagnostics: "only=composer" }));
           if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else if (params.get("only") === "loss") {
+          const lossOnly = await runEngineLoss();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: lossOnly, errors: report.errors, diagnostics: "only=loss" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         } else if (params.get("only") === "warm") {
           const warmOnly = await runWarm();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: warmOnly, errors: report.errors, diagnostics: "only=warm" }));
@@ -5291,7 +5388,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const drain = adopt.length && adopt.every((row) => row.pass) ? await timed("drain", runMountDrain) : [];
         const composer = drain.length && drain.every((row) => row.pass) ? await timed("composer", runComposer) : [];
         const zoom = composer.length && composer.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...zoom.results];
+        const loss = rustEngine && zoom.results.length && zoom.results.every((row) => row.pass) ? await timed("loss", runEngineLoss) : [];
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...zoom.results, ...loss];
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null} (clock moved ${report.calmJumpMs ?? 0} ms); widen ${JSON.stringify(report.widen ?? null)}; section ms ${JSON.stringify(stageMs)}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: [...report.errors, ...zoom.errors], diagnostics: `${diagnostics}${zoom.diagnostics ? `; winzoom ${zoom.diagnostics}` : ""}` }));
         await flushProgress();

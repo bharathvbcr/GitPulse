@@ -201,10 +201,13 @@ function beat() {
   for (const pane of batch) guard(pane.id, () => pane.draw(now));
 }
 
-/** A pane that throws is reported and closed; the others go on. */
+/**
+ * A pane that throws is reported and closed; the others go on. Not after a trap: the module's
+ * stack is not unwound by one, so nothing it does for another pane can be trusted.
+ */
 function guard(id: number | null, run: () => void) {
   try { run(); } catch (error) {
-    send({ t: "failed", id, reason: String(error), alive: false });
+    send({ t: "failed", id: error instanceof WebAssembly.RuntimeError ? null : id, reason: String(error), alive: false });
     if (id !== null) panes.delete(id);
   }
 }
@@ -214,6 +217,7 @@ const BY_HAND: ReadonlySet<ToWorker["t"]> = new Set(["wheel", "pointer", "scroll
 
 function handle(engine: Engine, message: ToWorker) {
   if (message.t === "beat") { beat(); return; }
+  if (message.t === "ping") { send({ t: "pong", id: null }); return; }
   const { x } = engine;
   const now = performance.now();
   if (message.t === "open") {

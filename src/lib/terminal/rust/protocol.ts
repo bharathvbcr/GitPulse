@@ -29,6 +29,8 @@ export const OPTION_MAC = 4;
 export type ToWorker =
   /** A display frame of the page, sent when asked for. */
   | { t: "beat"; id: null }
+  /** Answered with `pong` when its turn comes: the worker is alive (`answerWatch.ts`). */
+  | { t: "ping"; id: null }
   | { t: "open"; id: number; canvas: OffscreenCanvas; cols: number; rows: number; history: number; font: FontSpec; theme: ThemeWords; options: number }
   | { t: "close"; id: number }
   | { t: "write"; id: number; bytes: Uint8Array; token: number }
@@ -92,6 +94,7 @@ export type FromWorker =
   | { t: "ready" }
   /** The worker wants the page's next display frame. */
   | { t: "beat" }
+  | { t: "pong"; id: null }
   | { t: "opened"; id: number; cellW: number; cellH: number }
   /** `alive`: only the drawing is gone, so the screen and history can still be asked for. */
   | { t: "failed"; id: number | null; reason: string; alive: boolean }

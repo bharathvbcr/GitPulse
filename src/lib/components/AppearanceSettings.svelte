@@ -2,6 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { describeTerminalEngines, terminalEngineStatus } from "../terminal/engineStatus";
   import { Check, RotateCcw } from "@lucide/svelte";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -163,6 +164,8 @@
       ? $nativeRenderingStatus.high_refresh
       : null,
   );
+
+  const enginesNow = $derived(describeTerminalEngines($terminalEngineStatus));
 
   // --- accent -----------------------------------------------------------------
   const accent = $derived(resolveAccent(prefs, theme));
@@ -772,6 +775,7 @@
         On by default. Applies to terminals you open from now on. With the screen-reader tree on, with GPU drawing
         off, or on graphics hardware it can't use, a terminal gets the standard engine.
       </p>
+      {#if enginesNow}<p class="text-micro text-textMuted" role="status" data-terminal-engines>{enginesNow}</p>{/if}
     </div>
 
     <div data-setting="terminal-option-as-meta" hidden={!shown("terminal-option-as-meta")}>

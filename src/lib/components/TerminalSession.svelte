@@ -407,7 +407,9 @@
   import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { pinCellAdvance } from "../terminal/cellAdvance";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
-  import { rustTerminalSupported, terminalPort } from "../terminal/rust/connection";
+  import { rustTerminalRefusal, terminalPort } from "../terminal/rust/connection";
+  import { diagnostics } from "../diagnostics/diagnostics";
+  import { countTerminal, noteEngineFallback } from "../terminal/engineStatus";
   import { RustTerminal } from "../terminal/rust/rustTerminal";
   import { createScrollFeel, isScrolledBack, prefersReducedMotion, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
   import { wheelDiagnostic } from "../terminal/wheelDiagnostic";
@@ -1452,7 +1454,9 @@
   function buildTerm(): SessionTerminal {
     const prefs = get(interfaceStore);
     // It draws with WebGL and nothing else, so GPU drawing turned off rules it out too.
-    if (!prefs.terminalRustEngine || !prefs.terminalGpu || rustRefused || prefs.terminalScreenReader || !rustTerminalSupported()) return buildXterm();
+    if (!prefs.terminalRustEngine || !prefs.terminalGpu || rustRefused || prefs.terminalScreenReader) return buildXterm();
+    const refusal = rustTerminalRefusal();
+    if (refusal !== null) { noteEngineFallback(refusal); return buildXterm(); }
     const { os } = get(hostPlatform);
     const created = new RustTerminal(terminalPort, {
       fontFamily: resolvedTermFontFamily(), fontSize, lineHeight: TERM_LINE_HEIGHT, scrollback: sessionScrollback(), theme: termTheme(),
@@ -1464,33 +1468,71 @@
     return created;
   }
 
+  /** Takes this terminal out of the count Settings shows. */
+  let uncountTerminal: (() => void) | null = null;
+
+  /** Longest the Rust engine may take to hand over its screen before it counts as gone. */
+  const HANDOVER_MS = 3000;
+
   /**
-   * Goes on in xterm, with the screen and history the Rust engine still holds.
-   * `term` is empty meanwhile, so output that arrives waits under its credit
-   * and is painted, in order, by `ensureTerm`.
+   * Goes on in xterm. An engine that still answers hands over its screen and
+   * history; `term` is empty while it does, so output that arrives waits under
+   * its credit and is painted, in order, by `ensureTerm`. From one that
+   * crashed or hangs nothing comes, and the host shows the session again from
+   * the output it keeps.
    */
-  async function fallBackToXterm(reason: string) {
+  async function fallBackToXterm(reason: string, chosen = false) {
     const from = term;
     if (!(from instanceof RustTerminal) || disposed) return;
-    console.warn("[gitpulse-terminal]", `the Rust engine stopped: ${reason}`);
     rustRefused = true;
-    term = null;
-    linkProvider = null;
+    if (!chosen) {
+      diagnostics.warn("terminal:engine", `The Rust terminal engine stopped: ${reason}`);
+      noteEngineFallback(reason);
+    }
     const focused = document.activeElement === from.textarea;
-    const kept = await from.serialize();
+    let kept: Uint8Array | null = null;
+    if (from.failed === null) {
+      term = null;
+      linkProvider = null;
+      kept = await Promise.race([from.serialize(), new Promise<null>((resolve) => setTimeout(resolve, HANDOVER_MS, null))]);
+    }
     from.dispose();
     if (disposed) return;
+    // Nothing below waits until the new terminal stands, so no output can fall between the two.
+    const shownAgain = kept === null ? showAgain() : null;
     commandDecorations.clear();
     commandBlocks.clear();
     hasCompletedBlock = false;
+    term = null;
+    linkProvider = null;
     const next = buildTerm();
     // The screen was saved at this size: written to any other, its last rows are cut off by the resize that follows.
     next.resize(from.cols, from.rows);
-    next.write(kept ?? "\x1b[2m[the terminal engine stopped; earlier output is gone]\x1b[0m\r\n");
+    if (kept) next.write(kept);
     adoptTerm(next);
     mountTerm?.(next);
     fitNow("swap");
     if (focused) next.focus();
+    if (shownAgain && !(await shownAgain) && from.used && !disposed) {
+      next.writeln("\r\n\x1b[2m[the terminal engine stopped; earlier output is gone]\x1b[0m");
+    }
+  }
+
+  /** Asks the host for this session's output again, for a view that lost what it had. */
+  function showAgain(): Promise<boolean> {
+    for (const owed of credit.releaseAll()) acknowledgeOutput(owed.sessionId, owed.bytes);
+    return lifecycle?.reattach({
+      settled() { acks.flush(); return acksAnswered; },
+      holds: async (sessionId) => {
+        const listed = await invoke<unknown>("cmd_terminal_sessions");
+        return Array.isArray(listed) && listed.some((row) => parseListing(row)?.id === sessionId);
+      },
+      attach(sessionId) {
+        const { rows, cols } = spawnGridSize(term ? proposeGrid(term) : undefined, hasRenderedBox(container));
+        lifecycle?.startedAt(rows, cols);
+        return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId, rows, cols, onOutput }));
+      },
+    }) ?? Promise.resolve(false);
   }
 
   function buildXterm(): XTerm {
@@ -1815,10 +1857,13 @@
    * flushes it synchronously.
    */
   const acks = createAckCoalescer((sessionId, bytes) => {
-    void invoke("cmd_terminal_ack", { sessionId, bytes }).catch((err: unknown) => {
+    const answered = invoke("cmd_terminal_ack", { sessionId, bytes }).catch((err: unknown) => {
       if (lifecycle?.isCurrent(sessionId)) lifecycle.fail(`Output acknowledgement failed: ${describeError(err, "terminal")}`, true);
     });
+    acksAnswered = Promise.all([acksAnswered, answered]).then(() => {});
   });
+  /** Settles when every acknowledgement sent so far has been answered. */
+  let acksAnswered: Promise<void> = Promise.resolve();
 
   /** Cancel (0x18): aborts an escape sequence a gap in the output cut short. */
   const CAN = Uint8Array.of(0x18);
@@ -3352,7 +3397,10 @@
       host.addEventListener("contextmenu", onViewportContextMenu);
       mountTerm = (t) => {
         t.open(host);
-        host.setAttribute("data-engine", t instanceof RustTerminal ? "rust" : "xterm");
+        const engine = t instanceof RustTerminal ? "rust" : "xterm";
+        host.setAttribute("data-engine", engine);
+        uncountTerminal?.();
+        uncountTerminal = countTerminal(engine);
         host.setAttribute("data-grid", `${t.cols}x${t.rows}`);
         if (t instanceof RustTerminal) t.setShown(onscreen);
         else mountXterm(t);
@@ -3475,6 +3523,7 @@
       // conversation's record: the tab that shows it next finds it there.
       withdrawOffer();
       if (hostedId && !hostedLive) hostedClaude.forget(hostedId);
+      uncountTerminal?.();
       syncFrames.discard();
       rafWrites.discard();
       for (const owed of credit.releaseAll()) acknowledgeOutput(owed.sessionId, owed.bytes);
@@ -3515,7 +3564,7 @@
   $effect(() => {
     const on = $interfaceStore.terminalScreenReader;
     // Rust draws on a canvas, which a screen reader cannot read.
-    if (term instanceof RustTerminal) { if (on) void fallBackToXterm("the screen-reader tree was turned on"); }
+    if (term instanceof RustTerminal) { if (on) void fallBackToXterm("the screen-reader tree was turned on", true); }
     else if (term) term.options.screenReaderMode = on;
   });
 
@@ -4048,7 +4097,7 @@
     const want = opened && (onscreen || warming) && enabled;
     if (term instanceof RustTerminal) {
       if (enabled) term.setShown(onscreen);
-      else untrack(() => { void fallBackToXterm("GPU drawing was turned off"); });
+      else untrack(() => { void fallBackToXterm("GPU drawing was turned off", true); });
     }
     untrack(() => gpu?.sync(want, enabled));
   });

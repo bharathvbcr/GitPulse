@@ -433,6 +433,48 @@ on. The cost is that a layout which types a character with Option (for example
 trade-off. The change applies to terminals already open. The setting is not
 shown, and does nothing, off macOS.
 
+## The two engines
+
+A terminal runs on the Rust engine (`crates/waylode-term`, compiled to
+WebAssembly) by default. One worker per window (`src/lib/terminal/rust/worker.ts`)
+parses the output, keeps the history and draws every Rust terminal with WebGL2 on
+an `OffscreenCanvas`. The page forwards keys, pointer and output
+(`rustTerminal.ts`) and mirrors what the rest of the app reads. xterm.js is the
+standard engine, and the one a terminal gets when
+
+- **Settings → Appearance → Rust terminal engine** is off (it applies to
+  terminals opened afterwards);
+- the screen-reader tree is on, or GPU terminal rendering is off. Both also move
+  terminals that are already open;
+- the web view has no worker, `OffscreenCanvas` or WebGL2 inside one;
+- the engine failed.
+
+The same settings row says how many open terminals each engine draws and why Rust
+was given up, and Diagnostics has the reason. `data-engine` on
+`[data-terminal-session]` names the engine of one terminal.
+
+**When the engine fails.** An engine that can still answer hands over its screen
+and whole history. One that crashed cannot, nor one that stopped answering
+(`answerWatch.ts`: 15 seconds without a word, while the window is visible and the
+page itself is running). The view then detaches and attaches again, and the
+terminal host replays what it keeps, the newest 512 KiB of output. Older history
+is gone. The program is not told, and nothing is typed at it. A trap in the
+WebAssembly module gives up every Rust terminal of the window, because the
+module's stack is not unwound by one. Windows that are open stay on xterm.js until
+they are reloaded.
+
+**The module is committed** (`src/lib/terminal/rust/waylode_term.wasm`), so
+building the app needs no WebAssembly toolchain. `bun run build:term-wasm` builds
+it. `bun run check:term-wasm` compares a hash of its sources with the one recorded
+at the build; with `--rebuild` it builds the module again and compares the bytes,
+which CI does on macOS.
+
+**The page's `script-src 'self'` stays as it is.** It refuses WebAssembly in the
+page. The worker's script is a response of its own, without that policy, and may
+compile it (checked in WKWebView on macOS).
+
+The rest of this page describes xterm.js where it names it.
+
 ## GPU rendering
 
 A terminal you can see draws through xterm's WebGL renderer (`@xterm/addon-webgl`).

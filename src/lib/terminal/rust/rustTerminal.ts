@@ -169,6 +169,9 @@ export class RustTerminal {
     this.measure();
   }
 
+  /** Whether it was ever given output. */
+  get used(): boolean { return this.token > 0; }
+
   // ---- What a session reads -------------------------------------------------
 
   readonly buffer = {
