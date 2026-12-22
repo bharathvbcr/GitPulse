@@ -13076,22 +13076,30 @@ mod tests {
                     crate::terminal::orchestrate::execute(&term_state, &*term_ui, call)
                 }));
             }
-            let spawned_child = call_writer(
-                "waylode_terminal_spawn",
-                json!({
-                    "repo_path": wt_repo,
-                    "launcher": "shell",
-                    "title": "mcp-schema-child",
-                    "split": true,
-                    "caller_session_id": parent_id,
-                    "caller_token": parent_token,
-                }),
-                &mut validated,
-            )
-            .expect("waylode_terminal_spawn succeeds");
+            let mut spawn = json!({
+                "repo_path": wt_repo,
+                "launcher": "shell",
+                "title": "mcp-schema-child",
+                "split": true,
+                "caller_session_id": parent_id,
+                "caller_token": parent_token,
+            });
+            // The lanes claimed above hold an unscoped launch in the same
+            // checkout. That refusal is an answer too and has to fit the schema.
+            let held = call_writer("waylode_terminal_spawn", spawn.clone(), &mut validated)
+                .expect("a held launch is answered");
+            assert_eq!(held["refused"], true, "{held}");
+            assert_eq!(held["code"], "preflight_conflict", "{held}");
+            assert!(
+                held["reason"].as_str().is_some_and(|r| !r.is_empty()),
+                "{held}"
+            );
+            spawn["force"] = json!(true);
+            let spawned_child = call_writer("waylode_terminal_spawn", spawn, &mut validated)
+                .expect("waylode_terminal_spawn succeeds");
             let child_id = spawned_child["child_session_id"]
                 .as_str()
-                .expect("child_session_id")
+                .unwrap_or_else(|| panic!("no child was started: {spawned_child}"))
                 .to_string();
 
             call_writer(
@@ -16336,6 +16344,30 @@ mod tests {
                 "waylode_worktree_commit",
                 json!({ "repo_path": repo, "message": "probe" }),
             ),
+            (
+                "waylode_set_task_symbols",
+                json!({ "repo_path": repo, "task_id": "gp-x", "planned_symbols": ["a::b"] }),
+            ),
+            (
+                "waylode_pr_create",
+                json!({ "repo_path": repo, "title": "probe", "base": "main" }),
+            ),
+            (
+                "waylode_pr_review",
+                json!({ "repo_path": repo, "number": 1, "verdict": "comment", "body": "probe" }),
+            ),
+            (
+                "waylode_pr_merge",
+                json!({ "repo_path": repo, "number": 1, "head_oid": "a".repeat(40) }),
+            ),
+            (
+                "waylode_pr_sync",
+                json!({ "repo_path": repo, "offline": true }),
+            ),
+            (
+                "waylode_pr_execute_plan",
+                json!({ "repo_path": repo, "plan_hash": "probe", "approval_receipt": "probe" }),
+            ),
         ];
         // Every tool that is not read-only must be probed here on the inert
         // fixture (or by `task_writes_are_refused_for_an_untrusted_repository`
@@ -16971,21 +17003,30 @@ mod tests {
         for (what, body) in [
             (
                 "handle_tool_call",
-                between(mod_rs, "fn handle_tool_call(", "\nfn meta_object("),
+                between(mod_rs, "fn handle_tool_call(", "\n}\n"),
             ),
             (
                 "devmap_parity::handle",
                 between(parity, "pub fn handle(", "#[cfg(test)]"),
             ),
         ] {
-            for needle in ["arguments[", ".as_i64()", ".as_u64()", " as u32"] {
-                assert_eq!(
-                    body.matches(needle).count(),
-                    0,
-                    "{what} still reads the raw arguments with `{needle}`"
-                );
-            }
+            assert_eq!(raw_reads(body), [""; 0], "{what} reads the raw arguments");
         }
+        // Both slices hold the dispatch itself, not a fragment before it.
+        assert!(between(mod_rs, "fn handle_tool_call(", "\n}\n").contains("Unknown tool"));
+        // And a handler that did read them would be caught.
+        assert_eq!(
+            raw_reads(r#"let limit = arguments["limit"].as_u64().unwrap_or(5) as u32;"#),
+            ["arguments[", ".as_u64()", " as u32"]
+        );
+    }
+
+    /// The ways a handler could read an argument around its typed struct.
+    fn raw_reads(body: &str) -> Vec<&'static str> {
+        ["arguments[", ".as_i64()", ".as_u64()", " as u32"]
+            .into_iter()
+            .filter(|needle| body.contains(needle))
+            .collect()
     }
 
     // -- bounded strings --
@@ -17000,6 +17041,7 @@ mod tests {
         tool: String,
         path: Vec<Seg>,
         name: String,
+        min: u64,
         max: u64,
         description: String,
         in_array: bool,
@@ -17014,6 +17056,7 @@ mod tests {
                         tool: tool.to_string(),
                         path: path.clone(),
                         name: name.clone(),
+                        min: prop["minLength"].as_u64().unwrap_or(0),
                         max: prop["maxLength"].as_u64().expect("maxLength"),
                         description: prop["description"].as_str().unwrap_or_default().into(),
                         in_array: false,
@@ -17025,6 +17068,7 @@ mod tests {
                                 tool: tool.to_string(),
                                 path: path.clone(),
                                 name: name.clone(),
+                                min: prop["items"]["minLength"].as_u64().unwrap_or(0),
                                 max: prop["items"]["maxLength"].as_u64().expect("maxLength"),
                                 description: prop["description"]
                                     .as_str()
@@ -17083,9 +17127,16 @@ mod tests {
         }
     }
 
-    fn set_at(root: &mut Value, path: &[Seg], value: Value) {
+    /// Sets `path`, filling in what `schema` requires of an object it has to
+    /// create on the way.
+    fn set_at(root: &mut Value, schema: &Value, path: &[Seg], value: Value) {
         let mut at = root;
+        let mut schema = schema;
         for seg in path {
+            schema = match seg {
+                Seg::Key(key) => &schema["properties"][key.as_str()],
+                Seg::First => &schema["items"],
+            };
             at = match seg {
                 Seg::Key(key) => &mut at[key.as_str()],
                 Seg::First => {
@@ -17094,7 +17145,7 @@ mod tests {
                     }
                     let items = at.as_array_mut().expect("an array");
                     if items.is_empty() {
-                        items.push(Value::Null);
+                        items.push(sample(schema));
                     }
                     &mut items[0]
                 }
@@ -17145,21 +17196,22 @@ mod tests {
                 let attempt = |text: String| {
                     let mut arguments = sample(&schema);
                     arguments["repo_path"] = json!("/no/such/repo");
-                    set_at(&mut arguments, &field.path, json!(text));
+                    set_at(&mut arguments, &schema, &field.path, json!(text));
                     handle_tool_call(&field.tool, &arguments)
                 };
                 let max = field.max as usize;
-                let (euro_fit, euro_over) = if unit == "bytes" {
-                    (max / 3, max / 3 + 1)
+                // As many 3-byte characters as fit, topped up with ASCII to the
+                // limit where the field also has a minimum length.
+                let euro_fit = if unit == "bytes" {
+                    let euros = (max / 3).min((max - field.min as usize) / 2);
+                    "\u{20ac}".repeat(euros) + &"a".repeat(max - 3 * euros)
                 } else {
-                    (max, max + 1)
+                    "\u{20ac}".repeat(max)
                 };
+                let euro_over = format!("{euro_fit}\u{20ac}");
                 for (what, text) in [
                     ("ASCII at the limit", "a".repeat(max)),
-                    (
-                        "3-byte characters at the limit",
-                        "\u{20ac}".repeat(euro_fit),
-                    ),
+                    ("3-byte characters at the limit", euro_fit),
                 ] {
                     let result = attempt(text);
                     assert!(
@@ -17171,10 +17223,7 @@ mod tests {
                 }
                 for (what, text) in [
                     ("ASCII over the limit", "a".repeat(max + 1)),
-                    (
-                        "3-byte characters over the limit",
-                        "\u{20ac}".repeat(euro_over),
-                    ),
+                    ("3-byte characters over the limit", euro_over),
                 ] {
                     let result = attempt(text);
                     assert!(

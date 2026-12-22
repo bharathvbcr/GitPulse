@@ -1723,17 +1723,19 @@ mod tests {
             &gate,
         )
         .expect("zc add_worktree_guarded");
-        assert_eq!(
-            judged.borrow()[0],
-            vec![
-                "git",
-                "worktree",
-                "add",
-                "-b",
-                "feat/zc",
-                zc_target.to_str().expect("zc"),
-            ]
-        );
+        // Relative pointers are asked for wherever this git supports them.
+        let add = |tail: &[&'static str], target: &std::path::Path| -> Vec<String> {
+            let relative = crate::engine::worktree::worktree_relative_paths_supported()
+                .then_some("--relative-paths");
+            ["git", "worktree", "add"]
+                .into_iter()
+                .chain(relative)
+                .chain(tail.iter().copied())
+                .chain([target.to_str().expect("target")])
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(judged.borrow()[0], add(&["-b", "feat/zc"], &zc_target));
         let zc_wt = std::path::Path::new(&zc_created.output.path);
         crate::test_support::trust_repo(zc_wt);
         assert!(!devmap_query::paths::store_path(zc_wt).exists());
@@ -1757,15 +1759,7 @@ mod tests {
         .expect("sparse add_worktree_guarded");
         assert_eq!(
             judged.borrow()[1],
-            vec![
-                "git",
-                "worktree",
-                "add",
-                "--no-checkout",
-                "-b",
-                "feat/sparse",
-                sparse_target.to_str().expect("sparse"),
-            ]
+            add(&["--no-checkout", "-b", "feat/sparse"], &sparse_target)
         );
         let sp_wt = std::path::Path::new(&sparse_created.output.path);
         crate::test_support::trust_repo(sp_wt);

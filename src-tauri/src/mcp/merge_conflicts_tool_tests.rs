@@ -55,7 +55,9 @@ fn the_three_states_reach_the_wire_and_the_object_store_is_untouched() {
     commit_file(&linked[0], "seed.txt", "from lane 0");
     git_in(&linked[1], &["switch", "-q", "--detach"]);
     commit_file(&linked[1], "seed.txt", "from lane 1");
-    commit_file(&linked[2], "elsewhere.txt", "lane 2");
+    // The same path with the same content: checked, and clean.
+    commit_file(&linked[1], "shared.txt", "same");
+    commit_file(&linked[2], "shared.txt", "same");
     let before = object_store(&root);
 
     let arguments = json!({ "repo_path": root.to_str().unwrap() });
@@ -75,7 +77,10 @@ fn the_three_states_reach_the_wire_and_the_object_store_is_untouched() {
     assert_eq!(payload["truncated"], false);
     assert_eq!(payload["pairs_total"], 6);
     assert_eq!(payload["conflict"], 1, "{payload}");
-    assert_eq!(payload["clean"], 5, "{payload}");
+    assert_eq!(payload["clean"], 1, "{payload}");
+    // The other pairs changed no path in common, so they cannot conflict.
+    assert_eq!(payload["disjoint_skipped"], 4, "{payload}");
+    assert_eq!(payload["unknown"], 0, "{payload}");
     let items = payload["items"].as_array().unwrap();
     let conflicted: Vec<&Value> = items
         .iter()

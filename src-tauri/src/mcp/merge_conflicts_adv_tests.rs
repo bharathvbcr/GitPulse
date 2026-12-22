@@ -65,7 +65,8 @@ fn truncated_and_all_unknown_answers_match_the_output_schema() {
     let (main, _parent, linked) = repo_with_worktrees(3);
     let root = main.path().canonicalize().unwrap();
     for (n, lane) in linked.iter().enumerate() {
-        commit_file(lane, &format!("lane{n}.txt"), "work\n");
+        // One shared path, so no pair of lanes is skipped as path-disjoint.
+        commit_file(lane, "shared.txt", &format!("lane {n}\n"));
     }
     let path = root.to_str().unwrap();
     let truncated = json!(merge_conflicts_within(path, 2, Duration::from_secs(120)));
