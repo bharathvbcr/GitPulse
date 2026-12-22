@@ -3474,12 +3474,27 @@ fn hooks_off_warning(binary: &str) -> String {
 /// `SessionStart` failure to the user only, never to Claude), and it decides
 /// nothing, so exiting 0 for a binary that never ran loses a warning, not a
 /// verdict. Errs for a `binary` PowerShell cannot quote ([`ps_quote`]).
+/// [`session_brief_powershell_binary`] reads the binary back out of it.
 fn session_brief_powershell(binary: &str, args: &str) -> Result<String, String> {
     let quoted = ps_quote(binary)?;
     Ok(format!(
         "if (-not (Test-Path -LiteralPath {quoted} -PathType Leaf)) {{ [Console]::Out.Write({}); exit 0 }}; & {quoted} {args}; exit $LASTEXITCODE",
         ps_quote(&ascii_json(&hooks_off_warning(binary)))?
     ))
+}
+
+/// The binary, as it is quoted there, that a [`session_brief_powershell`] command runs;
+/// `None` for any other command.
+pub(crate) fn session_brief_powershell_binary(command: &str) -> Option<&str> {
+    let (quoted, rest) = command
+        .strip_prefix("if (-not (Test-Path -LiteralPath ")?
+        .split_once(" -PathType Leaf)) { [Console]::Out.Write(")?;
+    rest.ends_with(&format!(
+        "; exit 0 }}; & {quoted} session-brief; exit $LASTEXITCODE"
+    ))
+    .then_some(quoted)?
+    .strip_prefix('\'')?
+    .strip_suffix('\'')
 }
 
 /// Rewrites one Windows hook `handler` to run `binary` with `args`.
@@ -3493,7 +3508,9 @@ fn session_brief_powershell(binary: &str, args: &str) -> Result<String, String> 
 /// "block"`, which turns that failure (and any exit other than 0 or 2) into a
 /// block like exit 2. Exactly one exception, `session-brief` (see
 /// [`session_brief_powershell`]), keeps a pinned PowerShell form unless its
-/// path cannot be quoted for PowerShell, in which case it is exec form too.
+/// path cannot be quoted for PowerShell, in which case it is exec form too. So
+/// is one for a bare name, which is found on `PATH`: there is no path to look for
+/// a missing file at, and the check would look in the session's own folder.
 ///
 /// Versions: `onFailure` requires Claude Code v2.1.295 or later (the docs'
 /// command-hook field table). The docs give no minimum version for `args` and
@@ -3535,7 +3552,9 @@ pub(crate) fn windows_hook_handler(
         fields.remove(stale);
     }
     let brief = match words.first() {
-        Some(&"session-brief") => session_brief_powershell(binary, args).ok(),
+        Some(&"session-brief") if binary.contains(['/', '\\']) => {
+            session_brief_powershell(binary, args).ok()
+        }
         _ => None,
     };
     if let Some(command) = brief {
@@ -6665,6 +6684,21 @@ mod tests {
             .unwrap();
         assert_eq!(brief["command"], "C:\\O\u{2019}Brien\\x.exe");
         assert_eq!(brief["args"], serde_json::json!(["session-brief"]));
+    }
+
+    /// A bare name is looked up on `PATH`, so there is no file whose absence the
+    /// session could be warned of. A check for it would look in the session's own
+    /// folder, warn every time that the hooks are off, and never run the hook.
+    #[test]
+    fn a_windows_session_brief_by_bare_name_is_exec_form() {
+        let mut handler = serde_json::json!({"type": "command"});
+        windows_hook_handler(&mut handler, "waylode-hook", "session-brief").unwrap();
+        assert_eq!(
+            handler,
+            serde_json::json!({
+                "type": "command", "command": "waylode-hook", "args": ["session-brief"]
+            })
+        );
     }
 
     /// A path with a control character, or arguments that are not plain
