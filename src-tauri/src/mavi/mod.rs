@@ -211,10 +211,16 @@ pub struct StartRequest {
 
 impl StartRequest {
     /// Builds a local `"preapproved"` Mavi start request for a Best-of-N candidate worktree.
+    ///
+    /// `_consent` is the proof, minted only by `best_of_n` from a race the
+    /// person explicitly consented to, that this preapproved start belongs to
+    /// such a race. It is not the bypass-mode `acknowledged` flag, which stays
+    /// `false`.
     pub(crate) fn for_best_of_n(
         worktree_path: String,
         backend: MaviBackend,
         model: Option<String>,
+        _consent: &crate::engine::best_of_n::CandidateConsent,
     ) -> Self {
         Self {
             repo_path: Some(worktree_path),
