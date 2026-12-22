@@ -839,7 +839,7 @@ mod tests {
             repo,
             crate::grants::CreateGrantRequest {
                 ttl_secs: 120,
-                path_globs: vec!["src/**".into()],
+                path_globs: Vec::new(),
                 argv_prefixes: vec!["cargo test".into()],
                 reason: "allow tests".into(),
                 granted_by: Some("tester".into()),

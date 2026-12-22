@@ -460,6 +460,22 @@ const WRITES_ONLY_ITS_ARGUMENTS: &[&str] = &[
     "stat", "tail", "tee", "touch", "wc",
 ];
 
+/// Whether a path glob stands for the whole repository.
+fn covers_repository(glob: &str) -> bool {
+    matches!(glob, "*" | "**" | "**/*" | ".")
+}
+
+/// Whether some command starting with `prefix` can be held to folders: the programs
+/// [`stays_inside`] accepts.
+fn fits_folders(prefix: &str) -> bool {
+    let tokens = tokenize_simple_command(prefix).unwrap_or_default();
+    match tokens.first().map(String::as_str) {
+        Some("git") => tokens.get(1).is_none_or(|sub| sub == "add"),
+        Some(program) => WRITES_ONLY_ITS_ARGUMENTS.contains(&program),
+        None => false,
+    }
+}
+
 /// Whether a command that names only places inside `glob` can write nowhere else: its program
 /// is known to keep to its arguments, and no file it makes under one of them is already a
 /// link that leads out. Where the command runs says nothing: a shell or a build may write
@@ -653,6 +669,15 @@ pub(crate) fn create_grant_at(
     }
     if normalized_globs.is_empty() && normalized_prefixes.is_empty() {
         return Err("capability grant must specify at least one path_glob or argv_prefix".into());
+    }
+
+    if !normalized_globs.is_empty() && !normalized_globs.iter().any(|g| covers_repository(g)) {
+        if let Some(prefix) = normalized_prefixes.iter().find(|p| !fits_folders(p)) {
+            return Err(format!(
+                "a grant for {} cannot allow `{prefix}`: what that command writes is not on its command line, so it cannot be held to a folder and the grant would never apply. To allow it, create the grant without a path glob; it then holds for the whole repository",
+                normalized_globs.join(", ")
+            ));
+        }
     }
 
     let repo_root = validate_repo_root(repo_path)?;
@@ -982,7 +1007,7 @@ pub(crate) fn check_grant_match_at(
         let repo_wide = grant
             .path_globs
             .iter()
-            .find(|g| matches!(g.as_str(), "*" | "**" | "**/*" | "."))
+            .find(|g| covers_repository(g))
             .cloned();
         // A grant for some folders has to know every place the command names. One for the
         // whole repository only has to know that each is inside it, as checked above.
@@ -1442,13 +1467,20 @@ mod tests {
             CreateGrantRequest {
                 ttl_secs: 300,
                 path_globs: vec!["src/**".into()],
-                argv_prefixes: vec!["cargo test".into()],
-                reason: "src tests".into(),
+                argv_prefixes: vec!["touch".into()],
+                reason: "src files".into(),
                 granted_by: None,
             },
             1_700_000_000,
         )
         .unwrap();
+
+        assert!(
+            check_grant_match_at(repo_str, "touch new.rs", Some("src"), 1_700_000_010)
+                .unwrap()
+                .is_some(),
+            "the grant holds in the folder itself"
+        );
 
         // Symlinked working_dir escaping repo (existing and non-existent subdir, relative and abs).
         let abs_outside_wd = format!("{repo_str}/src/outside");
@@ -1465,7 +1497,7 @@ mod tests {
                 "expected working_dir `{bad_wd}` to be rejected"
             );
             assert!(
-                check_grant_match_at(repo_str, "cargo test --lib", Some(bad_wd), 1_700_000_010)
+                check_grant_match_at(repo_str, "touch new.rs", Some(bad_wd), 1_700_000_010)
                     .unwrap()
                     .is_none(),
                 "expected working_dir `{bad_wd}` to not match grant"
@@ -1475,7 +1507,7 @@ mod tests {
         // Symlinked working_dir pointing to protected .git/hooks fails closed.
         assert!(check_grant_match_at(
             repo_str,
-            "cargo test --lib",
+            "touch new.rs",
             Some("src/hooks_link"),
             1_700_000_010
         )
@@ -1491,7 +1523,7 @@ mod tests {
         );
         assert!(check_grant_match_at(
             repo_str,
-            "cargo test --lib",
+            "touch new.rs",
             Some("src/docs_link"),
             1_700_000_010
         )
@@ -1501,6 +1533,48 @@ mod tests {
         // Symlink loop in command target fails closed.
         assert!(is_protected_path(&repo_canon, "src/loop_a/file.rs"));
         assert!(to_repo_relative(&repo_canon, "src/loop_a/file.rs").is_none());
+    }
+
+    /// A grant that could never apply is refused when it is made, with what to do instead.
+    #[test]
+    fn a_grant_that_could_never_apply_is_refused_when_it_is_made() {
+        let dir = temp_repo();
+        let repo = dir.path().to_str().unwrap();
+        let create = |globs: &[&str], prefixes: &[&str]| {
+            create_grant_at(
+                repo,
+                CreateGrantRequest {
+                    ttl_secs: 300,
+                    path_globs: globs.iter().map(|g| g.to_string()).collect(),
+                    argv_prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
+                    reason: "test".into(),
+                    granted_by: None,
+                },
+                1_700_000_000,
+            )
+        };
+        for (prefixes, named) in [
+            (&["cargo test"][..], "cargo test"),
+            (&["touch", "cargo"], "cargo"),
+            (&["git push"], "git push"),
+            (&["sh"], "sh"),
+        ] {
+            let err = create(&["src/**"], prefixes).unwrap_err();
+            assert!(err.contains(&format!("`{named}`")), "{err}");
+            assert!(err.contains("without a path glob"), "{err}");
+        }
+        assert!(list_active_grants_at(repo, 1_700_000_001)
+            .unwrap()
+            .is_empty());
+        for (globs, prefixes) in [
+            (&[][..], &["cargo test"][..]),
+            (&["**"], &["cargo test"]),
+            (&["src/**", "."], &["cargo test"]),
+            (&["src/**"], &["touch", "git add", "git"]),
+            (&["src/**"], &[]),
+        ] {
+            create(globs, prefixes).unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -1641,7 +1715,13 @@ mod tests {
         revoke_grant(repo_str, &folder.id).unwrap();
 
         // The words a grant names are the ones a person read, so they are not operands.
-        let named = grant(&["src/**"], &["rm -rf", "cargo test", "git add", "tar -xf"]);
+        let named = grant(&["src/**"], &["rm -rf", "git add"]);
+        // A saved grant may name programs that creating one now refuses for a folder.
+        let mut saved = read_grants_raw(&root).unwrap();
+        let last = saved.last_mut().unwrap();
+        last.argv_prefixes
+            .extend(["cargo test".to_string(), "tar -xf".to_string()]);
+        write_grants_atomic(&root, &saved).unwrap();
         for (command, dir) in [
             ("git add src/a.rs", None),
             ("git add -A -- src", None),

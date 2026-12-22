@@ -1946,7 +1946,20 @@ pub(super) fn refuse_replacing_claims(repo_path: &str, agent_id: &str) -> Result
             && (mine.is_none() || p.record.provider_session_id != mine)
             && holds(p)
     });
+    let release = || {
+        format!("if it has ended, release them with waylode_worktree_release and agent_id \"{name}\", then kick off again")
+    };
     let Some(peer) = holder else {
+        // A process that never registered, or no longer is, is known by the claim alone.
+        let registered = reconciled.iter().any(|p| p.record.pid == held.owner_pid);
+        if let Some(pid) = held.owner_pid.filter(|pid| {
+            !registered && caller.anc_pid != Some(*pid) && claim_process_may_run(&held, *pid)
+        }) {
+            return Err(format!(
+                "claims_held: '{name}' already holds claims, and the process that made them, {pid}, may be running; a kickoff would replace them: {}",
+                release()
+            ));
+        }
         return Ok(());
     };
     let (state, way_out) = if peer.liveness == "live" {
@@ -1955,15 +1968,70 @@ pub(super) fn refuse_replacing_claims(repo_path: &str, agent_id: &str) -> Result
             "send it a message or a handoff, or kick off another agent".to_string(),
         )
     } else {
-        (
-            "may be running",
-            format!("if it has ended, release them with waylode_worktree_release and agent_id \"{name}\", then kick off again"),
-        )
+        ("may be running", release())
     };
     Err(format!(
         "claims_held: '{name}' already holds claims, and the peer that made them, '{}', {state}; a kickoff would replace them: {way_out}",
         peer.record.peer_id
     ))
+}
+
+/// Whether the process a claim records may still be running.
+fn claim_process_may_run(claim: &agent_bus::AgentLaneClaim, pid: u32) -> bool {
+    use crate::workbench::process_birth::{recorded_liveness, running_since, stamp, Liveness};
+    match claim.owner_proc_start_ns {
+        Some(start) => !matches!(
+            recorded_liveness(
+                pid,
+                start,
+                claim.owner_proc_identity.as_deref(),
+                &running_since
+            ),
+            Liveness::Gone
+        ),
+        None => stamp(pid).is_some(),
+    }
+}
+
+/// Whether a kickoff already launched `agent_id` with the claims it holds: the kickoff's
+/// message to it names the branch they are on. Its session may be starting without being
+/// registered yet, so those claims are that launch's. Claims it holds otherwise were handed to
+/// it, or left by a session that [`refuse_replacing_claims`] found gone, and are for the next
+/// launch.
+pub(super) fn claims_are_launched(repo_path: &str, agent_id: &str) -> Result<bool, String> {
+    let name = agent_id.trim();
+    let Some(held) = agent_bus::list_lanes(repo_path)
+        .map_err(CommandError::into_message)?
+        .into_iter()
+        .find(|lane| lane.agent_id == name)
+    else {
+        return Ok(false);
+    };
+    let page = agent_bus::read_thread_messages(repo_path, None, None, 0)
+        .map_err(CommandError::into_message)?;
+    Ok(page.messages.iter().any(|message| {
+        message.to_agent.as_deref() == Some(name)
+            && message.kind == "ask"
+            && message.branch.as_deref() == Some(held.branch.as_str())
+            && message
+                .thread_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with(crate::engine::handoff::THREAD_PREFIX))
+    }))
+}
+
+/// The files and symbols `agent_id` holds now, for a kickoff that names none: it keeps what
+/// was handed to the agent instead of replacing it with nothing.
+pub(super) fn claims_held_by(
+    repo_path: &str,
+    agent_id: &str,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    Ok(agent_bus::list_live_lanes(repo_path)
+        .map_err(CommandError::into_message)?
+        .into_iter()
+        .find(|lane| lane.agent_id == agent_id.trim())
+        .map(|lane| (lane.claimed_files, lane.claimed_symbols))
+        .unwrap_or_default())
 }
 
 /// Whether the caller already made this very kickoff: the same agent, thread and branch, with
@@ -4448,12 +4516,12 @@ mod unit_tests {
         assert_eq!(res["ok"], true);
 
         // 7. waylode_kickoff_agent
-        let kickoff = |files: Option<Value>| {
+        let kickoff = |task: &str, files: Option<Value>| {
             let mut args = json!({
                 "repo_path": repo_str,
                 "from_agent": "claude:owner",
                 "to_agent": "claude:other",
-                "task_id": "task-owner-1",
+                "task_id": task,
                 "isolate_worktree": false,
             });
             if let Some(files) = files {
@@ -4462,11 +4530,21 @@ mod unit_tests {
             super::super::handle_tool_call("waylode_kickoff_agent", &args)
                 .expect("owning caller may kick off agent")
         };
-        // With no scope, in the checkout where step 2 left the target claiming a file, the
-        // launch preflight (`evaluate_launch_preflight`, layer 1) holds the launch. The
-        // target's own claims count, as its lane and as its run, because a kickoff would
-        // replace them.
-        let held = kickoff(None);
+        // Step 2 handed the target a file, and no session of it runs: the claim is for this
+        // launch, which keeps it although it names no files.
+        let first = kickoff("task-owner-1", None);
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(
+            first["claim"]["claimed_files"],
+            json!(["src/owned.rs"]),
+            "{first}"
+        );
+        // The same kickoff again changes nothing.
+        let again = kickoff("task-owner-1", None);
+        assert_eq!(again["ok"], true, "{again}");
+        // Now the claim is that launch's, whose session may be starting. Another kickoff of the
+        // same agent is held by it, as its lane and as its run, because it would replace it.
+        let held = kickoff("task-owner-2", None);
         assert_eq!(held["ok"], false, "{held}");
         assert_eq!(held["refused"], true, "{held}");
         assert_eq!(held["code"], "preflight_conflict", "{held}");
@@ -4486,7 +4564,7 @@ mod unit_tests {
         );
         assert_eq!(held["task_updated"], false, "{held}");
         // With files nobody holds, it goes through.
-        let res = kickoff(Some(json!(["src/kickoff.rs"])));
+        let res = kickoff("task-owner-2", Some(json!(["src/kickoff.rs"])));
         assert_eq!(res["ok"], true, "{res}");
         assert_eq!(res["claim"]["agent_id"], "claude:other", "{res}");
 
@@ -4937,6 +5015,43 @@ mod unit_tests {
         assert_eq!(first["ok"], true, "{first}");
         let again = kickoff(false);
         assert_eq!(again["ok"], true, "the same kickoff again: {again}");
+    }
+
+    /// The claim names its process even when no peer is registered for it.
+    #[test]
+    fn a_kickoff_does_not_replace_the_claims_of_a_running_unregistered_process() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let owner = StandInProcess::spawn();
+        agent_bus::register_or_update_lane_with_owner(
+            &repo_str,
+            "claude:loner",
+            "main",
+            None,
+            &[],
+            &["src/a.rs".to_string()],
+            &[],
+            Some(owner.pid()),
+            crate::workbench::process_birth::started_unix_nanos(owner.pid()),
+            None,
+        )
+        .unwrap();
+        let kickoff = |files: &[&str]| {
+            super::super::handle_tool_call(
+                "waylode_kickoff_agent",
+                &json!({ "repo_path": repo_str, "from_agent": "claude:caller",
+                    "to_agent": "claude:loner", "task_id": "t-1", "branch": "feat/t-1",
+                    "claimed_files": files, "isolate_worktree": false, "force": true }),
+            )
+        };
+        for files in [&["src/a.rs"][..], &["src/b.rs"], &[]] {
+            let err = kickoff(files).expect_err("the claim's process is running");
+            assert!(err.contains("claims_held"), "{err}");
+        }
+        drop(owner);
+        let launched = kickoff(&["src/a.rs"]).unwrap();
+        assert_eq!(launched["ok"], true, "{launched}");
     }
 
     /// The upsert drops a session id that is not one and then matches by terminal, so the
