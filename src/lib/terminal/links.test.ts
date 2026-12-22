@@ -455,7 +455,7 @@ describe("resolveLinkAction", () => {
 
   it("opens an http or https target", () => {
     expect(resolveLinkAction("https://example.com/a", root)).toEqual({ kind: "url", url: "https://example.com/a" });
-    expect(resolveLinkAction("  http://example.com  ", root)).toEqual({ kind: "url", url: "http://example.com" });
+    expect(resolveLinkAction("  http://example.com  ", root)).toEqual({ kind: "url", url: "http://example.com/" });
   });
 
   it("opens a file inside the repository, carrying the line and column", () => {
@@ -970,6 +970,16 @@ describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home,
     expect(resolveLinkAction("file:///etc/passwd", gitpulse, null, opts).kind).toBe("refused");
     expect(resolveLinkAction("javascript:alert(1)", gitpulse, null, opts).kind).toBe("refused");
     expect(resolveLinkAction("vscode://file/Users/someone/Code/devtools/GitPulse", gitpulse, null, opts).kind).toBe("refused");
+  });
+});
+
+describe("the address of a link", () => {
+  it("is the one the browser reads, not the text it was written as", () => {
+    const url = (text: string) => resolveLinkAction(text, "/repo");
+    // The first letter is Cyrillic.
+    expect(url("https://\u0430pple.example/a")).toEqual({ kind: "url", url: "https://xn--pple-43d.example/a" });
+    expect(url("https://e.example/\u202Egpj.exe")).toEqual({ kind: "url", url: "https://e.example/%E2%80%AEgpj.exe" });
+    expect(url("https:\\\\evil.example\\@bank.example")).toEqual({ kind: "url", url: "https://evil.example/@bank.example" });
   });
 });
 

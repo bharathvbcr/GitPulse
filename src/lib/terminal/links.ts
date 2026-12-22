@@ -977,7 +977,9 @@ export function resolveLinkAction(
   if (!trimmed) return { kind: "refused", reason: "Empty link." };
   // A path can never carry an http(s) scheme, so asking the URL question
   // first costs nothing and keeps the two branches mutually exclusive.
-  if (isOpenableUrl(trimmed)) return { kind: "url", url: trimmed };
+  // As the browser reads it, so that what is shown, what is asked about and what is opened are one address:
+  // the system's parser may read the text another way, and look-alike letters are spelled out here.
+  if (isOpenableUrl(trimmed)) return { kind: "url", url: new URL(trimmed).href };
   const target = parseFileTarget(trimmed);
   if (!target) {
     return {

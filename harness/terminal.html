@@ -770,6 +770,23 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             () => visible("[data-code-host]")[0].textContent.includes("Ln 240"));
           repoStore.selectFilePath(null); await wait();
 
+          // Parsers differ on these: the page's reads a backslash as a slash. What is opened is what was shown.
+          {
+            // In plain text a link may end before the letter in question.
+            const tricky = { backslash: "https:\\\\evil.example\\@bank.example/a", lookalike: "https://\u0430pple.example/a", turned: "https://e.example/\u202Egpj.exe" };
+            const shownUrl = () => (visible("[data-terminal-link]")[0]?.textContent ?? "").trim().replace(/^Open (.*) in your browser$/, "$1");
+            for (const [name, uri] of Object.entries(tricky)) {
+              for (const id of sessions.keys()) await output(id, `\r\n\x1b]8;;${uri}\x07marked-${name}\x1b]8;;\x07\r\nplain-${name} ${uri.replace("https:\\\\", "https://")}\r\n`);
+              await wait(300);
+              for (const [kind, needle, offset] of [["marked", `marked-${name}`, 3], ["plain", `plain-${name}`, `plain-${name}`.length + 3]]) {
+                await hover(needle, offset);
+                const shownNow = shownUrl(), before = opened.length;
+                await clickLink(needle, offset);
+                check(`a ${kind} link opens exactly the address that is shown (${name})`, () => (kind === "marked" ? shownNow === new URL(uri).href : /^https:\/\/[!-~]+$/.test(shownNow)) && opened.length === before + 1 && opened.at(-1) === shownNow, () => JSON.stringify({ shownNow, opened: opened.slice(before) }));
+              }
+            }
+          }
+
           // ---- SVG link hover parity & viewport right-click context menu (including proximity precedence over HTML selection)
           {
             for (const id of sessions.keys()) {

@@ -270,11 +270,9 @@
     },
   ): string {
     if (action.kind === "url") {
-      // As the browser reads it: a letter that only looks like another, or that turns the text around, is spelled out.
-      const { href } = new URL(action.url);
       return options.browserSession
-        ? `Open ${href} in a browser session (the address bar's ↗ opens it in your browser)`
-        : `Open ${href} in your browser`;
+        ? `Open ${action.url} in a browser session (the address bar's ↗ opens it in your browser)`
+        : `Open ${action.url} in your browser`;
     }
     const chord = platformChord("⌘-click", "Ctrl+click", options.os);
     if (action.kind === "file") {
