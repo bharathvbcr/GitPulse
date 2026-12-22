@@ -287,7 +287,7 @@ fn ask_about_profile_migration(
         ),
         MigrationProblem::Unclear(profile) => (
             "Waylode — Use Your GitPulse Settings?",
-            format!("Waylode found your GitPulse settings and sessions, but its own folder already holds some data:\n\n{}\n\nBringing them over adds only what is missing there and replaces nothing. Approvals of repositories and hooks are not included. The GitPulse folder is not changed, and Waylode asks this only once.\n\nYour tasks come over either way, unless Waylode already has some.", profile.display()),
+            format!("Waylode found your GitPulse settings and sessions, but its own folder already holds some data:\n\n{}\n\nBringing them over adds only what is missing there and replaces nothing. Approvals of repositories and hooks are not copied. The GitPulse folder is not changed, and Waylode asks this only once.\n\nYour tasks come over either way, unless Waylode already has some.", profile.display()),
             ("Bring Over", MigrationAnswer::BringOver),
             "Keep What's Here",
         ),

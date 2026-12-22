@@ -71,14 +71,13 @@ impl Machine {
     fn notice(&self) -> Option<String> {
         take_migration_notice(&self.new_profile())
     }
-    /// Every file below `dir`, with its content. Not SQLite's index of a log,
-    /// which reading a database makes and which holds nothing.
+    /// Every file below `dir`, with its content.
     fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         let mut found = Vec::new();
         for entry in fs::read_dir(dir).unwrap().flatten() {
             if entry.path().is_dir() {
                 found.extend(Self::contents(&entry.path()));
-            } else if !entry.file_name().to_string_lossy().ends_with("-shm") {
+            } else {
                 found.push((entry.path(), fs::read(entry.path()).unwrap()));
             }
         }
@@ -134,6 +133,8 @@ fn a_hook_server_or_lease_that_ran_first_costs_nothing() {
         ("leases/slot", "1"),
         ("spawn-budget.v2", "budget"),
         ("pr-coordinator/x/cache", "{}"),
+        ("oss/workbench.sqlite", "a server's empty board"),
+        ("wayloded/wayloded.log", ""),
     ] {
         let machine = Machine::with_beta_1();
         put(&machine.new_profile(), name, body);
@@ -246,6 +247,11 @@ fn keep_settles_the_question_without_copying() {
 #[test]
 fn a_copy_that_fails_halfway_changes_nothing_and_a_retry_finishes_it() {
     use std::os::unix::fs::PermissionsExt as _;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("not run: root reads every file");
+        return;
+    }
     let machine = Machine::with_beta_1();
     let locked = machine.old().join("terminal-sessions.v1.jsonl");
     let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();

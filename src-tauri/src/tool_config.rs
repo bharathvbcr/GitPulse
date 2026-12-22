@@ -3432,8 +3432,12 @@ const WRITTEN_BY_THE_APP: &[&str] = &[
     "desktop_tray_boot.json",
 ];
 
-/// What the hook, the MCP server, build leases and the daemon write without the app.
+/// What the hook, the MCP server, build leases and the daemon write without the
+/// app. The channel folders are here because a server makes an empty board; the
+/// board decides for itself what happens to it.
 const HELPER_ENTRIES: &[&str] = &[
+    crate::path_layout::CHANNEL_LABS,
+    crate::path_layout::CHANNEL_OSS,
     ".DS_Store",
     "agent-mailbox",
     "agy-workspaces",
@@ -3817,8 +3821,7 @@ pub fn take_migration_notice(target_dir: &Path) -> Option<String> {
         record.from.display(),
         record.left.join(", "),
         if approvals {
-            "\n\nApprovals of repositories and hooks are never taken over later: Waylode asks again \
-             where it needs one."
+            "\n\nApprovals of repositories and hooks were not copied."
         } else {
             ""
         },

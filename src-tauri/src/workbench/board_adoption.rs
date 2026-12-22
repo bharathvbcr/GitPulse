@@ -207,7 +207,8 @@ pub(crate) fn decline_gitpulse_board() -> Result<(), String> {
 }
 
 /// The free space adopting `legacy`'s board into `profile` will take, or zero
-/// when that board is not the one that will be adopted.
+/// when that board is not the one that will be adopted. Taken from the file
+/// sizes, as if its schema were older: opening it would write beside it.
 pub(crate) fn room_for(legacy: &Path, profile: &Path) -> u64 {
     let board = legacy.join("workbench.sqlite");
     let settled = board_in(profile)
@@ -216,7 +217,13 @@ pub(crate) fn room_for(legacy: &Path, profile: &Path) -> u64 {
     if settled || Edition::active() == Edition::Labs || profile.join("workbench.sqlite").exists() {
         0
     } else {
-        room(&board).unwrap_or(0)
+        let mut log = board.as_os_str().to_owned();
+        log.push("-wal");
+        [board, PathBuf::from(log)]
+            .iter()
+            .filter_map(|file| fs::metadata(file).ok())
+            .map(|meta| meta.len().saturating_mul(2))
+            .fold(0, u64::saturating_add)
     }
 }
 

@@ -2534,9 +2534,9 @@ fn parse_saved(bytes: &[u8]) -> Result<Saved, CommandError> {
 
 /// Adopts the pre-rename GitPulse cleaner policy into the Waylode profile once.
 ///
-/// `migrate_profile_dir` copies the legacy profile only when the Waylode one
-/// does not exist yet, so a machine whose Waylode directory predated the
-/// rename kept its policy in `GitPulse/hygiene/state.json`. When
+/// `migrate_profile_dir` copies `hygiene` only into a profile the app has not
+/// used, so a machine whose Waylode directory was in use before kept its policy
+/// in `GitPulse/hygiene/state.json`. When
 /// `target_dir/state.json` is absent and `legacy_dir/state.json` exists and
 /// passes the same checks `Cleaner::read` applies, its bytes are copied
 /// (never moved: an older build may still read the legacy file), atomically,
