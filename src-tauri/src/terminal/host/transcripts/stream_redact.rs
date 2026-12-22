@@ -195,7 +195,7 @@ impl Line {
     fn row(&self) -> usize {
         match self.width {
             0 => 0,
-            width if self.full => self.at - width,
+            width if self.full => self.at.saturating_sub(width),
             width => self.at - self.at % width,
         }
     }
@@ -215,7 +215,7 @@ impl Line {
             };
             let mut cells = Vec::new();
             each_cell(&view[text.clone()], text.start, *from, |at, cell| {
-                if at + 2 >= end && at < end {
+                if at.saturating_add(2) >= end && at < end {
                     cells.push(cell);
                 }
             });
@@ -251,10 +251,10 @@ impl Line {
             return true;
         }
         if self.hidden {
-            return self.len == row + 1;
+            return self.len == row.saturating_add(1);
         }
         let filler = |last: Option<char>, before: Option<char>| last == Some(' ') || last == before;
-        self.len == row + 1
+        self.len == row.saturating_add(1)
             && row > 0
             && match &self.only {
                 Some((text, _)) => {
@@ -629,12 +629,12 @@ impl StreamRedactor {
             }
             b'c' | b'g' | b'n' | b'p' | b'q' | b't' => return,
             b'u' if private => return,
-            b'H' | b'f' => Move::Row(number(1, 1) - 1),
+            b'H' | b'f' => Move::Row(number(1, 1).saturating_sub(1)),
             b'E' | b'F' => Move::Row(0),
             b'A' => Move::Up(number(0, 1)),
             b'C' | b'a' => Move::Right(number(0, 1)),
             b'D' => Move::Left(number(0, 1)),
-            b'G' | b'`' => Move::Column(number(0, 1) - 1),
+            b'G' | b'`' => Move::Column(number(0, 1).saturating_sub(1)),
             _ => Move::Away,
         };
         self.end_segment(to);
@@ -683,7 +683,7 @@ impl StreamRedactor {
         }
         let line = &mut self.line;
         let from = line.at;
-        line.at += cells_of(&self.view[text.clone()], from);
+        line.at = from.saturating_add(cells_of(&self.view[text.clone()], from));
         line.full = line.width > 0 && line.at > from && line.at.is_multiple_of(line.width);
         line.len = line.len.max(line.at);
         if line.hidden {
@@ -713,9 +713,9 @@ impl StreamRedactor {
             (line.at, line.full) = (from, false);
             self.cut_line(earlier.unwrap_or_default());
             let line = &mut self.line;
-            let past = at - from;
+            let past = at.saturating_sub(from);
             line.only = Some((text, line.at));
-            line.at += past;
+            line.at = line.at.saturating_add(past);
             line.len = line.at;
             line.full = full;
             return;
@@ -753,7 +753,7 @@ impl StreamRedactor {
         let Line { cells, printed, .. } = &mut self.line;
         each_cell(&self.view[text.clone()], text.start, from, |at, cell| {
             if cells.len() <= at {
-                cells.resize(at + 1, BLANK);
+                cells.resize(at.saturating_add(1), BLANK);
             }
             cells[at] = cell;
             printed.push((at, cell));
@@ -798,14 +798,14 @@ impl StreamRedactor {
     fn go(&mut self, to: Move) {
         let row = self.line.row();
         let (width, at) = (self.line.width, self.line.at);
-        let last = |at: usize| {
-            if width == 0 {
-                at.min(CELLS_MAX)
-            } else {
-                at.min(row + width - 1)
-            }
+        let row_end = match width {
+            0 => usize::MAX,
+            width => row.saturating_add(width),
         };
-        let row_end = if width == 0 { usize::MAX } else { row + width };
+        let last = |at: usize| match width {
+            0 => at.min(CELLS_MAX),
+            _ => at.min(row_end.saturating_sub(1)),
+        };
         let next = match to {
             Move::Return => row,
             // Nothing moved.
@@ -813,7 +813,9 @@ impl StreamRedactor {
             Move::Left(by) => last(at).saturating_sub(by).max(row),
             Move::Right(by) => last(at.saturating_add(by)),
             Move::Column(column) => last(row.saturating_add(column)),
-            Move::Up(rows) if width > 0 && rows <= row / width => last(at) - rows * width,
+            Move::Up(rows) if width > 0 && rows <= row / width => {
+                last(at).saturating_sub(rows.saturating_mul(width))
+            }
             Move::EraseAfter => return self.erase(last(at)..row_end),
             Move::EraseBefore => return self.erase(row..last(at).saturating_add(1)),
             Move::EraseRow => return self.erase(row..row_end),
@@ -828,13 +830,13 @@ impl StreamRedactor {
             }
             // The row it is in already, which the last one went on into.
             Move::Row(0)
-                if at <= row + 1
+                if at <= row.saturating_add(1)
                     && self.line.is_blank_from(row, &self.view)
                     && self.line.goes_on_after(row, &self.view) =>
             {
                 row
             }
-            Move::Down | Move::Up(_) => return self.end_line(last(at) - row),
+            Move::Down | Move::Up(_) => return self.end_line(last(at).saturating_sub(row)),
             Move::Row(column) => {
                 let widest = if width == 0 { CELLS_MAX } else { width - 1 };
                 return self.end_line(column.min(widest));
@@ -900,7 +902,7 @@ impl StreamRedactor {
         }
         let column = match self.line.width {
             0 => 0,
-            _ => self.line.at - row,
+            _ => self.line.at.saturating_sub(row),
         };
         self.line = self.line.rest(self.line.width, column);
         self.before = end;
@@ -930,7 +932,7 @@ impl StreamRedactor {
         if self.line.cells.is_empty() {
             return;
         }
-        self.line.looked += self.line.cells.len();
+        self.line.looked = self.line.looked.saturating_add(self.line.cells.len());
         let (text, from) = self.drawn_text();
         if !may_hold_secret(text.as_bytes()) {
             return;
@@ -945,7 +947,9 @@ impl StreamRedactor {
                 if at == usize::MAX {
                     return;
                 }
-                let width = self.view[at..].utf8_chunks().next().map_or(1, |chunk| {
+                // One character, not all that is held after it.
+                let most = self.view.len().min(at.saturating_add(4));
+                let width = self.view[at..most].utf8_chunks().next().map_or(1, |chunk| {
                     chunk.valid().chars().next().map_or(1, char::len_utf8)
                 });
                 match pieces.last_mut() {
@@ -1140,7 +1144,8 @@ impl StreamRedactor {
     /// The cursor is past the first `view` bytes of a segment that is not yet
     /// part of the line.
     fn pass(&mut self, view: usize) {
-        let at = self.line.at + cells_of(&self.view[..view], self.line.at);
+        let past = cells_of(&self.view[..view], self.line.at);
+        let at = self.line.at.saturating_add(past);
         let width = self.line.width;
         self.line = self.line.rest(width, if width == 0 { 0 } else { at });
     }

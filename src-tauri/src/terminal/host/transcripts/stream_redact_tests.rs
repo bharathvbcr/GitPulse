@@ -943,6 +943,77 @@ fn numbers_no_terminal_has_cost_no_memory_and_lose_nothing() {
     }
 }
 
+/// The same numbers in random output, between all that moves the cursor, resized
+/// as it goes. `place` asserts what is held for the line; this, all the rest.
+#[test]
+fn random_output_with_extreme_numbers_is_bounded_and_loses_nothing() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = |most: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % most as u64) as usize
+    };
+    let numbers = [
+        0,
+        1,
+        2,
+        7,
+        79,
+        80,
+        81,
+        4095,
+        4096,
+        4097,
+        65_535,
+        65_536,
+        10_000_000,
+        1 << 32,
+        1 << 63,
+        (1 << 64) - 2,
+        (1 << 64) - 1,
+        u128::MAX,
+    ];
+    let lasts = b"ABCDEFGHIJKLMPSTXZ`abcdefghlmnrsu";
+    let long = "x".repeat(300);
+    let prints = [
+        "a", "\x08", "\r", "\t", "\n", "\r\n", "token: ", "\u{6f22}", "\x1b[K", " ", "\x1bM", &long,
+    ];
+    let widths = [0, 1, 2, 80, 200, 4096, 4097, u16::MAX];
+    let count = |text: &[u8], of: u8| text.iter().filter(|byte| **byte == of).count();
+    for case in 0..120 {
+        let mut redactor = StreamRedactor::default();
+        let (mut printed, mut out) = (Vec::new(), Vec::new());
+        for _ in 0..60 {
+            if below(8) == 0 || printed.is_empty() {
+                redactor.resize(widths[below(widths.len())]);
+            }
+            let mut chunk = String::new();
+            for _ in 0..1 + below(40) {
+                if below(2) == 0 {
+                    chunk.push_str(prints[below(prints.len())]);
+                    continue;
+                }
+                chunk.push_str(["\x1b[", "\x1b[?"][below(8) / 7]);
+                for part in 0..1 + below(3) {
+                    let number = numbers[below(numbers.len())];
+                    chunk.push_str(&format!("{}{number}", if part > 0 { ";" } else { "" }));
+                }
+                chunk.push(char::from(lasts[below(lasts.len())]));
+            }
+            printed.extend_from_slice(chunk.as_bytes());
+            out.extend(redactor.push(chunk.as_bytes()));
+            let held = redactor.raw.capacity() + redactor.view.capacity();
+            assert!(held < 1 << 20, "case {case}: {held} bytes are held");
+        }
+        out.extend(redactor.finish());
+        for control in *b"\x1b\r\n\x08" {
+            let (was, is) = (count(&printed, control), count(&out, control));
+            assert_eq!(was, is, "case {case}: {control:#x}");
+        }
+    }
+}
+
 /// The program does not know of the new size when it prints on.
 #[test]
 fn a_resize_in_the_middle_of_a_secret_does_not_split_it() {
@@ -1014,6 +1085,10 @@ fn a_line_printed_over_too_often_is_hidden_to_its_end_and_no_further() {
     let out = String::from_utf8(out).unwrap();
     assert!(!out.contains(VALUE) && out.ends_with("\r\nshown\r\n"));
     assert!(out.len() < text.len() / 10, "{} bytes are left", out.len());
+    // Nor many lines, each printed over less often than that.
+    let line = format!("{}\r\n", whole.concat().repeat(4));
+    let out = through_at(4096, line.repeat(100).as_bytes(), &[]);
+    assert_eq!(out.matches("\r\n").count(), 100);
     let took = started.elapsed();
     let most = crate::test_support::coverage_relaxed(std::time::Duration::from_secs(10));
     assert!(took < most, "{took:?}");
