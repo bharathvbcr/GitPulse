@@ -3935,16 +3935,17 @@ impl LandQueueRegistry {
         // Reconcile the bounded speculative train pipeline against the front
         // batch's real outcome.
         #[cfg(feature = "research-speculative-train")]
-        {
+        let next = {
             let published_tip = if front_succeeded_cleanly {
                 front_published_tip.as_deref()
             } else {
                 None
             };
-            return pipeline.promote_head_or_invalidate(reg_ref, lane, &repo, published_tip);
-        }
+            pipeline.promote_head_or_invalidate(reg_ref, lane, &repo, published_tip)
+        };
         #[cfg(not(feature = "research-speculative-train"))]
-        BatchExecutionNext::None
+        let next = BatchExecutionNext::None;
+        next
     }
 
     #[cfg(all(test, feature = "research-speculative-train"))]
