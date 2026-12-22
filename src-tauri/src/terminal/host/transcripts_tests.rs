@@ -987,7 +987,10 @@ fn a_marker_the_panicked_writer_never_appended_stops_holding_its_bytes_back() {
         // One batch for the writer: the data it panics on, then a marker it
         // never gets to.
         let mut queue = lock(&store.inner.queue);
-        queue.push(Op::Data("term-1-1".into(), b"never written".to_vec()), 0);
+        queue.push(
+            Op::Data("term-1-1".into(), b"never written".to_vec(), 80),
+            0,
+        );
         queue.gaps.insert("term-1-1".into(), 500);
         queue.mark_gap("term-1-1", 0);
         assert_eq!(queue.unrecorded("term-1-1"), 500);
@@ -1336,6 +1339,26 @@ fn a_live_read_includes_the_unfinished_line_and_counts_what_was_printed() {
     let (got, ended) = tail(store.read("term-1-1", 4096, false, None));
     assert!(got.ends_with(b"\r\n$ ls\r\n"), "{got:?}");
     assert_eq!(ended.total_bytes, printed.len() as u64 + 4);
+}
+
+/// A line wrapped at the terminal's edge, at the width it had when it was
+/// printed, whatever arrived together.
+#[test]
+fn a_token_wrapped_at_the_terminals_edge_is_redacted_at_every_width_it_has_had() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    let tap = store.arm("term-1-1", None).unwrap();
+    for columns in [40, 100, 33] {
+        tap.columns(columns);
+        let before = "x".repeat(usize::from(columns) - 21);
+        let (first, rest) = SECRET.split_at(20);
+        tap.chunk(format!("{before} {first} \r{rest}\r\nready\r\n").as_bytes());
+    }
+    drop(tap);
+    let (got, _) = tail(store.read("term-1-1", 4096, false, None));
+    let got = String::from_utf8(got).unwrap();
+    assert!(!got.contains(&SECRET[20..26]), "{got}");
+    assert_eq!(got.matches("\r\nready\r\n").count(), 3, "{got}");
 }
 
 /// Output is dropped part-way through a secret: what comes after the marker is

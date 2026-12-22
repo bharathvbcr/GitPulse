@@ -7045,6 +7045,7 @@ dependencies = [
  "toml_edit",
  "tree-sitter",
  "tree-sitter-javascript",
+ "unicode-width",
  "url",
  "vt100",
  "waylode-core-lib",

@@ -7,7 +7,13 @@ const TOKEN: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyzA";
 const HIDDEN: &str = "0123456789abcdefghijklmnopqrstuvwxyzA";
 
 fn through(text: &[u8], cuts: &[usize]) -> String {
+    through_at(0, text, cuts)
+}
+
+/// As a terminal `columns` wide printed it.
+fn through_at(columns: u16, text: &[u8], cuts: &[usize]) -> String {
     let mut redactor = StreamRedactor::default();
+    redactor.resize(columns);
     let mut out = Vec::new();
     let mut at = 0;
     for &cut in cuts.iter().chain([&text.len()]) {
@@ -30,6 +36,14 @@ fn however_cut(text: &str) -> String {
     }
     let every: Vec<usize> = (1..text.len()).collect();
     assert_eq!(through(text.as_bytes(), &every), expected, "byte by byte");
+    expected
+}
+
+/// The same in a terminal `columns` wide.
+fn however_cut_at(columns: u16, text: &str) -> String {
+    let expected = through_at(columns, text.as_bytes(), &[]);
+    let every: Vec<usize> = (1..text.len()).collect();
+    assert_eq!(through_at(columns, text.as_bytes(), &every), expected);
     expected
 }
 
@@ -439,14 +453,16 @@ fn a_private_key_is_hidden_whatever_is_drawn_around_its_lines() {
             .chain(lines.iter().map(String::as_str))
             .chain(["-----END PRIVATE KEY-----"]);
         let key: String = all.map(|line| frame(line) + "\r\n").collect();
-        for cut in (0..key.len()).step_by(17) {
-            let out = through((key.clone() + "after\r\n").as_bytes(), &[cut]);
-            for line in &lines {
-                for part in [&line[..12], &line[20..32], &line[40..]] {
-                    assert!(!out.contains(part), "{what}, cut at {cut}: {out}");
+        for columns in [0, 80] {
+            for cut in (0..key.len()).step_by(17) {
+                let out = through_at(columns, (key.clone() + "after\r\n").as_bytes(), &[cut]);
+                for line in &lines {
+                    for part in [&line[..12], &line[20..32], &line[40..]] {
+                        assert!(!out.contains(part), "{what}, cut at {cut}: {out}");
+                    }
                 }
+                assert!(out.ends_with("after\r\n"), "{what}: {out}");
             }
-            assert!(out.ends_with("after\r\n"), "{what}: {out}");
         }
     }
 }
@@ -561,6 +577,86 @@ fn names_that_aws_prints_are_known_in_every_casing() {
     }
 }
 
+// -- lines wrapped at the terminal's edge ---------------------------------------
+
+/// What each program sent to a terminal 80 columns wide, as captured, for
+/// `GITHUB_TOKEN=` and a token that crosses its edge.
+#[test]
+fn a_token_wrapped_at_the_edge_is_hidden_as_shells_and_pagers_draw_it() {
+    for (what, text) in [
+        ("zsh, typed", "$ \x1b[K\x1b[?2004he\x08echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa GITHUB_TOKEN=ghp_0123456789abcdefg \r\x1b[Kh\rhijklmnopqrstuvwxyzA\x1b[?2004l\r\r\n"),
+        ("bash, typed", "$ echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa GITHUB_TOKEN=ghp_0123456789abcdefg \rhijklmnopqrstuvwxyzA\r\n"),
+        ("bash, pasted", "$ \x0700~echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa GITHUB_TOKEN=ghp_0123456789abcd \refghijklmnopqrstuvwxyzA\x0701~\r\n"),
+        ("less", "\x1b[?1049h\x1b[24;1H\x1b[?1h\x1b=\rA=1\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx GITHUB_TOKEN=ghp_0123456789ab \x08cdefghijklmnopqrstuvwxyzA tail\r\nB=2"),
+        ("less, after a search", "\x1b[?1049h\x1b[24;1H\x1b[?1h\x1b=\rA=1\x1b[m\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx GITHUB_TOKEN=ghp_0123456789ab\x1b[m \x08cdefghijklmnopqrstuvwxyzA tail\x1b[m\r\nB=2"),
+        ("less, drawn again", "\x1b[1;1H\x1b[KA=1\x1b[m\r\n\x1b[2;1H\x1b[Kxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx GITHUB_TOKEN=ghp_0123456789ab\x1b[m \x08\x1b[3;1H\x1b[KcdefghijklmnopqrstuvwxyzA tail\x1b[m\r\n\x1b[4;1H"),
+        ("vim", "\x1b[1;1HA=1\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx GITHUB_TOKEN=ghp_0123456789abb\x1b[3;1HcdefghijklmnopqrstuvwxyzA tail\r\nB=2"),
+        ("zsh, pasted", "$ \x1b[K\x1b[?2004h\x1b[7mecho aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa GITHUB_TOKEN=ghp_0123456789abcdefg\x1b[7mh\x1b[7mijklmnopqrstuvwxyzA\x1b[27m\x1b[K\x1b[A\x1b[18D\x1b[27me\x1b[27mc\x1b[27mh\x1b[27mo\x1b[27m \x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27ma\x1b[27m \x1b[27mG\x1b[27mI\x1b[27mT\x1b[27mH\x1b[27mU\x1b[27mB\x1b[27m_\x1b[27mT\x1b[27mO\x1b[27mK\x1b[27mE\x1b[27mN\x1b[27m=\x1b[27mg\x1b[27mh\x1b[27mp\x1b[27m_\x1b[27m0\x1b[27m1\x1b[27m2\x1b[27m3\x1b[27m4\x1b[27m5\x1b[27m6\x1b[27m7\x1b[27m8\x1b[27m9\x1b[27ma\x1b[27mb\x1b[27mc\x1b[27md\x1b[27me\x1b[27mf\x1b[27mgh\x1b[27mi\x1b[27mj\x1b[27mk\x1b[27ml\x1b[27mm\x1b[27mn\x1b[27mo\x1b[27mp\x1b[27mq\x1b[27mr\x1b[27ms\x1b[27mt\x1b[27mu\x1b[27mv\x1b[27mw\x1b[27mx\x1b[27my\x1b[27mz\x1b[27mA\x1b[?2004l"),
+    ] {
+        let every: Vec<usize> = (1..text.len()).collect();
+        let expected = through_at(80, text.as_bytes(), &[]);
+        assert_eq!(through_at(80, text.as_bytes(), &every), expected, "{what}");
+        // No four of the token's characters in a row, wherever they are.
+        let shown = printed(&expected).concat();
+        for part in HIDDEN.as_bytes().windows(4) {
+            let part = std::str::from_utf8(part).unwrap();
+            assert!(!shown.contains(part), "{what}: {part} in {expected:?}");
+        }
+        assert!(expected.contains("GITHUB_TOKEN"), "{what}: {expected:?}");
+        assert_eq!(controls(&expected), controls(text), "{what}");
+    }
+}
+
+#[test]
+fn a_value_on_the_row_after_its_name_is_hidden() {
+    let start = "$ export DB_PASSWORD=";
+    for (what, between) in [
+        ("a shell", " \r"),
+        ("zsh", " \r\x1b[Kh\r"),
+        ("less", " \x08"),
+        ("a full row and a new one", "\r\n"),
+        ("a move to the next row", "\x1b[2;1H"),
+    ] {
+        let columns = start.len() as u16;
+        let text = format!("{start}{between}{VALUE}\r\nnext\r\n");
+        let out = through_at(columns, text.as_bytes(), &[]);
+        assert!(!out.contains(&VALUE[1..]), "{what}: {out:?}");
+        assert!(out.ends_with("\r\nnext\r\n"), "{what}: {out:?}");
+    }
+    // The same in a wider terminal is two lines, and in a table two cells.
+    let text = format!("{start}\r\nready\r\n");
+    assert_eq!(through_at(80, text.as_bytes(), &[]), text);
+    let row = "| password: |\r\n| ready     |\r\n";
+    let out = through_at(13, row.as_bytes(), &[]);
+    assert!(out.contains("ready"), "{out}");
+    let padded = "Password:           \x1b[2;1Hrow two\r\n";
+    assert_eq!(through_at(20, padded.as_bytes(), &[]), padded);
+}
+
+/// A line put together by moving in its row, then taken off the screen.
+#[test]
+fn a_secret_put_together_in_its_row_is_hidden_and_other_text_there_is_not() {
+    for text in [
+        format!("password:\x1b[1C{VALUE}\r\n"),
+        format!("password:\x1b[20G{VALUE}\r\n"),
+        format!("password=hun\x08\x08\x08{VALUE}\r\n"),
+        format!("password:\x1b[1C{VALUE}\r\x1b[Kdone\r\n"),
+        format!("password:\x1b[1C{VALUE}\rall of that is written over now\r\n"),
+    ] {
+        let out = however_cut_at(80, &text);
+        assert!(!out.contains(&VALUE[3..]), "{text:?} gave {out:?}");
+        assert_eq!(controls(&out), controls(&text), "{text:?}");
+    }
+    for text in [
+        "\rloading 1%\rloading 20%\rloading 100%\r\n",
+        "token usage 1\rtoken usage 2\r\x1b[Kdone\r\n",
+        "a\x08b\x1b[5Cc\x1b[3Dd\x1b[2Ke\x1b[Af\r\n",
+    ] {
+        assert_eq!(however_cut_at(80, text), text);
+        assert_eq!(however_cut_at(7, text), text);
+    }
+}
+
 // -- output lost to a full queue --------------------------------------------------
 
 #[test]
@@ -646,13 +742,100 @@ fn a_long_value_with_spaces_is_hidden_to_its_own_end() {
     ] {
         for size in [1024, 40_000] {
             let cuts: Vec<usize> = (1..text.len()).step_by(size).collect();
-            let out = through(text.as_bytes(), &cuts);
+            let out = through_at(80, text.as_bytes(), &cuts);
             assert!(!out.contains(VALUE), "{:?}", &text[..30]);
             assert!(
                 out.trim_end_matches(' ').ends_with(end),
                 "{:?}",
                 &text[..30]
             );
+        }
+    }
+}
+
+/// Any mixture at all, bytes that are not text and moves over what is there
+/// included: read alike however it is cut, at any width.
+#[test]
+fn any_output_is_read_alike_however_it_is_cut_at_every_width() {
+    let long = "x".repeat(200);
+    let words = "x y ".repeat(300);
+    let pieces: [&[u8]; 44] = [
+        b"\r",
+        b"\n",
+        b"\x08",
+        b"\x1b[K",
+        b"\x1b[1K",
+        b"\x1b[2K",
+        b"\x1b[A",
+        b"\x1b[2A",
+        b"\x1b[B",
+        b"\x1b[3C",
+        b"\x1b[5D",
+        b"\x1b[7G",
+        b"\x1b[2;1H",
+        b"\x1b[H",
+        b"\x1b[2J",
+        b"\x1b[J",
+        b"\x1b[1m",
+        b"\x1b[?2004h",
+        b"\x1b[?1049h",
+        b"\x1b7",
+        b"\x1bM",
+        b"\x1bD",
+        b"\x1bE",
+        b"\t",
+        b" ",
+        b"\x1b]0;token=abc\x07",
+        "\u{6f22}\u{5b57}".as_bytes(),
+        b"\xff",
+        b"\xe6\xbc",
+        b"a",
+        TOKEN.as_bytes(),
+        b"password=",
+        b"\"token\": {",
+        b"\"a\": \"b\",",
+        b"}",
+        b"]",
+        b"\"",
+        b"\\",
+        b"Cookie: a=b; c=d",
+        b"-----BEGIN PRIVATE KEY-----",
+        b"-----END PRIVATE KEY-----",
+        b"QUJDREVGR0hJSktMTU5PUFFSU1RV",
+        long.as_bytes(),
+        words.as_bytes(),
+    ];
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let read = |columns: u16, output: &[u8], size: usize| {
+        let mut redactor = StreamRedactor::default();
+        redactor.resize(columns);
+        let mut out = Vec::new();
+        for chunk in output.chunks(size) {
+            out.extend(redactor.push(chunk));
+        }
+        out.extend(redactor.finish());
+        out
+    };
+    for round in 0..400 {
+        let output: Vec<u8> = (0..next(80) + 1)
+            .flat_map(|_| pieces[next(pieces.len())])
+            .copied()
+            .collect();
+        for columns in [0, 20, 80] {
+            let expected = read(columns, &output, usize::MAX);
+            for size in [1, 7, 1024] {
+                assert!(
+                    read(columns, &output, size) == expected,
+                    "round {round}, {columns} columns, {size} at a time: {:?}",
+                    String::from_utf8_lossy(&output)
+                );
+            }
         }
     }
 }

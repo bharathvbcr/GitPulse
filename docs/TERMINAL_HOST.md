@@ -300,6 +300,12 @@ it does not make one safe to share.
   cursor move and erase, and a rule sees one piece at a time, so a mask cannot
   take the rest of a screen with it. (An erase to the end of the line directly
   after a colour is not a cut: `grep` prints one inside every match.)
+* **Then each line as it is drawn.** A line that fills the terminal's width goes on
+  in the next row, and shells, `less` and `vim` move the cursor to get there. So
+  the pieces are also put together as the terminal shows them, at the width it had,
+  and the rules see that line too. This covers a wrapped token, a value on the row
+  after its name, and a line edited or put together within its own rows. A line is
+  followed for up to 4096 characters.
 * **A value in brackets** after a credential's name (`"credentials": {…}`,
   `"token": […]`) is taken out to the bracket that closes it, over several lines
   too. If nothing closes it, that ends at the next shell prompt, at another screen
@@ -325,12 +331,12 @@ it does not make one safe to share.
   marker stands for too, so readers can line it up with the live stream. A saved tail with a mask in it is not the last
   bytes printed; the app rebuilds a screen from such a tail instead of adding to it.
 
-What it can miss, because it does not know the screen the bytes draw:
+What it can miss, because it follows one line and not the whole screen:
 
-* a secret, or a name and its value, drawn in parts with cursor moves between
-  them: some full-screen programs, and a line edited key by key;
-* a secret wrapped onto another line, by the program or at the terminal's edge, or
-  whose value starts on the line after its name (YAML);
+* a secret, or a name and its value, drawn in parts in different places, as some
+  full-screen programs do;
+* a secret a program wraps before the terminal's edge, as in a pane, a table or a
+  box, or whose value starts on the line after its name (YAML);
 * a token run into the word before it (`okghp_…`), an unquoted value after its
   first word (`password: correct horse`), and names the rules do not know, such as
   `passphrase` or `mysql -p…`;

@@ -15,6 +15,12 @@
 //! a line's end, a cursor move, an erase. A rule sees one segment at a time, so a
 //! value ends there too and one secret never takes the rest of a screen with it.
 //!
+//! **Lines.** A line longer than the terminal is wide goes on in the next row,
+//! and what draws it there moves the cursor on the way: a shell being typed
+//! into, `less`, an editor. So the rules see each line a second time, as the
+//! cells the segments left in its rows ([`Line`]), and what they find there is
+//! taken out as well. That needs the terminal's width.
+//!
 //! **Values over more than one line.** A private key's lines are hidden for as
 //! long as lines like them follow its first. A value that opens a bracket after
 //! a credential's name is hidden to the bracket that closes it, or for
@@ -22,7 +28,7 @@
 //!
 //! **What this misses**, because it reads one line at a time and not the screen:
 //! a secret, or a name and its value, drawn in parts in different places (some
-//! full-screen programs), one wrapped onto another line, one
+//! full-screen programs), one a program wraps short of the terminal's edge, one
 //! encoded in some other form (base64, an image), a private key's lines without
 //! its first line, and any secret with no name beside it and no known shape.
 
@@ -33,6 +39,7 @@ use crate::ledger::redact::{
 };
 use crate::terminal::orchestrate::session_token_spans;
 use std::ops::Range;
+use unicode_width::UnicodeWidthChar;
 
 /// Most bytes of an unfinished segment held back. A longer one is saved in
 /// pieces.
@@ -52,6 +59,11 @@ const KEY_RUN_SURE: usize = 40;
 const KEY_GAP_MAX: u8 = 4;
 /// How much is hidden of a value in brackets that nothing closes.
 const NESTED_MAX: usize = 16 * 1024;
+/// Most cells of one line kept to see it as it is drawn, and how often one that
+/// may show a secret is looked at before it is cut.
+const CELLS_MAX: usize = 4096;
+const LOOKS_MAX: usize = 32;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 enum State {
     /// Printing.
@@ -94,6 +106,194 @@ struct KeyLines {
     after_line: bool,
 }
 
+/// Where the cursor goes after a segment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Move {
+    /// To the first column.
+    Return,
+    /// Down a row, in the same column.
+    Down,
+    /// To this column of some other row, counted from 0.
+    Row(usize),
+    /// Within the row: left, right, or to a column.
+    Left(usize),
+    Right(usize),
+    Column(usize),
+    /// Up this many rows, in the same column.
+    Up(usize),
+    /// Nowhere, erasing from the cursor, up to it, or the whole row.
+    EraseAfter,
+    EraseBefore,
+    EraseRow,
+    /// Somewhere that is not followed.
+    Away,
+}
+
+/// A character of the line as it is drawn, and where in `view` it was printed.
+/// The second cell of a wide one has no character of its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Cell {
+    is: Option<char>,
+    at: usize,
+}
+
+const BLANK: Cell = Cell {
+    is: Some(' '),
+    at: usize::MAX,
+};
+
+/// The line the cursor is on: every row it takes, end to end, so a column is a
+/// position's remainder by the terminal's width.
+#[derive(Debug, Clone, Default)]
+struct Line {
+    /// The terminal's width; 0 when it is not known, and no row is ever full.
+    width: usize,
+    /// Where the next character goes, and how far the line has been written.
+    at: usize,
+    len: usize,
+    /// The last character filled its row: the cursor is still on it.
+    full: bool,
+    /// The one segment printed on it: where in `view`, and where on the line.
+    only: Option<(Range<usize>, usize)>,
+    /// With more than one: what they left there, and all that they printed.
+    cells: Vec<Cell>,
+    printed: Vec<(usize, Cell)>,
+    /// How often it has been looked at for secrets.
+    looks: usize,
+}
+
+impl Line {
+    fn starting_at(width: usize, at: usize) -> Self {
+        Self {
+            width,
+            at,
+            len: at,
+            ..Self::default()
+        }
+    }
+
+    /// The position of the first column of the cursor's row.
+    fn row(&self) -> usize {
+        match self.width {
+            0 => 0,
+            width if self.full => self.at - width,
+            width => self.at - self.at % width,
+        }
+    }
+
+    /// Whether the row before `end` is written to its last cell with something
+    /// that a line goes on from: not a blank, nor the frame of a table.
+    fn goes_on_after(&self, end: usize, view: &[u8]) -> bool {
+        if self.width == 0 || end == 0 || end % self.width != 0 || self.len < end {
+            return false;
+        }
+        let last = if self.cells.is_empty() {
+            let Some((text, from)) = &self.only else {
+                return false;
+            };
+            let mut cells = Vec::new();
+            each_cell(&view[text.clone()], text.start, *from, |at, cell| {
+                if at + 2 >= end && at < end {
+                    cells.push(cell);
+                }
+            });
+            cells.last().copied()
+        } else {
+            self.cells.get(end - 1).copied()
+        };
+        last.is_some_and(|cell| {
+            cell.is.is_none_or(|is| {
+                !is.is_whitespace() && is != '|' && !matches!(is, '\u{2500}'..='\u{257f}')
+            })
+        })
+    }
+
+    /// Forgets the first `view` bytes held, which are before the line.
+    fn drop_first(&mut self, view: usize) {
+        if let Some((text, _)) = &mut self.only {
+            *text = text.start - view..text.end - view;
+        }
+        let cells = self.cells.iter_mut();
+        for cell in cells.chain(self.printed.iter_mut().map(|(_, cell)| cell)) {
+            if cell.at != usize::MAX {
+                cell.at -= view;
+            }
+        }
+    }
+
+    /// Whether the row that starts at `row` has at most its first cell written,
+    /// with what is printed there only to get into it: a space, or the last
+    /// character of the row before again.
+    fn is_blank_from(&self, row: usize, view: &[u8]) -> bool {
+        if self.len <= row {
+            return true;
+        }
+        let filler = |last: Option<char>, before: Option<char>| last == Some(' ') || last == before;
+        self.len == row + 1
+            && row > 0
+            && match &self.only {
+                Some((text, _)) => {
+                    let tail = one_byte_each(&view[text.end - text.len().min(8)..text.end]);
+                    let mut last = tail.chars().rev();
+                    filler(last.next(), last.next())
+                }
+                // What was erased there is blank.
+                None => {
+                    let cell = |at: usize| self.cells.get(at).map_or(Some(' '), |cell| cell.is);
+                    filler(cell(row), cell(row - 1))
+                }
+            }
+    }
+}
+
+/// Calls `cell` with the position of every cell that `text`, printed from the
+/// position `at`, takes. `start` is where `text` is in `view`.
+fn each_cell(text: &[u8], start: usize, mut at: usize, mut cell: impl FnMut(usize, Cell)) {
+    let mut offset = start;
+    for chunk in text.utf8_chunks() {
+        for (index, is) in chunk.valid().char_indices() {
+            let printed = offset + index;
+            if is == '\t' {
+                for _ in 0..8 - at % 8 {
+                    let is = Some(' ');
+                    cell(at, Cell { is, at: printed });
+                    at += 1;
+                }
+                continue;
+            }
+            let width = is.width().unwrap_or(0);
+            for part in 0..width {
+                let is = (part == 0).then_some(is);
+                cell(at, Cell { is, at: printed });
+                at += 1;
+            }
+        }
+        offset += chunk.valid().len();
+        for index in 0..chunk.invalid().len() {
+            let is = Some('?');
+            cell(
+                at,
+                Cell {
+                    is,
+                    at: offset + index,
+                },
+            );
+            at += 1;
+        }
+        offset += chunk.invalid().len();
+    }
+}
+
+/// How many cells `text` takes, printed from the position `at`.
+fn cells_of(text: &[u8], at: usize) -> usize {
+    if text.is_ascii() && !text.contains(&b'\t') {
+        return text.len();
+    }
+    let mut end = at;
+    each_cell(text, 0, at, |at, _| end = at + 1);
+    end - at
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct StreamRedactor {
     /// What is held, as printed.
@@ -105,9 +305,15 @@ pub(super) struct StreamRedactor {
     /// Where each finished segment ends: in `raw`, past what ended it, and in
     /// `view`, past its line feed.
     ends: Vec<(usize, usize)>,
-    /// Text in `view` that is a secret though no rule says so, each piece with
-    /// whether it is a secret's first.
+    /// The line the cursor is on, and how much is before it: what may be saved.
+    line: Line,
+    before: (usize, usize),
+    /// What the lines as they are drawn showed to be secret, in `view`: each
+    /// piece, and whether it is a secret's first.
     drawn: Vec<(Range<usize>, bool)>,
+    /// Values in brackets still open at the end of a line drawn, by where in
+    /// `view` that is.
+    drawn_open: Vec<(usize, Nested)>,
     /// The text of each finished string, in `raw`.
     strings: Vec<Range<usize>>,
     state: State,
@@ -119,6 +325,8 @@ pub(super) struct StreamRedactor {
     string_hidden: bool,
     /// Where in `view` no value in brackets goes on: a prompt, another screen.
     fresh: Vec<usize>,
+    /// What goes on where a line was cut, by where in `view` that is.
+    cuts: Vec<(usize, Carry)>,
     key: Option<KeyLines>,
     /// A value in brackets, and how much more of it is hidden at most.
     nested: Option<(Nested, usize)>,
@@ -134,12 +342,26 @@ impl StreamRedactor {
         }
     }
 
+    /// The terminal is `columns` wide from here on.
+    pub(super) fn resize(&mut self, columns: u16) {
+        let width = usize::from(columns);
+        if width != self.line.width {
+            // What is drawn again at the new size is drawn from the start.
+            self.end_segment(Move::Away);
+            self.line.width = width;
+        }
+    }
+
     /// Takes the next chunk and returns what may be saved now.
     pub(super) fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(chunk.len() + self.raw.len());
         for piece in chunk.chunks(HELD_MAX) {
             self.read(piece);
             self.save_finished(&mut out);
+            if self.raw.len() >= HELD_MAX {
+                self.cut_line(self.ends.last().copied().unwrap_or_default());
+                self.save_finished(&mut out);
+            }
             while self.raw.len() >= HELD_MAX {
                 self.save_piece(&mut out);
             }
@@ -151,7 +373,7 @@ impl StreamRedactor {
     fn flush(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         self.end_text();
-        self.end_segment();
+        self.end_segment(Move::Away);
         self.save_finished(&mut out);
         out
     }
@@ -242,7 +464,9 @@ impl StreamRedactor {
         match self.state {
             State::Ground => match byte {
                 0x1b => self.state = State::Escape(here - 1),
-                b'\n' | b'\r' | 0x08 | 0x0b | 0x0c => self.end_segment(),
+                b'\r' => self.end_segment(Move::Return),
+                0x08 => self.end_segment(Move::Left(1)),
+                b'\n' | 0x0b | 0x0c => self.end_segment(Move::Down),
                 _ => {}
             },
             State::Escape(start) => match byte {
@@ -265,7 +489,11 @@ impl StreamRedactor {
                 // after an intermediate, where the same byte means a font.
                 b'7' | b'8' | b'D' | b'E' | b'M' | b'c' if here - start == 2 => {
                     self.state = State::Ground;
-                    self.end_segment();
+                    self.end_segment(match byte {
+                        b'D' => Move::Down,
+                        b'E' => Move::Row(0),
+                        _ => Move::Away,
+                    });
                 }
                 // The other sequences of two that are in use, and a font's name.
                 b'=' | b'>' | b'H' | b'Z' => self.state = State::Ground,
@@ -325,31 +553,50 @@ impl StreamRedactor {
                     .split(|b| *b == b';')
                     .any(|mode| of.contains(&mode))
         };
-        match last[0] {
-            b'm' => self.coloured = Some(self.raw.len()),
+        let to = match last[0] {
+            b'm' => {
+                self.coloured = Some(self.raw.len());
+                return;
+            }
             // `grep` and `gcc` erase the rest of the line after every colour.
             // The next character is printed right after the last one.
-            b'K' if matches!(parameters, b"" | b"0") && self.coloured == Some(start) => {}
+            b'K' if matches!(parameters, b"" | b"0") && self.coloured == Some(start) => return,
+            b'K' => match number(0, 0) {
+                0 => Move::EraseAfter,
+                1 => Move::EraseBefore,
+                _ => Move::EraseRow,
+            },
             b'h' | b'l' if mode(&[b"47", b"1047", b"1049"]) => {
-                self.end_segment();
+                self.end_segment(Move::Away);
                 self.fresh.push(self.view.len());
+                return;
             }
             // A shell takes a line: its prompt is there, or comes next.
             b'h' if mode(&[b"2004"]) => {
-                self.end_segment();
+                self.end_segment(Move::Right(0));
                 self.fresh.push(self.view.len());
+                return;
             }
+            b'h' | b'l' => return,
             b'J' => {
                 let whole = number(0, 0) >= 2;
-                self.end_segment();
+                self.end_segment(Move::Away);
                 if whole {
                     self.fresh.push(self.view.len());
                 }
+                return;
             }
-            b'h' | b'l' | b'c' | b'g' | b'n' | b'p' | b'q' | b't' => {}
-            b'u' if private => {}
-            _ => self.end_segment(),
-        }
+            b'c' | b'g' | b'n' | b'p' | b'q' | b't' => return,
+            b'u' if private => return,
+            b'H' | b'f' => Move::Row(number(1, 1) - 1),
+            b'E' | b'F' => Move::Row(0),
+            b'A' => Move::Up(number(0, 1)),
+            b'C' | b'a' => Move::Right(number(0, 1)),
+            b'D' => Move::Left(number(0, 1)),
+            b'G' | b'`' => Move::Column(number(0, 1) - 1),
+            _ => Move::Away,
+        };
+        self.end_segment(to);
     }
 
     fn end_string(&mut self, text: usize, end: usize) {
@@ -375,24 +622,260 @@ impl StreamRedactor {
     }
 
     /// The next character is printed somewhere else: the text since the last
-    /// such move is a segment.
-    fn end_segment(&mut self) {
+    /// such move is a segment, and is now part of the line.
+    fn end_segment(&mut self, to: Move) {
+        let from = self.ends.last().map_or(0, |(_, view)| *view);
+        let text = from..self.view.len();
         self.view.push(b'\n');
         self.ends.push((self.raw.len(), self.view.len()));
         self.coloured = None;
+        self.draw(text);
+        self.go(to);
+    }
+
+    // -- the line as it is drawn ----------------------------------------------
+
+    /// Adds the segment `text` of `view` to the line.
+    fn draw(&mut self, text: Range<usize>) {
+        if text.is_empty() {
+            return;
+        }
+        let line = &mut self.line;
+        let from = line.at;
+        line.at += cells_of(&self.view[text.clone()], from);
+        line.full = line.width > 0 && line.at > from && line.at % line.width == 0;
+        line.len = line.len.max(line.at);
+        if line.only.is_none() && line.cells.is_empty() {
+            line.only = Some((text, from));
+            return;
+        }
+        if line.len > CELLS_MAX || line.looks >= LOOKS_MAX {
+            let earlier = self.ends.len().checked_sub(2).map(|last| self.ends[last]);
+            let (at, full) = (line.at, line.full);
+            (line.at, line.full) = (from, false);
+            self.cut_line(earlier.unwrap_or_default());
+            let line = &mut self.line;
+            let past = at - from;
+            line.only = Some((text, line.at));
+            line.at += past;
+            line.len = line.at;
+            line.full = full;
+            return;
+        }
+        if let Some((first, from)) = self.line.only.take() {
+            self.place(first, from);
+        }
+        // Looked at before a character of it is printed over, and is gone.
+        let mut over = false;
+        let cells = &self.line.cells;
+        each_cell(&self.view[text.clone()], text.start, from, |at, cell| {
+            over |= cells
+                .get(at)
+                .is_some_and(|was| was.is != Some(' ') && was.is != cell.is);
+        });
+        if over {
+            self.look();
+        }
+        self.place(text, from);
+    }
+
+    fn place(&mut self, text: Range<usize>, from: usize) {
+        let Line { cells, printed, .. } = &mut self.line;
+        each_cell(&self.view[text.clone()], text.start, from, |at, cell| {
+            if cells.len() <= at {
+                cells.resize(at + 1, BLANK);
+            }
+            cells[at] = cell;
+            printed.push((at, cell));
+        });
+    }
+
+    fn erase(&mut self, range: Range<usize>) {
+        if range.start >= self.line.len {
+            return;
+        }
+        if let Some((first, from)) = self.line.only.take() {
+            self.place(first, from);
+        }
+        let end = range.end.min(self.line.cells.len());
+        let start = range.start.min(end);
+        if self.line.cells[start..end]
+            .iter()
+            .any(|cell| cell.is != Some(' '))
+        {
+            self.look();
+        }
+        self.line.cells[start..end].fill(BLANK);
+        if end == self.line.cells.len() {
+            self.line.cells.truncate(start);
+            self.line.len = self.line.len.min(start.max(self.line.at));
+        }
+    }
+
+    fn go(&mut self, to: Move) {
+        let row = self.line.row();
+        let (width, at) = (self.line.width, self.line.at);
+        let last = |at: usize| {
+            if width == 0 {
+                at
+            } else {
+                at.min(row + width - 1)
+            }
+        };
+        let row_end = if width == 0 { usize::MAX } else { row + width };
+        let next = match to {
+            Move::Return => row,
+            // Nothing moved.
+            Move::Right(0) => return,
+            Move::Left(by) => last(at).saturating_sub(by).max(row),
+            Move::Right(by) => last(at.saturating_add(by)),
+            Move::Column(column) => last(row.saturating_add(column)),
+            Move::Up(rows) if width > 0 && rows <= row / width => last(at) - rows * width,
+            Move::EraseAfter => return self.erase(last(at)..row_end),
+            Move::EraseBefore => return self.erase(row..last(at) + 1),
+            Move::EraseRow => return self.erase(row..row_end),
+            // The next row, from its start: more of the line when this one is
+            // full to its edge.
+            Move::Down | Move::Row(0)
+                if (to != Move::Down || at == row || self.line.full)
+                    && self.line.len == row_end
+                    && self.line.goes_on_after(row_end, &self.view) =>
+            {
+                row_end
+            }
+            // The row it is in already, which the last one went on into.
+            Move::Row(0)
+                if at <= row + 1
+                    && self.line.is_blank_from(row, &self.view)
+                    && self.line.goes_on_after(row, &self.view) =>
+            {
+                row
+            }
+            Move::Down | Move::Up(_) => return self.end_line(last(at) - row),
+            Move::Row(column) => return self.end_line(column),
+            Move::Away => return self.end_line(0),
+        };
+        self.line.at = next;
+        self.line.full = false;
+    }
+
+    /// Nothing more is printed on the line: what is held of it may be saved.
+    fn end_line(&mut self, column: usize) {
+        self.look();
+        if !self.line.cells.is_empty() {
+            let text = self.drawn_text().0;
+            if let (GoesOn::Nested(nested), true) = (goes_on(&text), opens_block(&text)) {
+                self.drawn_open.push((self.view.len(), nested));
+            }
+        }
+        self.line = Line::starting_at(self.line.width, column);
+        self.before = self.ends.last().copied().unwrap_or_default();
+    }
+
+    /// The same for a line that goes on but is too long to hold: what is printed
+    /// of it up to `end`, in `raw` and in `view`, may be saved. What it was in
+    /// the middle of there goes on.
+    fn cut_line(&mut self, end: (usize, usize)) {
+        if end.1 == 0 {
+            return;
+        }
+        self.look();
+        let text = match &self.line.only {
+            Some((text, _)) => one_byte_each(&self.view[text.clone()]),
+            None => self.drawn_text().0,
+        };
+        let carry = match goes_on(&text) {
+            GoesOn::Nothing | GoesOn::Nested(_) => Carry::Nothing,
+            GoesOn::Word => Carry::Next,
+            GoesOn::Quote(quote, level) => Carry::Quote(quote, level),
+            GoesOn::Line => Carry::Line,
+        };
+        self.cuts.push((end.1, carry));
+        let column = self.line.at - self.line.row();
+        self.line = Line::starting_at(self.line.width, column);
+        self.before = end;
+    }
+
+    /// The line as it is drawn, and where in `view` each character of it is.
+    fn drawn_text(&self) -> (String, Vec<(usize, usize, usize)>) {
+        let mut text = String::with_capacity(self.line.cells.len());
+        let mut from = Vec::with_capacity(self.line.cells.len());
+        for (position, cell) in self.line.cells.iter().enumerate() {
+            if let Some(is) = cell.is {
+                from.push((text.len(), position, cell.at));
+                text.push(is);
+            }
+        }
+        (text, from)
+    }
+
+    /// Finds the secrets in the line as it is drawn, which none of its segments
+    /// may show.
+    fn look(&mut self) {
+        if self.line.cells.is_empty() {
+            return;
+        }
+        let (text, from) = self.drawn_text();
+        if !may_hold_secret(text.as_bytes()) {
+            return;
+        }
+        self.line.looks += 1;
+        let spans = secret_spans(&text).into_iter().map(|span| span.secret);
+        for secret in spans.chain(session_token_spans(&text)) {
+            let index = |offset: usize| from.partition_point(|(at, _, _)| *at < offset);
+            let of = &from[index(secret.start)..index(secret.end)];
+            let mut pieces: Vec<Range<usize>> = Vec::new();
+            let mut take = |at: usize| {
+                if at == usize::MAX {
+                    return;
+                }
+                let width = self.view[at..].utf8_chunks().next().map_or(1, |chunk| {
+                    chunk.valid().chars().next().map_or(1, char::len_utf8)
+                });
+                match pieces.last_mut() {
+                    Some(last) if last.end == at => last.end = at + width,
+                    _ => pieces.push(at..at + width),
+                }
+            };
+            for (_, _, at) in of {
+                take(*at);
+            }
+            // The same characters printed there before: a shell draws the first
+            // one of a row twice.
+            let (Some(first), Some(last)) = (of.first(), of.last()) else {
+                continue;
+            };
+            for (position, cell) in &self.line.printed {
+                if (first.1..=last.1).contains(position)
+                    && self.line.cells[*position] != *cell
+                    && self.line.cells[*position].is == cell.is
+                {
+                    take(cell.at);
+                }
+            }
+            let start = pieces.iter().map(|piece| piece.start).min();
+            self.drawn.extend(
+                pieces
+                    .into_iter()
+                    .map(|piece| (piece.clone(), Some(piece.start) == start)),
+            );
+        }
     }
 
     // -- saving ---------------------------------------------------------------
 
-    /// Moves every finished segment to `out`, redacted.
+    /// Moves every finished line to `out`, redacted.
     fn save_finished(&mut self, out: &mut Vec<u8>) {
-        let Some(&(raw_end, view_end)) = self.ends.last() else {
+        let (raw_end, view_end) = std::mem::take(&mut self.before);
+        if view_end == 0 {
             return;
-        };
+        }
         let clean = self.key.is_none()
             && self.nested.is_none()
             && self.carry == Carry::Nothing
+            && self.cuts.is_empty()
             && self.drawn.is_empty()
+            && self.drawn_open.is_empty()
             && !self.string_hidden
             && !may_hold_secret(&self.view[..view_end])
             && self
@@ -404,12 +887,19 @@ impl StreamRedactor {
         } else {
             let mut from = 0;
             let mut secrets = Vec::new();
-            for index in 0..self.ends.len() {
+            let finished = self.ends.partition_point(|(_, view)| *view <= view_end);
+            for index in 0..finished {
                 let end = self.ends[index].1;
                 // Without the line feed that ends it.
                 secrets.extend(self.segment_secrets(from..end - 1, true).0);
+                for (_, nested) in self.drawn_open.iter().filter(|(at, _)| *at == end) {
+                    self.nested = Some((*nested, NESTED_MAX));
+                }
                 if self.fresh.contains(&end) {
                     self.nested = None;
+                }
+                for (_, carry) in self.cuts.iter().filter(|(at, _)| *at == end) {
+                    self.carry = *carry;
                 }
                 from = end;
             }
@@ -437,6 +927,7 @@ impl StreamRedactor {
                 let (secrets, _) = self.segment_secrets(0..self.view.len(), false);
                 self.save(target, &secrets, out);
                 self.string_hidden = hidden;
+                self.pass(self.view.len());
                 self.drop_first(target, self.view.len());
                 self.state = match self.state {
                     State::TextEscape { .. } => State::TextEscape { text: 0, osc },
@@ -473,8 +964,10 @@ impl StreamRedactor {
             self.raw_offset(cut)
         };
         self.save(raw_cut, &secrets, out);
+        self.pass(cut);
         let rest = self.raw.split_off(raw_cut);
         *self = Self {
+            line: std::mem::take(&mut self.line),
             // The first part's own have ended where it does, unless the cut is
             // inside one: a later one is seen again in the rest.
             carry: if inside {
@@ -492,6 +985,7 @@ impl StreamRedactor {
             self.end_text();
             let (len, view) = (self.raw.len(), self.view.len());
             self.save(len, &[], out);
+            self.pass(view);
             self.drop_first(len, view);
         }
     }
@@ -512,6 +1006,13 @@ impl StreamRedactor {
             GoesOn::Word | GoesOn::Nothing if self.nested.is_some() => Carry::Nothing,
             GoesOn::Word | GoesOn::Nothing => Carry::Word,
         }
+    }
+
+    /// The cursor is past the first `view` bytes of a segment that is not yet
+    /// part of the line.
+    fn pass(&mut self, view: usize) {
+        let at = self.line.at + cells_of(&self.view[..view], self.line.at);
+        self.line = Line::starting_at(self.line.width, at);
     }
 
     /// The secrets in one segment of `view`, and in each what it was known by.
@@ -704,14 +1205,17 @@ impl StreamRedactor {
             *in_raw -= raw;
             *in_view -= view;
         }
+        self.line.drop_first(view);
         self.drawn.retain(|(piece, _)| piece.start >= view);
         for (piece, _) in &mut self.drawn {
             *piece = piece.start - view..piece.end - view;
         }
+        self.cuts.clear();
         self.fresh.retain(|at| *at > view);
         for at in &mut self.fresh {
             *at -= view;
         }
+        self.drawn_open.clear();
         self.strings.retain(|text| text.start >= raw);
         for text in &mut self.strings {
             *text = text.start - raw..text.end - raw;

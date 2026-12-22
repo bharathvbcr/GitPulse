@@ -82,6 +82,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
@@ -172,7 +173,8 @@ enum Op {
     /// its id is replaced, unless it was another run's: that one is kept
     /// under a name of its own.
     Open(String, Option<String>),
-    Data(String, Vec<u8>),
+    /// Output, and how wide the terminal was as it was printed.
+    Data(String, Vec<u8>, u16),
     Gap(String, u64),
     /// The session ended: sync and release its file.
     Close(String),
@@ -184,7 +186,7 @@ impl Op {
     fn session(&self) -> &str {
         match self {
             Op::Open(session, _)
-            | Op::Data(session, _)
+            | Op::Data(session, ..)
             | Op::Gap(session, _)
             | Op::Close(session)
             | Op::Discard(session) => session,
@@ -221,9 +223,9 @@ impl<'a> Batch<'a> {
     fn next(&mut self) -> Option<Op> {
         let mut op = self.ops.pop_front()?;
         self.current = Some(op.session().to_owned());
-        if let Op::Data(session, output) = &mut op {
-            while let Some(Op::Data(next, more)) = self.ops.front() {
-                if next != session || output.len() + more.len() > WRITE_MAX {
+        if let Op::Data(session, output, columns) = &mut op {
+            while let Some(Op::Data(next, more, at)) = self.ops.front() {
+                if next != session || at != columns || output.len() + more.len() > WRITE_MAX {
                     break;
                 }
                 output.extend_from_slice(more);
@@ -336,11 +338,17 @@ pub(super) struct Transcripts {
 struct SessionTap {
     inner: Arc<Inner>,
     session: String,
+    columns: AtomicU16,
 }
 
 impl Tap for SessionTap {
     fn chunk(&self, data: &[u8]) {
-        self.inner.push_data(&self.session, data);
+        let columns = self.columns.load(Ordering::Acquire);
+        self.inner.push_data(&self.session, data, columns);
+    }
+
+    fn columns(&self, columns: u16) {
+        self.columns.store(columns, Ordering::Release);
     }
 }
 
@@ -427,6 +435,7 @@ impl Transcripts {
         Ok(Arc::new(SessionTap {
             inner: self.inner.clone(),
             session: session.to_owned(),
+            columns: AtomicU16::new(0),
         }))
     }
 
@@ -558,7 +567,7 @@ impl Inner {
 
     // -- the reader's side: never waits on the disk -------------------------
 
-    fn push_data(&self, session: &str, data: &[u8]) {
+    fn push_data(&self, session: &str, data: &[u8], columns: u16) {
         if data.is_empty() {
             return;
         }
@@ -575,7 +584,7 @@ impl Inner {
             return;
         }
         queue.mark_gap(session, OP_COST);
-        queue.push(Op::Data(session.to_owned(), owned), cost);
+        queue.push(Op::Data(session.to_owned(), owned, columns), cost);
         drop(queue);
         self.work.notify_one();
     }
@@ -665,7 +674,7 @@ impl Inner {
 
     fn apply(&self, op: Op) {
         #[cfg(test)]
-        if let Op::Data(session, _) = &op {
+        if let Op::Data(session, ..) = &op {
             if lock(&self.panic_on).as_deref() == Some(session.as_str()) {
                 panic!("a test made the transcript writer panic on {session}");
             }
@@ -696,14 +705,16 @@ impl Inner {
                     self.enforce();
                 }
             }
-            Op::Data(session, bytes) => {
+            Op::Data(session, bytes, columns) => {
                 if self.failed(&session) {
                     return;
                 }
-                let safe = lock(&self.redactors)
-                    .entry(session.clone())
-                    .or_default()
-                    .push(&bytes);
+                let safe = {
+                    let mut redactors = lock(&self.redactors);
+                    let redactor = redactors.entry(session.clone()).or_default();
+                    redactor.resize(columns);
+                    redactor.push(&bytes)
+                };
                 self.append(&session, &safe);
                 self.count_written(&session, bytes.len() as u64);
             }
