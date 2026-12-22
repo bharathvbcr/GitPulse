@@ -103,8 +103,8 @@
     onboardingStore,
     openSetupWizard,
   } from "./lib/tools/onboardingStore";
+  import { activeOnboardingSurface } from "./lib/tools/onboardingCoordinator";
 
-  const showFirstRunCard = onboardingStore.showFirstRunCard;
   const setupWizard = onboardingStore.wizard;
   const onboardingActionError = onboardingStore.actionError;
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
@@ -1917,7 +1917,7 @@
       class="bottom-10 right-6"
     />
 
-    {#if $showFirstRunCard}
+    {#if $activeOnboardingSurface === "first-run-card"}
       <div
         style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
         role="status"
