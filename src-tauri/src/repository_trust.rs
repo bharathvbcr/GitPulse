@@ -226,6 +226,19 @@ struct Grant {
     /// for a person reading `--list`, never an input to whether a grant admits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     granted_at: Option<u64>,
+    /// Whether a development build of 2026-12-19 to 2026-12-21 put a token in the record.
+    /// The token admits nothing; see [`widened_by_pack`] for the one use of the mark.
+    #[serde(
+        default,
+        rename = "portable",
+        deserialize_with = "present",
+        skip_serializing
+    )]
+    had_token: bool,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Option::<serde::de::IgnoredAny>::deserialize(deserializer).map(|value| value.is_some())
 }
 
 const GRANT_VERSION: u32 = 2;
@@ -463,317 +476,34 @@ fn metadata_target(base: &Path, raw: &str) -> Result<PathBuf, CommandError> {
     })
 }
 
-const MAX_RELOCATION_CLIMB_DEPTH: usize = 4;
-
-fn lexical_normalize(path: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    return None;
-                }
-            }
-            Component::Normal(seg) => out.push(seg),
-        }
-    }
-    Some(out)
-}
-
-fn relative_path_between(from: &Path, to: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    let from_norm = lexical_normalize(from)?;
-    let to_norm = lexical_normalize(to)?;
-    let from_comps: Vec<Component<'_>> = from_norm.components().collect();
-    let to_comps: Vec<Component<'_>> = to_norm.components().collect();
-    if from_comps.first() != to_comps.first() {
-        return None;
-    }
-    let mut common = 0usize;
-    while common < from_comps.len()
-        && common < to_comps.len()
-        && from_comps[common] == to_comps[common]
-    {
-        common += 1;
-    }
-    let mut rel = PathBuf::new();
-    for comp in &from_comps[common..] {
-        if matches!(comp, Component::Normal(_)) {
-            rel.push("..");
-        } else {
-            return None;
-        }
-    }
-    for comp in &to_comps[common..] {
-        rel.push(comp.as_os_str());
-    }
-    if rel.as_os_str().is_empty() {
-        rel.push(".");
-    }
-    Some(rel)
-}
-
-fn rel_climb_depth(rel: &Path) -> usize {
-    rel.components()
-        .filter(|c| matches!(c, std::path::Component::ParentDir))
-        .count()
-}
-
-/// Splits a stale absolute `gitdir:` target `<old_common>/worktrees/<name>` into
-/// `(old_common, name)`. Fails closed on relative paths, control chars, or
-/// unsafe worktree entry names.
-fn extract_stale_worktree_admin(raw: &str) -> Option<(PathBuf, String)> {
-    let trimmed = raw.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    let raw_path = Path::new(trimmed);
-    if !raw_path.is_absolute() {
-        return None;
-    }
-    let normalized = lexical_normalize(raw_path)?;
-    let wt_name = normalized.file_name()?.to_str()?;
-    if wt_name.is_empty()
-        || wt_name == "."
-        || wt_name == ".."
-        || wt_name.contains('/')
-        || wt_name.contains('\\')
-    {
-        return None;
-    }
-    let wt_parent = normalized.parent()?;
-    if wt_parent.file_name()? != std::ffi::OsStr::new("worktrees") {
-        return None;
-    }
-    let old_common = wt_parent.parent()?;
-    if old_common.as_os_str().is_empty() {
-        return None;
-    }
-    Some((old_common.to_path_buf(), wt_name.to_owned()))
-}
-
-fn verify_relocation_boundary(
-    checkout: &Path,
-    old_common: &Path,
-    wt_name: &str,
-    candidate_common: &Path,
-) -> Option<PathBuf> {
-    let common_canon = candidate_common.canonicalize().ok()?;
-    if !common_canon.join("objects").is_dir() {
-        return None;
-    }
-    let admin_dir = common_canon.join("worktrees").join(wt_name);
-    let admin_meta = fs::symlink_metadata(&admin_dir).ok()?;
-    if admin_meta.file_type().is_symlink() || !admin_meta.is_dir() {
-        return None;
-    }
-    let head_meta = fs::symlink_metadata(admin_dir.join("HEAD")).ok()?;
-    if head_meta.file_type().is_symlink() || !head_meta.is_file() {
-        return None;
-    }
-    let common_ptr_raw = bounded_text(&admin_dir.join("commondir"), MAX_METADATA).ok()?;
-    let resolved_common = metadata_target(&admin_dir, &common_ptr_raw)
-        .ok()?
-        .canonicalize()
-        .ok()?;
-    if resolved_common != common_canon {
-        return None;
-    }
-
-    let back_raw = bounded_text(&admin_dir.join("gitdir"), MAX_METADATA).ok()?;
-    let back_trimmed = back_raw.trim_end_matches(['\r', '\n']);
-    if back_trimmed.is_empty() || back_trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    let back_path = Path::new(back_trimmed);
-    if back_path.file_name() != Some(std::ffi::OsStr::new(".git")) {
-        return None;
-    }
-    if !back_path.is_absolute() {
-        let holder = admin_dir.join(back_path).parent()?.canonicalize().ok()?;
-        return (holder == checkout).then_some(common_canon);
-    }
-    // Stale absolute back-pointer must not point at an existing live checkout elsewhere.
-    if fs::symlink_metadata(back_path).is_ok() {
-        return None;
-    }
-    let old_checkout = lexical_normalize(back_path.parent()?)?;
-    let old_rel = relative_path_between(old_common, &old_checkout)?;
-    let new_rel = relative_path_between(&common_canon, checkout)?;
-    if old_rel != new_rel || rel_climb_depth(&new_rel) > MAX_RELOCATION_CLIMB_DEPTH {
-        return None;
-    }
-    Some(common_canon)
-}
-
-fn discover_candidate_common_dirs(
-    checkout: &Path,
-    old_common: &Path,
-    wt_name: &str,
-) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut add = |cand: PathBuf| {
-        if !seen.insert(cand.clone()) {
-            return;
-        }
-        let admin = cand.join("worktrees").join(wt_name);
-        if let Ok(meta) = fs::symlink_metadata(&admin) {
-            if !meta.file_type().is_symlink() && meta.is_dir() {
-                candidates.push(cand);
-            }
-        }
-    };
-
-    let old_is_dot_git = old_common.file_name() == Some(std::ffi::OsStr::new(".git"));
-    let old_primary_name = if old_is_dot_git {
-        old_common.parent().and_then(Path::file_name)
-    } else {
-        old_common.file_name()
-    };
-
-    let mut cur = checkout.to_path_buf();
-    for _ in 0..MAX_RELOCATION_CLIMB_DEPTH {
-        let Some(parent) = cur.parent().map(Path::to_path_buf) else {
-            break;
-        };
-        if parent == cur {
-            break;
-        }
-        add(parent.join(".git"));
-        if let Some(name) = old_primary_name {
-            if old_is_dot_git {
-                add(parent.join(name).join(".git"));
-            } else {
-                add(parent.join(name));
-            }
-        }
-        cur = parent;
-    }
-    candidates
-}
-
-fn run_bounded_worktree_repair(common_canon: &Path, checkout: &Path) -> bool {
-    let primary = if common_canon.file_name() == Some(std::ffi::OsStr::new(".git")) {
-        common_canon.parent().unwrap_or(common_canon)
-    } else {
-        common_canon
-    };
-    let Some(primary_str) = primary.to_str() else {
-        return false;
-    };
-    let Some(checkout_str) = checkout.to_str() else {
-        return false;
-    };
-    let mut argv: Vec<&str> = vec![
-        "-C",
-        primary_str,
-        "-c",
-        "core.hooksPath=/dev/null",
-        "worktree",
-        "repair",
-    ];
-    if crate::engine::git_cli::git_supports(crate::engine::git_cli::WORKTREE_RELATIVE_PATHS) {
-        argv.push("--relative-paths");
-    }
-    argv.push(checkout_str);
-    let empty_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let env = [
-        ("GIT_CONFIG_NOSYSTEM", "1"),
-        ("GIT_CONFIG_GLOBAL", empty_cfg),
-    ];
-    crate::engine::git_cli::git_global_observed_with_env(
-        &argv,
-        crate::engine::process::DEFAULT_TIMEOUT,
-        &mut (),
-        &env,
-    )
-    .is_ok_and(|run| run.success && !run.cancelled)
-}
-
-fn try_repair_relocated_worktree_inner(worktree: &Path, known_common: Option<&Path>) -> bool {
-    let Ok(checkout) = worktree.canonicalize() else {
-        return false;
-    };
-    if !checkout.is_dir() {
-        return false;
-    }
-    let dotgit = checkout.join(".git");
-    let Ok(dot_meta) = fs::symlink_metadata(&dotgit) else {
-        return false;
-    };
-    if dot_meta.file_type().is_symlink() || !dot_meta.is_file() {
-        return false;
-    }
-    let Ok(contents) = bounded_text(&dotgit, MAX_METADATA) else {
-        return false;
-    };
-    let Some(raw_target) = contents.strip_prefix("gitdir: ") else {
-        return false;
-    };
-    let Some((old_common, wt_name)) = extract_stale_worktree_admin(raw_target) else {
-        return false;
-    };
-    let stale_target = Path::new(raw_target.trim_end_matches(['\r', '\n']));
-    // Only repair when the existing absolute pointer target is actually missing.
-    if fs::symlink_metadata(stale_target).is_ok() {
-        return false;
-    }
-
-    let candidates: Vec<PathBuf> = match known_common {
-        Some(common) => vec![common.to_path_buf()],
-        None => discover_candidate_common_dirs(&checkout, &old_common, &wt_name),
-    };
-    let Some(matched_common) = candidates
-        .iter()
-        .find_map(|cand| verify_relocation_boundary(&checkout, &old_common, &wt_name, cand))
-    else {
-        return false;
-    };
-    run_bounded_worktree_repair(&matched_common, &checkout)
-}
-
-/// Bounded relocation repair preflight for a linked worktree when the caller
-/// already holds an admitted primary repository's common Git directory.
-pub(crate) fn try_repair_relocated_worktree_for_repo(
-    worktree: &Path,
-    primary_common: &Path,
-) -> bool {
-    try_repair_relocated_worktree_inner(worktree, Some(primary_common))
-}
-
+/// Which repository `repo_path` belongs to, read from the disk and never written to it.
+///
+/// A worktree and its repository name each other, and both have to do so already: making
+/// them agree, as `git worktree repair` does, would let a directory join an approved
+/// repository by asking to.
 fn identity(repo_path: &str) -> Result<Identity, CommandError> {
     let checkout = directory(&crate::engine::git_cli::validate_repo_path(repo_path)?)?;
     let dotgit = checkout.path.join(".git");
-    let read_git_path = |dotgit: &Path| -> Result<PathBuf, CommandError> {
-        if dotgit.is_dir() {
-            Ok(dotgit.to_path_buf())
-        } else if dotgit.is_file() {
-            let contents = bounded_text(dotgit, MAX_METADATA)?;
-            let raw = contents
-                .strip_prefix("gitdir: ")
-                .ok_or("Invalid .git file: expected gitdir pointer")?;
-            metadata_target(&checkout.path, raw)
-        } else {
-            Ok(checkout.path.clone())
+    let git_path = if dotgit.is_dir() {
+        dotgit
+    } else if dotgit.is_file() {
+        let contents = bounded_text(&dotgit, MAX_METADATA)?;
+        let raw = contents
+            .strip_prefix("gitdir: ")
+            .ok_or("Invalid .git file: expected gitdir pointer")?;
+        let target = metadata_target(&checkout.path, raw)?;
+        if matches!(fs::symlink_metadata(&target), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(format!(
+                "This worktree points at {target:?}, which is not there. If it was moved, run `git worktree repair` with its path in its repository."
+            )
+            .into());
         }
+        target
+    } else {
+        checkout.path.clone()
     };
-    let git_path = read_git_path(&dotgit)?;
-    let git_dir = match directory(&git_path) {
-        Ok(dir) => dir,
-        Err(first_err) => {
-            if try_repair_relocated_worktree_inner(&checkout.path, None) {
-                let repaired_git_path = read_git_path(&dotgit)?;
-                directory(&repaired_git_path)?
-            } else {
-                return Err(first_err);
-            }
-        }
-    };
+    let git_dir = directory(&git_path)?;
     let common_pointer = git_dir.path.join("commondir");
     let common_dir = match fs::symlink_metadata(&common_pointer) {
         Ok(_) => directory(&metadata_target(
@@ -1156,6 +886,21 @@ fn legacy_records(root: &Path, checkout: &Path) -> Vec<PathBuf> {
     )
 }
 
+/// Whether `grant` may be an approval of one checkout that `workspace pack` in those builds
+/// rewrote as an approval of its whole repository: it carries their token, and the older
+/// record of that checkout is still there. A person who approved the repository again in one
+/// of them left the same two records, and is asked once more.
+fn widened_by_pack(root: &Path, grant: &Grant) -> Result<bool, CommandError> {
+    Ok(grant.had_token
+        && stored_first::<Identity>(&legacy_records(root, &grant.approved.path))?.is_some_and(
+            |saved| {
+                saved.version == 1
+                    && saved.checkout.same_persisted_object(&grant.approved)
+                    && saved.common_dir.same_persisted_object(&grant.repository)
+            },
+        ))
+}
+
 /// Reads the stable filename first. A damaged stable record fails closed;
 /// the previous `DefaultHasher` name is only used when the stable one is absent.
 fn stored_first<T: serde::de::DeserializeOwned>(
@@ -1244,10 +989,11 @@ fn warn_legacy_mismatch(saved: &Identity, current: &Identity) {
 fn read_grant(root: &Path, current: &Identity) -> Result<TrustScope, CommandError> {
     if let Some(grant) = stored_first::<Grant>(&repository_records(root, &current.common_dir.path))?
     {
-        if covers(&grant, current) {
+        if !covers(&grant, current) {
+            warn_grant_mismatch(&grant, current);
+        } else if !widened_by_pack(root, &grant)? {
             return Ok(TrustScope::Repository);
         }
-        warn_grant_mismatch(&grant, current);
     }
     let Some(saved) = stored_first::<Identity>(&legacy_records(root, &current.checkout.path))?
     else {
@@ -1619,7 +1365,9 @@ pub(crate) fn list_trusted_repositories_in(
                 }
                 if name.ends_with(".repository.json") {
                     if let Ok(Some(grant)) = stored::<Grant>(&path) {
-                        if grant.version == GRANT_VERSION {
+                        if grant.version == GRANT_VERSION
+                            && !widened_by_pack(root, &grant).unwrap_or(false)
+                        {
                             insert_entry(
                                 &grant.approved.path,
                                 &grant.repository.path,
@@ -2384,6 +2132,7 @@ fn grant_as(
         approved: current.checkout,
         granted_by: Some(source),
         granted_at: Some(now_secs()),
+        had_token: false,
     };
     let (source_label, repository_path) = (source.as_str(), granted.repository.path.clone());
     let result = if remember {
@@ -3369,311 +3118,6 @@ fn admit_directory(
 // Offline workspace migration helpers (`workspace::migrate`)
 // ---------------------------------------------------------------------------
 
-/// One staged trust-record update ready for atomic publication.
-#[derive(Clone, Debug)]
-pub(crate) struct StagedTrustRecord {
-    pub old_path: PathBuf,
-    pub new_path: PathBuf,
-    pub payload: Vec<u8>,
-}
-
-/// Complete, validated set of trust-record rewrites produced by
-/// [`stage_rebind_trust_store`] before any live file is modified.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct StagedTrustRebind {
-    pub updates: Vec<StagedTrustRecord>,
-    pub repo_grants_restamped: usize,
-    pub legacy_grants_restamped: usize,
-    pub folder_grants_restamped: usize,
-    /// What the updates make trusted, for the person to see before they are published.
-    pub targets: Vec<TrustTarget>,
-}
-
-/// One directory a rebind would trust.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TrustTarget {
-    /// This repository, by its common Git directory.
-    Repository(PathBuf),
-    /// Every repository inside this folder, including ones added later.
-    Folder(PathBuf),
-}
-
-/// Component-wise path prefix rewrite: if `path` equals `old_root` or lies
-/// beneath it, returns `new_root` joined with the relative tail.
-fn rewrite_path_prefix(path: &Path, old_root: &Path, new_root: &Path) -> Option<PathBuf> {
-    let tail = path.strip_prefix(old_root).ok()?;
-    if tail.as_os_str().is_empty() {
-        Some(new_root.to_path_buf())
-    } else {
-        Some(new_root.join(tail))
-    }
-}
-
-/// Refuses to re-stamp any directory owned by another user or writable by
-/// other local principals (shared directory).
-fn require_private_rebind_dir(dir: &Path) -> Result<(), String> {
-    if let Some(reason) = folder::ownership_refusal_here(dir) {
-        return Err(format!(
-            "{SHARED_DIRECTORY}: refusing to re-stamp trust for {}: {reason}",
-            dir.display()
-        ));
-    }
-    Ok(())
-}
-
-/// Validates a single trust-store record's JSON and schema version during
-/// offline archive import before any live file is touched.
-pub(crate) fn validate_trust_record_bytes(file_name: &str, bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() as u64 > MAX_RECORD {
-        return Err(format!(
-            "trust record {file_name} exceeds maximum size ({MAX_RECORD} bytes)"
-        ));
-    }
-    if file_name.ends_with(".repository.json") {
-        let grant: Grant = serde_json::from_slice(bytes)
-            .map_err(|e| format!("invalid repository trust record {file_name}: {e}"))?;
-        if grant.version != GRANT_VERSION {
-            return Err(format!(
-                "unsupported repository trust record version {} in {file_name} (expected {GRANT_VERSION})",
-                grant.version
-            ));
-        }
-        Ok(())
-    } else if file_name.ends_with(folder::SUFFIX) {
-        let record: folder::Record = serde_json::from_slice(bytes)
-            .map_err(|e| format!("invalid trusted-folder record {file_name}: {e}"))?;
-        if record.kind != folder::KIND || record.schema != folder::SCHEMA {
-            return Err(format!(
-                "unsupported trusted-folder record kind={:?} schema={} in {file_name}",
-                record.kind, record.schema
-            ));
-        }
-        Ok(())
-    } else if file_name.ends_with(".json") {
-        let legacy: Identity = serde_json::from_slice(bytes)
-            .map_err(|e| format!("invalid legacy checkout trust record {file_name}: {e}"))?;
-        if legacy.version != 1 {
-            return Err(format!(
-                "unsupported legacy trust record version {} in {file_name} (expected 1)",
-                legacy.version
-            ));
-        }
-        Ok(())
-    } else if file_name.ends_with(".always-ask") {
-        let _: serde_json::Value = serde_json::from_slice(bytes)
-            .map_err(|e| format!("invalid always-ask trust record {file_name}: {e}"))?;
-        Ok(())
-    } else {
-        Err(format!("unrecognized trust record file name {file_name:?}"))
-    }
-}
-
-/// Reads `trust_root`, validates every matching repository, legacy, and folder
-/// trust record, checks destination ownership and private permissions, and
-/// produces staged payloads without mutating any live file on disk.
-pub(crate) fn stage_rebind_trust_store(
-    trust_root: &Path,
-    old_root: &Path,
-    new_root: &Path,
-) -> Result<StagedTrustRebind, String> {
-    if !trust_root.exists() {
-        return Ok(StagedTrustRebind::default());
-    }
-    let dir_meta = fs::symlink_metadata(trust_root)
-        .map_err(|e| format!("cannot inspect trust store {}: {e}", trust_root.display()))?;
-    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
-        return Err(format!(
-            "trust store {} is not a regular directory",
-            trust_root.display()
-        ));
-    }
-
-    let same_path_rebuild = old_root == new_root;
-    let mut staged = StagedTrustRebind::default();
-    let entries = fs::read_dir(trust_root)
-        .map_err(|e| format!("cannot read trust store {}: {e}", trust_root.display()))?;
-
-    for (idx, entry_res) in entries.enumerate() {
-        if idx >= MAX_MIGRATION_ENTRIES {
-            return Err(format!(
-                "trust store {} exceeds maximum entry cap ({MAX_MIGRATION_ENTRIES})",
-                trust_root.display()
-            ));
-        }
-        let entry = entry_res.map_err(|e| format!("cannot read trust store entry: {e}"))?;
-        let file_name_os = entry.file_name();
-        let Some(file_name) = file_name_os.to_str() else {
-            continue;
-        };
-        if file_name.starts_with('.') || is_retired_record(file_name) {
-            continue;
-        }
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("cannot inspect trust record {}: {e}", path.display()))?;
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing non-regular trust record {}",
-                path.display()
-            ));
-        }
-
-        if file_name.ends_with(".repository.json") {
-            let mut grant: Grant = stored(&path)
-                .map_err(CommandError::into_message)?
-                .ok_or_else(|| format!("trust record {} disappeared", path.display()))?;
-            if grant.version != GRANT_VERSION {
-                return Err(format!(
-                    "unsupported repository trust record version {} in {} (expected {GRANT_VERSION})",
-                    grant.version,
-                    path.display()
-                ));
-            }
-            let new_repo = rewrite_path_prefix(&grant.repository.path, old_root, new_root);
-            let new_approved = rewrite_path_prefix(&grant.approved.path, old_root, new_root);
-            if new_repo.is_none() && new_approved.is_none() {
-                continue;
-            }
-            let repo_target = new_repo.unwrap_or_else(|| grant.repository.path.clone());
-            let approved_target = new_approved.unwrap_or_else(|| grant.approved.path.clone());
-            require_private_rebind_dir(&repo_target)?;
-            require_private_rebind_dir(&approved_target)?;
-            grant.repository = directory(&repo_target).map_err(CommandError::into_message)?;
-            grant.approved = directory(&approved_target).map_err(CommandError::into_message)?;
-            let new_path = repository_record(trust_root, &grant.repository.path);
-            let payload = serde_json::to_vec(&grant)
-                .map_err(|e| format!("failed to serialize repository trust grant: {e}"))?;
-            staged.updates.push(StagedTrustRecord {
-                old_path: path,
-                new_path,
-                payload,
-            });
-            staged.repo_grants_restamped += 1;
-            staged
-                .targets
-                .push(TrustTarget::Repository(grant.repository.path));
-        } else if file_name.ends_with(folder::SUFFIX) {
-            let mut record: folder::Record = stored(&path)
-                .map_err(CommandError::into_message)?
-                .ok_or_else(|| format!("trusted-folder record {} disappeared", path.display()))?;
-            if record.kind != folder::KIND || record.schema != folder::SCHEMA {
-                return Err(format!(
-                    "unsupported trusted-folder record kind={:?} schema={} in {}",
-                    record.kind,
-                    record.schema,
-                    path.display()
-                ));
-            }
-            let target_folder = if let Some(rewritten) =
-                rewrite_path_prefix(&record.folder.path, old_root, new_root)
-            {
-                rewritten
-            } else if same_path_rebuild && old_root.starts_with(&record.folder.path) {
-                record.folder.path.clone()
-            } else {
-                continue;
-            };
-            require_private_rebind_dir(&target_folder)?;
-            record.folder = directory(&target_folder).map_err(CommandError::into_message)?;
-            let new_path = folder::record_path(trust_root, &record.folder.path);
-            let payload = serde_json::to_vec(&record)
-                .map_err(|e| format!("failed to serialize trusted-folder record: {e}"))?;
-            staged.updates.push(StagedTrustRecord {
-                old_path: path,
-                new_path,
-                payload,
-            });
-            staged.folder_grants_restamped += 1;
-            staged.targets.push(TrustTarget::Folder(record.folder.path));
-        } else if file_name.ends_with(".json") {
-            let mut legacy: Identity = stored(&path)
-                .map_err(CommandError::into_message)?
-                .ok_or_else(|| format!("legacy trust record {} disappeared", path.display()))?;
-            if legacy.version != 1 {
-                return Err(format!(
-                    "unsupported legacy trust record version {} in {} (expected 1)",
-                    legacy.version,
-                    path.display()
-                ));
-            }
-            let new_checkout = rewrite_path_prefix(&legacy.checkout.path, old_root, new_root);
-            let new_git = rewrite_path_prefix(&legacy.git_dir.path, old_root, new_root);
-            let new_common = rewrite_path_prefix(&legacy.common_dir.path, old_root, new_root);
-            if new_checkout.is_none() && new_git.is_none() && new_common.is_none() {
-                continue;
-            }
-            let checkout_target = new_checkout.unwrap_or_else(|| legacy.checkout.path.clone());
-            let git_target = new_git.unwrap_or_else(|| legacy.git_dir.path.clone());
-            let common_target = new_common.unwrap_or_else(|| legacy.common_dir.path.clone());
-            require_private_rebind_dir(&checkout_target)?;
-            require_private_rebind_dir(&git_target)?;
-            require_private_rebind_dir(&common_target)?;
-            legacy.checkout = directory(&checkout_target).map_err(CommandError::into_message)?;
-            legacy.git_dir = directory(&git_target).map_err(CommandError::into_message)?;
-            legacy.common_dir = directory(&common_target).map_err(CommandError::into_message)?;
-            let new_path = legacy_record(trust_root, &legacy.checkout.path);
-            let payload = serde_json::to_vec(&legacy)
-                .map_err(|e| format!("failed to serialize legacy trust record: {e}"))?;
-            staged.updates.push(StagedTrustRecord {
-                old_path: path,
-                new_path,
-                payload,
-            });
-            staged.legacy_grants_restamped += 1;
-            staged
-                .targets
-                .push(TrustTarget::Repository(legacy.common_dir.path));
-        }
-    }
-
-    Ok(staged)
-}
-
-/// Atomically publishes every staged trust record under the trust store lock,
-/// removing superseded hash filenames only after the replacement is synced.
-pub(crate) fn commit_staged_trust_rebind(
-    trust_root: &Path,
-    staged: &StagedTrustRebind,
-) -> Result<(), String> {
-    if staged.updates.is_empty() {
-        return Ok(());
-    }
-    fs::create_dir_all(trust_root)
-        .map_err(|e| format!("cannot create trust store {}: {e}", trust_root.display()))?;
-    with_store_lock(trust_root, || {
-        for update in &staged.updates {
-            let value: serde_json::Value = serde_json::from_slice(&update.payload)
-                .map_err(|e| format!("invalid staged trust payload: {e}"))?;
-            publish_locked(trust_root, &update.new_path, &value)?;
-        }
-        for update in &staged.updates {
-            if update.old_path != update.new_path {
-                if let Err(err) = fs::remove_file(&update.old_path) {
-                    if err.kind() != std::io::ErrorKind::NotFound {
-                        return Err(format!(
-                            "cannot remove superseded trust record {}: {err}",
-                            update.old_path.display()
-                        )
-                        .into());
-                    }
-                }
-            }
-        }
-        Ok(())
-    })
-    .map_err(CommandError::into_message)
-}
-
-/// Before an import writes records into `root`: once `root` exists the pre-rename store is
-/// no longer read, so what it holds is copied in first, as every other first write does.
-pub(crate) fn prepare_import(root: &Path) -> Result<(), String> {
-    if persistent_root().is_ok_and(|own| own == root) {
-        materialize_from_legacy_if_needed(root, legacy_persistent_root().as_deref())
-            .map_err(CommandError::into_message)?;
-    }
-    Ok(())
-}
-
 /// Helper for tests and CLI diagnostics to check whether `trust_root` admits
 /// `repo_path` via a repository grant or trusted folder without consulting
 /// process-global session state.
@@ -3711,6 +3155,7 @@ pub(crate) fn grant_in_store_for_test(root: &Path, repo_path: &Path) -> Result<(
             approved: id.checkout.clone(),
             granted_by: Some(GrantSource::Desktop),
             granted_at: Some(now_secs()),
+            had_token: false,
         },
     )
 }
@@ -3730,6 +3175,7 @@ mod tests {
             approved: repository,
             granted_by: None,
             granted_at: None,
+            had_token: false,
         }
     }
 
@@ -4353,6 +3799,7 @@ mod tests {
             approved: current.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            had_token: false,
         }
     }
 
@@ -6141,6 +5588,7 @@ mod tests {
             approved: id_a.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_a.common_dir.path),
@@ -6162,6 +5610,7 @@ mod tests {
             approved: id_replaced.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_replaced.common_dir.path),
@@ -6179,6 +5628,7 @@ mod tests {
             approved: id_bare.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_bare.common_dir.path),
@@ -6217,6 +5667,7 @@ mod tests {
             approved: current.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&legacy, &current.common_dir.path),
@@ -6287,6 +5738,7 @@ mod tests {
             approved: id_desktop.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_desktop.common_dir.path),
@@ -6315,6 +5767,7 @@ mod tests {
             approved: id_downloads.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_downloads.common_dir.path),
@@ -6332,6 +5785,7 @@ mod tests {
             approved: id_code.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_code.common_dir.path),
@@ -6347,6 +5801,7 @@ mod tests {
             approved: id_missing.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_missing.common_dir.path),
@@ -6406,6 +5861,7 @@ mod tests {
                 approved: id_a.checkout.clone(),
                 granted_by: None,
                 granted_at: None,
+                had_token: false,
             },
         )
         .unwrap();
@@ -6417,6 +5873,7 @@ mod tests {
                 approved: id_b.checkout.clone(),
                 granted_by: None,
                 granted_at: None,
+                had_token: false,
             },
         )
         .unwrap();
@@ -6476,6 +5933,7 @@ mod tests {
                 approved: id_a.checkout.clone(),
                 granted_by: None,
                 granted_at: None,
+                had_token: false,
             },
         )
         .unwrap();
@@ -6492,6 +5950,7 @@ mod tests {
                 approved: id_b.checkout.clone(),
                 granted_by: None,
                 granted_at: None,
+                had_token: false,
             },
         )
         .unwrap();
@@ -6538,6 +5997,7 @@ mod tests {
                     approved: id.checkout.clone(),
                     granted_by: None,
                     granted_at: None,
+                    had_token: false,
                 },
             )
             .unwrap();

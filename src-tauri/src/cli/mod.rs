@@ -484,7 +484,6 @@ mod tests {
                 workspace::WorkspaceCommand::Rebind {
                     old_root: "/vm-a/repo".into(),
                     new_root: "/vm-b/repo".into(),
-                    trust: false,
                     config_dir: Some("/vm-b/config".into()),
                     json: false,
                 }

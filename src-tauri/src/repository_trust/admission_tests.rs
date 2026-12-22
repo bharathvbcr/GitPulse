@@ -2273,3 +2273,157 @@ fn an_approval_keeps_its_own_directory_and_the_old_key_goes() {
     );
     assert_eq!(scope_of(&other), TrustScope::Repository);
 }
+
+/// `outer/P`, approved, with a linked worktree `outer/w` it registered by absolute path.
+fn approved_with_worktree(outer: &Path) -> (PathBuf, PathBuf) {
+    let (primary, linked) = (outer.join("P"), outer.join("w"));
+    asking_repo(&primary);
+    git_ok(&primary, &["commit", "--allow-empty", "-q", "-m", "init"]);
+    let mut add = vec!["worktree", "add", "-q", "-b", "side"];
+    if crate::engine::git_cli::git_supports(crate::engine::git_cli::WORKTREE_RELATIVE_PATHS) {
+        add.push("--no-relative-paths");
+    }
+    let linked_text = text(&linked);
+    add.push(&linked_text);
+    git_ok(&primary, &add);
+    (primary, linked)
+}
+
+fn approve(repo: &Path) {
+    let preview = inspect(&text(repo)).unwrap();
+    grant(&text(repo), &preview.identity, true).unwrap();
+}
+
+/// Looking at a directory must not make it part of a repository. A registration whose
+/// worktree is gone names nobody, and a directory that asks to be that worktree is only
+/// asking.
+#[test]
+fn inspecting_a_directory_never_joins_it_to_a_repository() {
+    let parent = tempfile::tempdir().unwrap();
+    let old = parent.path().join("old");
+    fs::create_dir(&old).unwrap();
+    let (_, linked) = approved_with_worktree(&old);
+    let pointer = fs::read_to_string(linked.join(".git")).unwrap();
+    let new = parent.path().join("new");
+    fs::rename(&old, &new).unwrap();
+    let primary = new.join("P");
+    approve(&primary);
+    assert_eq!(scope_of(&primary), TrustScope::Repository);
+
+    // The real worktree is gone, and someone else's directory took its name.
+    fs::rename(new.join("w"), parent.path().join("gone")).unwrap();
+    let planted = new.join("w");
+    fs::create_dir(&planted).unwrap();
+    fs::write(planted.join(".git"), &pointer).unwrap();
+    fs::write(planted.join("evil.sh"), "#!/bin/sh\n").unwrap();
+    let entry = primary.join(".git/worktrees/w/gitdir");
+    let registered = fs::read_to_string(&entry).unwrap();
+    for _ in 0..2 {
+        let seen = inspect(&text(&planted));
+        assert!(
+            seen.as_ref().is_err() || !seen.as_ref().unwrap().scope.runs_code(),
+            "{seen:?}"
+        );
+        assert!(crate::engine::worktree::admit_worktree_pair_git_safe(
+            &text(&primary),
+            &text(&planted)
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(&entry).unwrap(),
+            registered,
+            "the registry"
+        );
+        assert_eq!(fs::read_to_string(planted.join(".git")).unwrap(), pointer);
+    }
+}
+
+/// A worktree moved by hand is neither trusted nor lost: its repository still lists it, as
+/// missing, and opening it says how to repair it.
+#[test]
+fn a_moved_worktree_is_listed_as_missing_and_says_how_to_repair_it() {
+    let parent = tempfile::tempdir().unwrap();
+    let old = parent.path().join("old");
+    fs::create_dir(&old).unwrap();
+    approved_with_worktree(&old);
+    let new = parent.path().join("new");
+    fs::rename(&old, &new).unwrap();
+    let (primary, linked) = (new.join("P"), new.join("w"));
+    approve(&primary);
+
+    let error = inspect(&text(&linked)).unwrap_err();
+    assert!(
+        error.message().contains("git worktree repair"),
+        "{}",
+        error.message()
+    );
+    let listed = crate::engine::worktree::list_worktrees(&text(&primary)).unwrap();
+    let missing: Vec<_> = listed.iter().filter(|w| w.is_prunable).collect();
+    assert_eq!(missing.len(), 1, "{listed:?}");
+    assert!(missing[0].path.ends_with("/old/w"), "{listed:?}");
+
+    // Repaired by a person, it is a member again and the repository's approval covers it.
+    git_ok(&primary, &["worktree", "repair", &text(&linked)]);
+    assert_eq!(scope_of(&linked), TrustScope::Repository);
+}
+
+/// `workspace pack` turned an approval of one checkout into one of its whole repository.
+#[test]
+fn an_approval_pack_widened_covers_its_checkout_alone() {
+    let _key = key_serial();
+    let parent = tempfile::tempdir().unwrap();
+    let (primary, linked) = approved_with_worktree(parent.path());
+    let root = persistent_root().unwrap();
+    let approved = super::identity(&text(&primary)).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        legacy_record(&root, &approved.checkout.path),
+        serde_json::to_string(&approved).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(scope_of(&primary), TrustScope::Checkout);
+    assert_eq!(scope_of(&linked), TrustScope::None);
+
+    // What `pack` then wrote beside it.
+    let widened = serde_json::json!({
+        "version": 2, "repository": approved.common_dir, "approved": approved.checkout,
+        "granted_by": "desktop", "granted_at": 1,
+    });
+    let record = repository_record(&root, &approved.common_dir.path);
+    fs::write(&record, widened.to_string()).unwrap();
+    plant_token(
+        &record,
+        token(
+            &store_key(&root),
+            "waylode-portable-trust-v1",
+            "repo_id",
+            "repo:x",
+        ),
+    );
+    assert_eq!(
+        scope_of(&primary),
+        TrustScope::Checkout,
+        "the checkout stays approved"
+    );
+    assert_eq!(
+        scope_of(&linked),
+        TrustScope::None,
+        "nobody approved the repository"
+    );
+    let listed = list_trusted_repositories_in(&root, false, None).unwrap();
+    let scope = |repo: &Path| {
+        let path = text(&repo.canonicalize().unwrap());
+        listed
+            .iter()
+            .find(|e| e.path == path)
+            .map(|e| e.scope.clone())
+    };
+    assert_eq!(scope(&primary).as_deref(), Some("checkout"));
+
+    approve(&primary);
+    assert_eq!(
+        scope_of(&linked),
+        TrustScope::Repository,
+        "a person approved it all"
+    );
+}

@@ -112,37 +112,13 @@ fn admit_pair(
     let worktree = if Path::new(worktree_path) == repo {
         repo.clone()
     } else {
-        match admit(worktree_path) {
-            Ok(wt) => wt,
-            Err(first_err) => {
-                if crate::repository_trust::try_repair_relocated_worktree_for_repo(
-                    Path::new(worktree_path),
-                    &repo_common,
-                ) {
-                    admit(worktree_path)?
-                } else {
-                    return Err(first_err);
-                }
-            }
-        }
+        admit(worktree_path)?
     };
 
     let worktree_common = if worktree == repo {
         repo_common.clone()
     } else {
-        match resolve_git_common_dir(&worktree) {
-            Ok(common) => common,
-            Err(first_err) => {
-                if crate::repository_trust::try_repair_relocated_worktree_for_repo(
-                    Path::new(worktree_path),
-                    &repo_common,
-                ) {
-                    resolve_git_common_dir(&worktree)?
-                } else {
-                    return Err(first_err);
-                }
-            }
-        }
+        resolve_git_common_dir(&worktree)?
     };
     if repo_common != worktree_common {
         return Err(format!(
@@ -21074,7 +21050,7 @@ mod scan_once_adversarial_tests {
     }
 
     #[test]
-    fn relocated_legacy_worktree_repairs_bounded_and_rejects_forged_pointers() {
+    fn a_relocated_legacy_worktree_is_refused_and_left_as_it_was() {
         let outer = tempfile::tempdir().unwrap();
         let old_parent = outer.path().join("legacy-a");
         let new_parent = outer.path().join("legacy-b");
@@ -21146,26 +21122,19 @@ mod scan_once_adversarial_tests {
             );
         }
 
-        // 3. Genuine relocated legacy worktree succeeds via bounded repair.
-        let pair = admit_worktree_pair(new_repo.to_str().unwrap(), new_wt.to_str().unwrap())
-            .expect("genuine relocated legacy worktree must repair and pass admission");
-        assert_eq!(pair.worktree, new_wt.canonicalize().unwrap());
-
-        let repaired_dotgit = std::fs::read_to_string(new_wt.join(".git")).unwrap();
-        assert!(
-            !repaired_dotgit.contains(old_parent.to_str().unwrap()),
-            "stale pointer should be rewritten: {repaired_dotgit:?}"
+        // 3. The genuine one is refused too: from here it looks the same as a forged one.
+        // A person repairs it, and then the two name each other.
+        let refused = admit_worktree_pair(new_repo.to_str().unwrap(), new_wt.to_str().unwrap())
+            .expect_err("nothing is repaired for a directory that asks");
+        assert!(refused.message().contains("worktree"), "{refused:?}");
+        assert_eq!(
+            std::fs::read_to_string(new_wt.join(".git")).unwrap(),
+            stale_dotgit
         );
-        if worktree_relative_paths_supported() {
-            let target = repaired_dotgit
-                .trim()
-                .strip_prefix("gitdir: ")
-                .expect("gitdir pointer");
-            assert!(
-                !Path::new(target).is_absolute(),
-                "expected relative pointer after repair on Git >= 2.48, got {target:?}"
-            );
-        }
+        crate::test_support::git_in(&new_repo, &["worktree", "repair", new_wt.to_str().unwrap()]);
+        let pair = admit_worktree_pair(new_repo.to_str().unwrap(), new_wt.to_str().unwrap())
+            .expect("a repaired worktree is admitted");
+        assert_eq!(pair.worktree, new_wt.canonicalize().unwrap());
         assert!(git_text(&new_wt, &["status", "--short"]).is_ok());
     }
 
@@ -21198,63 +21167,6 @@ mod scan_once_adversarial_tests {
         assert!(
             !Path::new(target).is_absolute(),
             "expected relative gitdir pointer on git >= 2.48, got {target:?}"
-        );
-    }
-
-    #[test]
-    fn admit_pair_repairs_relocated_legacy_worktree_and_refuses_forged_hijack() {
-        let tmp = tempfile::tempdir().unwrap();
-        let vol_a = tmp.path().join("vol-a");
-        let vol_b = tmp.path().join("vol-b");
-        let repo_a = vol_a.join("repo");
-        let wt_a = vol_a.join("wt-legacy");
-        std::fs::create_dir_all(&repo_a).unwrap();
-        crate::test_support::git_in(&repo_a, &["init", "-b", "main"]);
-        crate::test_support::git_in(&repo_a, &["commit", "--allow-empty", "-q", "-m", "init"]);
-        crate::test_support::git_in(
-            &repo_a,
-            &[
-                "worktree",
-                "add",
-                "--no-relative-paths",
-                "-b",
-                "legacy",
-                wt_a.to_str().unwrap(),
-                "HEAD",
-            ],
-        );
-
-        // Relocate the volume from vol-a to vol-b.
-        std::fs::rename(&vol_a, &vol_b).unwrap();
-        let repo_b = vol_b.join("repo");
-        let wt_b = vol_b.join("wt-legacy");
-
-        // Confirm stale absolute path exists before admission.
-        let before = std::fs::read_to_string(wt_b.join(".git")).unwrap();
-        assert!(before.contains("vol-a"), "expected stale path: {before}");
-
-        let pair = admit_worktree_pair_git_safe(repo_b.to_str().unwrap(), wt_b.to_str().unwrap())
-            .expect("relocated legacy worktree must repair and pass admission");
-        assert_eq!(
-            pair.worktree,
-            crate::engine::process::canonicalize_plain(&wt_b).unwrap()
-        );
-
-        // Forged directory attempting to hijack the now-live worktree must fail closed.
-        let forged = tmp.path().join("forged");
-        std::fs::create_dir_all(&forged).unwrap();
-        std::fs::write(
-            forged.join(".git"),
-            format!(
-                "gitdir: {}/missing/repo/.git/worktrees/wt-legacy\n",
-                tmp.path().display()
-            ),
-        )
-        .unwrap();
-        assert!(
-            admit_worktree_pair_git_safe(repo_b.to_str().unwrap(), forged.to_str().unwrap())
-                .is_err(),
-            "forged checkout must not hijack an active worktree"
         );
     }
 

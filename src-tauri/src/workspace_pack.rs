@@ -246,61 +246,21 @@ fn make_staging_dir(prefix: &str, parent: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn set_readonly_file_mode(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o444))
-            .map_err(|e| format!("cannot seal {}: {e}", path.display()))
-    }
-    #[cfg(not(unix))]
-    {
-        let mut perms = fs::metadata(path)
-            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
-            .permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(path, perms).map_err(|e| format!("cannot seal {}: {e}", path.display()))
+/// The folder a store file must stay in: `folder`, or the state directory when
+/// `DEVMAP_HOME` keeps that outside the repository.
+pub(crate) fn store_folder(repo_root: &Path, folder: &Path, dest: &Path) -> PathBuf {
+    if dest.starts_with(folder) {
+        folder.to_path_buf()
+    } else {
+        devmap_extract::paths::state_dir(repo_root)
     }
 }
 
-fn set_writable_if_exists(path: &Path) {
-    if !path.exists() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        if let Ok(meta) = fs::metadata(path) {
-            let mut perms = meta.permissions();
-            // On non-Unix platforms (Windows) `set_readonly(false)` only clears
-            // the read-only attribute; Unix permissions are handled above.
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
-        }
-    }
-}
-
-fn install_file_atomic(staged: &Path, dest: &Path) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    }
-    set_writable_if_exists(dest);
-    let tmp = dest.with_file_name(format!(
-        ".{}.unpack-{}",
-        dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        std::process::id()
-    ));
-    fs::copy(staged, &tmp).map_err(|e| format!("cannot stage {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, dest).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("cannot install {}: {e}", dest.display())
-    })
+/// Installs one staged file, through the write every import shares.
+fn install(folder: &Path, staged: &Path, dest: &Path, mode: Option<u32>) -> Result<(), String> {
+    let mut source =
+        File::open(staged).map_err(|e| format!("cannot open {}: {e}", staged.display()))?;
+    crate::fs_entry::install_inside(folder, dest, &mut source, mode)
 }
 
 /// Pack all Waylode, DevMap, and Manvi workspace state for a repository into
@@ -699,6 +659,46 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                 .map_err(|e| format!("cannot write rebound stack_lease.json: {e}"))?;
         }
 
+        let devmap_dest = devmap_extract::paths::store_path(&dest_canon);
+        let lease_dest = devmap_extract::paths::stack_lease_path(&dest_canon);
+        let delta_dest = devmap_extract::paths::stack_delta_path(&dest_canon);
+        let stack_dir_dest = lease_dest.parent().unwrap_or(&dest_canon).join("stack");
+        // Each kind of entry has one place, whatever name the archive gives it, and all of
+        // them are looked at before the first is written.
+        let mut places = Vec::with_capacity(extracted.len());
+        for (entry, _) in &extracted {
+            let (folder, dest) = match entry.kind {
+                PackEntryKind::WorkbenchSqlite => {
+                    (&opts.profile_dir, opts.profile_dir.join("workbench.sqlite"))
+                }
+                PackEntryKind::TerminalSessionsJsonl => (
+                    &opts.profile_dir,
+                    opts.profile_dir.join("terminal-sessions.v1.jsonl"),
+                ),
+                PackEntryKind::LedgerSqlite => {
+                    (&dest_canon, dest_canon.join(".devcouncil/ledger.sqlite"))
+                }
+                PackEntryKind::LocalRefsJson => (
+                    &dest_canon,
+                    dest_canon.join(".devcouncil/unpacked-refs.json"),
+                ),
+                PackEntryKind::DevmapSqlite => (&dest_canon, devmap_dest.clone()),
+                PackEntryKind::StackBaseSqlite => (&dest_canon, stack_dir_dest.join("base.sqlite")),
+                PackEntryKind::StackBaseCsr => {
+                    (&dest_canon, stack_dir_dest.join("base.sqlite.csr"))
+                }
+                PackEntryKind::StackDeltaSqlite => (&dest_canon, delta_dest.clone()),
+                PackEntryKind::StackLeaseJson => (&dest_canon, lease_dest.clone()),
+                PackEntryKind::TrustPortableKey | PackEntryKind::TrustPortableGrant => {
+                    places.push(None);
+                    continue;
+                }
+            };
+            let folder = store_folder(&dest_canon, folder, &dest);
+            crate::fs_entry::check_inside(&folder, &dest)?;
+            places.push(Some((folder, dest)));
+        }
+
         // Phase 2: Anchor the portable repository ID in destination `<common_git_dir>/waylode-repo-id`.
         crate::portable_repo_id::write_for_common_dir(&common_git_dir, &manifest.repo_id)?;
 
@@ -706,12 +706,11 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
         let mut restored_entries = Vec::new();
         let mut rebound_terminal_rows = 0usize;
         let mut trust_entries_ignored = 0usize;
-        let devmap_dest = devmap_extract::paths::store_path(&dest_canon);
-        let lease_dest = devmap_extract::paths::stack_lease_path(&dest_canon);
-        let delta_dest = devmap_extract::paths::stack_delta_path(&dest_canon);
-        let stack_dir_dest = lease_dest.parent().unwrap_or(&dest_canon).join("stack");
-
-        for (entry, path) in &extracted {
+        for ((entry, path), place) in extracted.iter().zip(&places) {
+            let Some((folder, dest)) = place else {
+                trust_entries_ignored += 1;
+                continue;
+            };
             match entry.kind {
                 PackEntryKind::WorkbenchSqlite => {
                     // Rebind work_repositories.identity_key from the source host or
@@ -732,13 +731,11 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                         }
                         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                     }
-                    let dest = opts.profile_dir.join("workbench.sqlite");
-                    install_file_atomic(path, &dest)?;
+                    install(folder, path, dest, None)?;
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::LedgerSqlite => {
-                    let dest = dest_canon.join(".devcouncil").join("ledger.sqlite");
-                    install_file_atomic(path, &dest)?;
+                    install(folder, path, dest, None)?;
                     let _ = crate::ledger::migrate_ledger_to_portable(
                         &dest_canon.to_string_lossy(),
                         &[dest_canon.as_path()],
@@ -753,40 +750,32 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                             Some(&manifest.source_repo_root),
                             &dest_canon,
                         )?;
-                    let dest = opts.profile_dir.join("terminal-sessions.v1.jsonl");
-                    install_file_atomic(path, &dest)?;
+                    install(folder, path, dest, None)?;
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::DevmapSqlite => {
-                    install_file_atomic(path, &devmap_dest)?;
+                    install(folder, path, dest, None)?;
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::StackBaseSqlite => {
-                    let dest = stack_dir_dest.join("base.sqlite");
-                    install_file_atomic(path, &dest)?;
-                    set_readonly_file_mode(&dest)?;
+                    install(folder, path, dest, Some(0o444))?;
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::StackBaseCsr => {
-                    let dest = stack_dir_dest.join("base.sqlite.csr");
-                    install_file_atomic(path, &dest)?;
-                    set_readonly_file_mode(&dest)?;
+                    install(folder, path, dest, Some(0o444))?;
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::StackDeltaSqlite => {
-                    install_file_atomic(path, &delta_dest)?;
+                    install(folder, path, dest, None)?;
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::StackLeaseJson => {
-                    install_file_atomic(path, &lease_dest)?;
+                    install(folder, path, dest, None)?;
                     restored_entries.push(entry.rel_path.clone());
                 }
-                PackEntryKind::TrustPortableKey | PackEntryKind::TrustPortableGrant => {
-                    trust_entries_ignored += 1;
-                }
+                PackEntryKind::TrustPortableKey | PackEntryKind::TrustPortableGrant => {}
                 PackEntryKind::LocalRefsJson => {
-                    let dest = dest_canon.join(".devcouncil").join("unpacked-refs.json");
-                    install_file_atomic(path, &dest)?;
+                    install(folder, path, dest, None)?;
                     restored_entries.push(entry.rel_path.clone());
                 }
             }
@@ -1320,5 +1309,62 @@ mod tests {
             "{:016x}.portable-repo.json",
             crate::ledger::ids::fnv1a64(repo_id.as_bytes())
         ))
+    }
+
+    /// A link in the destination would take a write outside it, to a name the archive's
+    /// author can guess and with bytes they chose.
+    #[cfg(unix)]
+    #[test]
+    fn unpack_does_not_write_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let profile = tmp.path().join("source-profile");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        make_git_dir(&source);
+        let archive = tmp.path().join("ws.waylode-pack");
+        pack_workspace(&PackOptions {
+            repo_path: source.clone(),
+            profile_dir: profile,
+            out_path: archive.clone(),
+            include_refs: true,
+        })
+        .unwrap();
+        let victim = tmp.path().join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("unpacked-refs.json"), "theirs").unwrap();
+        let names = |dir: &Path| fs::read_dir(dir).unwrap().count();
+        for (index, linked_folder) in [true, false].into_iter().enumerate() {
+            let dest = tmp.path().join(format!("dest-{index}"));
+            fs::create_dir_all(&dest).unwrap();
+            let git = make_git_dir(&dest);
+            if linked_folder {
+                std::os::unix::fs::symlink(&victim, dest.join(".devcouncil")).unwrap();
+            } else {
+                fs::create_dir(dest.join(".devcouncil")).unwrap();
+                std::os::unix::fs::symlink(
+                    victim.join("unpacked-refs.json"),
+                    dest.join(".devcouncil/unpacked-refs.json"),
+                )
+                .unwrap();
+            }
+            let err = unpack_workspace(&UnpackOptions {
+                archive_path: archive.clone(),
+                dest_repo_path: dest.clone(),
+                profile_dir: tmp.path().join(format!("profile-{index}")),
+                force: true,
+            })
+            .expect_err("a link in the way must stop the unpack");
+            assert!(err.contains("symbolic link"), "{err}");
+            assert_eq!(names(&victim), 1, "{err}");
+            assert_eq!(
+                fs::read_to_string(victim.join("unpacked-refs.json")).unwrap(),
+                "theirs"
+            );
+            assert!(
+                !git.join("waylode-repo-id").exists(),
+                "refused before any write"
+            );
+        }
     }
 }
