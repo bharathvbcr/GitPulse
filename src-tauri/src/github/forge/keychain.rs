@@ -57,7 +57,7 @@ pub(crate) fn load_non_interactive(
         }
         read_via_security(
             sec,
-            &crate::harness::login_keychain::AbsenceMemo::shared(),
+            &crate::harness::absence_memo::AbsenceMemo::shared(),
             service,
             account,
         )
@@ -116,7 +116,7 @@ pub(crate) fn load_non_interactive(
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn read_via_security(
     program: &str,
-    memo: &crate::harness::login_keychain::AbsenceMemo,
+    memo: &crate::harness::absence_memo::AbsenceMemo,
     service: &str,
     account: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
@@ -136,7 +136,7 @@ fn read_via_security(
         .map_err(|e| format!("Keychain read failed: {}", e.into_message()))?;
     if !out.success {
         let complete = out.incomplete.is_none() && out.stderr_incomplete.is_none();
-        if complete && out.status_code == crate::harness::login_keychain::SECURITY_NOT_FOUND {
+        if complete && out.status_code == crate::harness::absence_memo::SECURITY_NOT_FOUND {
             memo.record_absent(Path::new(program), service, account, now);
         }
         return Ok(None);
@@ -154,7 +154,7 @@ fn read_via_security(
 #[cfg(all(test, unix))]
 mod security_tests {
     use super::*;
-    use crate::harness::login_keychain::AbsenceMemo;
+    use crate::harness::absence_memo::AbsenceMemo;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 

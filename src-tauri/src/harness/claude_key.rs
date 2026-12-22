@@ -100,7 +100,7 @@ const SETUP_TOKEN: Item<'static> = Item {
     validate: validate_setup_token,
 };
 /// `security`'s exit status for "no such item".
-const NOT_FOUND: i32 = super::login_keychain::SECURITY_NOT_FOUND;
+const NOT_FOUND: i32 = super::absence_memo::SECURITY_NOT_FOUND;
 /// Long enough for a person to answer a Keychain unlock prompt; a locked
 /// keychain otherwise blocks the call until someone does.
 const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -341,9 +341,9 @@ pub(crate) struct Keychain {
     broker: Option<crate::cred_broker::BrokerClient>,
     /// Legacy items `security` recently said are not there, so presence
     /// checks do not spawn it again for each one
-    /// ([`super::login_keychain::AbsenceMemo`]). The system Keychain shares the
+    /// ([`super::absence_memo::AbsenceMemo`]). The system Keychain shares the
     /// process-wide memo; a test Keychain has none unless it asks for one.
-    absent: Option<Arc<super::login_keychain::AbsenceMemo>>,
+    absent: Option<Arc<super::absence_memo::AbsenceMemo>>,
 }
 
 impl Keychain {
@@ -364,7 +364,7 @@ impl Keychain {
         }
         let cap = key_owner_capability();
         let mut keychain = Self::system_as(cap != OWNER_NONE, || system_backend(cap))?;
-        keychain.absent = Some(super::login_keychain::AbsenceMemo::shared());
+        keychain.absent = Some(super::absence_memo::AbsenceMemo::shared());
         Ok(keychain)
     }
 
@@ -454,7 +454,7 @@ impl Keychain {
     pub(crate) fn at_with_memo(
         program: PathBuf,
         items: Arc<dyn GenericPasswords>,
-        memo: Arc<super::login_keychain::AbsenceMemo>,
+        memo: Arc<super::absence_memo::AbsenceMemo>,
     ) -> Self {
         Self {
             absent: Some(memo),
@@ -1725,8 +1725,8 @@ exit 2
         crate::headless_credentials::reset_fd_secrets_for_test();
     }
 
-    fn memo(ttl: Duration) -> Arc<crate::harness::login_keychain::AbsenceMemo> {
-        Arc::new(crate::harness::login_keychain::AbsenceMemo::new(ttl))
+    fn memo(ttl: Duration) -> Arc<crate::harness::absence_memo::AbsenceMemo> {
+        Arc::new(crate::harness::absence_memo::AbsenceMemo::new(ttl))
     }
 
     /// With no key saved anywhere every legacy name answers "not found", and
