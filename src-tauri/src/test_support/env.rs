@@ -632,6 +632,11 @@ pub(crate) mod hermetic {
         ("GITPULSE_MCP_BIN", "path of the binary an MCP suite drives"),
     ];
 
+    /// What `sysload::free_bytes` reports in a test process and the debug
+    /// binaries it starts, and the space every test may count on.
+    pub(crate) const FREE_BYTES: &str = "WAYLODE_TEST_FREE_BYTES";
+    pub(crate) const PLENTY_FREE: u64 = 100 << 30;
+
     /// Whether the constructor removes `name` from the test process. The
     /// canary and the env-name contract test ask the same question, so there is
     /// one answer.
@@ -831,6 +836,13 @@ pub(crate) mod hermetic {
                 .unwrap_or_else(|error| panic!("hermetic tmp {}: {error}", tmp.display()));
             for key in ["TMPDIR", "TEMP", "TMP"] {
                 std::env::set_var(key, &tmp);
+            }
+            // Free space is the machine's too. Below 10 GiB the caches a new
+            // worktree gets are skipped, which failed 27 tests that copy a few
+            // bytes. A test about low disk injects its own reader; exporting
+            // the variable shows which tests depend on the reading.
+            if std::env::var_os(FREE_BYTES).is_none() {
+                std::env::set_var(FREE_BYTES, PLENTY_FREE.to_string());
             }
             std::env::set_var(super::OWNER_MARKER, std::process::id().to_string());
             std::env::set_var(super::ROOT_MARKER, &root);
