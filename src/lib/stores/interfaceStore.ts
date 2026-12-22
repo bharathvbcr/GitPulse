@@ -57,13 +57,12 @@ import {
 import type { Appearance } from "../ui/color/derive";
 import { densityFromLegacy, type Density } from "../ui/appearance/density";
 import type { GitPulseTheme } from "../ui/appearance/themeSchema";
-import type { BackdropId } from "../ui/appearance/backdrops";
-import { clearThemePatch, presetPatch, themeSelectionPatch, type ThemePreset } from "../ui/appearance/presets";
+import type { BackdropId } from "../ui/appearance/backdropIds";
+import { clearThemePatch, presetPatch, themeSelectionPatch, type ThemePreset } from "../ui/appearance/themePatch";
 import type { BrandLogoPalette, BrandLogoStyle } from "../ui/appearance/brandLogo";
 import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
 import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
-import { customWallpaper } from "../ui/appearance/wallpaperStore";
-import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
+import { createLazyCustomWallpaper, installLazyWallpaperMotion } from "../ui/appearance/lazyWallpaper";
 import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
 import { hostPlatform } from "./platformStore";
@@ -1522,6 +1521,8 @@ function createInterfaceStore() {
 
 export const interfaceStore = createInterfaceStore();
 
+const lazyCustomWallpaper = createLazyCustomWallpaper(interfaceStore);
+
 // The document follows the preferences from here on, whichever window or test
 // harness imported the store first; there is one subscription and it lives as
 // long as the page. It is a no-op without a document.
@@ -1529,14 +1530,14 @@ installAppearance({
   prefs: interfaceStore,
   theme: themeStore,
   platform: hostPlatform,
-  customBackdrop: customWallpaper,
+  customBackdrop: lazyCustomWallpaper,
 });
-// The moving wallpaper, beside the still: it decides on its own inputs (the
-// host's power and load among them) and owns the one layer that moves.
-installWallpaperMotion({
+// The moving wallpaper, beside the still: loaded on demand only when motion is
+// enabled for a non-"none" backdrop.
+installLazyWallpaperMotion({
   prefs: interfaceStore,
   platform: hostPlatform,
-  custom: customWallpaper,
+  custom: lazyCustomWallpaper,
   pulse: hostLoadPulse,
   startPulse: startHostLoad,
 });
