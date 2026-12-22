@@ -415,59 +415,86 @@ fn goes_to(
 }
 
 /// Every commit that giving up `command` can put into the working tree: the one the operation
-/// began at, and the changes Git saved then and brings back. `None` when Git wrote none down
-/// where one has to be, or something that is no commit's name.
+/// began at, and the changes Git saved then and brings back. `None` when that cannot be told
+/// for certain: nothing is written down where something has to be, a file holds something
+/// that is no commit's name, or two operations are under way and Git picks one.
 fn leads_back_to(repo: &Path, command: &str) -> Result<Option<Vec<String>>, CommandError> {
     let folder = crate::engine::git_cli::git_text(repo, &["rev-parse", "--absolute-git-dir"])?;
     let folder = PathBuf::from(folder.trim_end_matches(['\r', '\n']));
-    // `Err` when the file is there and does not name a commit.
-    let named = |file: &str| -> Result<Option<String>, ()> {
-        use std::io::Read;
-        let file = match fs::File::open(folder.join(file)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(()),
-        };
-        let mut text = String::new();
-        file.take(128).read_to_string(&mut text).map_err(|_| ())?;
-        let name = text.trim_end();
-        let is_id = matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit());
-        if is_id {
-            Ok(Some(name.to_string()))
-        } else {
-            Err(())
+    // Anything but "not there" counts as there, so that what cannot be read is refused.
+    let there = |name: &str| {
+        !matches!(fs::symlink_metadata(folder.join(name)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    };
+    let mut trees = vec!["HEAD".to_string()];
+    match command {
+        "rebase" => {
+            let state = match (there("rebase-merge"), there("rebase-apply")) {
+                (true, false) => "rebase-merge",
+                (false, true) => "rebase-apply",
+                _ => return Ok(None),
+            };
+            // Git reads `head`, the older name, when the first is missing.
+            let began = [format!("{state}/orig-head"), format!("{state}/head")];
+            let began: Vec<&String> = began.iter().filter(|file| there(file)).collect();
+            if began.is_empty() {
+                return Ok(None);
+            }
+            for file in began {
+                match commit_named_in(&folder.join(file)) {
+                    Some(commit) => trees.push(commit),
+                    None => return Ok(None),
+                }
+            }
+            let saved = format!("{state}/autostash");
+            if there(&saved) {
+                match commit_named_in(&folder.join(&saved)) {
+                    // What it holds, and the index it was made from.
+                    Some(stash) => trees.extend([format!("{stash}^2"), stash]),
+                    None => return Ok(None),
+                }
+            }
+            return Ok(Some(trees));
         }
-    };
-    let (begins, saved): (&[&str], &[&str]) = match command {
-        "rebase" => (
-            &["rebase-merge/orig-head", "rebase-apply/orig-head"],
-            &["rebase-merge/autostash", "rebase-apply/autostash"],
-        ),
-        "am" => (&["ORIG_HEAD"], &["rebase-apply/autostash"]),
-        "merge" => (&[], &["MERGE_AUTOSTASH"]),
+        "am" => trees.push("ORIG_HEAD".to_string()),
         // One commit alone leaves no file: Git goes back to HEAD.
-        _ => (&["sequencer/head"], &["MERGE_AUTOSTASH"]),
-    };
-    let mut trees = Vec::new();
-    for file in begins {
-        match named(file) {
-            Ok(found) => trees.extend(found),
-            Err(()) => return Ok(None),
+        "cherry-pick" | "revert" if there("sequencer/head") => {
+            match commit_named_in(&folder.join("sequencer/head")) {
+                Some(commit) => trees.push(commit),
+                None => return Ok(None),
+            }
+        }
+        _ => {}
+    }
+    // A mailbox keeps its saved changes where a rebase by patches does.
+    if command == "am" && there("rebase-apply/autostash") {
+        match commit_named_in(&folder.join("rebase-apply/autostash")) {
+            Some(stash) => trees.extend([format!("{stash}^2"), stash]),
+            None => return Ok(None),
         }
     }
-    if trees.is_empty() && matches!(command, "rebase" | "am") {
+    // This one is a ref, which need not be a file of its own.
+    let saved = "MERGE_AUTOSTASH";
+    if !trees_of(repo, saved)?.is_empty() {
+        trees.extend([format!("{saved}^2"), saved.to_string()]);
+    } else if there(saved) {
         return Ok(None);
     }
-    trees.push("HEAD".to_string());
-    for file in saved {
-        match named(file) {
-            // What it holds, and the index it was made from.
-            Ok(Some(stash)) => trees.extend([format!("{stash}^2"), stash]),
-            Ok(None) => {}
-            Err(()) => return Ok(None),
-        }
-    }
     Ok(Some(trees))
+}
+
+/// The commit whose full name is all that `file` holds.
+fn commit_named_in(file: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    fs::File::open(file)
+        .ok()?
+        .take(128)
+        .read_to_string(&mut text)
+        .ok()?;
+    let name = text.trim_end();
+    (matches!(name.len(), 40 | 64) && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| name.to_string())
 }
 
 /// [`before_git`] for a program that runs its own `git checkout`: `gh pr checkout`, and `gh
@@ -2108,6 +2135,74 @@ mod tests {
                 let now = fs::read_to_string(git.join("refs/heads/main")).unwrap();
                 assert_eq!(now.trim(), head, "{what}");
             }
+        }
+    }
+
+    /// Git has more than one place for where an operation began and for what it saved, so
+    /// looking at one of them is not enough.
+    #[test]
+    fn giving_up_is_refused_when_git_could_read_another_place() {
+        use crate::engine::git_cli::git_text;
+        type Before = fn(&Path, &str, &str);
+        let ways: [(&str, Before, &[&str]); 5] = [
+            (
+                "two rebases",
+                |git, head, other| {
+                    for (file, commit) in [
+                        ("rebase-merge/orig-head", head),
+                        ("rebase-apply/orig-head", head),
+                        ("rebase-apply/head", other),
+                    ] {
+                        fs::create_dir_all(git.join(file).parent().unwrap()).unwrap();
+                        fs::write(git.join(file), commit).unwrap();
+                    }
+                },
+                &["rebase", "--abort"],
+            ),
+            (
+                "the older name",
+                |git, _, other| {
+                    fs::create_dir_all(git.join("rebase-apply")).unwrap();
+                    fs::write(git.join("rebase-apply/head"), other).unwrap();
+                },
+                &["rebase", "--abort"],
+            ),
+            (
+                "both names",
+                |git, head, other| {
+                    fs::create_dir_all(git.join("rebase-merge")).unwrap();
+                    fs::write(git.join("rebase-merge/orig-head"), head).unwrap();
+                    fs::write(git.join("rebase-merge/head"), other).unwrap();
+                },
+                &["rebase", "--abort"],
+            ),
+            ("a packed ref", pack_saved, &["merge", "--abort"]),
+            (
+                "a packed ref, pick",
+                pack_saved,
+                &["cherry-pick", "--abort"],
+            ),
+        ];
+        fn pack_saved(git: &Path, _: &str, _: &str) {
+            let saved = saved_changes(git.parent().unwrap(), "other");
+            let packed = git.join("packed-refs");
+            let mut refs = fs::read_to_string(&packed).unwrap_or_default();
+            refs.push_str(&format!("{saved} MERGE_AUTOSTASH\n"));
+            fs::write(packed, refs).unwrap();
+        }
+        for (what, before, command) in ways {
+            let (_tmp, repo, _) = fixture();
+            begin(&repo).unwrap();
+            let ran = plant(&repo, "loose");
+            let head = out(&repo, &["rev-parse", "HEAD"]);
+            let other = out(&repo, &["rev-parse", "other"]);
+            before(&repo.join(".git"), &head, &other);
+            let _ = fs::remove_file(&ran);
+            let error = git_text(&repo, command).expect_err(what);
+            assert!(error.message().contains("loose"), "{what}: {error:?}");
+            assert!(!ran.exists(), "{what}: git went in");
+            let now = fs::read_to_string(repo.join(".git/refs/heads/main")).unwrap();
+            assert_eq!(now.trim(), head, "{what}");
         }
     }
 
