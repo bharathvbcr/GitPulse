@@ -26,6 +26,7 @@ import ConflictEditor from "../src/lib/components/ConflictEditor.svelte";
 import WorkOverviewPane from "../src/lib/components/WorkOverviewPane.svelte";
 import {openConflicts, takeConflictsFocus, takeConflictsReveal} from "../src/lib/ui/workConflicts";
 import {completePrompt} from "../src/lib/stores/modalStore";
+import {unsavedEditorDrafts} from "../src/lib/files/editorDraftRegistry";
 import {createChecks} from "./checks.ts";
 const params = new URLSearchParams(location.search);
 if(params.has("check"))conflictSessions.clear();
@@ -66,6 +67,22 @@ const makeSnapshot=(repo,file)=>{
  const sides=[2,3].map(stage=>{const copy=structuredClone(document);for(const s of copy.segments)if(s.Conflict)s.Conflict.resolution=stage===2?"AcceptOurs":"AcceptTheirs";const text=renderDoc(copy);return {stage,mode:"100644",oid:`object-${stage}`,size:text.length,text};});
  return {file_path:file,revision:repo+JSON.stringify(document),operation:"fixture-merge",document,stages:sides,reason:null,worktree_mode:"100644"};
 };
+// Pure-ODB proposals: parsed hunks, a side Git left behind, an unshown binary, a deleted side and CRLF text.
+let delayedBuild=null;const landRequests=[];
+const proposalStage=(stage,text,mode="100644")=>({stage,mode,oid:`stage-${stage}`,size:text?.length??9,text});
+const proposalFile=(path,state,text,{document=null,stages=[]}={})=>({file_path:path,
+ key:{path,base_oid:"stage-1",ours_oid:"stage-2",theirs_oid:"stage-3",base_mode:"100644",ours_mode:"100644",theirs_mode:"100644"},
+ snapshot:{file_path:path,revision:`rev-${path}`,operation:"proposal:fixture",document,stages,reason:null,worktree_mode:"100644"},
+ proposed_mode:"100644",proposed_oid:state==="LeftByGit"?"stage-2":"proposed",proposed_text:text,proposed_marker_free:state==="Resolved"||(state==="LeftByGit"&&text!==null),proposed_state:state});
+const proposal=(name,files)=>({repo_path:"/fixture/third",proposal_ref:`refs/gitpulse/proposals/${name}`,target_branch:"main",proposal_commit_oid:`commit-${name}`,tip_oid:"tip-oid-0000",source_commit_oid:"source",resolver:"fixture",requested_by:"harness",files});
+const proposals=Object.fromEntries([
+ proposal("a",[proposalFile("src/chunks.ts","HasMarkers","<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n",{document:makeDoc("src/chunks.ts",[makeChunk(0,"ours","theirs")]),stages:[proposalStage(2,"ours\n"),proposalStage(3,"theirs\n")]})]),
+ proposal("b",[proposalFile("src/ready.ts","Resolved","ready\n")]),
+ proposal("unseen",[proposalFile("assets/logo.bin","LeftByGit",null,{stages:[proposalStage(1,null),proposalStage(3,null)]})]),
+ proposal("kept",[proposalFile("src/kept.ts","LeftByGit","kept\n",{stages:[proposalStage(1,"old\n"),proposalStage(2,"kept\n")]})]),
+ proposal("crlf",[proposalFile("src/crlf.txt","Resolved","one\r\ntwo\r\n")]),
+].map(p=>[p.proposal_ref,p]));
+const proposalTree=request=>({proposal_ref:request.proposal_ref,proposal_commit_oid:"c",target_tip_oid:"tip",source_commit_oid:"source",tree_oid:`tree-of-${request.proposal_ref.split("/").at(-1)}`,resolved_files:request.resolutions.map(r=>r.file_path),keys:[]});
 const policy={status:"unchecked",checked:false,target:"fixture",rule:"",severity:"",reason:"Browser fixture",demoted:"",grant_id:"",granted_by:"",widened:"",degraded:[],task_id:"",detail:"",detail_code:""};
 const fixture={
  cmd_resolve_repo:a=>({path:a.path,name:"GitPulse",is_bare:false}),
@@ -75,9 +92,19 @@ const fixture={
  cmd_branch_stats:()=>({updates:[],capped:false,compute_failures:0,compared_to:"main"}),
  cmd_workspace_sync:()=>({repos:[]}),
  // Work → Overview mounts the real WorkView under the editor; its sources are fixtures too.
+ // Its local facets arrive in one snapshot, built here from the per-facet fixtures below.
+ cmd_work_snapshot:()=>{const facet=value=>({ok:true,value,error:null});return {
+  tasks:facet(fixture.cmd_task_view()),worktrees:facet(fixture.cmd_list_worktrees()),ledger:facet(fixture.cmd_ledger_tail()),grants:facet(fixture.cmd_grants_view()),collisions:facet(fixture.cmd_collision_risk()),
+  operations:facet({by_path:{},failed:0,first_error:null,total_candidates:0,probed:0,truncated:false}),bindings:facet({by_path:{},failed:0,first_error:null,total_worktrees:0,looked_up:0,truncated:false}),scopes:facet({items:[],total_task_ids:0,requested:0,truncated:false}),
+  truncation:{operations_truncated:false,operations_probed:0,operations_total:0,bindings_truncated:false,bindings_looked_up:0,bindings_total:0,titles_truncated:false,titles_loaded:0,titles_total:0,ledger_limit:500}};},
  cmd_task_view:()=>({available:false,store_path:"",leases:[],error:""}),cmd_list_worktrees:()=>[],
  cmd_github_context:()=>({available:false,cli_present:false,owner:"",repo:"",pull_requests:[],workflow_runs:[],warnings:[],prs_truncated:false,runs_truncated:false,issues:[],releases:[],error:null}),
- // The editor lists refs/gitpulse/proposals/* for its Pure-ODB proposal panel: none in this fixture.
+ // The editor lists refs/gitpulse/proposals/* for its Pure-ODB proposal panel.
+ cmd_list_conflict_proposals:()=>({proposals:[],skipped:0}),
+ cmd_load_conflict_proposal:a=>structuredClone(proposals[a.proposalRef]),
+ cmd_build_resolved_proposal_tree:a=>{const tree=proposalTree(a.request);if(delayedBuild){const callback=delayedBuild;delayedBuild=null;return new Promise(resolve=>callback(()=>resolve(tree)));}return tree;},
+ // Real IPC serializes, so the recorded request is what the backend would read.
+ cmd_land_resolved_proposal:a=>{landRequests.push(JSON.parse(JSON.stringify(a.request)));return {proposal_ref:a.request.proposal_ref,target_branch:a.request.target_branch,source_commit_oid:"s",tree_oid:"t",verified_tree_oid:"t",landed_oid:"landed-oid",green_ref_advanced:true,green_ref_note:null,checkout_advanced:false,checkout_note:null,proposal_dropped:true,proposes:true};},
  cmd_non_standard_ref_inventory:()=>({total_refs:0,namespaces:[]}),
  cmd_ledger_tail:()=>[],cmd_grants_view:()=>({available:false,path:"",grants:[],error:""}),
  cmd_collision_risk:()=>({ok:true,error:"",overlapping_files:0,worktrees_involved:0,scanned_worktrees:0,unscanned_worktrees:0,failed_worktrees:0,truncated:false,items:[],shared_worktree_files:0,sessions_ok:true,sessions_error:"",shared_worktrees:[]}),
@@ -309,8 +336,84 @@ if(params.has("check")){
   check("completion exposes final staged review",()=>root.querySelector("[aria-label='Final staged review']")&&root.querySelectorAll(".review-files button").length===stagedFiles.size);
   root.querySelector(".review-files button").click();await settle();check("staged review loads the staged payload",()=>root.querySelector(".staged-review pre")?.textContent.includes("+resolved"));
   await repoStore.openRepo("/fixture/third");await settle();check("repository switching clears the previous staged diff",()=>!root.querySelector(".staged-review pre"));
+  // The mounted component holds a loaded proposal in real Svelte state, which the unit tests cannot.
+  const byId=id=>root.querySelector(`[data-testid="${id}"]`);
+  const tap=async id=>{const b=byId(id);if(!b)throw Error(`Missing control: ${id}`);if(b.disabled)throw Error(`Disabled control: ${id}`);b.click();await settle();};
+  const loadProposal=async(name,answer)=>{const input=byId("proposal-ref-input");input.value=`refs/gitpulse/proposals/${name}`;input.dispatchEvent(new Event("input",{bubbles:true}));await settle();await tap("proposal-load-btn");if(answer!==undefined){completePrompt(answer);await settle();}await settle();};
+  const typeAll=async value=>{const box=byId("proposal-full-text-editor");box.value=value;box.dispatchEvent(new Event("input",{bubbles:true}));await settle();};
+  const landable=()=>!byId("proposal-verify-land-btn").disabled;
+  const landed=()=>landRequests.at(-1);
+  byId("odb-proposal-panel").open=true;await settle();
+  await loadProposal("a");
+  check("a proposal with parsed hunks opens in the mounted editor",()=>root.querySelectorAll("[aria-label='Proposal conflict 1']").length===1&&!landable());
+  await click("Accept theirs");await tap("proposal-verify-land-btn");
+  check("a hunk choice lands as plain data",()=>JSON.stringify(landed().resolutions[0].choice)==='{"SessionChoice":{"Chunks":["AcceptTheirs"]}}');
+  await loadProposal("a");await click("Accept theirs");
+  const conflictBlock=()=>root.querySelector("[aria-label='Proposal conflict 1']");
+  await loadProposal("b",false);
+  check("switching proposals keeps the edits when the reader declines",()=>conflictBlock()&&landable());
+  await loadProposal("b",true);
+  check("switching proposals discards the edits only once confirmed",()=>!conflictBlock()&&root.textContent.includes("src/ready.ts"));
+  let releaseBuild;await loadProposal("a");await click("Accept theirs");delayedBuild=callback=>releaseBuild=callback;await tap("proposal-build-tree-btn");
+  await loadProposal("b",true);releaseBuild();await settle();
+  check("a tree built for the previous proposal is dropped",()=>!byId("proposal-resolved-tree")&&landable());
+  await tap("proposal-verify-land-btn");
+  check("the next proposal never lands the previous one's tree",()=>landed().proposal_ref.endsWith("/b")&&landed().tree_oid===null);
+  await loadProposal("a");await click("Accept theirs");await tap("proposal-build-tree-btn");
+  check("a current build is shown",()=>byId("proposal-resolved-tree")?.textContent.includes("tree-of-a"));
+  await click("Accept ours");
+  check("changing a choice drops the tree built from the old one",()=>!byId("proposal-resolved-tree"));
+  await loadProposal("unseen",true);
+  check("an unshown binary waits for a choice and says what accepting does",()=>!landable()&&byId("proposal-choice-accept").getAttribute("aria-pressed")==="false"&&byId("proposal-choice-accept").title.includes("drops the incoming change"));
+  await tap("proposal-choice-content");
+  check("a missing or unshown side cannot be loaded as empty text",()=>button("Load ours").disabled&&button("Load theirs").disabled&&button("Load proposed").disabled&&!landable());
+  await typeAll("typed");const typedLands=landable();await typeAll("");
+  check("clearing typed text of an unshown file is not an empty file",()=>typedLands&&!landable());
+  await tap("proposal-choice-ours");await tap("proposal-choice-content");
+  check("mode changes do not turn unshown text into content",()=>!landable());
+  const history=async shiftKey=>{root.querySelector(".resolve-page").dispatchEvent(new KeyboardEvent("keydown",{key:"z",metaKey:true,shiftKey,bubbles:true}));await settle();};
+  const box=()=>byId("proposal-full-text-editor")?.value;
+  await history(false);await history(false);const cleared=box()===""&&!landable();await history(false);const typedAgain=box()==="typed"&&landable();await history(false);
+  check("undo never turns unshown text into content",()=>cleared&&typedAgain&&box()===""&&!landable());
+  await history(true);const redone=box()==="typed"&&landable();await history(true);
+  check("redo never turns unshown text into content",()=>redone&&box()===""&&!landable());
+  await loadProposal("kept",true);
+  check("a side Git left behind is shown but not preselected",()=>!landable()&&byId("proposal-accept-explanation").textContent.includes("Nobody resolved this file")&&root.textContent.includes("kept"));
+  await tap("proposal-choice-content");await typeAll("");
+  check("a file whose text was shown can be emptied on purpose",()=>landable()&&!button("Load ours").disabled&&button("Load theirs").disabled);
+  await tap("proposal-choice-ours");await tap("proposal-choice-content");
+  check("a deliberate empty survives a mode change",()=>byId("proposal-full-text-editor").value===""&&landable());
+  await tap("proposal-exit-btn");completePrompt(false);await settle();
+  check("leaving proposal mode keeps the edits when the reader declines",()=>Boolean(byId("proposal-full-text-editor")));
+  await loadProposal("crlf",true);await tap("proposal-choice-content");await typeAll("one\nTWO\n");await tap("proposal-verify-land-btn");
+  check("editing a CRLF file keeps its line endings",()=>landed().resolutions[0].choice.SessionChoice.Content==="one\r\nTWO\r\n");
+  // Edits outlive the view, and closing the app or hibernating asks about them.
+  const unsaved=repo=>unsavedEditorDrafts().find(draft=>draft.repo===repo)?.paths.filter(path=>/ready|hunks|crlf|kept/.test(path)).join()??"";
+  const third="/fixture/third";
+  check("landing a proposal leaves nothing unsaved",()=>unsaved(third)==="");
+  await loadProposal("crlf");await tap("proposal-choice-content");
+  await typeAll("one\nTHREE\n");
+  check("a proposal edit is listed with the unsaved drafts",()=>unsaved(third)==="src/crlf.txt");
+  await repoStore.openRepo("/fixture/resolve");await settle();
+  check("a repository switch leaves the proposal of the other one off screen",()=>!byId("proposal-progress-count"));
+  check("proposal edits stay unsaved work after a repository switch",()=>unsaved(third)==="src/crlf.txt");
+  await repoStore.openRepo(third);await settle();
+  check("returning to the repository brings the proposal edits back",()=>box()==="one\nTHREE\n"&&landable());
+  await unmount(editor);
+  check("proposal edits stay unsaved work after leaving the view",()=>unsaved(third)==="src/crlf.txt");
+  editor=mount(ConflictEditor,{target:root});await settle();
+  check("returning to the view brings the proposal edits back",()=>box()==="one\nTHREE\n"&&landable());
+  await history(false);await history(false);await history(true);await history(true);
+  check("undo still works on restored edits",()=>box()==="one\nTHREE\n");
+  await tap("proposal-verify-land-btn");
+  check("restored edits land and are no longer unsaved",()=>landed().resolutions[0].choice.SessionChoice?.Content==="one\r\nTHREE\r\n"&&unsaved(third)==="");
+  await loadProposal("crlf");await tap("proposal-choice-content");await typeAll("one\nFOUR\n");
+  const pending=unsaved(third);await tap("proposal-exit-btn");completePrompt(true);await settle();
+  check("discarding proposal edits is no longer unsaved work",()=>pending==="src/crlf.txt"&&unsaved(third)==="");
+  await repoStore.openRepo("/fixture/resolve");await settle();await repoStore.openRepo(third);await settle();
+  check("discarded proposal edits do not come back",()=>!byId("proposal-progress-count"));
   check("no uncaught runtime errors",()=>crashes.length===0);
-  check("all IPC calls have explicit fixtures",()=>unexpected.length===0);
+  check("all IPC calls have explicit fixtures",()=>unexpected.length===0,()=>[...new Set(unexpected)].join(", "));
  }catch(error){stopped(error);}
  const result={results,passed:results.filter(r=>r.pass).length,total:results.length,crashes};
  window.__gpResult=result;document.documentElement.setAttribute("data-gp-result",encodeURIComponent(JSON.stringify(result)));document.getElementById("verdict").textContent=`${result.passed}/${result.total} checks passed`;

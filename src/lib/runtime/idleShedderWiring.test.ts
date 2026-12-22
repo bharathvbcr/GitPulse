@@ -16,6 +16,7 @@ import {
   type InvokeLike,
 } from "./idleShedderWiring";
 import type { PressureInput } from "../stores/hostLoadStore";
+import { recordEditorDrafts } from "../files/editorDraftRegistry";
 
 function fakeClock() {
   let now = 10_000;
@@ -276,6 +277,46 @@ describe("idleShedderWiring", () => {
     });
 
     expect(get(shedder.stage)).toBe("hibernating");
+    stopIdleShedder();
+  });
+
+  it("defers hibernation for edited proposals in the shared draft registry", async () => {
+    const { timers } = fakeClock();
+    const host = fakeHost();
+    const shedder = startIdleShedder({
+      initialMode: "balanced",
+      skipInitialLoad: true,
+      isTauri: () => true,
+      invoke: vi.fn(async () => true) as unknown as InvokeLike,
+      doc: host.doc,
+      win: host.win,
+      timers,
+      gitMutationCount: () => 0,
+      pendingFileSaves: () => 0,
+      hasOpenModal: () => false,
+      gpu: {
+        policy: { hideGraceMs: 15_000 },
+        slots: { setCap: vi.fn(), releaseIdle: vi.fn(() => 0), setSuspended: vi.fn() },
+      },
+      graph: {
+        setCacheLimit: vi.fn(),
+        shedAll: vi.fn(() => 0),
+        showRepo: vi.fn(),
+        loadGraph: vi.fn(async () => undefined),
+      },
+      invalidateListing: vi.fn(),
+      evictHarness: vi.fn(() => 0),
+      writeWakeHint: vi.fn(),
+    });
+    host.hide();
+
+    // No injected answer: this is the registry ConflictEditor writes to.
+    recordEditorDrafts("/repo", ["src/a.ts"], "proposals");
+    expect(await shedder.tryHibernateNow()).toBe(false);
+    expect(get(shedder.metrics).lastDeferReason).toBe("Unsaved editor drafts");
+
+    recordEditorDrafts("/repo", [], "proposals");
+    expect(await shedder.tryHibernateNow()).toBe(true);
     stopIdleShedder();
   });
 

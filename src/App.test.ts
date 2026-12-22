@@ -292,6 +292,8 @@ describe("App overlay wiring", () => {
     expect(source).toContain("hasUnsavedEditorDrafts()");
     expect(source).toContain("Quit with Unsaved Edits?");
     expect(source).toContain("Conflict drafts are retained for recovery when local storage is available");
+    // Proposal edits are listed there too, but nothing stores them.
+    expect(source).toContain("Other editor drafts, including proposal edits, will be discarded.");
     // Every deferred save is flushed before the native exit, through the one
     // registry the stores join, not a list App keeps by hand.
     const flushCall = source.indexOf("    flushBeforeExit();\n    exitApproved = true;");
