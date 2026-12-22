@@ -4641,7 +4641,24 @@ fn anchor_is_writable(anchor: &str) -> bool {
         .parent()
         .and_then(|dir| std::fs::metadata(dir).ok())
         .is_some_and(|dir| !dir.permissions().readonly());
-    directory_open && std::fs::OpenOptions::new().write(true).open(&db).is_ok()
+    directory_open && file_is_writable(&db)
+}
+
+/// Asks the system instead of opening the file: on POSIX, closing any descriptor to a
+/// database drops the locks that this process's own connections hold on it (see `open`).
+#[cfg(unix)]
+fn file_is_writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated string that lives through the call.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn file_is_writable(path: &Path) -> bool {
+    std::fs::OpenOptions::new().write(true).open(path).is_ok()
 }
 
 /// Records the initial pass as in progress, so a pass cut short resumes as the
@@ -7911,7 +7928,7 @@ mod tests {
     }
 
     /// The env var that turns [`shm_lock_probe_child`] from a no-op into the
-    /// probe, naming the `-shm` file it inspects.
+    /// probe, naming the byte and the file it inspects (`<byte>:<file>`).
     #[cfg(unix)]
     const SHM_PROBE_ENV: &str = "GITPULSE_LEDGER_SHM_LOCK_PROBE";
 
@@ -7922,24 +7939,31 @@ mod tests {
     #[cfg(unix)]
     const SHM_DMS_BYTE: libc::off_t = 128;
 
+    /// The first byte of the shared lock a connection holds on the database itself
+    /// (`SHARED_FIRST`). A process that sees none may take the file for its own when it
+    /// closes, and delete the `-wal` under a live connection.
+    #[cfg(unix)]
+    const DB_SHARED_BYTE: libc::off_t = 0x4000_0002;
+
     /// Not a test on its own: the child half of
-    /// [`a_live_ledger_connection_keeps_its_wal_index_lock`]. A lock held by
+    /// [`lock_seen_from_outside`]. A lock held by
     /// another process is only visible from another process, so the parent
     /// re-runs this binary on exactly this test with the path set.
     #[cfg(unix)]
     #[test]
     fn shm_lock_probe_child() {
         use std::os::unix::io::AsRawFd;
-        let Ok(path) = std::env::var(SHM_PROBE_ENV) else {
+        let Ok(probe) = std::env::var(SHM_PROBE_ENV) else {
             return;
         };
-        let file = std::fs::File::open(&path).expect("open -shm");
+        let (byte, path) = probe.split_once(':').expect("<byte>:<file>");
+        let file = std::fs::File::open(path).expect("open the locked file");
         // SAFETY: a zeroed flock is a valid value of a plain C struct, and
         // every field the call reads is set below before it is made.
         let mut lock: libc::flock = unsafe { std::mem::zeroed() };
         lock.l_type = libc::F_WRLCK as _;
         lock.l_whence = libc::SEEK_SET as _;
-        lock.l_start = SHM_DMS_BYTE;
+        lock.l_start = byte.parse().expect("a byte offset");
         lock.l_len = 1;
         // SAFETY: the descriptor is open for the call's duration and `lock`
         // is a valid, exclusively borrowed flock.
@@ -7983,6 +8007,44 @@ mod tests {
             }
         }
 
+        assert_eq!(lock_seen_from_outside(&shm, SHM_DMS_BYTE), our_read_lock());
+        drop(conn);
+    }
+
+    /// Whether the ledger can be written is asked while a connection to it is live.
+    #[cfg(unix)]
+    #[test]
+    fn asking_whether_the_ledger_is_writable_keeps_a_live_connections_locks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().to_string_lossy().into_owned();
+        let db = ledger_path(&repo);
+        let conn = open(&db).expect("open the ledger");
+        assert_eq!(lock_seen_from_outside(&db, DB_SHARED_BYTE), our_read_lock());
+
+        assert!(anchor_is_writable(&repo));
+        assert_eq!(
+            lock_seen_from_outside(&db, DB_SHARED_BYTE),
+            our_read_lock(),
+            "asking dropped the lock a live connection holds on the database"
+        );
+        drop(conn);
+
+        // SAFETY: takes no arguments and only reads this process's user id.
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o400)).unwrap();
+            assert!(!anchor_is_writable(&repo));
+        }
+    }
+
+    #[cfg(unix)]
+    fn our_read_lock() -> String {
+        format!("PROBE type={} pid={}", libc::F_RDLCK, std::process::id())
+    }
+
+    /// What another process sees locked at `byte` of `path`.
+    #[cfg(unix)]
+    fn lock_seen_from_outside(path: &Path, byte: libc::off_t) -> String {
         let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",
@@ -7990,12 +8052,12 @@ mod tests {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(SHM_PROBE_ENV, &shm)
+            .env(SHM_PROBE_ENV, format!("{byte}:{}", path.display()))
             .output_locked()
             .expect("run the probe");
         let stdout = String::from_utf8_lossy(&output.stdout);
         // libtest prints the child's line after its own "test … " prefix.
-        let line = stdout
+        stdout
             .split("PROBE ")
             .nth(1)
             .and_then(|rest| rest.lines().next())
@@ -8005,13 +8067,7 @@ mod tests {
                     "the probe printed nothing: {stdout} {}",
                     String::from_utf8_lossy(&output.stderr)
                 )
-            });
-        assert_eq!(
-            line,
-            format!("PROBE type={} pid={}", libc::F_RDLCK, std::process::id()),
-            "this process no longer holds the WAL index lock its live connection needs"
-        );
-        drop(conn);
+            })
     }
 
     /// A read must never bring the thing it is reading into existence.
