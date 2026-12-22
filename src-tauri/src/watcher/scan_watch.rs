@@ -35,6 +35,7 @@
 //! family moves its epoch), its loop thread, and the git reads its ignore
 //! rules and narrowing take on start and after index writes.
 
+use super::budget_controller::{WatcherBudgetController, DEFAULT_TIER3_SCAN_FLOOR};
 use super::common_dir_hub::RefInterest;
 use super::multiplexer::WorktreeWatchMultiplexer;
 use super::WatcherState;
@@ -53,6 +54,9 @@ pub(crate) const SCAN_WATCH_CAP: usize = 32;
 pub(crate) const DEFAULT_COMBINED_WATCH_CAP: usize = 32;
 /// Optional environment override for the combined tab + scan watch budget.
 const COMBINED_WATCH_CAP_ENV: &str = "GITPULSE_MAX_COMBINED_WATCHES";
+/// Maximum number of recently requested worktree paths tracked in
+/// [`BoundedWantedLru`]. Bounds memory to O(1) even in 100+ repository fleets.
+pub(crate) const DEFAULT_WANTED_CAPACITY: usize = 256;
 /// A scan watch nobody asked for in this long is retired.
 pub(crate) const SCAN_WATCH_IDLE: Duration = Duration::from_secs(10 * 60);
 /// How often idle scan watches are looked for when no request arrives.
@@ -60,6 +64,189 @@ const REAP_TICK: Duration = Duration::from_secs(60);
 /// Requests waiting for the registration thread. A full queue drops the ask:
 /// the next scan asks again.
 const QUEUE: usize = 64;
+
+struct LruNode {
+    key: String,
+    at: Instant,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Fixed-capacity O(1) LRU map tracking recently requested scan-watch paths.
+///
+/// Intentionally does *not* implement `Clone` so [`ScanWatches::step`] can
+/// never regress into cloning the full table on every tick.
+pub(crate) struct BoundedWantedLru {
+    capacity: usize,
+    index: HashMap<String, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    /// Most-recently-used node index.
+    head: Option<usize>,
+    /// Least-recently-used node index.
+    tail: Option<usize>,
+}
+
+impl BoundedWantedLru {
+    pub(crate) fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            index: HashMap::with_capacity(cap.min(64)),
+            nodes: Vec::with_capacity(cap.min(64)),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<Instant> {
+        let &idx = self.index.get(key)?;
+        self.nodes[idx].as_ref().map(|n| n.at)
+    }
+
+    /// Inserts or refreshes `key` at `now` and promotes it to most-recently-used
+    /// in O(1), evicting the least-recently-used entry if at capacity.
+    pub(crate) fn insert(&mut self, key: String, now: Instant) {
+        if let Some(&idx) = self.index.get(&key) {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                node.at = now;
+            }
+            self.move_to_front(idx);
+            return;
+        }
+        if self.index.len() >= self.capacity {
+            if let Some(lru_idx) = self.tail {
+                self.remove_index(lru_idx);
+            }
+        }
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(LruNode {
+                key: key.clone(),
+                at: now,
+                prev: None,
+                next: self.head,
+            });
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(LruNode {
+                key: key.clone(),
+                at: now,
+                prev: None,
+                next: self.head,
+            }));
+            slot
+        };
+        if let Some(old_head) = self.head {
+            if let Some(node) = self.nodes[old_head].as_mut() {
+                node.prev = Some(idx);
+            }
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+        self.index.insert(key, idx);
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> Option<Instant> {
+        let idx = *self.index.get(key)?;
+        self.remove_index(idx)
+    }
+
+    /// Evicts all entries whose timestamp is at least `ttl` older than `now`,
+    /// without cloning the map.
+    pub(crate) fn evict_expired(&mut self, now: Instant, ttl: Duration) -> usize {
+        let mut evicted = 0usize;
+        let mut cursor = self.tail;
+        while let Some(idx) = cursor {
+            let (prev, expired) = match self.nodes[idx].as_ref() {
+                Some(node) => (node.prev, now.saturating_duration_since(node.at) >= ttl),
+                None => (None, false),
+            };
+            if expired {
+                self.remove_index(idx);
+                evicted += 1;
+            }
+            cursor = prev;
+        }
+        evicted
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        let (prev, next) = match self.nodes[idx].as_ref() {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
+        if let Some(p) = prev {
+            if let Some(node) = self.nodes[p].as_mut() {
+                node.next = next;
+            }
+        }
+        if let Some(n) = next {
+            if let Some(node) = self.nodes[n].as_mut() {
+                node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        let old_head = self.head;
+        if let Some(h) = old_head {
+            if let Some(node) = self.nodes[h].as_mut() {
+                node.prev = Some(idx);
+            }
+        }
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+    }
+
+    fn remove_index(&mut self, idx: usize) -> Option<Instant> {
+        let node = self.nodes[idx].take()?;
+        self.index.remove(&node.key);
+        match node.prev {
+            Some(p) => {
+                if let Some(prev_node) = self.nodes[p].as_mut() {
+                    prev_node.next = node.next;
+                }
+            }
+            None => self.head = node.next,
+        }
+        match node.next {
+            Some(n) => {
+                if let Some(next_node) = self.nodes[n].as_mut() {
+                    next_node.prev = node.prev;
+                }
+            }
+            None => self.tail = node.prev,
+        }
+        self.free.push(idx);
+        Some(node.at)
+    }
+}
 
 enum ScanMsg {
     Want(String),
@@ -72,8 +259,12 @@ struct ScanWatches {
     /// The tab watches, consulted so a tab's worktree is never watched twice
     /// and combined tab + scan watches stay within the configured budget.
     tabs: WatcherState,
-    /// When each worktree (canonical path) was last asked for.
-    wanted: Mutex<HashMap<String, Instant>>,
+    /// Shared priority-tiered budget controller coordinating Tier 3 floor,
+    /// zero-cost multiplexed admission, and post-eviction cooldowns.
+    controller: Arc<WatcherBudgetController>,
+    /// Bounded O(1) LRU map of when each worktree (canonical path) was last
+    /// asked for. Pure leaf lock: never held while calling into `mux` or `tabs`.
+    wanted: Mutex<BoundedWantedLru>,
     requests: SyncSender<ScanMsg>,
 }
 
@@ -95,12 +286,21 @@ pub(crate) fn configured_combined_cap() -> usize {
     parse_combined_cap(std::env::var(COMBINED_WATCH_CAP_ENV).ok().as_deref())
 }
 
-/// Maximum number of multiplexed scan-watch native stream groups permitted
-/// alongside `active_tab_streams` active multiplexed tab stream groups under
-/// `combined_cap`, bounded by [`SCAN_WATCH_CAP`].
+/// Dynamic maximum number of multiplexed scan-watch native stream groups
+/// permitted alongside `active_tab_streams` active multiplexed tab stream
+/// groups under `combined_cap`, bounded by [`SCAN_WATCH_CAP`].
+///
+/// Reserves a minimum Tier 3 floor ([`DEFAULT_TIER3_SCAN_FLOOR`]) whenever
+/// `combined_cap > 0` so high tab counts never starve background scan watches
+/// to zero. Setting `combined_cap == 0` explicitly disables scan watches.
 pub(crate) fn effective_cap(active_tab_streams: usize, combined_cap: usize) -> usize {
+    if combined_cap == 0 {
+        return 0;
+    }
+    let floor = DEFAULT_TIER3_SCAN_FLOOR.min(combined_cap);
     combined_cap
         .saturating_sub(active_tab_streams)
+        .max(floor)
         .min(SCAN_WATCH_CAP)
 }
 
@@ -127,10 +327,12 @@ pub fn install(tabs: &WatcherState) {
     super::vouch::install(tabs);
     let (tx, rx) = sync_channel::<ScanMsg>(QUEUE);
     let mux = tabs.multiplexer();
+    let controller = tabs.controller();
     let scan = ScanWatches {
         mux: Arc::clone(&mux),
         tabs: tabs.clone(),
-        wanted: Mutex::new(HashMap::new()),
+        controller,
+        wanted: Mutex::new(BoundedWantedLru::new(DEFAULT_WANTED_CAPACITY)),
         requests: tx,
     };
     super::vouch::install_multiplexer(&mux);
@@ -174,36 +376,64 @@ pub(crate) fn want(dir: &Path) {
 
 impl ScanWatches {
     fn step(&self, asked: Option<String>, now: Instant) {
+        self.step_with_combined_cap(asked, configured_combined_cap(), now);
+    }
+
+    fn step_with_combined_cap(&self, asked: Option<String>, combined_cap: usize, now: Instant) {
+        self.controller.prune_expired_cooldowns(now);
         let watched: HashSet<String> = self.mux.scan_watched_roots().into_iter().collect();
+        let scan_only_watched = self.mux.scan_only_watched_roots();
+        let tab_roots: HashSet<String> = self.tabs.watched_roots().into_iter().collect();
         let active_tab_streams = self.tabs.stream_count();
-        let combined_cap = configured_combined_cap();
-        let stream_cap = effective_cap(active_tab_streams, combined_cap);
-        let wanted = self
-            .wanted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let decision = plan_with_capacity(
-            asked.as_deref(),
-            &wanted,
-            &watched,
-            |key| self.tabs.filter_for(key).is_some(),
-            stream_cap,
-            |key| {
-                stream_cap > 0
-                    && (self.mux.has_group_for(Path::new(key))
-                        || self.mux.group_count() < combined_cap.min(SCAN_WATCH_CAP))
-            },
-            now,
-        );
-        for key in &decision.stop {
-            self.mux.unregister_worktree(key);
-        }
-        if !decision.stop.is_empty() {
+        let scan_only_groups = self.mux.scan_only_group_count();
+        let stream_cap =
+            self.controller
+                .scan_stream_cap(active_tab_streams, combined_cap, SCAN_WATCH_CAP);
+        let asked_has_group = asked
+            .as_deref()
+            .is_some_and(|key| self.mux.has_group_for(Path::new(key)));
+        let asked_in_cooldown = asked
+            .as_deref()
+            .is_some_and(|key| self.controller.is_in_cooldown(key, now));
+        let asked_can_admit = asked.as_deref().is_some_and(|key| {
+            self.controller.can_admit_scan_watch(
+                key,
+                active_tab_streams,
+                scan_only_groups,
+                combined_cap,
+                SCAN_WATCH_CAP,
+                asked_has_group,
+                now,
+            )
+        });
+
+        // Lock `wanted` once as a pure leaf lock: evict expired entries
+        // unconditionally on every `Want` and `REAP_TICK` and plan by
+        // borrowing `&*wanted` directly with zero full-map clones.
+        let decision = {
             let mut wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
+            wanted.evict_expired(now, SCAN_WATCH_IDLE);
+            let decision = plan_with_capacity(
+                asked.as_deref(),
+                &wanted,
+                &watched,
+                &scan_only_watched,
+                |key| tab_roots.contains(key),
+                stream_cap,
+                scan_only_groups,
+                asked_has_group,
+                asked_in_cooldown,
+                asked_can_admit,
+                now,
+            );
             for key in &decision.forget {
                 wanted.remove(key);
             }
+            decision
+        };
+
+        for key in &decision.stop {
+            self.mux.unregister_worktree(key);
         }
         if let Some(key) = decision.start {
             let dir = Path::new(&key);
@@ -316,19 +546,24 @@ fn plan_with_cap(
     decision
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_with_capacity(
     asked: Option<&str>,
-    wanted: &HashMap<String, Instant>,
+    wanted: &BoundedWantedLru,
     watched: &HashSet<String>,
+    scan_only_watched: &HashSet<String>,
     tab_covers: impl Fn(&str) -> bool,
     stream_cap: usize,
-    has_room: impl Fn(&str) -> bool,
+    scan_only_groups: usize,
+    asked_has_group: bool,
+    asked_in_cooldown: bool,
+    asked_can_admit: bool,
     now: Instant,
 ) -> Decision {
     let idle = |key: &str| {
         wanted
             .get(key)
-            .is_none_or(|at| now.saturating_duration_since(*at) >= SCAN_WATCH_IDLE)
+            .is_none_or(|at| now.saturating_duration_since(at) >= SCAN_WATCH_IDLE)
     };
     let mut decision = Decision::default();
     let mut stop: Vec<String> = watched
@@ -340,8 +575,8 @@ fn plan_with_capacity(
     decision.forget = stop.iter().filter(|key| idle(key)).cloned().collect();
 
     if stream_cap == 0 {
-        // Combined tab + scan budget is exhausted by active tabs: retire all
-        // remaining scan watches while keeping them in `wanted`.
+        // Combined watch budget is explicitly disabled (0): retire all
+        // remaining scan watches while keeping fresh ones in `wanted`.
         let extra: Vec<String> = {
             let stop_set: HashSet<&str> = stop.iter().map(String::as_str).collect();
             watched
@@ -352,14 +587,52 @@ fn plan_with_capacity(
         };
         stop.extend(extra);
         stop.sort();
+    } else if scan_only_groups > stream_cap {
+        // Retire the least-recently-requested scan-only watches to stay within
+        // the dynamic Tier 3 cap while keeping zero-cost shared-group watches.
+        let stop_set: HashSet<&str> = stop.iter().map(String::as_str).collect();
+        let mut surviving_scan_only: Vec<&String> = scan_only_watched
+            .iter()
+            .filter(|k| !stop_set.contains(k.as_str()))
+            .collect();
+        surviving_scan_only
+            .sort_by(|a, b| wanted.get(a).cmp(&wanted.get(b)).then_with(|| a.cmp(b)));
+        let excess = scan_only_groups.saturating_sub(stream_cap);
+        for key in surviving_scan_only.into_iter().take(excess) {
+            stop.push(key.clone());
+        }
+        stop.sort();
     }
 
-    decision.stop = stop;
     if let Some(key) = asked {
-        if !idle(key) && !watched.contains(key) && !tab_covers(key) && has_room(key) {
-            decision.start = Some(key.to_string());
+        if !idle(key) && !watched.contains(key) && !tab_covers(key) && !asked_in_cooldown {
+            if asked_can_admit {
+                decision.start = Some(key.to_string());
+            } else if !asked_has_group && stream_cap > 0 {
+                // LRU preemption: when Tier 3 is at its stream-group floor/cap,
+                // evict a strictly colder scan-only watch so hot worktrees stay
+                // vouched.
+                let stop_set: HashSet<&str> = stop.iter().map(String::as_str).collect();
+                let asked_at = wanted.get(key);
+                let victim = scan_only_watched
+                    .iter()
+                    .filter(|k| !stop_set.contains(k.as_str()))
+                    .filter(|k| match (wanted.get(k), asked_at) {
+                        (Some(vt), Some(at)) => vt < at,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    })
+                    .min_by(|a, b| wanted.get(a).cmp(&wanted.get(b)).then_with(|| a.cmp(b)))
+                    .cloned();
+                if let Some(victim_key) = victim {
+                    stop.push(victim_key);
+                    stop.sort();
+                    decision.start = Some(key.to_string());
+                }
+            }
         }
     }
+    decision.stop = stop;
     decision
 }
 
@@ -539,7 +812,9 @@ mod tests {
         }
         assert_eq!(watched.len(), 4);
 
-        // At 32 active tabs, all remaining scan watches are retired.
+        // At 32 active tabs, the reserved Tier 3 floor keeps the 4 hottest
+        // scan watches active instead of starving them to 0, while refusing
+        // additional scan watches above the floor.
         let full_tabs = plan_with_cap(
             Some("/scan-08"),
             &wanted,
@@ -549,8 +824,13 @@ mod tests {
             combined_cap,
             now,
         );
-        assert_eq!(full_tabs.stop.len(), 4);
+        assert_eq!(full_tabs.stop.len(), 0);
         assert_eq!(full_tabs.start, None);
+
+        // Explicitly disabling combined cap (0) retires all remaining scan watches.
+        let disabled = plan_with_cap(Some("/scan-08"), &wanted, &watched, |_| false, 32, 0, now);
+        assert_eq!(disabled.stop.len(), 4);
+        assert_eq!(disabled.start, None);
     }
 
     #[test]
@@ -600,10 +880,12 @@ mod tests {
             true,
         );
         let _guard = install_test_multiplexer(&mux);
+        let controller = Arc::clone(mux.controller());
         let scan = ScanWatches {
             mux: Arc::clone(&mux),
             tabs: WatcherState::default(),
-            wanted: Mutex::new(HashMap::new()),
+            controller,
+            wanted: Mutex::new(BoundedWantedLru::new(DEFAULT_WANTED_CAPACITY)),
             requests: tx,
         };
 
@@ -695,7 +977,8 @@ mod tests {
         let scan = ScanWatches {
             mux: Arc::clone(&mux),
             tabs: tabs.clone(),
-            wanted: Mutex::new(HashMap::new()),
+            controller: tabs.controller(),
+            wanted: Mutex::new(BoundedWantedLru::new(DEFAULT_WANTED_CAPACITY)),
             requests: tx,
         };
 
@@ -728,5 +1011,133 @@ mod tests {
         }
 
         crate::watcher::unwatch_all(&tabs).expect("unwatch all tabs");
+    }
+
+    #[test]
+    fn bounded_wanted_lru_evicts_expired_and_oldest_entries_even_when_admission_blocked() {
+        use super::super::common_dir_hub::CommonDirHub;
+        use super::super::multiplexer::DEFAULT_LINUX_INOTIFY_BUDGET;
+
+        let t0 = Instant::now();
+        let mut lru = BoundedWantedLru::new(3);
+        assert!(lru.is_empty());
+        assert_eq!(lru.capacity(), 3);
+        lru.insert("/a".into(), t0);
+        lru.insert("/b".into(), t0 + Duration::from_secs(1));
+        lru.insert("/c".into(), t0 + Duration::from_secs(2));
+        // Refresh /a so /b becomes the least-recently-used entry.
+        lru.insert("/a".into(), t0 + Duration::from_secs(3));
+        // Inserting /d at capacity evicts /b in O(1).
+        lru.insert("/d".into(), t0 + Duration::from_secs(4));
+        assert_eq!(lru.len(), 3);
+        assert!(lru.get("/b").is_none(), "/b must be evicted as LRU");
+        assert!(lru.get("/a").is_some());
+        assert!(lru.get("/c").is_some());
+        assert!(lru.get("/d").is_some());
+
+        // Now verify `ScanWatches::step_with_combined_cap` evicts expired
+        // entries even when admission is completely blocked (`combined_cap = 0`,
+        // `decision.stop.is_empty()`), with zero full-map clones (`BoundedWantedLru`
+        // does not implement `Clone`).
+        let (tx, _rx) = sync_channel::<ScanMsg>(QUEUE);
+        let mux = WorktreeWatchMultiplexer::with_config(
+            Arc::new(CommonDirHub::new()),
+            DEFAULT_LINUX_INOTIFY_BUDGET,
+            false,
+        );
+        let controller = Arc::clone(mux.controller());
+        let scan = ScanWatches {
+            mux,
+            tabs: WatcherState::default(),
+            controller,
+            wanted: Mutex::new(BoundedWantedLru::new(4)),
+            requests: tx,
+        };
+
+        let stale = t0;
+        let fresh = t0 + SCAN_WATCH_IDLE + Duration::from_secs(5);
+        {
+            let mut wanted = scan.wanted.lock().unwrap();
+            wanted.insert("/stale-1".into(), stale);
+            wanted.insert("/stale-2".into(), stale);
+            wanted.insert("/fresh-1".into(), fresh);
+        }
+
+        // Admission is blocked (`combined_cap = 0`) and nothing is watched
+        // (`decision.stop` is empty), yet stale entries MUST still be evicted.
+        scan.step_with_combined_cap(None, 0, fresh);
+        let wanted = scan.wanted.lock().unwrap();
+        assert_eq!(
+            wanted.len(),
+            1,
+            "expired entries must be evicted even when admission is blocked"
+        );
+        assert!(wanted.get("/stale-1").is_none());
+        assert!(wanted.get("/stale-2").is_none());
+        assert!(wanted.get("/fresh-1").is_some());
+    }
+
+    #[test]
+    fn evicted_tier3_worktree_does_not_thrash_under_back_to_back_scan_bursts() {
+        use super::super::budget_controller::WatcherBudgetController;
+        use super::super::common_dir_hub::CommonDirHub;
+        use super::super::linux_budget::LinuxInotifyBudget;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let wt_evicted = parent.join("wt-evicted");
+        std::fs::create_dir_all(&wt_evicted).unwrap();
+
+        let cooldown = Duration::from_secs(30);
+        let budget = Arc::new(LinuxInotifyBudget::new(128));
+        let controller = Arc::new(WatcherBudgetController::with_config(
+            Arc::clone(&budget),
+            DEFAULT_TIER3_SCAN_FLOOR,
+            cooldown,
+        ));
+        let hub = Arc::new(CommonDirHub::with_budget(budget));
+        let mux = WorktreeWatchMultiplexer::with_controller(hub, Arc::clone(&controller), false);
+
+        let (tx, _rx) = sync_channel::<ScanMsg>(QUEUE);
+        let scan = ScanWatches {
+            mux: Arc::clone(&mux),
+            tabs: WatcherState::default(),
+            controller: Arc::clone(&controller),
+            wanted: Mutex::new(BoundedWantedLru::new(DEFAULT_WANTED_CAPACITY)),
+            requests: tx,
+        };
+
+        let key = wt_evicted.to_string_lossy().into_owned();
+        let t0 = Instant::now();
+        // Record eviction at t0 (as Linux reclamation does).
+        controller.record_eviction(&key, t0);
+
+        // Simulate 10 back-to-back scan bursts inside the cooldown window.
+        for burst in 0..10u64 {
+            let now = t0 + Duration::from_secs(burst * 2);
+            scan.wanted.lock().unwrap().insert(key.clone(), now);
+            scan.step_with_combined_cap(Some(key.clone()), DEFAULT_COMBINED_WATCH_CAP, now);
+            assert!(
+                mux.scan_watched_roots().is_empty(),
+                "burst {burst}: evicted Tier 3 worktree must not re-register during cooldown"
+            );
+        }
+
+        // Once the cooldown expires, the next scan cleanly re-admits it.
+        let after_cooldown = t0 + cooldown + Duration::from_secs(1);
+        scan.wanted
+            .lock()
+            .unwrap()
+            .insert(key.clone(), after_cooldown);
+        scan.step_with_combined_cap(
+            Some(key.clone()),
+            DEFAULT_COMBINED_WATCH_CAP,
+            after_cooldown,
+        );
+        assert_eq!(
+            mux.scan_watched_roots(),
+            vec![key],
+            "worktree must re-admit cleanly after cooldown elapses"
+        );
     }
 }

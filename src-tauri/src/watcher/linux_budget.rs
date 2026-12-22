@@ -21,10 +21,50 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Default process-wide Linux `inotify` directory-descriptor budget shared
-/// across worktree and `<common_dir>` watchers. Keeps total descriptors well
-/// below typical OS limits (`fs.inotify.max_user_watches`) so foreground tab
-/// watches are never starved.
+/// across worktree and `<common_dir>` watchers when
+/// `/proc/sys/fs/inotify/max_user_watches` is unavailable or unparseable.
 pub(crate) const DEFAULT_LINUX_INOTIFY_BUDGET: usize = 2048;
+
+/// Upper ceiling for the probed Linux `inotify` budget so hosts with very large
+/// `fs.inotify.max_user_watches` values (e.g. 524,288+) do not allow runaway
+/// descriptor allocation in a single desktop process.
+const MAX_PROBED_LINUX_BUDGET: usize = 16_384;
+
+/// Sysctl procfs path reporting the per-user Linux `inotify` watch limit.
+#[cfg(target_os = "linux")]
+const LINUX_MAX_USER_WATCHES_PATH: &str = "/proc/sys/fs/inotify/max_user_watches";
+
+/// Computes the process-wide Linux `inotify` budget from the raw text of
+/// `/proc/sys/fs/inotify/max_user_watches`.
+///
+/// Reserves half of the kernel ceiling (leaving headroom for other desktop
+/// processes and editors on the host), capped at [`MAX_PROBED_LINUX_BUDGET`].
+/// Falls back to [`DEFAULT_LINUX_INOTIFY_BUDGET`] when `raw` is absent or
+/// unparseable.
+pub(crate) fn parse_linux_inotify_budget(raw: Option<&str>) -> usize {
+    let Some(max_watches) = raw.and_then(|value| value.trim().parse::<usize>().ok()) else {
+        return DEFAULT_LINUX_INOTIFY_BUDGET;
+    };
+    if max_watches == 0 {
+        return 0;
+    }
+    (max_watches / 2).clamp(1, MAX_PROBED_LINUX_BUDGET)
+}
+
+/// Probes `/proc/sys/fs/inotify/max_user_watches` on Linux to initialize the
+/// shared [`LinuxInotifyBudget`], falling back to
+/// [`DEFAULT_LINUX_INOTIFY_BUDGET`] on non-Linux hosts or read errors.
+pub(crate) fn probe_linux_inotify_budget() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string(LINUX_MAX_USER_WATCHES_PATH).ok();
+        parse_linux_inotify_budget(raw.as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        DEFAULT_LINUX_INOTIFY_BUDGET
+    }
+}
 
 /// Top-level subdirectories inside a Git `<common_dir>` that are pruned before
 /// Linux `inotify` watch registration. Only direct children of `<common_dir>`
@@ -51,9 +91,12 @@ impl LinuxInotifyBudget {
 
     /// Process-wide shared Linux `inotify` budget used by
     /// `CommonDirHub::global()` and `WorktreeWatchMultiplexer::new()`.
+    ///
+    /// Initialized by probing `/proc/sys/fs/inotify/max_user_watches` on Linux
+    /// (falling back to [`DEFAULT_LINUX_INOTIFY_BUDGET`]).
     pub(crate) fn global() -> &'static Arc<Self> {
         static BUDGET: OnceLock<Arc<LinuxInotifyBudget>> = OnceLock::new();
-        BUDGET.get_or_init(|| Arc::new(LinuxInotifyBudget::new(DEFAULT_LINUX_INOTIFY_BUDGET)))
+        BUDGET.get_or_init(|| Arc::new(LinuxInotifyBudget::new(probe_linux_inotify_budget())))
     }
 
     pub(crate) fn limit(&self) -> usize {
@@ -93,6 +136,32 @@ impl LinuxInotifyBudget {
                 Err(actual) => current = actual,
             }
         }
+    }
+
+    /// Atomically reserves `count` descriptors, invoking `reclaim_one`
+    /// repeatedly while `remaining() < count` until either the reservation
+    /// succeeds or `reclaim_one` reports no more reclaimable watchers.
+    ///
+    /// Short-circuits immediately when `count > self.limit` so callers never
+    /// evict live watchers for a registration that cannot fit even in an empty
+    /// budget.
+    pub(crate) fn try_reserve_with_reclaim(
+        &self,
+        count: usize,
+        mut reclaim_one: impl FnMut() -> bool,
+    ) -> bool {
+        if self.try_reserve(count) {
+            return true;
+        }
+        if count > self.limit {
+            return false;
+        }
+        while reclaim_one() {
+            if self.try_reserve(count) {
+                return true;
+            }
+        }
+        self.try_reserve(count)
     }
 
     /// Releases `count` previously reserved descriptors back to the budget.
@@ -347,5 +416,64 @@ mod tests {
         let tight = plan_linux_common_dir_watches(&common, 8);
         assert!(tight.budget_exceeded);
         assert!(tight.paths.is_empty());
+    }
+
+    #[test]
+    fn parse_linux_inotify_budget_scales_and_clamps_safely() {
+        assert_eq!(
+            parse_linux_inotify_budget(None),
+            DEFAULT_LINUX_INOTIFY_BUDGET
+        );
+        assert_eq!(
+            parse_linux_inotify_budget(Some("")),
+            DEFAULT_LINUX_INOTIFY_BUDGET
+        );
+        assert_eq!(
+            parse_linux_inotify_budget(Some("not-a-number")),
+            DEFAULT_LINUX_INOTIFY_BUDGET
+        );
+        assert_eq!(parse_linux_inotify_budget(Some("0")), 0);
+        assert_eq!(parse_linux_inotify_budget(Some("1")), 1);
+        assert_eq!(parse_linux_inotify_budget(Some("1024\n")), 512);
+        assert_eq!(parse_linux_inotify_budget(Some("8192")), 4096);
+        assert_eq!(
+            parse_linux_inotify_budget(Some("524288")),
+            MAX_PROBED_LINUX_BUDGET
+        );
+    }
+
+    #[test]
+    fn try_reserve_with_reclaim_evicts_until_room_and_skips_impossible_requests() {
+        let budget = LinuxInotifyBudget::new(10);
+        assert!(budget.try_reserve(8));
+        assert_eq!(budget.remaining(), 2);
+
+        // Requesting more than total limit must not invoke reclaim_one at all.
+        let mut called = 0usize;
+        assert!(!budget.try_reserve_with_reclaim(11, || {
+            called += 1;
+            true
+        }));
+        assert_eq!(called, 0);
+        assert_eq!(budget.used(), 8);
+
+        // Requesting 6 descriptors when only 2 remain reclaims two 2-descriptor
+        // victims (freeing 4 -> 6 remaining) and succeeds.
+        let mut victims = vec![2usize, 2, 2];
+        let reserved = budget.try_reserve_with_reclaim(6, || {
+            if let Some(d) = victims.pop() {
+                budget.release(d);
+                true
+            } else {
+                false
+            }
+        });
+        assert!(reserved);
+        assert_eq!(budget.used(), 10);
+        assert_eq!(
+            victims.len(),
+            1,
+            "must stop reclaiming once enough room exists"
+        );
     }
 }

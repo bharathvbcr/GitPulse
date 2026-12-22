@@ -27,6 +27,7 @@
 //! routed through [`CommonDirHub`] with [`RefInterest`] filtering and burst
 //! coalescing. Native callback threads never spawn `git` subprocesses.
 
+use super::budget_controller::{WatchTier, WatcherBudgetController};
 use super::common_dir_hub::{
     CommonDirHub, CommonDirSubscription, RefInterest, DEFAULT_REF_COALESCE_WINDOW,
 };
@@ -35,17 +36,17 @@ use super::debouncer::{
 };
 use super::filter::EventFilter;
 pub(crate) use super::linux_budget::{
-    plan_linux_worktree_watches, LinuxInotifyBudget, DEFAULT_LINUX_INOTIFY_BUDGET,
+    plan_linux_worktree_watches, LinuxInotifyBudget, LinuxWatchPlan, DEFAULT_LINUX_INOTIFY_BUDGET,
 };
-use super::RepoWatchDiagnostic;
+use super::{IgnoreRules, RepoWatchDiagnostic};
 use crate::supervisor::lock_or_recover;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Computes the shared parent directory for `worktree_root` when safe to
 /// multiplex, falling back to `worktree_root` itself for shallow paths (e.g.
@@ -73,6 +74,11 @@ struct WorktreeSlot {
     forwarder: Mutex<Option<Weak<Forwarder>>>,
     has_tab: AtomicBool,
     has_scan: AtomicBool,
+    /// Current priority tier (`WatchTier as u8`) for reclamation decisions.
+    tier: AtomicU8,
+    /// Logical recency counter updated on registration/access so Linux
+    /// descriptor reclamation evicts the least-recently-used Tier 3 watch.
+    last_used: AtomicU64,
     /// Linux `inotify` watch paths registered for this slot in the group's
     /// `RecommendedWatcher`, unwatched on [`MultiplexGroup::remove_slot`].
     linux_watched_paths: Mutex<Vec<PathBuf>>,
@@ -82,6 +88,49 @@ struct WorktreeSlot {
     /// Kept alive for the lifetime of the slot so `CommonDirHub` routes shared
     /// ref events into `filter` and unsubscribes automatically on drop.
     _common_sub: Mutex<Option<CommonDirSubscription>>,
+}
+
+/// RAII guard ensuring pre-reserved Linux `inotify` descriptors are released
+/// back to [`LinuxInotifyBudget`] if native registration fails or unwinds.
+struct LinuxBudgetReservation<'a> {
+    budget: &'a LinuxInotifyBudget,
+    count: usize,
+    committed: bool,
+}
+
+impl<'a> LinuxBudgetReservation<'a> {
+    fn new(budget: &'a LinuxInotifyBudget, count: usize) -> Self {
+        Self {
+            budget,
+            count,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) -> usize {
+        self.committed = true;
+        self.count
+    }
+}
+
+impl Drop for LinuxBudgetReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed && self.count > 0 {
+            self.budget.release(self.count);
+        }
+    }
+}
+
+/// Outcome of planning and reserving Linux `inotify` descriptors for a slot
+/// before acquiring [`MultiplexGroup::watcher`].
+enum PreparedLinuxPlan<'a> {
+    Reserved {
+        plan: LinuxWatchPlan,
+        reservation: LinuxBudgetReservation<'a>,
+    },
+    Degraded {
+        remaining: usize,
+    },
 }
 
 impl WorktreeSlot {
@@ -311,10 +360,14 @@ impl MultiplexGroup {
     ///
     /// - On macOS & Windows: one recursive watch on `group_root` covers every
     ///   worktree in the group.
-    /// - On Linux: one `inotify` watcher instance per group registers bounded
-    ///   non-build paths for `slot` up to `self.linux_budget`, degrading cleanly
-    ///   on budget exhaustion or `ENOSPC`.
-    fn ensure_native_coverage(self: &Arc<Self>, slot: &Arc<WorktreeSlot>) -> Result<(), String> {
+    /// - On Linux: one `inotify` watcher instance per group registers the
+    ///   pre-planned, ignore-pruned paths from `prepared`, degrading cleanly on
+    ///   budget exhaustion or `ENOSPC`.
+    fn ensure_native_coverage(
+        self: &Arc<Self>,
+        slot: &Arc<WorktreeSlot>,
+        prepared: Option<PreparedLinuxPlan<'_>>,
+    ) -> Result<(), String> {
         let mut guard = lock_or_recover(&self.watcher);
         if guard.is_none() {
             let weak = Arc::downgrade(self);
@@ -349,19 +402,21 @@ impl MultiplexGroup {
         }
 
         if cfg!(target_os = "linux") {
-            let remaining = self.linux_budget.remaining();
-            let plan = plan_linux_worktree_watches(&slot.root, remaining, &HashSet::new());
-            if plan.budget_exceeded || !self.linux_budget.try_reserve(plan.descriptors_needed) {
-                self.record_inotify_degradation(
-                    Some(slot),
-                    &format!(
-                        "worktree {} exceeded Linux inotify descriptor budget ({remaining} remaining of {})",
-                        slot.root.display(),
-                        self.linux_budget.limit()
-                    ),
-                );
-                return Ok(());
-            }
+            let (plan, reservation) = match prepared {
+                Some(PreparedLinuxPlan::Reserved { plan, reservation }) => (plan, reservation),
+                Some(PreparedLinuxPlan::Degraded { remaining }) => {
+                    self.record_inotify_degradation(
+                        Some(slot),
+                        &format!(
+                            "worktree {} exceeded Linux inotify descriptor budget ({remaining} remaining of {})",
+                            slot.root.display(),
+                            self.linux_budget.limit()
+                        ),
+                    );
+                    return Ok(());
+                }
+                None => return Ok(()),
+            };
             if let Some(watcher) = guard.as_mut() {
                 let mut added_paths: Vec<PathBuf> = Vec::with_capacity(plan.paths.len());
                 let mut register_err: Option<(notify::Error, String)> = None;
@@ -393,7 +448,7 @@ impl MultiplexGroup {
                     for path in added_paths.iter().rev() {
                         let _ = watcher.unwatch(path);
                     }
-                    self.linux_budget.release(plan.descriptors_needed);
+                    drop(reservation);
                     if is_inotify_watch_limit_error(&err) {
                         self.record_inotify_degradation(Some(slot), &err.to_string());
                         return Ok(());
@@ -402,9 +457,7 @@ impl MultiplexGroup {
                 }
                 *lock_or_recover(&slot.linux_watched_paths) = added_paths;
                 slot.linux_descriptors
-                    .store(plan.descriptors_needed, Ordering::Release);
-            } else {
-                self.linux_budget.release(plan.descriptors_needed);
+                    .store(reservation.commit(), Ordering::Release);
             }
         }
 
@@ -492,8 +545,10 @@ pub(crate) struct WorktreeWatchMultiplexer {
     by_worktree: Mutex<HashMap<String, WorktreeEntry>>,
     common_hub: Arc<CommonDirHub>,
     linux_budget: Arc<LinuxInotifyBudget>,
+    controller: Arc<WatcherBudgetController>,
     start_native: bool,
     next_id: AtomicU64,
+    access_seq: AtomicU64,
 }
 
 impl WorktreeWatchMultiplexer {
@@ -510,13 +565,25 @@ impl WorktreeWatchMultiplexer {
         linux_budget: Arc<LinuxInotifyBudget>,
         start_native: bool,
     ) -> Arc<Self> {
+        let controller = Arc::new(WatcherBudgetController::new(Arc::clone(&linux_budget)));
+        Self::with_controller(common_hub, controller, start_native)
+    }
+
+    pub(crate) fn with_controller(
+        common_hub: Arc<CommonDirHub>,
+        controller: Arc<WatcherBudgetController>,
+        start_native: bool,
+    ) -> Arc<Self> {
+        let linux_budget = Arc::clone(controller.linux_budget());
         Arc::new(Self {
             groups: Mutex::new(HashMap::new()),
             by_worktree: Mutex::new(HashMap::new()),
             common_hub,
             linux_budget,
+            controller,
             start_native,
             next_id: AtomicU64::new(1),
+            access_seq: AtomicU64::new(1),
         })
     }
 
@@ -531,6 +598,119 @@ impl WorktreeWatchMultiplexer {
             Arc::new(LinuxInotifyBudget::new(linux_budget))
         };
         Self::with_budget(common_hub, budget, start_native)
+    }
+
+    pub(crate) fn controller(&self) -> &Arc<WatcherBudgetController> {
+        &self.controller
+    }
+
+    fn next_access_seq(&self) -> u64 {
+        self.access_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Updates the priority tier and recency of a registered tab watch.
+    #[allow(dead_code)]
+    pub(crate) fn set_tab_tier(&self, key: &str, tier: WatchTier) {
+        let by_wt = lock_or_recover(&self.by_worktree);
+        if let Some((_, _, slot)) = by_wt.get(key) {
+            if slot.has_tab.load(Ordering::Acquire) {
+                slot.tier.store(tier.as_u8(), Ordering::Release);
+                slot.last_used
+                    .store(self.next_access_seq(), Ordering::Release);
+            }
+        }
+    }
+
+    /// Plans Linux `inotify` registrations (including `.gitignore` directory
+    /// pruning via [`IgnoreRules::load`]) and reserves descriptors *before*
+    /// acquiring any [`MultiplexGroup`] lock.
+    ///
+    /// For Tier 1 and Tier 2 registrations (`tier.can_reclaim_tier3()`), when
+    /// `linux_budget.remaining()` is insufficient this reclaims the
+    /// least-recently-used Tier 3 scan watches first so active tabs stay
+    /// recursively watched without deadlocking on `MultiplexGroup::watcher`.
+    fn prepare_linux_plan(
+        &self,
+        canonical: &Path,
+        tier: WatchTier,
+    ) -> Option<PreparedLinuxPlan<'_>> {
+        if !cfg!(target_os = "linux") || !self.start_native {
+            return None;
+        }
+        let ignored_prefixes = if canonical.join(".git").exists() {
+            IgnoreRules::load(canonical).prefixes().clone()
+        } else {
+            HashSet::new()
+        };
+        let plan =
+            plan_linux_worktree_watches(canonical, self.linux_budget.limit(), &ignored_prefixes);
+        if plan.budget_exceeded {
+            return Some(PreparedLinuxPlan::Degraded {
+                remaining: self.linux_budget.remaining(),
+            });
+        }
+        let reserved = if tier.can_reclaim_tier3() {
+            self.linux_budget
+                .try_reserve_with_reclaim(plan.descriptors_needed, || {
+                    self.reclaim_one_tier3_slot(Instant::now())
+                })
+        } else {
+            self.linux_budget.try_reserve(plan.descriptors_needed)
+        };
+        if reserved {
+            let count = plan.descriptors_needed;
+            Some(PreparedLinuxPlan::Reserved {
+                plan,
+                reservation: LinuxBudgetReservation::new(&self.linux_budget, count),
+            })
+        } else {
+            Some(PreparedLinuxPlan::Degraded {
+                remaining: self.linux_budget.remaining(),
+            })
+        }
+    }
+
+    /// Evicts the single least-recently-used pure Tier 3 scan-watch slot that
+    /// currently holds Linux `inotify` descriptors, records its eviction
+    /// cooldown in [`WatcherBudgetController`], and tears it down to release
+    /// its descriptors back to [`LinuxInotifyBudget`].
+    ///
+    /// Lock order matches [`Self::unregister_worktree`]:
+    /// `by_worktree` (drop) -> `controller` (drop) -> `groups` (drop) ->
+    /// `group` internals (drop) -> `groups` (drop).
+    fn reclaim_one_tier3_slot(&self, now: Instant) -> bool {
+        let victim = {
+            let mut by_wt = lock_or_recover(&self.by_worktree);
+            let candidate_key = by_wt
+                .iter()
+                .filter(|(_, (_, _, slot))| {
+                    !slot.has_tab.load(Ordering::Acquire)
+                        && slot.has_scan.load(Ordering::Acquire)
+                        && WatchTier::from_u8(slot.tier.load(Ordering::Acquire))
+                            == WatchTier::ScanWatch
+                        && slot.linux_descriptors.load(Ordering::Acquire) > 0
+                })
+                .min_by(|(ka, (_, _, sa)), (kb, (_, _, sb))| {
+                    sa.last_used
+                        .load(Ordering::Acquire)
+                        .cmp(&sb.last_used.load(Ordering::Acquire))
+                        .then_with(|| ka.cmp(kb))
+                })
+                .map(|(k, _)| k.clone());
+            candidate_key.and_then(|key| {
+                by_wt
+                    .remove(&key)
+                    .map(|(group_root, id, slot)| (key, group_root, id, slot))
+            })
+        };
+
+        let Some((victim_key, group_root, id, slot)) = victim else {
+            return false;
+        };
+        slot.has_scan.store(false, Ordering::Release);
+        self.controller.record_eviction(&victim_key, now);
+        self.teardown_slot(&group_root, id);
+        true
     }
 
     /// Resolves which group root `canonical` belongs to: reuses an existing
@@ -581,6 +761,9 @@ impl WorktreeWatchMultiplexer {
 
         if let Some((_, _, existing)) = lock_or_recover(&self.by_worktree).get(&key) {
             existing.has_scan.store(true, Ordering::Release);
+            existing
+                .last_used
+                .store(self.next_access_seq(), Ordering::Release);
             return Ok(Arc::clone(&existing.filter));
         }
 
@@ -613,6 +796,8 @@ impl WorktreeWatchMultiplexer {
             None => None,
         };
 
+        let prepared = self.prepare_linux_plan(&canonical, WatchTier::ScanWatch);
+
         let group_root = self.resolve_group_root(&canonical);
         let group = {
             let mut groups = lock_or_recover(&self.groups);
@@ -632,6 +817,8 @@ impl WorktreeWatchMultiplexer {
             forwarder: Mutex::new(None),
             has_tab: AtomicBool::new(false),
             has_scan: AtomicBool::new(true),
+            tier: AtomicU8::new(WatchTier::ScanWatch.as_u8()),
+            last_used: AtomicU64::new(self.next_access_seq()),
             linux_watched_paths: Mutex::new(Vec::new()),
             linux_descriptors: AtomicUsize::new(0),
             _common_sub: Mutex::new(common_sub),
@@ -639,7 +826,7 @@ impl WorktreeWatchMultiplexer {
         group.insert_slot(Arc::clone(&slot));
 
         if self.start_native {
-            if let Err(err) = group.ensure_native_coverage(&slot) {
+            if let Err(err) = group.ensure_native_coverage(&slot, prepared) {
                 let empty = group.remove_slot(id);
                 if empty {
                     let mut groups = lock_or_recover(&self.groups);
@@ -660,29 +847,39 @@ impl WorktreeWatchMultiplexer {
         Ok(filter)
     }
 
-    /// Registers a UI tab watch for `worktree_root` in the multiplexer and
-    /// attaches `forwarder` to its [`WorktreeSlot`]. If a scan-watch slot
-    /// already covers `worktree_root`, reuses that slot and attaches
-    /// `forwarder` without opening a second native stream.
-    pub(crate) fn register_tab_worktree(
+    /// Registers a UI tab watch for `worktree_root` in the multiplexer with an
+    /// explicit [`WatchTier`] (Tier 1 [`WatchTier::ForegroundTab`] or Tier 2
+    /// [`WatchTier::BackgroundTab`]) and attaches `forwarder` to its
+    /// [`WorktreeSlot`]. If a scan-watch slot already covers `worktree_root`,
+    /// reuses that slot and attaches `forwarder` without opening a second
+    /// native stream.
+    pub(crate) fn register_tab_worktree_with_tier(
         &self,
         worktree_root: &Path,
         filter: Arc<EventFilter>,
         forwarder: Weak<Forwarder>,
+        tier: WatchTier,
     ) -> Result<String, String> {
         let canonical = worktree_root
             .canonicalize()
             .unwrap_or_else(|_| worktree_root.to_path_buf());
         let key = canonical.to_string_lossy().into_owned();
+        self.controller.clear_cooldown(&key);
 
         if let Some((_, _, existing)) = lock_or_recover(&self.by_worktree).get(&key) {
             *lock_or_recover(&existing.forwarder) = Some(forwarder);
             existing.has_tab.store(true, Ordering::Release);
+            existing.tier.store(tier.as_u8(), Ordering::Release);
+            existing
+                .last_used
+                .store(self.next_access_seq(), Ordering::Release);
             if !existing.filter.recursive() {
                 filter.degrade_non_recursive();
             }
             return Ok(key);
         }
+
+        let prepared = self.prepare_linux_plan(&canonical, tier);
 
         let group_root = self.resolve_group_root(&canonical);
         let group = {
@@ -703,6 +900,8 @@ impl WorktreeWatchMultiplexer {
             forwarder: Mutex::new(Some(forwarder)),
             has_tab: AtomicBool::new(true),
             has_scan: AtomicBool::new(false),
+            tier: AtomicU8::new(tier.as_u8()),
+            last_used: AtomicU64::new(self.next_access_seq()),
             linux_watched_paths: Mutex::new(Vec::new()),
             linux_descriptors: AtomicUsize::new(0),
             _common_sub: Mutex::new(None),
@@ -710,7 +909,7 @@ impl WorktreeWatchMultiplexer {
         group.insert_slot(Arc::clone(&slot));
 
         if self.start_native {
-            if let Err(err) = group.ensure_native_coverage(&slot) {
+            if let Err(err) = group.ensure_native_coverage(&slot, prepared) {
                 let empty = group.remove_slot(id);
                 if empty {
                     let mut groups = lock_or_recover(&self.groups);
@@ -741,6 +940,8 @@ impl WorktreeWatchMultiplexer {
                     *lock_or_recover(&slot.forwarder) = None;
                     slot.has_tab.store(false, Ordering::Release);
                     if slot.has_scan.load(Ordering::Acquire) {
+                        slot.tier
+                            .store(WatchTier::ScanWatch.as_u8(), Ordering::Release);
                         None
                     } else {
                         by_wt.remove(key)
@@ -846,6 +1047,44 @@ impl WorktreeWatchMultiplexer {
             .map(|(group_root, _, _)| group_root.clone())
             .collect();
         groups.len()
+    }
+
+    /// Number of active multiplexed native watch groups that carry *only*
+    /// Tier 3 scan watches (no tab watches). Scan watches sharing a tab group
+    /// cost zero additional native streams.
+    pub(crate) fn scan_only_group_count(&self) -> usize {
+        let by_wt = lock_or_recover(&self.by_worktree);
+        let mut tab_groups: HashSet<&Path> = HashSet::new();
+        let mut scan_groups: HashSet<&Path> = HashSet::new();
+        for (group_root, _, slot) in by_wt.values() {
+            if slot.has_tab.load(Ordering::Acquire) {
+                tab_groups.insert(group_root.as_path());
+            }
+            if slot.has_scan.load(Ordering::Acquire) {
+                scan_groups.insert(group_root.as_path());
+            }
+        }
+        scan_groups.difference(&tab_groups).count()
+    }
+
+    /// Canonical keys of Tier 3 scan watches whose parent group carries no tab
+    /// watches (i.e. they consume Tier 3 stream quota).
+    pub(crate) fn scan_only_watched_roots(&self) -> HashSet<String> {
+        let by_wt = lock_or_recover(&self.by_worktree);
+        let tab_groups: HashSet<&Path> = by_wt
+            .values()
+            .filter(|(_, _, slot)| slot.has_tab.load(Ordering::Acquire))
+            .map(|(group_root, _, _)| group_root.as_path())
+            .collect();
+        by_wt
+            .iter()
+            .filter(|(_, (group_root, _, slot))| {
+                slot.has_scan.load(Ordering::Acquire)
+                    && !slot.has_tab.load(Ordering::Acquire)
+                    && !tab_groups.contains(group_root.as_path())
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
     }
 
     /// Total Linux `inotify` descriptors currently accounted across the shared
@@ -1348,5 +1587,155 @@ mod tests {
             0,
             "all worktree and common_dir descriptors must be released on unregister"
         );
+    }
+
+    #[test]
+    fn tier1_tab_watch_reclaims_lru_tier3_scan_watches_on_linux_without_degradation() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+
+        // Three Tier 3 scan worktrees, each needing 3 descriptors (root + src + src/sub).
+        let scan_old = parent.join("scan-old");
+        let scan_mid = parent.join("scan-mid");
+        let scan_hot = parent.join("scan-hot");
+        let tab_fg = parent.join("tab-fg");
+        for dir in [&scan_old, &scan_mid, &scan_hot] {
+            std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        }
+        // Tier 1 tab needs 5 descriptors (root + a + b + c + d).
+        for sub in ["a", "b", "c", "d"] {
+            std::fs::create_dir_all(tab_fg.join(sub)).unwrap();
+        }
+
+        // Budget of 9 fits all three Tier 3 scan watches (3 + 3 + 3 = 9),
+        // leaving 0 remaining descriptors when the Tier 1 tab arrives.
+        let shared_budget = Arc::new(LinuxInotifyBudget::new(9));
+        let hub = Arc::new(CommonDirHub::with_budget(Arc::clone(&shared_budget)));
+        let mux = WorktreeWatchMultiplexer::with_budget(hub, Arc::clone(&shared_budget), true);
+
+        let f_old = mux
+            .register_worktree(&scan_old, None, None, RefInterest::default())
+            .expect("register scan_old");
+        let f_mid = mux
+            .register_worktree(&scan_mid, None, None, RefInterest::default())
+            .expect("register scan_mid");
+        let f_hot = mux
+            .register_worktree(&scan_hot, None, None, RefInterest::default())
+            .expect("register scan_hot");
+
+        if cfg!(target_os = "linux") {
+            assert_eq!(shared_budget.used(), 9);
+            assert_eq!(shared_budget.remaining(), 0);
+            assert!(f_old.recursive());
+            assert!(f_mid.recursive());
+            assert!(f_hot.recursive());
+        }
+
+        // Now register a Tier 1 foreground tab needing 5 descriptors.
+        // On Linux it must reclaim the two oldest Tier 3 watches (scan_old,
+        // scan_mid -> 6 descriptors freed) and stay recursive with ZERO
+        // InotifyWatchLimit degradation, while keeping scan_hot untouched.
+        let tab_filter = EventFilter::new_with_common(
+            Some(&tab_fg),
+            Vec::new(),
+            None,
+            RefInterest::default(),
+            RecursiveMode::Recursive,
+        );
+        let tab_key = mux
+            .register_tab_worktree_with_tier(
+                &tab_fg,
+                Arc::clone(&tab_filter),
+                Weak::new(),
+                WatchTier::ForegroundTab,
+            )
+            .expect("register Tier 1 tab");
+
+        if cfg!(target_os = "linux") {
+            assert!(
+                tab_filter.recursive(),
+                "Tier 1 tab must stay recursive by reclaiming idle Tier 3 descriptors"
+            );
+            assert!(
+                mux.degradation_for(&tab_key).is_none(),
+                "Tier 1 tab must not trigger InotifyWatchLimit degradation"
+            );
+            assert!(
+                mux.diagnostics().iter().all(|d| d.degraded.is_none()),
+                "no worktree should be degraded after clean reclamation: {:?}",
+                mux.diagnostics()
+            );
+            // scan_old and scan_mid were evicted in LRU order; scan_hot survived.
+            let remaining_scans = mux.scan_watched_roots();
+            assert_eq!(
+                remaining_scans,
+                vec![scan_hot.to_string_lossy().into_owned()],
+                "only the hottest Tier 3 scan watch should remain"
+            );
+            // Evicted Tier 3 worktrees must be placed in cooldown.
+            let now = Instant::now();
+            assert!(mux
+                .controller()
+                .is_in_cooldown(&scan_old.to_string_lossy(), now));
+            assert!(mux
+                .controller()
+                .is_in_cooldown(&scan_mid.to_string_lossy(), now));
+            assert!(!mux
+                .controller()
+                .is_in_cooldown(&scan_hot.to_string_lossy(), now));
+            assert_eq!(shared_budget.used(), 8, "3 (scan_hot) + 5 (tab_fg) = 8");
+        }
+
+        mux.unregister_tab_worktree(&tab_key);
+        mux.unregister_worktree(&scan_hot.to_string_lossy());
+        assert_eq!(shared_budget.used(), 0);
+    }
+
+    #[test]
+    fn linux_multiplexer_prunes_gitignore_directories_before_descriptor_reservation() {
+        use crate::test_support::git_in;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let repo = parent.join("repo-gitignore");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join(".gitignore"), "generated/\nvendor_cache/\n").unwrap();
+        // Create 20 subdirectories inside gitignored trees (not built-in build
+        // dir names like `target` or `node_modules`).
+        for i in 0..10 {
+            std::fs::create_dir_all(repo.join(format!("generated/dir-{i:02}"))).unwrap();
+            std::fs::create_dir_all(repo.join(format!("vendor_cache/pkg-{i:02}"))).unwrap();
+        }
+
+        // Budget of 4 is far smaller than the 24 total directories, but easily
+        // fits the 2 non-ignored directories (`repo` + `src`) once `.gitignore`
+        // prefixes are pruned before descriptor reservation.
+        let shared_budget = Arc::new(LinuxInotifyBudget::new(4));
+        let hub = Arc::new(CommonDirHub::with_budget(Arc::clone(&shared_budget)));
+        let mux = WorktreeWatchMultiplexer::with_budget(hub, Arc::clone(&shared_budget), true);
+
+        let filter = mux
+            .register_worktree(&repo, None, None, RefInterest::default())
+            .expect("register repo with gitignored dirs");
+
+        if cfg!(target_os = "linux") {
+            assert!(
+                filter.recursive(),
+                "repo with gitignored directories must stay recursive under tight budget"
+            );
+            assert_eq!(
+                shared_budget.used(),
+                2,
+                "only repo root + src/ should consume inotify descriptors"
+            );
+            assert!(
+                mux.diagnostics().iter().all(|d| d.degraded.is_none()),
+                "no InotifyWatchLimit degradation expected when .gitignore dirs are pruned"
+            );
+        }
+
+        mux.unregister_worktree(&repo.to_string_lossy());
+        assert_eq!(shared_budget.used(), 0);
     }
 }
