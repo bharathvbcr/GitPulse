@@ -1008,6 +1008,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dc-lappi"
+version = "0.2.5"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dc-proc"
 version = "0.2.5"
 dependencies = [
@@ -6993,6 +7001,7 @@ dependencies = [
  "block2",
  "chacha20poly1305",
  "dc-glob",
+ "dc-lappi",
  "dc-redact",
  "dc-regress",
  "dc-regress-store",
