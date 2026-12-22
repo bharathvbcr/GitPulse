@@ -9462,6 +9462,61 @@ mod tests {
         );
     }
 
+    /// A queue whose verification passes unless `file` contains `text`.
+    fn registry_refusing(file: &'static str, text: &'static str) -> LandQueueRegistry {
+        LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(move |scratch, _| {
+                let found = std::fs::read_to_string(scratch.join(file)).unwrap_or_default();
+                if found.contains(text) {
+                    return Err(format!("{file} contains {text}"));
+                }
+                Ok(())
+            }),
+        )
+    }
+
+    /// From submission to branch: what the resolver settles lands, and what it
+    /// refuses stays a conflict even though verification would have passed.
+    #[test]
+    fn the_queue_lands_only_the_conflicts_the_resolver_settles() {
+        let agg = |add: &str| format!("import matplotlib; matplotlib.use('Agg')\n{add}\nx = 1\n");
+        let plain = |add: &str| format!("import json\n{add}\nx = 1\n");
+        for (what, text, settled) in [
+            ("plain imports", &plain as &dyn Fn(&str) -> String, true),
+            ("a line that also runs code", &agg, false),
+        ] {
+            let dir = init_repo();
+            let repo = dir.path();
+            std::fs::write(repo.join("plot.py"), text("")).unwrap();
+            git(repo, &["add", "plot.py"]);
+            git(repo, &["commit", "-q", "-m", "base"]);
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            let ours = text("import numpy as np\n");
+            let ours_oid = make_branch_commit(repo, "ours", "plot.py", &ours, &base);
+            let theirs = text("import os\n");
+            let theirs_oid = make_branch_commit(repo, "theirs", "plot.py", &theirs, &base);
+
+            let registry = Arc::new(registry_refusing("plot.py", "nothing refuses this"));
+            registry
+                .submit(LandRequest::new(repo, "ours", "main", &ours_oid))
+                .expect("ours lands");
+            let tip = git(repo, &["rev-parse", "refs/heads/main"]);
+            let landed = registry.submit(LandRequest::new(repo, "theirs", "main", &theirs_oid));
+            let after = git(repo, &["rev-parse", "refs/heads/main"]);
+            let on_main = git(repo, &["show", "main:plot.py"]);
+            if settled {
+                assert_eq!(landed.expect(what).landed_oid, after);
+                let merged = text("import numpy as np\nimport os\n");
+                assert_eq!(on_main, merged.trim_end(), "{what}");
+            } else {
+                assert!(matches!(landed, Err(LandError::Conflict { .. })), "{what}");
+                assert_eq!(after, tip, "{what}: nothing may land");
+                assert_eq!(on_main, ours.trim_end(), "{what}");
+            }
+        }
+    }
+
     #[test]
     fn mechanical_pre_resolver_creates_marker_free_proposal_for_imports_and_package_lock() {
         let dir = init_repo();
@@ -9509,7 +9564,7 @@ mod tests {
         let oid_theirs = git(repo, &["rev-parse", "HEAD"]);
         git(repo, &["checkout", "-q", "main"]);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = Arc::new(registry_refusing("src/index.ts", "alphaFn"));
         registry
             .submit(LandRequest::new(repo, "ours-mech", "main", &oid_ours))
             .expect("ours lands cleanly");
@@ -9645,7 +9700,7 @@ mod tests {
         let oid_theirs = git(repo, &["rev-parse", "HEAD"]);
         git(repo, &["checkout", "-q", "main"]);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = Arc::new(registry_refusing("src/imports.ts", "theirs"));
         registry
             .submit(LandRequest::new(repo, "ours-mixed", "main", &oid_ours))
             .expect("ours lands");
@@ -9717,7 +9772,7 @@ mod tests {
             &base,
         );
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = Arc::new(registry_refusing("src/index.ts", "theirs"));
         registry
             .submit(LandRequest::new(repo, "ours-cache", "main", &oid_ours))
             .expect("ours lands");
