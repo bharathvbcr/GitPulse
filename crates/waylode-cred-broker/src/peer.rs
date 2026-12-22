@@ -12,7 +12,7 @@
 //! supplied.
 
 use crate::protocol::Scope;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Verified identity of a connected Unix domain socket peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +40,35 @@ pub fn allowed_binaries_for_scope(scope: Scope) -> &'static [&'static str] {
     }
 }
 
+/// Default trusted installation directories for tokenless fallback peer matching.
+///
+/// Each directory is still verified at authorization time to be non-writable by
+/// unprivileged users (group/world write bits clear, owned by root or a UID other
+/// than the unprivileged peer UID).
+pub fn default_trusted_binary_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/usr/sbin"),
+            PathBuf::from("/sbin"),
+            PathBuf::from("/Applications/Waylode.app/Contents/MacOS"),
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/usr/sbin"),
+            PathBuf::from("/sbin"),
+        ]
+    }
+}
+
 /// Constant-time byte-slice comparison for role tokens.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -58,25 +87,36 @@ pub struct PeerPolicy {
     pub expected_uid: u32,
     /// Optional additional allowed binary names per scope (e.g. for custom wrappers).
     pub extra_allowed_binaries: Vec<String>,
+    /// Trusted installation directories from which tokenless fallback peers may execute.
+    /// Verified at authorization time to be non-writable by unprivileged users so
+    /// same-UID processes cannot drop spoofed binaries into user-writable paths.
+    pub trusted_binary_dirs: Vec<PathBuf>,
+    /// Explicitly pinned canonical executable paths allowed for tokenless fallback
+    /// (still subject to `DENIED_BINARIES` and per-scope binary allowlists).
+    pub pinned_binary_paths: Vec<PathBuf>,
 }
 
 impl PeerPolicy {
+    /// Creates a policy pinned to `expected_uid` with default trusted binary directories.
+    pub fn for_uid(expected_uid: u32) -> Self {
+        Self {
+            expected_uid,
+            extra_allowed_binaries: Vec::new(),
+            trusted_binary_dirs: default_trusted_binary_dirs(),
+            pinned_binary_paths: Vec::new(),
+        }
+    }
+
     #[cfg(unix)]
     pub fn for_current_user() -> Self {
         // SAFETY: `geteuid` has no preconditions and always succeeds.
         let uid = unsafe { libc::geteuid() };
-        Self {
-            expected_uid: uid,
-            extra_allowed_binaries: Vec::new(),
-        }
+        Self::for_uid(uid)
     }
 
     #[cfg(not(unix))]
     pub fn for_current_user() -> Self {
-        Self {
-            expected_uid: 0,
-            extra_allowed_binaries: Vec::new(),
-        }
+        Self::for_uid(0)
     }
 
     /// Verifies that the peer's UID matches the broker's UID.
@@ -94,12 +134,17 @@ impl PeerPolicy {
     ///
     /// Rules (fail-closed):
     /// 1. Peer UID must equal `self.expected_uid`.
-    /// 2. If the peer's binary name is in [`DENIED_BINARIES`], ALWAYS reject
-    ///    (even with a valid role token).
-    /// 3. If a `configured_role_token` is set for `scope` and the caller
-    ///    supplied a matching `presented_token` (constant-time), allow.
-    /// 4. Otherwise, the peer's resolved executable basename must be in
-    ///    [`allowed_binaries_for_scope(scope)`] (or `extra_allowed_binaries`).
+    /// 2. If the peer's binary name (including unlinked `" (deleted)"` variants)
+    ///    is in [`DENIED_BINARIES`], ALWAYS reject (even with a valid role token).
+    /// 3. If a non-empty `configured_role_token` is set for `scope`, the caller
+    ///    MUST supply a matching `presented_token` (constant-time). Missing or
+    ///    invalid tokens fail closed without falling back to the executable allowlist.
+    /// 4. Otherwise (no role token configured for `scope`), the peer's executable
+    ///    path must not end with `" (deleted)"`, must be a non-symlink regular file
+    ///    that canonicalizes cleanly, must reside in a verified non-user-writable
+    ///    trusted directory or match an explicitly pinned canonical path, and its
+    ///    canonical basename must be in [`allowed_binaries_for_scope(scope)`]
+    ///    (or `extra_allowed_binaries`).
     pub fn authorize_scope(
         &self,
         peer: &PeerIdentity,
@@ -109,28 +154,44 @@ impl PeerPolicy {
     ) -> Result<(), String> {
         self.check_uid(peer)?;
 
-        if let Some(name) = peer.exe_name.as_deref() {
-            if DENIED_BINARIES.contains(&name) {
-                return Err(format!(
-                    "binary '{name}' is explicitly denied access to scope '{}'",
-                    scope.as_str()
-                ));
-            }
+        if let Some(denied) = denied_binary_name(peer) {
+            return Err(format!(
+                "binary '{denied}' is explicitly denied access to scope '{}'",
+                scope.as_str()
+            ));
         }
 
-        if let (Some(presented), Some(expected)) = (presented_token, configured_role_token) {
-            if !expected.is_empty() && constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+        if let Some(expected) = configured_role_token.filter(|t| !t.is_empty()) {
+            let Some(presented) = presented_token else {
+                return Err(format!("missing role token for scope '{}'", scope.as_str()));
+            };
+            if constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
                 return Ok(());
             }
             return Err(format!("invalid role token for scope '{}'", scope.as_str()));
         }
 
-        let Some(exe_name) = peer.exe_name.as_deref() else {
+        let (canonical_exe, exe_meta) = self.resolve_verified_fallback_exe(peer, scope)?;
+        let Some(exe_name) = canonical_exe.file_name().and_then(|n| n.to_str()) else {
             return Err(format!(
                 "peer executable identity unavailable for scope '{}'",
                 scope.as_str()
             ));
         };
+
+        if DENIED_BINARIES.contains(&exe_name) {
+            return Err(format!(
+                "binary '{exe_name}' is explicitly denied access to scope '{}'",
+                scope.as_str()
+            ));
+        }
+
+        if !self.is_trusted_or_pinned_path(&canonical_exe, &exe_meta) {
+            return Err(format!(
+                "binary '{exe_name}' is not in a trusted or pinned path for scope '{}'",
+                scope.as_str()
+            ));
+        }
 
         let allowed = allowed_binaries_for_scope(scope);
         if allowed.contains(&exe_name) || self.extra_allowed_binaries.iter().any(|b| b == exe_name)
@@ -152,10 +213,8 @@ impl PeerPolicy {
         configured_admin_token: Option<&str>,
     ) -> Result<(), String> {
         self.check_uid(peer)?;
-        if let Some(name) = peer.exe_name.as_deref() {
-            if DENIED_BINARIES.contains(&name) {
-                return Err(format!("binary '{name}' is denied rotation privileges"));
-            }
+        if let Some(denied) = denied_binary_name(peer) {
+            return Err(format!("binary '{denied}' is denied rotation privileges"));
         }
         let Some(expected) = configured_admin_token.filter(|t| !t.is_empty()) else {
             return Err("in-memory rotation is disabled (no admin role_token configured)".into());
@@ -169,6 +228,162 @@ impl PeerPolicy {
             Err("invalid admin role_token for rotation".into())
         }
     }
+
+    fn resolve_verified_fallback_exe(
+        &self,
+        peer: &PeerIdentity,
+        scope: Scope,
+    ) -> Result<(PathBuf, std::fs::Metadata), String> {
+        let Some(raw_path) = peer.exe_path.as_deref() else {
+            return Err(format!(
+                "peer executable path unavailable for scope '{}'",
+                scope.as_str()
+            ));
+        };
+
+        if path_has_deleted_suffix(raw_path)
+            || peer
+                .exe_name
+                .as_deref()
+                .is_some_and(|n| n.ends_with(" (deleted)"))
+        {
+            return Err(format!(
+                "deleted peer executable is not authorized for scope '{}'",
+                scope.as_str()
+            ));
+        }
+
+        let link_meta = std::fs::symlink_metadata(raw_path).map_err(|_| {
+            format!(
+                "peer executable path could not be verified for scope '{}'",
+                scope.as_str()
+            )
+        })?;
+        if link_meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlinked peer executable is not authorized for scope '{}'",
+                scope.as_str()
+            ));
+        }
+        if !link_meta.is_file() {
+            return Err(format!(
+                "peer executable path is not a regular file for scope '{}'",
+                scope.as_str()
+            ));
+        }
+
+        let canonical_exe = std::fs::canonicalize(raw_path).map_err(|_| {
+            format!(
+                "peer executable path cannot be canonicalized for scope '{}'",
+                scope.as_str()
+            )
+        })?;
+
+        Ok((canonical_exe, link_meta))
+    }
+
+    fn is_trusted_or_pinned_path(
+        &self,
+        canonical_exe: &Path,
+        exe_meta: &std::fs::Metadata,
+    ) -> bool {
+        if self.is_pinned_path(canonical_exe) {
+            return true;
+        }
+        self.is_in_trusted_dir(canonical_exe, exe_meta)
+    }
+
+    fn is_pinned_path(&self, canonical_exe: &Path) -> bool {
+        self.pinned_binary_paths.iter().any(|pinned| {
+            let Ok(meta) = std::fs::symlink_metadata(pinned) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+            std::fs::canonicalize(pinned)
+                .map(|p| p == canonical_exe)
+                .unwrap_or(false)
+        })
+    }
+
+    fn is_in_trusted_dir(&self, canonical_exe: &Path, exe_meta: &std::fs::Metadata) -> bool {
+        if !is_non_writable_by_unprivileged(exe_meta, self.expected_uid) {
+            return false;
+        }
+        let Some(exe_parent) = canonical_exe.parent() else {
+            return false;
+        };
+        self.trusted_binary_dirs.iter().any(|dir| {
+            let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
+                return false;
+            };
+            if exe_parent != canonical_dir.as_path() {
+                return false;
+            }
+            let Ok(dir_meta) = std::fs::metadata(&canonical_dir) else {
+                return false;
+            };
+            dir_meta.is_dir() && is_non_writable_by_unprivileged(&dir_meta, self.expected_uid)
+        })
+    }
+}
+
+#[cfg(unix)]
+fn is_non_writable_by_unprivileged(meta: &std::fs::Metadata, expected_uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mode = meta.permissions().mode();
+    // Reject group-writable or world-writable directories/files (e.g. /tmp 01777).
+    if (mode & 0o022) != 0 {
+        return false;
+    }
+    let owner_uid = meta.uid();
+    if owner_uid == 0 {
+        return true;
+    }
+    // A non-root owner is only non-writable by an unprivileged peer if it belongs
+    // to a different UID (an unprivileged owner could otherwise chmod u+w it).
+    expected_uid != 0 && owner_uid != expected_uid
+}
+
+#[cfg(not(unix))]
+fn is_non_writable_by_unprivileged(_meta: &std::fs::Metadata, _expected_uid: u32) -> bool {
+    false
+}
+
+/// Strips Linux `" (deleted)"` suffix ONLY when evaluating [`DENIED_BINARIES`]
+/// so a denied binary cannot evade the denylist by unlinking itself after launch.
+fn strip_deleted_suffix(raw: &str) -> &str {
+    raw.strip_suffix(" (deleted)").unwrap_or(raw)
+}
+
+fn path_has_deleted_suffix(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().ends_with(b" (deleted)")
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().ends_with(" (deleted)")
+    }
+}
+
+fn denied_binary_name(peer: &PeerIdentity) -> Option<&'static str> {
+    let candidates = [
+        peer.exe_name.as_deref(),
+        peer.exe_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str()),
+    ];
+    for raw in candidates.into_iter().flatten() {
+        let normalized = strip_deleted_suffix(raw);
+        if let Some(&denied) = DENIED_BINARIES.iter().find(|&&b| b == normalized) {
+            return Some(denied);
+        }
+    }
+    None
 }
 
 /// Extracts kernel-verified peer credentials (`SO_PEERCRED` on Linux;
@@ -234,7 +449,7 @@ pub fn inspect_peer(stream: &std::os::unix::net::UnixStream) -> Result<PeerIdent
         .as_deref()
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
-        .map(normalize_exe_name);
+        .map(ToOwned::to_owned);
 
     Ok(PeerIdentity {
         uid,
@@ -243,11 +458,6 @@ pub fn inspect_peer(stream: &std::os::unix::net::UnixStream) -> Result<PeerIdent
         exe_path,
         exe_name,
     })
-}
-
-/// Strips Linux `" (deleted)"` suffix when a binary was replaced on disk after launch.
-fn normalize_exe_name(raw: &str) -> String {
-    raw.strip_suffix(" (deleted)").unwrap_or(raw).to_string()
 }
 
 #[cfg(target_os = "macos")]
