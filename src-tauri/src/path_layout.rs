@@ -826,11 +826,6 @@ mod tests {
                 settings.join("wayloded"),
                 "wayloded.lock",
             ),
-            (
-                crate::terminal::host::lock_dirs(&crate::terminal::host::default_dir().unwrap()),
-                settings.join("pty-host"),
-                "ptyd.lock",
-            ),
         ] {
             let held = acquire_named(&folder, file, "0.2.0-beta.2");
             assert!(matches!(held, Acquire::Held(_)), "{file}: {held:?}");
@@ -845,6 +840,14 @@ mod tests {
             assert!(folder.join(file).exists());
             assert!(matches!(acquire_in(&dirs, file, "1"), Acquire::Held(_)));
         }
+
+        // A terminal host there shares nothing with this version's: both may run.
+        let hosts = settings.join("pty-host");
+        let _earlier = acquire_named(&hosts, "ptyd.lock", "0.2.0-beta.2");
+        let own = crate::terminal::host::default_dir().unwrap();
+        let ours = acquire_in(&crate::terminal::host::lock_dirs(&own), "ptyd.lock", "1");
+        assert!(matches!(ours, Acquire::Held(_)), "{ours:?}");
+        assert_eq!(crate::terminal::host::earlier_dirs()[0], hosts);
     }
 
     #[test]

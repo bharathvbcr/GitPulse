@@ -489,11 +489,15 @@ fn active_agent_terminals_present(dir: &Path) -> bool {
         // them). A lock that could not be examined counts as held: letting
         // the machine sleep under a running agent costs more than staying up.
         // In the person's own profile that host is not under `dir` on Linux.
-        let host_dir = (crate::path_layout::state_dir().as_deref() == Some(dir))
+        let own = (crate::path_layout::state_dir().as_deref() == Some(dir))
             .then(crate::terminal::host::default_dir)
-            .flatten()
-            .unwrap_or_else(|| dir.join("pty-host"));
-        let lock_dirs = crate::terminal::host::lock_dirs(&host_dir);
+            .flatten();
+        let earlier = own
+            .as_ref()
+            .and_then(|_| crate::terminal::host::settings_dir());
+        let host_dir = own.unwrap_or_else(|| dir.join("pty-host"));
+        let mut lock_dirs = crate::terminal::host::lock_dirs(&host_dir);
+        lock_dirs.extend(earlier);
         let protocols = std::iter::once(crate::terminal::host::PROTOCOL).chain(
             crate::terminal::host::legacy::COMPAT_PROTOCOLS
                 .iter()

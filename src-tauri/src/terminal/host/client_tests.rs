@@ -668,6 +668,47 @@ fn probing_also_discovers_and_controls_legacy_ptyd_in_legacy_dir() {
     client.legacy_kill(4, "term-live").unwrap();
 }
 
+/// A host of this very protocol in the folder of an earlier version is not this
+/// app's own: it is listed, read and stopped there, beside other earlier folders.
+#[test]
+fn a_host_of_this_protocol_in_an_earlier_folder_is_listed_and_stopped_there() {
+    use crate::terminal::host::legacy::{LegacyError, LegacyStatus};
+    let own = FakeHost::start();
+    let earlier = FakeHost::start();
+    *earlier.listed.lock().unwrap() = vec!["term-earlier".to_owned()];
+    let older = FakeHost::start_on(5);
+    let client = HostClient::new(own.config());
+
+    // With no earlier host on record a stop must not reach this app's own.
+    assert!(matches!(
+        client.legacy_kill(PROTOCOL, "term-live"),
+        Err(LegacyError::Unreachable(_))
+    ));
+    assert_eq!(own.accepts(), 0);
+
+    client
+        .inner
+        .probe_other_protocols_in(PROTOCOL, [earlier.dir.path(), older.dir.path()]);
+    let hosts = client.legacy_hosts();
+    assert_eq!(hosts.len(), 2, "{hosts:?}");
+    assert_eq!(hosts[0].protocol, PROTOCOL);
+    assert!(hosts[0].socket.starts_with(earlier.dir.path()));
+    assert!(matches!(
+        &hosts[0].status,
+        LegacyStatus::Listed { sessions, .. } if sessions.len() == 1 && sessions[0].id == "term-earlier"
+    ));
+    assert_eq!(hosts[1].protocol, 5);
+    let trouble = client.trouble();
+    assert!(
+        trouble
+            .iter()
+            .any(|t| t.contains("This app runs a host of its own: they are listed under Sessions")),
+        "{trouble:?}"
+    );
+    client.legacy_kill(PROTOCOL, "term-earlier").unwrap();
+    assert_eq!(own.accepts(), 0, "this app's own host was never asked");
+}
+
 #[test]
 fn probing_recovers_and_controls_protocol_5_gitpulse_ptyd_in_legacy_dir() {
     use crate::terminal::host::legacy::LegacyStatus;
