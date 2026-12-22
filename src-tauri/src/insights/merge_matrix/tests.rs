@@ -127,7 +127,6 @@ impl Lab {
                 let (a, b) = (call.heads[*a], call.heads[*b]);
                 routes.push(match call.plan(a, b)? {
                     None => "whole",
-                    Some(Planned::Parts { job: Some(_), .. }) => "renames",
                     Some(Planned::Parts { .. }) => "files",
                     Some(Planned::Contained(_) | Planned::Unrelated) => "history",
                 });
@@ -138,10 +137,21 @@ impl Lab {
     }
 
     /// What git says of each pair, read here and not by the code under test.
-    /// `None` is a pair git fails on, which ends the whole run it is in.
-    fn git_says(&self, pairs: &[(String, String)]) -> Vec<Option<(MergeCandidate, String)>> {
+    /// `None` is a pair git fails on, which ends the whole run it is in. `renames`
+    /// is whether it looks for them, as it does unless told otherwise.
+    fn git_says(
+        &self,
+        pairs: &[(String, String)],
+        renames: bool,
+    ) -> Vec<Option<(MergeCandidate, String)>> {
         let stdin: String = pairs.iter().map(|(a, b)| format!("{a} {b}\n")).collect();
         let args = [
+            "-c",
+            if renames {
+                "merge.renames=true"
+            } else {
+                "merge.renames=false"
+            },
             "merge-tree",
             "--stdin",
             "--write-tree",
@@ -163,7 +173,7 @@ impl Lab {
                 return vec![None];
             }
             let (left, right) = pairs.split_at(pairs.len() / 2);
-            return [self.git_says(left), self.git_says(right)].concat();
+            return [self.git_says(left, renames), self.git_says(right, renames)].concat();
         }
         let text = String::from_utf8(run.stdout).unwrap();
         // `<status> NUL <tree> NUL (<path> NUL)* NUL`
@@ -198,10 +208,11 @@ impl Lab {
         said
     }
 
-    /// Checks every answer, and returns how many were clean, conflicting, and
-    /// left to git.
-    fn check(&self, pairs: &[(String, String)], label: &str) -> [usize; 3] {
-        let mut counts = [0; 3];
+    /// Checks every answer, and returns how many were clean, conflicting, left to git,
+    /// and left to it with no rename that matters. A pair that git merges otherwise when it looks for no renames has one that
+    /// matters, and must be left to it: a right answer there is only luck.
+    fn check(&self, pairs: &[(String, String)], label: &str) -> [usize; 4] {
+        let mut counts = [0; 4];
         let (answers, routes) = self.answers_and_routes(pairs);
         let mut taken: BTreeMap<&str, usize> = BTreeMap::new();
         for route in routes {
@@ -211,7 +222,13 @@ impl Lab {
             println!("{label}: ways taken {taken:?}");
         }
         assert_eq!(answers.len(), pairs.len());
-        for ((pair, mine), git) in pairs.iter().zip(answers).zip(self.git_says(pairs)) {
+        let (with, without) = (self.git_says(pairs, true), self.git_says(pairs, false));
+        let mut hang_on_renames = 0;
+        for (((pair, mine), git), plain) in pairs.iter().zip(answers).zip(with).zip(without) {
+            if git != plain {
+                hang_on_renames += 1;
+                assert_eq!(mine, None, "{label}: {pair:?} hangs on a rename");
+            }
             let Some((git, tree)) = git else {
                 assert_eq!(mine, None, "{label}: git has no answer for {pair:?}");
                 counts[2] += 1;
@@ -237,6 +254,10 @@ impl Lab {
                 }
             }
         }
+        if pairs.len() > 1 {
+            println!("{label}: {hang_on_renames} hang on a rename");
+        }
+        counts[3] = counts[2] - hang_on_renames;
         counts
     }
 
@@ -309,7 +330,7 @@ fn a_commit_that_contains_the_other_is_clean_with_its_own_tree() {
         tree: lab.tree(&tree, "").to_string(),
     });
     assert_eq!(lab.answers(&pairs), [clean.clone(), clean]);
-    assert_eq!(lab.check(&pairs, "contained"), [2, 0, 0]);
+    assert_eq!(lab.check(&pairs, "contained"), [2, 0, 0, 0]);
 }
 
 #[test]
@@ -326,7 +347,7 @@ fn unrelated_histories_are_unknown_beside_pairs_that_are_answered() {
 }
 
 #[test]
-fn a_file_changed_here_and_deleted_there_conflicts_unless_it_was_renamed() {
+fn a_file_changed_here_and_deleted_there_conflicts_unless_it_may_be_renamed() {
     let mut lab = Lab::new();
     let old = lines("old", 20, &[]);
     let base = files(&[("d/old.txt", &old), ("keep", "k\n")]);
@@ -335,40 +356,46 @@ fn a_file_changed_here_and_deleted_there_conflicts_unless_it_was_renamed() {
         ("keep", "k\n"),
     ]);
     let gone = files(&[("keep", "k\n")]);
-    assert_eq!(
-        lab.one(&base, &changed, &gone),
-        conflicts_in(&["d/old.txt"])
-    );
+    let conflict = conflicts_in(&["d/old.txt"]);
+    assert_eq!(lab.one(&base, &changed, &gone), conflict);
+    // A new file that is nothing like it does not change that.
+    let other = files(&[("e/new.txt", &lines("other", 20, &[])), ("keep", "k\n")]);
+    assert_eq!(lab.one(&base, &changed, &other), conflict);
 
     let renamed = files(&[
         ("e/new.txt", &lines("old", 20, &[(15, "and edited")])),
         ("keep", "k\n"),
     ]);
-    assert!(is_clean(&lab.one(&base, &changed, &renamed)));
+    assert_eq!(lab.one(&base, &changed, &renamed), None);
 
     // Renamed, and edited on the line the other side edited.
     let clash = files(&[
         ("e/new.txt", &lines("old", 20, &[(2, "clash")])),
         ("keep", "k\n"),
     ]);
-    assert_eq!(
-        lab.one(&base, &changed, &clash),
-        conflicts_in(&["e/new.txt"])
-    );
+    assert_eq!(lab.one(&base, &changed, &clash), None);
+    // Nobody else touched it, so where it went is of no matter.
+    assert!(is_clean(&lab.one(
+        &base,
+        &base_and(&base, "more"),
+        &renamed
+    )));
+}
+
+fn base_and(base: &Files, path: &str) -> Files {
+    let mut files = base.clone();
+    files.insert(path.into(), (FILE, b"more\n".to_vec()));
+    files
 }
 
 #[test]
-fn one_file_renamed_two_ways_conflicts() {
+fn one_file_renamed_two_ways_is_left_to_git() {
     let mut lab = Lab::new();
     let text = lines("f", 20, &[]);
     let base = files(&[("f", &text), ("keep", "k\n")]);
     let one = files(&[("g", &text), ("keep", "k\n")]);
     let two = files(&[("h", &text), ("keep", "k\n")]);
-    let answer = lab.one(&base, &one, &two);
-    assert!(
-        matches!(answer, Some(MergeCandidate::Conflict { .. })),
-        "{answer:?}"
-    );
+    assert_eq!(lab.one(&base, &one, &two), None);
 }
 
 #[test]
@@ -423,6 +450,26 @@ fn once_wrong() -> Vec<(&'static str, [Files; 3])> {
         ("a lost directory went two ways, turned round", "ui", "api"),
     ] {
         all.push((what, [old(&text), split(one, two), old(&edited)]));
+    }
+    // Which of two identical files moved decides whether another's name is unique.
+    let twin_moves = |one: &str, two: &str, foo: &str| {
+        let [one, two] = [format!("{one}/foo"), format!("{two}/bar")];
+        with_many(&[(&one, "x\n"), (&two, "x\n"), ("foo", foo)], "before\n")
+    };
+    let q = lines("m", 40, &[(5, "n"), (6, "n"), (7, "n")]);
+    let best = lines("m", 40, &[(30, "best")]);
+    let moved = with_many(
+        &[("zzz", "x\n"), ("q/foo", &q), ("other", &best)],
+        "after\n",
+    );
+    let edited = lines("m", 40, &[(30, "edited")]);
+    for (what, one, two) in [
+        ("which twin moved decides a name", "api", "ui"),
+        ("which twin moved decides a name, turned round", "ui", "api"),
+    ] {
+        let sides = [text.as_str(), edited.as_str()].map(|foo| twin_moves(one, two, foo));
+        let [base, other] = sides;
+        all.push((what, [base, moved.clone(), other]));
     }
     all
 }
@@ -607,18 +654,6 @@ fn a_batch_that_does_not_name_its_own_collisions_answers_none_of_them() {
 }
 
 #[test]
-fn a_path_git_named_after_a_side_of_a_job_is_recognised() {
-    let side = |byte: u8| gix::objs::compute_hash(gix::hash::Kind::Sha1, Kind::Blob, &[byte]);
-    let (ours, theirs, other) = (side(1).unwrap(), side(2).unwrap(), side(3).unwrap());
-    let named = |id: Oid, end: &str| vec![b"a/f".to_vec(), format!("b/g~{id}{end}").into_bytes()];
-    assert!(names_a_side(&named(ours, ""), [ours, theirs]));
-    // A second one of the name gets a number.
-    assert!(names_a_side(&named(theirs, "_0"), [ours, theirs]));
-    assert!(!names_a_side(&named(other, ""), [ours, theirs]));
-    assert!(!names_a_side(&[b"~".to_vec(), Vec::new()], [ours, theirs]));
-}
-
-#[test]
 fn modes_conflict_only_when_both_sides_add_the_file() {
     let mut lab = Lab::new();
     let base = files(&[("run", "x\n"), ("keep", "k\n")]);
@@ -722,17 +757,15 @@ fn a_rename_that_only_an_attribute_makes_one_is_seen() {
         let crlf = "\0ab\r\ncdef\r\nmore of it\r\n";
         let base = files(&[("o", crlf), keep]);
         let renamed = files(&[("n", &crlf.replace('\r', "")), keep]);
-        let deleted = lab.one(&base, &renamed, &files(&[keep]));
+        // `check` sees to it that these are left to git where it finds a rename.
+        lab.one(&base, &renamed, &files(&[keep]));
         let edited = files(&[("o", &crlf.replace("cdef", "cdefg")), keep]);
         lab.one(&base, &renamed, &edited);
-        if attribute == "* diff\n" {
-            assert_eq!(deleted, conflicts_in(&["n"]));
-        }
     }
 }
 
 #[test]
-fn a_file_left_without_its_twin_is_paired_as_git_does() {
+fn a_file_left_without_its_twin_may_still_be_renamed() {
     let mut lab = Lab::new();
     let x = lines("x", 20, &[]);
     let keep = ("keep", "k\n");
@@ -742,7 +775,7 @@ fn a_file_left_without_its_twin_is_paired_as_git_does() {
     let side = files(&[("e/a", &x), ("e/one", &near), ("f/two", &as_near), keep]);
     let edited = lines("x", 20, &[(15, "edited")]);
     let other = files(&[("d/a", &x), ("d/b", &edited), keep]);
-    lab.one(&base, &side, &other);
+    assert_eq!(lab.one(&base, &side, &other), None);
 }
 
 #[test]
@@ -881,7 +914,7 @@ fn two_merge_bases_are_merged_first_and_more_are_left_to_git() {
     let bases = git_stdout(lab.path(), &["merge-base", "--all", &a, &b]);
     assert_eq!(bases.lines().count(), 2, "not a criss-cross");
     let pairs = [(a.clone(), b.clone()), (b, c)];
-    assert_eq!(lab.check(&pairs, "criss-cross"), [1, 1, 0]);
+    assert_eq!(lab.check(&pairs, "criss-cross"), [1, 1, 0, 0]);
 
     let three = lab.commit(&text(&[(10, "three")]), &[&root]);
     let a = lab.commit(&with(15, "a"), &[&one, &two, &three]);
@@ -1100,8 +1133,8 @@ fn random_side(random: &mut Random, base: &Files, odd: bool) -> Files {
 }
 
 /// `count` random pairs of one kind of history against git: clean, conflicting
-/// and left to git.
-fn fuzz(seed: u64, count: usize, odd: bool, criss_cross: bool) -> [usize; 3] {
+/// left to git, and left to it for nothing.
+fn fuzz(seed: u64, count: usize, odd: bool, criss_cross: bool) -> [usize; 4] {
     let mut random = Random::new(seed);
     let mut lab = Lab::new();
     // A common root lets every pair be asked about in one call, as lanes are.
@@ -1127,15 +1160,15 @@ fn fuzz(seed: u64, count: usize, odd: bool, criss_cross: bool) -> [usize; 3] {
     }
     let label = format!("seed {seed}, odd {odd}, criss-cross {criss_cross}");
     let counts = lab.check(&pairs, &label);
-    println!("{label}: clean, conflicting, left to git {counts:?}");
+    println!("{label}: clean, conflicting, left to git, for nothing {counts:?}");
     counts
 }
 
 /// `count` relatives of each input in [`once_wrong`]: a few of the changes a
 /// person might make, to the base (and so to every side) and to each side.
-fn fuzz_relatives(seed: u64, count: usize) -> [usize; 3] {
+fn fuzz_relatives(seed: u64, count: usize) -> [usize; 4] {
     let mut random = Random::new(seed);
-    let mut all = [0; 3];
+    let mut all = [0; 4];
     for (what, case) in once_wrong() {
         let mut lab = Lab::new();
         let root = lab.commit(&Files::new(), &[]);
@@ -1165,37 +1198,39 @@ fn fuzz_relatives(seed: u64, count: usize) -> [usize; 3] {
             *sum += count;
         }
     }
-    println!("seed {seed}, relatives: clean, conflicting, left to git {all:?}");
+    println!("seed {seed}, relatives: clean, conflicting, left to git, for nothing {all:?}");
     all
 }
 
 #[test]
 fn relatives_of_inputs_that_once_went_wrong_get_gits_answer_or_none() {
-    let [clean, conflicting, _left] = fuzz_relatives(4, 30);
-    assert!(clean > 10 && conflicting > 30, "{clean} {conflicting}");
+    // Nearly all of these hang on a rename. `check` compares the few that do not.
+    let [clean, conflicting, left, _] = fuzz_relatives(4, 30);
+    assert!(
+        clean + conflicting > 10 && left > 100,
+        "{clean} {conflicting} {left}"
+    );
 }
 
 #[test]
 fn random_merges_get_the_verdict_git_gives() {
-    let [clean, conflicting, left] = fuzz(1, 300, false, false);
-    // Ties, moved directories, and conflicts git names no path for.
-    assert!(
-        left < 100,
-        "{left} left to git, and nothing odd was in these"
-    );
+    let [clean, conflicting, left, for_nothing] = fuzz(1, 400, false, false);
+    assert!(left > 30, "too few of these hang on a rename");
+    // Files that are alike and not a rename, and conflicts git names no path for.
+    assert!(for_nothing < 20, "{for_nothing} left to git for nothing");
     assert!(clean > 30 && conflicting > 30, "{clean} {conflicting}");
 }
 
 #[test]
 fn random_merges_with_odd_entries_get_the_verdict_git_gives_or_none() {
-    let [clean, conflicting, left] = fuzz(2, 250, true, false);
+    let [clean, conflicting, left, _] = fuzz(2, 500, true, false);
     assert!(clean > 25 && conflicting > 25, "{clean} {conflicting}");
     assert!(left > 0, "no odd entry met another");
 }
 
 #[test]
 fn random_criss_cross_merges_get_the_verdict_git_gives_or_none() {
-    let [clean, conflicting, _left] = fuzz(3, 100, false, true);
+    let [clean, conflicting, ..] = fuzz(3, 160, false, true);
     assert!(clean + conflicting > 25, "{clean} {conflicting}");
 }
 

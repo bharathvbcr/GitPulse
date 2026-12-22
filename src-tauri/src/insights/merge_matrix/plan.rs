@@ -17,18 +17,16 @@
 //! - Renames matter only where a side lost a file the other side changed or
 //!   also lost, or lost a directory the other side added to. Everywhere else
 //!   git skips rename detection, and so does the plan.
-//! - Where they could matter, and a file that side gained resembles the lost
-//!   one, git merges trees cut down to every file either side added or removed
-//!   ([`Planner::rename_job`]). What is left out was moved by neither.
-//! - A renamed directory takes along files the other side adds to it, wherever
-//!   they land. Such a pair is git's.
-//! - Git breaks a tie between equally good renames by the order it met them,
-//!   which the files left out can change. A pair with such a tie is git's.
+//! - Where they could matter, and a file that side gained is anything like the
+//!   lost one, the pair is git's. Which file git would pair with which hangs on
+//!   names, copies, ties and the order it meets files in, all over the tree, and
+//!   none of that is worked out here. It is enough never to miss that a rename is
+//!   possible ([`Planner::rename_possible`]).
 //! - Anything else (a file against a directory, symlinks and submodules changed
 //!   on both sides) is [`Plan::Git`]: git merges the whole pair.
 
 use crate::engine::process::read_cancel;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -43,20 +41,8 @@ const EXECUTABLE: u32 = 0o100755;
 const MAX_HELD: usize = 6_000_000;
 /// Deepest directory nesting walked.
 const MAX_DEPTH: usize = 512;
-/// Git looks at this many files identical to a new one and no further.
-const MAX_IDENTICAL: usize = 100;
 /// A file larger than this is taken to resemble any file of like size.
 const MAX_FINGERPRINT_BYTES: u64 = 8 << 20;
-/// Git gives up on inexact renames past `merge.renameLimit` squared, 7000 when
-/// it is not set. The small tree could stay under a limit the whole one is over.
-const MAX_RENAME_MATRIX: usize = 7_000 * 7_000;
-/// Most files in a rename job. Merging the pair whole is no slower past this.
-const MAX_JOB_FILES: usize = 4_000;
-/// The entry that keeps a directory in a rename job looking as it does in the
-/// whole tree: there, and changed or not.
-const DIR_WITNESS: &[u8] = b".waylode-dir";
-/// What the witness holds on a side that changed something in its directory.
-pub(super) const DIR_CHANGED: &[u8] = b"changed\n";
 /// A perfect likeness, on git's scale.
 const MAX_SCORE: u64 = 60_000;
 
@@ -126,112 +112,75 @@ struct Moves {
     gained: Vec<PathEntry>,
 }
 
-/// [`Moves`] of one side, arranged for looking up rename candidates.
+/// What one side gained, arranged for looking up where a lost file went. An empty
+/// file is left out: it is never a rename to git's merge.
 #[derive(Default)]
-struct Candidates {
-    moves: Rc<Moves>,
-    /// What was both lost and gained: git pairs these first, whatever their
-    /// names.
-    exact: HashSet<(u32, Oid)>,
-    /// Those of `exact` where which file became which depends on order.
-    tied: HashSet<(u32, Oid)>,
-    /// Something was gained more often than lost, so that a copy is left which
-    /// another lost file may be paired with.
-    copy_left: bool,
-    /// Those of `exact` lost more often than gained: one is left without its twin,
-    /// and may still be paired with a file like it.
-    twinless: HashSet<(u32, Oid)>,
-    /// Names of gained files that two lost or two gained files have.
-    repeated: HashSet<Vec<u8>>,
-    /// Every directory some file of `exact` was lost from, at any depth.
-    exact_dirs: HashSet<Vec<u8>>,
-    /// (size, index into `moves.gained`), ascending, without the exact ones.
-    gained_by_size: Vec<(u64, usize)>,
+struct Gained {
+    identities: HashSet<(u32, Oid)>,
+    /// The size and content of each file, ascending.
+    by_size: Vec<(u64, Oid)>,
 }
 
 /// How one pair is answered.
 #[derive(Debug, Clone)]
 pub(super) enum Plan {
-    /// It conflicts in `conflicts`, in each of `content` git says does not
-    /// merge, and in whatever the job conflicts in; with none, it is clean.
+    /// It conflicts in `conflicts` and in each of `content` git says does not
+    /// merge; with none, it is clean.
     Parts {
         conflicts: Vec<Vec<u8>>,
         content: Vec<usize>,
-        job: Option<usize>,
     },
     /// Only a merge of the whole pair answers it, and why.
     Git(&'static str),
 }
-
-/// A merge git runs in full over small trees: base, then the two sides. `None`
-/// is an empty tree.
-pub(super) type Job = [Option<Oid>; 3];
 
 /// Plans pairs over one repository. Trees, walks, moves and similarities are
 /// kept for its lifetime, which is one call.
 pub(super) struct Planner {
     repo: gix::Repository,
     deadline: Instant,
-    /// `merge.renameLimit` or `diff.renameLimit` is set, so a job over fewer
-    /// files could find renames the whole merge would not look for.
-    rename_limit_set: bool,
     held: usize,
     trees: HashMap<Oid, Tree>,
     walks: HashMap<[Option<Oid>; 3], Rc<Walk>>,
     moves: HashMap<(Option<Oid>, Option<Oid>), Rc<Moves>>,
-    candidates: HashMap<(Oid, Oid), Rc<Candidates>>,
+    gained: HashMap<(Oid, Oid), Rc<Gained>>,
     sizes: HashMap<Oid, u64>,
     fingerprints: HashMap<Oid, Rc<Vec<Weights>>>,
-    likeness: HashMap<(Oid, Oid), Rc<Vec<u64>>>,
+    likeness: HashMap<(Oid, Oid), bool>,
     resembled: HashMap<(Oid, Oid, Vec<u8>), bool>,
     /// Stand-ins for files of a virtual base whose content only git knows.
     undecided: HashSet<Oid>,
+    /// Every file made for a virtual base, those included. The repository has none
+    /// of them to read.
+    made: HashSet<Oid>,
     content_ids: HashMap<Content, usize>,
     contents: Vec<Content>,
-    job_ids: HashMap<Job, usize>,
-    jobs: Vec<Job>,
-    /// Trees built here and not yet handed over by [`Planner::take_trees`].
-    built: Vec<(Oid, Vec<u8>)>,
 }
 
 impl Planner {
-    pub(super) fn new(repo: gix::Repository, deadline: Instant, rename_limit_set: bool) -> Self {
+    pub(super) fn new(repo: gix::Repository, deadline: Instant) -> Self {
         Self {
             repo,
             deadline,
-            rename_limit_set,
             held: 0,
             trees: HashMap::new(),
             walks: HashMap::new(),
             moves: HashMap::new(),
-            candidates: HashMap::new(),
+            gained: HashMap::new(),
             sizes: HashMap::new(),
             fingerprints: HashMap::new(),
             likeness: HashMap::new(),
             resembled: HashMap::new(),
             undecided: HashSet::new(),
+            made: HashSet::new(),
             content_ids: HashMap::new(),
             contents: Vec::new(),
-            job_ids: HashMap::new(),
-            jobs: Vec::new(),
-            built: Vec::new(),
         }
     }
 
     /// Every distinct collision found so far; [`Plan::Parts`] indexes it.
     pub(super) fn contents(&self) -> &[Content] {
         &self.contents
-    }
-
-    /// Every distinct rename job found so far; [`Plan::Parts`] indexes it.
-    pub(super) fn jobs(&self) -> &[Job] {
-        &self.jobs
-    }
-
-    /// Trees built since the last call. Git must be able to read them before it
-    /// is given a job.
-    pub(super) fn take_trees(&mut self) -> Vec<(Oid, Vec<u8>)> {
-        std::mem::take(&mut self.built)
     }
 
     /// The root tree of a commit.
@@ -246,27 +195,11 @@ impl Planner {
         if let Some(reason) = walk.needs_git {
             return Ok(Plan::Git(reason));
         }
-        let mut job = None;
-        let mut decided = BTreeSet::new();
-        match self.rename_job(&walk, base, a, b)? {
-            Renames::None => {}
-            Renames::Git(reason) => return Ok(Plan::Git(reason)),
-            Renames::Possible(_, _) if self.rename_limit_set => {
-                return Ok(Plan::Git("a rename under a configured rename limit"));
-            }
-            Renames::Possible(key, paths) => {
-                let next = self.jobs.len();
-                let id = *self.job_ids.entry(key).or_insert(next);
-                if id == next {
-                    self.jobs.push(key);
-                }
-                job = Some(id);
-                decided = paths;
-            }
+        if self.rename_possible(&walk, base, a, b)? {
+            return Ok(Plan::Git("a rename is possible"));
         }
         let mut content = Vec::with_capacity(walk.content.len());
-        for found in walk.content.iter().filter(|c| !decided.contains(&c.path)) {
-            let mut found = found.clone();
+        for mut found in walk.content.iter().cloned() {
             if found.a > found.b {
                 std::mem::swap(&mut found.a, &mut found.b);
             }
@@ -282,14 +215,9 @@ impl Planner {
             .iter()
             .map(|(path, _)| path)
             .chain(&walk.mode_conflict)
-            .filter(|path| !decided.contains(*path))
             .cloned()
             .collect();
-        Ok(Plan::Parts {
-            conflicts,
-            content,
-            job,
-        })
+        Ok(Plan::Parts { conflicts, content })
     }
 
     /// The base git makes of two merge bases by merging them over `base`, for
@@ -307,7 +235,7 @@ impl Planner {
         let walk = self.walk([Some(base), Some(m), Some(n)], 0)?;
         if walk.needs_git.is_some()
             || !walk.mode_conflict.is_empty()
-            || !matches!(self.rename_job(&walk, base, m, n)?, Renames::None)
+            || self.rename_possible(&walk, base, m, n)?
         {
             return Ok(None);
         }
@@ -327,6 +255,7 @@ impl Planner {
             let oid = self.undecided_file(path, [base, m, n])?;
             merged.insert(path.clone(), oid);
         }
+        self.made.extend(merged.values());
         self.merge_trees([Some(base), Some(m), Some(n)], &mut Vec::new(), &merged)
     }
 
@@ -379,7 +308,8 @@ impl Planner {
         Ok(tree)
     }
 
-    /// Builds a tree object from entries in any order; none is no tree.
+    /// Names the tree of these entries, given in any order, and keeps it as if it
+    /// had been read; none is no tree.
     fn make_tree(&mut self, mut entries: Vec<(Box<[u8]>, Entry)>) -> Result<Option<Oid>, String> {
         if entries.is_empty() {
             return Ok(None);
@@ -401,7 +331,6 @@ impl Planner {
             entries.sort_by(|x, y| x.0.cmp(&y.0));
             self.held += entries.len();
             self.trees.insert(id, Rc::new(entries));
-            self.built.push((id, raw));
         }
         Ok(Some(id))
     }
@@ -514,73 +443,21 @@ impl Planner {
         Ok(size)
     }
 
-    fn candidates(&mut self, base: Oid, side: Oid) -> Result<Rc<Candidates>, String> {
-        if let Some(found) = self.candidates.get(&(base, side)) {
+    fn gained(&mut self, base: Oid, side: Oid) -> Result<Rc<Gained>, String> {
+        if let Some(found) = self.gained.get(&(base, side)) {
             return Ok(found.clone());
         }
         let moves = self.moves(Some(base), Some(side), 0)?;
         let empty = self.repo.object_hash().empty_blob();
-        let mut same: HashMap<(u32, Oid), [Vec<&[u8]>; 2]> = HashMap::new();
-        for (at, files) in [&moves.lost, &moves.gained].into_iter().enumerate() {
-            // An empty file is never a rename to git's merge.
-            for (path, entry) in files.iter().filter(|(_, entry)| entry.oid != empty) {
-                let names = &mut same.entry(entry.identity()).or_default()[at];
-                names.push(file_name(path));
+        let mut out = Gained::default();
+        for (_, entry) in moves.gained.iter().filter(|(_, entry)| entry.oid != empty) {
+            if out.identities.insert(entry.identity()) && entry.is_file() {
+                out.by_size.push((self.size(entry.oid)?, entry.oid));
             }
         }
-        let mut out = Candidates::default();
-        for (identity, [lost, gained]) in same {
-            if lost.is_empty() || gained.is_empty() {
-                continue;
-            }
-            out.exact.insert(identity);
-            // Git prefers a file of the same name, so names that pair every
-            // gained file with one lost file leave nothing to order.
-            let once = |names: &[&[u8]], name: &[u8]| {
-                names.iter().filter(|other| **other == name).count() == 1
-            };
-            let paired = lost.len() <= MAX_IDENTICAL
-                && gained
-                    .iter()
-                    .all(|name| once(&gained, name) && once(&lost, name));
-            if !paired && (lost.len() > 1 || gained.len() > 1) {
-                out.tied.insert(identity);
-            }
-            out.copy_left |= gained.len() > lost.len();
-            if lost.len() > gained.len() {
-                out.twinless.insert(identity);
-            }
-        }
-        for (at, (_, entry)) in moves.gained.iter().enumerate() {
-            if entry.is_file() && entry.oid != empty && !out.exact.contains(&entry.identity()) {
-                out.gained_by_size.push((self.size(entry.oid)?, at));
-            }
-        }
-        out.gained_by_size.sort_unstable();
-        let mut names: HashMap<&[u8], [usize; 2]> = HashMap::new();
-        for (at, files) in [&moves.lost, &moves.gained].into_iter().enumerate() {
-            for (path, _) in files {
-                names.entry(file_name(path)).or_default()[at] += 1;
-            }
-        }
-        let repeated = names
-            .iter()
-            .filter(|(_, [lost, gained])| *gained > 0 && (*lost > 1 || *gained > 1));
-        out.repeated = repeated.map(|(name, _)| name.to_vec()).collect();
-        for (path, entry) in &moves.lost {
-            if out.exact.contains(&entry.identity()) {
-                let mut at = &path[..];
-                while let Some(parent) = directory_of(at) {
-                    if !out.exact_dirs.insert(parent.to_vec()) {
-                        break;
-                    }
-                    at = parent;
-                }
-            }
-        }
-        out.moves = moves;
+        out.by_size.sort_unstable();
         let out = Rc::new(out);
-        self.candidates.insert((base, side), out.clone());
+        self.gained.insert((base, side), out.clone());
         Ok(out)
     }
 
@@ -603,54 +480,52 @@ impl Planner {
         Ok(found)
     }
 
-    /// The share of the larger file the two have in common, as git scores it: one
-    /// score for each way git may take the two, without repeats.
-    fn likeness(&mut self, lost: Oid, gained: Oid) -> Result<Rc<Vec<u64>>, String> {
+    /// Whether git could take `gained` for `lost` renamed, in any of the ways it may
+    /// count the two.
+    fn is_like(&mut self, lost: Oid, gained: Oid) -> Result<bool, String> {
         if let Some(known) = self.likeness.get(&(lost, gained)) {
-            return Ok(known.clone());
+            return Ok(*known);
         }
         self.may_go_on()?;
         self.held += 1;
         let larger = self.size(lost)?.max(self.size(gained)?);
-        let mut scores = Vec::new();
-        if lost == gained || larger > MAX_FINGERPRINT_BYTES {
-            scores.push(MAX_SCORE);
+        let like = if lost == gained || larger > MAX_FINGERPRINT_BYTES {
+            true
         } else {
             let (lost, gained) = (self.fingerprint(lost)?, self.fingerprint(gained)?);
-            for x in lost.iter() {
-                scores.extend(gained.iter().map(|y| score_of(x, y, larger)));
-            }
-            scores.sort_unstable();
-            scores.dedup();
-        }
-        let scores = Rc::new(scores);
-        self.likeness.insert((lost, gained), scores.clone());
-        Ok(scores)
+            let mut ways = lost.iter().flat_map(|x| gained.iter().map(move |y| (x, y)));
+            ways.any(|(x, y)| is_near(score_of(x, y, larger)))
+        };
+        self.likeness.insert((lost, gained), like);
+        Ok(like)
     }
 
     /// Whether some file `side` gained could be the lost file at `path`.
     fn has_new_home(
         &mut self,
         (base, side): (Oid, Oid),
-        candidates: &Candidates,
         path: &[u8],
         lost: Entry,
     ) -> Result<bool, String> {
-        if candidates.exact.contains(&lost.identity()) {
+        let gained = self.gained(base, side)?;
+        if gained.identities.contains(&lost.identity()) {
             return Ok(true);
         }
         if !lost.is_file() {
             // Git renames symlinks and submodules on an exact match only.
             return Ok(false);
         }
+        if self.made.contains(&lost.oid) {
+            // It cannot be compared, so any new file will do.
+            return Ok(!gained.by_size.is_empty());
+        }
         let key = (base, side, path.to_vec());
         if let Some(known) = self.resembled.get(&key) {
             return Ok(*known);
         }
         let mut found = false;
-        for at in like_sized(candidates, self.size(lost.oid)?) {
-            let gained = candidates.moves.gained[at].1.oid;
-            if self.likeness(lost.oid, gained)?.iter().any(is_near) {
+        for new in like_sized(&gained.by_size, self.size(lost.oid)?) {
+            if self.is_like(lost.oid, new)? {
                 found = true;
                 break;
             }
@@ -659,103 +534,37 @@ impl Planner {
         Ok(found)
     }
 
-    /// The same merge over only the files a side added or removed, with the paths
-    /// it then decides.
-    fn rename_job(&mut self, walk: &Walk, base: Oid, a: Oid, b: Oid) -> Result<Renames, String> {
-        let mut possible = false;
+    /// Whether git could find a rename that has a say in this merge. It may be
+    /// wrong in saying yes, which costs a merge of the whole pair, and never in
+    /// saying no.
+    fn rename_possible(&mut self, walk: &Walk, base: Oid, a: Oid, b: Oid) -> Result<bool, String> {
         for (at, side) in [a, b].into_iter().enumerate() {
-            let mut sources = walk.gone_from_both.clone();
+            let mut lost = walk.gone_from_both.clone();
             for (path, gone_from_a) in &walk.changed_and_gone {
                 if *gone_from_a == (at == 0) {
                     let entry = self
                         .entry_at(base, path)?
                         .ok_or("a file that was changed is not in the merge base")?;
-                    sources.push((path.clone(), entry));
+                    lost.push((path.clone(), entry));
                 }
             }
-            if sources.is_empty() && walk.gone_dirs[at].is_empty() {
-                continue;
-            }
-            let candidates = self.candidates(base, side)?;
-            let (lost, gained) = (&candidates.moves.lost, &candidates.moves.gained);
-            if lost.len().saturating_mul(gained.len()) > MAX_RENAME_MATRIX {
-                return Ok(Renames::Git("more rename candidates than git compares"));
-            }
-            if candidates.copy_left {
-                return Ok(Renames::Git("a copy beside a rename"));
+            if !walk.gone_dirs[at].is_empty() {
+                let moves = self.moves(Some(base), Some(side), 0)?;
+                let inside = |path: &[u8]| {
+                    walk.gone_dirs[at].iter().any(|directory| {
+                        path.starts_with(directory) && path.get(directory.len()) == Some(&b'/')
+                    })
+                };
+                let below = moves.lost.iter().filter(|(path, _)| inside(path));
+                lost.extend(below.cloned());
             }
             for (path, entry) in lost {
-                let mut dirs = walk.gone_dirs[at].iter();
-                let inside =
-                    dirs.any(|dir| path.starts_with(dir) && path.get(dir.len()) == Some(&b'/'));
-                if inside && self.has_new_home((base, side), &candidates, path, *entry)? {
-                    return Ok(Renames::Git("a renamed directory the other side added to"));
-                }
-            }
-            sources.sort();
-            sources.dedup();
-            // By lost and by gained file: the scores met so far.
-            let mut scores: HashSet<(bool, usize, u64, bool)> = HashSet::new();
-            for (source, (path, entry)) in sources.iter().enumerate() {
-                if !self.has_new_home((base, side), &candidates, path, *entry)? {
-                    continue;
-                }
-                possible = true;
-                if candidates.tied.contains(&entry.identity()) {
-                    return Ok(Renames::Git("a tie between renames"));
-                }
-                let identity = entry.identity();
-                let has_twin = candidates.exact.contains(&identity)
-                    && !candidates.twinless.contains(&identity);
-                if !entry.is_file() || has_twin {
-                    continue;
-                }
-                // For a name that is not unique, git guesses where the file went
-                // from where the identical files of its lost directory went, and
-                // picks among several places by the order of a hash table. What
-                // is left out of the job changes that order.
-                if let Some(directory) = directory_of(path) {
-                    if candidates.repeated.contains(file_name(path))
-                        && candidates.exact_dirs.contains(directory)
-                        && subtree(self.entry_at(side, directory)?).is_none()
-                    {
-                        return Ok(Renames::Git("a repeated name from a lost directory"));
-                    }
-                }
-                for at in like_sized(&candidates, self.size(entry.oid)?) {
-                    let (new_path, new) = &gained[at];
-                    let named_alike = file_name(new_path) == file_name(path);
-                    for score in self
-                        .likeness(entry.oid, new.oid)?
-                        .iter()
-                        .filter(|s| is_near(s))
-                    {
-                        if !(scores.insert((true, source, *score, named_alike))
-                            && scores.insert((false, at, *score, named_alike)))
-                        {
-                            return Ok(Renames::Git("a tie between renames"));
-                        }
-                    }
+                if self.has_new_home((base, side), &path, entry)? {
+                    return Ok(true);
                 }
             }
         }
-        if !possible {
-            return Ok(Renames::None);
-        }
-        let mut paths: BTreeSet<Vec<u8>> = BTreeSet::new();
-        for side in [a, b] {
-            let moves = self.moves(Some(base), Some(side), 0)?;
-            let moved = moves.lost.iter().chain(&moves.gained);
-            paths.extend(moved.map(|(path, _)| path.clone()));
-        }
-        if paths.len() > MAX_JOB_FILES {
-            return Ok(Renames::Git("too many files were moved"));
-        }
-        let mut job = [None; 3];
-        for (slot, root) in job.iter_mut().zip([base, a, b]) {
-            *slot = self.pick(root, [base, a, b], &paths)?;
-        }
-        Ok(Renames::Possible(job, paths))
+        Ok(false)
     }
 
     fn entry_at(&mut self, root: Oid, path: &[u8]) -> Result<Option<Entry>, String> {
@@ -774,72 +583,6 @@ impl Planner {
             }
         }
         Ok(Some(at))
-    }
-
-    /// The tree of `root` cut down to `paths`.
-    fn pick(
-        &mut self,
-        root: Oid,
-        all_roots: [Oid; 3],
-        paths: &BTreeSet<Vec<u8>>,
-    ) -> Result<Option<Oid>, String> {
-        let mut files: Vec<PathEntry> = Vec::new();
-        let mut directories: BTreeSet<&[u8]> = BTreeSet::new();
-        for path in paths {
-            if let Some(entry) = leaf(self.entry_at(root, path)?) {
-                files.push((path.clone(), entry));
-            }
-            let mut parent = &path[..];
-            while let Some(slash) = parent.iter().rposition(|b| *b == b'/') {
-                parent = &parent[..slash];
-                if !directories.insert(parent) {
-                    break;
-                }
-            }
-        }
-        // A directory a side still has must not look removed because the files that
-        // keep it were left out. Nor may one all three have look unchanged on a
-        // side that changed it: git reads those last, and so meets their files in
-        // another order.
-        for directory in directories {
-            let mut found = [None; 3];
-            for (slot, root) in found.iter_mut().zip(all_roots) {
-                *slot = subtree(self.entry_at(root, directory)?);
-            }
-            let this = subtree(self.entry_at(root, directory)?);
-            let ([Some(base), a, b], Some(this)) = (found, this) else {
-                // A new directory holds only new files, and those are all here.
-                continue;
-            };
-            if a.or(b).is_none() {
-                continue;
-            }
-            let oid = if this != base && a.is_some() && b.is_some() {
-                self.hash(gix::objs::Kind::Blob, DIR_CHANGED)?
-            } else {
-                self.repo.object_hash().empty_blob()
-            };
-            files.push((join(directory, DIR_WITNESS), Entry { mode: FILE, oid }));
-        }
-        self.nest(&files, 0)
-    }
-
-    fn nest(&mut self, files: &[PathEntry], from: usize) -> Result<Option<Oid>, String> {
-        let mut entries: Vec<(Box<[u8]>, Entry)> = Vec::new();
-        let mut below: BTreeMap<&[u8], Vec<PathEntry>> = BTreeMap::new();
-        for file in files {
-            let rest = &file.0[from..];
-            match rest.iter().position(|b| *b == b'/') {
-                Some(slash) => below.entry(&rest[..slash]).or_default().push(file.clone()),
-                None => entries.push((rest.into(), file.1)),
-            }
-        }
-        for (name, files) in below {
-            if let Some(oid) = self.nest(&files, from + name.len() + 1)? {
-                entries.push((name.into(), Entry { mode: TREE, oid }));
-            }
-        }
-        self.make_tree(entries)
     }
 
     /// The merged tree, where every path is settled by which side changed it or
@@ -897,15 +640,6 @@ impl Planner {
         }
         self.make_tree(entries)
     }
-}
-
-/// Whether renames can change a merge.
-enum Renames {
-    None,
-    /// They can, in a way only the whole merge settles, and why.
-    Git(&'static str),
-    /// They can, and this merge settles the paths beside it.
-    Possible(Job, BTreeSet<Vec<u8>>),
 }
 
 impl Walk {
@@ -1104,16 +838,6 @@ fn zip<'t>(trees: [&'t Tree; 3]) -> Vec<(&'t [u8], [Option<Entry>; 3])> {
     }
 }
 
-/// The directory a path is in, unless that is the root.
-fn directory_of(path: &[u8]) -> Option<&[u8]> {
-    let slash = path.iter().rposition(|b| *b == b'/')?;
-    Some(&path[..slash])
-}
-
-fn file_name(path: &[u8]) -> &[u8] {
-    path.rsplit(|b| *b == b'/').next().unwrap_or(path)
-}
-
 fn join(directory: &[u8], path: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(directory.len() + 1 + path.len());
     out.extend_from_slice(directory);
@@ -1124,13 +848,12 @@ fn join(directory: &[u8], path: &[u8]) -> Vec<u8> {
 
 /// Indexes of the gained files git would compare with a lost file of `size`:
 /// it passes over a file less than half, or more than twice, as large.
-fn like_sized(candidates: &Candidates, size: u64) -> Vec<usize> {
-    let sizes = &candidates.gained_by_size;
+fn like_sized(sizes: &[(u64, Oid)], size: u64) -> Vec<Oid> {
     let from = sizes.partition_point(|(gained, _)| gained.saturating_mul(2) < size);
     sizes[from..]
         .iter()
         .take_while(|(gained, _)| *gained <= size.saturating_mul(2))
-        .map(|(_, at)| *at)
+        .map(|(_, oid)| *oid)
         .collect()
 }
 
@@ -1179,7 +902,7 @@ fn score_of(lost: &Weights, gained: &Weights, larger: u64) -> u64 {
 
 /// Whether two files are near enough to be one renamed. Git wants half, and what
 /// is well under that is no rename to it.
-fn is_near(score: &u64) -> bool {
+fn is_near(score: u64) -> bool {
     score * 5 >= MAX_SCORE * 2
 }
 

@@ -24,7 +24,7 @@ use crate::engine::process::read_cancel::{self, CallerScope};
 use crate::engine::process::{is_deferred_under_load, BoundedRun};
 use crate::lru_map::LruMap;
 use gix::objs::Write as _;
-use plan::{Content, Job, Oid, Plan, Planner};
+use plan::{Content, Oid, Plan, Planner};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError};
@@ -40,9 +40,8 @@ const MAX_WORKERS: usize = 6;
 /// Most commits read to find merge bases. A longer history is left to git.
 const MAX_COMMITS: usize = 400_000;
 
-/// Collisions, and rename jobs, put to one git process.
+/// Collisions put to one git process.
 const CONTENT_BATCH: usize = 256;
-const JOB_BATCH: usize = 8;
 
 /// Times a batch is put to the spawn gate before it is given up.
 const BATCH_TRIES: usize = 3;
@@ -111,17 +110,13 @@ struct Call<'r> {
     cache_scope: Vec<u8>,
 }
 
-/// Work handed to a git process.
-enum Batch {
-    Contents([Oid; 3], Vec<usize>),
-    Jobs(Vec<(usize, Job)>),
-}
+/// Collisions handed to a git process: their flat trees, and their numbers.
+type Batch = ([Oid; 3], Vec<usize>);
 
 /// What the processes have answered. A number that is missing was not.
 #[derive(Default)]
 struct Answers {
     merges: HashMap<usize, bool>,
-    jobs: HashMap<usize, Vec<Vec<u8>>>,
     /// A batch of collisions failed, as each does on a git older than 2.45,
     /// which merges commits only. Planning more pairs would waste their time.
     failed: bool,
@@ -147,10 +142,6 @@ impl<'r> Call<'r> {
         if setting(&cache_scope, "merge.default").is_some() {
             return Err("merge.default names a driver, which may read the path".into());
         }
-        let rename_limit_set = ["merge.renamelimit", "diff.renamelimit"]
-            .iter()
-            .any(|name| setting(&cache_scope, name).is_some());
-
         let mut heads: HashMap<String, usize> = HashMap::new();
         let mut head_ids = Vec::new();
         for name in pairs.iter().flat_map(|(a, b)| [*a, *b]) {
@@ -164,16 +155,10 @@ impl<'r> Call<'r> {
         let merge_bases = plan::merge_bases(&commits, &head_ids);
         let quarantine = ObjectQuarantine::new(repo).map_err(|e| e.to_string())?;
         let store = gix::odb::loose::Store::at(quarantine.path(), git.object_hash());
-        // Rename jobs and flat trees may name either of these.
-        store
-            .write_buf(gix::objs::Kind::Tree, b"")
-            .and_then(|_| store.write_buf(gix::objs::Kind::Blob, b""))
-            .and_then(|_| store.write_buf(gix::objs::Kind::Blob, plan::DIR_CHANGED))
-            .map_err(|e| e.to_string())?;
         Ok(Self {
             repo,
             deadline,
-            planner: Planner::new(git, deadline, rename_limit_set),
+            planner: Planner::new(git, deadline),
             quarantine: Arc::new(quarantine),
             store,
             heads,
@@ -191,7 +176,6 @@ impl<'r> Call<'r> {
         let answers: Mutex<Answers> = Mutex::default();
         let (repo, deadline) = (self.repo, self.deadline);
         let scratch = self.quarantine.clone();
-        let empty = Oid::empty_tree(self.head_ids[0].kind());
         let (send, receive) = mpsc::channel::<Batch>();
         let receive = Mutex::new(receive);
 
@@ -206,7 +190,7 @@ impl<'r> Call<'r> {
                                 .recv();
                             let Ok(batch) = next else { return };
                             if Instant::now() < deadline {
-                                merge_batch(repo, &scratch, batch, empty, deadline, &answers);
+                                merge_batch(repo, &scratch, batch, deadline, &answers);
                             }
                         })
                     })
@@ -234,7 +218,7 @@ impl<'r> Call<'r> {
         answers: &Mutex<Answers>,
     ) -> Vec<Option<Planned>> {
         let mut plans = Vec::with_capacity(pairs.len());
-        let (mut contents_sent, mut jobs_sent) = (0, 0);
+        let mut sent = 0;
         for (at, (a, b)) in pairs.iter().enumerate() {
             let failed = answers
                 .lock()
@@ -249,10 +233,9 @@ impl<'r> Call<'r> {
                 self.plan(self.heads[*a], self.heads[*b]).ok().flatten()
             });
             let last = at + 1 == pairs.len();
-            if last || self.planner.contents().len() - contents_sent >= ROUND {
-                let handed = self.hand_out(contents_sent, jobs_sent, send, answers);
-                (contents_sent, jobs_sent) =
-                    (self.planner.contents().len(), self.planner.jobs().len());
+            if last || self.planner.contents().len() - sent >= ROUND {
+                let handed = self.hand_out(sent, send, answers);
+                sent = self.planner.contents().len();
                 if handed.is_err() {
                     // What was not handed out has no answer, so its pairs have
                     // no verdict either.
@@ -288,15 +271,7 @@ impl<'r> Call<'r> {
         );
         Ok(match self.planner.plan(base, a, b)? {
             Plan::Git(_reason) => None,
-            Plan::Parts {
-                conflicts,
-                content,
-                job,
-            } => Some(Planned::Parts {
-                conflicts,
-                content,
-                job,
-            }),
+            Plan::Parts { conflicts, content } => Some(Planned::Parts { conflicts, content }),
         })
     }
 
@@ -361,13 +336,10 @@ impl<'r> Call<'r> {
             if numbered.is_empty() {
                 return Ok(merged);
             }
-            let job = write_flat_trees(store, &numbered)?;
-            let answers = quarantine
-                .merge_trees(repo, &[job], false, *deadline)
+            let trees = write_flat_trees(store, &numbered)?;
+            let answer = quarantine
+                .merge_trees(repo, trees, *deadline)
                 .map_err(|e| e.to_string())?;
-            let [answer] = &answers[..] else {
-                return Err("git answered another number of merges than it was asked".into());
-            };
             let conflicted: HashSet<&[u8]> = answer.paths.iter().map(Vec::as_slice).collect();
             let files = quarantine
                 .list_tree(repo, &answer.tree, *deadline)
@@ -383,38 +355,18 @@ impl<'r> Call<'r> {
         })
     }
 
-    /// Sends every collision and job numbered past what was already sent.
+    /// Sends every collision numbered from `from` on.
     fn hand_out(
         &mut self,
-        contents_from: usize,
-        jobs_from: usize,
+        from: usize,
         send: &mpsc::Sender<Batch>,
         answers: &Mutex<Answers>,
     ) -> Result<(), String> {
-        for (id, raw) in self.planner.take_trees() {
-            let written = self
-                .store
-                .write_buf(gix::objs::Kind::Tree, &raw)
-                .map_err(|e| e.to_string())?;
-            if written != id {
-                return Err("a tree was written under another name".into());
-            }
-        }
-        let gone = |_| "every merge worker stopped".to_string();
-        let jobs: Vec<(usize, Job)> = self.planner.jobs()[jobs_from..]
-            .iter()
-            .enumerate()
-            .map(|(at, job)| (jobs_from + at, *job))
-            .collect();
-        for batch in jobs.chunks(JOB_BATCH) {
-            send.send(Batch::Jobs(batch.to_vec())).map_err(gone)?;
-        }
-
-        let contents = &self.planner.contents()[contents_from..];
+        let contents = &self.planner.contents()[from..];
         let numbered = contents
             .iter()
             .enumerate()
-            .map(|(at, content)| (contents_from + at, content));
+            .map(|(at, content)| (from + at, content));
         read_attributes(
             self.repo,
             &self.quarantine,
@@ -429,7 +381,7 @@ impl<'r> Call<'r> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             for (at, content) in contents.iter().enumerate() {
-                let id = contents_from + at;
+                let id = from + at;
                 match attribute_of(&self.attributes, id, &content.path) {
                     MergeAttribute::Never => {
                         known.merges.insert(id, false);
@@ -452,7 +404,8 @@ impl<'r> Call<'r> {
         for batch in ask.chunks(CONTENT_BATCH) {
             let trees = write_flat_trees(&self.store, batch)?;
             let ids = batch.iter().map(|(id, _)| *id).collect();
-            send.send(Batch::Contents(trees, ids)).map_err(gone)?;
+            send.send((trees, ids))
+                .map_err(|_| "every merge worker stopped".to_string())?;
         }
         Ok(())
     }
@@ -480,19 +433,12 @@ impl<'r> Call<'r> {
             Planned::Contained(tree) => Some(MergeCandidate::Clean {
                 tree: tree.to_string(),
             }),
-            Planned::Parts {
-                conflicts,
-                content,
-                job,
-            } => {
+            Planned::Parts { conflicts, content } => {
                 let mut paths = conflicts;
                 for id in content {
                     if !*answers.merges.get(&id)? {
                         paths.push(self.planner.contents()[id].path.clone());
                     }
-                }
-                if let Some(job) = job {
-                    paths.extend(answers.jobs.get(&job)?.iter().cloned());
                 }
                 // In the order of git's index, as git lists them.
                 paths.sort_unstable();
@@ -519,7 +465,6 @@ enum Planned {
     Parts {
         conflicts: Vec<Vec<u8>>,
         content: Vec<usize>,
-        job: Option<usize>,
     },
 }
 
@@ -527,58 +472,28 @@ enum Planned {
 fn merge_batch(
     repo: &Path,
     scratch: &ObjectQuarantine,
-    batch: Batch,
-    empty: Oid,
+    (trees, ids): Batch,
     deadline: Instant,
     answers: &Mutex<Answers>,
 ) {
     #[cfg(test)]
     super::merge_conflicts::note_merge_tree_execution();
-    let merge = |merges: &[[Oid; 3]], renames| {
-        let mut tries = 0;
-        loop {
-            tries += 1;
-            match scratch.merge_trees(repo, merges, renames, deadline) {
-                // The gate asks for patience, and the work is already planned.
-                Err(e) if tries < BATCH_TRIES && is_deferred_under_load(&e.to_string()) => {}
-                answered => return answered,
-            }
+    let mut tries = 0;
+    let answered = loop {
+        tries += 1;
+        match scratch.merge_trees(repo, trees, deadline) {
+            // The gate asks for patience, and the work is already planned.
+            Err(e) if tries < BATCH_TRIES && is_deferred_under_load(&e.to_string()) => {}
+            answered => break answered,
         }
     };
-    match batch {
-        Batch::Contents(trees, ids) => {
-            let answered = merge(&[trees], false);
-            let mut answers = answers.lock().unwrap_or_else(PoisonError::into_inner);
-            match answered.as_deref() {
-                Ok([answer]) => match collisions_that_merge(&ids, answer) {
-                    Some(found) => answers.merges.extend(found),
-                    None => answers.failed = true,
-                },
-                _ => answers.failed = true,
-            }
-        }
-        Batch::Jobs(jobs) => {
-            let trees: Vec<[Oid; 3]> = jobs
-                .iter()
-                .map(|(_, job)| job.map(|tree| tree.unwrap_or(empty)))
-                .collect();
-            let Ok(answered) = merge(&trees, true) else {
-                return;
-            };
-            if answered.len() != jobs.len() {
-                return;
-            }
-            let mut answers = answers.lock().unwrap_or_else(PoisonError::into_inner);
-            for (((id, _), answer), [_, ours, theirs]) in jobs.into_iter().zip(answered).zip(trees)
-            {
-                // A conflict that names no path is one git has to explain.
-                if answer.clean == answer.paths.is_empty()
-                    && !names_a_side(&answer.paths, [ours, theirs])
-                {
-                    answers.jobs.insert(id, answer.paths);
-                }
-            }
-        }
+    let found = answered
+        .ok()
+        .and_then(|answer| collisions_that_merge(&ids, &answer));
+    let mut answers = answers.lock().unwrap_or_else(PoisonError::into_inner);
+    match found {
+        Some(found) => answers.merges.extend(found),
+        None => answers.failed = true,
     }
 }
 
@@ -592,18 +507,6 @@ fn collisions_that_merge(ids: &[usize], answer: &BatchAnswer) -> Option<Vec<(usi
         .collect();
     let named = found.iter().filter(|(_, merges)| !merges).count();
     (answer.clean == conflicted.is_empty() && named == conflicted.len()).then_some(found)
-}
-
-/// Whether a path carries the name of a side. Git moves a file out of a
-/// directory's way to `name~<side>`, and the sides of a job are trees, where the
-/// whole merge would name the commits.
-fn names_a_side(paths: &[Vec<u8>], sides: [Oid; 2]) -> bool {
-    let marks = sides.map(|side| format!("~{side}").into_bytes());
-    paths.iter().any(|path| {
-        marks
-            .iter()
-            .any(|mark| path.windows(mark.len()).any(|part| part == &mark[..]))
-    })
 }
 
 fn write_flat_trees(

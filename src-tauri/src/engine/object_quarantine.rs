@@ -284,38 +284,30 @@ impl ObjectQuarantine {
         )
     }
 
-    /// Merges each `[base, ours, theirs]` of trees in one git process, answering
-    /// all of them or failing. With `renames` off git looks for none, for trees
-    /// whose names carry no meaning.
+    /// Merges two trees over a third, whose names carry no meaning, so git is told to
+    /// look for no renames.
     pub(crate) fn merge_trees(
         &self,
         repo: &Path,
-        merges: &[[gix::ObjectId; 3]],
-        renames: bool,
+        [base, ours, theirs]: [gix::ObjectId; 3],
         deadline: Instant,
-    ) -> Result<Vec<BatchAnswer>, QuarantineError> {
-        let mut args = vec![
+    ) -> Result<BatchAnswer, QuarantineError> {
+        let args = [
             // Nothing written here outlives the call.
             "-c",
             "core.fsync=none",
             "-c",
             "core.looseCompression=0",
-        ];
-        if !renames {
-            args.extend(["-c", "merge.renames=false"]);
-        }
-        args.extend([
+            "-c",
+            "merge.renames=false",
             "merge-tree",
             "--stdin",
             "--write-tree",
             "--name-only",
             "--no-messages",
             "-z",
-        ]);
-        let stdin: String = merges
-            .iter()
-            .map(|[base, ours, theirs]| format!("{base} -- {ours} {theirs}\n"))
-            .collect();
+        ];
+        let stdin = format!("{base} -- {ours} {theirs}\n");
         let run = self.run_with_stdin(repo, &args, None, Some(stdin.as_bytes()), deadline)?;
         if !run.success {
             return Err(classify_failure(
@@ -323,12 +315,13 @@ impl ObjectQuarantine {
                 String::from_utf8_lossy(&run.stderr).trim(),
             ));
         }
-        let answers = parse_merge_tree_batch(&run.stdout)
-            .filter(|answers| answers.len() == merges.len())
-            .ok_or_else(|| {
-                QuarantineError::Git("git merge-tree --stdin gave a malformed answer".into())
-            })?;
-        Ok(answers)
+        let answers = parse_merge_tree_batch(&run.stdout).unwrap_or_default();
+        let Ok([answer]) = <[BatchAnswer; 1]>::try_from(answers) else {
+            return Err(QuarantineError::Git(
+                "git merge-tree --stdin gave a malformed answer".into(),
+            ));
+        };
+        Ok(answer)
     }
 
     /// The entries of one tree, name to object id. Names are taken as UTF-8;
@@ -847,8 +840,7 @@ fn read_stream_record(
     }
 }
 
-/// One merge of a [`ObjectQuarantine::merge_trees`] batch. `paths` is every
-/// conflicted path, as git's bytes.
+/// What git said of one merge. `paths` is every conflicted path, as git's bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BatchAnswer {
     pub(crate) clean: bool,

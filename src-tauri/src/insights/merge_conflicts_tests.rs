@@ -404,3 +404,63 @@ fn what_a_merge_driver_said_is_not_remembered() {
     std::fs::write(&program, "exit 0\n").unwrap();
     assert_eq!(merge_conflicts(path).clean, 1);
 }
+
+/// Git names other paths for this pair when its sides are turned round.
+#[test]
+fn a_pair_turned_round_is_another_question() {
+    let main = crate::test_support::git_repo();
+    let root = main.path().canonicalize().unwrap();
+    let text: String = (0..20).map(|line| format!("s line {line}\n")).collect();
+    let commit = |files: &[(&str, &str)]| -> String {
+        git_in(&root, &["rm", "-rqf", "--ignore-unmatch", "."]);
+        for (path, content) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        git_in(&root, &["add", "-A"]);
+        git_in(&root, &["commit", "-qm", "turned round"]);
+        let head = crate::test_support::git_stdout(&root, &["rev-parse", "HEAD"]);
+        head.trim().to_string()
+    };
+    let base = commit(&[("c/s/z", &text), ("keep", "k\n")]);
+    let a = commit(&[("c/s/s/z", &text), ("c/s/new", "new\n"), ("keep", "k\n")]);
+    git_in(&root, &["checkout", "-q", "--detach", &base]);
+    let b = commit(&[("c/z", &text), ("keep", "k\n")]);
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let git = |a: &str, b: &str| {
+        crate::engine::object_quarantine::merge_tree_candidate(&root, a, b, deadline)
+    };
+    let (one, other) = (git(&a, &b), git(&b, &a));
+    assert_ne!(one, other, "the order no longer matters to git");
+    for _ in 0..2 {
+        assert_eq!(verdicts(&root, &[(&a, &b)], deadline), [one.clone()]);
+        assert_eq!(verdicts(&root, &[(&b, &a)], deadline), [other.clone()]);
+    }
+}
+
+#[test]
+fn a_merge_beside_submodules_or_a_driver_is_not_kept() {
+    let main = crate::test_support::git_repo();
+    let root = main.path().canonicalize().unwrap();
+    let commit = |path: &str, content: &str| -> String {
+        std::fs::write(root.join(path), content).unwrap();
+        git_in(&root, &["add", "-A"]);
+        git_in(&root, &["commit", "-qm", path]);
+        let head = crate::test_support::git_stdout(&root, &["rev-parse", "HEAD"]);
+        head.trim().to_string()
+    };
+    let plain = commit("plain", "p\n");
+    let listed = commit(".gitmodules", "[submodule \"sub\"]\n\tpath = sub\n");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let settings = merge_settings(&root, deadline).expect("settings");
+    assert!(settings.keeps_whole_merge((&plain, &plain)));
+    assert!(!settings.keeps_whole_merge((&plain, &listed)));
+    assert!(!settings.keeps_whole_merge((&listed, &plain)));
+    assert!(!settings.keeps_whole_merge((&plain, "not a commit")));
+
+    git_in(&root, &["config", "merge.program.driver", "true"]);
+    let settings = merge_settings(&root, deadline).expect("settings");
+    assert!(!settings.keeps_whole_merge((&plain, &plain)));
+}

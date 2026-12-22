@@ -58,14 +58,6 @@ fn merge_verdict_cache() -> &'static Mutex<LruMap<(String, String), MergeCandida
     MERGE_VERDICT_CACHE.get_or_init(|| Mutex::new(LruMap::new(MERGE_VERDICT_CACHE_CAP)))
 }
 
-fn canonical_pair_key(oid_a: &str, oid_b: &str) -> (String, String) {
-    if oid_a <= oid_b {
-        (oid_a.to_string(), oid_b.to_string())
-    } else {
-        (oid_b.to_string(), oid_a.to_string())
-    }
-}
-
 fn cached_verdict(key: &(String, String)) -> Option<MergeCandidate> {
     let mut guard = merge_verdict_cache().lock().ok()?;
     guard.get(key).cloned()
@@ -409,10 +401,11 @@ pub fn merge_conflicts_from_lanes(
 fn verdicts(repo: &Path, pairs: &[(&str, &str)], overall: Instant) -> Vec<MergeCandidate> {
     // With nothing to vouch for what was remembered, nothing is recalled.
     let settings = merge_settings(repo, overall);
+    // Which side is which is part of the question: with some renames git names
+    // other paths when the two are turned round.
     let key = |(a, b): (&str, &str)| {
-        let (first, second) = canonical_pair_key(a, b);
         let digest = &settings.as_ref()?.digest;
-        Some((format!("{digest} {first}"), second))
+        Some((format!("{digest} {a}"), b.to_string()))
     };
     let mut found: Vec<Option<MergeCandidate>> = pairs
         .iter()
@@ -447,7 +440,6 @@ fn verdicts(repo: &Path, pairs: &[(&str, &str)], overall: Instant) -> Vec<MergeC
 
     let open = missing(&found);
     let merged = merge_whole_pairs(repo, pairs, &open, overall);
-    let keeps_whole = settings.as_ref().is_some_and(|it| it.keeps_whole_merges);
     let mut keep = vec![true; pairs.len()];
     for (at, mut verdict) in open.into_iter().zip(merged) {
         if let (MergeCandidate::Unknown { reason }, Some(deferral)) = (&mut verdict, &deferred) {
@@ -456,7 +448,9 @@ fn verdicts(repo: &Path, pairs: &[(&str, &str)], overall: Instant) -> Vec<MergeC
             }
         }
         found[at] = Some(verdict);
-        keep[at] = keeps_whole;
+        keep[at] = settings
+            .as_ref()
+            .is_some_and(|settings| settings.keeps_whole_merge(pairs[at]));
     }
     pairs
         .iter()
@@ -478,11 +472,31 @@ fn verdicts(repo: &Path, pairs: &[(&str, &str)], overall: Instant) -> Vec<MergeC
 struct MergeSettings {
     /// Of the settings, and of every attributes file a merge reads.
     digest: String,
-    /// Whether what git says of a pair it merged whole can be remembered. Not when
-    /// a merge driver is set, whose program may change, nor beside submodules,
-    /// whose merge hangs on which of their commits have been fetched. The pairs
+    /// Whether a merge driver is set. Its program may change, so nothing it had a
+    /// say in is remembered.
+    has_driver: bool,
+    repo: gix::Repository,
+}
+
+impl MergeSettings {
+    /// Whether what git says of a pair it merged whole can be remembered. Not when a
+    /// driver may have run, nor when a side has submodules, whose merge hangs on
+    /// which of their commits have been fetched. The pairs
     /// [`super::merge_matrix`] answers involve neither.
-    keeps_whole_merges: bool,
+    fn keeps_whole_merge(&self, (a, b): (&str, &str)) -> bool {
+        !self.has_driver && !self.may_have_submodules(a) && !self.may_have_submodules(b)
+    }
+
+    /// Whether a commit lists submodules, or cannot be read.
+    fn may_have_submodules(&self, commit: &str) -> bool {
+        let find = || {
+            let id = gix::ObjectId::from_hex(commit.as_bytes()).ok()?;
+            let tree = self.repo.find_commit(id).ok()?.tree().ok()?;
+            let found = tree.find_entry(".gitmodules").is_some();
+            Some(found)
+        };
+        find().unwrap_or(true)
+    }
 }
 
 /// [`MergeSettings`] of a checkout, or `None` when something could not be asked or
@@ -494,12 +508,11 @@ fn merge_settings(repo: &Path, overall: Instant) -> Option<MergeSettings> {
     use super::merge_matrix::{setting, settings};
     use std::path::PathBuf;
 
-    let opened = crate::engine::gix_pool::open_repo(repo, "gix merge settings").ok()??;
-    if opened.workdir().is_none() || crate::engine::gix_pool::has_replacements(&opened) {
+    let git = crate::engine::gix_pool::open_repo(repo, "gix merge settings").ok()??;
+    if git.workdir().is_none() || crate::engine::gix_pool::has_replacements(&git) {
         return None;
     }
-    let common = opened.common_dir().to_path_buf();
-    drop(opened);
+    let common = git.common_dir().to_path_buf();
     let ask = |args: &[&str]| {
         let left = overall.saturating_duration_since(Instant::now());
         let run = git_captured_with_stdin_timeout(repo, args, b"", left).ok()?;
@@ -536,14 +549,10 @@ fn merge_settings(repo: &Path, overall: Instant) -> Option<MergeSettings> {
     files.push(PathBuf::from(place("GIT_ATTR_GLOBAL=")?));
     files.extend(place("GIT_ATTR_SYSTEM=").map(PathBuf::from));
 
-    let listing = ask(&["ls-files", "-z", "-s"])?;
-    let mut has_submodule = repo.join(".gitmodules").exists() || common.join("modules").exists();
+    let listing = ask(&["ls-files", "-z"])?;
     let mut directories = std::collections::BTreeSet::from([""]);
-    // `<mode> <id> <stage> TAB <path>`
     let listing = std::str::from_utf8(&listing).ok()?;
-    for entry in listing.split_terminator('\0') {
-        let (about, path) = entry.split_once('\t')?;
-        has_submodule |= about.starts_with("160000");
+    for path in listing.split_terminator('\0') {
         let mut at = path;
         while let Some((parent, _)) = at.rsplit_once('/') {
             if !directories.insert(parent) {
@@ -574,7 +583,8 @@ fn merge_settings(repo: &Path, overall: Instant) -> Option<MergeSettings> {
     let digest = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes);
     Some(MergeSettings {
         digest: digest.ok()?.to_string(),
-        keeps_whole_merges: !has_driver && !has_submodule,
+        has_driver,
+        repo: git,
     })
 }
 
@@ -674,7 +684,10 @@ fn record_verdict(
         MergeCandidate::Conflict { .. } => out.conflict += 1,
         MergeCandidate::Unknown { reason } => {
             out.unknown += 1;
-            out.not_tried += u32::from(reason == NOT_TRIED);
+            // One the host was too busy for was not begun either.
+            let not_begun =
+                reason == NOT_TRIED || crate::engine::process::is_deferred_under_load(reason);
+            out.not_tried += u32::from(not_begun);
         }
     }
     out.items.push(PairVerdict {
@@ -2588,14 +2601,10 @@ mod stream_tests {
     }
 
     #[test]
-    fn merge_verdict_cache_never_stores_unknown_and_is_order_independent() {
-        let key_ab = canonical_pair_key("aaaa", "bbbb");
-        let key_ba = canonical_pair_key("bbbb", "aaaa");
-        assert_eq!(key_ab, key_ba);
-
-        let unknown_key = canonical_pair_key(
-            "1111111111111111111111111111111111111111",
-            "2222222222222222222222222222222222222222",
+    fn merge_verdict_cache_never_stores_unknown() {
+        let unknown_key = (
+            "1111111111111111111111111111111111111111".to_string(),
+            "2222222222222222222222222222222222222222".to_string(),
         );
         store_cached_verdict(
             unknown_key.clone(),
