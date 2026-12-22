@@ -184,7 +184,7 @@ impl Line {
     /// Whether the row before `end` is written to its last cell with something
     /// that a line goes on from: not a blank, nor the frame of a table.
     fn goes_on_after(&self, end: usize, view: &[u8]) -> bool {
-        if self.width == 0 || end == 0 || end % self.width != 0 || self.len < end {
+        if self.width == 0 || end == 0 || !end.is_multiple_of(self.width) || self.len < end {
             return false;
         }
         let last = if self.cells.is_empty() {
@@ -643,7 +643,7 @@ impl StreamRedactor {
         let line = &mut self.line;
         let from = line.at;
         line.at += cells_of(&self.view[text.clone()], from);
-        line.full = line.width > 0 && line.at > from && line.at % line.width == 0;
+        line.full = line.width > 0 && line.at > from && line.at.is_multiple_of(line.width);
         line.len = line.len.max(line.at);
         if line.only.is_none() && line.cells.is_empty() {
             line.only = Some((text, from));
