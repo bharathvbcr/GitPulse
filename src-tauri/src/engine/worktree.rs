@@ -841,38 +841,49 @@ pub(crate) struct ParsedWorktree {
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
     #[cfg(test)]
-    listing_log::record(repo);
+    read_log::record(read_log::Kind::Listing, repo);
     if let Some(entries) = read_worktree_entries_in_process(repo)? {
         return Ok(entries);
     }
     read_worktree_entries_cli(repo)
 }
 
-/// How often each repository's worktree list was read, whichever route
-/// [`read_worktree_entries`] took: the in-process one leaves nothing in the
-/// process spawn log.
+/// How often a directory was read, whichever route the reader took: the
+/// in-process one leaves nothing in the process spawn log.
 #[cfg(test)]
-mod listing_log {
+mod read_log {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, PoisonError};
 
-    static READS: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
-
-    fn key(repo: &Path) -> PathBuf {
-        crate::engine::process::canonicalize_plain(repo).unwrap_or_else(|_| repo.to_path_buf())
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub(super) enum Kind {
+        /// A repository's worktree list ([`super::read_worktree_entries`]).
+        Listing,
+        /// A worktree's line counts ([`super::measure_diff_stat`]).
+        DiffStat,
     }
 
-    pub(super) fn record(repo: &Path) {
+    type Reads = HashMap<(Kind, PathBuf), usize>;
+    static READS: Mutex<Option<Reads>> = Mutex::new(None);
+
+    fn key(dir: &Path) -> PathBuf {
+        crate::engine::process::canonicalize_plain(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    pub(super) fn record(kind: Kind, dir: &Path) {
         let mut reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
-        *reads.get_or_insert_default().entry(key(repo)).or_default() += 1;
+        *reads
+            .get_or_insert_default()
+            .entry((kind, key(dir)))
+            .or_default() += 1;
     }
 
-    pub(super) fn reads_of(repo: &Path) -> usize {
+    pub(super) fn reads_of(kind: Kind, dir: &Path) -> usize {
         let reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
         reads
             .as_ref()
-            .and_then(|reads| reads.get(&key(repo)))
+            .and_then(|reads| reads.get(&(kind, key(dir))))
             .copied()
             .unwrap_or(0)
     }
@@ -2409,6 +2420,8 @@ pub enum ScanDepth {
 
 /// Measures uncommitted line insertions/deletions in a worktree.
 pub fn measure_diff_stat(dir: &Path) -> Option<WorktreeDiffStat> {
+    #[cfg(test)]
+    read_log::record(read_log::Kind::DiffStat, dir);
     match crate::engine::gix_diff_stat::measure_diff_stat_inprocess(dir) {
         Ok(crate::engine::gix_diff_stat::GixShortstat::Measured(stat)) => return Some(stat),
         Ok(crate::engine::gix_diff_stat::GixShortstat::Unborn) => return None,
@@ -10027,7 +10040,7 @@ fn add_sparse_worktree_zero_copy_optional_branch(
 
         // `git sparse-checkout init` enables `extensions.worktreeConfig` itself
         // when it must keep the cone per worktree: GitPulse writes no repository
-        // config of its own (owner decision ft-7450105d), so there is no
+        // config of its own here (owner decision ft-7450105d), so there is no
         // `git config` here. (`--relative-paths` above makes git set
         // `extensions.relativeWorktrees` too: owner decision, 2026-12-21.) When `extensions.worktreeConfig` is already enabled
         // and `cone_dirs` is non-empty, `sparse-checkout set --cone -- <dirs>`
@@ -14733,7 +14746,8 @@ some-future-field whatever
             .iter()
             .all(|w| w.diff_stat.is_none() && w.main_divergence.is_none()));
         assert_eq!(status_reads_with(&cwds), 4);
-        assert_eq!(spawned_with(&cwds, "--shortstat"), 0);
+        let diffs = |dir: &PathBuf| read_log::reads_of(read_log::Kind::DiffStat, dir);
+        assert_eq!(cwds.iter().map(diffs).sum::<usize>(), 0);
         assert_eq!(spawned_with(&cwds, "rev-list"), 0);
         assert_eq!(spawned_with(&cwds, "for-each-ref"), 0);
     }
@@ -14889,7 +14903,7 @@ some-future-field whatever
 
     /// Reads of `root`'s worktree list so far, in-process or by `git`.
     fn listings_in(root: &Path) -> usize {
-        listing_log::reads_of(root)
+        read_log::reads_of(read_log::Kind::Listing, root)
     }
 
     /// The counter the sharing tests rely on moves by one for either route.
@@ -20018,6 +20032,13 @@ mod scan_once_tests {
             .count()
     }
 
+    /// Line-count measurements of `dirs` so far, in-process or by `git diff`.
+    fn diffs_measured(dirs: &[PathBuf]) -> usize {
+        dirs.iter()
+            .map(|dir| read_log::reads_of(read_log::Kind::DiffStat, dir))
+            .sum()
+    }
+
     fn everywhere(root: &Path, linked: &[PathBuf]) -> Vec<PathBuf> {
         let mut cwds = linked.to_vec();
         cwds.push(root.to_path_buf());
@@ -20114,8 +20135,8 @@ mod scan_once_tests {
         );
     }
 
-    /// Two full listings further apart than the racy window: the second runs no
-    /// `diff --shortstat`, the stamp proving nothing moved. The clock is the
+    /// Two full listings further apart than the racy window: the second measures
+    /// no diff, the stamp proving nothing moved. The clock is the
     /// one `ref_cache` injects, so no test sleeps three seconds.
     #[test]
     fn an_unchanged_worktree_is_not_diffed_again_once_it_is_older_than_the_racy_window() {
@@ -20127,7 +20148,7 @@ mod scan_once_tests {
         let root = plain(main.path());
         change_every_worktree(&linked);
         let first = list_worktrees(root.to_str().unwrap()).expect("first");
-        assert_eq!(spawned(&linked, "--shortstat"), linked.len());
+        assert_eq!(diffs_measured(&linked), linked.len());
         clock.advance(crate::engine::ref_cache::racy_window() + Duration::from_secs(1));
         let second = list_worktrees(root.to_str().unwrap()).expect("second");
         // Only unix can prove a stamp (`diff_stamp`); elsewhere every listing
@@ -20138,7 +20159,7 @@ mod scan_once_tests {
             linked.len() * 2
         };
         assert_eq!(
-            spawned(&linked, "--shortstat"),
+            diffs_measured(&linked),
             expected,
             "the second listing diffed again"
         );
@@ -20214,9 +20235,9 @@ mod scan_once_tests {
         let mut trace = Vec::new();
         for (label, step) in steps {
             step();
-            let before = spawned(std::slice::from_ref(&dir), "--shortstat");
+            let before = diffs_measured(std::slice::from_ref(&dir));
             let listed = list_worktrees(root.to_str().unwrap()).expect("list");
-            let measured_by_listing = spawned(std::slice::from_ref(&dir), "--shortstat") - before;
+            let measured_by_listing = diffs_measured(std::slice::from_ref(&dir)) - before;
             let wt = listed
                 .iter()
                 .find(|w| Path::new(&w.path) == dir)
@@ -20236,6 +20257,10 @@ mod scan_once_tests {
             assert!(
                 skipped >= 1,
                 "the stamp never skipped: the test proves nothing ({trace:?})"
+            );
+            assert!(
+                trace.iter().any(|(_, measured)| *measured > 0),
+                "no listing measured: the counter proves nothing ({trace:?})"
             );
         } else {
             // No stamp can be proven off unix, so no step may be skipped; the
@@ -21232,6 +21257,24 @@ mod scan_once_adversarial_tests {
         // Confirm stale absolute path exists before admission.
         let before = std::fs::read_to_string(wt_b.join(".git")).unwrap();
         assert!(before.contains("vol-a"), "expected stale path: {before}");
+
+        // The fixture's approval was for this session and for vol-a. It does not
+        // follow the repository, and nothing is repaired on its strength.
+        let unapproved =
+            admit_worktree_pair_git_safe(repo_b.to_str().unwrap(), wt_b.to_str().unwrap())
+                .expect_err("an approval for the old path admitted the new one");
+        assert_eq!(
+            unapproved.kind(),
+            crate::ipc_error::IpcErrorKind::RepositoryTrustRequired,
+            "{}",
+            unapproved.message()
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_b.join(".git")).unwrap(),
+            before,
+            "a refused repository was repaired"
+        );
+        crate::test_support::trust_repo(&repo_b);
 
         let pair = admit_worktree_pair_git_safe(repo_b.to_str().unwrap(), wt_b.to_str().unwrap())
             .expect("relocated legacy worktree must repair and pass admission");
