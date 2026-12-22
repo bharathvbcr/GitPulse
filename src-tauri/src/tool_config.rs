@@ -10012,6 +10012,12 @@ mod model_setting_tests {
 
     #[test]
     fn nested_config_structs_round_trip_unknown_keys_and_keep_strict_validation() {
+        // A repository is kept by its absolute path, and a Windows one names its drive.
+        let repo = if cfg!(windows) {
+            "C:/tmp/repo-a"
+        } else {
+            "/tmp/repo-a"
+        };
         // 1. Direct round-trip of AgentDefaults + ModelChoice + CustomLauncherProfile with unknown keys.
         let ad: AgentDefaults = serde_json::from_value(serde_json::json!({
             "permission": { "claude": "plan" },
@@ -10094,14 +10100,14 @@ mod model_setting_tests {
                 "future_gate_policy": "strict"
             },
             "verify_status": {
-                "repositories": ["/tmp/repo-a"],
+                "repositories": [repo],
                 "future_verify_badge": true
             },
             "manvi_steward": {
                 "enabled": false,
                 "interval_secs": 300,
                 "repositories": {
-                    "/tmp/repo-a": {
+                    repo: {
                         "enabled": true,
                         "future_repo_steward": "quiet"
                     }
@@ -10155,10 +10161,7 @@ mod model_setting_tests {
         );
         assert_eq!(round_tripped["review_gate"]["default_on"], true);
         assert_eq!(round_tripped["review_gate"]["future_gate_policy"], "strict");
-        assert_eq!(
-            round_tripped["verify_status"]["repositories"][0],
-            "/tmp/repo-a"
-        );
+        assert_eq!(round_tripped["verify_status"]["repositories"][0], repo);
         assert_eq!(round_tripped["verify_status"]["future_verify_badge"], true);
         assert_eq!(round_tripped["manvi_steward"]["enabled"], false);
         assert_eq!(
@@ -10166,7 +10169,7 @@ mod model_setting_tests {
             "beta"
         );
         assert_eq!(
-            round_tripped["manvi_steward"]["repositories"]["/tmp/repo-a"]["future_repo_steward"],
+            round_tripped["manvi_steward"]["repositories"][repo]["future_repo_steward"],
             "quiet"
         );
         assert_eq!(
