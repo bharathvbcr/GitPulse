@@ -56,9 +56,11 @@ research-task-routing = []
 # objects exist only in the object quarantine, reached through
 # `GIT_ALTERNATE_OBJECT_DIRECTORIES`. CI steps run with that variable removed
 # (`engine/process/env.rs`), so a step that runs git in the scratch checkout
-# (`git status`, `git log`, `rev-parse HEAD^{tree}`) exits 128 there, and a
-# crash that loses the quarantine leaves a scratch worktree HEAD that
-# `git gc` reports as a bad object. The default build packs before verifying.
+# (`git status`, `git log`, `rev-parse HEAD^{tree}`) exits 128 there. A crash
+# that loses the quarantine would also leave a scratch worktree HEAD naming an
+# object that is gone, which `git gc` reports as a bad object (seen for the
+# same pattern elsewhere, not reproduced on this path). The default build
+# packs before verifying.
 research-speculative-train = []
 # Convenience umbrella feature enabling all five opt-in research prototypes
 # for multi-study soak trials (still requires each study's `WAYLODE_RESEARCH_*=1`

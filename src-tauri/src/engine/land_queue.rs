@@ -14782,7 +14782,8 @@ qa = "require_full_suite"
     }
 
     /// Default build (no `research-speculative-train`): with every speculative
-    /// knob on and the runtime switch forced on, a second batch must never be
+    /// knob on and the test override that stands in for the runtime switch set
+    /// (inert without the feature, as the switch is), a second batch must never be
     /// verified on top of an in-flight front candidate, and no outcome may
     /// record a speculative hit or train invalidation.
     #[cfg(not(feature = "research-speculative-train"))]
