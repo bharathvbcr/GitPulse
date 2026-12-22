@@ -3849,6 +3849,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         options: &FetchOptions,
     ) -> Result<String, CommandError> {
         options.validate()?;
+        // `git fetch --all` does not pass depth options on to each remote's
+        // fetch, so it would report success and leave the history shallow.
+        if remote.is_none() && (options.deepen.is_some() || options.unshallow) {
+            return Err("Choose one remote to deepen or unshallow".into());
+        }
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -13803,6 +13808,21 @@ mod tests {
             },
         )
         .is_err());
+
+        // Depth options need a named remote: `--all` would drop them.
+        for options in [
+            FetchOptions {
+                deepen: Some(1),
+                ..FetchOptions::default()
+            },
+            FetchOptions {
+                unshallow: true,
+                ..FetchOptions::default()
+            },
+        ] {
+            let error = GitWriter::fetch_with(&cloned, None, &options).unwrap_err();
+            assert!(error.message().contains("Choose one remote"));
+        }
 
         // Deepen by 1 commit: 1 -> 2 commits.
         GitWriter::fetch_with(

@@ -204,6 +204,28 @@ describe("RepoPanel fetch options bar", () => {
     expect(source).toContain("repoStore.fetch(fetchRemote || undefined, undefined, options)");
   });
 
+  it("offers deepen and unshallow only for a named remote", () => {
+    // `git fetch --all` does not pass depth options on to each remote's fetch.
+    expect(source).toContain('const fetchDepthAvailable = $derived(fetchRemote !== "")');
+    expect(source).toContain("fetchUnshallow || !fetchDepthAvailable ? null : parseFetchDeepen(fetchDeepen)");
+    expect(source).toContain("unshallow: fetchUnshallow && fetchDepthAvailable");
+    expect(source).toContain("disabled={busy !== null || !fetchDepthAvailable || fetchUnshallow}");
+    expect(source).toContain("disabled={busy !== null || !fetchDepthAvailable}");
+  });
+
+  it("confirms before a fetch that prunes local tags", () => {
+    const body = source.slice(
+      source.indexOf("async function fetchWithOptions()"),
+      source.indexOf("function setAutoFetch("),
+    );
+    const arm = body.indexOf('armed = { kind: "fetch", key: pruneTagsFetchKey }');
+    expect(arm).toBeGreaterThan(-1);
+    expect(body).toContain("if (fetchPruneTags && armed?.key !== pruneTagsFetchKey)");
+    expect(arm).toBeLessThan(body.indexOf("repoStore.fetch("));
+    expect(source).toContain("Confirm prune tags");
+    expect(source).toContain("including tags you never pushed");
+  });
+
   it("validates deepen counts against 1..=MAX_FETCH_DEEPEN", () => {
     expect(parseFetchDeepen("")).toBeNull();
     expect(parseFetchDeepen("  ")).toBeNull();

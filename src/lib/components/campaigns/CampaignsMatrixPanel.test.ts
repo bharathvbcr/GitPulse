@@ -497,6 +497,17 @@ describe("CampaignsMatrixPanel", () => {
     expect(ciFailed.canOverrideCi).toBe(true);
     expect(ciFailed.reason).toContain("CI failed");
 
+    // The backend marks a candidate "failed" when Verify CI fails, so the override must cover it.
+    const failedCi = getCandidatePromotionState({ status: "failed", ci_passed: false });
+    expect(failedCi.canPromote).toBe(false);
+    expect(failedCi.canOverrideCi).toBe(true);
+    expect(failedCi.reason).toContain("CI failed");
+
+    // A run that failed without a CI verdict stays blocked.
+    const failedRun = getCandidatePromotionState({ status: "failed", ci_passed: null });
+    expect(failedRun.canPromote).toBe(false);
+    expect(failedRun.canOverrideCi).toBe(false);
+
     const ready = getCandidatePromotionState({ status: "completed", ci_passed: true });
     expect(ready.canPromote).toBe(true);
     expect(ready.canOverrideCi).toBe(false);
@@ -519,6 +530,12 @@ describe("CampaignsMatrixPanel", () => {
     expect(source).toContain('data-testid="promote-dialog-base-oid"');
     expect(source).toContain('data-testid="promote-dialog-retire-warning"');
     expect(source).toContain('data-testid="promote-dialog-dirty-warning"');
+    // promote_winner snapshots uncommitted files onto the branch before merging.
+    expect(source).not.toContain("Only committed changes on the branch will be merged");
+    expect(source).toContain("committed to the branch and merged too");
+    // base_oid is where the race started, not the commit being merged into.
+    expect(source).toContain("Race started at");
+    expect(source).not.toContain(">Merging into<");
 
     // CI-override mode requires ticking a confirmation checkbox and passes requireCiPass = false.
     expect(source).toContain('data-testid="promote-dialog-ci-override-warning"');

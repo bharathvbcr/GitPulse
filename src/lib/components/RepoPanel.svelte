@@ -142,7 +142,11 @@
   let fetchPruneTags = $state(false);
   let fetchDeepen = $state("");
   let fetchUnshallow = $state(false);
-  const parsedFetchDeepen = $derived(fetchUnshallow ? null : parseFetchDeepen(fetchDeepen));
+  // `git fetch --all` drops depth options instead of passing them to each remote.
+  const fetchDepthAvailable = $derived(fetchRemote !== "");
+  const parsedFetchDeepen = $derived(
+    fetchUnshallow || !fetchDepthAvailable ? null : parseFetchDeepen(fetchDeepen),
+  );
   const fetchDeepenInvalid = $derived(parsedFetchDeepen === "invalid");
   let autoFetchOn = $state(false);
   let autoFetchMinutes = $state(DEFAULT_AUTO_FETCH_MINUTES);
@@ -162,8 +166,11 @@
   type Armed =
     | { kind: "stash"; key: string; action: StashAction; entryKey: string }
     | { kind: "remote"; key: string; change: RemoteChange }
-    | { kind: "submodule"; key: string; change: SubmoduleChange };
+    | { kind: "submodule"; key: string; change: SubmoduleChange }
+    | { kind: "fetch"; key: string };
   let armed = $state<Armed | null>(null);
+  const pruneTagsFetchKey = $derived(`fetch-prune-tags-${fetchRemote}`);
+  const pruneTagsArmed = $derived(fetchPruneTags && armed?.key === pruneTagsFetchKey);
 
   let addName = $state("");
   let addUrl = $state("");
@@ -286,12 +293,17 @@
 
   async function fetchWithOptions() {
     if (parsedFetchDeepen === "invalid") return;
+    // --prune-tags deletes local tags, so it arms first like the other lossy actions.
+    if (fetchPruneTags && armed?.key !== pruneTagsFetchKey) {
+      armed = { kind: "fetch", key: pruneTagsFetchKey };
+      return;
+    }
     const options: FetchOptions = {
       prune: fetchPruneTags ? true : fetchPrune,
       tags: fetchTags,
       prune_tags: fetchPruneTags,
       deepen: fetchUnshallow ? null : parsedFetchDeepen,
-      unshallow: fetchUnshallow,
+      unshallow: fetchUnshallow && fetchDepthAvailable,
     };
     await run("fetch", () => repoStore.fetch(fetchRemote || undefined, undefined, options));
   }
@@ -641,11 +653,12 @@
             disabled={busy !== null}
             onchange={(next) => {
               fetchPruneTags = next;
+              armed = null;
               if (next) fetchPrune = true;
             }}
           />
         </span>
-        <label class="inline-flex items-center gap-1" title="Deepen a shallow repository by N commits (--deepen).">
+        <label class="inline-flex items-center gap-1" title={fetchDepthAvailable ? "Deepen a shallow repository by N commits (--deepen)." : "Choose one remote to deepen its history."}>
           Deepen
           <input
             type="text"
@@ -655,14 +668,14 @@
             aria-label="Deepen commit count"
             aria-invalid={fetchDeepenInvalid ? "true" : undefined}
             bind:value={fetchDeepen}
-            disabled={busy !== null || fetchUnshallow}
+            disabled={busy !== null || !fetchDepthAvailable || fetchUnshallow}
           />
         </label>
-        <span title="Convert a shallow repository into a full clone (--unshallow).">
+        <span title={fetchDepthAvailable ? "Convert a shallow repository into a full clone (--unshallow)." : "Choose one remote to fetch its full history."}>
           <Checkbox
             label="Unshallow"
-            checked={fetchUnshallow}
-            disabled={busy !== null}
+            checked={fetchUnshallow && fetchDepthAvailable}
+            disabled={busy !== null || !fetchDepthAvailable}
             onchange={(next) => {
               fetchUnshallow = next;
               if (next) fetchDeepen = "";
@@ -677,11 +690,21 @@
           type="button"
           class="gp-btn"
           data-size="sm"
+          data-variant={pruneTagsArmed ? "danger" : undefined}
           disabled={busy !== null || remotes.length === 0 || fetchDeepenInvalid}
           onclick={() => void fetchWithOptions()}
         >
-          {#if busy === "fetch"}<Loader2 size={11} class="animate-spin" />{:else}<Download size={11} />{/if} Fetch
+          {#if busy === "fetch"}<Loader2 size={11} class="animate-spin" />{:else}<Download size={11} />{/if}
+          {pruneTagsArmed ? "Confirm prune tags" : "Fetch"}
         </button>
+        {#if pruneTagsArmed}
+          <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
+            Cancel
+          </button>
+          <p role="alert" class="w-full text-warn">
+            Deletes every local tag that {fetchRemote ? `"${fetchRemote}"` : "a remote"} doesn't have, including tags you never pushed.
+          </p>
+        {/if}
       </div>
 
       <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textMuted">

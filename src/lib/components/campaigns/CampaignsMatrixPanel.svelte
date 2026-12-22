@@ -1245,7 +1245,7 @@
             </code>
           </div>
           <div class="flex items-center justify-between gap-3 pt-1">
-            <span class="text-micro text-textMuted">Merging into</span>
+            <span class="text-micro text-textMuted">Race started at</span>
             <code class="text-micro font-mono text-textPrimary bg-surface px-1.5 py-0.5 rounded border border-edge" data-testid="promote-dialog-base-oid">
               {pendingPromotion.baseOid.slice(0, 8)}
             </code>
@@ -1268,7 +1268,7 @@
           <p class="gp-notice text-meta" data-tone="warn" data-testid="promote-dialog-dirty-warning">
             <AlertTriangle size={14} class="shrink-0 mt-0.5" />
             <span>
-              This candidate has {pendingPromotion.dirtyFiles} uncommitted {pendingPromotion.dirtyFiles === 1 ? "file" : "files"} in its worktree. Only committed changes on the branch will be merged.
+              This candidate has {pendingPromotion.dirtyFiles} uncommitted {pendingPromotion.dirtyFiles === 1 ? "file" : "files"} in its worktree. Uncommitted and untracked files that aren't ignored will be committed to the branch and merged too.
             </span>
           </p>
         {/if}

@@ -87,9 +87,9 @@ export interface CandidatePromotionState {
   /** True only when the candidate completed and passed CI verification. */
   canPromote: boolean;
   /**
-   * True when the candidate completed without passing CI, allowing an explicit
+   * True when the candidate finished without passing CI, allowing an explicit
    * user-confirmed override (`requireCiPass: false`). Never true for in-flight,
-   * failed, promoted, or retired candidates.
+   * promoted, or retired candidates, or for a run that failed with no CI verdict.
    */
   canOverrideCi: boolean;
   /** Short tooltip explaining why standard promotion is disabled, or null when ready. */
@@ -142,6 +142,14 @@ export function getCandidatePromotionState(candidate: {
         reason: "CI verification is currently in progress",
       };
     case "failed":
+      // A failed Verify CI also sets this status; a run that failed has no CI verdict.
+      if (candidate.ci_passed === false) {
+        return {
+          canPromote: false,
+          canOverrideCi: true,
+          reason: "CI failed — fix and re-verify, or use Override CI",
+        };
+      }
       return {
         canPromote: false,
         canOverrideCi: false,
