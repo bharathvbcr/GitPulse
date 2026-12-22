@@ -664,7 +664,9 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         }
     }
 
-    let reconciled = agent_bus::list_reconciled_peers(&a.repo_path).unwrap_or_default();
+    let listing = agent_bus::list_reconciled_peers(&a.repo_path);
+    let unlisted = listing.as_ref().err().map(|e| e.message().to_owned());
+    let reconciled = listing.unwrap_or_default();
     let proven_sid = proven_caller_session(&caller, &reconciled);
     let inferred_from_id = peer_id.as_deref().and_then(|id| {
         id.split_once(':')
@@ -820,6 +822,18 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         artifact_dir: None,
     };
 
+    if let Some(why) = unlisted {
+        return Err(format!(
+            "cannot register: the peers already here could not be read, so whether this would replace one is unknown: {why}"
+        ));
+    }
+    refuse_peer_takeover(
+        &caller,
+        &reconciled,
+        &rich.base,
+        a.claimed_files.is_some() || a.claimed_symbols.is_some(),
+    )?;
+
     let has_bindings = provider_session_id.is_some()
         || terminal_session_id.is_some()
         || a.run_id.is_some()
@@ -877,6 +891,75 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         "peer": peer,
         "claim_conflicts": claim_conflicts,
     }))
+}
+
+/// Refuses a registration that would rename or rebind the record of a peer that is running and
+/// is not the caller, or claim files as it. Without it, registering a live peer's id with one's
+/// own pid makes the caller pass as that peer everywhere else.
+///
+/// A record nobody is running in may be replaced, the caller's own may be changed, and sending
+/// the bindings a record already holds changes nobody's identity: that is how an agent whose
+/// process cannot be matched refreshes itself. `unknown` counts as running: only a record
+/// known to be idle or gone is free to take. The records are the ones the upsert would match.
+fn refuse_peer_takeover(
+    caller: &CallerIdentity,
+    reconciled: &[agent_bus::ReconciledPeer],
+    update: &PeerUpsert,
+    claims: bool,
+) -> Result<(), String> {
+    let given = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let sid = given(&update.provider_session_id).map(|s| s.to_ascii_lowercase());
+    let tid = given(&update.terminal_session_id);
+    let provider = agent_bus::canonical_provider(&update.provider);
+    let peer_id = given(&update.peer_id)
+        .or_else(|| sid.as_ref().map(|s| format!("{provider}:{s}")))
+        .or_else(|| tid.as_ref().map(|t| format!("{provider}:{t}")))
+        .or_else(|| update.pid.map(|pid| format!("{provider}:pid-{pid}")));
+    let proven_sid = proven_caller_session(caller, reconciled);
+    let keeps = |new: &Option<String>, held: &Option<String>| {
+        new.is_none() || new.as_deref() == held.as_deref()
+    };
+    for peer in reconciled {
+        let held = &peer.record;
+        let matched = Some(held.peer_id.as_str()) == peer_id.as_deref()
+            || (sid.is_some() && held.provider_session_id == sid)
+            || (tid.is_some()
+                && sid.is_none()
+                && held.terminal_session_id == tid
+                && agent_bus::providers_match(&held.provider, &provider));
+        let bound = held.provider_session_id.is_some() || held.pid.is_some();
+        if !matched || !bound || !matches!(peer.liveness.as_str(), "live" | "unknown") {
+            continue;
+        }
+        // The app's own process, as in `refuse_spoofed_sender`: only for a caller not
+        // proven to be some other session.
+        if (proven_sid.is_none() && held.pid == Some(std::process::id()))
+            || caller_is_peer_process(caller, peer)
+            || (proven_sid.is_some() && held.provider_session_id == proven_sid)
+        {
+            continue;
+        }
+        let renames = (update.peer_id.is_some() || sid.is_some())
+            && Some(held.peer_id.as_str()) != peer_id.as_deref();
+        let unchanged = !renames
+            && keeps(&sid, &held.provider_session_id)
+            && keeps(&tid, &held.terminal_session_id)
+            && keeps(&given(&update.run_id), &held.run_id)
+            && (update.pid.is_none() || update.pid == held.pid);
+        if claims || !unchanged {
+            return Err(format!(
+                "peer_takeover_refused: '{}' is a running peer and the caller does not prove to be it; register under another peer_id or role",
+                held.peer_id
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Why the default peer listing leaves a peer out.
@@ -1196,6 +1279,7 @@ pub(crate) fn handle_agent_deregister(a: super::AgentDeregisterArgs) -> Result<V
         )
         .map_err(|e| e.into_command_error().into_message())?
     } else {
+        require_caller_is(&a.repo_path, &a.peer_id)?;
         agent_bus::deregister_peer(&a.repo_path, &a.peer_id).map_err(CommandError::into_message)?
     };
     let removed = !removed_peer_ids.is_empty();
@@ -1631,45 +1715,105 @@ fn refuse_spoofed_sender(
     reconciled: &[agent_bus::ReconciledPeer],
     from_clean: &str,
 ) -> Result<(), String> {
-    let Some(claimed_sender) = reconciled
+    let from_uuid = from_clean
+        .rsplit_once(':')
+        .map(|(_, tail)| tail)
+        .unwrap_or(from_clean);
+    let from_uuid = crate::workbench::terminal_command::is_canonical_uuid(from_uuid)
+        .then(|| from_uuid.to_ascii_lowercase());
+    let proven_sid = proven_caller_session(caller, reconciled);
+
+    // One peer's own name, against a role that several may hold.
+    let named = |p: &agent_bus::ReconciledPeer| {
+        p.record.peer_id == from_clean
+            || p.record
+                .provider_session_id
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(from_clean))
+            || (from_uuid.is_some()
+                && p.record
+                    .provider_session_id
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    == from_uuid)
+            || p.record.terminal_session_id.as_deref() == Some(from_clean)
+            || p.record.run_id.as_deref() == Some(from_clean)
+    };
+    let in_role = |p: &agent_bus::ReconciledPeer| p.record.role.as_deref() == Some(from_clean);
+    // A caller proven to hold the role acts in it; the others who hold it do not make that
+    // false. A name stays one peer's, whoever holds it as a role.
+    let caller_in_role = reconciled.iter().any(|p| {
+        in_role(p)
+            && ((p.liveness == "live" && caller_is_peer_process(caller, p))
+                || (proven_sid.is_some() && p.record.provider_session_id == proven_sid))
+    });
+
+    for claimed_sender in reconciled
         .iter()
-        .find(|p| p.record.peer_id == from_clean || p.record.role.as_deref() == Some(from_clean))
-    else {
-        return Ok(());
-    };
-    let Some(ref bound_sid) = claimed_sender.record.provider_session_id else {
-        return Ok(());
-    };
-    let live = claimed_sender.liveness == "live";
-    if live && caller_is_peer_process(caller, claimed_sender) {
-        return Ok(());
-    }
-    if let Some(proven_sid) = proven_caller_session(caller, reconciled) {
-        return if proven_sid.eq_ignore_ascii_case(bound_sid) {
-            Ok(())
-        } else {
-            Err(format!(
-                "sender_spoof_refused: caller session '{proven_sid}' cannot send as peer '{}' bound to session '{bound_sid}'",
-                claimed_sender.record.peer_id
-            ))
+        .filter(|p| named(p) || (in_role(p) && !caller_in_role))
+    {
+        let Some(ref bound_sid) = claimed_sender.record.provider_session_id else {
+            continue;
         };
-    }
-    if live && claimed_sender.record.pid != Some(std::process::id()) {
-        return Err(format!(
-            "sender_spoof_refused: the caller presents no process identity matching peer '{}', a live session bound to '{bound_sid}' (an environment session or terminal id is not identity evidence)",
-            claimed_sender.record.peer_id
-        ));
+        // "unknown" is not live here: a healthy peer reads as unknown when the session scan
+        // fails, and refusing it would lock an agent out of its own lane and inbox.
+        let live = claimed_sender.liveness == "live";
+        if live && caller_is_peer_process(caller, claimed_sender) {
+            continue;
+        }
+        if let Some(ref sid) = proven_sid {
+            if sid.eq_ignore_ascii_case(bound_sid) {
+                continue;
+            }
+            return Err(format!(
+                "sender_spoof_refused: caller session '{sid}' cannot send as peer '{}' bound to session '{bound_sid}'",
+                claimed_sender.record.peer_id
+            ));
+        }
+        if live && claimed_sender.record.pid != Some(std::process::id()) {
+            return Err(format!(
+                "sender_spoof_refused: the caller presents no process identity matching peer '{}', a live session bound to '{bound_sid}' (an environment session or terminal id is not identity evidence)",
+                claimed_sender.record.peer_id
+            ));
+        }
     }
     Ok(())
 }
 
-/// [`refuse_spoofed_sender`] for the callers that do not go through `waylode_agent_send`
-/// (handoff offers, updates and results).
+/// [`refuse_spoofed_sender`] for MCP coordination write handlers that do not go through
+/// `waylode_agent_send` (handoff tools, claim transfers, lane/inbox writes, kickoffs, and
+/// deregistration).
 pub(super) fn require_caller_is(repo_path: &str, from_peer: &str) -> Result<(), String> {
     let caller = resolve_caller_identity();
     let reconciled =
         agent_bus::list_reconciled_peers(repo_path).map_err(CommandError::into_message)?;
     refuse_spoofed_sender(&caller, &reconciled, from_peer.trim())
+}
+
+/// Refuses `force_busy` on a terminal that another live agent session is running in:
+/// `target`, or any terminal of the repository when `None`. Without force the desktop
+/// already leaves a busy session alone unless the caller spawned it.
+pub(super) fn refuse_forced_close(repo_path: &str, target: Option<&str>) -> Result<(), String> {
+    let caller = resolve_caller_identity();
+    let reconciled =
+        agent_bus::list_reconciled_peers(repo_path).map_err(CommandError::into_message)?;
+    let held = reconciled.iter().find(|p| {
+        p.record.provider_session_id.is_some()
+            && matches!(p.liveness.as_str(), "live" | "unknown")
+            && p.record
+                .terminal_session_id
+                .as_deref()
+                .is_some_and(|t| target.is_none_or(|wanted| wanted == t))
+            && !caller_is_peer_process(&caller, p)
+    });
+    match held {
+        Some(p) => Err(format!(
+            "force_close_refused: agent '{}' is running in terminal session {}; ask it to finish, or close it without force_busy once it is idle",
+            p.record.peer_id,
+            p.record.terminal_session_id.as_deref().unwrap_or_default()
+        )),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String> {
@@ -3424,6 +3568,7 @@ pub(crate) fn handle_claim_transfer(a: super::ClaimTransferArgs) -> Result<Value
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+    require_caller_is(&a.repo_path, &a.from_peer)?;
 
     let res = agent_bus::execute_claim_transfer(ClaimTransferRequest {
         repo_path: a.repo_path.clone(),
@@ -3779,5 +3924,721 @@ mod unit_tests {
         let receipts = agent_bus::get_delivery_receipts(&repo_str, Some("bcast-1"), None).unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].recipient_peer, "agy:beta");
+    }
+
+    fn register_test_peer(
+        repo_str: &str,
+        peer_id: &str,
+        session_id: Option<&str>,
+        pid: u32,
+        proc_start_ns: Option<u64>,
+    ) {
+        agent_bus::upsert_peer_with_meta(
+            repo_str,
+            crate::engine::agent_bus::PeerRichUpsert {
+                base: PeerUpsert {
+                    peer_id: Some(peer_id.into()),
+                    provider: "claude".into(),
+                    surface: "terminal".into(),
+                    provider_session_id: session_id.map(str::to_string),
+                    terminal_session_id: None,
+                    run_id: None,
+                    worktree_path: repo_str.into(),
+                    branch: Some("main".into()),
+                    role: None,
+                    turn_state: Some("running".into()),
+                    auto_wake: Some(false),
+                    pid: Some(pid),
+                    proc_identity: None,
+                    proc_start_ns,
+                    transcript_path: None,
+                },
+                ..Default::default()
+            },
+        )
+        .expect("register test peer");
+    }
+
+    #[test]
+    fn spoofed_caller_is_refused_by_all_nine_mcp_write_handlers_without_mutating_state() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+
+        let victim = StandInProcess::spawn();
+        let victim_pid = victim.pid();
+        let victim_start_ns = crate::workbench::process_birth::started_unix_nanos(victim_pid);
+        register_test_peer(
+            &repo_str,
+            "claude:victim",
+            Some("11111111-1111-4111-8111-111111111111"),
+            victim_pid,
+            victim_start_ns,
+        );
+        agent_bus::register_or_update_lane_with_conflicts(
+            &repo_str,
+            "claude:victim",
+            "main",
+            None,
+            &[],
+            &["src/owned.rs".to_string(), "src/keep.rs".to_string()],
+            &[],
+        )
+        .expect("seed victim lane claim");
+
+        // Baseline: waylode_agent_send refuses spoofed caller.
+        let baseline_err = handle_agent_send(super::super::AgentSendArgs {
+            repo_path: repo_str.clone(),
+            from_peer: "claude:victim".into(),
+            to_peer: Some("all".into()),
+            to_peers: None,
+            body: "baseline".into(),
+            kind: None,
+            thread_key: None,
+            msg_id: None,
+            in_reply_to: None,
+            hop: None,
+            max_hops: None,
+            handoff_id: None,
+        })
+        .expect_err("baseline agent_send must refuse spoofed caller");
+        assert!(
+            baseline_err.contains("sender_spoof_refused"),
+            "{baseline_err}"
+        );
+
+        // 1. handle_claim_transfer
+        let err = handle_claim_transfer(super::super::ClaimTransferArgs {
+            repo_path: repo_str.clone(),
+            from_peer: "claude:victim".into(),
+            to_peer: "claude:other".into(),
+            files: Some(vec!["src/owned.rs".into()]),
+            symbols: None,
+            worktree_path: None,
+        })
+        .expect_err("handle_claim_transfer must refuse spoofed caller");
+        assert!(err.contains("sender_spoof_refused"), "{err}");
+
+        // 2. handle_agent_deregister
+        let err = handle_agent_deregister(super::super::AgentDeregisterArgs {
+            repo_path: repo_str.clone(),
+            peer_id: "claude:victim".into(),
+            release_lane: Some(true),
+        })
+        .expect_err("handle_agent_deregister must refuse spoofed caller");
+        assert!(err.contains("sender_spoof_refused"), "{err}");
+
+        // 3-9. Sibling mcp/mod.rs write arms
+        let mod_calls: [(&str, Value); 7] = [
+            (
+                "waylode_worktree_claim",
+                json!({
+                    "repo_path": repo_str,
+                    "agent_id": "claude:victim",
+                    "branch": "main",
+                    "claimed_files": ["src/hijacked.rs"],
+                }),
+            ),
+            (
+                "waylode_worktree_release",
+                json!({
+                    "repo_path": repo_str,
+                    "agent_id": "claude:victim",
+                }),
+            ),
+            (
+                "waylode_worktree_send_message",
+                json!({
+                    "repo_path": repo_str,
+                    "from_agent": "claude:victim",
+                    "body": "inert lane note",
+                }),
+            ),
+            (
+                "waylode_inbox_post",
+                json!({
+                    "repo_path": repo_str,
+                    "from_agent": "claude:victim",
+                    "thread_key": "inert-thread",
+                    "kind": "ask",
+                    "body": "inert test",
+                }),
+            ),
+            (
+                "waylode_inbox_withdraw",
+                json!({
+                    "repo_path": repo_str,
+                    "from_agent": "claude:victim",
+                    "thread_key": "inert-thread",
+                    "reason": "inert withdraw",
+                }),
+            ),
+            (
+                "waylode_inbox_answer",
+                json!({
+                    "repo_path": repo_str,
+                    "from_agent": "claude:victim",
+                    "thread_key": "inert-thread",
+                    "body": "inert answer",
+                }),
+            ),
+            (
+                "waylode_kickoff_agent",
+                json!({
+                    "repo_path": repo_str,
+                    "from_agent": "claude:victim",
+                    "to_agent": "claude:other",
+                    "task_id": "task-spoof-1",
+                    "isolate_worktree": false,
+                }),
+            ),
+        ];
+
+        for (tool, args) in mod_calls {
+            let err = super::super::handle_tool_call(tool, &args)
+                .expect_err(&format!("{tool} must refuse spoofed caller"));
+            assert!(
+                err.contains("sender_spoof_refused"),
+                "{tool} returned unexpected error: {err}"
+            );
+        }
+
+        // Verify no state was mutated: peer still registered, original claims intact, no messages posted.
+        let peers = agent_bus::list_reconciled_peers(&repo_str).unwrap();
+        assert!(
+            peers.iter().any(|p| p.record.peer_id == "claude:victim"),
+            "victim peer must remain registered"
+        );
+        let lanes = agent_bus::list_lanes(&repo_str).unwrap();
+        let victim_lane = lanes
+            .iter()
+            .find(|l| l.agent_id == "claude:victim")
+            .expect("victim lane must remain intact");
+        assert_eq!(
+            victim_lane.claimed_files,
+            vec!["src/keep.rs".to_string(), "src/owned.rs".to_string()]
+        );
+        let msgs = agent_bus::read_thread_messages(&repo_str, None, None, 0).unwrap();
+        assert!(
+            msgs.messages.is_empty(),
+            "no messages should be written on spoofed calls"
+        );
+    }
+
+    #[test]
+    fn owning_caller_succeeds_across_all_nine_mcp_write_handlers() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+
+        let owner = StandInProcess::spawn();
+        let owner_pid = owner.pid();
+        let owner_start_ns = crate::workbench::process_birth::started_unix_nanos(owner_pid);
+        register_test_peer(
+            &repo_str,
+            "claude:owner",
+            Some("22222222-2222-4222-8222-222222222222"),
+            owner_pid,
+            owner_start_ns,
+        );
+
+        let _ancestor = TestAncestor::bind(owner_pid);
+
+        // 1. waylode_worktree_claim
+        let res = super::super::handle_tool_call(
+            "waylode_worktree_claim",
+            &json!({
+                "repo_path": repo_str,
+                "agent_id": "claude:owner",
+                "branch": "main",
+                "claimed_files": ["src/owned.rs", "src/keep.rs"],
+            }),
+        )
+        .expect("owning caller may claim lane");
+        assert_eq!(res["ok"], true);
+
+        // 2. handle_claim_transfer
+        let res = handle_claim_transfer(super::super::ClaimTransferArgs {
+            repo_path: repo_str.clone(),
+            from_peer: "claude:owner".into(),
+            to_peer: "claude:other".into(),
+            files: Some(vec!["src/owned.rs".into()]),
+            symbols: None,
+            worktree_path: None,
+        })
+        .expect("owning caller may transfer claims");
+        assert_eq!(res["ok"], true);
+
+        // 3. waylode_worktree_send_message
+        let res = super::super::handle_tool_call(
+            "waylode_worktree_send_message",
+            &json!({
+                "repo_path": repo_str,
+                "from_agent": "claude:owner",
+                "body": "owner lane note",
+            }),
+        )
+        .expect("owning caller may send lane message");
+        assert_eq!(res["ok"], true);
+
+        // 4. waylode_inbox_post (ask 1 for answer, ask 2 for withdraw)
+        let res = super::super::handle_tool_call(
+            "waylode_inbox_post",
+            &json!({
+                "repo_path": repo_str,
+                "from_agent": "claude:owner",
+                "thread_key": "owner-thread-answer",
+                "kind": "ask",
+                "body": "owner question",
+            }),
+        )
+        .expect("owning caller may post ask");
+        assert_eq!(res["ok"], true);
+
+        let res = super::super::handle_tool_call(
+            "waylode_inbox_post",
+            &json!({
+                "repo_path": repo_str,
+                "from_agent": "claude:owner",
+                "thread_key": "owner-thread-withdraw",
+                "kind": "ask",
+                "body": "owner question to withdraw",
+            }),
+        )
+        .expect("owning caller may post second ask");
+        assert_eq!(res["ok"], true);
+
+        // 5. waylode_inbox_answer
+        let res = super::super::handle_tool_call(
+            "waylode_inbox_answer",
+            &json!({
+                "repo_path": repo_str,
+                "from_agent": "claude:owner",
+                "thread_key": "owner-thread-answer",
+                "body": "owner answer",
+            }),
+        )
+        .expect("owning caller may answer ask");
+        assert_eq!(res["ok"], true);
+
+        // 6. waylode_inbox_withdraw
+        let res = super::super::handle_tool_call(
+            "waylode_inbox_withdraw",
+            &json!({
+                "repo_path": repo_str,
+                "from_agent": "claude:owner",
+                "thread_key": "owner-thread-withdraw",
+                "reason": "no longer needed",
+            }),
+        )
+        .expect("owning caller may withdraw ask");
+        assert_eq!(res["ok"], true);
+
+        // 7. waylode_kickoff_agent
+        let kickoff = |files: Option<Value>| {
+            let mut args = json!({
+                "repo_path": repo_str,
+                "from_agent": "claude:owner",
+                "to_agent": "claude:other",
+                "task_id": "task-owner-1",
+                "isolate_worktree": false,
+            });
+            if let Some(files) = files {
+                args["claimed_files"] = files;
+            }
+            super::super::handle_tool_call("waylode_kickoff_agent", &args)
+                .expect("owning caller may kick off agent")
+        };
+        // With no scope, in the checkout where step 2 left the target claiming a file, the
+        // launch preflight (`evaluate_launch_preflight`, layer 1) holds the launch: the
+        // transfer recorded that claim under the target's run, which its own exclusion of
+        // the target does not name.
+        let held = kickoff(None);
+        assert_eq!(held["ok"], false, "{held}");
+        assert_eq!(held["refused"], true, "{held}");
+        assert_eq!(held["code"], "preflight_conflict", "{held}");
+        let hits = &held["preflight"]["claim_hits"];
+        assert_eq!(hits.as_array().map(Vec::len), Some(1), "{held}");
+        assert_eq!(hits[0]["holder"], "run:claude:other", "{held}");
+        assert_eq!(
+            hits[0]["overlapping_files"],
+            json!(["src/owned.rs"]),
+            "{held}"
+        );
+        assert_eq!(held["task_updated"], false, "{held}");
+        // With files nobody holds, it goes through.
+        let res = kickoff(Some(json!(["src/kickoff.rs"])));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["claim"]["agent_id"], "claude:other", "{res}");
+
+        // 8. waylode_worktree_release
+        let res = super::super::handle_tool_call(
+            "waylode_worktree_release",
+            &json!({
+                "repo_path": repo_str,
+                "agent_id": "claude:owner",
+            }),
+        )
+        .expect("owning caller may release lane");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["released"], true);
+
+        // 9. handle_agent_deregister
+        let res = handle_agent_deregister(super::super::AgentDeregisterArgs {
+            repo_path: repo_str.clone(),
+            peer_id: "claude:owner".into(),
+            release_lane: Some(true),
+        })
+        .expect("owning caller may deregister itself");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["removed"], true);
+    }
+
+    #[test]
+    fn in_process_and_unbound_peers_remain_callable_by_mcp_write_handlers() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+
+        // Desktop app in-process peer (pid == std::process::id(), session-bound, no TestAncestor).
+        let self_pid = std::process::id();
+        let self_start_ns = crate::workbench::process_birth::started_unix_nanos(self_pid);
+        register_test_peer(
+            &repo_str,
+            "claude:desktop",
+            Some("33333333-3333-4333-8333-333333333333"),
+            self_pid,
+            self_start_ns,
+        );
+        let res = super::super::handle_tool_call(
+            "waylode_worktree_claim",
+            &json!({
+                "repo_path": repo_str,
+                "agent_id": "claude:desktop",
+                "branch": "main",
+                "claimed_files": ["src/app.rs"],
+            }),
+        )
+        .expect("in-process peer may claim lane");
+        assert_eq!(res["ok"], true);
+        let res = handle_agent_deregister(super::super::AgentDeregisterArgs {
+            repo_path: repo_str.clone(),
+            peer_id: "claude:desktop".into(),
+            release_lane: Some(true),
+        })
+        .expect("in-process peer may deregister");
+        assert_eq!(res["removed"], true);
+
+        // Unbound peer (provider_session_id == None, live foreign pid).
+        let other = StandInProcess::spawn();
+        let other_pid = other.pid();
+        let other_start_ns = crate::workbench::process_birth::started_unix_nanos(other_pid);
+        register_test_peer(&repo_str, "claude:unbound", None, other_pid, other_start_ns);
+        let res = super::super::handle_tool_call(
+            "waylode_worktree_send_message",
+            &json!({
+                "repo_path": repo_str,
+                "from_agent": "claude:unbound",
+                "body": "unbound note",
+            }),
+        )
+        .expect("unbound peer remains callable");
+        assert_eq!(res["ok"], true);
+        let res = handle_agent_deregister(super::super::AgentDeregisterArgs {
+            repo_path: repo_str,
+            peer_id: "claude:unbound".into(),
+            release_lane: Some(true),
+        })
+        .expect("unbound peer may deregister");
+        assert_eq!(res["removed"], true);
+    }
+
+    #[test]
+    fn a_role_two_live_peers_hold_is_open_to_both_and_to_nobody_else() {
+        const SECOND_SID: &str = "99999999-9999-4999-8999-999999999902";
+        let holder = |id: &str, sid: &str, pid: u32| {
+            let mut peer = live_peer(id, Some(sid), Some(pid), "live");
+            peer.record.role = Some("reviewer".into());
+            peer
+        };
+        let as_process = |pid: u32| CallerIdentity {
+            anc_pid: Some(pid),
+            ..anonymous_caller()
+        };
+        let mut peers = vec![
+            holder("claude:one", READER_SID, 101),
+            holder("claude:two", SECOND_SID, 102),
+            live_peer(
+                "claude:three",
+                Some("99999999-9999-4999-8999-999999999903"),
+                Some(103),
+                "live",
+            ),
+        ];
+        for pid in [101, 102] {
+            refuse_spoofed_sender(&as_process(pid), &peers, "reviewer")
+                .expect("a proven holder of the role acts in it");
+        }
+        for caller in [as_process(103), as_process(104), anonymous_caller()] {
+            let err = refuse_spoofed_sender(&caller, &peers, "reviewer")
+                .expect_err("only a holder of the role acts in it");
+            assert!(err.contains("sender_spoof_refused"), "{err}");
+        }
+        // Sharing a role does not open the other holder's own names.
+        for name in ["claude:two", SECOND_SID] {
+            assert!(
+                refuse_spoofed_sender(&as_process(101), &peers, name).is_err(),
+                "{name}"
+            );
+        }
+        // A peer called what the role is called keeps its name.
+        peers.push(live_peer(
+            "reviewer",
+            Some("99999999-9999-4999-8999-999999999904"),
+            Some(105),
+            "live",
+        ));
+        assert!(refuse_spoofed_sender(&as_process(101), &peers, "reviewer").is_err());
+    }
+
+    #[test]
+    fn a_running_peer_is_not_taken_over_by_registering_its_name() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let stamp = crate::workbench::process_birth::started_unix_nanos;
+        let victim_sid = "55555555-5555-4555-8555-555555555501";
+        let register = |extra: Value| {
+            let mut args = json!({ "repo_path": repo_str, "provider": "claude" });
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            super::super::handle_tool_call("waylode_agent_register", &args)
+        };
+        let record = |peer_id: &str| {
+            agent_bus::list_stored_peers(&repo_str)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.peer_id == peer_id)
+        };
+
+        let victim = StandInProcess::spawn();
+        let intruder = StandInProcess::spawn();
+        register_test_peer(
+            &repo_str,
+            "claude:victim",
+            Some(victim_sid),
+            victim.pid(),
+            stamp(victim.pid()),
+        );
+        let before = record("claude:victim").unwrap();
+
+        // Whether the intruder's own process is found or not, and whichever key names the
+        // victim, the record stays the victim's.
+        let anonymous = [
+            json!({ "peer_id": "claude:victim", "pid": intruder.pid() }),
+            json!({ "peer_id": "claude:mine", "provider_session_id": victim_sid, "pid": intruder.pid() }),
+            json!({ "peer_id": "claude:victim", "terminal_session_id": "term-1-1" }),
+            json!({ "peer_id": "claude:victim", "run_id": "run-1" }),
+            json!({ "peer_id": "claude:victim", "provider_session_id": victim_sid, "claimed_files": ["src/a.rs"] }),
+        ];
+        for bound in [false, true] {
+            let _ancestor = bound.then(|| TestAncestor::bind(intruder.pid()));
+            for attempt in &anonymous {
+                let err = register(attempt.clone()).expect_err("a live peer must keep its record");
+                assert!(err.contains("peer_takeover_refused"), "{attempt}: {err}");
+                assert_eq!(record("claude:victim").as_ref(), Some(&before), "{attempt}");
+            }
+            let err = require_caller_is(&repo_str, "claude:victim")
+                .expect_err("the intruder is still not the victim");
+            assert!(err.contains("sender_spoof_refused"), "{err}");
+        }
+
+        // A peer the app itself runs is no exception for a caller known to be another.
+        let hosted_sid = "55555555-5555-4555-8555-555555555504";
+        let known_sid = "55555555-5555-4555-8555-555555555505";
+        let app = std::process::id();
+        register_test_peer(
+            &repo_str,
+            "claude:hosted",
+            Some(hosted_sid),
+            app,
+            stamp(app),
+        );
+        let known = StandInProcess::spawn();
+        register_test_peer(
+            &repo_str,
+            "claude:known",
+            Some(known_sid),
+            known.pid(),
+            stamp(known.pid()),
+        );
+        {
+            let _ancestor = TestAncestor::bind(known.pid());
+            let err = register(json!({ "peer_id": "claude:hosted", "pid": known.pid() }))
+                .expect_err("another proven session must not take the app's peer");
+            assert!(err.contains("peer_takeover_refused"), "{err}");
+        }
+
+        // The same bindings again change nobody's identity.
+        register(json!({ "peer_id": "claude:victim", "provider_session_id": victim_sid }))
+            .expect("a refresh with the bindings already held");
+        // A first registration, then the same proven caller again, with a new terminal.
+        let first = json!({ "peer_id": "claude:new", "pid": intruder.pid(),
+            "provider_session_id": "55555555-5555-4555-8555-555555555502" });
+        register(first.clone()).expect("a first registration");
+        {
+            let _ancestor = TestAncestor::bind(intruder.pid());
+            let mut again = first;
+            again["terminal_session_id"] = json!("term-2-2");
+            register(again).expect("the same proven caller may change its own record");
+        }
+        assert_eq!(
+            record("claude:new").unwrap().terminal_session_id.as_deref(),
+            Some("term-2-2")
+        );
+        // A peer whose process ended gives its name up.
+        drop(victim);
+        register(json!({ "peer_id": "claude:victim", "pid": intruder.pid(),
+            "provider_session_id": "55555555-5555-4555-8555-555555555503" }))
+        .expect("a dead peer may be replaced");
+        assert_eq!(record("claude:victim").unwrap().pid, Some(intruder.pid()));
+    }
+
+    #[test]
+    fn selector_aliases_ambiguous_roles_and_teardown_are_refused() {
+        let caller = anonymous_caller();
+
+        // 1. Ambiguous role: an unbound peer preceding a live session-bound peer with the same
+        // role must not shadow the live bound peer.
+        let mut unbound_first = live_peer("claude:unbound-role", None, Some(OTHER_PID), "live");
+        unbound_first.record.role = Some("reviewer".into());
+        let mut bound_second = live_peer(
+            "claude:bound-role",
+            Some(READER_SID),
+            Some(OTHER_PID),
+            "live",
+        );
+        bound_second.record.role = Some("reviewer".into());
+        let err = refuse_spoofed_sender(&caller, &[unbound_first, bound_second], "reviewer")
+            .expect_err("ambiguous role must not bypass live bound peer check");
+        assert!(err.contains("sender_spoof_refused"), "{err}");
+
+        // 2. Unknown liveness is not proof that someone else holds the name.
+        let unknown_peer = live_peer(
+            "claude:unknown",
+            Some(READER_SID),
+            Some(OTHER_PID),
+            "unknown",
+        );
+        refuse_spoofed_sender(&caller, &[unknown_peer], "claude:unknown")
+            .expect("a failed scan must not lock a peer out of its own record");
+
+        // 3. Selector aliases (provider_session_id, prefixed UUID, terminal_session_id, run_id)
+        // must all be refused by refuse_spoofed_sender, handle_agent_deregister,
+        // handle_claim_transfer, and waylode_session_teardown.
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+
+        let victim_proc = StandInProcess::spawn();
+        let victim_pid = victim_proc.pid();
+        let victim_start_ns = crate::workbench::process_birth::started_unix_nanos(victim_pid);
+        let victim_sid = "44444444-4444-4444-8444-abcdefabcdef";
+        let victim_id = "claude:victim-alias";
+        agent_bus::upsert_peer_with_meta(
+            &repo_str,
+            crate::engine::agent_bus::PeerRichUpsert {
+                base: PeerUpsert {
+                    peer_id: Some(victim_id.into()),
+                    provider: "claude".into(),
+                    surface: "terminal".into(),
+                    provider_session_id: Some(victim_sid.into()),
+                    terminal_session_id: Some("term-victim-alias".into()),
+                    run_id: Some("run-victim-alias".into()),
+                    worktree_path: repo_str.clone(),
+                    branch: Some("main".into()),
+                    role: Some("implementer".into()),
+                    turn_state: Some("running".into()),
+                    auto_wake: Some(false),
+                    pid: Some(victim_pid),
+                    proc_identity: None,
+                    proc_start_ns: victim_start_ns,
+                    transcript_path: None,
+                },
+                ..Default::default()
+            },
+        )
+        .expect("register victim peer");
+
+        for alias in [
+            victim_sid,
+            "44444444-4444-4444-8444-ABCDEFABCDEF",
+            "codex:44444444-4444-4444-8444-abcdefabcdef",
+            "term-victim-alias",
+            "run-victim-alias",
+        ] {
+            let err = handle_agent_deregister(super::super::AgentDeregisterArgs {
+                repo_path: repo_str.clone(),
+                peer_id: alias.into(),
+                release_lane: Some(true),
+            })
+            .expect_err("deregister by victim alias must be refused");
+            assert!(err.contains("sender_spoof_refused"), "alias={alias}: {err}");
+
+            let err = handle_claim_transfer(super::super::ClaimTransferArgs {
+                repo_path: repo_str.clone(),
+                from_peer: alias.into(),
+                to_peer: "codex:attacker".into(),
+                files: Some(vec!["src/lib.rs".into()]),
+                symbols: None,
+                worktree_path: None,
+            })
+            .expect_err("claim transfer by victim alias must be refused");
+            assert!(err.contains("sender_spoof_refused"), "alias={alias}: {err}");
+        }
+
+        // Forcing its busy terminal closed is refused by id and in a sweep; another
+        // terminal is not its business.
+        assert!(refuse_forced_close(&repo_str, Some("term-other")).is_ok());
+        for (tool, args) in [
+            (
+                "waylode_session_teardown",
+                json!({"repo_path": repo_str, "terminal_session_id": "term-victim-alias", "force_busy": true}),
+            ),
+            (
+                "waylode_session_teardown",
+                json!({"repo_path": repo_str, "mode": "idle_repo_sessions", "force_busy": true}),
+            ),
+        ] {
+            let err = super::super::handle_tool_call(tool, &args)
+                .expect_err("another live agent's terminal must not be forced closed");
+            assert!(err.contains("force_close_refused"), "{args}: {err}");
+        }
+
+        // 4. waylode_session_teardown with peer_id refuses spoofed caller and allows owning caller.
+        let err = super::super::handle_tool_call(
+            "waylode_session_teardown",
+            &json!({
+                "repo_path": repo_str,
+                "peer_id": victim_id,
+                "release_lane": true,
+            }),
+        )
+        .expect_err("spoofed session teardown must be refused");
+        assert!(err.contains("sender_spoof_refused"), "{err}");
+
+        let _ancestor = TestAncestor::bind(victim_pid);
+        let ok = super::super::handle_tool_call(
+            "waylode_session_teardown",
+            &json!({
+                "repo_path": repo_str,
+                "peer_id": victim_id,
+                "release_lane": true,
+            }),
+        )
+        .expect("owning caller may tear down its own peer");
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["deregistered_peer"], victim_id);
     }
 }

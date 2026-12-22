@@ -345,7 +345,9 @@ pub(crate) fn build_session_digest(
     }
 
     let raw = sections.join("\n\n");
-    let redacted = dc_redact::redact_secrets(&raw);
+    // The ledger's redactor, because this text is sent to a model: it also
+    // removes a key's lines and secrets named by their field.
+    let redacted = crate::ledger::redact::text(&raw);
     if redacted.len() <= MAX_DIGEST_BYTES {
         return Ok(SessionDigest {
             text: redacted,
@@ -663,6 +665,27 @@ mod tests {
         let transcript = format!("User: Please rotate {token}");
         let digest = build_session_digest(None, None, &[], &[], Some(&transcript)).unwrap();
         assert!(!digest.text.contains(&token));
+
+        // A pasted key loses its body, not only its header, and a secret with no
+        // recognizable shape is caught by its field name.
+        let transcript = concat!(
+            "User: deploy with\n",
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIE_DUMMY_KEY_LINE_1\n",
+            "-----END RSA PRIVATE KEY-----\n",
+            "{\"client_secret\": \"plain-looking-value\"}\n",
+        );
+        let digest = build_session_digest(None, None, &[], &[], Some(transcript)).unwrap();
+        assert!(
+            !digest.text.contains("MIIE_DUMMY_KEY_LINE_1"),
+            "{}",
+            digest.text
+        );
+        assert!(
+            !digest.text.contains("plain-looking-value"),
+            "{}",
+            digest.text
+        );
     }
 
     #[test]

@@ -407,7 +407,13 @@ pub async fn cmd_resolve_path_target(
 pub async fn cmd_list_folder_files(
     folder_path: String,
 ) -> Result<crate::engine::folder_browse::FolderFileListing, IpcError> {
-    off_thread(move || crate::engine::folder_browse::list_folder_files(&folder_path)).await
+    off_thread(move || {
+        crate::engine::folder_browse::list_folder_files(
+            &folder_path,
+            &crate::desktop::confirm::native,
+        )
+    })
+    .await
 }
 
 #[tauri::command(async)]

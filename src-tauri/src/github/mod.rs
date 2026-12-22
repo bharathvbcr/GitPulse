@@ -856,8 +856,27 @@ fn check_state_is_failure(state: &str) -> bool {
 fn check_state_is_pending(state: &str) -> bool {
     matches!(
         state,
-        "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "WAITING"
+        "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "WAITING" | "REQUESTED"
     )
+}
+
+/// The terminal states that do not block. `SKIPPED` and `NEUTRAL` are
+/// non-blocking by GitHub's own rules; a state in none of the three lists is
+/// one we do not know and must never read as passing. `COMPLETED` is such a one:
+/// it is a status, read only when the check has no conclusion.
+fn check_state_is_passing(state: &str) -> bool {
+    matches!(state, "SUCCESS" | "NEUTRAL" | "SKIPPED")
+}
+
+/// A string property of a check entry, with `null` and `""` read as absent: a
+/// CheckRun in progress carries an empty conclusion, and the fallback to
+/// `status` must still happen.
+fn check_str<'a>(check: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    check
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn summarize_checks(value: &Option<serde_json::Value>) -> String {
@@ -875,11 +894,9 @@ fn summarize_checks(value: &Option<serde_json::Value>) -> String {
     let mut failed = false;
     let mut unknown = false;
     for check in &checks {
-        let state = check
-            .get("state")
-            .or_else(|| check.get("conclusion"))
-            .or_else(|| check.get("status"))
-            .and_then(|s| s.as_str())
+        let state = check_str(check, "state")
+            .or_else(|| check_str(check, "conclusion"))
+            .or_else(|| check_str(check, "status"))
             .unwrap_or("")
             .to_ascii_uppercase();
         if state.is_empty() {
@@ -890,9 +907,9 @@ fn summarize_checks(value: &Option<serde_json::Value>) -> String {
             failed = true;
         } else if check_state_is_pending(&state) {
             pending = true;
+        } else if !check_state_is_passing(&state) {
+            unknown = true;
         }
-        // SUCCESS / NEUTRAL / SKIPPED / COMPLETED fall through as passing:
-        // a rollup of only those genuinely has nothing red or in flight.
     }
     if failed {
         "failure".into()
@@ -4933,6 +4950,38 @@ mod tests {
             {"conclusion": "SUCCESS"}, {"weird": 1}
         ]));
         assert_eq!(summarize_checks(&mixed), "unknown");
+    }
+
+    /// Regression: an unrecognized state used to fall through as passing, and a
+    /// JSON `null` conclusion hid the `status` that says the run is in flight.
+    #[test]
+    fn unrecognized_and_null_check_states_fail_closed() {
+        let bogus = Some(serde_json::json!([{"status": "COMPLETED", "conclusion": "BOGUS_STATE"}]));
+        assert_eq!(summarize_checks(&bogus), "unknown");
+        let bogus_beside_pass = Some(serde_json::json!([
+            {"conclusion": "SUCCESS"},
+            {"state": "MYSTERY"}
+        ]));
+        assert_eq!(summarize_checks(&bogus_beside_pass), "unknown");
+        let in_progress = Some(serde_json::json!([{"status": "IN_PROGRESS", "conclusion": null}]));
+        assert_eq!(summarize_checks(&in_progress), "pending");
+        let requested = Some(serde_json::json!([{"status": "REQUESTED", "conclusion": null}]));
+        assert_eq!(summarize_checks(&requested), "pending");
+        let all_null = Some(serde_json::json!([{"status": null, "conclusion": null}]));
+        assert_eq!(summarize_checks(&all_null), "unknown");
+        for conclusion in [serde_json::Value::Null, serde_json::json!("")] {
+            let ended = Some(serde_json::json!([
+                {"status": "COMPLETED", "conclusion": conclusion},
+                {"status": "COMPLETED", "conclusion": "SUCCESS"}
+            ]));
+            assert_eq!(summarize_checks(&ended), "unknown", "{conclusion}");
+        }
+        let skipped_neutral = Some(serde_json::json!([
+            {"status": "COMPLETED", "conclusion": "SKIPPED"},
+            {"status": "COMPLETED", "conclusion": "NEUTRAL"},
+            {"status": "COMPLETED", "conclusion": "SUCCESS"}
+        ]));
+        assert_eq!(summarize_checks(&skipped_neutral), "success");
     }
 
     #[test]

@@ -1294,7 +1294,16 @@ impl GitWriter {
     }
 
     /// Stages many files in a bounded number of git processes and reports each
-    /// file's own outcome, in the order given.
+    /// file's own outcome, in the order given, judging every planned
+    /// `git add -- :(literal)<path>...` chunk through `judge` before running
+    /// git.
+    ///
+    /// Why this takes `judge`: callers that stage user- or agent-supplied paths
+    /// must route the full literal-pathspec argv through the policy gate before
+    /// any `git add` process runs. A policy refusal from `judge` fails the
+    /// batch closed immediately — it never triggers `.gitignore` filtering or
+    /// binary-halving retries that could stage allowed siblings or re-invoke
+    /// staging on sub-batches — and aborts any remaining batches.
     ///
     /// One `git add` (paths on stdin, literal pathspecs) per
     /// [`STAGE_BATCH_PATHS`] files (plus one per 128 files whose names are not
@@ -1318,19 +1327,43 @@ impl GitWriter {
     /// applied when a later one fails; the error says so. A lock held by
     /// someone else is not a per-file fault, so it is never halved: the whole
     /// group reports it after one bounded retry.
+    pub fn stage_files_attributed_with<J, V>(
+        repo_path: &str,
+        files: &[String],
+        mut judge: J,
+    ) -> Vec<Result<(), CommandError>>
+    where
+        J: FnMut(&[&str]) -> Result<V, CommandError>,
+    {
+        let mut outcomes: Vec<Result<(), CommandError>> = vec![Ok(()); files.len()];
+        let mut split_budget = STAGE_SPLIT_BUDGET;
+        let mut offset = 0;
+        while offset < files.len() {
+            let end = (offset + STAGE_BATCH_PATHS).min(files.len());
+            if let Some(denial) = Self::stage_group(
+                repo_path,
+                &files[offset..end],
+                &mut outcomes[offset..end],
+                &mut split_budget,
+                &mut judge,
+            ) {
+                for outcome in &mut outcomes[end..] {
+                    *outcome = Err(denial.clone());
+                }
+                break;
+            }
+            offset = end;
+        }
+        outcomes
+    }
+
+    /// Test-only ungated wrapper around [`Self::stage_files_attributed_with`].
+    #[cfg(test)]
     pub fn stage_files_attributed(
         repo_path: &str,
         files: &[String],
     ) -> Vec<Result<(), CommandError>> {
-        let mut outcomes: Vec<Result<(), CommandError>> = vec![Ok(()); files.len()];
-        let mut split_budget = STAGE_SPLIT_BUDGET;
-        for (batch, slots) in files
-            .chunks(STAGE_BATCH_PATHS)
-            .zip(outcomes.chunks_mut(STAGE_BATCH_PATHS))
-        {
-            Self::stage_group(repo_path, batch, slots, &mut split_budget);
-        }
-        outcomes
+        Self::stage_files_attributed_with(repo_path, files, |_| Ok(()))
     }
 
     /// Which of `files` git would refuse to add because a `.gitignore` rule
@@ -1355,20 +1388,39 @@ impl GitWriter {
         }
     }
 
-    fn stage_group(
+    fn stage_group<J, V>(
         repo_path: &str,
         files: &[String],
         outcomes: &mut [Result<(), CommandError>],
         split_budget: &mut usize,
-    ) {
+        judge: &mut J,
+    ) -> Option<CommandError>
+    where
+        J: FnMut(&[&str]) -> Result<V, CommandError>,
+    {
         if files.is_empty() {
-            return;
+            return None;
         }
-        let error = match Self::change_index_with(repo_path, files, IndexAction::Stage, |_| Ok(()))
-        {
-            Ok(_) => return,
-            Err(error) => error,
-        };
+        let mut gate_denied = false;
+        let error =
+            match Self::change_index_with(repo_path, files, IndexAction::Stage, |argv| match judge(
+                argv,
+            ) {
+                Ok(verdict) => Ok(verdict),
+                Err(err) => {
+                    gate_denied = true;
+                    Err(err)
+                }
+            }) {
+                Ok(_) => return None,
+                Err(error) => error,
+            };
+        if gate_denied {
+            for outcome in outcomes {
+                *outcome = Err(error.clone());
+            }
+            return Some(error);
+        }
         // `git add` exits 1 for an ignored path yet stages every other path in
         // the set, so a batch that failed is not always untouched. Ignored
         // paths are named exactly, outside the halving budget, and the rest are
@@ -1390,20 +1442,27 @@ impl GitWriter {
                     }
                 }
                 let mut rest_outcomes = vec![Ok(()); rest.len()];
-                Self::stage_group(repo_path, &rest, &mut rest_outcomes, split_budget);
+                let denial =
+                    Self::stage_group(repo_path, &rest, &mut rest_outcomes, split_budget, judge);
                 for (slot, outcome) in rest_slots.into_iter().zip(rest_outcomes) {
                     outcomes[slot] = outcome;
                 }
-                return;
+                return denial;
             }
         }
         if files.len() > 1 && !is_transient_git_lock_error(error.message()) && *split_budget > 0 {
             *split_budget -= 1;
             let (left_files, right_files) = files.split_at(files.len() / 2);
             let (left, right) = outcomes.split_at_mut(left_files.len());
-            Self::stage_group(repo_path, left_files, left, split_budget);
-            Self::stage_group(repo_path, right_files, right, split_budget);
-            return;
+            if let Some(denial) =
+                Self::stage_group(repo_path, left_files, left, split_budget, judge)
+            {
+                for outcome in right {
+                    *outcome = Err(denial.clone());
+                }
+                return Some(denial);
+            }
+            return Self::stage_group(repo_path, right_files, right, split_budget, judge);
         }
         let error = if files.len() > 1 {
             error.wrap(|error| {
@@ -1418,6 +1477,7 @@ impl GitWriter {
         for outcome in outcomes {
             *outcome = Err(error.clone());
         }
+        None
     }
 
     pub fn unstage_file(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
@@ -4099,12 +4159,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         argv
     }
 
-    pub fn pull(
+    /// The argv (after `git`) a pull of `branch` runs, resolved once so the gate
+    /// judges exactly what [`Self::pull_planned`] executes.
+    ///
+    /// `git pull` only ever updates the branch HEAD is on. Naming another branch
+    /// without a remote therefore fast-forwards that branch from its own upstream
+    /// with a non-forced fetch refspec, and leaves HEAD and the working tree alone.
+    /// Everything else is [`Self::pull_argv`].
+    pub fn plan_pull(
         repo_path: &str,
         remote: Option<&str>,
         branch: Option<&str>,
         rebase: Option<bool>,
-    ) -> Result<String, CommandError> {
+    ) -> Result<Vec<String>, CommandError> {
         let repo = validate_repo(repo_path)?;
         if let Some(remote) = remote {
             crate::engine::remotes::require_configured(&repo, remote)?;
@@ -4112,6 +4179,32 @@ Unset the local override with `git config --local --unset-all user.name` and \
         for name in remote.into_iter().chain(branch) {
             validate_agent_ref_name(name)?;
         }
+        if let (None, Some(name)) = (remote, branch) {
+            if read_head_branch(&repo)?.as_deref() != Some(name) {
+                return plan_branch_fast_forward(&repo, name);
+            }
+        }
+        Ok(Self::pull_argv(remote, branch, rebase)
+            .into_iter()
+            .map(String::from)
+            .collect())
+    }
+
+    pub fn pull(
+        repo_path: &str,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        rebase: Option<bool>,
+    ) -> Result<String, CommandError> {
+        Self::pull_planned(
+            repo_path,
+            &Self::plan_pull(repo_path, remote, branch, rebase)?,
+        )
+    }
+
+    /// Runs an argv [`Self::plan_pull`] made.
+    pub fn pull_planned(repo_path: &str, args: &[String]) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
         // Canonical lock order: per-worktree lock before common-directory lock.
         let _wt_lock = worktree_mutation_lock(&repo);
         let _wt_guard = _wt_lock
@@ -4121,10 +4214,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A pull that does not fast-forward records a merge or replays local
-        // commits, and either one writes the configured identity.
-        Self::refuse_fixture_identity(&repo, false)?;
-        git_text_network(&repo, &Self::pull_argv(remote, branch, rebase))
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if args.first() == Some(&"pull") {
+            // A pull that does not fast-forward records a merge or replays local
+            // commits, and either one writes the configured identity.
+            Self::refuse_fixture_identity(&repo, false)?;
+        }
+        git_text_network(&repo, &args)
     }
 
     /// `pull.rebase` as configured for `repo` (`true`, `false`, `merges`,
@@ -6593,7 +6689,7 @@ fn plan_push_argv(
             // would turn any caller-supplied word into a push target. The
             // remote is resolved explicitly, from a configured name.
             validate_push_branch(branch)?;
-            let remote = implicit_push_remote(repo)?;
+            let remote = implicit_push_remote(repo, branch)?;
             validate_agent_ref_name(&remote)?;
             args.push(remote);
             args.push(branch.to_string());
@@ -6602,21 +6698,43 @@ fn plan_push_argv(
     Ok(args)
 }
 
-/// The configured remote a push with no named remote goes to: the current
-/// branch's own `branch.<name>.remote` when it names a configured remote,
-/// else the same choice an unpublished branch makes.
-fn implicit_push_remote(repo: &Path) -> Result<String, CommandError> {
+/// The configured remote a push of `branch` with no named remote goes to: that
+/// branch's own `branch.<name>.remote` when it names a configured remote, then
+/// the checked-out branch's, else the same choice an unpublished branch makes.
+fn implicit_push_remote(repo: &Path, branch: &str) -> Result<String, CommandError> {
     // Detached HEAD is an answer (no branch, so no branch remote); a HEAD or
     // config read that failed is not, and must not fall through to a default.
-    if let Some(branch) = read_head_branch(repo)? {
-        let key = format!("branch.{branch}.remote");
-        if let Some(configured) = config_get_exact(repo, &key)? {
+    let head = read_head_branch(repo)?;
+    for name in std::iter::once(branch).chain(head.as_deref()) {
+        if let Some(configured) = config_get_exact(repo, &format!("branch.{name}.remote"))? {
             if crate::engine::remotes::list_names(repo)?.contains(&configured) {
                 return Ok(configured);
             }
         }
     }
     unpublished_push_remote(repo)
+}
+
+/// The fetch that fast-forwards local `branch`, which HEAD is not on, from the
+/// upstream its own configuration names. No leading `+`, so git refuses a branch
+/// that has diverged; git also refuses one checked out in another worktree.
+fn plan_branch_fast_forward(repo: &Path, branch: &str) -> Result<Vec<String>, CommandError> {
+    validate_push_branch(branch)?;
+    let read = |key: &str| config_get_exact(repo, &format!("branch.{branch}.{key}"));
+    let (Some(remote), Some(merge)) = (read("remote")?, read("merge")?) else {
+        return Err(format!("`{branch}` has no upstream branch to pull from.").into());
+    };
+    crate::engine::remotes::require_configured(repo, &remote)?;
+    validate_agent_ref_name(&remote)?;
+    let Some(upstream) = merge.strip_prefix("refs/heads/") else {
+        return Err(format!("The upstream of `{branch}` ({merge}) is not a branch.").into());
+    };
+    validate_push_branch(upstream)?;
+    Ok(vec![
+        "fetch".to_string(),
+        remote,
+        format!("refs/heads/{upstream}:refs/heads/{branch}"),
+    ])
 }
 
 /// The one validator for a branch, tag, remote or revision name that reaches a
@@ -12234,6 +12352,12 @@ mod tests {
         git_in(repo.path(), &["config", "--unset", "branch.main.remote"]);
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
         assert_eq!(argv, vec!["push", "origin", "feat"]);
+
+        // The pushed branch's own remote outranks the checked-out branch's.
+        git_in(repo.path(), &["config", "branch.main.remote", "origin"]);
+        git_in(repo.path(), &["config", "branch.feat.remote", "team"]);
+        let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
+        assert_eq!(argv, vec!["push", "team", "feat"]);
     }
 
     #[test]
@@ -13364,6 +13488,75 @@ mod tests {
         (local, origin)
     }
 
+    /// Pull on a branch that is not checked out used to run a bare `git pull`,
+    /// which merged HEAD's upstream into HEAD and left the named branch behind.
+    #[test]
+    fn pulling_another_branch_fast_forwards_it_and_leaves_head_alone() {
+        let (local, _origin) = diverged_clone();
+        let path = repo_path(&local);
+        let trunk = git_text(local.path(), &["branch", "--show-current"]).unwrap();
+        let trunk = trunk.trim();
+        git_ok(local.path(), &["branch", "mine-kept"]);
+        git_ok(local.path(), &["checkout", "-q", "-b", "work"]);
+        git_ok(local.path(), &["branch", "-f", trunk, "HEAD~1"]);
+        let head = git_text(local.path(), &["rev-parse", "HEAD"]).unwrap();
+
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, Some(trunk), None).unwrap(),
+            [
+                "fetch".to_string(),
+                "origin".to_string(),
+                format!("refs/heads/{trunk}:refs/heads/{trunk}"),
+            ]
+        );
+        GitWriter::pull(&path, None, Some(trunk), None).unwrap();
+        let rev = |name: &str| git_text(local.path(), &["rev-parse", name]).unwrap();
+        assert_eq!(rev(trunk), rev(&format!("refs/remotes/origin/{trunk}")));
+        assert_eq!(rev("HEAD"), head, "HEAD must not move");
+        assert!(!local.path().join("theirs.txt").exists());
+
+        // Diverged: refused, not forced. No upstream: refused, not guessed.
+        git_ok(local.path(), &["branch", "-f", trunk, "mine-kept"]);
+        assert!(GitWriter::pull(&path, None, Some(trunk), None).is_err());
+        assert_eq!(rev(trunk), rev("mine-kept"));
+        let err = GitWriter::plan_pull(&path, None, Some("mine-kept"), None).unwrap_err();
+        assert!(err.message().contains("no upstream"), "{}", err.message());
+
+        // The checked-out branch still takes git's own pull.
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, Some("work"), None).unwrap(),
+            ["pull"]
+        );
+    }
+
+    /// Moving a branch another worktree has checked out would leave that worktree
+    /// showing the update as changes to undo.
+    #[test]
+    fn pulling_a_branch_another_worktree_has_checked_out_is_refused() {
+        let (local, _origin) = diverged_clone();
+        let path = repo_path(&local);
+        let trunk = git_text(local.path(), &["branch", "--show-current"]).unwrap();
+        let trunk = trunk.trim();
+        git_ok(local.path(), &["checkout", "-q", "-b", "work"]);
+        git_ok(local.path(), &["branch", "-f", trunk, "HEAD~1"]);
+        let parent = tempfile::tempdir().unwrap();
+        let other = parent.path().join("other");
+        git_ok(
+            local.path(),
+            &["worktree", "add", "-q", other.to_str().unwrap(), trunk],
+        );
+        let before = git_text(&other, &["rev-parse", "HEAD"]).unwrap();
+
+        let err = GitWriter::pull(&path, None, Some(trunk), None).unwrap_err();
+        assert!(err.message().contains("checked out"), "{}", err.message());
+        assert_eq!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
+        assert_eq!(git_text(&other, &["status", "--porcelain"]).unwrap(), "");
+
+        // There it is an ordinary pull.
+        GitWriter::pull(other.to_str().unwrap(), None, Some(trunk), None).unwrap();
+        assert_ne!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
+    }
+
     #[test]
     fn pull_with_rebase_replays_local_commits_without_a_merge() {
         let (local, _origin) = diverged_clone();
@@ -13955,6 +14148,61 @@ mod tests {
         assert_outcomes_match_index(&dir, &files, &outcomes);
         assert!(outcomes[2].is_err() && outcomes[4].is_err(), "{outcomes:?}");
         assert_eq!(outcomes.iter().filter(|o| o.is_ok()).count(), 5);
+    }
+
+    /// A policy refusal from `judge` must fail closed before running `git add`
+    /// and must never halve the batch to stage allowed siblings.
+    #[test]
+    fn stage_files_attributed_with_fails_closed_on_gate_denial_without_halving() {
+        let dir = init_repo_with_commit();
+        let path = repo_path(&dir);
+        std::fs::write(dir.path().join("allowed.txt"), "ok\n").unwrap();
+        std::fs::write(dir.path().join("restricted.txt"), "secret\n").unwrap();
+        let files = vec!["allowed.txt".to_string(), "restricted.txt".to_string()];
+
+        let mut seen_argvs: Vec<Vec<String>> = Vec::new();
+        let (outcomes, labels) = crate::engine::process::spawn_labels_during(|| {
+            GitWriter::stage_files_attributed_with(&path, &files, |argv| {
+                seen_argvs.push(argv.iter().map(|s| (*s).to_string()).collect());
+                if argv.iter().any(|arg| arg.contains("restricted.txt")) {
+                    return Err(CommandError::from("policy denied: restricted.txt"));
+                }
+                Ok(())
+            })
+        });
+
+        assert_eq!(
+            seen_argvs.len(),
+            1,
+            "gate denial must not halve/retry sub-batches: {seen_argvs:?}"
+        );
+        assert_eq!(
+            seen_argvs[0],
+            vec![
+                "git",
+                "add",
+                "--",
+                ":(literal)allowed.txt",
+                ":(literal)restricted.txt"
+            ]
+        );
+        assert_eq!(
+            adds(&labels),
+            0,
+            "no git add process may spawn after gate denial: {labels:?}"
+        );
+        assert!(
+            outcomes.iter().all(|o| {
+                o.as_ref()
+                    .is_err_and(|e| e.message().contains("policy denied: restricted.txt"))
+            }),
+            "every slot must carry the gate denial: {outcomes:?}"
+        );
+        assert!(
+            staged_names(&dir).is_empty(),
+            "neither allowed nor restricted file may be staged: {:?}",
+            staged_names(&dir)
+        );
     }
 
     /// An error from a mixed selection says what was applied: the plain paths
