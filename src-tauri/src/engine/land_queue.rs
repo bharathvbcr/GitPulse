@@ -557,13 +557,73 @@ pub struct LandPlanMeta {
     pub proposal_ref: Option<String>,
 }
 
+/// Delegates merge-queue planning to a parse-enabled backend:
+/// 1. `devmap serve` Unix socket daemon (`merge_queue_plan`)
+/// 2. `devmap merge-queue-plan --json` CLI
+///
+/// When the local DevMap SQLite store is missing or neither parse-enabled
+/// backend succeeds, returns a degraded [`devmap_query::MergeQueuePlanReport`]
+/// with `verified: false`, `status: "degraded"`, and a clear `degraded_reason`
+/// instead of silently running the no-parse in-process planner.
+fn delegate_merge_queue_plan(
+    repo: &Path,
+    targets: &[String],
+    base_ref: Option<String>,
+    base_head_sha: Option<String>,
+    external_conflicts: Vec<devmap_query::ExternalConflictPair>,
+    hot_files: BTreeMap<String, Vec<String>>,
+    budget_ms: u64,
+) -> devmap_query::MergeQueuePlanReport {
+    let db_path = crate::codeintel::devmap_db_path(&repo.to_string_lossy());
+    if !db_path.is_file() {
+        return devmap_query::MergeQueuePlanReport::degraded(
+            targets,
+            base_head_sha,
+            "DevMap SQLite store is missing; run devmap index to enable semantic merge-queue planning",
+        );
+    }
+
+    let clamped_budget_ms = budget_ms.clamp(1, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS);
+    let transport_timeout = Duration::from_millis(clamped_budget_ms.saturating_add(3_000))
+        .min(crate::devmap::MERGE_QUEUE_PLAN_DEADLINE);
+
+    let req = crate::devmap::MergeQueuePlanRequest {
+        targets: targets.to_vec(),
+        base_ref,
+        limit: Some(devmap_query::DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT),
+        max_targets: Some(devmap_query::DEFAULT_MERGE_QUEUE_MAX_TARGETS),
+        include_merge_tree: true,
+        external_conflicts,
+        hot_files,
+        budget_ms: Some(clamped_budget_ms),
+    };
+
+    let serve_err = match crate::devmap::serve::merge_queue_plan(repo, &req, transport_timeout) {
+        Ok(report) => return report,
+        Err(err) => err.into_message(),
+    };
+
+    match crate::devmap::cli::merge_queue_plan(repo, &req, transport_timeout) {
+        Ok(report) => report,
+        Err(cli_err) => devmap_query::MergeQueuePlanReport::degraded(
+            targets,
+            base_head_sha,
+            format!(
+                "parse-enabled devmap merge-queue planner unavailable (daemon: {serve_err}; cli: {}); in-process AST parsing is disabled; falling back to FIFO order",
+                cli_err.into_message()
+            ),
+        ),
+    }
+}
+
 /// Read-only merge-queue planner shared by desktop IPC (`cmd_worktree_merge_queue_plan`)
 /// and MCP (`waylode_merge_queue_plan`).
 ///
-/// Validates repository path/git-safe trust and optional `target_branch`, then computes
-/// compatible batches and recommended merge order via `devmap_query::plan_merge_queue`.
-/// When the DevMap SQLite store is missing or unavailable, degrades cleanly to FIFO with
-/// a visible `degraded_reason` rather than failing or mutating repository refs.
+/// Validates repository path/git-safe trust and optional `target_branch`, then delegates
+/// compatible-batch and merge-order planning to the parse-enabled `devmap serve` daemon
+/// (falling back to `devmap merge-queue-plan --json`). When the DevMap SQLite store is
+/// missing or neither parse-enabled backend is available, degrades cleanly to FIFO with
+/// `verified: false` and a visible `degraded_reason` rather than mutating repository refs.
 pub fn plan_merge_queue_report(
     repo_path: &str,
     target_branch: Option<&str>,
@@ -604,43 +664,15 @@ pub fn plan_merge_queue_report(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let db_path = crate::codeintel::devmap_db_path(&repo.to_string_lossy());
-    if !db_path.is_file() {
-        return Ok(devmap_query::MergeQueuePlanReport::degraded(
-            targets,
-            base_head_sha,
-            "DevMap SQLite store is missing; run devmap index to enable semantic merge-queue planning",
-        ));
-    }
-
-    let store = match devmap_store::Store::open_read_only(&db_path) {
-        Ok(store) => store,
-        Err(err) => {
-            return Ok(devmap_query::MergeQueuePlanReport::degraded(
-                targets,
-                base_head_sha,
-                format!("DevMap store unavailable: {err}"),
-            ));
-        }
-    };
-
-    let options = devmap_query::MergeQueuePlanOptions {
+    let report = delegate_merge_queue_plan(
+        &repo,
+        targets,
         base_ref,
-        budget_ms: budget_ms
-            .unwrap_or(2_000)
-            .clamp(1, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
+        base_head_sha,
         external_conflicts,
-        ..devmap_query::MergeQueuePlanOptions::default()
-    };
-
-    let report = match devmap_query::plan_merge_queue(&repo, &store, targets, &options) {
-        Ok(report) => report,
-        Err(err) => devmap_query::MergeQueuePlanReport::degraded(
-            targets,
-            base_head_sha,
-            format!("merge-queue planning failed: {err}"),
-        ),
-    };
+        BTreeMap::new(),
+        budget_ms.unwrap_or(2_000),
+    );
     Ok(report)
 }
 
@@ -5659,10 +5691,12 @@ fn fifo_fallback(remaining: &[usize], reason: Option<String>) -> PlannedBatches 
     }
 }
 
-/// Plans `remaining` lanes using the local DevMap CSR store and `devmap_query::plan_merge_queue`.
+/// Plans `remaining` lanes by delegating to the parse-enabled `devmap serve` daemon
+/// first, falling back to `devmap merge-queue-plan --json` second.
 ///
-/// Fails closed to strict FIFO ordering when the store is missing or unreadable, the CSR sidecar
-/// is missing or stale, or the wall-clock budget expires.
+/// Fails closed to strict FIFO ordering when the store is missing, neither
+/// parse-enabled backend succeeds, the CSR sidecar is stale, the wall-clock budget
+/// expires, or [`validate_dependency_batch_order`] rejects the returned plan.
 fn plan_remaining_lanes(
     repo: &Path,
     tip: &str,
@@ -5674,26 +5708,6 @@ fn plan_remaining_lanes(
     if remaining.len() <= 1 {
         return fifo_fallback(remaining, None);
     }
-
-    let db_path = crate::codeintel::devmap_db_path(&repo.to_string_lossy());
-    if !db_path.exists() {
-        return fifo_fallback(
-            remaining,
-            Some("devmap store not found; falling back to FIFO order".to_string()),
-        );
-    }
-
-    let store = match devmap_store::Store::open_read_only(&db_path) {
-        Ok(store) => store,
-        Err(err) => {
-            return fifo_fallback(
-                remaining,
-                Some(format!(
-                    "failed to open devmap store ({err}); falling back to FIFO order"
-                )),
-            );
-        }
-    };
 
     let mut targets: Vec<String> = Vec::with_capacity(remaining.len());
     let mut oid_to_indices: HashMap<String, Vec<usize>> = HashMap::new();
@@ -5720,25 +5734,15 @@ fn plan_remaining_lanes(
         return fifo_fallback(remaining, None);
     }
 
-    let opts = devmap_query::MergeQueuePlanOptions {
-        base_ref: Some(tip.to_string()),
-        budget_ms: plan_budget_ms,
-        external_conflicts: external_conflicts.to_vec(),
+    let report = delegate_merge_queue_plan(
+        repo,
+        &targets,
+        Some(tip.to_string()),
+        Some(tip.to_string()),
+        external_conflicts.to_vec(),
         hot_files,
-        ..Default::default()
-    };
-
-    let report = match devmap_query::plan_merge_queue(repo, &store, &targets, &opts) {
-        Ok(report) => report,
-        Err(err) => {
-            return fifo_fallback(
-                remaining,
-                Some(format!(
-                    "merge-queue planner error ({err}); falling back to FIFO order"
-                )),
-            );
-        }
-    };
+        plan_budget_ms,
+    );
 
     plan_batches_from_report(remaining, oid_to_indices, report)
 }
@@ -12810,6 +12814,43 @@ qa = "require_full_suite"
             passing_scratch_verifier(),
         ));
 
+        #[cfg(unix)]
+        let (_mock_dir, _ep_guard, _bin_guard) = {
+            let report = make_verified_plan_report(
+                &base,
+                &[&[callee_oid.as_str()], &[caller_oid.as_str()]],
+                vec![devmap_query::MergeQueueConflictEdge {
+                    target_a: caller_oid.clone(),
+                    target_b: callee_oid.clone(),
+                    relation: "caller_callee_1hop".to_string(),
+                    direct_symbol_overlap: 0,
+                    path_add_add_collisions: 0,
+                    caller_callee_links: 1,
+                    git_merge_tree_conflict: false,
+                    direct_symbols: Vec::new(),
+                    added_path_collisions: Vec::new(),
+                    caller_callee_edges: vec![devmap_query::SemanticSymbolLink {
+                        caller_file: "src/caller.rs".to_string(),
+                        caller_symbol: "probe_caller".to_string(),
+                        callee_file: "src/callee.rs".to_string(),
+                        callee_symbol: "probe_callee".to_string(),
+                    }],
+                    merge_tree_paths: Vec::new(),
+                    dependency_direction: Some("a_calls_b".to_string()),
+                    cycle_break_edge: false,
+                }],
+                Vec::new(),
+            );
+            let d = tempfile::tempdir().unwrap();
+            let bin = write_mock_devmap_cli(d.path(), &serde_json::to_string(&report).unwrap(), 1);
+            let ep = crate::devmap::serve::bind_test_endpoint_for_worker(
+                d.path().join("missing.sock").to_string_lossy().into_owned(),
+            );
+            let bg =
+                crate::devmap::cli::bind_test_binary_for_worker(bin.to_string_lossy().into_owned());
+            (d, ep, bg)
+        };
+
         // Submit in REVERSE order: [caller, callee].
         let caller_req = LandRequest::new(repo, "feat/caller", "main", &caller_oid);
         let callee_req = LandRequest::new(repo, "feat/callee", "main", &callee_oid);
@@ -13102,6 +13143,18 @@ qa = "require_full_suite"
             },
             passing_scratch_verifier(),
         ));
+
+        #[cfg(unix)]
+        let (_mock_dir, _ep_guard, _bin_guard) = {
+            let d = tempfile::tempdir().unwrap();
+            let bin = write_mock_devmap_cli(d.path(), &serde_json::to_string(&report).unwrap(), 1);
+            let ep = crate::devmap::serve::bind_test_endpoint_for_worker(
+                d.path().join("missing.sock").to_string_lossy().into_owned(),
+            );
+            let bg =
+                crate::devmap::cli::bind_test_binary_for_worker(bin.to_string_lossy().into_owned());
+            (d, ep, bg)
+        };
 
         // Submit in reverse order: [caller_1, caller_2, callee].
         let results = reg.submit_batch_with_plan(vec![
@@ -13616,6 +13669,67 @@ qa = "require_full_suite"
         }
 
         let stop_flag = AtomicBool::new(false);
+        #[cfg(unix)]
+        let (_mock_dir, _ep_guard, _bin_guard) = {
+            let report = make_verified_plan_report(
+                &base,
+                &[
+                    &[callee_oid.as_str()],
+                    &[caller_1_oid.as_str(), caller_2_oid.as_str()],
+                ],
+                vec![
+                    devmap_query::MergeQueueConflictEdge {
+                        target_a: caller_1_oid.clone(),
+                        target_b: callee_oid.clone(),
+                        relation: "caller_callee_1hop".to_string(),
+                        direct_symbol_overlap: 0,
+                        path_add_add_collisions: 0,
+                        caller_callee_links: 1,
+                        git_merge_tree_conflict: false,
+                        direct_symbols: Vec::new(),
+                        added_path_collisions: Vec::new(),
+                        caller_callee_edges: vec![devmap_query::SemanticSymbolLink {
+                            caller_file: "src/caller_1.rs".to_string(),
+                            caller_symbol: "probe_caller_1".to_string(),
+                            callee_file: "src/callee.rs".to_string(),
+                            callee_symbol: "probe_callee".to_string(),
+                        }],
+                        merge_tree_paths: Vec::new(),
+                        dependency_direction: Some("a_calls_b".to_string()),
+                        cycle_break_edge: false,
+                    },
+                    devmap_query::MergeQueueConflictEdge {
+                        target_a: caller_2_oid.clone(),
+                        target_b: callee_oid.clone(),
+                        relation: "caller_callee_1hop".to_string(),
+                        direct_symbol_overlap: 0,
+                        path_add_add_collisions: 0,
+                        caller_callee_links: 1,
+                        git_merge_tree_conflict: false,
+                        direct_symbols: Vec::new(),
+                        added_path_collisions: Vec::new(),
+                        caller_callee_edges: vec![devmap_query::SemanticSymbolLink {
+                            caller_file: "src/caller_2.rs".to_string(),
+                            caller_symbol: "probe_caller_2".to_string(),
+                            callee_file: "src/callee.rs".to_string(),
+                            callee_symbol: "probe_callee".to_string(),
+                        }],
+                        merge_tree_paths: Vec::new(),
+                        dependency_direction: Some("a_calls_b".to_string()),
+                        cycle_break_edge: false,
+                    },
+                ],
+                Vec::new(),
+            );
+            let d = tempfile::tempdir().unwrap();
+            let bin = write_mock_devmap_cli(d.path(), &serde_json::to_string(&report).unwrap(), 1);
+            let ep = crate::devmap::serve::bind_test_endpoint_for_worker(
+                d.path().join("missing.sock").to_string_lossy().into_owned(),
+            );
+            let bg =
+                crate::devmap::cli::bind_test_binary_for_worker(bin.to_string_lossy().into_owned());
+            (d, ep, bg)
+        };
         let prepared = reg
             .run_speculative_slot(&lane, &base, 1, &stop_flag)
             .expect("speculative slot should return a SpeculativePrepared outcome");
@@ -13672,6 +13786,82 @@ qa = "require_full_suite"
             },
             passing_scratch_verifier(),
         ));
+
+        #[cfg(unix)]
+        let (_mock_dir, _ep_guard, _bin_guard) = {
+            use std::os::unix::fs::PermissionsExt;
+            let initial_report = make_verified_plan_report(
+                &base,
+                &[&[
+                    conflict_a_oid.as_str(),
+                    conflict_b_oid.as_str(),
+                    clean_oid.as_str(),
+                ]],
+                Vec::new(),
+                Vec::new(),
+            );
+            let replanned_report = make_verified_plan_report(
+                &base,
+                &[
+                    &[clean_oid.as_str(), conflict_a_oid.as_str()],
+                    &[conflict_b_oid.as_str()],
+                ],
+                vec![devmap_query::MergeQueueConflictEdge {
+                    target_a: conflict_a_oid.clone(),
+                    target_b: conflict_b_oid.clone(),
+                    relation: "git_merge_tree".to_string(),
+                    direct_symbol_overlap: 0,
+                    path_add_add_collisions: 0,
+                    caller_callee_links: 0,
+                    git_merge_tree_conflict: true,
+                    direct_symbols: Vec::new(),
+                    added_path_collisions: Vec::new(),
+                    caller_callee_edges: Vec::new(),
+                    merge_tree_paths: vec!["notes.txt".to_string()],
+                    dependency_direction: None,
+                    cycle_break_edge: false,
+                }],
+                Vec::new(),
+            );
+            let d = tempfile::tempdir().unwrap();
+            let bin = d.path().join("mock-devmap-ext");
+            std::fs::write(
+                &bin,
+                format!(
+                    r#"#!/bin/sh
+if [ "$1" = "serve" ] && [ "$2" = "--print-socket-path" ]; then
+  printf '%s\n' "{nonexistent}"
+  exit 0
+fi
+if [ "$1" = "merge-queue-plan" ] && [ "$2" = "--help" ]; then
+  printf 'Usage: devmap merge-queue-plan [OPTIONS] <TARGETS>...\n'
+  exit 0
+fi
+for arg in "$@"; do
+  if [ "$arg" = "--external-conflicts-file" ]; then
+    printf '%s\n' '{replanned}'
+    exit 1
+  fi
+done
+printf '%s\n' '{initial}'
+exit 0
+"#,
+                    nonexistent = d.path().join("no-daemon.sock").display(),
+                    initial = serde_json::to_string(&initial_report).unwrap(),
+                    replanned = serde_json::to_string(&replanned_report).unwrap(),
+                ),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms).unwrap();
+            let ep = crate::devmap::serve::bind_test_endpoint_for_worker(
+                d.path().join("missing.sock").to_string_lossy().into_owned(),
+            );
+            let bg =
+                crate::devmap::cli::bind_test_binary_for_worker(bin.to_string_lossy().into_owned());
+            (d, ep, bg)
+        };
 
         let req_a = LandRequest::new(repo, "feat/conflict-a", "main", &conflict_a_oid);
         let req_b = LandRequest::new(repo, "feat/conflict-b", "main", &conflict_b_oid);
@@ -17364,6 +17554,465 @@ qa = "require_full_suite"
         assert!(
             (1..=3).contains(&calls),
             "{calls} extractions ran for {FILES} files against a budget of two deadlines"
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_mock_devmap_cli(dir: &Path, report_json: &str, exit_code: i32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("mock-devmap-mq");
+        std::fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "serve" ] && [ "$2" = "--print-socket-path" ]; then
+  printf '%s\n' "{nonexistent}"
+  exit 0
+fi
+if [ "$1" = "merge-queue-plan" ] && [ "$2" = "--help" ]; then
+  printf 'Usage: devmap merge-queue-plan [OPTIONS] <TARGETS>...\n'
+  exit 0
+fi
+printf '%s\n' '{json}'
+exit {code}
+"#,
+                nonexistent = dir.join("no-daemon.sock").display(),
+                json = report_json,
+                code = exit_code,
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+        bin
+    }
+
+    #[cfg(unix)]
+    fn make_verified_plan_report(
+        base_sha: &str,
+        batches: &[&[&str]],
+        conflict_matrix: Vec<devmap_query::MergeQueueConflictEdge>,
+        advisory_links: Vec<devmap_query::MergeQueueConflictEdge>,
+    ) -> devmap_query::MergeQueuePlanReport {
+        let all_targets: Vec<String> = batches
+            .iter()
+            .flat_map(|b| b.iter().map(|s| (*s).to_string()))
+            .collect();
+        let mut report = devmap_query::MergeQueuePlanReport::degraded(
+            &all_targets,
+            Some(base_sha.to_string()),
+            "",
+        );
+        let has_conflicts = !conflict_matrix.is_empty();
+        report.status = if has_conflicts { "conflicts" } else { "clean" }.to_string();
+        report.verified = true;
+        report.degraded_reason = None;
+        report.has_conflicts = Some(has_conflicts);
+        report.conflict_matrix = conflict_matrix;
+        report.advisory_links = advisory_links;
+        report.compatible_batches = batches
+            .iter()
+            .enumerate()
+            .map(|(idx, members)| devmap_query::CompatibleBatch {
+                batch_index: idx,
+                targets: members.iter().map(|s| (*s).to_string()).collect(),
+                max_risk_score: 1,
+                total_risk_score: members.len() as u64,
+            })
+            .collect();
+        report
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_merge_queue_report_and_remaining_lanes_delegate_to_devmap_serve_socket() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = seed_indexed_repo_with_caller_callee_csr();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "main"]);
+
+        // Two lanes touching only comments / function bodies of caller and callee.
+        let caller_oid = make_branch_commit(
+            repo,
+            "feat/caller-comment",
+            "src/caller.rs",
+            "// comment-only change\npub fn probe_caller() -> i32 { crate::callee::probe_callee() }\n",
+            &base,
+        );
+        let callee_oid = make_branch_commit(
+            repo,
+            "feat/callee-body",
+            "src/callee.rs",
+            "pub fn probe_callee() -> i32 { 42 }\n",
+            &base,
+        );
+        git(repo, &["checkout", "-q", "main"]);
+
+        let single_batch_report = make_verified_plan_report(
+            &base,
+            &[&[caller_oid.as_str(), callee_oid.as_str()]],
+            Vec::new(),
+            vec![devmap_query::MergeQueueConflictEdge {
+                target_a: caller_oid.clone(),
+                target_b: callee_oid.clone(),
+                relation: "caller_callee_1hop".to_string(),
+                direct_symbol_overlap: 0,
+                path_add_add_collisions: 0,
+                caller_callee_links: 1,
+                git_merge_tree_conflict: false,
+                direct_symbols: Vec::new(),
+                added_path_collisions: Vec::new(),
+                caller_callee_edges: vec![devmap_query::SemanticSymbolLink {
+                    caller_file: "src/caller.rs".to_string(),
+                    caller_symbol: "probe_caller".to_string(),
+                    callee_file: "src/callee.rs".to_string(),
+                    callee_symbol: "probe_callee".to_string(),
+                }],
+                merge_tree_paths: Vec::new(),
+                dependency_direction: Some("a_calls_b".to_string()),
+                cycle_break_edge: false,
+            }],
+        );
+        let reply_json = serde_json::json!({
+            "ok": true,
+            "protocol_version": 1,
+            "result": single_batch_report,
+        })
+        .to_string();
+
+        let sock_dir = tempfile::tempdir().unwrap();
+        let socket_path = sock_dir.path().join("ipc.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        let reply_clone = reply_json.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut peer, _) = listener.accept().expect("accept");
+                let mut reader = BufReader::new(peer.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(req["cmd"], "merge_queue_plan");
+                peer.write_all(reply_clone.as_bytes()).unwrap();
+                peer.write_all(b"\n").unwrap();
+            }
+        });
+
+        let _ep = crate::devmap::serve::bind_test_endpoint_for_worker(
+            socket_path.to_string_lossy().into_owned(),
+        );
+
+        let report = plan_merge_queue_report(
+            &repo.to_string_lossy(),
+            Some("main"),
+            &[caller_oid.clone(), callee_oid.clone()],
+            Vec::new(),
+            Some(2_000),
+        )
+        .expect("delegated report");
+        assert!(report.verified);
+        assert_eq!(report.status, "clean");
+        assert_eq!(report.compatible_batches.len(), 1);
+        assert_eq!(report.advisory_links.len(), 1);
+
+        let batch: Vec<Arc<QueueEntry>> = [
+            ("feat/caller-comment", &caller_oid),
+            ("feat/callee-body", &callee_oid),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (branch, oid))| {
+            Arc::new(QueueEntry {
+                id: (i + 1) as u64,
+                req: LandRequest::new(repo, branch, "main", oid),
+                enqueued: Instant::now(),
+                state: Mutex::new(EntryState::Queued),
+                outcome: Mutex::new(None),
+                plan_meta: Mutex::new(LandPlanMeta::default()),
+                done_cv: Condvar::new(),
+            })
+        })
+        .collect();
+        let planned = plan_remaining_lanes(repo, &base, &batch, &[0, 1], &[], 2_000);
+        server.join().unwrap();
+        assert!(planned.plan_applied);
+        assert_eq!(
+            planned.groups.len(),
+            1,
+            "comment/body-only caller-callee edits must stay in a single compatible batch"
+        );
+        assert!(planned.degraded_reason.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_merge_queue_report_falls_back_to_cli_and_detects_new_file_ast_delta_conflict() {
+        let dir = seed_indexed_repo_with_caller_callee_csr();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "main"]);
+
+        // Two lanes introducing a conflicting new file / symbol AST delta.
+        let lane_a_oid = make_branch_commit(
+            repo,
+            "feat/new-a",
+            "src/new_mod.rs",
+            "pub fn shared_new() -> i32 { 1 }\n",
+            &base,
+        );
+        let lane_b_oid = make_branch_commit(
+            repo,
+            "feat/new-b",
+            "src/new_mod.rs",
+            "pub fn shared_new() -> i32 { 2 }\n",
+            &base,
+        );
+        git(repo, &["checkout", "-q", "main"]);
+
+        let conflict_report = make_verified_plan_report(
+            &base,
+            &[&[lane_a_oid.as_str()], &[lane_b_oid.as_str()]],
+            vec![devmap_query::MergeQueueConflictEdge {
+                target_a: lane_a_oid.clone(),
+                target_b: lane_b_oid.clone(),
+                relation: "same_csr_node".to_string(),
+                direct_symbol_overlap: 1,
+                path_add_add_collisions: 1,
+                caller_callee_links: 0,
+                git_merge_tree_conflict: true,
+                direct_symbols: vec![devmap_query::SemanticSymbolRef {
+                    file_path: "src/new_mod.rs".to_string(),
+                    qualified_name: "src/new_mod.rs::shared_new".to_string(),
+                }],
+                added_path_collisions: vec!["src/new_mod.rs".to_string()],
+                caller_callee_edges: Vec::new(),
+                merge_tree_paths: vec!["src/new_mod.rs".to_string()],
+                dependency_direction: None,
+                cycle_break_edge: false,
+            }],
+            Vec::new(),
+        );
+        let report_json = serde_json::to_string(&conflict_report).unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let mock_bin = write_mock_devmap_cli(bin_dir.path(), &report_json, 1);
+        let _ep = crate::devmap::serve::bind_test_endpoint_for_worker(
+            bin_dir
+                .path()
+                .join("missing.sock")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let _bin = crate::devmap::cli::bind_test_binary_for_worker(
+            mock_bin.to_string_lossy().into_owned(),
+        );
+
+        let report = plan_merge_queue_report(
+            &repo.to_string_lossy(),
+            Some("main"),
+            &[lane_a_oid.clone(), lane_b_oid.clone()],
+            Vec::new(),
+            Some(2_000),
+        )
+        .expect("CLI fallback report");
+        assert!(report.verified);
+        assert_eq!(report.status, "conflicts");
+        assert_eq!(report.has_conflicts, Some(true));
+        assert_eq!(report.conflict_matrix.len(), 1);
+        assert_eq!(
+            report.conflict_matrix[0].direct_symbols,
+            vec![devmap_query::SemanticSymbolRef {
+                file_path: "src/new_mod.rs".to_string(),
+                qualified_name: "src/new_mod.rs::shared_new".to_string(),
+            }]
+        );
+        assert_eq!(report.compatible_batches.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unavailable_daemon_and_cli_degrade_to_fifo_without_fabricating_hard_conflicts() {
+        let dir = seed_indexed_repo_with_caller_callee_csr();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "main"]);
+        let a_oid = make_branch_commit(
+            repo,
+            "feat/a",
+            "src/caller.rs",
+            "// a\npub fn probe_caller() -> i32 { crate::callee::probe_callee() }\n",
+            &base,
+        );
+        let b_oid = make_branch_commit(
+            repo,
+            "feat/b",
+            "src/callee.rs",
+            "pub fn probe_callee() -> i32 { 42 }\n",
+            &base,
+        );
+        git(repo, &["checkout", "-q", "main"]);
+
+        let missing_dir = tempfile::tempdir().unwrap();
+        let _ep = crate::devmap::serve::bind_test_endpoint_for_worker(
+            missing_dir
+                .path()
+                .join("missing.sock")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let _bin = crate::devmap::cli::bind_test_binary_for_worker(
+            missing_dir
+                .path()
+                .join("no-such-devmap")
+                .to_string_lossy()
+                .into_owned(),
+        );
+
+        let report = plan_merge_queue_report(
+            &repo.to_string_lossy(),
+            Some("main"),
+            &[a_oid.clone(), b_oid.clone()],
+            Vec::new(),
+            Some(1_000),
+        )
+        .expect("degraded report");
+        assert!(!report.verified);
+        assert_eq!(report.status, "degraded");
+        assert!(report.has_conflicts.is_none());
+        assert!(report.conflict_matrix.is_empty());
+        let reason = report.degraded_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("AST parsing is disabled"),
+            "unexpected degraded_reason: {reason}"
+        );
+
+        let batch: Vec<Arc<QueueEntry>> = [("feat/a", &a_oid), ("feat/b", &b_oid)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (branch, oid))| {
+                Arc::new(QueueEntry {
+                    id: (i + 1) as u64,
+                    req: LandRequest::new(repo, branch, "main", oid),
+                    enqueued: Instant::now(),
+                    state: Mutex::new(EntryState::Queued),
+                    outcome: Mutex::new(None),
+                    plan_meta: Mutex::new(LandPlanMeta::default()),
+                    done_cv: Condvar::new(),
+                })
+            })
+            .collect();
+        let planned = plan_remaining_lanes(repo, &base, &batch, &[0, 1], &[], 1_000);
+        assert!(!planned.plan_applied);
+        assert_eq!(planned.groups, vec![vec![0, 1]]);
+        assert!(planned.degraded_reason.is_some());
+    }
+
+    #[cfg(all(unix, feature = "research-speculative-train"))]
+    #[test]
+    fn speculative_slot_stays_active_for_single_batch_ast_verified_caller_callee_edits() {
+        let dir = seed_indexed_repo_with_caller_callee_csr();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "main"]);
+
+        let caller_oid = make_branch_commit(
+            repo,
+            "feat/caller-comment",
+            "src/caller.rs",
+            "// comment edit\npub fn probe_caller() -> i32 { crate::callee::probe_callee() }\n",
+            &base,
+        );
+        let callee_oid = make_branch_commit(
+            repo,
+            "feat/callee-body",
+            "src/callee.rs",
+            "pub fn probe_callee() -> i32 { 42 }\n",
+            &base,
+        );
+        git(repo, &["checkout", "-q", "main"]);
+
+        let single_batch_report = make_verified_plan_report(
+            &base,
+            &[&[caller_oid.as_str(), callee_oid.as_str()]],
+            Vec::new(),
+            Vec::new(),
+        );
+        let bin_dir = tempfile::tempdir().unwrap();
+        let mock_bin = write_mock_devmap_cli(
+            bin_dir.path(),
+            &serde_json::to_string(&single_batch_report).unwrap(),
+            0,
+        );
+        let _ep = crate::devmap::serve::bind_test_endpoint_for_worker(
+            bin_dir
+                .path()
+                .join("missing.sock")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let _bin = crate::devmap::cli::bind_test_binary_for_worker(
+            mock_bin.to_string_lossy().into_owned(),
+        );
+
+        let verify_calls = Arc::new(AtomicUsize::new(0));
+        let verify_calls_clone = Arc::clone(&verify_calls);
+        let reg = LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(1),
+                speculative_train_enabled: true,
+                ..Default::default()
+            },
+            Arc::new(move |_repo: &Path, _candidate: &str| {
+                verify_calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+
+        let lane = Arc::new(Lane {
+            key: LaneKey {
+                repo_common_dir: repo.join(".git"),
+                target_branch: "main".to_string(),
+            },
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            max_size: Mutex::new(8),
+            conflict_cache: Mutex::new(ConflictVerdictCache::new()),
+            active_speculation: Mutex::new(None),
+        });
+        {
+            let mut q = lane.queue.lock().unwrap();
+            let past = Instant::now() - Duration::from_secs(1);
+            for (id, (branch, oid)) in [
+                ("feat/caller-comment", &caller_oid),
+                ("feat/callee-body", &callee_oid),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut req = LandRequest::new(repo, branch, "main", oid);
+                req.verify_in_scratch = true;
+                q.push_back(Arc::new(QueueEntry {
+                    id: (id + 1) as u64,
+                    req,
+                    enqueued: past,
+                    state: Mutex::new(EntryState::Queued),
+                    outcome: Mutex::new(None),
+                    plan_meta: Mutex::new(LandPlanMeta::default()),
+                    done_cv: Condvar::new(),
+                }));
+            }
+        }
+
+        let stop_flag = AtomicBool::new(false);
+        let prepared = reg
+            .run_speculative_slot(&lane, &base, 1, &stop_flag)
+            .expect("speculative slot outcome");
+        assert!(
+            !matches!(
+                prepared.prepared,
+                SpeculativePrepOutcome::NeedsFullExecution
+            ),
+            "parallel-safe AST-verified batch must keep speculative merge-train active"
+        );
+        assert!(
+            verify_calls.load(Ordering::SeqCst) >= 1,
+            "speculative slot should pre-verify the compatible batch"
         );
     }
 }

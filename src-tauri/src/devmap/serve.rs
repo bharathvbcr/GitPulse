@@ -46,7 +46,7 @@ use super::cli::resolve_binary;
 use crate::engine::git_cli::validate_repo;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -78,6 +78,72 @@ const MAX_REPLY_BYTES: usize = 256 * 1024;
 /// Resolving the socket path opens nothing and creates nothing, so it gets a
 /// far tighter budget than a command that does real work.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper wall-clock bound for one `merge_queue_plan` daemon request.
+pub const MERGE_QUEUE_PLAN_MAX_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Hard ceiling on a single `merge_queue_plan` reply frame from the daemon.
+/// Matches `STDOUT_CAP` (8 MiB): a 32-target conflict matrix can exceed the
+/// 256 KiB status-envelope ceiling.
+#[cfg(unix)]
+const MERGE_QUEUE_PLAN_MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Parameters for delegating merge-queue planning to `devmap serve` or `devmap` CLI.
+#[derive(Debug, Clone)]
+pub struct MergeQueuePlanRequest {
+    pub targets: Vec<String>,
+    pub base_ref: Option<String>,
+    pub limit: Option<usize>,
+    pub max_targets: Option<usize>,
+    pub include_merge_tree: bool,
+    pub external_conflicts: Vec<devmap_query::ExternalConflictPair>,
+    pub hot_files: BTreeMap<String, Vec<String>>,
+    pub budget_ms: Option<u64>,
+}
+
+impl Default for MergeQueuePlanRequest {
+    fn default() -> Self {
+        Self {
+            targets: Vec::new(),
+            base_ref: None,
+            limit: None,
+            max_targets: None,
+            include_merge_tree: true,
+            external_conflicts: Vec::new(),
+            hot_files: BTreeMap::new(),
+            budget_ms: None,
+        }
+    }
+}
+
+/// Validates merge-queue request arguments before passing them to `devmap serve`
+/// or the `devmap` CLI so git-safe ref and argument boundaries are preserved.
+pub(super) fn validate_merge_queue_plan_request(
+    req: &MergeQueuePlanRequest,
+) -> Result<(), CommandError> {
+    if req.targets.is_empty() {
+        return Err("At least one target is required for merge-queue planning".into());
+    }
+    if req.targets.len() > 32 {
+        return Err("At most 32 targets may be planned at once".into());
+    }
+    for target in &req.targets {
+        if target.trim().is_empty() {
+            return Err("merge-queue planning target must not be empty".into());
+        }
+        if target.contains('\0') {
+            return Err("merge-queue planning target must not contain NUL bytes".into());
+        }
+    }
+    if let Some(base_ref) = req.base_ref.as_deref() {
+        let trimmed = base_ref.trim();
+        if trimmed.is_empty() {
+            return Err("merge-queue planning base_ref must not be empty".into());
+        }
+        crate::engine::git_writer::validate_ref_name(trimmed)?;
+    }
+    Ok(())
+}
 
 /// Whether a daemon is serving one repository, and what it said.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -170,6 +236,39 @@ pub(crate) fn bind_test_endpoint(endpoint: impl Into<String>) -> TestEndpointBin
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(endpoint.into());
     TestEndpointBinding(serial)
+}
+
+/// Guard that installs a test `devmap serve` socket override without holding
+/// `env_serial()`, for tests that dispatch to background worker threads (such
+/// as the Land Queue worker).
+#[cfg(all(test, unix))]
+pub(crate) struct TestEndpointOverrideGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(all(test, unix))]
+impl Drop for TestEndpointOverrideGuard {
+    fn drop(&mut self) {
+        *TEST_ENDPOINT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        clear_socket_cache();
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn bind_test_endpoint_for_worker(
+    endpoint: impl Into<String>,
+) -> TestEndpointOverrideGuard {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    clear_socket_cache();
+    *TEST_ENDPOINT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(endpoint.into());
+    TestEndpointOverrideGuard { _lock: lock }
 }
 
 /// Ask the binary where this repository's endpoint is.
@@ -1253,6 +1352,192 @@ pub fn probe(repo_path: &str) -> Result<DaemonState, CommandError> {
     }
 }
 
+/// Encodes one `merge_queue_plan` JSON-lines request frame for `devmap serve`.
+///
+/// When `include_extended_fields` is true, forwards optional `hot_files` (when
+/// non-empty) and `budget_ms` (when `Some`) for daemons that support them;
+/// setting it to false omits them cleanly for older daemons.
+pub fn build_merge_queue_plan_frame(
+    req: &MergeQueuePlanRequest,
+    include_extended_fields: bool,
+) -> Result<Vec<u8>, CommandError> {
+    validate_merge_queue_plan_request(req)?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("version".to_string(), serde_json::json!(PROTOCOL_VERSION));
+    obj.insert("cmd".to_string(), serde_json::json!("merge_queue_plan"));
+    obj.insert("targets".to_string(), serde_json::json!(req.targets));
+    if let Some(base_ref) = req
+        .base_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("base_ref".to_string(), serde_json::json!(base_ref));
+    }
+    if let Some(limit) = req.limit {
+        obj.insert("limit".to_string(), serde_json::json!(limit));
+    }
+    if let Some(max_targets) = req.max_targets {
+        obj.insert("max_targets".to_string(), serde_json::json!(max_targets));
+    }
+    obj.insert(
+        "include_merge_tree".to_string(),
+        serde_json::json!(req.include_merge_tree),
+    );
+    if !req.external_conflicts.is_empty() {
+        obj.insert(
+            "external_conflicts".to_string(),
+            serde_json::to_value(&req.external_conflicts).map_err(|e| {
+                CommandError::from(format!("failed to serialize external_conflicts: {e}"))
+            })?,
+        );
+    }
+    if include_extended_fields {
+        if !req.hot_files.is_empty() {
+            obj.insert(
+                "hot_files".to_string(),
+                serde_json::to_value(&req.hot_files).map_err(|e| {
+                    CommandError::from(format!("failed to serialize hot_files: {e}"))
+                })?,
+            );
+        }
+        if let Some(budget_ms) = req.budget_ms {
+            obj.insert("budget_ms".to_string(), serde_json::json!(budget_ms));
+        }
+    }
+    let mut buf = Vec::with_capacity(256);
+    serde_json::to_writer(&mut buf, &serde_json::Value::Object(obj))
+        .map_err(|e| CommandError::from(format!("failed to encode merge_queue_plan frame: {e}")))?;
+    buf.push(b'\n');
+    Ok(buf)
+}
+
+/// Parses one JSON-lines reply envelope from `devmap serve` for `merge_queue_plan`.
+pub fn interpret_merge_queue_plan_reply(
+    reply: &[u8],
+) -> Result<devmap_query::MergeQueuePlanReport, CommandError> {
+    let line = std::str::from_utf8(reply)
+        .map_err(|_| CommandError::from("devmap serve replied with invalid UTF-8"))?
+        .trim();
+    if line.is_empty() {
+        return Err("devmap serve closed without replying to merge_queue_plan".into());
+    }
+    let value: serde_json::Value = serde_json::from_str(line)
+        .map_err(|e| CommandError::from(format!("devmap serve unreadable reply: {e}")))?;
+    if let Some(version) = value
+        .get("protocol_version")
+        .and_then(serde_json::Value::as_u64)
+    {
+        if version != u64::from(PROTOCOL_VERSION) {
+            return Err(format!(
+                "devmap serve speaks protocol {version}; this build speaks {PROTOCOL_VERSION}"
+            )
+            .into());
+        }
+    }
+    if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        let message = value
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("devmap serve refused merge_queue_plan");
+        return Err(message.to_string().into());
+    }
+    let result = value
+        .get("result")
+        .ok_or_else(|| CommandError::from("devmap serve merge_queue_plan reply missing result"))?;
+    serde_json::from_value(result.clone()).map_err(|e| {
+        CommandError::from(format!(
+            "devmap serve merge_queue_plan result did not match MergeQueuePlanReport: {e}"
+        ))
+    })
+}
+
+#[cfg(unix)]
+fn send_merge_queue_plan_once(
+    socket: &str,
+    frame: &[u8],
+    timeout: Duration,
+) -> Result<devmap_query::MergeQueuePlanReport, CommandError> {
+    use crate::deadline::DeadlineStream;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    if !Path::new(socket).exists() {
+        return Err("no devmap daemon is listening on this repository's endpoint".into());
+    }
+    let stream = UnixStream::connect(socket)
+        .map_err(|e| CommandError::from(format!("cannot connect to devmap serve: {e}")))?;
+    let bounded_timeout = timeout.clamp(Duration::from_millis(50), MERGE_QUEUE_PLAN_MAX_TIMEOUT);
+    let mut stream = DeadlineStream::new(stream, Instant::now() + bounded_timeout);
+    stream
+        .write_all(frame)
+        .map_err(|e| CommandError::from(format!("cannot send merge_queue_plan request: {e}")))?;
+
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                reply.extend_from_slice(&buf[..n]);
+                if reply.len() > MERGE_QUEUE_PLAN_MAX_REPLY_BYTES {
+                    return Err(format!(
+                        "devmap serve merge_queue_plan reply exceeded {MERGE_QUEUE_PLAN_MAX_REPLY_BYTES}-byte cap"
+                    )
+                    .into());
+                }
+                if reply.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(e) => {
+                return Err(format!("cannot read merge_queue_plan reply: {e}").into());
+            }
+        }
+    }
+    interpret_merge_queue_plan_reply(&reply)
+}
+
+/// Requests an AST-backed merge-queue plan from a running `devmap serve` daemon
+/// over its per-repository Unix socket with a bounded wall-clock timeout.
+#[cfg(unix)]
+pub fn merge_queue_plan(
+    repo: &Path,
+    req: &MergeQueuePlanRequest,
+    timeout: Duration,
+) -> Result<devmap_query::MergeQueuePlanReport, CommandError> {
+    validate_merge_queue_plan_request(req)?;
+    let socket = socket_path(repo)?;
+    let has_extended = !req.hot_files.is_empty() || req.budget_ms.is_some();
+    let frame = build_merge_queue_plan_frame(req, has_extended)?;
+    match send_merge_queue_plan_once(&socket, &frame, timeout) {
+        Ok(report) => Ok(report),
+        Err(err) if has_extended && err.message().contains("unknown field") => {
+            let fallback_frame = build_merge_queue_plan_frame(req, false)?;
+            send_merge_queue_plan_once(&socket, &fallback_frame, timeout)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Requests an AST-backed merge-queue plan from a running `devmap serve` daemon.
+///
+/// Unsupported on non-Unix platforms where the daemon speaks a named pipe.
+#[cfg(not(unix))]
+pub fn merge_queue_plan(
+    _repo: &Path,
+    req: &MergeQueuePlanRequest,
+    _timeout: Duration,
+) -> Result<devmap_query::MergeQueuePlanReport, CommandError> {
+    validate_merge_queue_plan_request(req)?;
+    Err(
+        "querying the devmap daemon is not supported on this platform yet; \
+         it speaks a named pipe here and Waylode has no client for it"
+            .into(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1588,5 +1873,160 @@ done
         assert_eq!(fourth["request_id"], 2);
 
         clear_mcp_client_pool();
+    }
+
+    #[test]
+    fn merge_queue_plan_frame_encodes_required_and_optional_fields() {
+        let mut hot_files = BTreeMap::new();
+        hot_files.insert("lane-a".to_string(), vec!["src/lib.rs".to_string()]);
+        let req = MergeQueuePlanRequest {
+            targets: vec!["lane-a".to_string(), "lane-b".to_string()],
+            base_ref: Some("main".to_string()),
+            limit: Some(16),
+            max_targets: Some(8),
+            include_merge_tree: true,
+            external_conflicts: vec![devmap_query::ExternalConflictPair {
+                target_a: "lane-a".to_string(),
+                target_b: "lane-b".to_string(),
+                source: "git_merge_tree".to_string(),
+                paths: vec!["notes.txt".to_string()],
+            }],
+            hot_files,
+            budget_ms: Some(1500),
+        };
+
+        let full = build_merge_queue_plan_frame(&req, true).expect("full frame");
+        let full_str = std::str::from_utf8(&full).expect("utf8");
+        assert!(full_str.ends_with('\n'));
+        assert_eq!(full_str.matches('\n').count(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(full_str.trim()).expect("json");
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["cmd"], "merge_queue_plan");
+        assert_eq!(parsed["targets"], serde_json::json!(["lane-a", "lane-b"]));
+        assert_eq!(parsed["base_ref"], "main");
+        assert_eq!(parsed["limit"], 16);
+        assert_eq!(parsed["max_targets"], 8);
+        assert_eq!(parsed["include_merge_tree"], true);
+        assert_eq!(parsed["budget_ms"], 1500);
+        assert_eq!(
+            parsed["hot_files"]["lane-a"],
+            serde_json::json!(["src/lib.rs"])
+        );
+        assert_eq!(parsed["external_conflicts"].as_array().unwrap().len(), 1);
+
+        let compat = build_merge_queue_plan_frame(&req, false).expect("compat frame");
+        let compat_val: serde_json::Value =
+            serde_json::from_str(std::str::from_utf8(&compat).unwrap().trim()).expect("json");
+        assert!(compat_val.get("budget_ms").is_none());
+        assert!(compat_val.get("hot_files").is_none());
+    }
+
+    #[test]
+    fn interpret_merge_queue_plan_reply_handles_ok_errors_and_protocol_mismatch() {
+        let report = devmap_query::MergeQueuePlanReport::degraded(
+            &["a".to_string(), "b".to_string()],
+            Some("deadbeef".to_string()),
+            "missing store",
+        );
+        let ok_line = serde_json::json!({
+            "ok": true,
+            "protocol_version": 1,
+            "result": report,
+        })
+        .to_string();
+        let parsed = interpret_merge_queue_plan_reply(format!("{ok_line}\n").as_bytes())
+            .expect("valid reply");
+        assert_eq!(parsed.status, "degraded");
+        assert_eq!(parsed.targets_requested, 2);
+
+        let mismatch = r#"{"ok":true,"protocol_version":2,"result":{}}"#;
+        let err = interpret_merge_queue_plan_reply(mismatch.as_bytes()).unwrap_err();
+        assert!(err.message().contains("protocol 2"));
+
+        let refused =
+            r#"{"ok":false,"protocol_version":1,"error":{"code":"bad_req","message":"boom"}}"#;
+        let err = interpret_merge_queue_plan_reply(refused.as_bytes()).unwrap_err();
+        assert!(err.message().contains("boom"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_queue_plan_round_trips_over_unix_socket_and_retries_unknown_field() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("ipc.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+
+        let server = std::thread::spawn(move || {
+            // Connection 1: simulate an older daemon that rejects `budget_ms`.
+            let (peer1, _) = listener.accept().expect("accept 1");
+            let mut reader1 = BufReader::new(peer1.try_clone().expect("clone"));
+            let mut line1 = String::new();
+            reader1.read_line(&mut line1).expect("read 1");
+            let req1: serde_json::Value = serde_json::from_str(line1.trim()).expect("json 1");
+            assert_eq!(req1["cmd"], "merge_queue_plan");
+            assert!(req1.get("budget_ms").is_some());
+            let mut w1 = peer1;
+            let _ = w1.write_all(
+                br#"{"ok":false,"protocol_version":1,"error":{"code":"bad_request","message":"unknown field `budget_ms`"}}"#,
+            );
+            let _ = w1.write_all(b"\n");
+            drop(w1);
+
+            // Connection 2: retry omits `budget_ms` / `hot_files` and returns verified report.
+            let (peer2, _) = listener.accept().expect("accept 2");
+            let mut reader2 = BufReader::new(peer2.try_clone().expect("clone"));
+            let mut line2 = String::new();
+            reader2.read_line(&mut line2).expect("read 2");
+            let req2: serde_json::Value = serde_json::from_str(line2.trim()).expect("json 2");
+            assert!(req2.get("budget_ms").is_none());
+            assert!(req2.get("hot_files").is_none());
+
+            let mut report = devmap_query::MergeQueuePlanReport::degraded(
+                &["lane-a".to_string(), "lane-b".to_string()],
+                Some("0123456789abcdef".to_string()),
+                "",
+            );
+            report.status = "clean".to_string();
+            report.verified = true;
+            report.degraded_reason = None;
+            report.has_conflicts = Some(false);
+            report.compatible_batches = vec![devmap_query::CompatibleBatch {
+                batch_index: 0,
+                targets: vec!["lane-a".to_string(), "lane-b".to_string()],
+                max_risk_score: 1,
+                total_risk_score: 2,
+            }];
+            let reply = serde_json::json!({
+                "ok": true,
+                "protocol_version": 1,
+                "result": report,
+            });
+            let mut w2 = peer2;
+            let _ = w2.write_all(reply.to_string().as_bytes());
+            let _ = w2.write_all(b"\n");
+        });
+
+        clear_socket_cache();
+        let _bound = bind_test_endpoint(socket.to_string_lossy().into_owned());
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_socket_cache();
+        });
+
+        let mut hot_files = BTreeMap::new();
+        hot_files.insert("lane-a".to_string(), vec!["src/a.rs".to_string()]);
+        let req = MergeQueuePlanRequest {
+            targets: vec!["lane-a".to_string(), "lane-b".to_string()],
+            base_ref: Some("main".to_string()),
+            budget_ms: Some(1200),
+            hot_files,
+            ..Default::default()
+        };
+        let report = merge_queue_plan(dir.path(), &req, Duration::from_secs(5))
+            .expect("merge_queue_plan over socket");
+        server.join().expect("server thread");
+        assert!(report.verified);
+        assert_eq!(report.status, "clean");
+        assert_eq!(report.compatible_batches.len(), 1);
     }
 }
