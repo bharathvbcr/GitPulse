@@ -1697,13 +1697,16 @@ mod tests {
             "missing user.email:\n{cfg}"
         );
 
-        // Commit inside isolated clone WITHOUT passing GIT_AUTHOR_*/GIT_COMMITTER_* env.
+        // Commit inside isolated clone WITHOUT passing GIT_AUTHOR_*/GIT_COMMITTER_* env,
+        // and with a global config that names no one either.
+        let no_identity = tmp.path().join("no-identity.gitconfig");
+        crate::test_support::env::write_git_config(&no_identity, "").unwrap();
         std::fs::write(clone_dir.join("work.txt"), "hello\n").unwrap();
         let add = std::process::Command::new("git")
             .current_dir(&clone_dir)
             .args(["add", "work.txt"])
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE)
+            .env("GIT_CONFIG_GLOBAL", &no_identity)
             .output_locked()
             .unwrap();
         assert!(add.status.success());
@@ -1712,7 +1715,7 @@ mod tests {
             .current_dir(&clone_dir)
             .args(["commit", "-m", "isolated commit"])
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE)
+            .env("GIT_CONFIG_GLOBAL", &no_identity)
             .env_remove("GIT_AUTHOR_NAME")
             .env_remove("GIT_AUTHOR_EMAIL")
             .env_remove("GIT_COMMITTER_NAME")
@@ -1740,7 +1743,7 @@ mod tests {
             .current_dir(&clone_dir)
             .args(["push", "origin", "HEAD"])
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE)
+            .env("GIT_CONFIG_GLOBAL", &no_identity)
             .output_locked()
             .unwrap();
         assert!(
