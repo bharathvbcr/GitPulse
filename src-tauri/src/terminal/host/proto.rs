@@ -793,6 +793,7 @@ mod tests {
                 degraded_reason: None,
                 slirp4netns_verified: false,
                 scoped_git_signing: false,
+                host_signing_profile: None,
                 signing_broker_endpoint: None,
             }),
         };

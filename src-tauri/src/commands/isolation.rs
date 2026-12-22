@@ -133,6 +133,7 @@ pub(crate) fn describe_policy_weakenings(
         allow_devcontainer,
         break_glass_devcontainer,
         scoped_git_signing,
+        host_signing_profile,
     } = next;
     let EgressPolicy {
         mode,
@@ -222,6 +223,9 @@ pub(crate) fn describe_policy_weakenings(
     }
     if !current.scoped_git_signing && *scoped_git_signing {
         reasons.push("enabled scoped_git_signing".to_owned());
+    }
+    if host_signing_profile.is_some() && current.host_signing_profile != *host_signing_profile {
+        reasons.push("changed host_signing_profile".to_owned());
     }
     for (name, was, now) in [
         ("memory_mib", current.limits.memory_mib, *memory_mib),

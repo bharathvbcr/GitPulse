@@ -2060,6 +2060,7 @@ mod tests {
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
+            host_signing_profile: None,
             signing_broker_endpoint: None,
         }
     }
@@ -2115,6 +2116,7 @@ mod tests {
                 degraded_reason: None,
                 slirp4netns_verified: false,
                 scoped_git_signing: false,
+                host_signing_profile: None,
                 signing_broker_endpoint: None,
             };
             let err = wrap_command("/bin/sh", &[], &spec).unwrap_err();

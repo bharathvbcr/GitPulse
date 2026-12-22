@@ -6097,8 +6097,19 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     .clone()
                     .unwrap_or_else(|| session_id.clone());
                 let signing_token = crate::terminal::orchestrate::mint_session_token()?;
+                let signing_profile = match effective_spec.host_signing_profile.clone() {
+                    Some(profile) => profile,
+                    None => crate::isolation::effective::effective_isolation_policy()
+                        .map_err(CommandError::plain)?
+                        .host_signing_profile
+                        .ok_or_else(|| {
+                            CommandError::plain(
+                                "Fail-closed: scoped_git_signing is enabled but no host_signing_profile is configured in isolation policy",
+                            )
+                        })?,
+                };
                 let host_signer =
-                    crate::isolation::git_signing_broker::HostSigner::from_host_git_config(&repo)
+                    crate::isolation::git_signing_broker::HostSigner::from_policy(&signing_profile)
                         .map_err(CommandError::plain)?;
                 let helper_bin = resolve_signing_helper_binary().map_err(CommandError::plain)?;
                 let signing_dir = crate::isolation::git_boundary::default_container_lane_root(
@@ -6274,19 +6285,28 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         }
                         let _ = std::fs::remove_dir_all(&lane_root);
                     })?;
-                let host_signer =
-                    match crate::isolation::git_signing_broker::HostSigner::from_host_git_config(
-                        &repo,
-                    ) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            if let Some(tx) = proxy_shutdown {
-                                let _ = tx.send(());
-                            }
-                            let _ = std::fs::remove_dir_all(&lane_root);
-                            return Err(CommandError::plain(err));
+                let signing_profile_res = match spec.host_signing_profile.clone() {
+                    Some(profile) => Ok(profile),
+                    None => crate::isolation::effective::effective_isolation_policy().and_then(
+                        |policy| {
+                            policy.host_signing_profile.ok_or_else(|| {
+                                "Fail-closed: scoped_git_signing is enabled but no host_signing_profile is configured in isolation policy".to_owned()
+                            })
+                        },
+                    ),
+                };
+                let host_signer = match signing_profile_res.and_then(|profile| {
+                    crate::isolation::git_signing_broker::HostSigner::from_policy(&profile)
+                }) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        if let Some(tx) = proxy_shutdown {
+                            let _ = tx.send(());
                         }
-                    };
+                        let _ = std::fs::remove_dir_all(&lane_root);
+                        return Err(CommandError::plain(err));
+                    }
+                };
                 let signing_dir = lane_root.join("signing");
                 if let Err(err) = write_container_signing_helper(&signing_dir) {
                     if let Some(tx) = proxy_shutdown {
@@ -10193,6 +10213,7 @@ mod tests {
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
+            host_signing_profile: None,
             signing_broker_endpoint: None,
         }
     }
@@ -15977,6 +15998,7 @@ mod tests {
                 degraded_reason: None,
                 slirp4netns_verified: false,
                 scoped_git_signing: false,
+                host_signing_profile: None,
                 signing_broker_endpoint: None,
             };
 
@@ -16100,6 +16122,7 @@ mod tests {
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
+            host_signing_profile: None,
             signing_broker_endpoint: None,
         };
         let cmd = super::prepare_os_sandbox_pty_command(
@@ -16336,6 +16359,7 @@ mod tests {
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
+            host_signing_profile: None,
             signing_broker_endpoint: None,
         };
 
