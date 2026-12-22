@@ -1810,3 +1810,6 @@ fn redacted(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
 #[cfg(test)]
 #[path = "transcripts_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod write_cost_tests;
