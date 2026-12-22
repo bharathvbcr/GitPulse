@@ -1988,12 +1988,19 @@ mod tests {
         let repo_s = repo.to_str().unwrap();
 
         let judged = std::sync::Mutex::new(Vec::<Vec<String>>::new());
-        let gate = |r: &str, argv: &GateArgv<'_>| {
+        let gate = |_: &str, argv: &GateArgv<'_>| {
             judged
                 .lock()
                 .unwrap()
                 .push(argv.iter().map(|word| word.to_string()).collect());
-            crate::harness::guard_argv(r, argv)
+            // What the gate is shown is the question here, not what it answers.
+            Ok(crate::harness::PolicyVerdict::from_decision(
+                &argv.full().join(" "),
+                crate::harness::protocol::RawDecision {
+                    action: "allow".into(),
+                    ..Default::default()
+                },
+            ))
         };
         let sparse = repo.with_file_name("sparse");
         add_worktree_guarded(
