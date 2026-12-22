@@ -5,7 +5,6 @@ edition = "2021"
 description = "Terminal engine above the grid: smooth scrolling and the per-row cached frame builder"
 license = "MIT OR Apache-2.0"
 publish = false
-workspace = "../waylode-term-wasm"
 
 [lib]
 name = "waylode_term_core"

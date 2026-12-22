@@ -176,6 +176,19 @@ impl Screen {
         if !wanted || on_nothing || event.col >= self.cols || event.row >= self.rows {
             return false;
         }
+        // A pointer that moves within a cell has told the program everything already.
+        let same = |told: MouseEvent| {
+            let here = if self.mouse_encoding == MouseEncoding::SgrPixels {
+                (told.x, told.y) == (event.x, event.y)
+            } else {
+                (told.col, told.row) == (event.col, event.row)
+            };
+            here && (told.kind, told.button, told.mods) == (kind, button, event.mods)
+        };
+        if kind == MouseKind::Move && self.mouse_told.get().is_some_and(same) {
+            return false;
+        }
+        self.mouse_told.set(Some(event));
         let mut code =
             u32::from(mods.shift()) * 4 + u32::from(mods.alt()) * 8 + u32::from(mods.ctrl()) * 16;
         code |= match kind {

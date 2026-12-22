@@ -302,7 +302,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
-            crates/waylode-term-wasm
+            crates/waylode-term
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
@@ -408,16 +408,16 @@ jobs:
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: cargo clippy --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --all-targets -- -D warnings
 
-      # crates/waylode-term-wasm is the workspace of the four terminal engine
+      # crates/waylode-term is the workspace of the four terminal engine
       # crates. The app ships their committed wasm build; `check:term-wasm`
       # (scripts/build-term-wasm.test.ts) ties that file to these sources.
       - name: Terminal Engine Format Check
         if: ${{ !cancelled() && runner.os != 'Windows' }}
-        run: cargo fmt --manifest-path crates/waylode-term-wasm/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path crates/waylode-term/Cargo.toml --all -- --check
 
       - name: Terminal Engine Clippy
         if: ${{ !cancelled() && runner.os != 'Windows' }}
-        run: cargo clippy --manifest-path crates/waylode-term-wasm/Cargo.toml --workspace --locked --all-targets -- -D warnings
+        run: cargo clippy --manifest-path crates/waylode-term/Cargo.toml --workspace --locked --all-targets -- -D warnings
 
       # src-tauri/crates/waylode-vt (the terminal state core, wired into the app
       # in a later milestone) is a path crate with its own Cargo.lock; nothing
@@ -484,7 +484,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
-            crates/waylode-term-wasm
+            crates/waylode-term
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
@@ -647,7 +647,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
-            crates/waylode-term-wasm
+            crates/waylode-term
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
@@ -713,7 +713,7 @@ jobs:
 
       - name: Terminal Engine Tests
         if: ${{ !cancelled() }}
-        run: cargo test --manifest-path crates/waylode-term-wasm/Cargo.toml --workspace --locked --no-fail-fast -- --test-threads=1
+        run: cargo test --manifest-path crates/waylode-term/Cargo.toml --workspace --locked --no-fail-fast -- --test-threads=1
 
       - name: Terminal State Crate Tests
         if: ${{ !cancelled() }}
@@ -1044,7 +1044,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
-            crates/waylode-term-wasm
+            crates/waylode-term
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
@@ -1326,7 +1326,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
-            crates/waylode-term-wasm
+            crates/waylode-term
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
@@ -1395,7 +1395,16 @@ jobs:
 
       - name: Terminal Engine Tests
         if: ${{ !cancelled() }}
-        run: cargo test --manifest-path crates/waylode-term-wasm/Cargo.toml --workspace --locked --no-fail-fast -- --test-threads=1
+        run: cargo test --manifest-path crates/waylode-term/Cargo.toml --workspace --locked --no-fail-fast -- --test-threads=1
+
+      # The app ships the committed module, so these sources have to give those bytes.
+      - name: Terminal Engine WebAssembly Target
+        if: ${{ !cancelled() }}
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Terminal Engine Module Rebuild
+        if: ${{ !cancelled() }}
+        run: node scripts/build-term-wasm.mjs --check --rebuild
 
       - name: Terminal State Crate Tests
         if: ${{ !cancelled() }}

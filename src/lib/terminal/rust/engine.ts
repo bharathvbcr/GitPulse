@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * Typed access to `crates/waylode-term-wasm`. No terminal logic: it moves bytes
+ * Typed access to `crates/waylode-term/wasm`. No terminal logic: it moves bytes
  * into the module's scratch buffer and reads the tables it fills. The exports
  * and the word layouts are documented there (`src/lib.rs`), and nowhere else.
  */

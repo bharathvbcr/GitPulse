@@ -413,3 +413,47 @@ fn holding_output_back_changes_nothing_in_the_end() {
         assert_eq!(sent(&mut pane), b"\x1b[10;5R", "in pieces of {step}");
     }
 }
+
+#[test]
+fn a_pointer_that_stays_in_its_cell_is_told_once() {
+    let moves = |pane: &mut Pane, at: &[(f64, f64)]| {
+        for point in at {
+            pane.pointer(Pointer::Move, 0, *point, NONE, 0, 0.0);
+        }
+        String::from_utf8(sent(pane)).unwrap()
+    };
+    let mut pane = pane();
+    pane.feed(b"\x1b[?1003h\x1b[?1006h", 0.0);
+    // The second is another pixel of the same cell; coming back to a cell is news again.
+    assert_eq!(
+        moves(
+            &mut pane,
+            &[(12.0, 5.0), (15.0, 9.0), (25.0, 5.0), (12.0, 5.0)]
+        ),
+        "\x1b[<35;2;1M\x1b[<35;3;1M\x1b[<35;2;1M"
+    );
+    pane.pointer(Pointer::Move, 0, (12.0, 5.0), SHIFT, 0, 0.0);
+    assert_eq!(
+        sent(&mut pane),
+        b"\x1b[<39;2;1M",
+        "another modifier is news"
+    );
+    // A program that asked for pixels is told each one.
+    pane.feed(b"\x1b[?1016h", 0.0);
+    assert_eq!(
+        moves(&mut pane, &[(13.0, 5.0), (13.0, 5.0), (14.0, 5.0)]),
+        "\x1b[<35;13;5M\x1b[<35;14;5M"
+    );
+    // A second press on the same cell is always news.
+    for _ in 0..2 {
+        pane.pointer(Pointer::Down, 0, (14.0, 5.0), NONE, 1, 0.0);
+        pane.pointer(Pointer::Up, 0, (14.0, 5.0), NONE, 1, 0.0);
+    }
+    assert_eq!(
+        String::from_utf8(sent(&mut pane))
+            .unwrap()
+            .matches('M')
+            .count(),
+        2
+    );
+}

@@ -82,7 +82,7 @@ const WORKTREE_MANIFEST = "crates/waylode-worktree/Cargo.toml";
 // Likewise its own workspace, Cargo.lock and target dir.
 const GATE_PROXY_MANIFEST = "crates/waylode-gate-proxy/Cargo.toml";
 // The workspace of the four terminal engine crates.
-const TERM_ENGINE_MANIFEST = "crates/waylode-term-wasm/Cargo.toml";
+const TERM_ENGINE_MANIFEST = "crates/waylode-term/Cargo.toml";
 // A path crate under src-tauri/crates with its own Cargo.lock and target dir; not a src-tauri member.
 const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
 
@@ -421,6 +421,13 @@ export const GATES = [
     program: "cargo",
     args: ["test", "--manifest-path", TERM_ENGINE_MANIFEST, "--workspace", "--locked", "--no-fail-fast", "--", "--test-threads=1"],
     covers: [`cargo test --manifest-path ${TERM_ENGINE_MANIFEST} --workspace --locked --no-fail-fast -- --test-threads=1`],
+  },
+  {
+    id: "term-engine-rebuild",
+    name: "Terminal engine module rebuilt and compared",
+    program: "node",
+    args: ["scripts/build-term-wasm.mjs", "--check", "--rebuild"],
+    covers: ["node scripts/build-term-wasm.mjs --check --rebuild"],
   },
   {
     id: "vt-fmt",

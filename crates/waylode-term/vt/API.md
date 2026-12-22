@@ -60,10 +60,10 @@ On purpose, because xterm.js is wrong or a program cannot tell:
 ## Tests
 
 ```sh
-M=crates/waylode-term-vt/Cargo.toml
+M=crates/waylode-term/vt/Cargo.toml
 cargo test --manifest-path $M -- --test-threads=2
 cargo build --release --example replay --manifest-path $M
-bun crates/waylode-term-vt/tests/differential.ts <target>/release/examples/replay [cases] [seed]
+bun crates/waylode-term/vt/tests/differential.ts <target>/release/examples/replay [cases] [seed]
 ```
 
 ## Speed

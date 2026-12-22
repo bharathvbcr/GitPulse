@@ -8,7 +8,7 @@
 //! Coverage masks for the characters a terminal has to draw itself, because
 //! font glyphs leave seams between cells.
 //!
-//! [`mask`] fills one atlas slot (see `waylode-term-core/DRAW.md`, "Atlas").
+//! [`mask`] fills one atlas slot (see `../core/DRAW.md`, "Atlas").
 //! All ink stays inside the cell box of the slot.
 
 #![forbid(unsafe_code)]

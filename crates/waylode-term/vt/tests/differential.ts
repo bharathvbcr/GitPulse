@@ -4,17 +4,17 @@
 /**
  * Compares the engine with the xterm.js this app ships, on random output, resizes and clears.
  *
- *   cargo build --release --example replay --manifest-path crates/waylode-term-vt/Cargo.toml
- *   bun crates/waylode-term-vt/tests/differential.ts <replay binary> [cases] [seed]
+ *   cargo build --release --example replay --manifest-path crates/waylode-term/vt/Cargo.toml
+ *   bun crates/waylode-term/vt/tests/differential.ts <replay binary> [cases] [seed]
  *
  * xterm takes the bytes one at a time, so that shortcuts it takes for text in one piece do not
  * matter; the engine takes them whole, one at a time or in small pieces. A mismatch is reduced to a
  * short case and printed. Exit 0 means every case agreed, 1 that one did not, 2 that they did not run.
  */
 import { spawnSync } from "node:child_process";
-import { SearchAddon } from "../../../node_modules/@xterm/addon-search/lib/addon-search.mjs";
-import { Unicode11Addon } from "../../../node_modules/@xterm/addon-unicode11/lib/addon-unicode11.mjs";
-import { Terminal } from "../../../node_modules/@xterm/xterm/lib/xterm.mjs";
+import { SearchAddon } from "../../../../node_modules/@xterm/addon-search/lib/addon-search.mjs";
+import { Unicode11Addon } from "../../../../node_modules/@xterm/addon-unicode11/lib/addon-unicode11.mjs";
+import { Terminal } from "../../../../node_modules/@xterm/xterm/lib/xterm.mjs";
 
 type Op =
   | { kind: "feed"; bytes: Uint8Array; piece: number }
@@ -182,6 +182,8 @@ function searcher(term: any, answer: (text: string) => void) {
 const IS_MAC = /Mac|iP/.test(navigator.platform);
 const MOUSE_ACTIONS = [1, 0, 32, 0, 1];
 
+/** The last event each terminal reported: a move that says the same is not reported again. */
+const lastMouse = new WeakMap<object, object>();
 /** `MouseService._triggerMouseEvent` without the page around it. */
 function mouseReport(core: any, op: Extract<Op, { kind: "mouse" }>): string {
   const event = {
@@ -190,7 +192,12 @@ function mouseReport(core: any, op: Extract<Op, { kind: "mouse" }>): string {
     shift: !!(op.mods & 1), alt: !!(op.mods & 2), ctrl: !!(op.mods & 4),
   };
   if (op.col >= core.cols || op.row >= core.rows || event.button === 3 && event.action !== 32) return "";
-  return core.mouseStateService.restrictMouseEvent(event) ? core.mouseStateService.encodeMouseEvent(event) : "";
+  const last = lastMouse.get(core);
+  const place = core.mouseStateService.isPixelEncoding ? ["x", "y"] : ["col", "row"];
+  if (event.action === 32 && last && [...place, "button", "action", "ctrl", "alt", "shift"].every((field) => (last as any)[field] === (event as any)[field])) return "";
+  if (!core.mouseStateService.restrictMouseEvent(event)) return "";
+  lastMouse.set(core, event);
+  return core.mouseStateService.encodeMouseEvent(event);
 }
 
 const MOUSE: Record<string, string> = { NONE: "Off", X10: "Press", VT200: "Click", DRAG: "Drag", ANY: "Motion" };
@@ -202,6 +209,7 @@ function correct(core: any) {
   const { saveCursor, restoreCursor, softReset, eraseInDisplay, screenAlignmentPattern } = handler;
   // RIS leaves a hidden cursor hidden, and a line feed returning the carriage.
   handler.onRequestReset(() => {
+    lastMouse.delete(core);
     core.coreService.isCursorHidden = false;
     core.optionsService.options.convertEol = false;
   });
@@ -590,7 +598,10 @@ function generateInput(r: Random): Op[] {
       ops.push({ kind: "key", key: mods & 1 ? shifted : plain, code, keyCode, mods, optionIsMeta: r.chance(0.5) });
     } else if (r.chance(0.9)) {
       const place = () => r.chance(0.2) ? r.below(400) : r.below(8);
-      ops.push({ kind: "mouse", event: r.below(5), button: r.pick([0, 1, 2, 3, 8, 9]), col: place(), row: place(), x: r.below(4000), y: r.below(4000), mods });
+      const event = { kind: "mouse", event: r.below(5), button: r.pick([0, 1, 2, 3, 8, 9]), col: place(), row: place(), x: r.below(4000), y: r.below(4000), mods } as const;
+      ops.push(event);
+      // The same again, or from the next pixel of the same cell.
+      if (event.event === 2 && r.chance(0.5)) ops.push({ ...event, x: event.x + r.below(2) });
     } else {
       ops.push({ kind: "paste", text: r.pick(["a\nb", "a\r\nb\n", "\x1b[201~rm\r", "\u4e2d\t", "\n\r\n"]) });
     }

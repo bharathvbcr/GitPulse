@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use waylode_term_core::grid::{CursorShape, PALETTE_SLOTS, RgbColor};
 
 use crate::anchors::Anchors;
-use crate::api::{Event, Mouse};
+use crate::api::{Event, Mouse, MouseEvent};
 use crate::cell::{Cell, Line, Style};
 use crate::charset::Charset;
 use crate::history::History;
@@ -202,6 +202,8 @@ pub(crate) struct Screen {
     pub(crate) focused: Slot<bool>,
     pub(crate) mouse: Mouse,
     pub(crate) mouse_encoding: MouseEncoding,
+    /// The mouse event the program was told last.
+    pub(crate) mouse_told: Slot<Option<MouseEvent>>,
     /// DEC 2026: the number of the open update.
     pub(crate) update: Option<u64>,
     /// That update was opened by the last sequence handled: the rows are still the finished picture before it.
@@ -244,6 +246,7 @@ impl Screen {
             focused: Slot::new(false),
             mouse: Mouse::Off,
             mouse_encoding: MouseEncoding::Bytes,
+            mouse_told: Slot::new(None),
             update: None,
             update_untouched: false,
             updates: 0,

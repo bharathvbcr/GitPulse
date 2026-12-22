@@ -3,25 +3,29 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * Builds the terminal engine (`crates/waylode-term-wasm`) into
+ * Builds the terminal engine (`crates/waylode-term/wasm`) into
  * `src/lib/terminal/rust/waylode_term.wasm`, and records what it was built from.
  *
  *   bun run build:term-wasm           build
  *   bun run check:term-wasm           is the committed module built from these sources?
+ *   bun run check:term-wasm --rebuild builds it again and compares the bytes
  *
- * The module is committed, so building the app needs no wasm toolchain; the
- * check compares a hash of the sources, so a forgotten rebuild fails.
+ * The module is committed, so building the app needs no wasm toolchain. The
+ * check compares a hash of the sources with the one recorded at the build, so
+ * a forgotten rebuild fails; it believes the record. `--rebuild` believes
+ * nothing: the pinned toolchain gives the same bytes from any folder, because
+ * no path of the machine that built it goes into the module.
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const OUT = "src/lib/terminal/rust/waylode_term.wasm";
 const STAMP = "src/lib/terminal/rust/waylode_term.wasm.json";
-export const TERM_CRATES = ["waylode-term-core", "waylode-term-glyphs", "waylode-term-vt", "waylode-term-wasm"];
+export const TERM_CRATES = ["core", "glyphs", "vt", "wasm"];
 const TARGET = "wasm32-unknown-unknown";
 /** In every webview the app runs in: SIMD since Safari 16.4 and Chrome 91, bulk memory since Safari 15 and Chrome 75. */
 const RUSTFLAGS = "-C target-feature=+simd128,+bulk-memory";
@@ -39,10 +43,10 @@ export function sourceFiles(root) {
     }
   };
   for (const crate of TERM_CRATES) {
-    files.push(`crates/${crate}/Cargo.toml`);
-    walk(`crates/${crate}/src`);
+    files.push(`crates/waylode-term/${crate}/Cargo.toml`);
+    walk(`crates/waylode-term/${crate}/src`);
   }
-  files.push("crates/waylode-term-wasm/Cargo.lock");
+  files.push("crates/waylode-term/Cargo.toml", "crates/waylode-term/Cargo.lock", "rust-toolchain.toml");
   return files.sort();
 }
 
@@ -65,22 +69,49 @@ export function staleness(root) {
   return null;
 }
 
-function build() {
-  const manifest = path.join(ROOT, "crates/waylode-term-wasm/Cargo.toml");
-  const target = process.env.CARGO_TARGET_DIR ?? path.join(ROOT, ".gitpulse/scratch/target-term-wasm");
-  execFileSync("cargo", ["build", "--release", "--locked", "--target", TARGET, "--manifest-path", manifest], {
+/** The module these sources give, built in `target`. @param {string} target */
+function compile(target) {
+  const manifest = path.join(ROOT, "crates/waylode-term/Cargo.toml");
+  const { RUSTFLAGS: _ignored, ...env } = process.env;
+  execFileSync("cargo", ["build", "--release", "--locked", "--package", "waylode-term-wasm", "--target", TARGET, "--manifest-path", manifest], {
     stdio: "inherit",
-    env: { ...process.env, CARGO_TARGET_DIR: target, CARGO_INCREMENTAL: "0", RUSTFLAGS },
+    env: {
+      ...env, CARGO_TARGET_DIR: target, CARGO_INCREMENTAL: "0",
+      // Separated by U+001F, so a folder with a space in its name stays one flag.
+      CARGO_ENCODED_RUSTFLAGS: [...RUSTFLAGS.split(" "), `--remap-path-prefix=${path.resolve(ROOT)}=/waylode`].join("\x1f"),
+    },
   });
-  copyFileSync(path.join(target, TARGET, "release/waylode_term_wasm.wasm"), path.join(ROOT, OUT));
-  const module = readFileSync(path.join(ROOT, OUT));
+  return readFileSync(path.join(target, TARGET, "release/waylode_term_wasm.wasm"));
+}
+
+const targetDir = () => path.resolve(process.env.CARGO_TARGET_DIR ?? path.join(ROOT, ".gitpulse/scratch/target-term-wasm"));
+
+function build() {
+  const module = compile(targetDir());
+  writeFileSync(path.join(ROOT, OUT), module);
   writeFileSync(path.join(ROOT, STAMP), `${JSON.stringify({ sources: sourceHash(ROOT), module: sha256(module) }, null, 2)}\n`);
-  console.log(`${OUT}: ${(statSync(path.join(ROOT, OUT)).size / 1024).toFixed(0)} KiB`);
+  console.log(`${OUT}: ${(module.length / 1024).toFixed(0)} KiB`);
+}
+
+/** Exits 1 unless the sources give the committed module, byte for byte. */
+function rebuild() {
+  // Its own folder under the target, emptied first: an earlier build's output must not answer for this one.
+  const target = path.join(targetDir(), "rebuild");
+  rmSync(target, { recursive: true, force: true });
+  try {
+    const [made, committed] = [compile(target), readFileSync(path.join(ROOT, OUT))];
+    if (made.equals(committed)) { console.log(`${OUT} is what these sources build: sha256 ${sha256(committed)}`); return; }
+    console.error(`${OUT} is not what these sources build here: ${committed.length} bytes, sha256 ${sha256(committed)}; built ${made.length} bytes, sha256 ${sha256(made)}.`);
+    process.exitCode = 1;
+  } finally {
+    rmSync(target, { recursive: true, force: true });
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.includes("--check")) {
     const problem = staleness(ROOT);
     if (problem) { console.error(`${problem}. Run \`bun run build:term-wasm\`.`); process.exit(1); }
+    if (process.argv.includes("--rebuild")) rebuild();
   } else build();
 }

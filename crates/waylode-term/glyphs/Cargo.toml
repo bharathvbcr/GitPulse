@@ -6,7 +6,6 @@ rust-version = "1.85"
 description = "Coverage masks for the characters a terminal draws itself: box drawing, blocks, braille, Powerline and sextants"
 license = "MIT OR Apache-2.0"
 publish = false
-workspace = "../waylode-term-wasm"
 
 [lib]
 name = "waylode_term_glyphs"

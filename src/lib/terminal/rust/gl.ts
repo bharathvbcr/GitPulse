@@ -3,7 +3,7 @@
 
 /**
  * The WebGL2 side of the Rust terminal: uploads the instances Rust wrote and
- * draws them. The memory layout is `crates/waylode-term-core/DRAW.md`; nothing
+ * draws them. The memory layout is `crates/waylode-term/core/DRAW.md`; nothing
  * here knows what a character, a style or a selection is.
  *
  * Three passes over the same instance buffer, each one draw call: cell

@@ -155,6 +155,45 @@ export async function workerChecks(host: HTMLElement, report: Check) {
     term.dispose();
   }
 
+  // A program that asked for the mouse is told what xterm would tell it, for the same events on the same cells.
+  for (const [name, modes] of [["clicks", "\x1b[?1000h\x1b[?1006h"], ["drags", "\x1b[?1002h\x1b[?1006h"], ["every move", "\x1b[?1003h\x1b[?1006h"], ["clicks in the old encoding", "\x1b[?1000h"]] as const) {
+    const { term, sent } = open(host);
+    term.onBinary((text) => sent.push(text));
+    const other = xterm();
+    const beside = host.appendChild(document.createElement("div"));
+    other.open(beside);
+    const theirs: string[] = [];
+    other.onData((text) => theirs.push(text));
+    other.onBinary((text) => theirs.push(text));
+    await Promise.all([written(term, modes), written(other, modes)]);
+    await until(() => term.modes.mouseTrackingMode === "any");
+    const play = (element: HTMLElement) => {
+      const screen = element.querySelector<HTMLElement>(".xterm-screen") ?? element;
+      const at = (type: string, col: number, row: number, init: MouseEventInit = {}) => {
+        const box = screen.getBoundingClientRect();
+        const x = box.left + (col + 0.5) * box.width / COLS, y = box.top + (row + 0.5) * box.height / ROWS;
+        const both = { clientX: x, clientY: y, bubbles: true, cancelable: true, detail: 1, ...init };
+        screen.dispatchEvent(type === "wheel" ? new WheelEvent(type, { ...both, deltaY: 200, deltaMode: 0 }) : new MouseEvent(type, both));
+      };
+      at("mousemove", 2, 2);
+      at("mousedown", 4, 3, { buttons: 1 });
+      at("mousemove", 6, 3, { buttons: 1, movementX: 20 });
+      at("mousemove", 6, 3, { buttons: 1, movementX: 1 });
+      at("mousemove", 9, 5, { buttons: 1, movementX: 30 });
+      at("mouseup", 9, 5);
+      at("mousedown", 60, 20, { button: 2, buttons: 2, ctrlKey: true });
+      at("mouseup", 60, 20, { button: 2, ctrlKey: true });
+    };
+    play(term.element);
+    play(other.element!);
+    await until(() => sent.join("").length >= theirs.join("").length);
+    await frames(3);
+    check(`a program that follows ${name} is told what xterm tells it`, () => theirs.length > 0 && sent.join("") === theirs.join(""), () => ({ rust: sent.join("").replaceAll("\x1b", "^["), xterm: theirs.join("").replaceAll("\x1b", "^[") }));
+    term.dispose();
+    other.dispose();
+    beside.remove();
+  }
+
   {
     // A program redrawing its whole screen as one synchronized update a frame, each write ending
     // in the middle of one. Every row of a frame has that frame's colour, so a picture with two is half drawn.
