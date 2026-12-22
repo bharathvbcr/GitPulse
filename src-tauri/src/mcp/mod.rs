@@ -7991,7 +7991,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             }))
         }
         "waylode_kickoff_agent" => {
-            let a: KickoffAgentArgs = parse(name, arguments)?;
+            let mut a: KickoffAgentArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
@@ -8010,6 +8010,12 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 slug.truncate(64);
             }
             let thread_key = format!("handoff-{slug}");
+            let names_none = |list: &Option<Vec<String>>| list.as_ref().is_none_or(Vec::is_empty);
+            if names_none(&a.claimed_files) && names_none(&a.claimed_symbols) {
+                let (files, symbols) = a2a::claims_held_by(&a.repo_path, &a.to_agent)?;
+                a.claimed_files = Some(files);
+                a.claimed_symbols = Some(symbols);
+            }
             let repeated = a2a::is_repeated_kickoff(
                 &a.repo_path,
                 &thread_key,
@@ -8024,6 +8030,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             if !repeated {
                 a2a::refuse_replacing_claims(&a.repo_path, &a.to_agent)?;
             }
+            // No session of the target runs with the claims it holds, so they are for this
+            // launch, unless another kickoff already launched it with them.
+            let own_claims = (repeated || !a2a::claims_are_launched(&a.repo_path, &a.to_agent)?)
+                .then(|| a.to_agent.clone());
             let instructions = a
                 .instructions
                 .as_deref()
@@ -8057,14 +8067,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     candidate_files: a.claimed_files.clone().unwrap_or_default(),
                     candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
                     scope_source: crate::preflight_policy::PreflightScopeSource::default(),
-                    // Its own earlier claims count too, because this replaces them, unless
-                    // they are this kickoff's.
-                    exclude_agent_id: repeated.then(|| a.to_agent.clone()),
+                    exclude_agent_id: own_claims.clone(),
                     exclude_session_id: None,
-                    // A transferred claim is recorded under the target's name
-                    // as a run, so the claim made for this launch reads
-                    // `run:<to_agent>` and would otherwise hold it back.
-                    exclude_run_id: Some(a.to_agent.clone()),
+                    // A transferred claim is also recorded under the target's name as a
+                    // run, `run:<to_agent>`.
+                    exclude_run_id: own_claims,
                     isolate_worktree: a.isolate_worktree.unwrap_or(true),
                 },
                 task_id: Some(a.task_id.clone()),
@@ -21014,6 +21021,59 @@ mod deferral_retry_tests {
             let answer = kickoff_after_transfer(target, target);
             assert!(answer.get("refused").is_none(), "{target}: {answer}");
         }
+    }
+
+    /// A kickoff that names no files keeps the claims handed to its target, and is still held
+    /// by another agent's claim on a file its instructions name.
+    #[test]
+    fn a_kickoff_that_keeps_claims_is_held_by_a_file_its_instructions_name() {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        for file in ["src/mine.rs", "src/shared.rs"] {
+            std::fs::write(repo.path().join(file), "").unwrap();
+            crate::test_support::git_in(repo.path(), &["add", file]);
+        }
+        crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "seed"]);
+        for (agent, file) in [
+            ("claude:other", "src/mine.rs"),
+            ("claude:sibling", "src/shared.rs"),
+        ] {
+            crate::engine::agent_bus::register_or_update_lane(
+                repo_path,
+                agent,
+                "main",
+                None,
+                &[],
+                &[file.to_string()],
+                &[],
+            )
+            .unwrap();
+        }
+        let kickoff = |instructions: &str| {
+            handle_tool_call(
+                "waylode_kickoff_agent",
+                &json!({
+                    "repo_path": repo_path,
+                    "from_agent": "claude:lead",
+                    "to_agent": "claude:other",
+                    "task_id": "task-1",
+                    "branch": "feat/new",
+                    "instructions": instructions,
+                    "isolate_worktree": false,
+                }),
+            )
+            .expect("the kickoff answers")
+        };
+        let held = kickoff("Update `src/shared.rs` to handle timeouts");
+        assert_eq!(held["code"], "preflight_conflict", "{held}");
+        let launched = kickoff("Finish what you were given");
+        assert_eq!(launched["ok"], true, "{launched}");
+        assert_eq!(
+            launched["claim"]["claimed_files"],
+            json!(["src/mine.rs"]),
+            "{launched}"
+        );
     }
 
     /// Another agent's claim still holds the launch, however alike the names.
