@@ -107,7 +107,7 @@ struct Call<'r> {
     merge_bases: HashMap<(usize, usize), Vec<Oid>>,
     virtual_bases: HashMap<(Oid, Oid), Option<Oid>>,
     attributes: HashMap<Vec<u8>, MergeAttribute>,
-    /// Part of every remembered answer: the settings a text merge reads.
+    /// Part of every remembered answer: what [`settings`] gave.
     cache_scope: Vec<u8>,
 }
 
@@ -135,22 +135,21 @@ impl<'r> Call<'r> {
         if git.workdir().is_none() {
             return Err("a bare repository keeps its attributes somewhere else".into());
         }
-        let config = git.config_snapshot();
-        if config.boolean("merge.renormalize") == Some(true) {
-            return Err("merge.renormalize rewrites files before they are compared".into());
+        let cache_scope = settings(repo, deadline)?;
+        if let Some(value) = setting(&cache_scope, "merge.renormalize") {
+            if !matches!(
+                &value.to_ascii_lowercase()[..],
+                b"false" | b"no" | b"off" | b"0" | b""
+            ) {
+                return Err("merge.renormalize rewrites files before they are compared".into());
+            }
         }
-        let rename_limit_set = ["merge.renameLimit", "diff.renameLimit"]
-            .iter()
-            .any(|name| config.string(*name).is_some());
-        if config.string("merge.default").is_some() {
+        if setting(&cache_scope, "merge.default").is_some() {
             return Err("merge.default names a driver, which may read the path".into());
         }
-        // The one setting that can change whether two texts merge.
-        let mut cache_scope = config
-            .string("merge.conflictStyle")
-            .map(|style| style.to_vec())
-            .unwrap_or_default();
-        cache_scope.push(0);
+        let rename_limit_set = ["merge.renamelimit", "diff.renamelimit"]
+            .iter()
+            .any(|name| setting(&cache_scope, name).is_some());
 
         let mut heads: HashMap<String, usize> = HashMap::new();
         let mut head_ids = Vec::new();
@@ -171,7 +170,6 @@ impl<'r> Call<'r> {
             .and_then(|_| store.write_buf(gix::objs::Kind::Blob, b""))
             .and_then(|_| store.write_buf(gix::objs::Kind::Blob, plan::DIR_CHANGED))
             .map_err(|e| e.to_string())?;
-        drop(config);
         Ok(Self {
             repo,
             deadline,
@@ -632,6 +630,40 @@ fn collision_key(scope: &[u8], content: &Content) -> Result<Oid, String> {
     }
     gix::objs::compute_hash(content.a.oid.kind(), gix::objs::Kind::Blob, &key)
         .map_err(|e| e.to_string())
+}
+
+/// Every setting that can change what a merge does, as `git config -z` lists them.
+/// Git is asked, and not this process's own reader: a git may be built to keep the
+/// system's settings in a place of its own.
+pub(super) fn settings(repo: &Path, deadline: Instant) -> Result<Vec<u8>, String> {
+    let wanted = r"^(merge|diff|attr)\.|^core\.(attributesfile|ignorecase)$";
+    let run = ask(
+        repo,
+        &["config", "-z", "--get-regexp", wanted],
+        b"",
+        deadline,
+    )?;
+    match run.status_code {
+        // 1 is "none of these is set".
+        0 | 1 => Ok(run.stdout),
+        code => Err(format!("git config ended with {code}")),
+    }
+}
+
+/// The value in force of the setting `name`, in lower case, among [`settings`].
+/// One that is named without a value is `true`.
+pub(super) fn setting<'s>(settings: &'s [u8], name: &str) -> Option<&'s [u8]> {
+    let entries = settings
+        .split(|b| *b == 0)
+        .filter(|entry| !entry.is_empty());
+    entries.rev().find_map(|entry| {
+        let rest = entry.strip_prefix(name.as_bytes())?;
+        match rest.split_first() {
+            None => Some(&b"true"[..]),
+            Some((b'\n', value)) => Some(value),
+            Some(_) => None,
+        }
+    })
 }
 
 /// Runs git in the time left. Its whole output is there, or this is an error; the

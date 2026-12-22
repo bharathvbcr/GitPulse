@@ -138,6 +138,13 @@ struct Candidates {
     /// Something was gained more often than lost, so that a copy is left which
     /// another lost file may be paired with.
     copy_left: bool,
+    /// Those of `exact` lost more often than gained: one is left without its twin,
+    /// and may still be paired with a file like it.
+    twinless: HashSet<(u32, Oid)>,
+    /// Names of gained files that two lost or two gained files have.
+    repeated: HashSet<Vec<u8>>,
+    /// Every directory some file of `exact` was lost from, at any depth.
+    exact_dirs: HashSet<Vec<u8>>,
     /// (size, index into `moves.gained`), ascending, without the exact ones.
     gained_by_size: Vec<(u64, usize)>,
 }
@@ -174,8 +181,8 @@ pub(super) struct Planner {
     moves: HashMap<(Option<Oid>, Option<Oid>), Rc<Moves>>,
     candidates: HashMap<(Oid, Oid), Rc<Candidates>>,
     sizes: HashMap<Oid, u64>,
-    fingerprints: HashMap<Oid, Rc<Vec<(u32, u32)>>>,
-    likeness: HashMap<(Oid, Oid), u64>,
+    fingerprints: HashMap<Oid, Rc<Vec<Weights>>>,
+    likeness: HashMap<(Oid, Oid), Rc<Vec<u64>>>,
     resembled: HashMap<(Oid, Oid, Vec<u8>), bool>,
     /// Stand-ins for files of a virtual base whose content only git knows.
     undecided: HashSet<Oid>,
@@ -540,6 +547,9 @@ impl Planner {
                 out.tied.insert(identity);
             }
             out.copy_left |= gained.len() > lost.len();
+            if lost.len() > gained.len() {
+                out.twinless.insert(identity);
+            }
         }
         for (at, (_, entry)) in moves.gained.iter().enumerate() {
             if entry.is_file() && entry.oid != empty && !out.exact.contains(&entry.identity()) {
@@ -547,52 +557,75 @@ impl Planner {
             }
         }
         out.gained_by_size.sort_unstable();
+        let mut names: HashMap<&[u8], [usize; 2]> = HashMap::new();
+        for (at, files) in [&moves.lost, &moves.gained].into_iter().enumerate() {
+            for (path, _) in files {
+                names.entry(file_name(path)).or_default()[at] += 1;
+            }
+        }
+        let repeated = names
+            .iter()
+            .filter(|(_, [lost, gained])| *gained > 0 && (*lost > 1 || *gained > 1));
+        out.repeated = repeated.map(|(name, _)| name.to_vec()).collect();
+        for (path, entry) in &moves.lost {
+            if out.exact.contains(&entry.identity()) {
+                let mut at = &path[..];
+                while let Some(parent) = directory_of(at) {
+                    if !out.exact_dirs.insert(parent.to_vec()) {
+                        break;
+                    }
+                    at = parent;
+                }
+            }
+        }
         out.moves = moves;
         let out = Rc::new(out);
         self.candidates.insert((base, side), out.clone());
         Ok(out)
     }
 
-    /// Git's own count of a file's lines ([`line_weights`]).
-    fn fingerprint(&mut self, id: Oid) -> Result<Rc<Vec<(u32, u32)>>, String> {
+    /// Git's own count of a file's lines ([`line_weights`]), in each way git may
+    /// take it. A file with a CR before a LF counts one way as text and another
+    /// as binary, and an attribute or a setting can make it either.
+    fn fingerprint(&mut self, id: Oid) -> Result<Rc<Vec<Weights>>, String> {
         if let Some(found) = self.fingerprints.get(&id) {
             return Ok(found.clone());
         }
         let object = self.repo.find_object(id).map_err(|e| e.to_string())?;
-        let found = Rc::new(line_weights(&object.data));
+        let mut found = vec![line_weights(&object.data, true)];
+        if object.data.windows(2).any(|two| two == b"\r\n") {
+            found.push(line_weights(&object.data, false));
+        }
         // An eighth of an entry's size each.
-        self.held += found.len() / 8;
+        self.held += found.iter().map(Vec::len).sum::<usize>() / 8;
+        let found = Rc::new(found);
         self.fingerprints.insert(id, found.clone());
         Ok(found)
     }
 
-    /// Whether git could call `gained` a renamed `lost`. Git wants half of the
-    /// larger file in common, by the count used here. A quarter is asked for,
-    /// because an attribute can make git count the CRs before a LF, which are
-    /// at most half of a file.
-    fn resembles(&mut self, lost: Oid, gained: Oid) -> Result<bool, String> {
-        Ok(self.likeness(lost, gained)? * 4 >= MAX_SCORE)
-    }
-
-    /// The share of the larger file the two have in common, as git scores it.
-    fn likeness(&mut self, lost: Oid, gained: Oid) -> Result<u64, String> {
-        if lost == gained {
-            return Ok(MAX_SCORE);
-        }
+    /// The share of the larger file the two have in common, as git scores it: one
+    /// score for each way git may take the two, without repeats.
+    fn likeness(&mut self, lost: Oid, gained: Oid) -> Result<Rc<Vec<u64>>, String> {
         if let Some(known) = self.likeness.get(&(lost, gained)) {
-            return Ok(*known);
+            return Ok(known.clone());
         }
         self.may_go_on()?;
         self.held += 1;
         let larger = self.size(lost)?.max(self.size(gained)?);
-        let score = if larger > MAX_FINGERPRINT_BYTES {
-            MAX_SCORE
+        let mut scores = Vec::new();
+        if lost == gained || larger > MAX_FINGERPRINT_BYTES {
+            scores.push(MAX_SCORE);
         } else {
-            let (x, y) = (self.fingerprint(lost)?, self.fingerprint(gained)?);
-            weight_in_common(&x, &y) * MAX_SCORE / larger.max(1)
-        };
-        self.likeness.insert((lost, gained), score);
-        Ok(score)
+            let (lost, gained) = (self.fingerprint(lost)?, self.fingerprint(gained)?);
+            for x in lost.iter() {
+                scores.extend(gained.iter().map(|y| score_of(x, y, larger)));
+            }
+            scores.sort_unstable();
+            scores.dedup();
+        }
+        let scores = Rc::new(scores);
+        self.likeness.insert((lost, gained), scores.clone());
+        Ok(scores)
     }
 
     /// Whether some file `side` gained could be the lost file at `path`.
@@ -617,7 +650,7 @@ impl Planner {
         let mut found = false;
         for at in like_sized(candidates, self.size(lost.oid)?) {
             let gained = candidates.moves.gained[at].1.oid;
-            if self.resembles(lost.oid, gained)? {
+            if self.likeness(lost.oid, gained)?.iter().any(is_near) {
                 found = true;
                 break;
             }
@@ -671,19 +704,37 @@ impl Planner {
                 if candidates.tied.contains(&entry.identity()) {
                     return Ok(Renames::Git("a tie between renames"));
                 }
-                if !entry.is_file() {
+                let identity = entry.identity();
+                let has_twin = candidates.exact.contains(&identity)
+                    && !candidates.twinless.contains(&identity);
+                if !entry.is_file() || has_twin {
                     continue;
+                }
+                // For a name that is not unique, git guesses where the file went
+                // from where the identical files of its lost directory went, and
+                // picks among several places by the order of a hash table. What
+                // is left out of the job changes that order.
+                if let Some(directory) = directory_of(path) {
+                    if candidates.repeated.contains(file_name(path))
+                        && candidates.exact_dirs.contains(directory)
+                        && subtree(self.entry_at(side, directory)?).is_none()
+                    {
+                        return Ok(Renames::Git("a repeated name from a lost directory"));
+                    }
                 }
                 for at in like_sized(&candidates, self.size(entry.oid)?) {
                     let (new_path, new) = &gained[at];
-                    let score = self.likeness(entry.oid, new.oid)?;
                     let named_alike = file_name(new_path) == file_name(path);
-                    // Well under the half git asks for, there is no rename.
-                    if score * 5 >= MAX_SCORE * 2
-                        && !(scores.insert((true, source, score, named_alike))
-                            && scores.insert((false, at, score, named_alike)))
+                    for score in self
+                        .likeness(entry.oid, new.oid)?
+                        .iter()
+                        .filter(|s| is_near(s))
                     {
-                        return Ok(Renames::Git("a tie between renames"));
+                        if !(scores.insert((true, source, *score, named_alike))
+                            && scores.insert((false, at, *score, named_alike)))
+                        {
+                            return Ok(Renames::Git("a tie between renames"));
+                        }
                     }
                 }
             }
@@ -1053,6 +1104,12 @@ fn zip<'t>(trees: [&'t Tree; 3]) -> Vec<(&'t [u8], [Option<Entry>; 3])> {
     }
 }
 
+/// The directory a path is in, unless that is the root.
+fn directory_of(path: &[u8]) -> Option<&[u8]> {
+    let slash = path.iter().rposition(|b| *b == b'/')?;
+    Some(&path[..slash])
+}
+
 fn file_name(path: &[u8]) -> &[u8] {
     path.rsplit(|b| *b == b'/').next().unwrap_or(path)
 }
@@ -1077,14 +1134,15 @@ fn like_sized(candidates: &Candidates, size: u64) -> Vec<usize> {
         .collect()
 }
 
-/// The bytes in each distinct line of a file, by a hash of the line, ascending. A
-/// line is cut every 64 bytes. This is `hash_chars` of git's `diffcore-delta.c`
-/// to the letter, collisions included, since they count towards a rename.
-fn line_weights(data: &[u8]) -> Vec<(u32, u32)> {
+/// The bytes in each distinct line of a file, by a hash of the line, ascending.
+type Weights = Vec<(u32, u32)>;
+
+/// Counts a file's lines, a line being cut every 64 bytes. This is `hash_chars` of
+/// git's `diffcore-delta.c` to the letter, collisions included, since they count
+/// towards a rename. Git leaves out a CR before a LF in what it takes for text.
+fn line_weights(data: &[u8], is_text: bool) -> Weights {
     const HASHBASE: u32 = 107_927;
-    // As `buffer_is_binary` tells: a CR before a LF counts in a binary file only.
-    let is_text = !data[..data.len().min(8000)].contains(&0);
-    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut out = Weights::new();
     let (mut one, mut two, mut bytes) = (0u32, 0u32, 0u32);
     for (at, &byte) in data.iter().enumerate() {
         if is_text && byte == b'\r' && data.get(at + 1) == Some(&b'\n') {
@@ -1115,10 +1173,23 @@ fn line_weights(data: &[u8]) -> Vec<(u32, u32)> {
 }
 
 /// Git's score for one file being the other renamed, out of [`MAX_SCORE`].
+fn score_of(lost: &Weights, gained: &Weights, larger: u64) -> u64 {
+    weight_in_common(lost, gained) * MAX_SCORE / larger.max(1)
+}
+
+/// Whether two files are near enough to be one renamed. Git wants half, and what
+/// is well under that is no rename to it.
+fn is_near(score: &u64) -> bool {
+    score * 5 >= MAX_SCORE * 2
+}
+
+/// [`score_of`] two files that no attribute or setting says anything about.
 #[cfg(test)]
 pub(super) fn score(lost: &[u8], gained: &[u8]) -> u64 {
+    // As `buffer_is_binary` tells.
+    let weights = |data: &[u8]| line_weights(data, !data[..data.len().min(8000)].contains(&0));
     let larger = lost.len().max(gained.len()) as u64;
-    weight_in_common(&line_weights(lost), &line_weights(gained)) * MAX_SCORE / larger.max(1)
+    score_of(&weights(lost), &weights(gained), larger)
 }
 
 fn weight_in_common(x: &[(u32, u32)], y: &[(u32, u32)]) -> u64 {

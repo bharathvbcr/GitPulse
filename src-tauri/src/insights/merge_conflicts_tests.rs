@@ -358,4 +358,49 @@ fn a_changed_merge_attribute_is_not_answered_from_memory() {
 
     std::fs::remove_file(info.join("attributes")).unwrap();
     assert_eq!(merge_conflicts(path).conflict, 1);
+
+    // One that was never added to the repository.
+    let beside = root.join(".gitattributes");
+    std::fs::write(&beside, "seed.txt merge=union\n").unwrap();
+    assert_eq!(merge_conflicts(path).clean, 1, "an untracked file");
+
+    // A pattern that fits the name in another case only.
+    std::fs::write(&beside, "SEED.TXT merge=union\n").unwrap();
+    git_in(&root, &["config", "core.ignorecase", "false"]);
+    assert_eq!(merge_conflicts(path).conflict, 1, "case counts");
+    git_in(&root, &["config", "core.ignorecase", "true"]);
+    assert_eq!(merge_conflicts(path).clean, 1, "case does not count");
+
+    // Attributes that come from a tree.
+    std::fs::write(&beside, "seed.txt merge=union\n").unwrap();
+    git_in(&root, &["add", ".gitattributes"]);
+    let tree = crate::test_support::git_stdout(&root, &["write-tree"]);
+    git_in(&root, &["reset", "-q"]);
+    std::fs::remove_file(&beside).unwrap();
+    assert_eq!(merge_conflicts(path).conflict, 1);
+    git_in(&root, &["config", "attr.tree", tree.trim()]);
+    let said = crate::test_support::git_stdout(&root, &["check-attr", "merge", "seed.txt"]);
+    if said.trim().ends_with("union") {
+        assert_eq!(merge_conflicts(path).clean, 1, "a tree of attributes");
+    }
+}
+
+#[test]
+fn what_a_merge_driver_said_is_not_remembered() {
+    let (main, _parent, linked) = lanes(2);
+    let root = main.path().canonicalize().unwrap();
+    commit_file(&linked[0], "seed.txt", "driver, lane 0\n");
+    commit_file(&linked[1], "seed.txt", "driver, lane 1\n");
+    let program = root.join(".git").join("driver.sh");
+    std::fs::write(&program, "exit 1\n").unwrap();
+    let command = format!("sh '{}'", program.display());
+    git_in(&root, &["config", "merge.program.driver", &command]);
+    let info = root.join(".git").join("info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("attributes"), "seed.txt merge=program\n").unwrap();
+
+    let path = root.to_str().unwrap();
+    assert_eq!(merge_conflicts(path).conflict, 1);
+    std::fs::write(&program, "exit 0\n").unwrap();
+    assert_eq!(merge_conflicts(path).clean, 1);
 }

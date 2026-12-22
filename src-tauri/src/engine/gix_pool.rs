@@ -334,8 +334,17 @@ fn has_history_alterations(repo: &gix::Repository) -> bool {
     if common.join("shallow").exists() || common.join("info").join("grafts").exists() {
         return true;
     }
-    std::fs::read_dir(common.join("refs").join("replace"))
-        .is_ok_and(|mut entries| entries.next().is_some())
+    has_replacements(repo)
+}
+
+/// Whether some object is replaced by another, by a loose or a packed ref. When the
+/// refs cannot be read, one may be.
+pub(crate) fn has_replacements(repo: &gix::Repository) -> bool {
+    let Ok(references) = repo.references() else {
+        return true;
+    };
+    let found = references.prefixed("refs/replace/");
+    found.map_or(true, |mut found| found.next().is_some())
 }
 
 fn resolve_rev_oid(repo: &gix::Repository, rev: &str) -> Option<gix::ObjectId> {

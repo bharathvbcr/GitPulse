@@ -389,6 +389,45 @@ fn a_file_added_to_a_directory_the_other_side_renamed_is_left_to_git() {
 /// Inputs that once got another answer than git's, by what each turns on: the
 /// merge base and the two sides.
 fn once_wrong() -> Vec<(&'static str, [Files; 3])> {
+    let mut all = once_wrong_in_small();
+    // Enough directories changed on one side for git's table of them to grow.
+    let text = lines("m", 40, &[]);
+    let near = lines("m", 40, &[(5, "near")]);
+    let far = lines("m", 40, &[(30, "far"), (33, "farther")]);
+    let edited = lines("m", 40, &[(5, "other")]);
+    let with_many = |some: &[(&str, &str)], content: &str| {
+        let mut all = files(some);
+        for at in 0..60 {
+            all.insert(format!("w{at:02}/f"), (FILE, content.as_bytes().to_vec()));
+        }
+        all
+    };
+    let split = |one: &str, two: &str| {
+        let [p, q] = [format!("{one}/p"), format!("{two}/q")];
+        let [near_at, far_at] = [format!("{one}/Makefile"), format!("{two}/Makefile")];
+        with_many(
+            &[(&p, "p\n"), (&q, "q\n"), (&near_at, &near), (&far_at, &far)],
+            "after\n",
+        )
+    };
+    let old = |makefile: &str| {
+        let some = [
+            ("old/p", "p\n"),
+            ("old/q", "q\n"),
+            ("old/Makefile", makefile),
+        ];
+        with_many(&some, "before\n")
+    };
+    for (what, one, two) in [
+        ("a lost directory went two ways", "api", "ui"),
+        ("a lost directory went two ways, turned round", "ui", "api"),
+    ] {
+        all.push((what, [old(&text), split(one, two), old(&edited)]));
+    }
+    all
+}
+
+fn once_wrong_in_small() -> Vec<(&'static str, [Files; 3])> {
     let x = lines("x", 20, &[]);
     let m = lines("x", 20, &[(3, "m3"), (7, "m7"), (11, "m11")]);
     let x_edited = lines("x", 20, &[(19, "edited")]);
@@ -672,6 +711,59 @@ fn attributes_come_from_where_a_merge_reads_them() {
     assert_eq!(lab.one(&base, &one, &two), None);
 }
 
+/// A file with a NUL byte is binary to git, unless an attribute says that it is
+/// text, and then a CR before a LF does not count towards a rename.
+#[test]
+fn a_rename_that_only_an_attribute_makes_one_is_seen() {
+    for attribute in ["* diff\n", "* -diff\n", ""] {
+        let mut lab = Lab::new();
+        std::fs::write(lab.path().join(".gitattributes"), attribute).unwrap();
+        let keep = ("keep", "k\n");
+        let crlf = "\0ab\r\ncdef\r\nmore of it\r\n";
+        let base = files(&[("o", crlf), keep]);
+        let renamed = files(&[("n", &crlf.replace('\r', "")), keep]);
+        let deleted = lab.one(&base, &renamed, &files(&[keep]));
+        let edited = files(&[("o", &crlf.replace("cdef", "cdefg")), keep]);
+        lab.one(&base, &renamed, &edited);
+        if attribute == "* diff\n" {
+            assert_eq!(deleted, conflicts_in(&["n"]));
+        }
+    }
+}
+
+#[test]
+fn a_file_left_without_its_twin_is_paired_as_git_does() {
+    let mut lab = Lab::new();
+    let x = lines("x", 20, &[]);
+    let keep = ("keep", "k\n");
+    let base = files(&[("d/a", &x), ("d/b", &x), keep]);
+    let near = lines("x", 20, &[(4, "near")]);
+    let as_near = lines("x", 20, &[(9, "naer")]);
+    let side = files(&[("e/a", &x), ("e/one", &near), ("f/two", &as_near), keep]);
+    let edited = lines("x", 20, &[(15, "edited")]);
+    let other = files(&[("d/a", &x), ("d/b", &edited), keep]);
+    lab.one(&base, &side, &other);
+}
+
+#[test]
+fn a_setting_is_read_as_git_reads_it() {
+    let all = b"merge.x.driver\nd\0merge.renormalize\nfalse\0merge.renormalize\0diff.renames\n\0";
+    assert_eq!(setting(all, "merge.renormalize"), Some(&b"true"[..]));
+    assert_eq!(setting(all, "diff.renames"), Some(&b""[..]));
+    assert_eq!(setting(all, "merge.x"), None);
+    assert_eq!(setting(b"", "merge.default"), None);
+
+    // Another file than the repository's own, as a system's settings are.
+    let mut lab = Lab::new();
+    let more = lab.path().join(".git").join("more");
+    std::fs::write(&more, "[merge]\n\trenormalize\n").unwrap();
+    git_in(lab.path(), &["config", "include.path", "more"]);
+    let base = files(&[("a", "1\n")]);
+    let (a, b) = lab.fork(&base, &files(&[("a", "2\n")]), &files(&[("a", "3\n")]));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    assert_eq!(verdicts(&lab, &[(&a, &b)], deadline), [None]);
+}
+
 #[test]
 fn settings_that_change_every_merge_leave_all_of_them_to_git() {
     for (key, value) in [("merge.renormalize", "true"), ("merge.default", "union")] {
@@ -695,6 +787,9 @@ fn history_with_replaced_commits_is_left_to_git() {
         [conflicts_in(&["a"])]
     );
     git_in(lab.path(), &["replace", &a, &b]);
+    assert_eq!(verdicts(&lab, &[(&a, &b)], deadline), [None]);
+    // Packed, there is no file of its own to see.
+    git_in(lab.path(), &["pack-refs", "--all"]);
     assert_eq!(verdicts(&lab, &[(&a, &b)], deadline), [None]);
 }
 

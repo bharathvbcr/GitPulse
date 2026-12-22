@@ -411,8 +411,8 @@ fn verdicts(repo: &Path, pairs: &[(&str, &str)], overall: Instant) -> Vec<MergeC
     let settings = merge_settings(repo, overall);
     let key = |(a, b): (&str, &str)| {
         let (first, second) = canonical_pair_key(a, b);
-        let settings = settings.as_ref()?;
-        Some((format!("{settings} {first}"), second))
+        let digest = &settings.as_ref()?.digest;
+        Some((format!("{digest} {first}"), second))
     };
     let mut found: Vec<Option<MergeCandidate>> = pairs
         .iter()
@@ -447,6 +447,8 @@ fn verdicts(repo: &Path, pairs: &[(&str, &str)], overall: Instant) -> Vec<MergeC
 
     let open = missing(&found);
     let merged = merge_whole_pairs(repo, pairs, &open, overall);
+    let keeps_whole = settings.as_ref().is_some_and(|it| it.keeps_whole_merges);
+    let mut keep = vec![true; pairs.len()];
     for (at, mut verdict) in open.into_iter().zip(merged) {
         if let (MergeCandidate::Unknown { reason }, Some(deferral)) = (&mut verdict, &deferred) {
             if reason == NOT_TRIED {
@@ -454,15 +456,17 @@ fn verdicts(repo: &Path, pairs: &[(&str, &str)], overall: Instant) -> Vec<MergeC
             }
         }
         found[at] = Some(verdict);
+        keep[at] = keeps_whole;
     }
     pairs
         .iter()
         .zip(found)
-        .map(|(&pair, verdict)| {
+        .zip(keep)
+        .map(|((&pair, verdict), keep)| {
             let verdict = verdict.unwrap_or_else(|| MergeCandidate::Unknown {
                 reason: NOT_TRIED.to_string(),
             });
-            if let Some(key) = key(pair) {
+            if let Some(key) = key(pair).filter(|_| keep) {
                 store_cached_verdict(key, &verdict);
             }
             verdict
@@ -470,66 +474,108 @@ fn verdicts(repo: &Path, pairs: &[(&str, &str)], overall: Instant) -> Vec<MergeC
         .collect()
 }
 
-/// A digest of what besides two commits decides their merge: the `merge.*` and
-/// `diff.*` settings, and every attributes file git reads for one (those tracked
-/// in the working tree, the repository's own, and the user's). `None` when git
-/// could not be asked.
-fn merge_settings(repo: &Path, overall: Instant) -> Option<String> {
+/// What besides two commits decides their merge.
+struct MergeSettings {
+    /// Of the settings, and of every attributes file a merge reads.
+    digest: String,
+    /// Whether what git says of a pair it merged whole can be remembered. Not when
+    /// a merge driver is set, whose program may change, nor beside submodules,
+    /// whose merge hangs on which of their commits have been fetched. The pairs
+    /// [`super::merge_matrix`] answers involve neither.
+    keeps_whole_merges: bool,
+}
+
+/// [`MergeSettings`] of a checkout, or `None` when something could not be asked or
+/// is not covered here, and nothing may be remembered: replaced objects, a bare
+/// repository, and a git before 2.42, which does not tell where it looks for
+/// attributes. Attributes are looked for beside every file in the index. A file of
+/// them in a directory the index does not have, which was never added, is missed.
+fn merge_settings(repo: &Path, overall: Instant) -> Option<MergeSettings> {
+    use super::merge_matrix::{setting, settings};
+    use std::path::PathBuf;
+
+    let opened = crate::engine::gix_pool::open_repo(repo, "gix merge settings").ok()??;
+    if opened.workdir().is_none() || crate::engine::gix_pool::has_replacements(&opened) {
+        return None;
+    }
+    let common = opened.common_dir().to_path_buf();
+    drop(opened);
     let ask = |args: &[&str]| {
         let left = overall.saturating_duration_since(Instant::now());
         let run = git_captured_with_stdin_timeout(repo, args, b"", left).ok()?;
-        run.require_complete("git").ok()
+        let run = run.require_complete("git").ok()?;
+        run.success.then_some(run.stdout)
     };
-    let wanted = r"^(merge|diff)\.|^core\.attributesfile$";
-    let config = ask(&["config", "-z", "--get-regexp", wanted])?;
-    // Exit 1 is "none of these is set".
-    if !matches!(config.status_code, 0 | 1) {
-        return None;
-    }
-    let listing = ask(&[
-        "ls-files",
-        "-z",
-        "--",
-        ".gitattributes",
-        "**/.gitattributes",
-    ])?;
-    if !listing.success {
-        return None;
-    }
-    let common = crate::engine::git_cli::resolve_git_common_dir(repo).ok()?;
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let user = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| home.as_ref().map(|home| home.join(".config")));
+    let mut bytes = settings(repo, overall).ok()?;
+    let has_driver = bytes.split(|b| *b == 0).any(|entry| {
+        let name = entry.split(|b| *b == b'\n').next().unwrap_or_default();
+        name.starts_with(b"merge.") && (name.ends_with(b".driver") || name == b"merge.default")
+    });
+    let attributes_tree = match setting(&bytes, "attr.tree") {
+        Some(name) => {
+            let name = format!("{}^{{tree}}", std::str::from_utf8(name).ok()?);
+            Some(ask(&["rev-parse", "--verify", "--end-of-options", &name])?)
+        }
+        None => None,
+    };
 
-    let mut files = vec![common.join("info").join("attributes")];
-    files.extend(user.map(|dir| dir.join("git").join("attributes")));
-    let config_text = String::from_utf8_lossy(&config.stdout);
-    for entry in config_text.split('\0') {
-        if let Some(path) = entry.strip_prefix("core.attributesfile\n") {
-            files.push(match (path.strip_prefix("~/"), &home) {
-                (Some(rest), Some(home)) => home.join(rest),
-                _ => repo.join(path),
-            });
+    // Shallow and grafted histories have other merge bases.
+    let mut files = vec![
+        common.join("shallow"),
+        common.join("info").join("grafts"),
+        common.join("info").join("attributes"),
+    ];
+    let places = ask(&["var", "-l"])?;
+    let places = String::from_utf8_lossy(&places);
+    let place = |name: &str| {
+        places
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix(name))
+    };
+    files.push(PathBuf::from(place("GIT_ATTR_GLOBAL=")?));
+    files.extend(place("GIT_ATTR_SYSTEM=").map(PathBuf::from));
+
+    let listing = ask(&["ls-files", "-z", "-s"])?;
+    let mut has_submodule = repo.join(".gitmodules").exists() || common.join("modules").exists();
+    let mut directories = std::collections::BTreeSet::from([""]);
+    // `<mode> <id> <stage> TAB <path>`
+    let listing = std::str::from_utf8(&listing).ok()?;
+    for entry in listing.split_terminator('\0') {
+        let (about, path) = entry.split_once('\t')?;
+        has_submodule |= about.starts_with("160000");
+        let mut at = path;
+        while let Some((parent, _)) = at.rsplit_once('/') {
+            if !directories.insert(parent) {
+                break;
+            }
+            at = parent;
         }
     }
-    let tracked = String::from_utf8_lossy(&listing.stdout);
-    files.extend(tracked.split_terminator('\0').map(|path| repo.join(path)));
+    let beside = |directory: &&str| repo.join(directory).join(".gitattributes");
+    files.extend(directories.iter().map(beside));
 
-    let mut bytes = config.stdout.clone();
+    bytes.extend(attributes_tree.unwrap_or_default());
     for file in files {
-        bytes.push(0);
-        bytes.extend_from_slice(file.as_os_str().as_encoded_bytes());
-        bytes.push(0);
+        use std::io::ErrorKind::{NotADirectory, NotFound};
         match std::fs::read(&file) {
-            Ok(content) => bytes.extend_from_slice(&content),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(content) => {
+                bytes.push(0);
+                bytes.extend_from_slice(file.as_os_str().as_encoded_bytes());
+                bytes.push(0);
+                bytes.extend_from_slice(content.len().to_string().as_bytes());
+                bytes.push(0);
+                bytes.extend_from_slice(&content);
+            }
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {}
             Err(_) => return None,
         }
     }
     let digest = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes);
-    digest.ok().map(|digest| digest.to_string())
+    Some(MergeSettings {
+        digest: digest.ok()?.to_string(),
+        keeps_whole_merges: !has_driver && !has_submodule,
+    })
 }
 
 /// Has git merge each of `pairs[open]` whole, a few at a time. One pair may use
