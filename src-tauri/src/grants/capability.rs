@@ -699,7 +699,9 @@ fn extract_path_candidates(
             continue;
         }
         let from_root = match wd_rel {
-            Some(wd) if !Path::new(&norm).is_absolute() && norm != "~" && !norm.starts_with("~/") => {
+            Some(wd)
+                if !Path::new(&norm).is_absolute() && norm != "~" && !norm.starts_with("~/") =>
+            {
                 format!("{wd}/{norm}")
             }
             _ => norm.clone(),
@@ -1182,7 +1184,7 @@ mod tests {
         std::fs::write(root.join("docs/plain"), "").unwrap();
         create_grant_at(
             repo_str,
-            &CreateGrantRequest {
+            CreateGrantRequest {
                 granted_by: None,
                 reason: "src only".into(),
                 path_globs: vec!["src/**".into()],
@@ -1198,14 +1200,20 @@ mod tests {
                 .is_some()
         };
         assert!(granted("touch src/a.rs", None));
+        assert!(
+            !granted("touch src/a.rs", Some("docs")),
+            "that is docs/src/a.rs"
+        );
         assert!(granted("touch ./a.rs", Some("src")));
         assert!(granted("touch ../src/a.rs", Some("docs")));
-        assert!(!granted("touch src/a.rs", Some("docs")), "that is docs/src/a.rs");
         assert!(!granted("touch plain", Some("docs")), "that is docs/plain");
         assert!(!granted("touch ../../src/a.rs", Some("docs")), "outside");
         let absolute = root.join("docs");
         assert!(!granted("touch src/a.rs", absolute.to_str()));
-        assert!(!granted("touch ../.claude/settings.json", Some("src")), "protected");
+        assert!(
+            !granted("touch ../.claude/settings.json", Some("src")),
+            "protected"
+        );
         let named = root.join("src/a.rs");
         assert!(granted(&format!("touch {}", named.display()), Some("docs")));
     }
