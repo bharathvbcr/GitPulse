@@ -2104,7 +2104,9 @@ mod tests {
                     "{what}, {content:?}: {error:?}"
                 );
                 assert!(!ran.exists(), "{what}: git went in");
-                assert_eq!(out(&repo, &["rev-parse", "HEAD"]), head, "{what}");
+                // Git is refused here until a person has looked, so this reads the file.
+                let now = fs::read_to_string(git.join("refs/heads/main")).unwrap();
+                assert_eq!(now.trim(), head, "{what}");
             }
         }
     }
