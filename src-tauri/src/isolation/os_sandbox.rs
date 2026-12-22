@@ -3845,7 +3845,10 @@ print("PROXIED_ALLOWED_OK")
             .env("G", repo.join(".git"))
             .env("T", outside_the_checkout())
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                crate::test_support::env::hermetic::pinned_git_config(),
+            );
         let output = command.output_locked().unwrap();
         format!(
             "{}{}",
@@ -3995,19 +3998,14 @@ print("PROXIED_ALLOWED_OK")
             "NOT CHECKED: the bubblewrap sandbox did not run on this machine ({reason}), so whether a contained session can plant git hooks was not tested.\n"
         );
         assert!(
-            std::env::var_os("WAYLODE_REQUIRE_BWRAP").is_none(),
+            std::env::var_os("WAYLODE_TEST_REQUIRE_LIVE_BWRAP").is_none(),
             "{line}"
         );
         let _ = std::io::stderr().write_all(line.as_bytes());
-        if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
-            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(summary) {
-                let _ = file.write_all(line.as_bytes());
-            }
-        }
     }
 
     /// The same through real bubblewrap. Where that cannot run it says so instead of passing
-    /// quietly, and `WAYLODE_REQUIRE_BWRAP=1` makes that a failure.
+    /// quietly, and `WAYLODE_TEST_REQUIRE_LIVE_BWRAP=1` makes that a failure.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_real_bwrap_session_cannot_plant_what_git_reads_next() {
