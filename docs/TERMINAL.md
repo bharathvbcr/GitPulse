@@ -103,10 +103,12 @@ At 1,000 highlighted results the UI reports **1000+ matches**, not an exact tota
 Use **Latest output** to return from scrollback. Scrolling back while a session
 prints keeps your place; the view does not return to the bottom until you press
 **Latest output** or type. A mouse-wheel notch glides over about 150 ms instead of
-jumping several rows at once (**Settings → Appearance → Smooth mouse-wheel
-scrolling in terminals**, on by default; a system "reduce motion" setting turns it
-off). A trackpad always scrolls directly, and a program that has turned on mouse
-reporting keeps the wheel. **Clear scrollback** retains the
+jumping several rows at once, and with a wheel or a trackpad the text moves by
+pixels rather than whole rows, coming to rest on a whole row (**Settings →
+Appearance → Smooth mouse-wheel scrolling in terminals** turns off both; on by
+default; a system "reduce motion" setting turns them off too). A trackpad scrolls
+directly, without the glide. Full-screen programs, and programs that have turned on
+mouse reporting, keep the wheel and are never shifted. **Clear scrollback** retains the
 current prompt and session. Text-size controls in the footer change that terminal
 from 10px to 24px; click the size to reset it to 12px. The chosen size becomes the
 default for future sessions. The new-session launcher and dock height are also

@@ -2732,7 +2732,7 @@ What is left after the change is whole-row quantization: a trackpad flick still 
 - selection, link hover, cursor, search decorations and the IME helper position all assume integer rows; each needs the same offset or they drift by up to a row during a scroll;
 - it has to be carried as a patch to `@xterm/xterm` and `@xterm/addon-webgl` (neither exposes it), re-applied on every bump of the beta pins, or replace xterm: the 2026-10-28 ghostty-web spike above measured 2.3x the CPU and 2-4x slower floods and is not an option as it stands.
 
-This bench would be the gate for it: the same `stalls` and `maxStep` columns, plus a sub-row measure it does not have yet. Not started.
+This bench would be the gate for it: the same `stalls` and `maxStep` columns, plus a sub-row measure it does not have yet. Not started. (Built since, without patching xterm and without the extra row at each edge: 2026-12-22, at the end of this file.)
 
 ### Reproduce
 
@@ -3537,3 +3537,38 @@ The first figures (10.5 us CPU per answered ack, 3.8 us one-way, p50 9.7 us) cam
 Reading it: the answered arm is steady except for set 0, the first after the null sets (15.5 and 25.6 us per block); the other four sets are 11.9 to 13.4 us. The one-way blocks are bimodal in time, not in arm order: the ten values sorted are 4.44 to 5.27 us for sets 0 to 2 and 6.15 to 7.08 us for sets 3 and 4, and the one-way null gap (3.0% to 3.4%) is larger than the answered one, so read one-way as "4.4 to 7.1 us, about half the answered cost", not a point value; its wall time is 1 to 2 us because the call returns before the host has finished. Per-block summaries (n = 10 each) are in the data file.
 
 What it supports (inferred products, not measured at those rates): 12.8 us answered at about 60 acks/s is 0.077% of a core. The 2026-10-28 flood (58 to 60 MiB/s) implies about 540 acks/s by the coalescer's bound: 0.69% of a core at the median, **1.45x under the 1% that would justify a wire change, and 1.1% at the slowest set (20.5 us), over it**; that flood rate comes from a Chrome benchmark (60.4 to 58.5 MiB/s), not WKWebView. The conclusion for frame-paced output is unchanged: the wire stays answered. For the flood the margin is thinner than the first run suggested (1.45x, not 1.7x) and one set crossed the line, so that case is undecided, not passed. **Not measured:** the Tauri invoke, the tokio await and the `control_async` pool hop; a WKWebView delivery rate; repeated process runs (the 5 sets share one process and one session, so this is n = 1 process run); a quiet host.
+
+## 2026-12-22: terminal rows scroll by pixels, not whole rows
+
+xterm keeps a fractional scroll position and draws the nearest whole row at the top, so every movement was a multiple of a row (17 to 18 px here). `src/lib/terminal/scrollFeel.ts` now shifts `.xterm-screen` by the rest, half a row at most, with a CSS transform. xterm is not patched; the private names it reads are pinned in `scrollFeel.internals.test.ts`, and without them the terminal scrolls by whole rows as before.
+
+- **Trackpad:** the shift waits for the draw xterm already has queued, so rows and shift appear in the same frame and no draw is added.
+- **Glide:** its steps already run inside an animation frame, where xterm's own draw would come a frame late. The rows are drawn at once and the queued draw is dropped.
+- **Rest:** 140 ms after the last movement the view eases to the next whole row in the direction of travel, and xterm's position goes there too. A nudge at the very bottom goes back to the bottom, so that it does not stop following output.
+- **Not shifted:** the alternate screen, programs that read the mouse, reduced motion, the setting off.
+
+**Method.** `scripts/terminal-scroll-bench.mjs`, arms `subrows=off,css` alternated within each page; 6 rounds per engine with WebGL, 3 with the DOM renderer. "Light" is 2 rows of output every 16 ms, "heavy" 40. Apple M5 Pro, 60 Hz, one-minute load 8.0 to 21.8. "Before" is the same build with the shift off. The bench's scripted events, not a real device, and the engines on their own, not the installed app. Every median, range, sign count and load: `docs/perf-data/terminal-subrow-2026-12-22.txt`.
+
+Median change of speed between two frames, px (lower is steadier); median of the rounds [lowest-highest]:
+
+| WebGL | WebKit before | WebKit after | Chrome before | Chrome after |
+|---|---|---|---|---|
+| wheel, no output | 18.0 | 3.5 [3.4-3.8] | 17.0 | 3.2 [2.9-3.6] |
+| wheel, light output | 18.0 | 4.1 [3.6-4.4] | 17.0 | 3.4 [3.1-3.8] |
+| wheel, heavy output | 18.0 | 3.9 [3.7-4.3] | 17.0 | 3.3 [3.1-3.3] |
+| trackpad, no output | 18.0 | 1.5 [1.0-6.0] | 17.0 | 2.0 [1.0-4.0] |
+| trackpad, light output | 18.0 | 3.5 [2.0-5.0] | 17.0 | 3.0 [2.0-9.0] |
+| trackpad, heavy output | 18.0 | 2.0 [2.0-9.0] | 17.0 | 3.0 [2.0-7.0] |
+
+- Better in every round of every row; the DOM renderer's rows are alike (1.0 to 4.0 after).
+- Frame times did not move: p50 16 to 17 ms and p95 16.7 to 19 ms in both arms. Frames over 33 ms: none before; after, median 0% and at most 0.9% (one frame) in any round.
+- Time inside a wheel event stays at 1 ms or less at p95 in both arms. An earlier version that drew inside the event took 6 to 7 ms at p50 and 15 to 17 ms at p95.
+- **The cost:** a strip at the top or bottom edge, in the terminal's background colour, is uncovered while a shift is on: up to 9 px while scrolling, and up to 13 px (it can come near a whole row) in the 90 ms it eases to rest. xterm draws no spare row to put there.
+
+**A bug in xterm, fixed on the way.** After a font size change xterm's scroll position still counts the old rows' pixels. In plain xterm 6.1.0-beta.340, scrolled back to row 250, a 3 px scroll after 13 px to 17 px text went to row 187. The position and range are now measured again at the first draw with the new height.
+
+**Scrolling was dead once the history was full.** With a full history each new line drops the oldest, and xterm answers each one by setting its position to a whole row, which ends the glide under way and discards any part of a row. While a program printed 2 lines a frame, a wheel notch (51 px with room in the history) and a slow trackpad scroll both moved the text 0 px, in WebKit and Chrome. `scrollFeel.ts` now carries the part of a row, and the rest of the glide, across that. The page below checks both inputs against the same scroll in a history with room, and that text being read stays put while lines are dropped.
+
+**Checks.** `harness/terminal-shift.html` runs a real xterm in both engines and with both renderers, resting between two rows: selection, links, search highlight, cursor (DOM renderer only), the last row, following output, the alternate screen, mouse reporting, font size, resize, reduced motion, and that nothing is drawn or restyled at rest.
+
+**Not measured:** the installed app, a real wheel or trackpad, displays over 60 Hz, a second display with another scale, processor use, and time from input to screen. No other terminal was compared.
