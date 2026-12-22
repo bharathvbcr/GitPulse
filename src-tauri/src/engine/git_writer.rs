@@ -3138,6 +3138,38 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// Defense-in-depth branch protection for internal branch mutation helpers:
+    /// refuses branches protected by `.waylode/ci.toml` `[land_queue]` (failing
+    /// closed when `.waylode/ci.toml` is invalid or untrusted) or locked-in via
+    /// `waylode.lockedBranch` / `gitpulse.lockedBranch` / `archive/`.
+    fn enforce_branch_not_protected(
+        repo: &Path,
+        branch_name: &str,
+        action: &str,
+    ) -> Result<(), CommandError> {
+        match crate::engine::land_queue::ci_toml_protected_branch_reason(repo, branch_name) {
+            Ok(Some(reason)) => {
+                return Err(format!("refusing to {action} '{branch_name}': it is {reason}").into());
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(format!(
+                    "refusing to {action} '{branch_name}': failing closed because .waylode/ci.toml is untrusted or invalid ({})",
+                    err.message()
+                )
+                .into());
+            }
+        }
+        if crate::engine::worktree::check_branch_locked_in(repo, branch_name)?.is_some() {
+            return Err(format!(
+                "refusing to {action} '{branch_name}': it is locked-in ({} or archive/)",
+                crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// Deletes a local branch after capturing its tip SHA.
     ///
     /// The tip is resolved **before** `git branch -d` / `-D` removes the ref,
@@ -3155,6 +3187,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::delete_branch_argv(branch_name, force)?;
+        Self::enforce_branch_not_protected(
+            &repo,
+            branch_name,
+            if force { "force-delete" } else { "delete" },
+        )?;
         if force {
             // `-d` leaves these to git's own safety nets; `-D` bypasses them,
             // so the checks must be re-done server side.
@@ -3221,6 +3258,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::rename_branch_argv(old_name, new_name)?;
+        Self::enforce_branch_not_protected(&repo, old_name, "rename")?;
         let all_meta = Self::read_stack_metadata(&repo)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         if old_name != new_name {
@@ -16071,6 +16109,80 @@ qa = "require_full_suite"
                 .trim(),
             first_sha
         );
+    }
+
+    #[test]
+    fn delete_and_rename_branch_enforce_ci_toml_and_locked_in_protection_fail_closed() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+
+        git_text(repo, &["branch", "release/2.0"]).unwrap();
+        git_text(repo, &["branch", "keep/locked"]).unwrap();
+        git_text(repo, &["branch", "feat/disposable"]).unwrap();
+        git_text(
+            repo,
+            &[
+                "config",
+                "--local",
+                "--add",
+                crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY,
+                "keep/locked",
+            ],
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nprotected_branches = [\"release/*\"]\n",
+        )
+        .unwrap();
+
+        // 1. Protected `.waylode/ci.toml` branch cannot be deleted (force or safe) or renamed.
+        for force in [false, true] {
+            let err = GitWriter::delete_branch(repo_str, "release/2.0", force)
+                .expect_err("ci.toml protected branch delete must be refused");
+            assert!(
+                err.message().contains(".waylode/ci.toml"),
+                "expected ci.toml reason, got {err:?}"
+            );
+        }
+        let err = GitWriter::rename_branch(repo_str, "release/2.0", "release/old")
+            .expect_err("ci.toml protected branch rename must be refused");
+        assert!(
+            err.message().contains(".waylode/ci.toml"),
+            "expected ci.toml reason, got {err:?}"
+        );
+
+        // 2. Locked-in branch cannot be deleted or renamed.
+        let err = GitWriter::delete_branch(repo_str, "keep/locked", true)
+            .expect_err("locked-in branch delete must be refused");
+        assert!(err.message().contains("locked-in"), "{err:?}");
+        let err = GitWriter::rename_branch(repo_str, "keep/locked", "keep/other")
+            .expect_err("locked-in branch rename must be refused");
+        assert!(err.message().contains("locked-in"), "{err:?}");
+
+        // 3. Invalid `.waylode/ci.toml` fails closed even for an ordinary branch.
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nunknown_key = \"bad\"\n",
+        )
+        .unwrap();
+        let err = GitWriter::delete_branch(repo_str, "feat/disposable", false)
+            .expect_err("malformed ci.toml must fail closed on delete");
+        assert!(err.message().contains("failing closed"), "{err:?}");
+        let err = GitWriter::rename_branch(repo_str, "feat/disposable", "feat/renamed")
+            .expect_err("malformed ci.toml must fail closed on rename");
+        assert!(err.message().contains("failing closed"), "{err:?}");
+
+        // 4. Valid `.waylode/ci.toml` allows renaming and deleting unprotected branches.
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nprotected_branches = [\"release/*\"]\n",
+        )
+        .unwrap();
+        GitWriter::rename_branch(repo_str, "feat/disposable", "feat/renamed").unwrap();
+        GitWriter::delete_branch(repo_str, "feat/renamed", false).unwrap();
     }
 
     #[test]
