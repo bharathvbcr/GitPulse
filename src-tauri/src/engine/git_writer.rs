@@ -6486,7 +6486,7 @@ impl GitWriter {
                 .collect();
             for part in selected.chunks(most) {
                 for line in index_chunks(&prefix, part) {
-                    gate(&Self::argv_refs(&line))?;
+                    gate(&GateArgv::plain_line(&Self::argv_refs(&line)))?;
                 }
             }
         }
