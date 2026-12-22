@@ -850,18 +850,22 @@ enum RequestBody {
 
 /// Reads the body framing from a request head. What the proxy and the destination
 /// could read differently is refused: two lengths, a length beside a transfer coding,
-/// a coding other than `chunked`, or a folded header line.
+/// a coding other than `chunked`, or one of those names padded with space, which some
+/// readers take for a continuation of the line above.
 fn request_body(head_lines: &[String]) -> Result<RequestBody, &'static str> {
     let mut length: Option<u64> = None;
     let mut chunked = false;
     for line in head_lines.iter().skip(1) {
-        if line.starts_with([' ', '\t']) {
-            return Err("folded header line");
-        }
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
-        let (name, value) = (name.trim(), value.trim());
+        let (spelled, value) = (name, value.trim());
+        let name = spelled.trim();
+        let framing = name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding");
+        if framing && spelled != name {
+            return Err("padded or folded length header");
+        }
         if name.eq_ignore_ascii_case("content-length") {
             let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
             let parsed = value.parse::<u64>().ok().filter(|_| digits);
@@ -1227,7 +1231,9 @@ async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
             line.split_once(':').is_some_and(|(name, value)| {
                 name.trim().eq_ignore_ascii_case(wanted)
                     && token.is_none_or(|token| {
-                        value.split(',').any(|v| v.trim().eq_ignore_ascii_case(token))
+                        value
+                            .split(',')
+                            .any(|v| v.trim().eq_ignore_ascii_case(token))
                     })
             })
         })
@@ -1892,9 +1898,15 @@ mod tests {
                 let (port, seen) = recording_upstream(sent_on.as_bytes().to_vec().leak(), OK).await;
                 let proxy = token_proxy().await;
                 let mut client = TcpStream::connect(proxy.addr).await.unwrap();
-                let (first, second) = (request(port, "one", extra, body), request(port, "two", "", ""));
+                let (first, second) = (
+                    request(port, "one", extra, body),
+                    request(port, "two", "", ""),
+                );
                 if pipelined {
-                    client.write_all(format!("{first}{second}").as_bytes()).await.unwrap();
+                    client
+                        .write_all(format!("{first}{second}").as_bytes())
+                        .await
+                        .unwrap();
                 } else {
                     client.write_all(first.as_bytes()).await.unwrap();
                     let mut head = [0u8; 12];
@@ -1902,14 +1914,17 @@ mod tests {
                     // The proxy may already have closed the connection.
                     let _ = client.write_all(second.as_bytes()).await;
                 }
-                let reply = answer(&mut client).await;
                 let got = seen.await.unwrap();
                 assert!(got.starts_with("POST /one "), "{got}");
                 assert!(got.ends_with(sent_on), "{extra:?} {pipelined}: {got}");
                 assert!(!got.contains("/two"), "{extra:?} {pipelined}: {got}");
-                assert!(!got.contains("test-marker-token"), "{extra:?} {pipelined}: {got}");
+                assert!(
+                    !got.contains("test-marker-token"),
+                    "{extra:?} {pipelined}: {got}"
+                );
                 assert!(got.contains("\r\nConnection: close\r\n"), "{got}");
                 assert!(!got.contains("keep-alive"), "{got}");
+                let reply = answer(&mut client).await;
                 assert!(reply.ends_with("ok"), "{reply}");
                 proxy.shutdown();
             }
@@ -1923,7 +1938,8 @@ mod tests {
             "Content-Length: +5\r\n",
             "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
             "Transfer-Encoding: gzip, chunked\r\n",
-            "X-Note: a\r\n b\r\n",
+            "X-Note: a\r\n Content-Length: 5\r\n",
+            "Content-Length : 5\r\n",
         ] {
             let proxy = token_proxy().await;
             let mut client = TcpStream::connect(proxy.addr).await.unwrap();
@@ -1944,8 +1960,14 @@ mod tests {
     #[tokio::test]
     async fn an_upgraded_connection_carries_traffic_both_ways() {
         for (response, switched) in [
-            (&b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nserver-frame"[..], true),
-            (&b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"[..], false),
+            (
+                &b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nserver-frame"[..],
+                true,
+            ),
+            (
+                &b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"[..],
+                false,
+            ),
         ] {
             let (port, seen) = recording_upstream(b"\r\n\r\n", response).await;
             let proxy = token_proxy().await;
