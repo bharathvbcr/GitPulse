@@ -117,7 +117,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Agents keep their own records and claims.** An agent that cannot show it is a running
   peer can only refresh that peer. Agents that share a role do not share its claims, and a
   kickoff does not replace the claims of a running agent. An agent that registers with its
-  ids is known from then on.
+  ids is known from then on. Two limits: an agent that reaches a remote or shared MCP
+  server cannot show who it is and can only refresh its record, and sessions that share
+  one app process cannot be told apart, so one of them can change another's record.
 - **Folder grants match less.** A grant for `src/**` covers `git add` and a short list of
   programs that write only to the paths they are given, when every path is inside the
   folder. Shells, builds and archive tools ask, also when they run inside it, and so do

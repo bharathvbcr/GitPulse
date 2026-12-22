@@ -703,6 +703,9 @@ flowchart TD
   acquire that agent's ancestry, and an agent registered without a pid has no
   process to prove (it is treated as having no evidence, so it can be peeked
   but not acknowledged as itself until it registers with its pid).
+  Two limits: an agent that reaches a remote or shared MCP server has no agent process above
+  the call, so it cannot show who it is and can only refresh its record. Sessions that share
+  one app process cannot be told apart by it, so one of them can change another's record.
 
 ### Local Dependency Scans Read, They Do Not Build
 - Health's local dependency scan runs whichever audit CLIs are already on
