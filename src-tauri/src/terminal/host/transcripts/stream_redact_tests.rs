@@ -1097,7 +1097,8 @@ fn a_resize_in_the_middle_of_a_secret_does_not_split_it() {
 fn a_line_printed_over_too_often_is_hidden_to_its_end_and_no_further() {
     let name = format!("{} token: ", "x".repeat(3900));
     let over = "a\x08b\x08".repeat(3000);
-    let started = std::time::Instant::now();
+    // CPU time, so that a busy machine does not count.
+    let started = crate::sysload::try_thread_cpu();
     let out = however_cut_in(80, &format!("{name}{over}{VALUE}\r\nshown\r\n"), 1000);
     assert!(!out.contains(VALUE), "saved after {over:.8}");
     assert!(
@@ -1118,9 +1119,14 @@ fn a_line_printed_over_too_often_is_hidden_to_its_end_and_no_further() {
     let line = format!("{}\r\n", whole.concat().repeat(4));
     let out = through_at(4096, line.repeat(100).as_bytes(), &[]);
     assert_eq!(out.matches("\r\n").count(), 100);
-    let took = started.elapsed();
-    let most = crate::test_support::coverage_relaxed(std::time::Duration::from_secs(10));
-    assert!(took < most, "{took:?}");
+    crate::sysload::if_clock(
+        "a_line_printed_over_too_often_is_hidden_to_its_end_and_no_further",
+        started.map(crate::sysload::cpu_since),
+        |took| {
+            let most = crate::test_support::coverage_relaxed(std::time::Duration::from_secs(10));
+            assert!(took < most, "{took:?}");
+        },
+    );
     // One with nothing like a secret on it is saved as it is.
     let clean = format!("{}{over}\r\nshown\r\n", "x".repeat(3900));
     assert!(however_cut_in(80, &clean, 1000) == clean);
