@@ -1863,6 +1863,15 @@ impl Drop for SpawnPermit<'_> {
     }
 }
 
+/// Children the calling thread's class may have running at once. Work that fans
+/// out wider than this only queues behind itself, and is refused for waiting.
+pub(crate) fn class_slots() -> usize {
+    match current_admission() {
+        Admission::Background => (spawn_limit() / 4).max(1),
+        Admission::Interactive | Admission::Reactive => spawn_limit(),
+    }
+}
+
 /// Concurrent children allowed: twice the core count, clamped so a 2-core CI
 /// box still overlaps work and a 32-core workstation does not put 64 `git`
 /// processes and ~2 GiB of potential drain buffers on the host at once.

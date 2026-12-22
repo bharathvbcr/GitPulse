@@ -1275,6 +1275,8 @@ pub const FLEET_LIMIT_MIN: usize = 1;
 pub const FLEET_WORKTREE_CAP_MAX: usize = 512;
 /// Upper bound for pairwise ODB merge-tree fleet limits.
 pub const FLEET_PAIR_CAP_MAX: usize = 4096;
+/// Upper bound for `max_merge_pairs`, whose read merges few of its pairs whole.
+pub const FLEET_MERGE_PAIR_CAP_MAX: usize = 32_768;
 
 /// Configurable static ceilings for multi-branch fleet scanning, lane
 /// registration, campaign concurrency, and pairwise ODB merge checks (stored
@@ -1313,7 +1315,7 @@ impl Default for FleetLimits {
             max_merge_worktrees: crate::insights::merge_conflicts::MAX_MERGE_WORKTREES,
             max_dirty_scans: crate::engine::worktree::MAX_DIRTY_SCANS,
             max_odb_radar_pairs: crate::engine::agent_bus::MAX_ODB_RADAR_PAIRS,
-            max_merge_pairs: crate::insights::merge_conflicts::MAX_MERGE_PAIRS,
+            max_merge_pairs: crate::insights::merge_conflicts::DEFAULT_FLEET_MERGE_PAIRS,
         }
     }
 }
@@ -1392,7 +1394,7 @@ impl FleetLimits {
         );
         read_bounded(
             "max_merge_pairs",
-            FLEET_PAIR_CAP_MAX,
+            FLEET_MERGE_PAIR_CAP_MAX,
             &mut limits.max_merge_pairs,
         );
         limits
@@ -10030,7 +10032,7 @@ mod model_setting_tests {
         assert_eq!(defaults.max_merge_worktrees, 128);
         assert_eq!(defaults.max_dirty_scans, 128);
         assert_eq!(defaults.max_odb_radar_pairs, 512);
-        assert_eq!(defaults.max_merge_pairs, 1024);
+        assert_eq!(defaults.max_merge_pairs, 128 * 127 / 2);
         assert!(defaults.is_default());
         assert_eq!(defaults.to_stored(), serde_json::json!({}));
 
@@ -10052,7 +10054,7 @@ mod model_setting_tests {
         assert_eq!(parsed.max_merge_worktrees, 200);
         assert_eq!(parsed.max_dirty_scans, 128);
         assert_eq!(parsed.max_odb_radar_pairs, 256);
-        assert_eq!(parsed.max_merge_pairs, FLEET_PAIR_CAP_MAX);
+        assert_eq!(parsed.max_merge_pairs, FLEET_MERGE_PAIR_CAP_MAX);
 
         // Non-object falls back to defaults.
         assert_eq!(

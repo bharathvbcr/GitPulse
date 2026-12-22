@@ -89,6 +89,7 @@ fn the_three_states_reach_the_wire_and_the_object_store_is_untouched() {
         .filter(|i| i["verdict"]["state"] == "conflict")
         .collect();
     assert_eq!(conflicted.len(), 1);
+    assert_eq!(items.len(), 1, "the clean pair is counted, not listed");
     assert_eq!(conflicted[0]["verdict"]["paths"], json!(["seed.txt"]));
     assert!(object_store(&root) == before, "the object store changed");
 }

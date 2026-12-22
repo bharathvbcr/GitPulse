@@ -91,6 +91,20 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **`waylode_merge_conflicts` answers in repositories with many lanes.** With 128
+  lanes of this repository it spent its 25 seconds on five merges, finished none,
+  and reported all 1,024 pairs it looked at as `unknown`. Each pair cost a whole
+  `git merge-tree`, which was stopped after five seconds. Trees are now compared in
+  the app, and Git is asked once about each file two lanes changed differently,
+  however many pairs share it. A pair that takes more than that, such as one where
+  a file may have been renamed, is still merged whole by Git. What was worked out is kept in memory, so a call that runs out of
+  time leaves less for the next. The default cap rises from 1,024 to 8,128 pairs,
+  every pair of 128 checkouts. `items` lists only the pairs that conflict or are
+  `unknown`; the ones that merge are counted in `clean`. `not_tried` counts the
+  pairs the time ran out for, and fetched pull requests are listed newest first, without those the default
+  branch already contains. Comparing trees needs Git 2.45; with an older one every
+  pair is still merged whole.
+
 - **A resolved conflict no longer lands past the repository's commit hooks.** The
   landing queue already refuses to write a merge commit where a commit hook is set
   up, because it would not run. A conflict resolved from a proposal skipped that

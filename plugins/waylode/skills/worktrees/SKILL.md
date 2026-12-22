@@ -74,7 +74,7 @@ When working on stacked feature branches (e.g., `feat/part-2` built on `feat/par
 
 ## 5. Pre-merge diagnostics, proposals, and campaign audits
 
-- **Pairwise conflict check (`waylode_merge_conflicts`):** run before planning a batch merge. Read-only ODB-quarantined check returning `clean`, `conflict` (with exact paths), or `unknown` per worktree pair (`ok: false` + `truncated` above 64 pairs means counts are a floor).
+- **Pairwise conflict check (`waylode_merge_conflicts`):** run before planning a batch merge. Read-only ODB-quarantined check: `items` lists each worktree pair that is `conflict` (with exact paths) or `unknown`, and `clean` counts the others (`ok: false` + `truncated` above 8128 pairs means counts are a floor, and a pair that is not listed may be unchecked).
 - **Verification provenance (`waylode_provenance`):** check whether a branch tip already carries a full-suite passing note (`verified: true`, non-null `confidence`) and how it sits relative to base (`landed_on_base`, `ahead`, `behind`). Rewrites invalidate prior verification notes.
 - **Land proposals (`waylode_land_proposals`):** manage ODB conflict-resolution proposals generated during landing:
   - `action: "list"` — enumerate active proposals (`proposals`, `total`, `malformed_refs`).
