@@ -16626,14 +16626,16 @@ mod tests {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let mut bwrap_child = crate::procguard::with_inheritance_lock(|| {
-            pipes.make_child_ends_inheritable().unwrap();
-            // Already serialized under procguard::with_inheritance_lock.
-            #[allow(clippy::disallowed_methods)]
-            let res = cmd.spawn();
-            pipes.close_child_ends();
-            res
-        })
+        let mut bwrap_child = crate::procguard::spawn_handing_over(
+            &mut cmd,
+            &mut pipes,
+            |pipes| {
+                pipes
+                    .make_child_ends_inheritable()
+                    .map_err(std::io::Error::other)
+            },
+            BwrapSlirpPipes::close_child_ends,
+        )
         .unwrap();
 
         let guard = attach_slirp4netns(pipes, &proxy_addr, DEFAULT_SLIRP4NETNS_TIMEOUT).unwrap();
