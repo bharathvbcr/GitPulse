@@ -322,6 +322,8 @@ try {
 
     $ConfigDir = if ($env:WAYLODE_CONFIG_DIR) {
         $env:WAYLODE_CONFIG_DIR
+    } elseif ($env:WAYLODE_HOME) {
+        Join-Path $env:WAYLODE_HOME "config"
     } else {
         # The folder Waylode itself reads (src-tauri/src/path_layout.rs, config_dir).
         Join-Path $env:APPDATA "Waylode"
@@ -330,8 +332,13 @@ try {
     $PersistedChannel = if ($Channel -eq "preview") { "oss-beta" } else { "oss-stable" }
     $ChannelJson = "{`"channel`":`"$PersistedChannel`"}`n"
     $ChannelFile = Join-Path $ConfigDir "channel.json"
-    # A reinstall that names no channel keeps the one already chosen in Waylode.
-    if ($ChannelChosen -or -not (Test-Path -LiteralPath $ChannelFile)) {
+    $SavedChannel = if (Test-Path -LiteralPath $ChannelFile) { [System.IO.File]::ReadAllText($ChannelFile) } else { "" }
+    if ($SavedChannel -match "labs|preview") {
+        # Waylode Labs reads the same file ("preview" is its older name), and leaving
+        # Labs asks for a confirmation in the app. Never do it from here.
+        Write-Host "Kept the Labs update channel already saved in $ChannelFile; change it in Waylode."
+    } elseif ($ChannelChosen -or -not $SavedChannel.Trim()) {
+        # A reinstall that names no channel keeps the one already chosen in Waylode.
         # Not Set-Content -Encoding UTF8: Windows PowerShell 5.1 adds a byte-order mark.
         [System.IO.File]::WriteAllText($ChannelFile, $ChannelJson)
     }

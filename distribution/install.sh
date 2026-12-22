@@ -797,9 +797,20 @@ case "$OS" in
   Darwin) DEFAULT_CFG_DIR="$HOME/Library/Application Support/Waylode" ;;
   *) DEFAULT_CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/waylode" ;;
 esac
+[ -z "${WAYLODE_HOME:-}" ] || DEFAULT_CFG_DIR="${WAYLODE_HOME}/config"
 CFG_DIR="${WAYLODE_CONFIG_DIR:-$DEFAULT_CFG_DIR}"
-# A reinstall that names no channel keeps the one already chosen in Waylode.
-if [ "$CHANNEL_CHOSEN" -eq 1 ] || [ ! -e "${CFG_DIR}/channel.json" ]; then
+SAVED_CHANNEL=""
+[ ! -f "${CFG_DIR}/channel.json" ] || SAVED_CHANNEL="$(cat "${CFG_DIR}/channel.json")"
+case "$SAVED_CHANNEL" in
+  # Waylode Labs reads the same file ("preview" is its older name), and leaving
+  # Labs asks for a confirmation in the app. Never do it from here.
+  *labs*|*preview*) KEEP_CHANNEL=1
+    printf 'Kept the Labs update channel already saved in %s; change it in Waylode.\n' "${CFG_DIR}/channel.json" ;;
+  # A reinstall that names no channel keeps the one already chosen in Waylode.
+  ?*) KEEP_CHANNEL=$((1 - CHANNEL_CHOSEN)) ;;
+  *) KEEP_CHANNEL=0 ;;
+esac
+if [ "$KEEP_CHANNEL" -eq 0 ]; then
   mkdir -p "$CFG_DIR"
   CHANNEL_TMP="${CFG_DIR}/.channel.json.tmp.$$"
   umask 077

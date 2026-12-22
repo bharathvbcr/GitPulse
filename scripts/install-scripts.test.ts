@@ -302,6 +302,29 @@ describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile
     }
   }, 30_000);
 
+  it("never moves a Labs install off its channel, and honours WAYLODE_HOME", () => {
+    const env = makeFakeEnv({ version: "v1.5.0-beta.2", verifier: "cosign-ok" });
+    try {
+      const home = path.join(env.root, "waylode-home");
+      const file = path.join(home, "config", "channel.json");
+      mkdirSync(path.dirname(file), { recursive: true });
+      for (const labs of ["labs-beta", "labs", "preview"]) {
+        const before = JSON.stringify({ channel: labs });
+        writeFileSync(file, before);
+        const res = spawnSync(
+          "/bin/sh",
+          [installShPath, "--channel", "stable", "--version", "v1.5.0-beta.2", "--prefix", env.prefixDir],
+          { encoding: "utf8", env: { PATH: env.binDir, HOME: env.root, WAYLODE_HOME: home, TMPDIR: env.root } },
+        );
+        expect(res.status, res.stdout + res.stderr).toBe(0);
+        expect(readFileSync(file, "utf8")).toBe(before);
+        expect(res.stdout).toContain("Kept the Labs update channel");
+      }
+    } finally {
+      rmSync(env.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it("resolves the latest stable release from update-channels/stable.json when --version is omitted", () => {
     const env = makeFakeEnv({
       version: "v1.4.0",
@@ -655,6 +678,8 @@ describe("distribution/install.ps1 (lockfile suite meta-installer)", () => {
     expect(ps1).toContain('$ChannelJson = "{`"channel`":`"$PersistedChannel`"}`n"');
     // Where Waylode reads it on Windows, and without the mark 5.1's UTF8 adds.
     expect(ps1).toContain('Join-Path $env:APPDATA "Waylode"');
+    expect(ps1).toContain('Join-Path $env:WAYLODE_HOME "config"');
+    expect(ps1).toContain('if ($SavedChannel -match "labs|preview")');
     expect(ps1).toContain("[System.IO.File]::WriteAllText($ChannelFile, $ChannelJson)");
   });
 });
