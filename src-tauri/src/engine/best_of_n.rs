@@ -16,6 +16,7 @@ use crate::engine::git_writer::{
     record_commit_session_note, validate_ref_name, CommitSessionContext, GitWriter,
 };
 use crate::engine::land_queue::{global_land_queue, harness_policy_gate, LandError, LandRequest};
+use crate::engine::retired_lane::{save_lane, LaneToSave, SavedLane};
 use crate::engine::worktree::{
     add_worktree_extended, remove_worktree, remove_worktree_argv, user_changed_paths,
     MergeTeardownResult,
@@ -259,6 +260,12 @@ pub struct CandidateLane {
     pub metrics: CandidateMetrics,
     pub score: CandidateScore,
     pub error: Option<String>,
+    /// Refs that keep the lane's work after it was retired, oldest first.
+    #[serde(default)]
+    pub saved_refs: Vec<String>,
+    /// Uncommitted and untracked files those refs hold.
+    #[serde(default)]
+    pub saved_files: usize,
 }
 
 /// One ranked row in a [`ComparisonMatrix`].
@@ -278,6 +285,10 @@ pub struct ComparisonRow {
     pub deletions: usize,
     #[serde(default)]
     pub dirty_files: usize,
+    /// The lane's files could not be looked at, or not all of them, so
+    /// `dirty_files` may be too low.
+    #[serde(default)]
+    pub dirty_unknown: bool,
     pub duration_ms: u64,
     pub cost_usd: f64,
     pub score: f64,
@@ -320,6 +331,13 @@ pub struct RetiredCandidateOutcome {
     pub worktree_removed: bool,
     pub branch_deleted: bool,
     pub error: Option<String>,
+    /// Refs that keep the lane's work, oldest first. Empty when the lane had
+    /// nothing beyond the race's base commit, or when saving failed.
+    #[serde(default)]
+    pub saved_refs: Vec<String>,
+    /// Uncommitted and untracked files those refs hold.
+    #[serde(default)]
+    pub saved_files: usize,
 }
 
 /// Full result of promoting a race winner and retiring losing lanes.
@@ -361,6 +379,10 @@ pub struct BestOfNCandidateResult {
     pub duration_ms: u64,
     pub cost_usd: f64,
     pub score: f64,
+    #[serde(default)]
+    pub saved_refs: Vec<String>,
+    #[serde(default)]
+    pub saved_files: usize,
 }
 
 /// IPC view matching Wave-3 frontend contract (`BestOfNRaceView`).
@@ -407,6 +429,8 @@ impl BestOfNRace {
                     duration_ms: c.metrics.duration_ms,
                     cost_usd: c.metrics.cost_usd,
                     score: c.score.composite_score,
+                    saved_refs: c.saved_refs.clone(),
+                    saved_files: c.saved_files,
                 })
                 .collect(),
         }
@@ -1013,6 +1037,8 @@ impl BestOfNCoordinator {
                         metrics: initial_metrics,
                         score: initial_score,
                         error: None,
+                        saved_refs: Vec::new(),
+                        saved_files: 0,
                     });
                 }
                 Err(err) => {
@@ -1022,7 +1048,9 @@ impl BestOfNCoordinator {
                     let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&repo, argv);
                     let left: Vec<String> = candidates
                         .iter()
-                        .map(|partial| retire_candidate_lane(&repo_canon, partial, &mut gate))
+                        .map(|partial| {
+                            retire_candidate_lane(&repo_canon, &race_id, partial, &mut gate)
+                        })
                         .filter(|r| !(r.worktree_removed && r.branch_deleted))
                         .map(|r| {
                             format!(
@@ -1171,14 +1199,31 @@ impl BestOfNCoordinator {
         self.verify_candidate_with_ci(race_id, candidate_id)
     }
 
-    /// Cold-start-safe wrapper around [`Self::comparison_matrix`].
+    /// Cold-start-safe wrapper around [`Self::comparison_matrix`] that counts
+    /// each lane's uncommitted files now instead of repeating the count of its
+    /// last run or verification.
     pub fn comparison_matrix_in_repo(
         &self,
         repo_path: &str,
         race_id: &str,
     ) -> Result<ComparisonMatrix, CommandError> {
-        let _ = self.hydrate_and_verify_ownership(repo_path, race_id)?;
-        self.comparison_matrix(race_id)
+        let (_, race) = self.hydrate_and_verify_ownership(repo_path, race_id)?;
+        let mut matrix = self.comparison_matrix(race_id)?;
+        for row in &mut matrix.rows {
+            let lane = race.candidates.iter().find(|c| c.id == row.candidate_id);
+            let Some(lane) = lane.filter(|c| Path::new(&c.worktree_path).exists()) else {
+                row.dirty_files = 0;
+                continue;
+            };
+            match user_changed_paths(&lane.worktree_path) {
+                Ok((paths, truncated)) => {
+                    row.dirty_files = paths.len();
+                    row.dirty_unknown = truncated;
+                }
+                Err(_) => row.dirty_unknown = true,
+            }
+        }
+        Ok(matrix)
     }
 
     /// Cold-start-safe wrapper around [`Self::cancel_race`].
@@ -1682,7 +1727,12 @@ impl BestOfNCoordinator {
             if loser.id == winner.id {
                 continue;
             }
-            retired.push(retire_candidate_lane(&race.repo_path, loser, gate));
+            retired.push(retire_candidate_lane(
+                &race.repo_path,
+                &race.id,
+                loser,
+                gate,
+            ));
         }
         let gone = fully_retired(&retired);
 
@@ -1694,6 +1744,7 @@ impl BestOfNCoordinator {
             if let Some(stored) = guard.get_mut(race_id) {
                 stored.status = RaceStatus::Promoted;
                 stored.winner_id = Some(winner.id.clone());
+                record_saved_work(stored, &retired);
                 for cand in &mut stored.candidates {
                     if cand.id == winner.id {
                         cand.status = CandidateStatus::Promoted;
@@ -1758,7 +1809,7 @@ impl BestOfNCoordinator {
         }
         let retired: Vec<RetiredCandidateOutcome> = leftover
             .into_iter()
-            .map(|cand| retire_candidate_lane(&race.repo_path, cand, gate))
+            .map(|cand| retire_candidate_lane(&race.repo_path, &race.id, cand, gate))
             .collect();
         let gone = fully_retired(&retired);
         let updated = {
@@ -1767,6 +1818,7 @@ impl BestOfNCoordinator {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(stored) = guard.get_mut(race_id) {
+                record_saved_work(stored, &retired);
                 for cand in &mut stored.candidates {
                     if gone.contains(&cand.id) {
                         cand.status = CandidateStatus::Retired;
@@ -2165,6 +2217,8 @@ fn recover_orphaned_race_dir(
             metrics,
             score,
             error: Some("Recovered orphaned race worktree after restart.".to_string()),
+            saved_refs: Vec::new(),
+            saved_files: 0,
         });
     }
 
@@ -2243,18 +2297,37 @@ fn build_candidate_patches(
     Ok((patches, evidence))
 }
 
-/// Retires one candidate lane: removes its worktree, then deletes its branch,
-/// each through `gate` (the harness command gate promotion uses). A worktree or
+/// Retires one candidate lane: saves its work under a ref of its own (see
+/// [`crate::engine::retired_lane`]), removes its worktree, then deletes its
+/// branch, each through `gate` (the harness command gate promotion uses). A
+/// lane whose work cannot be saved keeps its worktree and branch. A worktree or
 /// branch that is already gone counts as removed, so retrying a lane whose
 /// earlier teardown stopped part-way finishes it. The branch is left while its
 /// worktree is still there, since git refuses to delete a checked-out branch.
 fn retire_candidate_lane(
     repo_path: &str,
+    race_id: &str,
     cand: &CandidateLane,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> RetiredCandidateOutcome {
     let mut errors = Vec::new();
-    let (worktree_removed, branch_deleted) = match validate_repo(repo_path) {
+    let mut saved = SavedLane::default();
+    let lane = LaneToSave {
+        race_id,
+        candidate_id: &cand.id,
+        branch: &cand.branch,
+        worktree_path: &cand.worktree_path,
+        base_oid: &cand.base_oid,
+    };
+    let ready = validate_repo(repo_path)
+        .map_err(CommandError::into_message)
+        .and_then(|repo| {
+            saved = save_lane(&repo, &lane, gate).map_err(|why| {
+                format!("This lane stays, because its work could not be saved: {why}")
+            })?;
+            Ok(repo)
+        });
+    let (worktree_removed, branch_deleted) = match ready {
         Ok(repo) => {
             let worktree_removed =
                 retire_candidate_worktree(&repo, repo_path, cand, gate, &mut errors);
@@ -2262,8 +2335,8 @@ fn retire_candidate_lane(
                 worktree_removed && retire_candidate_branch(&repo, cand, gate, &mut errors);
             (worktree_removed, branch_deleted)
         }
-        Err(e) => {
-            errors.push(e.into_message());
+        Err(why) => {
+            errors.push(why);
             (false, false)
         }
     };
@@ -2274,6 +2347,23 @@ fn retire_candidate_lane(
         worktree_removed,
         branch_deleted,
         error: (!errors.is_empty()).then(|| errors.join("; ")),
+        saved_refs: saved.refs,
+        saved_files: saved.files,
+    }
+}
+
+/// Notes on each candidate where its work was saved. A lane this attempt saved
+/// nothing for keeps what an earlier attempt noted.
+fn record_saved_work(race: &mut BestOfNRace, retired: &[RetiredCandidateOutcome]) {
+    for outcome in retired.iter().filter(|r| !r.saved_refs.is_empty()) {
+        if let Some(cand) = race
+            .candidates
+            .iter_mut()
+            .find(|c| c.id == outcome.candidate_id)
+        {
+            cand.saved_refs.clone_from(&outcome.saved_refs);
+            cand.saved_files = outcome.saved_files;
+        }
     }
 }
 
@@ -2386,6 +2476,7 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
             insertions: c.metrics.diff.insertions,
             deletions: c.metrics.diff.deletions,
             dirty_files: c.metrics.dirty_files,
+            dirty_unknown: false,
             duration_ms: c.metrics.duration_ms,
             cost_usd: c.metrics.cost_usd,
             score: c.score.composite_score,

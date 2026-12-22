@@ -625,7 +625,10 @@ fn list_tips(repo: &Path, prefix: &str) -> Result<Vec<Tip>, String> {
 }
 
 /// The tree and first parent of a commit.
-fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<String>), String> {
+pub(crate) fn commit_tree_and_parent(
+    repo: &Path,
+    oid: &str,
+) -> Result<(String, Option<String>), String> {
     let text = run_ok(repo, &["cat-file", "commit", oid])?;
     let mut tree = None;
     let mut parent = None;

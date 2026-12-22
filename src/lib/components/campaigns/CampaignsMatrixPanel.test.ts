@@ -191,6 +191,22 @@ describe("CampaignsMatrixPanel", () => {
     expect(source).toContain("Cancel Race");
   });
 
+  it("asks before it cancels a race and shows where retired lanes were saved", () => {
+    const idx = source.indexOf("async function handleCancelRace");
+    const body = source.slice(idx, source.indexOf("\n  function ", idx + 1));
+    const asked = body.indexOf("if (!(await confirmCancelRace(repo, race))) return;");
+    expect(asked).toBeGreaterThan(-1);
+    // The repository may have changed while the dialog was open.
+    const rechecked = body.indexOf("if ($currentRepoPath !== repo) return;", asked);
+    expect(rechecked).toBeGreaterThan(asked);
+    expect(body.indexOf("await cancelBestOfNRace(")).toBeGreaterThan(rechecked);
+    // A promoted race with a lane left keeps the button.
+    expect(source).toContain("{#if canCancelRace(race)}");
+    expect(source).toContain("{#each savedLaneNotes(race) as note (note.candidateId)}");
+    expect(source).toContain("saved-lane-note");
+    expect(source).toContain("copyText(command)");
+  });
+
   it("issues 1 listBestOfNRaces call on mount instead of 2 (no duplicate onMount refresh)", () => {
     // Extract onMount block and verify it does NOT invoke refresh().
     const onMountIdx = source.indexOf("onMount(() => {");
