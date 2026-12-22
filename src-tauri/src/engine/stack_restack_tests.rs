@@ -159,6 +159,47 @@ fn a_merge_commit_in_a_lower_branch_refuses_with_that_branchs_name() {
     }
 }
 
+/// Three branches, the middle one in a worktree of its own. Uncommitted work
+/// there used to be allowed when it did not overlap; now it stops the restack, as
+/// it does in automatic mode.
+#[test]
+fn a_stack_of_three_moves_with_its_checkout_and_its_recorded_bases() {
+    let repo = Repo::new();
+    let base = repo.tip("main");
+    let stack = [("b1", "main"), ("b2", "b1"), ("b3", "b2")];
+    for (branch, from) in stack {
+        repo.child(branch, from);
+        GitWriter::set_stack_parent(repo.path(), branch, from, Some(&repo.tip(from))).unwrap();
+    }
+    repo.commit("main", "later.txt", "later\n");
+    let at = repo.worktree("b2");
+    std::fs::write(at.join("notes.txt"), "mine\n").unwrap();
+    let old: Vec<String> = stack.iter().map(|(branch, _)| repo.tip(branch)).collect();
+    let run = || {
+        let plan = plan(repo.path(), "b3", "main", &base).unwrap();
+        apply(repo.arg(), repo.path(), &plan, &FREE)
+    };
+    assert!(run().unwrap_err().message().contains("'b2'"));
+    let unmoved: Vec<String> = stack.iter().map(|(branch, _)| repo.tip(branch)).collect();
+    assert_eq!(unmoved, old);
+
+    std::fs::remove_file(at.join("notes.txt")).unwrap();
+    assert_eq!(run().unwrap().moved.len(), 3);
+    let recorded = GitWriter::read_stack_metadata(repo.path()).unwrap();
+    for (branch, parent) in stack {
+        assert_eq!(
+            repo.git(&["rev-parse", &format!("{branch}^")]),
+            repo.tip(parent)
+        );
+        assert_eq!(
+            recorded[branch].base_oid.as_deref(),
+            Some(repo.tip(parent).as_str())
+        );
+    }
+    assert!(at.join("later.txt").exists() && at.join("b2.txt").exists());
+    assert_eq!(git_text(&at, &["status", "--porcelain"]).unwrap(), "");
+}
+
 /// A plan goes stale when a branch moves between showing and applying it.
 #[test]
 fn a_stale_plan_is_refused() {
@@ -317,6 +358,67 @@ case " $* " in *" rebase "*) echo "$*" >> "$here/ran";; esac"#;
         assert!(
             refused.message().contains("would leave feat/a behind"),
             "{refused:?}"
+        );
+    }
+}
+
+/// What an agent gets from the MCP tool.
+mod mcp {
+    use super::*;
+
+    fn propose(repo: &Repo, base: &str) -> Result<serde_json::Value, String> {
+        crate::mcp::handle_tool_call(
+            "waylode_stack_restack",
+            &serde_json::json!({
+                "repo_path": repo.arg(), "branch": "feat/b", "onto": "main", "fork_point": base,
+            }),
+        )
+    }
+
+    /// No branch, checkout, undo snapshot or stack record changes.
+    #[test]
+    fn an_agent_gets_a_proposal_and_nothing_changes() {
+        let (repo, base) = stacked();
+        repo.git(&["checkout", "-q", "feat/b"]);
+        let state = || {
+            let stacks = std::fs::read(repo.path().join(".git/gitpulse/stacks.json")).ok();
+            (
+                repo.git(&["for-each-ref"]),
+                repo.git(&["rev-parse", "--symbolic-full-name", "HEAD"]),
+                repo.git(&["status", "--porcelain"]),
+                stacks,
+            )
+        };
+        let before = state();
+        let answer = propose(&repo, &base).unwrap();
+        assert_eq!(state(), before);
+        assert_eq!(answer["changed"], false, "{answer}");
+        let names = |key: &str| -> Vec<String> {
+            let listed = answer[key].as_array().expect(key);
+            let name = |b: &serde_json::Value| b["branch"].as_str().unwrap().to_string();
+            listed.iter().map(name).collect()
+        };
+        assert_eq!(names("would_move"), ["feat/a", "feat/b"]);
+        assert_eq!(
+            names("left_out"),
+            ["archive/a-old", "kept/a", "feat/b-backup"]
+        );
+        let told = answer["output"].as_str().unwrap();
+        assert!(
+            told.contains("Nothing was changed") && told.contains("Restack button"),
+            "{told}"
+        );
+    }
+
+    /// What the button refuses is refused here, for the same reason.
+    #[test]
+    fn a_restack_that_would_be_refused_says_why() {
+        let (repo, base) = stacked();
+        repo.git(&["config", "--add", "waylode.lockedBranch", "feat/b"]);
+        let refused = propose(&repo, &base).unwrap_err();
+        assert!(
+            refused.contains("'feat/b' was not restacked: it is locked"),
+            "{refused}"
         );
     }
 }

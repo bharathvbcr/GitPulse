@@ -1655,7 +1655,7 @@ pub async fn cmd_claim_transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::post_land_restack::{RestackStatus, PostLandRestackStep};
+    use crate::engine::post_land_restack::{PostLandRestackStep, RestackStatus};
     use std::cell::RefCell;
 
     #[test]

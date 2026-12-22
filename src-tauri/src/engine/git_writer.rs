@@ -4775,144 +4775,6 @@ Unset the local override with `git config --local --unset-all user.name` and \
         .unwrap_or_else(|| onto.to_string()))
     }
 
-    /// Linear ODB fast-path restacking via `git replay --ref-action=print`.
-    ///
-    /// Replays `<old_base>..<top_branch>` onto `<onto>` in the object database
-    /// without mutating refs/index/worktrees during replay, verifies every
-    /// checked-out worktree holder for every affected ref satisfies clean or
-    /// disjoint-dirty guards, applies all ref updates atomically via
-    /// `git update-ref --stdin`, advances checked-out holders safely with
-    /// rollback, and updates persisted `waylodeBaseOid` metadata.
-    ///
-    /// Returns `OdbRestackOutcome::Fallback` (leaving every ref and worktree
-    /// untouched) on conflict (`rc=1`), merge commits in range (`rc=128`),
-    /// unsupported git (`rc=129`), or unsafe/dirty worktree holders.
-    pub(crate) fn execute_restack_odb(
-        repo_canon: &Path,
-        top_branch: &str,
-        onto: &str,
-        old_base: &str,
-    ) -> Result<OdbRestackOutcome, CommandError> {
-        validate_short_ref_name(top_branch)?;
-        validate_short_ref_name(onto)?;
-        if old_base != onto {
-            validate_oid_or_revision(old_base)?;
-        }
-        if let Some(parked) = crate::engine::repo_op::detect(repo_canon)? {
-            return Err(format!(
-                "A {} is already in progress in this repository; \
-                 finish or abort it before restacking",
-                parked.kind.label()
-            )
-            .into());
-        }
-        Self::refuse_fixture_identity(repo_canon, false)?;
-        // Fail closed if `symbolic-ref HEAD` cannot be read.
-        let _ = crate::engine::git_reader::head_branch(repo_canon)?;
-
-        let onto_oid = Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{onto}"))
-            .or_else(|_| Self::rev_parse_commit_oid(repo_canon, onto))?;
-        let top_oid = Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{top_branch}"))?;
-        let old_base_oid = if old_base == onto {
-            onto_oid.clone()
-        } else {
-            Self::rev_parse_commit_oid(repo_canon, old_base)?
-        };
-
-        let updates = if old_base_oid == top_oid {
-            if top_oid == onto_oid {
-                Self::update_restacked_base_oids(repo_canon, &[], top_branch, onto, &onto_oid)?;
-                return Ok(OdbRestackOutcome::Applied {
-                    message: format!("'{top_branch}' is already up to date with '{onto}'."),
-                });
-            }
-            vec![ReplayRefUpdate {
-                refname: format!("refs/heads/{top_branch}"),
-                short_name: top_branch.to_string(),
-                new_oid: onto_oid.clone(),
-                old_oid: top_oid.clone(),
-            }]
-        } else {
-            let range = format!("{old_base_oid}..refs/heads/{top_branch}");
-            let run = git_captured(
-                repo_canon,
-                &[
-                    "replay",
-                    "--ref-action=print",
-                    "--contained",
-                    "--onto",
-                    &onto_oid,
-                    &range,
-                ],
-            )?
-            .require_complete("git replay")?;
-            match run.status_code {
-                0 => {
-                    let parsed = parse_replay_updates(&run.stdout)?;
-                    if parsed.is_empty() {
-                        if top_oid == onto_oid {
-                            Self::update_restacked_base_oids(
-                                repo_canon,
-                                &[],
-                                top_branch,
-                                onto,
-                                &onto_oid,
-                            )?;
-                            return Ok(OdbRestackOutcome::Applied {
-                                message: format!(
-                                    "'{top_branch}' is already up to date with '{onto}'."
-                                ),
-                            });
-                        }
-                        return Ok(OdbRestackOutcome::Fallback {
-                            reason: "git replay produced no ref updates".to_string(),
-                        });
-                    }
-                    parsed
-                }
-                1 => {
-                    return Ok(OdbRestackOutcome::Fallback {
-                        reason: "conflict during ODB replay".to_string(),
-                    });
-                }
-                128 | 129 => {
-                    let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
-                    return Ok(OdbRestackOutcome::Fallback {
-                        reason: if stderr.is_empty() {
-                            format!("git replay exited {}", run.status_code)
-                        } else {
-                            summarize_git_failure(&stderr)
-                        },
-                    });
-                }
-                code => {
-                    let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
-                    return Ok(OdbRestackOutcome::Fallback {
-                        reason: if stderr.is_empty() {
-                            format!("git replay exited {code}")
-                        } else {
-                            summarize_git_failure(&stderr)
-                        },
-                    });
-                }
-            }
-        };
-
-        match Self::plan_branch_moves(repo_canon, &updates)? {
-            Ok(moves) => moves.run(repo_canon)?,
-            Err(reason) => return Ok(OdbRestackOutcome::Fallback { reason }),
-        }
-
-        Self::update_restacked_base_oids(repo_canon, &updates, top_branch, onto, &onto_oid)?;
-        let branch_list: Vec<&str> = updates.iter().map(|u| u.short_name.as_str()).collect();
-        Ok(OdbRestackOutcome::Applied {
-            message: format!(
-                "Restacked [{}] onto '{onto}' via object database",
-                branch_list.join(", ")
-            ),
-        })
-    }
-
     /// Prepares moving every branch in `updates` from its old to its new commit,
     /// and each checkout that has one along with it. Changes nothing yet.
     ///
@@ -4959,6 +4821,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 advance: switch(&old_tree, &new_tree),
                 put_back: switch(&new_tree, &old_tree),
                 old_tree,
+                new_tree,
                 holders,
                 pre_digests,
             });
@@ -5057,224 +4920,6 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let range = format!("{base}..{tip}");
         let listed = git_text(repo_canon, &["rev-list", "--merges", &range, "--"])?;
         Ok(listed.lines().map(str::to_string).collect())
-    }
-
-    fn update_restacked_base_oids(
-        repo: &Path,
-        updates: &[ReplayRefUpdate],
-        top_branch: &str,
-        onto: &str,
-        onto_oid: &str,
-    ) -> Result<(), CommandError> {
-        let all_meta = Self::read_stack_metadata(repo)?;
-        let new_tips: HashMap<&str, &str> = updates
-            .iter()
-            .map(|u| (u.short_name.as_str(), u.new_oid.as_str()))
-            .collect();
-
-        for update in updates {
-            let Some(meta) = all_meta.get(&update.short_name) else {
-                continue;
-            };
-            if meta.parent_branch == onto {
-                Self::set_stack_parent(repo, &update.short_name, onto, Some(onto_oid))?;
-            } else if let Some(&new_parent_oid) = new_tips.get(meta.parent_branch.as_str()) {
-                Self::set_stack_parent(
-                    repo,
-                    &update.short_name,
-                    &meta.parent_branch,
-                    Some(new_parent_oid),
-                )?;
-            } else if update.short_name == top_branch {
-                Self::set_stack_parent(repo, &update.short_name, onto, Some(onto_oid))?;
-            }
-        }
-
-        if updates.is_empty() {
-            if let Some(meta) = all_meta.get(top_branch) {
-                if meta.parent_branch == onto {
-                    Self::set_stack_parent(repo, top_branch, onto, Some(onto_oid))?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Executes a restack with full preflight and rollback semantics. Caller
-    /// MUST hold the repo mutation lock.
-    ///
-    /// Attempts the linear ODB fast path (`execute_restack_odb` with
-    /// `git replay --ref-action=print`) first; falls back cleanly to working-tree
-    /// `git rebase --onto` on conflict (`rc=1`) or unsafe/dirty holders without
-    /// mutating any checkout on failure. Refuses a branch with a merge commit:
-    /// either way would flatten it.
-    pub fn execute_restack(
-        repo_canon: &Path,
-        branch: &str,
-        onto: &str,
-        upstream: &str,
-    ) -> Result<String, CommandError> {
-        validate_short_ref_name(branch)?;
-        validate_short_ref_name(onto)?;
-        // Upstream is either the validated `onto` fallback or a git-emitted
-        // OID from merge-base; anything else must never reach argv.
-        if upstream != onto {
-            validate_oid(upstream)?;
-        }
-
-        // In-progress detection runs BEFORE the dirty-tree check: a mid-rebase
-        // worktree is by definition dirty, and "finish the other rebase" is
-        // the actionable cause while "commit your changes" is its symptom.
-        // Naming the actual operation matters: "finish the rebase" sends the
-        // user hunting for a rebase that is really a parked cherry-pick, and
-        // `git rebase --abort` does not clear one.
-        if let Some(parked) = crate::engine::repo_op::detect(repo_canon)? {
-            return Err(format!(
-                "A {} is already in progress in this repository; \
-                 finish or abort it before restacking",
-                parked.kind.label()
-            )
-            .into());
-        }
-        // A restack re-commits every replayed commit as the configured committer.
-        Self::refuse_fixture_identity(repo_canon, false)?;
-        let tip = format!("refs/heads/{branch}");
-        if let Some(merge) = Self::merge_commits_since(repo_canon, upstream, &tip)?.first() {
-            return Err(format!(
-                "'{branch}' was not restacked: it contains the merge commit {}. A restack copies \
-                 commits one by one, so it would drop the merge and anything resolved or added in \
-                 it. Run `git rebase --rebase-merges --onto {onto} {upstream} {branch}` yourself \
-                 to keep the merge, or merge '{onto}' into '{branch}' instead.",
-                &merge[..merge.len().min(12)]
-            )
-            .into());
-        }
-
-        // symbolic-ref fails on detached HEAD; then there is no branch to restore.
-        // A refused read is an error, never "detached": the restore below
-        // would then be skipped and the repository left on the wrong branch.
-        let original_head = crate::engine::git_reader::head_branch(repo_canon)?;
-
-        if let OdbRestackOutcome::Applied { message } =
-            Self::execute_restack_odb(repo_canon, branch, onto, upstream)?
-        {
-            return Ok(message);
-        }
-
-        let dirty = git_text(repo_canon, &["status", "--porcelain"])?;
-        if !dirty.trim().is_empty() {
-            return Err(
-                "Working tree has uncommitted changes; commit or stash before restacking".into(),
-            );
-        }
-
-        let restore_checkout = |repo_canon: &Path, target: &str| -> Result<(), String> {
-            if git_text(repo_canon, &["checkout", target]).is_ok() {
-                return Ok(());
-            }
-            // One retry: index refresh races are the common transient cause.
-            if git_text(repo_canon, &["checkout", target]).is_ok() {
-                return Ok(());
-            }
-            Err(format!("checkout '{target}' failed"))
-        };
-
-        let rebased = crate::engine::git_cli::git_captured_with_env(
-            repo_canon,
-            &["rebase", "--onto", onto, upstream, branch],
-            crate::engine::stack_restack::REBASE_TIMEOUT,
-            &crate::engine::stack_restack::NO_UPDATE_REFS,
-        )
-        .and_then(|run| {
-            let run = run.require_complete("git rebase")?;
-            if run.success {
-                return Ok(String::from_utf8_lossy(&run.stdout).into_owned());
-            }
-            Err(String::from_utf8_lossy(&run.stderr)
-                .trim()
-                .to_string()
-                .into())
-        });
-        match rebased {
-            Ok(output) => {
-                if original_head.as_deref() != Some(branch) {
-                    if let Some(ref orig) = original_head {
-                        if let Err(checkout_err) = restore_checkout(repo_canon, orig) {
-                            return Err(format!(
-                                "Restack succeeded: '{branch}' was rebased onto '{onto}', but \
-                                 restoring your previous branch '{orig}' failed ({checkout_err}). \
-                                 The repository is left on '{branch}'."
-                            )
-                            .into());
-                        }
-                    }
-                }
-                if let Ok(all_meta) = Self::read_stack_metadata(repo_canon) {
-                    if all_meta.contains_key(branch) {
-                        if let Ok(onto_oid) =
-                            Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{onto}"))
-                        {
-                            let _ =
-                                Self::set_stack_parent(repo_canon, branch, onto, Some(&onto_oid));
-                        }
-                    }
-                }
-                Ok(output)
-            }
-            Err(rebase_err) => {
-                // Abort the half-applied rebase, then put the user back on
-                // their original branch (--abort lands on `branch`, not where
-                // the user was). Neither cleanup failure hides the primary
-                // error; the message names the true end-state instead.
-                let abort = git_text(repo_canon, &["rebase", "--abort"]);
-                // An abort with no rebase to abort (the rebase never started)
-                // fails harmlessly; one that failed with a rebase still parked
-                // is not a rollback, and an undecidable state is treated the
-                // same way.
-                let still_parked = !matches!(crate::engine::repo_op::detect(repo_canon), Ok(None));
-                if let (Err(abort_err), true) = (&abort, still_parked) {
-                    // Nothing was rolled back, and checking out another
-                    // branch now would fail or compound it.
-                    return Err(format!(
-                        "Restack of '{branch}' onto '{onto}' failed and could not be rolled back \
-                         (git rebase --abort failed: {}); the repository is still mid-rebase. \
-                         Original failure: {}",
-                        summarize_git_failure(abort_err.message()),
-                        summarize_git_failure(rebase_err.message())
-                    )
-                    .into());
-                }
-                let end_state = match &original_head {
-                    Some(orig) if orig != branch => {
-                        if restore_checkout(repo_canon, orig).is_err() {
-                            format!("'{branch}' is checked out (restore of '{orig}' failed)")
-                        } else {
-                            format!("the repository is back on '{orig}'")
-                        }
-                    }
-                    _ => format!("'{branch}' is checked out"),
-                };
-                Err(format!(
-                    "Restack of '{branch}' onto '{onto}' failed and was rolled back ({end_state}): {}",
-                    summarize_git_failure(rebase_err.message())
-                ).into())
-            }
-        }
-    }
-
-    /// Convenience wrapper used outside the gated command path (tests): takes
-    /// the mutation lock, resolves the upstream, executes with preflight and
-    /// rollback. The production command plans/judges/executes under ONE lock
-    /// span via [`Self::prepare_restack`] + [`Self::execute_restack`] instead.
-    pub fn restack(repo_path: &str, branch: &str, onto: &str) -> Result<String, CommandError> {
-        let repo = validate_repo(repo_path)?;
-        let _repo_lock = repo_mutation_lock(&repo);
-        let guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _guard = guard;
-        let upstream = Self::prepare_restack(&repo, branch, onto, None)?;
-        Self::execute_restack(&repo, branch, onto, &upstream)
     }
 
     pub fn create_tag(
@@ -7202,12 +6847,6 @@ fn prune_op_snapshots_locked(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OdbRestackOutcome {
-    Applied { message: String },
-    Fallback { reason: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct ReplayRefUpdate {
     refname: String,
     short_name: String,
@@ -7230,6 +6869,7 @@ struct RestackHolder {
 struct RestackBranchPlan {
     update: ReplayRefUpdate,
     old_tree: String,
+    new_tree: String,
     holders: Vec<RestackHolder>,
     pre_digests: Vec<[u8; 32]>,
     /// Brings a checkout from the old tree to the new one, and back.
@@ -7260,6 +6900,18 @@ impl BranchMoves {
     /// a checkout that could not follow, after which everything was put back as
     /// far as the message says.
     pub(crate) fn run(&self, repo_canon: &Path) -> Result<(), CommandError> {
+        // Asked when the move was planned, and again now: a gate was asked in
+        // between, which takes time, and `read-tree -u` overwrites an ignored file
+        // that has appeared in the place of an incoming one.
+        for plan in &self.plans {
+            refuse_unsafe_restack_holders(
+                repo_canon,
+                &plan.update.short_name,
+                &plan.old_tree,
+                &plan.new_tree,
+                &plan.holders,
+            )?;
+        }
         let mut stdin = String::new();
         for plan in &self.plans {
             stdin.push_str(&format!(
@@ -9095,11 +8747,18 @@ mod tests {
             GitWriter::create_tag(repo, "v9.9.10", None, Some("signed release"), true, None)
                 .map(|()| String::new()),
         );
-        assert_refused(
-            dir.path(),
-            "restack",
-            GitWriter::restack(repo, "side", "main"),
-        );
+        assert_refused(dir.path(), "restack", {
+            let checks = crate::engine::post_land_restack::Checks {
+                gate: &|_| Ok(()),
+                worktree_free: &|_| Ok(()),
+            };
+            let base = git_stdout(dir.path(), &["merge-base", "main", "side"]);
+            crate::engine::stack_restack::plan(dir.path(), "side", "main", &base)
+                .and_then(|plan| {
+                    crate::engine::stack_restack::apply(repo, dir.path(), &plan, &checks)
+                })
+                .map(|done| format!("{done:?}"))
+        });
         let base = git_stdout(dir.path(), &["rev-parse", "main~1"]);
         let head = git_stdout(dir.path(), &["rev-parse", "main"]);
         assert_refused(
@@ -14259,37 +13918,6 @@ mod bound_to_checked_state {
         assert_eq!(rev(p, "refs/heads/main"), c3, "main must not have moved");
     }
 
-    /// Same class for restack: a refused HEAD read must stop it before the
-    /// rebase starts, not be read as "no branch to restore".
-    #[test]
-    fn a_restack_does_not_treat_a_failed_head_read_as_detached() {
-        let dir = repo_on("main");
-        let p = dir.path();
-        git_in(p, &["checkout", "-q", "-b", "feature"]);
-        let tip = commit_file(p, "f.txt");
-        git_in(p, &["checkout", "-q", "main"]);
-        commit_file(p, "m.txt");
-        let main_tip = rev(p, "main");
-
-        let result = crate::engine::process::with_forced_spawn_failure_of("symbolic-ref", || {
-            GitWriter::execute_restack(p, "feature", "main", &main_tip)
-        });
-
-        assert!(
-            result.is_err(),
-            "a failed HEAD read let the restack report {result:?}"
-        );
-        assert_eq!(
-            rev(p, "refs/heads/feature"),
-            tip,
-            "feature must not have moved"
-        );
-        assert!(
-            git_text(p, &["symbolic-ref", "--quiet", "HEAD"]).is_ok(),
-            "HEAD was left detached"
-        );
-    }
-
     /// The identity shown (and checked) is the one a commit records: git
     /// prefers `GIT_AUTHOR_*` to `user.*`, so the environment wins here too.
     #[test]
@@ -15111,221 +14739,6 @@ mod bound_to_checked_state {
             .find(|n| n.branch_name == "feat-child")
             .expect("ipc child");
         assert_eq!(ipc_child.parent_branch_name.as_deref(), Some("feat-parent"));
-    }
-
-    #[test]
-    fn three_branch_linear_stack_restacks_via_git_replay_without_corrupting_checked_out_worktree() {
-        let dir = repo_on("main");
-        let p = dir.path();
-        let canon = p.canonicalize().unwrap();
-        let path_str = canon.to_str().unwrap();
-        crate::test_support::trust_repo(&canon);
-        let c0 = commit_file(&canon, "base.txt");
-
-        GitWriter::create_branch(path_str, "b1", None).expect("b1");
-        git_in(&canon, &["checkout", "-q", "b1"]);
-        commit_file(&canon, "b1.txt");
-
-        GitWriter::create_branch(path_str, "b2", None).expect("b2");
-        git_in(&canon, &["checkout", "-q", "b2"]);
-        commit_file(&canon, "b2.txt");
-
-        GitWriter::create_branch(path_str, "b3", None).expect("b3");
-        git_in(&canon, &["checkout", "-q", "b3"]);
-        commit_file(&canon, "b3.txt");
-
-        // Advance main while b2 is checked out in a linked worktree with a disjoint dirty file.
-        git_in(&canon, &["checkout", "-q", "main"]);
-        let new_main = commit_file(&canon, "main_advance.txt");
-
-        let wt_parent = tempfile::tempdir().unwrap();
-        let wt_b2 = wt_parent.path().join("wt-b2");
-        git_in(&canon, &["worktree", "add", wt_b2.to_str().unwrap(), "b2"]);
-        std::fs::write(wt_b2.join("disjoint_local.txt"), "keep me\n").unwrap();
-
-        // If wt_b2 has an OVERLAPPING dirty file (main_advance.txt, which the
-        // incoming rebase onto new_main adds), ODB restack must refuse cleanly
-        // with Fallback without touching any ref or worktree.
-        std::fs::write(wt_b2.join("main_advance.txt"), "overlapping dirty edit\n").unwrap();
-        let pre_b3 = rev(&canon, "refs/heads/b3");
-        let unsafe_res = GitWriter::execute_restack_odb(&canon, "b3", "main", &c0)
-            .expect("unsafe check returns Fallback");
-        assert!(
-            matches!(unsafe_res, OdbRestackOutcome::Fallback { .. }),
-            "overlapping dirty holder must fall back, got {unsafe_res:?}"
-        );
-        assert_eq!(
-            rev(&canon, "refs/heads/b3"),
-            pre_b3,
-            "fallback must not move refs"
-        );
-        assert_eq!(
-            std::fs::read_to_string(wt_b2.join("main_advance.txt")).unwrap(),
-            "overlapping dirty edit\n",
-            "fallback must not overwrite dirty holder file"
-        );
-        // Remove the overlapping untracked file so only disjoint_local.txt remains dirty.
-        std::fs::remove_file(wt_b2.join("main_advance.txt")).unwrap();
-
-        let applied = GitWriter::execute_restack_odb(&canon, "b3", "main", &c0)
-            .expect("3-branch ODB restack");
-        assert!(
-            matches!(applied, OdbRestackOutcome::Applied { .. }),
-            "expected ODB fast-path apply, got {applied:?}"
-        );
-
-        let b1_tip = rev(&canon, "refs/heads/b1");
-        let b2_tip = rev(&canon, "refs/heads/b2");
-        let b3_tip = rev(&canon, "refs/heads/b3");
-        assert_eq!(rev(&canon, "refs/heads/b1^"), new_main);
-        assert_eq!(rev(&canon, "refs/heads/b2^"), b1_tip);
-        assert_eq!(rev(&canon, "refs/heads/b3^"), b2_tip);
-        assert_eq!(rev(&wt_b2, "HEAD"), b2_tip);
-        assert_eq!(
-            git_text(&wt_b2, &["symbolic-ref", "--short", "HEAD"])
-                .unwrap()
-                .trim(),
-            "b2"
-        );
-        // Worktree wt_b2 must have main_advance.txt + b1.txt + b2.txt, NO staged deletions,
-        // and disjoint_local.txt untouched.
-        assert!(wt_b2.join("main_advance.txt").exists());
-        assert!(wt_b2.join("b1.txt").exists());
-        assert!(wt_b2.join("b2.txt").exists());
-        assert_eq!(
-            std::fs::read_to_string(wt_b2.join("disjoint_local.txt")).unwrap(),
-            "keep me\n"
-        );
-        let wt_status = git_text(&wt_b2, &["status", "--porcelain"]).unwrap();
-        assert_eq!(wt_status.trim(), "?? disjoint_local.txt");
-
-        // Persisted waylodeBaseOid must track the newly replayed parent tips.
-        let meta = GitWriter::read_stack_metadata(&canon).unwrap();
-        assert_eq!(meta["b1"].base_oid.as_deref(), Some(new_main.as_str()));
-        assert_eq!(meta["b2"].base_oid.as_deref(), Some(b1_tip.as_str()));
-        assert_eq!(meta["b3"].base_oid.as_deref(), Some(b2_tip.as_str()));
-        assert_ne!(b3_tip, c0);
-    }
-
-    /// `only-in-merge.txt` was added while merging and is in no other commit.
-    #[test]
-    fn a_restack_never_drops_what_only_a_merge_commit_holds() {
-        let dir = repo_on("main");
-        let canon = dir.path().canonicalize().unwrap();
-        let c0 = commit_file(&canon, "base.txt");
-        git_in(&canon, &["checkout", "-q", "-b", "side"]);
-        commit_file(&canon, "side.txt");
-        git_in(&canon, &["checkout", "-q", "-b", "feat", &c0]);
-        commit_file(&canon, "feat.txt");
-        git_in(&canon, &["merge", "--no-ff", "--no-commit", "-q", "side"]);
-        std::fs::write(canon.join("only-in-merge.txt"), "resolved by hand\n").unwrap();
-        git_in(&canon, &["add", "only-in-merge.txt"]);
-        git_in(&canon, &["commit", "-q", "-m", "merge side"]);
-        let before = rev(&canon, "refs/heads/feat");
-        git_in(&canon, &["checkout", "-q", "main"]);
-        commit_file(&canon, "main_new.txt");
-
-        let refused = GitWriter::execute_restack(&canon, "feat", "main", &c0)
-            .expect_err("the merge holds a file of its own");
-        assert!(refused.message().contains("merge commit"), "{refused:?}");
-        assert_eq!(rev(&canon, "refs/heads/feat"), before);
-    }
-
-    #[test]
-    fn restack_odb_falls_back_cleanly_on_merge_commit_and_conflict() {
-        // Case A: merge commit in range -> git replay exits 128 -> Fallback, and
-        // execute_restack refuses. It used to go on to `git rebase --onto`, which
-        // flattened the merge without saying so.
-        let dir = repo_on("main");
-        let p = dir.path();
-        let canon = p.canonicalize().unwrap();
-        let c0 = commit_file(&canon, "base.txt");
-
-        git_in(&canon, &["checkout", "-q", "-b", "side"]);
-        let side_tip = commit_file(&canon, "side.txt");
-
-        git_in(&canon, &["checkout", "-q", "main"]);
-        git_in(&canon, &["checkout", "-q", "-b", "feat-merge", &c0]);
-        commit_file(&canon, "feat.txt");
-        git_in(
-            &canon,
-            &["merge", "--no-ff", "-q", &side_tip, "-m", "merge side"],
-        );
-        let pre_merge_tip = rev(&canon, "refs/heads/feat-merge");
-
-        git_in(&canon, &["checkout", "-q", "main"]);
-        commit_file(&canon, "main_new.txt");
-
-        let odb_merge = GitWriter::execute_restack_odb(&canon, "feat-merge", "main", &c0)
-            .expect("merge commit returns Fallback");
-        assert!(
-            matches!(odb_merge, OdbRestackOutcome::Fallback { .. }),
-            "merge commit must fall back, got {odb_merge:?}"
-        );
-        assert_eq!(
-            rev(&canon, "refs/heads/feat-merge"),
-            pre_merge_tip,
-            "fallback must leave branch untouched"
-        );
-        let refused = GitWriter::execute_restack(&canon, "feat-merge", "main", &c0)
-            .expect_err("a merge commit is never flattened");
-        for told in ["feat-merge", "merge commit", "--rebase-merges"] {
-            assert!(refused.message().contains(told), "{told}: {refused:?}");
-        }
-        assert_eq!(rev(&canon, "refs/heads/feat-merge"), pre_merge_tip);
-
-        // Case B: conflict -> git replay exits 1 -> Fallback, and execute_restack
-        // aborts and rolls back cleanly without corrupting worktrees.
-        let dir2 = repo_on("main");
-        let p2 = dir2.path();
-        let canon2 = p2.canonicalize().unwrap();
-        std::fs::write(canon2.join("shared.txt"), "base\n").unwrap();
-        git_in(&canon2, &["add", "shared.txt"]);
-        git_in(&canon2, &["commit", "-q", "-m", "base shared"]);
-        let base2 = rev(&canon2, "HEAD");
-
-        git_in(&canon2, &["checkout", "-q", "-b", "feat-conflict"]);
-        std::fs::write(canon2.join("shared.txt"), "feature change\n").unwrap();
-        git_in(&canon2, &["add", "shared.txt"]);
-        git_in(&canon2, &["commit", "-q", "-m", "feature shared"]);
-        let conflict_tip = rev(&canon2, "HEAD");
-
-        git_in(&canon2, &["checkout", "-q", "main"]);
-        std::fs::write(canon2.join("shared.txt"), "main change\n").unwrap();
-        git_in(&canon2, &["add", "shared.txt"]);
-        git_in(&canon2, &["commit", "-q", "-m", "main shared"]);
-
-        let odb_conflict = GitWriter::execute_restack_odb(&canon2, "feat-conflict", "main", &base2)
-            .expect("conflict returns Fallback");
-        assert!(
-            matches!(odb_conflict, OdbRestackOutcome::Fallback { .. }),
-            "conflict must fall back, got {odb_conflict:?}"
-        );
-        assert_eq!(rev(&canon2, "refs/heads/feat-conflict"), conflict_tip);
-        assert!(git_text(&canon2, &["status", "--porcelain"])
-            .unwrap()
-            .trim()
-            .is_empty());
-
-        let err = GitWriter::execute_restack(&canon2, "feat-conflict", "main", &base2)
-            .expect_err("conflicting rebase must roll back and fail");
-        assert!(
-            err.message().contains("rolled back"),
-            "got: {}",
-            err.message()
-        );
-        assert_eq!(rev(&canon2, "refs/heads/feat-conflict"), conflict_tip);
-        assert_eq!(
-            git_text(&canon2, &["symbolic-ref", "--short", "HEAD"])
-                .unwrap()
-                .trim(),
-            "main"
-        );
-        assert!(git_text(&canon2, &["status", "--porcelain"])
-            .unwrap()
-            .trim()
-            .is_empty());
-        assert!(crate::engine::repo_op::detect(&canon2).unwrap().is_none());
     }
 }
 

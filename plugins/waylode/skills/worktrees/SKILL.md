@@ -28,7 +28,7 @@ Use Waylode's worktree tools instead of raw `git worktree` / `git rebase` plumbi
 | `waylode_merge_conflicts` | read | Pairwise ODB-quarantined merge-conflict matrix across all worktrees |
 | `waylode_provenance` | read | Verification freshness (`verified`, `confidence`, `verification.verdict`) and base relation |
 | `waylode_stack_info` | read | Inspect branch stack parent/child topology and ahead/behind counts |
-| `waylode_stack_restack` | write | Restack a stacked branch onto a new base via ODB replay (`--onto`) |
+| `waylode_stack_restack` | proposal | What restacking a branch onto a new base would move and leave; changes nothing |
 | `waylode_land_proposals` | write | List, inspect, decide, or drop ODB conflict-resolution land proposals |
 | `waylode_campaign_audit` | read | Audit multi-lane campaign integrity, convergence, and stalled lanes |
 
@@ -67,9 +67,9 @@ Prefer `waylode_worktree_commit` over raw `git add`/`git commit`:
 When working on stacked feature branches (e.g., `feat/part-2` built on `feat/part-1`):
 
 1. Inspect the hierarchy with `waylode_stack_info` (`repo_path`, optional `branch`). Check `truncated` before assuming the full graph is shown.
-2. When a lower branch is squashed, amended, or landed onto the default branch, restack the upper branch with `waylode_stack_restack`:
+2. When a lower branch is squashed, amended, or landed onto the default branch, ask `waylode_stack_restack` what restacking the upper branch would do:
    - Pass `repo_path`, `branch`, `onto` (the new base branch/OID), and optional `fork_point` (the old tip of the lower branch before it was squashed — equivalent to `git rebase --onto`).
-   - Uses ODB replay so clean restacks avoid mutating other checkouts; inspect `output` and re-run tests after restacking.
+   - It changes nothing. Show the owner `would_move` and `left_out`; the owner runs it with the Restack button in the Stack view. Do not rebase the stack yourself instead. Re-run tests after restacking.
 
 ## 5. Pre-merge diagnostics, proposals, and campaign audits
 

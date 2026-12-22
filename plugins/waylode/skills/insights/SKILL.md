@@ -57,7 +57,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | Tool | Kind | Purpose |
 | --- | --- | --- |
 | `waylode_worktree_radar`, `waylode_worktree_inbox`, `waylode_stack_info` | read | 3-layer collision radar, lane bus reader (`next_since_seq`), and branch stack topology |
-| `waylode_worktree_create`, `waylode_worktree_switch`, `waylode_worktree_isolate`, `waylode_worktree_overlay_sync`, `waylode_worktree_commit`, `waylode_stack_restack`, `waylode_land_proposals` | write | Create/switch/isolate worktrees, sync DevMap overlays, scoped secret-gated commits, ODB stack restack, and conflict land proposals |
+| `waylode_worktree_create`, `waylode_worktree_switch`, `waylode_worktree_isolate`, `waylode_worktree_overlay_sync`, `waylode_worktree_commit`, `waylode_stack_restack`, `waylode_land_proposals` | write | Create/switch/isolate worktrees, sync DevMap overlays, scoped secret-gated commits, a stack restack proposal (changes nothing), and conflict land proposals |
 | `waylode_worktree_claim`, `waylode_worktree_release`, `waylode_worktree_send_message` | write | Pre-edit file/symbol lane claims, release, and lane bus notices |
 | `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_worktree_prune`, `waylode_checkpoint_restore` | destructive | Single-branch guarded merge, batched `LandQueue` merge, 6-point verified prune, and checkpoint/op-snapshot restore |
 

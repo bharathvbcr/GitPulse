@@ -42,6 +42,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   stays where it is; it used to be rewritten too. The answer names both kinds. A lower
   branch that is in use or has uncommitted changes stops the restack instead of being
   left behind, and Manvi is shown each command that really runs.
+- **`waylode_stack_restack` proposes a restack and changes nothing.** An agent gets the
+  branches that would move, the ones that would stay and why; the person runs it with
+  the Restack button. Name and input are the same.
 
 - **The release workflow compiles the two macOS architectures side by side.** The
   macOS build was one job that compiled arm64 and then x86_64: 189m05s in the

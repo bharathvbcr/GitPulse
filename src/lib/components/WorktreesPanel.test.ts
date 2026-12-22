@@ -549,6 +549,13 @@ describe("WorktreesPanel live merge-train stream and post-land restack", () => {
     }
   });
 
+  // Until then a kept worktree looked like a removed one: nothing in the panel said why.
+  it("shows a landed branch whose worktree was kept as landed, with the reason", () => {
+    expect(source).toMatch(/\{#if out\.ok && !out\.worktree_removed && out\.removal_error\}/);
+    expect(source).toMatch(/\{#if out\.ok && !out\.branch_deleted && out\.branch_error\}/);
+    expect(source).toContain("const landedCount = res.outcomes.filter((o) => o.ok).length;");
+  });
+
   it("offers undo and says that an interrupted restack was not continued", () => {
     expect(source).toContain('data-testid="worktrees-undo-restack-btn"');
     expect(source).toContain('data-testid="worktrees-earlier-restack"');

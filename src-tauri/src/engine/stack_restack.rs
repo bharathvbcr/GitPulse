@@ -30,12 +30,12 @@ use crate::harness::HostCommand;
 use crate::ipc_error::CommandError;
 
 /// A rebase runs the repository's hooks.
-pub(crate) const REBASE_TIMEOUT: Duration = Duration::from_secs(600);
+const REBASE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// `git rebase` with this only ever does less than the line the gate was shown:
 /// `rebase.updateRefs=true` would also move every other branch in the range,
 /// `archive/` ones included, without a word of it in the command.
-pub(crate) const NO_UPDATE_REFS: [(&str, &str); 3] = [
+const NO_UPDATE_REFS: [(&str, &str); 3] = [
     ("GIT_CONFIG_COUNT", "1"),
     ("GIT_CONFIG_KEY_0", "rebase.updateRefs"),
     ("GIT_CONFIG_VALUE_0", "false"),
@@ -251,6 +251,8 @@ pub(crate) fn apply(
         record_bases(repo, plan, &[])?;
         return Ok(plan.done(Vec::new()));
     };
+    // Every replayed commit names the configured committer.
+    GitWriter::refuse_fixture_identity(repo, false)?;
     let has_commits = plan.moves.len() > 1 || top.old_tip != plan.base;
     if has_commits {
         if let Err(missing) = GitWriter::require_replay(repo) {
@@ -379,7 +381,6 @@ fn rebase_in_place(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     plan.require_current(repo)?;
-    GitWriter::refuse_fixture_identity(repo, false)?;
 
     let rebase = HostCommand::git(["rebase", "--onto"])
         .reference(&plan.onto)

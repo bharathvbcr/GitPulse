@@ -5578,8 +5578,8 @@ fn build_tools() -> Vec<Value> {
         ),
         mutating_tool(
             "waylode_stack_restack",
-            "Restack a stacked branch onto its updated parent",
-            "Policy-gated branch restack under the repository mutation lock: computes the fork point (or uses explicit fork_point), checks harness::guard_command, and replays the branch onto `onto` via GitWriter::execute_restack",
+            "Propose restacking a stacked branch onto its updated parent",
+            "Proposal only: changes nothing. Computes the fork point (or uses explicit fork_point) and answers with the branches a restack onto `onto` would move, the ones it would leave where they are, and why. The person can run it with the Restack button in Waylode's Stack view; an agent cannot. An error is the reason the restack would be refused, such as a merge commit or a locked branch",
             StackRestackArgs::properties(),
             &StackRestackArgs::required(),
             json!({
@@ -5590,9 +5590,32 @@ fn build_tools() -> Vec<Value> {
                     "branch": { "type": "string" },
                     "onto": { "type": "string" },
                     "upstream": { "type": "string" },
+                    "changed": { "type": "boolean" },
+                    "would_move": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "branch": { "type": "string" },
+                                "old_tip": { "type": "string" }
+                            },
+                            "required": ["branch", "old_tip"]
+                        }
+                    },
+                    "left_out": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "branch": { "type": "string" },
+                                "why": { "type": "string" }
+                            },
+                            "required": ["branch", "why"]
+                        }
+                    },
                     "output": { "type": "string" }
                 },
-                "required": ["ok", "repo_path", "branch", "onto", "upstream", "output"]
+                "required": ["ok", "repo_path", "branch", "onto", "upstream", "changed", "would_move", "left_out", "output"]
             }),
             false,
         ),
@@ -10227,6 +10250,8 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
     }))
 }
 
+/// Answers with what the Restack button would do. An agent does not rewrite
+/// branches here: the person decides and presses the button.
 fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -10234,12 +10259,6 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
         crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
     crate::engine::git_writer::validate_ref_name(&a.branch).map_err(CommandError::into_message)?;
     crate::engine::git_writer::validate_ref_name(&a.onto).map_err(CommandError::into_message)?;
-
-    let repo_lock = crate::engine::git_writer::repo_mutation_lock(&repo);
-    let _guard = repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
     let upstream = crate::engine::GitWriter::prepare_restack(
         &repo,
         &a.branch,
@@ -10247,24 +10266,27 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
         a.fork_point.as_deref(),
     )
     .map_err(CommandError::into_message)?;
-    let planned = [
-        "git",
-        "rebase",
-        "--onto",
-        a.onto.as_str(),
-        upstream.as_str(),
-        a.branch.as_str(),
-    ];
-    crate::harness::guard_command(&a.repo_path, &planned)?;
-    let output = crate::engine::GitWriter::execute_restack(&repo, &a.branch, &a.onto, &upstream)
+    let plan = crate::engine::stack_restack::plan(&repo, &a.branch, &a.onto, &upstream)
         .map_err(CommandError::into_message)?;
-
+    let output = if plan.moves.is_empty() {
+        format!("Nothing to do: '{}' is already on '{}'.", a.branch, a.onto)
+    } else {
+        format!(
+            "Nothing was changed. This is what restacking would do. The person can run it with \
+             the Restack button on '{}' in Waylode's Stack view; it checks again whether every \
+             branch may move.",
+            a.branch
+        )
+    };
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
         "branch": a.branch,
         "onto": a.onto,
         "upstream": upstream,
+        "changed": false,
+        "would_move": plan.moves,
+        "left_out": plan.left_out,
         "output": output,
     }))
 }
@@ -12432,7 +12454,7 @@ mod tests {
         ),
         (
             "waylode_stack_restack",
-            "one branch restack receipt, no list",
+            "one restack proposal; its branches are bounded by the stack below one branch",
         ),
         ("waylode_provenance", "one provenance record, no list"),
         ("waylode_landed", "one landing record, no list"),

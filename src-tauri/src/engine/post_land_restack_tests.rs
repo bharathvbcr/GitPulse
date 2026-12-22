@@ -701,6 +701,157 @@ fn nothing_but_the_app_reaches_the_restack_or_its_setting() {
     }
 }
 
+/// Work that `git status` does not show survives: an edit hidden by an index
+/// flag, and an ignored file where the landing brings one of the same name.
+#[test]
+fn work_that_git_status_hides_is_not_overwritten() {
+    for hidden in ["--assume-unchanged", "--skip-worktree", "ignored"] {
+        let repo = Repo::new();
+        repo.child("feat/child", "feat/parent");
+        let at = repo.worktree("feat/child");
+        let stack = repo.land_parent();
+        let (file, content) = if hidden == "ignored" {
+            repo.commit("main", "local.cfg", "from main\n");
+            std::fs::write(repo.path().join(".git/info/exclude"), "wts/\nlocal.cfg\n").unwrap();
+            ("local.cfg", "mine, ignored\n")
+        } else {
+            repo.commit("main", "base.txt", "from main\n");
+            git_text(&at, &["update-index", hidden, "base.txt"]).unwrap();
+            ("base.txt", "mine, hidden\n")
+        };
+        std::fs::write(at.join(file), content).unwrap();
+        let before = state(&repo, "feat/child", &at);
+        let after = repo.after_with(PostLandRestackMode::Auto, Ok(stack), &FREE);
+        let (got, note) = status(&after, "feat/child");
+        assert_ne!(got, RestackStatus::Restacked, "{hidden}: {note}");
+        assert!(!note.is_empty(), "{hidden}: the person is told why");
+        assert_eq!(
+            std::fs::read_to_string(at.join(file)).unwrap(),
+            content,
+            "{hidden}"
+        );
+        assert_eq!(state(&repo, "feat/child", &at), before, "{hidden}");
+    }
+}
+
+/// The gate takes its time, and meanwhile an ignored file appears where the
+/// landing brings one. Planning the move could not have seen it.
+#[test]
+fn an_ignored_file_that_appears_while_the_gate_is_asked_is_not_overwritten() {
+    let repo = Repo::new();
+    repo.child("feat/child", "feat/parent");
+    let at = repo.worktree("feat/child");
+    let tip = repo.tip("feat/child");
+    let stack = repo.land_parent();
+    repo.commit("main", "local.cfg", "from main\n");
+    std::fs::write(repo.path().join(".git/info/exclude"), "wts/\nlocal.cfg\n").unwrap();
+    let after = repo.after_with(
+        PostLandRestackMode::Auto,
+        Ok(stack),
+        &Checks {
+            gate: &|command| {
+                if command[1] == "update-ref" {
+                    std::fs::write(at.join("local.cfg"), "mine, ignored\n").unwrap();
+                }
+                Ok(())
+            },
+            worktree_free: &|_| Ok(()),
+        },
+    );
+    let (got, note) = status(&after, "feat/child");
+    assert_ne!(got, RestackStatus::Restacked, "{note}");
+    assert!(note.contains("local.cfg"), "{note}");
+    assert_eq!(repo.tip("feat/child"), tip);
+    let kept = std::fs::read_to_string(at.join("local.cfg")).unwrap();
+    assert_eq!(kept, "mine, ignored\n");
+}
+
+/// A removal that is refused is part of a normal landing: tried once, told, and
+/// in nobody's way. The kept worktree still has its branch checked out.
+#[test]
+fn a_worktree_that_must_be_kept_stops_neither_the_landing_nor_the_restack() {
+    let repo = Repo::new();
+    repo.child("feat/child", "feat/parent");
+    repo.child("feat/other", "main");
+    let kept = repo.worktree("feat/parent");
+    let other = repo.worktree("feat/other");
+    repo.commit("main", "later.txt", "later\n");
+    for at in [&kept, &other] {
+        crate::test_support::trust_repo(at);
+    }
+    // Git refuses to remove a locked worktree without force.
+    repo.git(&["worktree", "lock", kept.to_str().unwrap()]);
+    let parent = repo.tip("feat/parent");
+    let lane = |branch: &str, at: &Path| crate::commands::WorktreeMergeBatchLane {
+        worktree_path: Some(at.to_str().unwrap().to_string()),
+        branch: branch.to_string(),
+        source_oid: Some(repo.tip(branch)),
+        squash: Some(true),
+        commit_message: Some(format!("land {branch}")),
+        hot_files: None,
+        verify_in_scratch: Some(true),
+    };
+    let removals = RefCell::new(Vec::new());
+    let landed = crate::commands::worktree_merge_batch_guarded_with_mode(
+        &crate::workbench::WorkbenchState::default(),
+        repo.arg(),
+        Some("main"),
+        &[lane("feat/parent", &kept), lane("feat/other", &other)],
+        true,
+        PostLandRestackMode::Auto,
+        &|_, argv| {
+            if argv.contains(&"remove") {
+                removals.borrow_mut().push(argv.join(" "));
+            }
+            Ok(crate::commands::no_git_verdict())
+        },
+    )
+    .unwrap();
+
+    let outcome = |branch: &str| landed.outcomes.iter().find(|o| o.branch == branch).unwrap();
+    let parent_lane = outcome("feat/parent");
+    assert!(
+        parent_lane.ok && parent_lane.error.is_none(),
+        "{parent_lane:?}"
+    );
+    assert!(!parent_lane.worktree_removed && !parent_lane.branch_deleted);
+    assert!(parent_lane.removal_error.is_some(), "{parent_lane:?}");
+    let other_lane = outcome("feat/other");
+    assert!(
+        other_lane.ok && other_lane.worktree_removed,
+        "{other_lane:?}"
+    );
+    let removals = removals.into_inner();
+    assert_eq!(removals.len(), 2, "one try each: {removals:?}");
+    assert!(
+        removals.iter().all(|line| !line.contains("--force")),
+        "{removals:?}"
+    );
+
+    let child = landed
+        .restack_steps
+        .iter()
+        .find(|s| s.branch == "feat/child")
+        .unwrap();
+    assert_eq!(child.status, RestackStatus::Restacked, "{child:?}");
+    assert_eq!(
+        repo.git(&["log", "--format=%s", "main..feat/child"])
+            .lines()
+            .count(),
+        1
+    );
+    // The kept worktree is as it was, and counts as a checkout of its branch.
+    assert_eq!(repo.tip("feat/parent"), parent);
+    assert_eq!(git_text(&kept, &["status", "--porcelain"]).unwrap(), "");
+    let holder = worktree_of(repo.path(), "feat/parent")
+        .map_err(|s| s.why)
+        .unwrap();
+    assert_eq!(
+        std::fs::canonicalize(holder.expect("still checked out")).unwrap(),
+        std::fs::canonicalize(&kept).unwrap()
+    );
+}
+
 /// Everything at once, through the command the app runs, on real repositories:
 /// a chain of three, a sibling, and one child each that has a merge commit, a
 /// live process in its worktree, uncommitted work, and a conflict.

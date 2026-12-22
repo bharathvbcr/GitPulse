@@ -204,6 +204,8 @@
   let batchConfirm = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
   let trainStatus = $state<LandQueueStatusSnapshot | null>(null);
+  /** What the setting comes to in this repository; a live event does not carry it. */
+  let restackModeHere = $state("");
   let restackBusy = $state<string | null>(null);
   let restackError = $state<string | null>(null);
   let restackLeftOut = $state<string | null>(null);
@@ -316,6 +318,7 @@
       batchBusy = false;
       batchResult = null;
       trainStatus = null;
+      restackModeHere = "";
       restackRecords = [];
       restackRecordsError = null;
       restackBusy = null;
@@ -363,10 +366,7 @@
       if (disposed) return;
       const payload = ev.payload;
       if (!payload || !sameRepo(payload.repo_path, repo, { caseInsensitive: isCaseInsensitiveFs() })) return;
-      trainStatus = {
-        ...payload,
-        post_land_restack_mode: trainStatus?.post_land_restack_mode ?? "",
-      };
+      trainStatus = { ...payload, post_land_restack_mode: "" };
     })
       .then((fn) => {
         if (disposed) fn();
@@ -387,6 +387,7 @@
       });
       if (!guard.isLive() || $repoStore.currentPath !== repo) return;
       trainStatus = snap;
+      restackModeHere = snap.post_land_restack_mode;
     } catch {
       // Non-fatal: older hosts or mocked tests without cmd_land_queue_status stay idle.
     }
@@ -1440,7 +1441,7 @@
           <label class="inline-flex items-center gap-1">
             <span>Stacked branches after a landing</span>
             <select
-              class="rounded border border-edgeSoft bg-surface px-1 py-0.5 text-micro text-textMain"
+              class="gp-select text-micro"
               data-testid="worktrees-post-land-restack-select"
               aria-describedby="worktrees-restack-explained"
               disabled={restackSetting === null || restackSettingBusy}
@@ -1456,9 +1457,9 @@
           {#if restackSetting !== null}
             <p id="worktrees-restack-explained" class="basis-full" data-testid="worktrees-restack-explained">
               Your setting for every repository. {RESTACK_MODE_EXPLAINED[restackSetting]}
-              {#if trainStatus?.post_land_restack_mode && trainStatus.post_land_restack_mode !== restackSetting}
+              {#if restackModeHere && restackModeHere !== restackSetting}
                 <span class="text-warn" data-testid="worktrees-restack-lowered">
-                  Here it is lowered to “{trainStatus.post_land_restack_mode}”.
+                  Here it is lowered to “{restackModeHere}”.
                 </span>
               {/if}
             </p>
@@ -1598,12 +1599,22 @@
                 hits {out.speculative_train_hits ?? 0} · inv {out.train_invalidations ?? 0} · bisect {out.bisection_steps ?? 0} (d{out.bisection_depth ?? 0}) · cache {out.tree_verify_cache_hits ?? 0} · cas {out.cas_attempts ?? 0}
               </div>
             {/if}
+            {#if out.ok && !out.worktree_removed && out.removal_error}
+              <div class="text-micro text-textMuted" data-testid="worktrees-outcome-kept">
+                Landed; the worktree was kept: {out.removal_error}
+              </div>
+            {/if}
+            {#if out.ok && !out.branch_deleted && out.branch_error}
+              <div class="text-micro text-textMuted" data-testid="worktrees-outcome-branch-kept">
+                Landed; the branch was kept: {out.branch_error}
+              </div>
+            {/if}
             {#if out.plan_degraded_reason && out.plan_degraded_reason !== batchResult.plan_degraded_reason}
               <div class="text-micro text-warn">{out.plan_degraded_reason}</div>
             {/if}
           {/each}
           {#if batchResult.restack_note || (batchResult.restack_steps?.length ?? 0) > 0}
-            <div class="mt-1 pt-1 border-t border-edgeSoft space-y-0.5" data-testid="worktrees-restack-steps">
+            <div class="mt-2 pt-1 space-y-0.5" data-testid="worktrees-restack-steps">
               <div class="flex flex-wrap items-center justify-between gap-1 text-micro text-textMuted">
                 <span class="font-medium">Stacked branches</span>
                 {#if batchResult.restack_id}
@@ -1643,7 +1654,7 @@
     <p class="px-2 text-micro text-textMuted" role="status" data-testid="worktrees-restack-left-out">{restackLeftOut}</p>
   {/if}
   {#if restackRecordsError}
-    <p class="px-2 text-micro text-warn" role="status">Earlier restacks could not be read: {restackRecordsError}</p>
+    <p class="px-2 text-micro text-warn" role="status">Couldn't read earlier restacks: {restackRecordsError}</p>
   {/if}
   {#each earlierRestacks as record (record.id)}
     <div class="mx-1 mb-1 px-2 py-1.5 rounded-md border border-edgeSoft space-y-0.5" data-testid="worktrees-earlier-restack">
