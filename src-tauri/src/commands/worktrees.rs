@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::engine::worktree::MergeTeardownError;
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 
 // ---------------------------------------------------------------------------
@@ -60,7 +61,7 @@ pub async fn cmd_add_worktree(
                 cow_caches.unwrap_or(false),
                 run_hooks.unwrap_or(false),
                 devmap_mode(zero_copy_devmap, seed_devmap),
-                &|repo, argv| guard(repo, argv),
+                &guard_argv,
             );
         }
         add_worktree_guarded(
@@ -73,7 +74,7 @@ pub async fn cmd_add_worktree(
             run_hooks.unwrap_or(false),
             devmap_mode(zero_copy_devmap, seed_devmap),
             sparse_paths.as_deref(),
-            &|repo, argv| guard(repo, argv),
+            &guard_argv,
         )
     })
     .await
@@ -129,12 +130,10 @@ pub(crate) fn add_worktree_guarded(
             detach,
             false,
         );
-        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-        policy = Some(gate(repo_path, &refs)?);
+        policy = Some(gate(repo_path, &argv_owned.line())?);
     }
-    let mut judge = |args: &[&str]| -> Result<(), CommandError> {
-        let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
-        let verdict = gate(repo_path, &argv)?;
+    let mut judge = |args: &GateArgv<'_>| -> Result<(), CommandError> {
+        let verdict = gate(repo_path, &args.as_line())?;
         policy.get_or_insert(verdict);
         Ok(())
     };
@@ -206,9 +205,8 @@ pub(crate) fn fork_worktree_guarded(
     };
 
     let mut policy = None;
-    let mut judge = |args: &[&str]| -> Result<(), CommandError> {
-        let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
-        let verdict = gate(repo_path, &argv)?;
+    let mut judge = |args: &GateArgv<'_>| -> Result<(), CommandError> {
+        let verdict = gate(repo_path, &args.as_line())?;
         policy.get_or_insert(verdict);
         Ok(())
     };
@@ -286,13 +284,7 @@ pub async fn cmd_remove_worktree(
 ) -> Result<Guarded<crate::engine::worktree::WorktreeRemoval>, IpcError> {
     let workbench = workbench.inner().clone();
     off_thread(move || {
-        remove_worktree_guarded(
-            &workbench,
-            &repo_path,
-            &target_path,
-            force,
-            &|repo, argv| guard(repo, argv),
-        )
+        remove_worktree_guarded(&workbench, &repo_path, &target_path, force, &guard_argv)
     })
     .await
 }
@@ -301,7 +293,7 @@ pub async fn cmd_remove_worktree(
 /// the full argv (program first). The command supplies [`guard`]; a test
 /// supplies the harness gate without the user-action mark.
 pub(crate) type WorktreeGate<'a> =
-    &'a dyn Fn(&str, &[&str]) -> Result<crate::harness::PolicyVerdict, String>;
+    &'a dyn Fn(&str, &GateArgv<'_>) -> Result<crate::harness::PolicyVerdict, String>;
 
 /// Body of [`cmd_remove_worktree`].
 pub(crate) fn remove_worktree_guarded(
@@ -315,8 +307,7 @@ pub(crate) fn remove_worktree_guarded(
     // it; removal would pull its files out from under it.
     workbench.refuse_if_in_use(target_path)?;
     let argv_owned = crate::engine::worktree::remove_worktree_argv(target_path, force);
-    let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-    let policy = gate(repo_path, &refs)?;
+    let policy = gate(repo_path, &argv_owned.line())?;
     let output = crate::engine::worktree::remove_worktree(repo_path, target_path, force)?;
     Ok(Guarded { policy, output })
 }
@@ -330,8 +321,7 @@ pub async fn cmd_lock_worktree(
     off_thread(move || {
         let argv_owned =
             crate::engine::worktree::lock_worktree_argv(&target_path, reason.as_deref());
-        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
+        let policy = guard_argv(&repo_path, &argv_owned.line())?;
         crate::engine::worktree::lock_worktree(&repo_path, &target_path, reason.as_deref())?;
         Ok(Guarded { policy, output: () })
     })
@@ -345,8 +335,7 @@ pub async fn cmd_unlock_worktree(
 ) -> Result<Guarded<()>, IpcError> {
     off_thread(move || {
         let argv_owned = crate::engine::worktree::unlock_worktree_argv(&target_path);
-        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
+        let policy = guard_argv(&repo_path, &argv_owned.line())?;
         crate::engine::worktree::unlock_worktree(&repo_path, &target_path)?;
         Ok(Guarded { policy, output: () })
     })
@@ -357,8 +346,7 @@ pub async fn cmd_unlock_worktree(
 pub async fn cmd_prune_worktree(repo_path: String) -> Result<Guarded<()>, IpcError> {
     off_thread(move || {
         let argv_owned = crate::engine::worktree::prune_worktree_argv();
-        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
+        let policy = guard_argv(&repo_path, &argv_owned.line())?;
         crate::engine::worktree::prune_worktree(&repo_path)?;
         Ok(Guarded { policy, output: () })
     })
@@ -401,7 +389,7 @@ pub async fn cmd_worktree_merge_teardown(
             expected_tip.as_deref(),
             require_write_tree.unwrap_or(false),
             task_id.as_deref(),
-            &|repo, argv| guard(repo, argv),
+            &guard_argv,
         ))
     })
     .await
@@ -428,9 +416,8 @@ pub(crate) fn merge_teardown_guarded(
     // doc). The verdict reported is the merge's: the first mutation, and
     // the one the rest depend on.
     let mut policy = None;
-    let mut gate = |args: &[&str]| -> Result<(), CommandError> {
-        let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
-        let verdict = judge(repo_path, &argv)?;
+    let mut gate = |args: &GateArgv<'_>| -> Result<(), CommandError> {
+        let verdict = judge(repo_path, args)?;
         policy.get_or_insert(verdict);
         Ok(())
     };
@@ -732,7 +719,7 @@ pub async fn cmd_worktree_merge_batch(
             &lanes,
             remove_worktrees.unwrap_or(false),
             post_land_restack,
-            &|repo, argv| guard(repo, argv),
+            &guard_argv,
         )
     })
     .await
@@ -1003,7 +990,7 @@ fn run_post_land_restacks(
             upstream.as_str(),
             branch.as_str(),
         ];
-        match judge(repo_path, &planned) {
+        match judge(repo_path, &GateArgv::plain_line(&planned)) {
             Ok(verdict) => fold.record(verdict),
             Err(err) => {
                 let _ = GitWriter::set_stack_parent(repo, &branch, &onto, Some(&fork_point));
@@ -1225,7 +1212,10 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
 
         let squash = lane.squash.unwrap_or(false);
         let merge_flag = if squash { "--squash" } else { "--no-edit" };
-        fold.record(judge(repo_path, &["git", "merge", merge_flag, branch])?);
+        fold.record(judge(
+            repo_path,
+            &GateArgv::plain_line(&["git", "merge", merge_flag, branch]),
+        )?);
 
         let mut req =
             crate::engine::land_queue::LandRequest::new(&repo, branch, &target, &resolved_oid);
@@ -1380,8 +1370,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                     safe_to_delete_branch = false;
                 } else {
                     let remove_argv = crate::engine::worktree::remove_worktree_argv(wt_path, false);
-                    let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
-                    match judge(repo_path, &remove_refs) {
+                    match judge(repo_path, &remove_argv.line()) {
                         Ok(v) => {
                             fold.record(v);
                             match crate::engine::worktree::remove_worktree(
@@ -1407,7 +1396,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                 match GitWriter::delete_branch_argv(&outcome.branch, force_del) {
                     Ok(del_argv) => {
                         let del_refs: Vec<&str> = del_argv.iter().map(String::as_str).collect();
-                        match judge(repo_path, &del_refs) {
+                        match judge(repo_path, &GateArgv::plain_line(&del_refs)) {
                             Ok(v) => {
                                 fold.record(v);
                                 match GitWriter::delete_branch(
@@ -2170,11 +2159,11 @@ mod tests {
 
         let repo_str = repo_dir.to_str().expect("repo_str");
         let judged: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
-        let gate = |repo: &str, argv: &[&str]| {
+        let gate = |repo: &str, argv: &GateArgv<'_>| {
             judged
                 .borrow_mut()
                 .push(argv.iter().map(|s| (*s).to_string()).collect());
-            crate::harness::guard_command(repo, argv)
+            crate::harness::guard_argv(repo, argv)
         };
 
         // 1. Refuses `.gitpulse/worktrees/...` before invoking the gate.
@@ -2349,7 +2338,7 @@ mod tests {
             false,
             devmap_mode(None, Some(true)),
             None,
-            &|repo, argv| crate::harness::guard_command(repo, argv),
+            &|repo, argv| crate::harness::guard_argv(repo, argv),
         )
         .expect("seeded add_worktree_guarded");
         let wt = std::path::Path::new(&created.output.path)
@@ -2403,7 +2392,7 @@ mod tests {
             false,
             devmap_mode(None, None),
             None,
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| crate::harness::guard_argv(r, argv),
         );
         assert!(
             refused.is_err(),
@@ -2426,7 +2415,7 @@ mod tests {
             false,
             false,
             devmap_mode(None, None),
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| crate::harness::guard_argv(r, argv),
         )
         .expect("fork_worktree_guarded");
         let fork_wt = std::path::Path::new(&forked.output.path);
@@ -2467,6 +2456,72 @@ mod tests {
             !status.contains(".gitpulse"),
             "fork worktree container leaked into main checkout status:\n{status}"
         );
+    }
+
+    /// The engine hands its gate the words after `git`. A gate given to these
+    /// commands is shown the whole line, whichever step is being judged.
+    #[test]
+    fn every_line_an_added_or_forked_worktree_is_judged_on_names_its_program() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = std::fs::canonicalize(dir.path()).unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("pkg/api")).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("pkg/api/lib.rs"), "base\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "init"]);
+        crate::test_support::trust_repo(&repo);
+        let repo_s = repo.to_str().unwrap();
+
+        let judged = std::sync::Mutex::new(Vec::<Vec<String>>::new());
+        let gate = |_: &str, argv: &GateArgv<'_>| {
+            judged
+                .lock()
+                .unwrap()
+                .push(argv.iter().map(|word| word.to_string()).collect());
+            // What the gate is shown is the question here, not what it answers.
+            Ok(crate::harness::PolicyVerdict::from_decision(
+                &argv.full().join(" "),
+                crate::harness::protocol::RawDecision {
+                    action: "allow".into(),
+                    ..Default::default()
+                },
+            ))
+        };
+        let sparse = repo.with_file_name("sparse");
+        add_worktree_guarded(
+            repo_s,
+            sparse.to_str().unwrap(),
+            Some("feat/sparse"),
+            None,
+            false,
+            false,
+            false,
+            devmap_mode(None, None),
+            Some(&["pkg/api".to_string()]),
+            &gate,
+        )
+        .expect("sparse worktree");
+        let sparse_steps = std::mem::take(&mut *judged.lock().unwrap());
+        fork_worktree_guarded(
+            repo_s,
+            repo_s,
+            "",
+            None,
+            false,
+            false,
+            devmap_mode(None, None),
+            &gate,
+        )
+        .expect("forked worktree");
+        let fork_steps = std::mem::take(&mut *judged.lock().unwrap());
+
+        assert!(sparse_steps.len() > 1, "{sparse_steps:?}");
+        assert!(!fork_steps.is_empty());
+        for line in sparse_steps.iter().chain(&fork_steps) {
+            assert_eq!(line[0], "git", "{line:?}");
+        }
     }
 
     #[test]
@@ -2559,7 +2614,7 @@ mod tests {
                 },
             ],
             false,
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| crate::harness::guard_argv(r, argv),
         )
         .expect("worktree_merge_batch_guarded");
 
@@ -2657,7 +2712,7 @@ mod tests {
             Some("main"),
             std::slice::from_ref(&lane),
             false,
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| crate::harness::guard_argv(r, argv),
         )
         .expect("initial land");
         assert!(first.outcomes[0].ok);
@@ -2680,7 +2735,7 @@ mod tests {
             Some("main"),
             std::slice::from_ref(&lane),
             true,
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| crate::harness::guard_argv(r, argv),
         )
         .expect("retry returns isolated outcome");
         assert_eq!(retry.outcomes.len(), 1);
@@ -2751,7 +2806,7 @@ mod tests {
                 verify_in_scratch: None,
             }],
             false,
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| crate::harness::guard_argv(r, argv),
         )
         .expect("batch returns isolated outcome");
         assert!(!omitted_res.outcomes[0].ok);
@@ -2772,7 +2827,7 @@ mod tests {
                 verify_in_scratch: Some(false),
             }],
             false,
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| crate::harness::guard_argv(r, argv),
         )
         .expect("batch returns isolated outcome");
         assert!(!explicit_false_res.outcomes[0].ok);
@@ -2797,7 +2852,7 @@ mod tests {
                 verify_in_scratch: Some(false),
             }],
             false,
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| crate::harness::guard_argv(r, argv),
         )
         .expect("explicit opt-out on non-protected branch lands");
         assert_eq!(opt_out_res.outcomes.len(), 1);
@@ -2931,7 +2986,7 @@ mod tests {
             }],
             true,
             Some(crate::engine::land_queue::PostLandRestackMode::Auto),
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| crate::harness::guard_argv(r, argv),
         )
         .expect("auto restack batch land");
 
@@ -3037,7 +3092,7 @@ mod tests {
             }],
             true,
             Some(crate::engine::land_queue::PostLandRestackMode::Suggest),
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| crate::harness::guard_argv(r, argv),
         )
         .expect("suggest mode batch land");
 
@@ -3138,7 +3193,7 @@ mod tests {
             }],
             true,
             Some(crate::engine::land_queue::PostLandRestackMode::Auto),
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| crate::harness::guard_argv(r, argv),
         )
         .expect("auto restack with dirty child");
 
@@ -3244,7 +3299,7 @@ mod tests {
             }],
             true,
             Some(crate::engine::land_queue::PostLandRestackMode::Auto),
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| crate::harness::guard_argv(r, argv),
         )
         .expect("auto restack conflict isolation");
 

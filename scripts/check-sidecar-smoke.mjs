@@ -5,18 +5,21 @@
 /**
  * Rung 3 sidecar compatibility smoke check.
  *
- * Verifies the two failure modes that break clean-machine Rung 3 source
- * installs:
+ * Verifies the failure modes that break clean-machine Rung 3 source installs
+ * and sidecar handshakes:
  * 1. `Manvi/manvi/go.mod` containing local `replace` directives (Go module
  *    mode unconditionally refuses `go install pkg@version` when the target
  *    module declares `replace` directives).
  * 2. Pinned `devmap` / DevCouncil schema drift against Waylode's vendored
- *    store schema (`CURRENT_SCHEMA_VERSION`, currently 45) and workbench
- *    schema (`WORKBENCH_SCHEMA`, currently 19).
+ *    store schema (`CURRENT_SCHEMA_VERSION`) and workbench schema
+ *    (`WORKBENCH_SCHEMA`).
+ * 3. Pinned `Manvi` shared-contract drift against Waylode's vendored
+ *    `packages/shared-contracts/{serve.ops.schema.json,manifest.json,schema-versions/v1.json}`.
  *
  * Exit: 0 all requested checks passed · 1 compatibility failure · 2 usage error.
  */
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,9 +40,10 @@ const WORKBENCH_MOD_RS = path.join(
 function usage() {
   return formatUsage({
     name: "check-sidecar-smoke",
-    summary: "Verify pinned Manvi go.mod has no replace directives and devmap/DevCouncil schemas match vendored store and workbench schemas.",
+    summary: "Verify pinned Manvi go.mod has no replace directives, Manvi shared contracts match byte-for-byte, and devmap/DevCouncil schemas match vendored store and workbench schemas.",
     flags: [
       { flag: "--manvi-go-mod <path>", description: "Path to pinned Manvi manvi/go.mod to scan for replace directives" },
+      { flag: "--manvi-root <path>", description: "Path to pinned Manvi checkout root to verify shared-contracts byte-for-byte parity" },
       { flag: "--devmap-bin <bin>", description: "Path or name of devmap binary to probe (default: devmap)" },
       { flag: "--allow-missing-devmap", description: "Skip the live devmap CLI probe when devmap is not installed" },
       { flag: "--schema-manifest <path>", description: "Path to DevCouncil protocols/schema-versions/v1.json at DEVMAP_REV" },
@@ -196,6 +200,57 @@ export function readDcstoreWorkbenchSchema(bin = "dcstore") {
   }
 }
 
+export const MANVI_CONTRACT_FILES = [
+  "packages/shared-contracts/serve.ops.schema.json",
+  "packages/shared-contracts/manifest.json",
+  "packages/shared-contracts/schema-versions/v1.json",
+];
+
+/**
+ * Verifies that pinned `Manvi` shared-contract files match this repository's
+ * vendored `packages/shared-contracts/` copies byte-for-byte.
+ *
+ * @param {string} manviRoot
+ * @param {string} [localRepo]
+ */
+export function checkManviContracts(manviRoot, localRepo = REPO) {
+  const errors = [];
+  const files = [];
+  for (const rel of MANVI_CONTRACT_FILES) {
+    const manviPath = path.join(manviRoot, rel);
+    const localPath = path.join(localRepo, rel);
+    if (!existsSync(manviPath)) {
+      const msg = `Manvi shared contract not found: ${manviPath}`;
+      errors.push(msg);
+      files.push({ file: rel, ok: false, error: msg });
+      continue;
+    }
+    if (!existsSync(localPath)) {
+      const msg = `local shared contract not found: ${localPath}`;
+      errors.push(msg);
+      files.push({ file: rel, ok: false, error: msg });
+      continue;
+    }
+    const manviBytes = readFileSync(manviPath);
+    const localBytes = readFileSync(localPath);
+    const manviSha = createHash("sha256").update(manviBytes).digest("hex");
+    const localSha = createHash("sha256").update(localBytes).digest("hex");
+    const ok = Buffer.compare(manviBytes, localBytes) === 0;
+    if (!ok) {
+      errors.push(
+        `Manvi shared contract drift in ${rel}: local sha256=${localSha} != Manvi sha256=${manviSha}`,
+      );
+    }
+    files.push({ file: rel, ok, localSha, manviSha });
+  }
+  return {
+    ok: errors.length === 0,
+    manviRoot,
+    files,
+    errors,
+  };
+}
+
 /** @param {string[]} argv */
 export function main(argv = process.argv.slice(2)) {
   if (wantsHelp(argv)) {
@@ -204,6 +259,7 @@ export function main(argv = process.argv.slice(2)) {
   }
 
   let manviGoMod = null;
+  let manviRoot = null;
   let devmapBin = "devmap";
   let allowMissingDevmap = false;
   let schemaManifest = null;
@@ -216,6 +272,12 @@ export function main(argv = process.argv.slice(2)) {
       manviGoMod = argv[++i] ?? null;
       if (!manviGoMod) {
         console.error("FAIL: --manvi-go-mod requires a path");
+        return 2;
+      }
+    } else if (arg === "--manvi-root") {
+      manviRoot = argv[++i] ?? null;
+      if (!manviRoot) {
+        console.error("FAIL: --manvi-root requires a path");
         return 2;
       }
     } else if (arg === "--devmap-bin") {
@@ -285,6 +347,14 @@ export function main(argv = process.argv.slice(2)) {
       }
       report.manviGoMod = { ok, path: manviGoMod, replaceDirectives: replaces };
     }
+  }
+
+  if (manviRoot !== null) {
+    const manviContracts = checkManviContracts(manviRoot);
+    if (!manviContracts.ok) {
+      failures.push(...manviContracts.errors);
+    }
+    report.manviContracts = manviContracts;
   }
 
   const cli = readCliSchema(devmapBin);

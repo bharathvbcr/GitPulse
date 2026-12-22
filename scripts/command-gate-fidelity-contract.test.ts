@@ -45,8 +45,10 @@ const DERIVED_ARGV = Object.freeze({
   cmd_stash_save: "handler and writer both use StashSaveOptions::argv; native option tests verify staged and untracked behavior",
   cmd_checkout_branch: "GitWriter::checkout_branch_argv builds the line the gate judges; checkout_branch_judged re-derives it under the repository lock and refuses to run if it differs",
   cmd_create_branch: "GitWriter::create_branch_argv builds the line the gate judges and create_branch runs; commands/parity_tests.rs asserts judged == spawned",
+  cmd_create_orphan_branch: "GitWriter::create_orphan_branch_argv builds the line the gate judges and create_orphan_branch runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_delete_branch: "GitWriter::delete_branch_argv builds the line the gate judges and delete_branch (and its ledger journal) runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_rename_branch: "GitWriter::rename_branch_argv builds the line the gate judges and rename_branch runs; commands/parity_tests.rs asserts judged == spawned",
+  cmd_force_move_branch: "GitWriter::force_move_branch_argv builds the line the gate judges and force_move_branch runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_create_tag: "GitWriter::create_tag_argv builds the line the gate judges and create_tag runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_delete_tag: "GitWriter::delete_tag_argv builds the line the gate judges and delete_tag runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_publish_release: "create_tag_argv and push_tag_argv build the two lines the gate judges, and create_tag and push_tag_with_policy run them; commands/parity_tests.rs asserts judged == spawned",
@@ -87,8 +89,11 @@ const DERIVED_ARGV = Object.freeze({
   cmd_create_file: "creates through the sandbox, gated by path not command",
   cmd_discard_changes: "gated by path not command; covered by file-gate-fidelity-contract",
   cmd_restore_file_from_commit: "GitWriter::restore_file_from_commit_argv builds the exact git restore argv that guard judges and restore_file_from_commit executes, alongside guard_file(..., \"modify\"); commands/parity_tests.rs asserts judged == spawned",
+  cmd_commit: "commit_amend_argv builds the git commit argv (including --amend/--no-edit/--fixup/--squash/--no-verify) that guard judges, mirroring GitWriter::commit_inner",
+  cmd_set_repo_config: "GitWriter::set_repo_config_argv builds the git config --local argv that guard judges and GitWriter::set_repo_config_value executes, for an allowlisted key",
+  cmd_unset_repo_config: "GitWriter::unset_repo_config_argv builds the git config --local --unset-all argv that guard judges and GitWriter::unset_repo_config_value executes, for an allowlisted key",
+  cmd_launch_mergetool: "GitWriter::launch_mergetool_argv builds the git mergetool argv that guard judges and GitWriter::launch_mergetool executes",
   cmd_save_conflict: "conflict_session::mutation builds argv once for judging and execution; native conflict gate regressions cover hash-object, update-index and denial",
-  cmd_bulk_resolve_conflicts: "judges git checkout --ours/--theirs for the batch paths before GitWriter::bulk_resolve_conflicts inspects unmerged stages and runs checkout+add or rm -f per path under worktree_mutation_lock",
   cmd_move_path: "GitWriter::move_path hands the gate its MovePlan (the git mv argv, or the untracked delete and write) before executing it, so the judged lines are the lines that run",
   cmd_docs_rename: "docs::rename_doc hands the gate the same MovePlan GitWriter::move_path does, through guard_move, plus every path it will rewrite, each judged with guard_file, before it touches the filesystem",
   cmd_delete_path: "GitWriter::delete_path hands the gate every planned git rm / git clean argv before the first runs",
@@ -143,6 +148,20 @@ interface GuardedCommand {
   name: string;
   gateFlags: string[];
   delegates: string[];
+  /** The handler builds no argv: it hands its writer the gate itself. */
+  handsGate: boolean;
+}
+
+/** The gate handed on as a closure that judges exactly the words it is given. */
+const HANDS_GATE = /&mut \|args\| \{\s*fold\.record\(guard_argv\(&repo_path, args\)\?\);\s*Ok\(\(\)\)\s*\}/;
+
+/** `name` and every writer function it hands the gate on to. */
+function gatedWriters(name: string, seen = new Set<string>()): string[] {
+  const body = fnBody(PRODUCTION_WRITER, name);
+  if (seen.has(name) || !body) return [];
+  seen.add(name);
+  const next = [...body.matchAll(/(?:Self|GitWriter)::(\w+)\([^;]*?\bgate\)/g)].map((match) => match[1]);
+  return [name, ...next.flatMap((callee) => gatedWriters(callee, seen))];
 }
 
 function literalArgvCommands(): { compared: GuardedCommand[]; derived: string[] } {
@@ -158,11 +177,12 @@ function literalArgvCommands(): { compared: GuardedCommand[]; derived: string[] 
       ...new Set([...body.matchAll(/GitWriter::(\w+)/g)].map((d) => d[1])),
     ].filter((delegate) => fnBody(PRODUCTION_WRITER, delegate) !== null);
     // A literal `"git"` in the body is what marks a hand-built argv.
-    if (!/"git"/.test(body) || delegates.length === 0) {
+    const handsGate = HANDS_GATE.test(body);
+    if (!(/"git"/.test(body) || handsGate) || delegates.length === 0) {
       derived.push(name);
       continue;
     }
-    compared.push({ name, gateFlags: flagsIn(body), delegates });
+    compared.push({ name, gateFlags: flagsIn(body), delegates, handsGate });
   }
   return { compared, derived };
 }
@@ -178,7 +198,7 @@ describe("the command gate judges the command that actually runs", () => {
     // whose judged == spawned equality commands/parity_tests.rs asserts, and
     // 7 since cmd_stash_pop (the last hand-copied literal) was removed.
     expect(compared.length, "no guarded commands were parsed for comparison").toBeGreaterThanOrEqual(7);
-    for (const anchor of ["cmd_push", "cmd_commit", "cmd_fetch"]) {
+    for (const anchor of ["cmd_push", "cmd_quick_commit", "cmd_fetch", "cmd_merge_branch"]) {
       expect(compared.map((c) => c.name), `${anchor} must be compared`).toContain(anchor);
     }
   });
@@ -250,7 +270,7 @@ describe("the command gate judges the command that actually runs", () => {
     expect(body).not.toBeNull();
     expect(body).toContain("save_conflict_folded(");
     expect(body).toContain("guard_file(&repo_path, file, op)");
-    expect(body).toContain("guard(&repo_path, argv)");
+    expect(body).toContain("guard_argv(&repo_path, argv)");
     // The folded owner hands both judges to the native transaction and
     // propagates a refusal from either before it records a verdict.
     const folded = fnBody(PRODUCTION_COMMANDS, "save_conflict_folded");
@@ -261,9 +281,9 @@ describe("the command gate judges the command that actually runs", () => {
     const session = readFileSync(new URL("../src-tauri/src/diff/conflict_session.rs", import.meta.url), "utf8");
     const mutation = fnBody(session, "mutation");
     expect(mutation).not.toBeNull();
-    expect(mutation).toContain("judge(&argv)?");
-    expect(mutation).toContain("git_with_index(repo, index, &argv[1..], input)");
-    expect(mutation).toContain("git_with_stdin(repo, &argv[1..], input)");
+    expect(mutation).toContain("judge(&command.line())?");
+    expect(mutation).toContain("git_with_index(repo, index, &command.args(), input)");
+    expect(mutation).toContain("git_with_stdin(repo, &command.args(), input)");
   });
 
   it("keeps the derived-argv list free of stale entries", () => {
@@ -277,17 +297,17 @@ describe("the command gate judges the command that actually runs", () => {
     for (const name of ["cmd_stage_file", "cmd_unstage_file", "cmd_change_index"]) {
       const body = fnBody(PRODUCTION_COMMANDS, name);
       expect(body).toContain("GitWriter::change_index_with");
-      expect(body).toContain("guard(&repo_path, argv)");
+      expect(body).toContain("guard_argv(&repo_path, argv)");
     }
     const executor = fnBody(PRODUCTION_WRITER, "change_index_with")!;
     // One git process applies the whole selection with its paths on stdin, so
     // what runs is not the judged argv verbatim; it is the same pathspec set.
     // Both the judged lines and the stdin are built from the one `paths` list,
     // and every line is judged before git is started.
-    expect(executor).toContain("judge(&args)?");
+    expect(executor).toContain("judge(&GateArgv::plain_line(&args))?");
     expect(executor).toContain("git_with_stdin(&repo, &args, &input)");
-    expect(executor.indexOf("judge(&args)?")).toBeLessThan(executor.indexOf("git_with_stdin(&repo, &args, &input)"));
-    expect(executor.indexOf("judge(&args)?")).toBeLessThan(executor.indexOf("git_text(&repo, &args)"));
+    expect(executor.indexOf("judge(&GateArgv::plain_line(&args))?")).toBeLessThan(executor.indexOf("git_with_stdin(&repo, &args, &input)"));
+    expect(executor.indexOf("judge(&GateArgv::plain_line(&args))?")).toBeLessThan(executor.indexOf("git_text(&repo, &args)"));
     // The judged lines are the bounded chunks of `paths`; the stdin and the
     // argument-form chunks are the two halves of that same list.
     expect(executor).toContain("index_chunks(&prefix, &paths)");
@@ -296,6 +316,34 @@ describe("the command gate judges the command that actually runs", () => {
     expect(executor).toContain("input.extend_from_slice(path.as_bytes())");
     expect(executor).toContain("index_chunks(&prefix, &accented)");
     expect(fnBody(PRODUCTION_WRITER, "index_chunks")).toContain("argv.push(path.clone())");
+  });
+
+  it("a writer handed the gate runs only argvs it had judged", () => {
+    // The handler builds nothing here, so the comparison is inside the writer:
+    // every argv variable given to git must be the one given to the gate, and
+    // given to the gate first. commands/parity_tests.rs asserts the same thing
+    // of the real spawns.
+    const handed = compared.filter((command) => command.handsGate);
+    expect(handed.map((command) => command.name)).toContain("cmd_merge_branch");
+    for (const command of handed) {
+      const writers = command.delegates.flatMap((delegate) => gatedWriters(delegate));
+      let runs = 0;
+      for (const writer of writers) {
+        const body = fnBody(PRODUCTION_WRITER, writer)!;
+        for (const run of body.matchAll(/git_text\(&?repo, &(\w+)\)/g)) {
+          runs += 1;
+          const judged = body.search(new RegExp(`\\bgate\\(&GateArgv::plain_args\\(&${run[1]}\\)\\)`));
+          expect(judged, `${command.name}: ${writer} runs \`${run[1]}\` without judging it`).toBeGreaterThan(-1);
+          expect(judged, `${command.name}: ${writer} runs \`${run[1]}\` before judging it`).toBeLessThan(run.index);
+        }
+      }
+      expect(runs, `${command.name}: no run line was found to compare`).toBeGreaterThan(0);
+      if (command.name === "cmd_merge_branch") {
+        // The merge itself, and a squash's merge and commit.
+        expect(writers).toEqual(["merge_branch", "squash_merge_locked"]);
+        expect(runs).toBe(3);
+      }
+    }
   });
 
   it("stash save shares its options with the gate", () => {

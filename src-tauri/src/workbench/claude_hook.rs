@@ -201,10 +201,10 @@ pub(crate) enum CollisionGuardTransport {
     ClaudeSettings,
     /// Cursor `preToolUse` plugin hook (`cursor-hooks.json`) + local `pre-push` gate.
     CursorPluginAndPrePush,
-    /// Antigravity `PreToolUse` plugin hook (`hooks.json`) + local `pre-push` gate.
-    AntigravityPluginAndPrePush,
-    /// Providers without native `PreToolUse` CLI hook injection (`codex`, `gemini`, `opencode`):
-    /// enforced deterministically via an installable local git `pre-push` collision gate.
+    /// Providers without active `PreToolUse` hook gating (`agy` / `antigravity`
+    /// while IDE `<= 2.32.1` / CLI `1.x` canary stays disabled, plus `codex`,
+    /// `gemini`, and `opencode`): enforced deterministically via an installable
+    /// local git `pre-push` collision gate.
     LocalPrePushGate,
 }
 
@@ -213,8 +213,7 @@ pub(crate) fn collision_guard_transport(provider: &str) -> Option<CollisionGuard
     match provider.trim().to_ascii_lowercase().as_str() {
         "claude" => Some(CollisionGuardTransport::ClaudeSettings),
         "cursor" | "cursor-agent" => Some(CollisionGuardTransport::CursorPluginAndPrePush),
-        "agy" | "antigravity" => Some(CollisionGuardTransport::AntigravityPluginAndPrePush),
-        "codex" | "gemini" | "gemini-cli" | "opencode" => {
+        "agy" | "antigravity" | "codex" | "gemini" | "gemini-cli" | "opencode" => {
             Some(CollisionGuardTransport::LocalPrePushGate)
         }
         _ => None,

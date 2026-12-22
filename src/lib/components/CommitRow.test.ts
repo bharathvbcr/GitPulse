@@ -292,3 +292,21 @@ describe("CommitRow GitHub profile picture", () => {
     }
   });
 });
+
+describe("CommitRow multi-selection and origin cherry-pick", () => {
+  it("renders multi-selected highlight state when isMultiSelected is true", () => {
+    const { body } = render(CommitRow, {
+      props: { row, isMultiSelected: true, batchReplayCommitIds: ["a", "b", row.id] },
+    });
+    expect(body).toContain('data-multi-selected="true"');
+    expect(body).toContain('aria-pressed="true"');
+  });
+
+  it("offers Cherry-pick with origin (-x), batch replay labels, and MAX_REPLAY_COMMITS guard", () => {
+    expect(source).toContain("Cherry-pick with origin (-x)");
+    expect(source).toContain("Cherry-pick ${replayCommitIds.length} commits");
+    expect(source).toContain("Cherry-pick ${replayCommitIds.length} commits with origin (-x)");
+    expect(source).toContain("Revert ${replayCommitIds.length} commits");
+    expect(source).toContain("replayCommitIds.length > MAX_REPLAY_COMMITS");
+  });
+});

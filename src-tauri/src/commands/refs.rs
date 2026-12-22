@@ -97,6 +97,38 @@ pub async fn cmd_rename_branch(
     .await
 }
 
+/// Force-moves an unchecked-out local branch to `target` (`git branch -f`) and
+/// returns its previous tip SHA so the UI can offer an undo action.
+#[tauri::command(async)]
+pub async fn cmd_force_move_branch(
+    repo_path: String,
+    branch_name: String,
+    target: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::force_move_branch_argv(&branch_name, &target)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::force_move_branch(&repo_path, &branch_name, &target)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Creates and switches to an unborn orphan branch (`git switch --orphan`).
+#[tauri::command(async)]
+pub async fn cmd_create_orphan_branch(
+    repo_path: String,
+    branch_name: String,
+) -> Result<Guarded<crate::engine::git_writer::CheckoutOutcome>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::create_orphan_branch_argv(&branch_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::create_orphan_branch(&repo_path, &branch_name)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_deadbranch_scan(
     repo_path: String,
@@ -124,7 +156,7 @@ pub async fn cmd_deadbranch_clean(
             force,
             create_backup,
             |argv| {
-                fold.record(guard(&repo_path, argv)?);
+                fold.record(guard_argv(&repo_path, argv)?);
                 Ok(())
             },
         )?;
@@ -156,7 +188,7 @@ pub async fn cmd_deadbranch_restore(
             &backup_path,
             branches,
             |argv| {
-                fold.record(guard(&repo_path, argv)?);
+                fold.record(guard_argv(&repo_path, argv)?);
                 Ok(())
             },
         )?;
@@ -324,7 +356,7 @@ pub async fn cmd_undo_op_snapshot(
     off_thread(move || {
         let fold = VerdictFold::default();
         let outcome = GitWriter::undo_op_snapshot_with_gate(&repo_path, &plan, &mut |argv| {
-            fold.record(guard(&repo_path, argv)?);
+            fold.record(guard_argv(&repo_path, argv)?);
             Ok(())
         })?;
         Ok(Guarded {

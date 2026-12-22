@@ -31,7 +31,10 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use waylode_lib::commands::{cmd_get_commit_graph, decode_commit_graph_payload};
+use waylode_lib::commands::{
+    cmd_get_commit_graph, decode_commit_graph_payload, window_key_from_session,
+    window_key_with_digest,
+};
 use waylode_lib::graph::{
     CoarsenMode, GraphSessionCache, LaneHint, LaneSolver, MainlineHint, RawCommitNode, SessionKey,
     SessionMetadata, SolvedGraphSession, VisualCommitRow, DEFAULT_COARSEN_THRESHOLD,
@@ -106,16 +109,21 @@ fn assert_rows_and_crossings_match(
     label: &str,
 ) {
     assert_eq!(
-        incremental.rows.len(),
-        fresh.rows.len(),
+        incremental.len(),
+        fresh.len(),
         "{label}: row count mismatch"
     );
     assert_eq!(
         incremental.max_lane, fresh.max_lane,
         "{label}: max_lane mismatch"
     );
-    let inc_visual = incremental.slice(0, incremental.rows.len()).rows;
-    let fresh_visual = fresh.slice(0, fresh.rows.len()).rows;
+    assert_eq!(
+        incremental.segments(),
+        fresh.segments(),
+        "{label}: segments mismatch"
+    );
+    let inc_visual = incremental.slice(0, incremental.len()).rows;
+    let fresh_visual = fresh.slice(0, fresh.len()).rows;
     for (idx, (inc_row, fresh_row)) in inc_visual.iter().zip(&fresh_visual).enumerate() {
         assert_eq!(inc_row.id, fresh_row.id, "{label}: row {idx} id");
         assert_eq!(inc_row.lane, fresh_row.lane, "{label}: row {idx} lane");
@@ -141,7 +149,7 @@ fn assert_rows_and_crossings_match(
         );
     }
 
-    let len = fresh.rows.len();
+    let len = fresh.len();
     let sample_offsets = [
         0,
         1,
@@ -157,9 +165,18 @@ fn assert_rows_and_crossings_match(
         len,
     ];
     for offset in sample_offsets {
+        let s_inc = incremental.slice(offset, 16);
+        let s_fresh = fresh.slice(offset, 16);
         assert_eq!(
-            incremental.crossing_edges_at(offset),
-            fresh.crossing_edges_at(offset),
+            s_inc.boundary_active_lanes, s_fresh.boundary_active_lanes,
+            "{label}: boundary_active_lanes mismatch at offset {offset}"
+        );
+        assert_eq!(
+            s_inc.boundary_active_lane_colors, s_fresh.boundary_active_lane_colors,
+            "{label}: boundary_active_lane_colors mismatch at offset {offset}"
+        );
+        assert_eq!(
+            s_inc.crossing_edges, s_fresh.crossing_edges,
             "{label}: crossing_edges_at({offset}) mismatch"
         );
     }
@@ -311,11 +328,9 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
             fallback_tip: None,
         };
         let solved = LaneSolver::new(8)
-            .solve_incremental_prefix_sparse(
+            .solve_incremental_prefix_session(
                 &prefix,
-                &base_session.rows,
-                base_session.segments(),
-                base_session.max_end_prefix(),
+                &base_session,
                 max_rows,
                 &next_hint,
                 Some(old_mainline_id),
@@ -329,7 +344,7 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
         );
 
         let updated = SolvedGraphSession::apply_incremental_prefix(
-            Arc::new((*base_session).clone()),
+            Arc::clone(&base_session),
             "gh-updated".to_string(),
             base_session.key.clone(),
             solved,
@@ -358,11 +373,9 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
             fallback_tip: None,
         };
         let solved = LaneSolver::new(8)
-            .solve_incremental_prefix_sparse(
+            .solve_incremental_prefix_session(
                 &prefix,
-                &base_session.rows,
-                base_session.segments(),
-                base_session.max_end_prefix(),
+                &base_session,
                 base_count,
                 &next_hint,
                 Some(old_mainline_id),
@@ -371,7 +384,7 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
             .expect("non-newest-parent: expected prefix-only convergence");
 
         let updated = SolvedGraphSession::apply_incremental_prefix(
-            Arc::new((*base_session).clone()),
+            Arc::clone(&base_session),
             "gh-side".to_string(),
             base_session.key.clone(),
             solved,
@@ -403,11 +416,9 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
             fallback_tip: None,
         };
         let solved = LaneSolver::new(8)
-            .solve_incremental_prefix_sparse(
+            .solve_incremental_prefix_session(
                 &prefix,
-                &base_session.rows,
-                base_session.segments(),
-                base_session.max_end_prefix(),
+                &base_session,
                 base_count,
                 &next_hint,
                 Some(old_mainline_id),
@@ -416,7 +427,7 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
             .expect("multi-tip: expected prefix-only convergence");
 
         let updated = SolvedGraphSession::apply_incremental_prefix(
-            Arc::new((*base_session).clone()),
+            Arc::clone(&base_session),
             "gh-multi".to_string(),
             base_session.key.clone(),
             solved,
@@ -744,4 +755,240 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
             "splitting a collapsed linear run with an interior ref must produce more rows"
         );
     }
+}
+
+#[test]
+fn tail_truncation_trims_long_continuation_and_drops_orphaned_merge_segments() {
+    // Build a 320-commit graph containing:
+    // 1. A long-span continuation/first-parent edge whose target lies near the tail
+    //    (row 290 -> row 318, spanning 28 rows).
+    // 2. A long-span merge edge whose secondary parent lies near the tail
+    //    (row 285 merges row 286 + row 319, creating a vertical rail on a merge lane
+    //    whose first commit is at row 319).
+    // Prepending 4 new commits with max_rows = 320 truncates rows 316..320 (4 rows),
+    // severing both the continuation edge and the merge edge across multiple rows.
+    let base_count = 320usize;
+    let mut base_commits = Vec::with_capacity(base_count);
+    for row in 0..base_count {
+        let id_num = base_count - row;
+        let parents = if row == 285 {
+            // Mainline merge pulling in a branch whose first commit is at row 319.
+            vec![
+                format!("{:040x}", base_count - 286),
+                format!("{:040x}", base_count - 319),
+            ]
+        } else if row == 290 {
+            // Side-branch commit whose first parent is far down at row 318.
+            vec![format!("{:040x}", base_count - 318)]
+        } else if row + 1 < base_count {
+            vec![format!("{:040x}", base_count - (row + 1))]
+        } else {
+            Vec::new()
+        };
+        base_commits.push(node(id_num, parents));
+    }
+
+    let base_hint = MainlineHint {
+        branch_tips: vec![base_commits[0].id.clone()],
+        fallback_tip: None,
+    };
+    let (base_rows, base_frontier) = LaneSolver::new(8).solve_with_hints_and_frontier(
+        base_commits.clone(),
+        &base_hint,
+        &HashMap::new(),
+    );
+    let old_mainline_id = base_commits[0].id.as_str();
+    let base_session = Arc::new(SolvedGraphSession::with_metadata(
+        "gh-trunc-base".to_string(),
+        SessionKey {
+            repo_path: "/parity/tail-trunc".to_string(),
+            view_key: 11,
+            graph_token: Some("tok-trunc-0".to_string()),
+        },
+        base_rows.clone(),
+        SessionMetadata {
+            frontier: Some(base_frontier),
+            ..SessionMetadata::default()
+        },
+    ));
+
+    // Prepend 4 new mainline commits, truncating 4 tail rows (including rows 318 and 319).
+    let k = 4usize;
+    let mut prefix = Vec::with_capacity(k);
+    for i in (1..=k).rev() {
+        let parent = if i == 1 {
+            base_commits[0].id.clone()
+        } else {
+            format!("{:040x}", base_count + i - 1)
+        };
+        prefix.push(node(base_count + i, vec![parent]));
+    }
+    let next_hint = MainlineHint {
+        branch_tips: vec![prefix[0].id.clone()],
+        fallback_tip: None,
+    };
+
+    let solved = LaneSolver::new(8)
+        .solve_incremental_prefix_session(
+            &prefix,
+            &base_session,
+            base_count,
+            &next_hint,
+            Some(old_mainline_id),
+            base_session.metadata.frontier.as_ref(),
+        )
+        .expect("4-commit prepend should converge incrementally");
+
+    let updated = SolvedGraphSession::apply_incremental_prefix(
+        Arc::clone(&base_session),
+        "gh-trunc-updated".to_string(),
+        base_session.key.clone(),
+        solved,
+        SessionMetadata::default(),
+    )
+    .unwrap_or_else(|_| panic!("tail-truncation apply_incremental_prefix should succeed"));
+
+    let mut full_commits = Vec::with_capacity(base_count);
+    full_commits.extend(prefix.iter().cloned());
+    full_commits.extend(base_commits.iter().take(base_count - k).cloned());
+    let hints = lane_hints_from_rows(&base_rows);
+    let full_rows = LaneSolver::new(8).solve_with_hints(full_commits.clone(), &next_hint, &hints);
+    let fresh = SolvedGraphSession::new(
+        "gh-trunc-fresh".to_string(),
+        base_session.key.clone(),
+        full_rows,
+    );
+
+    assert_rows_and_crossings_match(&updated, &fresh, "multi-row tail truncation");
+    assert_eq!(
+        window_key_from_session(&updated, &[], Some("main"), Some(&prefix[0].id)),
+        window_key_with_digest(&full_commits, &[], Some("main"), Some(&prefix[0].id), None),
+        "window_key_from_session must match window_key_with_digest after tail truncation"
+    );
+}
+
+#[test]
+fn chunked_cow_structural_sharing_and_window_hash_parity_across_consecutive_updates() {
+    let base_count = 1_500usize;
+    let mut current_commits = synthetic_history(base_count);
+
+    let initial_hint = MainlineHint {
+        branch_tips: vec![current_commits[0].id.clone()],
+        fallback_tip: None,
+    };
+    let (initial_rows, initial_frontier) = LaneSolver::new(8).solve_with_hints_and_frontier(
+        current_commits.clone(),
+        &initial_hint,
+        &HashMap::new(),
+    );
+    let mut session = Arc::new(SolvedGraphSession::with_metadata(
+        "gh-seq-0".to_string(),
+        SessionKey {
+            repo_path: "/parity/seq".to_string(),
+            view_key: 99,
+            graph_token: Some("tok-0".to_string()),
+        },
+        initial_rows,
+        SessionMetadata {
+            frontier: Some(initial_frontier),
+            ..SessionMetadata::default()
+        },
+    ));
+    assert!(session.block_count() >= 6);
+
+    for (next_id, step) in (base_count + 1..).zip(1..=10usize) {
+        // Hold a concurrent reader Arc across the incremental update.
+        let reader_snapshot = Arc::clone(&session);
+        let old_mainline_id = current_commits[0].id.clone();
+
+        let new_tip = node(next_id, vec![old_mainline_id.clone()]);
+
+        let next_hint = MainlineHint {
+            branch_tips: vec![new_tip.id.clone()],
+            fallback_tip: None,
+        };
+        // Alternate between fixed-size truncation and growing windows.
+        let max_rows = if step % 2 == 0 {
+            current_commits.len() + 1
+        } else {
+            current_commits.len()
+        };
+
+        let solved = LaneSolver::new(8)
+            .solve_incremental_prefix_session(
+                std::slice::from_ref(&new_tip),
+                &session,
+                max_rows,
+                &next_hint,
+                Some(old_mainline_id.as_str()),
+                session.metadata.frontier.as_ref(),
+            )
+            .unwrap_or_else(|| panic!("step {step}: expected incremental convergence"));
+
+        let probe_tail = if step % 2 == 1 {
+            Some(current_commits[max_rows - 1].clone())
+        } else {
+            None
+        };
+        let updated = Arc::new(
+            SolvedGraphSession::apply_incremental_prefix(
+                session,
+                format!("gh-seq-{step}"),
+                reader_snapshot.key.clone(),
+                solved,
+                SessionMetadata {
+                    probe_tail: probe_tail.clone(),
+                    ..SessionMetadata::default()
+                },
+            )
+            .unwrap_or_else(|_| panic!("step {step}: apply_incremental_prefix failed")),
+        );
+
+        let shared = updated.shared_block_count_with(&reader_snapshot);
+        assert!(
+            shared >= 3,
+            "step {step}: expected untouched middle blocks to be Arc-shared (got {shared} of {})",
+            updated.block_count()
+        );
+
+        // Advance reference commit list to match the updated window.
+        let mut next_commits = Vec::with_capacity(max_rows);
+        next_commits.push(new_tip.clone());
+        next_commits.extend(current_commits.iter().take(max_rows - 1).cloned());
+        current_commits = next_commits;
+
+        let mut commits_with_probe = current_commits.clone();
+        if let Some(probe) = probe_tail.as_ref() {
+            commits_with_probe.push(probe.clone());
+        }
+        assert_eq!(
+            window_key_from_session(
+                &updated,
+                &[],
+                Some("main"),
+                Some(current_commits[0].id.as_str()),
+            ),
+            window_key_with_digest(
+                &commits_with_probe,
+                &[],
+                Some("main"),
+                Some(current_commits[0].id.as_str()),
+                None,
+            ),
+            "step {step}: window_key_from_session must match window_key_with_digest bit-for-bit"
+        );
+
+        session = updated;
+    }
+
+    // Verify full parity of the final session after 10 consecutive updates against a fresh solve.
+    let final_hint = MainlineHint {
+        branch_tips: vec![current_commits[0].id.clone()],
+        fallback_tip: None,
+    };
+    let fresh_rows =
+        LaneSolver::new(8).solve_with_hints(current_commits, &final_hint, &HashMap::new());
+    let fresh =
+        SolvedGraphSession::new("gh-seq-fresh".to_string(), session.key.clone(), fresh_rows);
+    assert_rows_and_crossings_match(&session, &fresh, "10 consecutive updates");
 }

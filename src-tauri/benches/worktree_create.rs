@@ -296,7 +296,7 @@ fn main() {
     };
     let lanes = root.join("lanes");
     std::fs::create_dir_all(&lanes).expect("mkdir lanes");
-    let selection = CacheSelection::default();
+    let selection = CacheSelection::unbounded_for_tests();
 
     let create_e2e = || {
         let name = next("e2e");

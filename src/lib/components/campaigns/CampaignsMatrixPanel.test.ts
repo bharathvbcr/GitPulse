@@ -11,6 +11,7 @@ import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
 import {
   applyBestOfNRaceUpdate,
   BEST_OF_N_UPDATED_EVENT,
+  formatPromotionOutcome,
   MAX_RACE_CANDIDATES,
   MIN_RACE_CANDIDATES,
   normalizeCandidateSpecs,
@@ -19,6 +20,7 @@ import {
   type BestOfNRaceView,
   type BestOfNUpdatedEvent,
   type ComparisonMatrix,
+  type PromotionReport,
 } from "../../campaigns/client";
 import CampaignsMatrixPanel from "./CampaignsMatrixPanel.svelte";
 
@@ -110,6 +112,23 @@ describe("CampaignsMatrixPanel", () => {
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
   });
 
+  it("requires a fresh per-race consent before starting a Best-of-N race", () => {
+    // The start button stays disabled until the consent box is ticked.
+    expect(source).toContain('testId="race-consent-checkbox"');
+    expect(source).toMatch(/disabled=\{busy \|\| !raceTitle\.trim\(\) \|\| !racePrompt\.trim\(\) \|\| !raceConsent\}/);
+    const idx = source.indexOf("async function handleStartRace");
+    const body = source.slice(idx, source.indexOf("\n  function ", idx + 1));
+    // The handler refuses without consent, clears it before awaiting so it
+    // never carries to the next race, and passes the user's value through.
+    expect(body).toContain("!raceConsent) return;");
+    const clearAt = body.indexOf("raceConsent = false;");
+    const awaitAt = body.indexOf("await startBestOfNRace(");
+    expect(clearAt).toBeGreaterThan(-1);
+    expect(clearAt).toBeLessThan(awaitAt);
+    expect(body.slice(awaitAt)).toMatch(/startBestOfNRace\([\s\S]*?acknowledged,\s*\)/);
+    expect(body).not.toMatch(/startBestOfNRace\([^)]*\btrue\b/);
+  });
+
   it("renders Campaign DAG launcher and Best-of-N Matrix tab", () => {
     const { body } = render(CampaignsMatrixPanel, { props: { active: false } });
     expect(body).toContain('data-testid="campaigns-matrix-panel"');
@@ -123,7 +142,35 @@ describe("CampaignsMatrixPanel", () => {
     expect(source).toContain("exportCampaignReplayBundle");
     expect(source).toContain("redacted_secrets_count");
     expect(source).toContain("promoteBestOfNWinner");
+    expect(source).toContain("formatPromotionOutcome");
+    expect(source).toContain("promotion-removal-warning");
+    expect(source).toContain("promotion-notice");
     expect(source).toContain("verifyBestOfNCandidate");
+
+    // Verify PromotionReport commits_merged and removal_error formatting.
+    const report: PromotionReport = {
+      race_id: "race-1",
+      winner_id: "cand-1",
+      winner_branch: "race/race-1/cand-1-claude",
+      target_branch: "main",
+      merge: {
+        merged: true,
+        merged_branch: "race/race-1/cand-1-claude",
+        target_branch: "main",
+        commits_merged: 2,
+        before_oid: "aaa111",
+        after_oid: "bbb222",
+        base_oid: "aaa111",
+        worktree_removed: false,
+        removal_error: "Worktree locked by editor",
+        branch_deleted: false,
+        branch_error: null,
+      },
+      retired: [],
+    };
+    const outcome = formatPromotionOutcome("Parallel fix", report);
+    expect(outcome.notice).toContain("2 commits merged into main");
+    expect(outcome.warning).toContain("Worktree locked by editor");
     expect(source).toContain("compareBestOfNRace");
     expect(source).toContain("Verify CI");
     expect(source).toContain("Compare Matrix");
@@ -363,5 +410,36 @@ describe("CampaignsMatrixPanel", () => {
     // Additions are capped at MAX_RACE_CANDIDATES (8).
     for (let i = 0; i < 12; i++) addCandidate();
     expect(candidates).toHaveLength(MAX_RACE_CANDIDATES);
+  });
+
+  it("surfaces dirty_files warning badge and PromotionReport teardown warnings in CampaignsMatrixPanel", () => {
+    expect(source).toContain("formatPromotionOutcome");
+    expect(source).toContain("const { race: updated, report } = await promoteBestOfNWinner");
+    expect(source).toContain("candidate-dirty-badge");
+    expect(source).toContain("promotion-removal-warning");
+
+    const outcome = formatPromotionOutcome("Parallel fix", {
+      race_id: "race-1",
+      winner_id: "cand-1",
+      winner_branch: "race/race-1/cand-1-claude",
+      target_branch: "main",
+      merge: {
+        merged: true,
+        merged_branch: "race/race-1/cand-1-claude",
+        target_branch: "main",
+        commits_merged: 2,
+        before_oid: "abc12345",
+        after_oid: "998877665544",
+        base_oid: "abc12345",
+        worktree_removed: false,
+        removal_error: "Winner worktree could not be removed cleanly.",
+        branch_deleted: false,
+        branch_error: "Branch could not be deleted.",
+      },
+      retired: [],
+    });
+    expect(outcome.notice).toContain("2 commits merged into main");
+    expect(outcome.warning).toContain("Winner worktree could not be removed cleanly.");
+    expect(outcome.warning).toContain("Branch could not be deleted.");
   });
 });

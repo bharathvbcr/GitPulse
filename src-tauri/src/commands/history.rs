@@ -79,8 +79,7 @@ pub async fn cmd_merge_branch(
             &branch_name,
             mode.unwrap_or_default(),
             &mut |args| {
-                let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
-                fold.record(guard(&repo_path, &argv)?);
+                fold.record(guard_argv(&repo_path, args)?);
                 Ok(())
             },
         )?;
@@ -182,7 +181,7 @@ pub async fn cmd_stash_action(
             action,
             index,
             &expected_oid,
-            |argv| guard(&repo_path, argv).map_err(CommandError::from),
+            |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
         )?;
         Ok(Guarded { policy, output })
     })
@@ -201,12 +200,14 @@ pub async fn cmd_cherry_pick(
     repo_path: String,
     commits: Vec<String>,
     no_commit: Option<bool>,
+    record_origin: Option<bool>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let no_commit = no_commit.unwrap_or(false);
-        let argv = GitWriter::replay_argv("cherry-pick", &commits, no_commit);
+        let record_origin = record_origin.unwrap_or(false);
+        let argv = GitWriter::replay_argv("cherry-pick", &commits, no_commit, record_origin);
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::cherry_pick(&repo_path, &commits, no_commit)?;
+        let output = GitWriter::cherry_pick(&repo_path, &commits, no_commit, record_origin)?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -221,7 +222,7 @@ pub async fn cmd_revert(
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let no_commit = no_commit.unwrap_or(false);
-        let argv = GitWriter::replay_argv("revert", &commits, no_commit);
+        let argv = GitWriter::replay_argv("revert", &commits, no_commit, false);
         let policy = guard(&repo_path, &argv)?;
         let output = GitWriter::revert(&repo_path, &commits, no_commit)?;
         Ok(Guarded { policy, output })

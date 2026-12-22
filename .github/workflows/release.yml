@@ -33,7 +33,7 @@ env:
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
   DEVMAP_REV: 2be542037f2aa3629d2cced1b972247fe07fd477
-  MANVI_REV: 5260fa88a6c67c52204b2b6436bb780f1164a9aa
+  MANVI_REV: b81734af55a1d33fcbe838697f239c5d458357c1
 
 jobs:
   preflight:
@@ -596,9 +596,11 @@ jobs:
             echo "::error::sidecar-pins.json dc_compat_rev ($DC_COMPAT_REV) differs from devmap_rev ($DEVMAP_REV)"
             exit 1
           fi
-          echo "devmap_rev=$DEVMAP_REV" >> "$GITHUB_OUTPUT"
-          echo "dc_compat_rev=$DC_COMPAT_REV" >> "$GITHUB_OUTPUT"
-          echo "manvi_rev=$MANVI_REV" >> "$GITHUB_OUTPUT"
+          {
+            echo "devmap_rev=$DEVMAP_REV"
+            echo "dc_compat_rev=$DC_COMPAT_REV"
+            echo "manvi_rev=$MANVI_REV"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Checkout DevCouncil Sidecar Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -807,7 +809,16 @@ jobs:
           path: ${{ runner.temp }}/release-assets
 
       - name: Verify OS Signatures Before Upload
-        run: node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$RELEASE_TAG" --require-authenticode
+        env:
+          WINDOWS_AUTHENTICODE: ${{ needs.sign.outputs.windows_authenticode }}
+        run: |
+          set -euo pipefail
+          case "${WINDOWS_AUTHENTICODE:-}" in
+            "") windows_flag=--require-authenticode ;;
+            unsigned) windows_flag=--windows-declared-unsigned ;;
+            *) echo "::error::Unknown Windows signing mode '$WINDOWS_AUTHENTICODE'"; exit 1 ;;
+          esac
+          node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$RELEASE_TAG" "$windows_flag"
 
       - name: Download Headless CLI Archive (x86_64-unknown-linux-musl)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1279,6 +1290,7 @@ jobs:
           RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
           RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
           RELEASE_DOWNLOAD_DIR: ${{ runner.temp }}/bundles
+          RELEASE_WINDOWS_AUTHENTICODE: ${{ needs.sign.outputs.windows_authenticode }}
         run: |
           set -euo pipefail
           node scripts/release-state.mjs finalize

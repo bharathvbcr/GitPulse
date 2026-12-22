@@ -53,7 +53,7 @@ use std::time::Duration;
 use tauri::State;
 
 /// The most threads alive at once.
-const MAX_LIVE: usize = 12;
+pub(crate) const MAX_LIVE: usize = 12;
 /// The most sessions (live or ended) the host remembers.
 const MAX_KEPT: usize = 48;
 
@@ -121,6 +121,40 @@ impl MaviState {
             .cloned()
             .collect()
     }
+
+    /// Number of remaining live Mavi session slots under [`MAX_LIVE`].
+    pub(crate) fn available_slots(&self) -> usize {
+        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let starting = self.starting.lock().unwrap_or_else(|p| p.into_inner());
+        let used = sessions.values().filter(|s| s.is_live()).count() + starting.len();
+        MAX_LIVE.saturating_sub(used)
+    }
+
+    /// Sends one prompt turn to a running Mavi session.
+    pub(crate) fn send_prompt(&self, id: &str, text: &str) -> Result<u64, CommandError> {
+        self.get(id)?
+            .send_with_attachments(text, &[])
+            .map_err(CommandError::plain)
+    }
+
+    /// Politely stops a running Mavi session if present.
+    pub(crate) fn stop_session(&self, id: &str) {
+        if let Ok(session) = self.get(id) {
+            session.stop();
+        }
+    }
+
+    /// Starts a Mavi session programmatically (used by Best-of-N candidate
+    /// execution and tests) with optional binary and isolation policy overrides.
+    pub(crate) fn start_with_options(
+        &self,
+        request: StartRequest,
+        emit: session::Emit,
+        program_override: Option<String>,
+        policy_override: Option<&crate::isolation::policy::IsolationPolicy>,
+    ) -> Result<MaviSummary, CommandError> {
+        start_inner(self, request, emit, program_override, policy_override)
+    }
 }
 
 /// Stops every agent. Called when the app exits, so no agent outlives it:
@@ -173,6 +207,34 @@ pub struct StartRequest {
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+}
+
+impl StartRequest {
+    /// Builds a local `"preapproved"` Mavi start request for a Best-of-N candidate worktree.
+    ///
+    /// `_consent` is the proof, minted only by `best_of_n` from a race the
+    /// person explicitly consented to, that this preapproved start belongs to
+    /// such a race. It is not the bypass-mode `acknowledged` flag, which stays
+    /// `false`.
+    pub(crate) fn for_best_of_n(
+        worktree_path: String,
+        backend: MaviBackend,
+        model: Option<String>,
+        _consent: &crate::engine::best_of_n::CandidateConsent,
+    ) -> Self {
+        Self {
+            repo_path: Some(worktree_path),
+            host: None,
+            dir: None,
+            mode: "preapproved".to_owned(),
+            acknowledged: false,
+            model,
+            resume: None,
+            thread_key: None,
+            backend,
+            launcher_id: None,
+        }
+    }
 }
 
 /// The owner key a local agent orchestrates as, from the page's thread key:
@@ -367,6 +429,16 @@ fn start(
     request: StartRequest,
     emit: session::Emit,
 ) -> Result<MaviSummary, CommandError> {
+    start_inner(state, request, emit, None, None)
+}
+
+fn start_inner(
+    state: &MaviState,
+    request: StartRequest,
+    emit: session::Emit,
+    program_override: Option<String>,
+    policy_override: Option<&crate::isolation::policy::IsolationPolicy>,
+) -> Result<MaviSummary, CommandError> {
     if request.backend != MaviBackend::Claude && request.host.is_some() {
         return Err(CommandError::plain(
             "Codex and ACP Mavi threads currently run only in a local worktree.",
@@ -388,13 +460,31 @@ fn start(
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
-            let cmd = if let Some(args) = &claude_command_args {
-                let (program, path) = resolve("claude")?;
+            let cmd = if let Some(args) = claude_command_args.clone() {
+                let (isolated_args, isolation_spec) = session::apply_local_isolation(
+                    "claude",
+                    request.mode.trim(),
+                    Path::new(&root_text),
+                    args,
+                    policy_override,
+                )
+                .map_err(CommandError::plain)?;
+                let (program, path) = match program_override.as_deref() {
+                    Some(custom) => (custom.to_owned(), std::env::var_os("PATH")),
+                    None => resolve("claude")?,
+                };
                 let mut command = command_for(&program, path);
-                command.args(args).current_dir(&root_text);
                 if let Some(owner) = owner_key_for(&request) {
                     command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
                 }
+                let command = session::apply_command_isolation(
+                    &program,
+                    &isolated_args,
+                    Path::new(&root_text),
+                    isolation_spec.as_ref(),
+                    command,
+                )
+                .map_err(CommandError::plain)?;
                 Some(command)
             } else {
                 None
@@ -558,13 +648,25 @@ fn start(
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =
                 codex::codex_policy_for_mode(&mode, request.acknowledged)?;
-            let (program, _) = resolve("codex")?;
+            let program = match program_override {
+                Some(custom) => custom,
+                None => resolve("codex")?.0,
+            };
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("Codex requires a local worktree."));
             };
             let mut cfg =
                 crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
+            let (isolated_args, _isolation_spec) = session::apply_local_isolation(
+                "codex",
+                &mode,
+                Path::new(root),
+                cfg.args,
+                policy_override,
+            )
+            .map_err(CommandError::plain)?;
             cfg.program = PathBuf::from(program);
+            cfg.args = isolated_args;
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
             Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?

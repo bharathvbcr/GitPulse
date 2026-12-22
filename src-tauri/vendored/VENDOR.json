@@ -295,7 +295,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-analyze",
-        "commit": "2be542037f2aa3629d2cced1b972247fe07fd477"
+        "commit": "05d4cfc0f8ce83acfd1f00a99ff8f9ce971c974c"
       },
       "omitted": [
         "tests/",
@@ -343,7 +343,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-extract",
-        "commit": "2be542037f2aa3629d2cced1b972247fe07fd477"
+        "commit": "05d4cfc0f8ce83acfd1f00a99ff8f9ce971c974c"
       },
       "omitted": [
         "tests/",
@@ -544,7 +544,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-query",
-        "commit": "2be542037f2aa3629d2cced1b972247fe07fd477"
+        "commit": "05d4cfc0f8ce83acfd1f00a99ff8f9ce971c974c"
       },
       "omitted": [
         "tests/",
@@ -605,7 +605,7 @@
         "src/access/filter.rs": "8dc92c72c603ec1e0b45cfb56d3f6d8f1e31368c639b0c9432ef79f77c643616",
         "src/access.rs": "6ea2f87ccde60ebf0363050d33667bfc899d65281c43772c4f5d51888e7cbc68",
         "src/access_report.rs": "09d7fcc746e5b9deb04ccfd3a89516981183c3d57b188ea921b59e324934d614",
-        "src/api_routes.rs": "a23490e170a3fc0fcc75e9d0e10e31a6de7605949cdcc644dabb132528c01739",
+        "src/api_routes.rs": "45143952b331362cd27f9a7e9e866c798d4688da4b9af9c0565ea2e9fdf61012",
         "src/arch_check.rs": "a6df6e9748ce7d77d8617f7967a09123ccc936793a36bf8157e33d57b50b24f0",
         "src/architecture.rs": "f9aeba2c2cd25c4b3405ba970a5d91de2547b0302a11e012793e0c202521bc54",
         "src/artifacts.rs": "80d7f1bc8a713c4d7a5d5e3f55fb446a1d55beb70941dd425d9b677318a3c198",
@@ -616,7 +616,7 @@
         "src/cancel.rs": "6159d6185891871286cd42fd8e4d1e98c60ed588e3a8c522d2a96f407bcf4d4b",
         "src/cas.rs": "8d5fe5a24b0ac50a4cfc2b78aba18c2afa3fe20c442423116e6a74b8d457f486",
         "src/code_graph.rs": "33679c8201043e682a514ff53adb312ce403408deff97e3b04aa55bd5cf795c5",
-        "src/contract.rs": "3d056e326caa40dd2124588b59fc07f1b61c9fe28e72a78591582850f839b361",
+        "src/contract.rs": "4f3900555b6f6c91667626336c60ca6b437441c3accb221a7463cce9fa9816b8",
         "src/cypher.rs": "ee2c6f6b3b03d7c19afe181ae7324cfd88e151e50cbb9232069fdb48541c5888",
         "src/delta.rs": "db9fb151d6f574c15899d15e8a1b310228ad56d542d73d02d407ae8fa9d8c994",
         "src/diff_check.rs": "0a0e49322d5af00681423a10fb56afb98e05136ee6c3079a008315bb7df28623",
@@ -665,7 +665,7 @@
         "src/linguist.rs": "b551ff55726c022b1d6657cb7a9709b730d3feb28c5f45b252447a10416c09bd",
         "src/manifest.rs": "691018308b9c0f05683b02c2bd26d77e6f82640a732b3aee378fa19955a5015b",
         "src/map_preview.rs": "a1203fdfdbdcc445cbec62af9860d22fdf65639dad917341d5fa4f1edd7854f4",
-        "src/merge_queue.rs": "90763894ff0b7a6ab836ff37b74512b2c4cab4e083ef749e735dacf9aab0c9f3",
+        "src/merge_queue.rs": "cddc8805c4dc7b4b245a2c1cafba5118afded21f4de2ede825baecd3be426721",
         "src/model.rs": "d46ffa843a8d14a95aba8aac6a6cba13a88175a5bfc279b2b670ce882c896053",
         "src/overlay.rs": "341fd9b5e90e2660791e3d771eea33770468784ad399df3baa295b0cbc94c554",
         "src/page.rs": "e55f303192ef0828c6ea6d5cff596e9ee38f3da39db97307e2e185d8966d008f",
@@ -694,7 +694,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-resolve",
-        "commit": "2be542037f2aa3629d2cced1b972247fe07fd477"
+        "commit": "05d4cfc0f8ce83acfd1f00a99ff8f9ce971c974c"
       },
       "omitted": [
         "tests/",
@@ -770,7 +770,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-store",
-        "commit": "2be542037f2aa3629d2cced1b972247fe07fd477"
+        "commit": "05d4cfc0f8ce83acfd1f00a99ff8f9ce971c974c"
       },
       "omitted": [
         "tests/",

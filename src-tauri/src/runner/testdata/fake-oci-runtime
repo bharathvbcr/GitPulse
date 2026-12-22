@@ -1,0 +1,120 @@
+#!/bin/sh
+# Test double for `podman` / `docker` on a fake host (POSIX sh). It is put in
+# the `bin` folder of a fake-ssh machine (`$FAKE_RUNNERS/<alias>/bin`), so it
+# runs on that "host" after fake-ssh's `sh -c`, the way the real runtime runs
+# after the host's own shell parsed the remote command.
+#
+# State lives in the machine folder (`<machine>/containers`):
+#
+#   * `run -d --name N … IMAGE CMD…` refuses any published port or network
+#     flag (exit 99), refuses a name in use (exit 125), creates a container
+#     whose ID is derived from N and whose home is `containers/<id>/home`, and
+#     prints the ID (a short one when `<machine>/BAD_ID` exists)
+#   * `rm -f X` removes the container X names, by full ID or by name; a
+#     missing one is podman's "no such container" (exit 1)
+#   * `exec -i [-u U] [-w W] ID ARGV…` needs a recorded full ID (exit 125),
+#     the image's user `waylode` (exit 126) and no `-t` (exit 98: this double
+#     has no terminal to give). It starts ARGV in the container's home for
+#     `-w /home/waylode` (the image's WORKDIR), in a folder under it for a
+#     deeper `-w`, with HOME set to the container's home, and records ARGV,
+#     one NUL-terminated word each, in `<machine>/exec/<n>.argv`.
+#
+# Every call appends its argv, one `[word]` each, to `<machine>/runtime.log`.
+
+machine=$(cd "$(dirname "$0")/.." && pwd)
+state="$machine/containers"
+mkdir -p "$state"
+{
+  printf '%s' "$(basename "$0")"
+  for word in "$@"; do printf ' [%s]' "$word"; done
+  printf '\n'
+} >> "$machine/runtime.log"
+
+sub=$1
+shift
+case "$sub" in
+  run)
+    name=''
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --name) name=$2; shift 2; continue ;;
+        -p|-P|--publish|--publish=*|--publish-all|--expose|--expose=*|--network|--network=*|--net|--net=*)
+          echo "fake runtime: refusing to publish or network: $1" >&2
+          exit 99 ;;
+      esac
+      shift
+    done
+    if [ -f "$state/name-$name" ]; then
+      echo "Error: the container name \"$name\" is already in use" >&2
+      exit 125
+    fi
+    id=$(printf '%s' "$name" | od -An -tx1 | tr -d ' \n')
+    id=$(printf '%s%064d' "$id" 0 | cut -c1-64)
+    printf '%s' "$id" > "$state/name-$name"
+    mkdir -p "$state/$id/home"
+    if [ -f "$machine/BAD_ID" ]; then
+      printf 'cid-%s\n' "$name"
+    else
+      printf '%s\n' "$id"
+    fi
+    ;;
+  rm)
+    target=''
+    for word in "$@"; do target=$word; done
+    if [ -n "$target" ] && [ -f "$state/name-$target" ]; then
+      id=$(cat "$state/name-$target")
+      rm -f "$state/name-$target"
+      rm -rf "${state:?}/$id"
+      exit 0
+    fi
+    if [ "${#target}" -eq 64 ] && [ -d "$state/$target" ]; then
+      for entry in "$state"/name-*; do
+        [ -f "$entry" ] && [ "$(cat "$entry")" = "$target" ] && rm -f "$entry"
+      done
+      rm -rf "${state:?}/$target"
+      exit 0
+    fi
+    echo "Error: no container with name or ID \"$target\" found: no such container" >&2
+    exit 1
+    ;;
+  exec)
+    user=''
+    dir=''
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -i) shift ;;
+        -t|-it|-ti) echo "fake runtime: no terminal to allocate" >&2; exit 98 ;;
+        -u) user=$2; shift 2 ;;
+        -w) dir=$2; shift 2 ;;
+        *) break ;;
+      esac
+    done
+    id=$1
+    shift
+    if [ "${#id}" -ne 64 ] || [ ! -d "$state/$id" ]; then
+      echo "Error: no container with name or ID \"$id\" found: no such container" >&2
+      exit 125
+    fi
+    if [ "$user" != waylode ]; then
+      echo "Error: unable to find user $user: no matching entries in passwd file" >&2
+      exit 126
+    fi
+    home="$state/$id/home"
+    case "$dir" in
+      ''|/home/waylode) cwd=$home ;;
+      /home/waylode/*) cwd="$home/${dir#/home/waylode/}"; mkdir -p "$cwd" ;;
+      *) echo "fake runtime: no folder $dir in the container" >&2; exit 126 ;;
+    esac
+    mkdir -p "$machine/exec"
+    n=$(find "$machine/exec" -name '*.argv' | wc -l | tr -d ' ')
+    for word in "$@"; do printf '%s\0' "$word"; done > "$machine/exec/$n.argv"
+    cd "$cwd" || exit 126
+    HOME=$home
+    export HOME
+    exec "$@"
+    ;;
+  *)
+    echo "fake runtime: unsupported command $sub" >&2
+    exit 2
+    ;;
+esac

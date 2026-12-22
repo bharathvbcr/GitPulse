@@ -11,6 +11,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Added
+
+- **Homebrew cask.** Publishing a stable or beta release runs `publish-homebrew.yml`,
+  which checks that the DMG and the app are notarized and then opens a pull request
+  for `Casks/waylode.rb`. This repository is the tap. It replaces the package-manifest step of
+  `channel-manifests.yml`, which called a script that was never in this repository.
+
 ### Changed
 
 - **The release workflow compiles the two macOS architectures side by side.** The
@@ -51,6 +58,20 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   shows.
 
 ### Fixed
+
+- **A split batch lands its halves in order.** A failed batch is split and both
+  halves are checked at once. Whichever half passed first was published first, so a
+  later lane could land ahead of an earlier one that it is incompatible with, and the
+  earlier one was rejected. The later half is now published only when every lane of
+  the earlier half has its result, and is checked again if the branch moved. With one
+  bad lane this can take up to 3 checks per halving instead of 2. The order is that
+  of the batch, which the code map may already have rearranged, and a lane that
+  conflicts with another one in its batch is still retried after both halves.
+
+- **A crash while landing a batch no longer leaves submitters waiting forever.** A
+  check that panics counts as a failed check. If the landing worker panics, lanes
+  whose result was already known get that result, the others get an error, and the
+  branch keeps accepting landings.
 
 - **The release workflow can attach its checksums and SBOMs.** The step that adds
   `SHA256SUMS.txt` and the two SBOMs to the draft sent each file to GitHub's upload

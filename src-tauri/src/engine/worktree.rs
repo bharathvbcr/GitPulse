@@ -19,6 +19,7 @@ use crate::engine::git_writer::validate_oid_or_revision;
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::git_writer::{GitWriter, MergeMode, SquashFailure};
 use crate::engine::process::plain_path_text;
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use crate::lru_map::LruMap;
 use serde::{Deserialize, Serialize};
@@ -840,10 +841,37 @@ pub(crate) struct ParsedWorktree {
 /// second read as an unknown line, or as a bogus entry), and a trailing space
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
+    #[cfg(test)]
+    worktree_list_reads::record(repo);
     if let Some(entries) = read_worktree_entries_in_process(repo)? {
         return Ok(entries);
     }
     read_worktree_entries_cli(repo)
+}
+
+/// Test seam: how many times [`read_worktree_entries`] read each repository's
+/// list. An in-process read starts no child, so the spawn log cannot count it.
+#[cfg(test)]
+pub(crate) mod worktree_list_reads {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Mutex::default);
+
+    fn key(repo: &Path) -> PathBuf {
+        crate::engine::process::canonicalize_plain(repo).unwrap_or_else(|_| repo.to_path_buf())
+    }
+
+    pub(super) fn record(repo: &Path) {
+        let mut reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
+        *reads.entry(key(repo)).or_default() += 1;
+    }
+
+    pub(crate) fn count(repo: &Path) -> usize {
+        let reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
+        reads.get(&key(repo)).copied().unwrap_or(0)
+    }
 }
 
 fn read_worktree_entries_cli(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
@@ -1436,6 +1464,11 @@ pub(crate) fn read_status_since(
     status_cell::read(dir, deadline, not_before)
 }
 
+/// Monotonic count of uncached worktree status scans executed through `status_cell`.
+pub fn status_scan_count() -> u64 {
+    status_cell::scan_count()
+}
+
 pub(crate) use status_cell::PorcelainRead;
 
 /// How long ago `dir`'s status was last read and kept in the cell it is shared
@@ -1508,8 +1541,15 @@ mod status_cell {
     use crate::watcher::vouch::{voucher_for, Voucher};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, TryLockError};
     use std::time::{Duration, Instant};
+
+    static STATUS_CELL_SCANS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn scan_count() -> u64 {
+        STATUS_CELL_SCANS.load(Ordering::Relaxed)
+    }
 
     pub(super) const MAX_CELLS: usize = 512;
     /// The most one cell keeps. A status of a thousand changed files is a few
@@ -1890,6 +1930,7 @@ mod status_cell {
             fill: &fill,
             settled: false,
         };
+        STATUS_CELL_SCANS.fetch_add(1, Ordering::Relaxed);
         let outcome = spawn_porcelain(dir, deadline, None).map(|text| PorcelainRead {
             bytes: Arc::from(text),
             started: fill.started,
@@ -3340,10 +3381,14 @@ fn scan_listing(
     } else {
         Base::none()
     };
-    // Routes belong to the machine, not to a worktree: one read and one probe
-    // per port for the whole listing.
+    // Routes belong to the machine, not to a worktree: one read and one
+    // budgeted batch probe across routes.json and worktree fallback ports.
     if depth == ScanDepth::Full {
-        base.routes = Some(PortlessSnapshot::load());
+        base.routes = Some(PortlessSnapshot::load_for_worktrees(
+            scan_targets
+                .iter()
+                .map(|&idx| (parsed[idx].path.as_str(), parsed[idx].branch.as_deref())),
+        ));
     }
     let mut metrics = scan_in_waves(&scan_targets, &caller, None, |idx| {
         scan_worktree(&repo, &parsed[idx], depth, &base, None, &pass)
@@ -3397,42 +3442,52 @@ where
     }
     let workers = DIRTY_SCAN_FAN_OUT.min(targets.len());
     let next = AtomicUsize::new(0);
+    #[cfg(test)]
+    let probe_owner = crate::engine::portless::probe_log::current_owner();
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 let scan = &scan;
                 let next = &next;
                 scope.spawn(move || {
-                    caller.run(|| {
-                        let mut local = Vec::new();
-                        loop {
-                            if deadline.is_some_and(ScanDeadline::expired)
-                                || read_cancel::current()
-                                    .as_ref()
-                                    .is_some_and(ReadCancel::is_cancelled)
-                            {
-                                break;
-                            }
-                            let pos = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&idx) = targets.get(pos) else {
-                                break;
-                            };
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    scan(idx)
-                                }))
-                                .unwrap_or_else(|_| {
-                                    WorktreeScan {
+                    let run =
+                        || {
+                            caller.run(|| {
+                                let mut local = Vec::new();
+                                loop {
+                                    if deadline.is_some_and(ScanDeadline::expired)
+                                        || read_cancel::current()
+                                            .as_ref()
+                                            .is_some_and(ReadCancel::is_cancelled)
+                                    {
+                                        break;
+                                    }
+                                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                                    let Some(&idx) = targets.get(pos) else {
+                                        break;
+                                    };
+                                    let result = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| scan(idx)),
+                                    )
+                                    .unwrap_or_else(|_| WorktreeScan {
                                         note: Some(
                                             "the scan panicked; nothing was measured".into(),
                                         ),
                                         ..WorktreeScan::default()
-                                    }
-                                });
-                            local.push((idx, result));
-                        }
-                        local
-                    })
+                                    });
+                                    local.push((idx, result));
+                                }
+                                local
+                            })
+                        };
+                    #[cfg(test)]
+                    {
+                        crate::engine::portless::probe_log::with_owner(probe_owner, run)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        run()
+                    }
                 })
             })
             .collect();
@@ -5150,7 +5205,7 @@ pub fn add_worktree_extended(
 /// A git write inside a multi-step worktree setup, handed to the command gate
 /// before it runs. The arguments exclude the program (`git`). A refusal stops
 /// the sequence; the engine never runs a git write nobody judged.
-pub type GitWriteGate<'a> = &'a mut dyn FnMut(&[&str]) -> Result<(), CommandError>;
+pub type GitWriteGate<'a> = &'a mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>;
 
 /// Creates a linked worktree with optional Copy-on-Write cache cloning, its
 /// DevMap state as `devmap` asks (a CoW-cloned store, the zero-copy pointer
@@ -5384,7 +5439,7 @@ pub fn add_worktree_with_devmap(
         let report = crate::engine::cow_clone::copy_worktree_include(
             &repo,
             target,
-            &crate::engine::cow_clone::CacheSelection::default(),
+            &crate::engine::cow_clone::CacheSelection::for_new_worktree(),
         );
         created.cache_error = report.error();
         created.low_disk = report.low_disk;
@@ -5600,8 +5655,8 @@ fn teardown_failed_fork(
 ) -> Option<String> {
     let mut problems = Vec::new();
     let plain_target = plain_path_text(created_path);
-    let remove_args = ["worktree", "remove", "--force", plain_target.as_str()];
-    let worktree_removed = match gate(&remove_args)
+    let remove = remove_worktree_argv(created_path, true);
+    let worktree_removed = match gate(&remove.args())
         .and_then(|()| remove_worktree(repo_path, created_path, true).map(drop))
     {
         Ok(()) => true,
@@ -5616,7 +5671,7 @@ fn teardown_failed_fork(
     if worktree_removed {
         if let Some(branch) = new_branch {
             let delete_args = ["branch", "-D", branch];
-            if let Err(e) = gate(&delete_args)
+            if let Err(e) = gate(&GateArgv::plain_args(&delete_args))
                 .and_then(|()| GitWriter::delete_branch(repo_path, branch, true).map(drop))
             {
                 problems.push(format!("branch {branch} was not deleted: {}", e.message()));
@@ -5678,8 +5733,7 @@ pub fn fork_worktree_extended(
         detach,
         false,
     );
-    let add_args: Vec<&str> = add_argv.iter().skip(1).map(String::as_str).collect();
-    gate(&add_args)?;
+    gate(&add_argv.args())?;
 
     let mut created = add_worktree_configured(
         repo_path,
@@ -6010,7 +6064,7 @@ pub fn merge_and_teardown_worktree(
     target_branch: Option<&str>,
     squash: bool,
     expected_tip: Option<&str>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
     merge_and_teardown_requiring(
         repo_path,
@@ -6032,7 +6086,7 @@ pub fn merge_and_teardown_requiring(
     squash: bool,
     expected_tip: Option<&str>,
     require_write_tree: bool,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
     merge_and_teardown_verified(
         repo_path,
@@ -6058,7 +6112,7 @@ pub(crate) fn merge_and_teardown_verified(
     expected_tip: Option<&str>,
     require_write_tree: bool,
     verify: Option<&mut crate::engine::merge_tree::CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
     merge_and_teardown_configured(
         repo_path,
@@ -6086,7 +6140,7 @@ fn merge_and_teardown_with(
     target_branch: Option<&str>,
     squash: bool,
     expected_tip: Option<&str>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     sleep: &mut dyn FnMut(Duration),
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
     merge_and_teardown_with_seams(
@@ -6112,7 +6166,7 @@ fn merge_and_teardown_with_seams(
     target_branch: Option<&str>,
     squash: bool,
     expected_tip: Option<&str>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     sleep: &mut dyn FnMut(Duration),
     delete_aside: &mut dyn FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
@@ -6142,7 +6196,7 @@ pub(crate) fn merge_and_teardown_configured(
     expected_tip: Option<&str>,
     config: crate::engine::merge_tree::IntegrateConfig,
     verify: Option<&mut crate::engine::merge_tree::CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     sleep: &mut dyn FnMut(Duration),
     delete_aside: &mut dyn FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
@@ -6351,14 +6405,12 @@ pub(crate) fn merge_and_teardown_configured(
 
     // 5. Remove worktree
     let remove = remove_worktree_argv(&worktree_text, true);
-    // That builder spells the program; the gate takes git's arguments.
-    let remove: Vec<&str> = remove.iter().skip(1).map(String::as_str).collect();
     // The gate is asked about `worktree remove --force <wt>` and not about the
     // rename: the effect is the same (the lane is gone from the checkout and
     // from git's list) and no new git verb runs.
     let removal = match after_error {
         Some(kept) => Err(CommandError::from(kept)),
-        None => gate(&remove)
+        None => gate(&remove.args())
             .and_then(|()| unchanged_since_merge(&repo, true))
             .and_then(|()| {
                 remove_worktree_split(&repo, &worktree_text, true, &mut || {
@@ -6391,7 +6443,7 @@ pub(crate) fn merge_and_teardown_configured(
         branch.as_str(),
     ];
     let branch_result = if worktree_removed {
-        gate(&delete)
+        gate(&GateArgv::plain_args(&delete))
             .and_then(|()| unchanged_since_merge(&repo, false))
             .and_then(|()| git_text(&repo, &delete).map(drop))
     } else {
@@ -6500,7 +6552,7 @@ fn integrate_branch_locked<'a>(
     repo_lock: &'a crate::engine::git_writer::RepoMutationLock,
     mut guard: crate::engine::git_writer::RepoMutationGuard<'a>,
     verify: Option<&mut crate::engine::merge_tree::CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<
     (
         IntegrateBranchOutcome,
@@ -7164,7 +7216,7 @@ fn map_integrate_failure(
 /// The merge that runs in the main checkout when `merge-tree` cannot write a
 /// tree or active commit hooks require an in-checkout commit.
 fn in_checkout_merge(
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     repo: &Path,
     branch: &str,
     target: &str,
@@ -7202,7 +7254,7 @@ fn in_checkout_merge(
     } else {
         let fast_forward = merge_teardown_argv(branch, false);
         let fast_forward: Vec<&str> = fast_forward.iter().map(String::as_str).collect();
-        gate(&fast_forward)?;
+        gate(&GateArgv::plain_args(&fast_forward))?;
         if let Err(ff_err) = git_text(repo, &fast_forward) {
             // The same two guards the squash runs, before the commit a merge
             // commit is.
@@ -7211,7 +7263,7 @@ fn in_checkout_merge(
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Merge branch '{branch}' into {target}"));
             let merge = ["merge", "--no-edit", branch, "-m", commit_msg.as_str()];
-            gate(&merge)?;
+            gate(&GateArgv::plain_args(&merge))?;
             if let Err(e) = git_text(repo, &merge) {
                 return Err(failed_merge_error(
                     gate,
@@ -7235,11 +7287,11 @@ fn squash_merge_with_message_locked(
     repo: &Path,
     branch: &str,
     message: &str,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<(), SquashFailure> {
     GitWriter::require_commit_identity(repo).map_err(SquashFailure::Merge)?;
     let merge = GitWriter::merge_argv(branch, MergeMode::Squash);
-    gate(&merge).map_err(SquashFailure::Merge)?;
+    gate(&GateArgv::plain_args(&merge)).map_err(SquashFailure::Merge)?;
     git_text(repo, &merge).map_err(SquashFailure::Conflict)?;
     let staged_note = |e: CommandError| {
         SquashFailure::Commit(e.wrap(|e| {
@@ -7270,7 +7322,7 @@ fn squash_merge_with_message_locked(
         return Ok(());
     }
     let commit = ["commit", "-m", message];
-    gate(&commit).map_err(staged_note)?;
+    gate(&GateArgv::plain_args(&commit)).map_err(staged_note)?;
     git_text(repo, &commit).map_err(staged_note)?;
     Ok(())
 }
@@ -7279,7 +7331,7 @@ fn squash_merge_with_message_locked(
 /// with the checkout restored, or, when git failed for a reason that changed
 /// nothing, a plain refusal. Runs under the repository lock.
 fn failed_merge_error(
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     repo: &Path,
     branch: &str,
     target: &str,
@@ -7357,7 +7409,7 @@ fn lane_identity(path: &Path) -> PathBuf {
 }
 
 /// Whether git still lists `worktree_text` as a worktree of `repo`.
-fn still_listed(repo: &Path, worktree_text: &str) -> Result<bool, CommandError> {
+pub(crate) fn still_listed(repo: &Path, worktree_text: &str) -> Result<bool, CommandError> {
     let wanted = lane_identity(Path::new(worktree_text));
     Ok(read_worktree_entries(repo)?
         .iter()
@@ -8401,7 +8453,7 @@ pub fn add_worktree_argv(
     new_branch: Option<&str>,
     start_point: Option<&str>,
     detach: bool,
-) -> Vec<String> {
+) -> HostCommand {
     add_worktree_argv_configured(target_path, new_branch, start_point, detach, false)
 }
 
@@ -8415,25 +8467,20 @@ pub(crate) fn add_worktree_argv_with_relative(
     detach: bool,
     sparse_no_checkout: bool,
     relative_paths: bool,
-) -> Vec<String> {
-    let mut argv: Vec<String> = vec!["git".into(), "worktree".into(), "add".into()];
-    if relative_paths {
-        argv.push("--relative-paths".into());
-    }
-    if sparse_no_checkout {
-        argv.push("--no-checkout".into());
-    }
+) -> HostCommand {
+    let mut add = HostCommand::git(["worktree", "add"])
+        .word_if(relative_paths, "--relative-paths")
+        .word_if(sparse_no_checkout, "--no-checkout");
     if let Some(branch) = new_branch {
-        argv.push("-b".into());
-        argv.push(branch.into());
+        add = add.word("-b").reference(branch);
     } else if detach {
-        argv.push("--detach".into());
+        add = add.word("--detach");
     }
-    argv.push(plain_path_text(target_path));
-    if let Some(start) = start_point {
-        argv.push(start.into());
+    add = add.path(&plain_path_text(target_path));
+    match start_point {
+        Some(start) => add.revision(start),
+        None => add,
     }
-    argv
 }
 
 /// Exact `git worktree add` argv for both full checkouts and `--no-checkout`
@@ -8444,7 +8491,7 @@ pub fn add_worktree_argv_configured(
     start_point: Option<&str>,
     detach: bool,
     sparse_no_checkout: bool,
-) -> Vec<String> {
+) -> HostCommand {
     add_worktree_argv_with_relative(
         target_path,
         new_branch,
@@ -8455,56 +8502,33 @@ pub fn add_worktree_argv_configured(
     )
 }
 
-pub fn remove_worktree_argv(target_path: &str, force: bool) -> Vec<String> {
-    let mut argv: Vec<String> = vec!["git".into(), "worktree".into(), "remove".into()];
-    if force {
-        argv.push("--force".into());
+pub fn remove_worktree_argv(target_path: &str, force: bool) -> HostCommand {
+    HostCommand::git(["worktree", "remove"])
+        .word_if(force, "--force")
+        .path(&plain_path_text(target_path))
+}
+
+pub fn lock_worktree_argv(target_path: &str, reason: Option<&str>) -> HostCommand {
+    let lock = HostCommand::git(["worktree", "lock"]);
+    match reason.filter(|reason| !reason.trim().is_empty()) {
+        Some(reason) => lock.text_for("--reason", reason),
+        None => lock,
     }
-    argv.push(plain_path_text(target_path));
-    argv
+    .path(target_path)
 }
 
-pub fn lock_worktree_argv(target_path: &str, reason: Option<&str>) -> Vec<String> {
-    let mut argv: Vec<String> = vec!["git".into(), "worktree".into(), "lock".into()];
-    if let Some(r) = reason {
-        if !r.trim().is_empty() {
-            argv.push("--reason".into());
-            argv.push(r.into());
-        }
-    }
-    argv.push(target_path.into());
-    argv
+pub fn unlock_worktree_argv(target_path: &str) -> HostCommand {
+    HostCommand::git(["worktree", "unlock"]).path(target_path)
 }
 
-pub fn unlock_worktree_argv(target_path: &str) -> Vec<String> {
-    vec![
-        "git".into(),
-        "worktree".into(),
-        "unlock".into(),
-        target_path.into(),
-    ]
-}
-
-pub fn prune_worktree_argv() -> Vec<String> {
-    vec![
-        "git".into(),
-        "worktree".into(),
-        "prune".into(),
-        "--expire".into(),
-        "now".into(),
-    ]
+pub fn prune_worktree_argv() -> HostCommand {
+    HostCommand::git(["worktree", "prune", "--expire", "now"])
 }
 
 /// `git worktree list --porcelain -z`, the exact line [`read_worktree_entries`]
 /// runs, so a caller can judge it before reading the listing.
-pub fn worktree_list_porcelain_argv() -> Vec<String> {
-    vec![
-        "git".into(),
-        "worktree".into(),
-        "list".into(),
-        "--porcelain".into(),
-        "-z".into(),
-    ]
+pub fn worktree_list_porcelain_argv() -> HostCommand {
+    HostCommand::git(["worktree", "list", "--porcelain", "-z"])
 }
 
 /// Sanitizes a branch name for safe directory naming (replaces `/`, `\`, `:`, whitespace, etc. with `-`).
@@ -9196,17 +9220,33 @@ pub fn merge_worktree_pipeline(
     )
 }
 
-/// Checks whether `branch` is protected by `gitpulse.lockedBranch` or `archive/`.
+/// Checks whether `branch` is protected by `waylode.lockedBranch`, legacy
+/// `gitpulse.lockedBranch`, or `archive/`.
 /// Returns `Ok(Some(reason))` if locked-in (never delete/remove), `Ok(None)` if
 /// unlocked, or `Err` when locked-in configuration could not be read (fail closed).
 pub fn check_branch_locked_in(repo: &Path, branch: &str) -> Result<Option<String>, CommandError> {
-    let locked = crate::engine::deadbranch::locked_in_refs(repo, &[])?;
-    let full_ref = format!("refs/heads/{branch}");
-    if locked.contains(&full_ref) {
-        return Ok(Some(format!(
+    let locked_reason = || {
+        format!(
             "branch {branch} is locked-in ({} or archive/), so its worktree and branch were kept",
             crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
-        )));
+        )
+    };
+    if branch == "archive" || branch.starts_with("archive/") {
+        return Ok(Some(locked_reason()));
+    }
+    let configured = crate::engine::deadbranch::locked_branch_config_values(repo)?;
+    if configured.is_empty() {
+        return Ok(None);
+    }
+    let patterns: Vec<String> = configured
+        .into_iter()
+        .map(|value| format!("refs/heads/{value}"))
+        .collect();
+    let mut args = vec!["for-each-ref", "--format=%(refname)"];
+    args.extend(patterns.iter().map(String::as_str));
+    let full_ref = format!("refs/heads/{branch}");
+    if git_text(repo, &args)?.lines().any(|line| line == full_ref) {
+        return Ok(Some(locked_reason()));
     }
     Ok(None)
 }
@@ -9282,7 +9322,7 @@ fn merge_worktree_pipeline_with_gate(
     squash: bool,
     commit_message: Option<&str>,
     remove_wt: bool,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<WorktreeMergeResult, CommandError> {
     merge_worktree_pipeline_verified(
         repo_path,
@@ -9305,7 +9345,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
     commit_message: Option<&str>,
     remove_wt: bool,
     verify: Option<&mut crate::engine::merge_tree::CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<WorktreeMergeResult, CommandError> {
     let family = resolve_worktree_family(repo_path, repo_path)?;
     let anchor = family.anchor;
@@ -9454,9 +9494,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
                         .unwrap_or(false);
                     if still_clean {
                         let remove_argv = remove_worktree_argv(wt_path, true);
-                        let remove_refs: Vec<&str> =
-                            remove_argv.iter().map(String::as_str).collect();
-                        match crate::harness::guard_command(anchor_str, &remove_refs) {
+                        match crate::harness::guard_argv(anchor_str, &remove_argv.line()) {
                             Ok(_) => {
                                 // The merge is done and stays done. Whatever is
                                 // still working in the lane keeps its worktree
@@ -9929,23 +9967,9 @@ fn add_sparse_worktree_zero_copy_optional_branch(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut add_args: Vec<&str> = vec!["worktree", "add"];
-        if worktree_relative_paths_supported() {
-            add_args.push("--relative-paths");
-        }
-        add_args.push("--no-checkout");
-        if let Some(branch) = new_branch {
-            add_args.push("-b");
-            add_args.push(branch);
-        } else if detach {
-            add_args.push("--detach");
-        }
-        add_args.push(&target_plain);
-        if let Some(start) = base {
-            add_args.push(start);
-        }
-        gate(&add_args)?;
-        git_text(&repo, &add_args)?;
+        let add = add_worktree_argv_configured(&target_plain, new_branch, base, detach, true);
+        gate(&add.args())?;
+        git_text(&repo, &add.args())?;
 
         // `git sparse-checkout init` enables `extensions.worktreeConfig` itself
         // when it must keep the cone per worktree: GitPulse writes no repository
@@ -9961,21 +9985,20 @@ fn add_sparse_worktree_zero_copy_optional_branch(
         .is_ok_and(|run| run.success && String::from_utf8_lossy(&run.stdout).trim() == "true");
         let setup = (|| -> Result<String, CommandError> {
             if !worktree_config_already_enabled || cone_dirs.is_empty() {
-                let init: &[&str] = &["sparse-checkout", "init", "--cone"];
-                gate(init)?;
-                git_text(target, init)?;
+                let init = HostCommand::git(["sparse-checkout", "init", "--cone"]);
+                gate(&init.args())?;
+                git_text(target, &init.args())?;
             }
             if !cone_dirs.is_empty() {
-                let mut set_args: Vec<&str> = Vec::with_capacity(4 + cone_dirs.len());
-                set_args.extend_from_slice(&["sparse-checkout", "set", "--cone", "--"]);
-                for dir in &cone_dirs {
-                    set_args.push(dir.as_str());
-                }
-                gate(&set_args)?;
-                git_text(target, &set_args)?;
+                let set = cone_dirs.iter().fold(
+                    HostCommand::git(["sparse-checkout", "set", "--cone", "--"]),
+                    |set, dir| set.path(dir),
+                );
+                gate(&set.args())?;
+                git_text(target, &set.args())?;
             }
             let checkout: &[&str] = &["checkout", "-q", "HEAD"];
-            gate(checkout)?;
+            gate(&GateArgv::plain_args(checkout))?;
             git_text(target, checkout)?;
             git_text(target, &["rev-parse", "--verify", "HEAD"]).map(|s| s.trim().to_string())
         })();
@@ -9989,15 +10012,18 @@ fn add_sparse_worktree_zero_copy_optional_branch(
                 // Roll back, judging each undo like any other write, and say
                 // what is still there when an undo is refused or fails.
                 let mut left_behind = Vec::new();
-                let remove: Vec<&str> = vec!["worktree", "remove", "--force", &target_plain];
-                if let Err(e) = gate(&remove).and_then(|()| git_text(&repo, &remove).map(drop)) {
+                let remove = remove_worktree_argv(&target_plain, true);
+                if let Err(e) =
+                    gate(&remove.args()).and_then(|()| git_text(&repo, &remove.args()).map(drop))
+                {
                     left_behind.push(format!(
                         "worktree {target_plain} was not removed: {}",
                         e.message()
                     ));
                 } else if let Some(branch) = new_branch {
                     let delete: Vec<&str> = vec!["branch", "-D", branch];
-                    if let Err(e) = gate(&delete).and_then(|()| git_text(&repo, &delete).map(drop))
+                    if let Err(e) = gate(&GateArgv::plain_args(&delete))
+                        .and_then(|()| git_text(&repo, &delete).map(drop))
                     {
                         left_behind
                             .push(format!("branch {branch} was not deleted: {}", e.message()));
@@ -10564,7 +10590,7 @@ mod tests {
             false,
             None,
             true,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 if argv.first() == Some(&"read-tree") {
                     read_trees += 1;
                     if read_trees == 2 {
@@ -12529,7 +12555,7 @@ some-future-field whatever
         (dir, wt)
     }
 
-    fn allow_all(_: &[&str]) -> Result<(), CommandError> {
+    fn allow_all(_: &GateArgv<'_>) -> Result<(), CommandError> {
         Ok(())
     }
 
@@ -12659,7 +12685,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |args: &[&str]| {
+            &mut |args: &GateArgv<'_>| {
                 asked.push(args.join(" "));
                 Ok(())
             },
@@ -12752,7 +12778,7 @@ some-future-field whatever
             Some("main"),
             true,
             None,
-            &mut |args: &[&str]| {
+            &mut |args: &GateArgv<'_>| {
                 asked.push(args.join(" "));
                 Ok(())
             },
@@ -12791,7 +12817,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |args: &[&str]| {
+            &mut |args: &GateArgv<'_>| {
                 if args.first() == Some(&"worktree") {
                     Err("policy: worktree removal denied".into())
                 } else {
@@ -12943,7 +12969,7 @@ some-future-field whatever
     ) {
         let (dir, wt) = teardown_fixture(None);
         let wt_path = wt.path().to_path_buf();
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             if argv.first() == Some(&"worktree") && argv.get(1) == Some(&"remove") {
                 outside_write(&wt_path);
             }
@@ -13299,7 +13325,7 @@ some-future-field whatever
             Some("main"),
             true,
             None,
-            &mut |args: &[&str]| {
+            &mut |args: &GateArgv<'_>| {
                 asked.push(args.join(" "));
                 Ok(())
             },
@@ -13707,7 +13733,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |args: &[&str]| {
+            &mut |args: &GateArgv<'_>| {
                 asked.push(args.join(" "));
                 Ok(())
             },
@@ -13980,7 +14006,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 if argv.first() == Some(&"update-ref") {
                     crate::test_support::git_in(
                         &repo,
@@ -14028,7 +14054,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 gated.push(argv.join(" "));
                 Ok(())
             },
@@ -14069,7 +14095,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 gated.push(argv.join(" "));
                 Ok(())
             },
@@ -14110,7 +14136,7 @@ some-future-field whatever
             None,
             object_config(true, false),
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 asked.push(argv.join(" "));
                 Ok(())
             },
@@ -14144,7 +14170,7 @@ some-future-field whatever
             None,
             object_config(false, false),
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 asked.push(argv.join(" "));
                 Ok(())
             },
@@ -14670,6 +14696,74 @@ some-future-field whatever
         assert_eq!(
             claimed,
             vec![(Some("agent/01"), vec!["agent-01.app.localhost"])]
+        );
+    }
+
+    /// A 50-worktree `ScanDepth::Full` listing must batch fallback port probes
+    /// into the snapshot under `PROBE_BUDGET`, run zero probes inside `detect`,
+    /// and run zero live TCP probes on a warm rescan within the probe cache TTL.
+    #[test]
+    fn a_50_worktree_full_listing_batches_caches_and_runs_zero_detect_probes() {
+        let (main, _parent, _linked) = repo_with_worktrees(49);
+        let root = plain(main.path());
+        let state = tempfile::tempdir().unwrap();
+        let serial = crate::test_support::env::env_serial();
+        let _env =
+            crate::test_support::env::bind_env(&serial).set("PORTLESS_STATE_DIR", state.path());
+
+        crate::engine::portless::clear_probe_cache();
+        crate::engine::portless::probe_log::reset();
+
+        let cold = list_worktrees_scanned(root.to_str().unwrap(), ScanDepth::Full).expect("cold");
+        assert_eq!(cold.len(), 50);
+        assert_eq!(
+            crate::engine::portless::probe_log::detect_probes(),
+            0,
+            "ScanDepth::Full must not run uncached probes inside PortlessSnapshot::detect"
+        );
+
+        let distinct_ports: std::collections::HashSet<u16> = cold
+            .iter()
+            .filter_map(|w| {
+                let candidate = w
+                    .branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        std::path::Path::new(&w.path)
+                            .file_name()
+                            .map(|f| f.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_default();
+                (!candidate.is_empty()).then(|| crate::engine::portless::hash_port(&candidate))
+            })
+            .collect();
+        let cold_probes = crate::engine::portless::probe_log::live_probes();
+        assert!(
+            cold_probes > 0 && cold_probes <= distinct_ports.len(),
+            "expected cold probes in 1..={}, got {cold_probes}",
+            distinct_ports.len()
+        );
+        assert_eq!(
+            crate::engine::portless::read_log::routes_reads(state.path()),
+            1
+        );
+
+        // Second full scan immediately within TTL must run 0 live TCP probes.
+        crate::engine::portless::probe_log::reset();
+        let warm = list_worktrees_scanned(root.to_str().unwrap(), ScanDepth::Full).expect("warm");
+        assert_eq!(warm.len(), 50);
+        assert_eq!(
+            crate::engine::portless::probe_log::detect_probes(),
+            0,
+            "warm scan must not probe inside detect"
+        );
+        assert_eq!(
+            crate::engine::portless::probe_log::live_probes(),
+            0,
+            "warm scan within probe cache TTL must run 0 live TCP probes"
         );
     }
 
@@ -15784,7 +15878,7 @@ some-future-field whatever
     #[test]
     fn adv_gate_refusing_removal_and_branch_delete_is_ok_with_reasons() {
         let (dir, wt) = teardown_fixture(None);
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             if argv.first() == Some(&"worktree") || argv.first() == Some(&"branch") {
                 Err("policy: denied".into())
             } else {
@@ -15809,7 +15903,7 @@ some-future-field whatever
     #[test]
     fn adv_branch_delete_refused_after_removal() {
         let (dir, wt) = teardown_fixture(None);
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             if argv.first() == Some(&"branch") {
                 Err("policy: no branch delete".into())
             } else {
@@ -15918,7 +16012,7 @@ some-future-field whatever
         crate::test_support::git_in(repo, &["worktree", "lock", &lane]);
         let wt_dir = wt.path().to_path_buf();
         let mut asked: Vec<String> = Vec::new();
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             asked.push(argv.join(" "));
             Ok(())
         };
@@ -15974,7 +16068,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 asked.push(argv.join(" "));
                 Ok(())
             },
@@ -16020,7 +16114,7 @@ some-future-field whatever
                     write_tree: crate::engine::merge_tree::WriteTreeMode::ForceUnsupported,
                 },
                 None,
-                &mut |argv: &[&str]| {
+                &mut |argv: &GateArgv<'_>| {
                     asked.push(argv.join(" "));
                     if argv.contains(&"--abort") || argv.contains(&"reset") {
                         Err("policy: no aborts".into())
@@ -16083,7 +16177,7 @@ some-future-field whatever
             .current_dir(repo)
             .output_locked();
         std::fs::write(repo.join("README.md"), "hand resolved\n").unwrap();
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             if argv.first() == Some(&"reset") {
                 Err("policy: reset denied".into())
             } else {
@@ -16113,7 +16207,7 @@ some-future-field whatever
     fn adv_a_file_added_to_the_lane_by_the_gate_is_not_destroyed() {
         let (dir, wt) = teardown_fixture(None);
         let lane = wt.path().to_path_buf();
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             if argv.first() == Some(&"worktree") {
                 std::fs::write(lane.join("late.txt"), "written after the check\n").unwrap();
             }
@@ -16239,7 +16333,7 @@ some-future-field whatever
                 Some("main"),
                 false,
                 None,
-                &mut |argv: &[&str]| {
+                &mut |argv: &GateArgv<'_>| {
                     if argv.first() == Some(&"worktree") {
                         entered_tx.send(()).unwrap();
                         let _ = release_rx.recv_timeout(Duration::from_secs(30));
@@ -18303,7 +18397,7 @@ some-future-field whatever
             ],
         );
         let mut moved = false;
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             if !moved && matches!(argv.first(), Some(&"merge" | &"merge-tree" | &"update-ref")) {
                 moved = true;
                 git_in(

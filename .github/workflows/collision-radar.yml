@@ -50,6 +50,7 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -81,6 +82,14 @@ jobs:
         run: |
           set -euo pipefail
 
+          # actions/checkout runs `git sparse-checkout disable`, which leaves a
+          # .git/config.worktree behind, then unsets extensions.worktreeConfig,
+          # so Git never reads the file. Waylode refuses to scan an untrusted
+          # repository that has one. Remove the leftover, never a live file.
+          if ! git config --local --get extensions.worktreeConfig >/dev/null; then
+            rm -f "$(git rev-parse --git-common-dir)/config.worktree"
+          fi
+
           # Fetch up to 30 open peer PR head refs into temporary local refs
           # without persisting credentials to .git/config.
           peer_args=()
@@ -97,16 +106,14 @@ jobs:
             fi
           done
 
-          # Run waylode-worktree radar locally and publish via the Rust PR check publisher
-          # (Check Runs with automatic Commit Status fallback on restricted fork tokens).
+          # Run read-only inert `waylode-worktree radar` without `--publish` so
+          # unapproved CI checkouts keep Waylode's strict repository trust boundary,
+          # then publish the saved report via repo-free `radar-publish` (Check Runs
+          # with automatic Commit Status fallback on restricted fork tokens).
           args=(
             --json radar
             --repo "$PWD"
             --fail-on "$FAIL_ON"
-            --publish
-            --head-sha "$HEAD_SHA"
-            --check-name "$CHECK_NAME"
-            --details-url "$DETAILS_URL"
           )
           if [ -n "$HEAD_BRANCH" ]; then
             args+=(--branch "$HEAD_BRANCH")
@@ -123,6 +130,42 @@ jobs:
 
           if [ -s radar-stderr.log ]; then
             cat radar-stderr.log >&2
+          fi
+
+          # With --json the reason for a run that could not finish is in the
+          # report, not on stderr. 0, 3 and 10 are verdicts; anything else is
+          # a scan that failed, so say why.
+          case "$radar_code" in
+            0 | 3 | 10) ;;
+            *)
+              echo "collision radar could not run (exit $radar_code):" >&2
+              if [ -s radar-report.json ]; then
+                head -c 4000 radar-report.json >&2
+                echo >&2
+              else
+                echo "it wrote no report" >&2
+              fi
+              ;;
+          esac
+
+          if [ -s radar-report.json ] && { [ "$radar_code" -eq 0 ] || [ "$radar_code" -eq 3 ] || [ "$radar_code" -eq 10 ]; }; then
+            publish_args=(
+              --json radar-publish
+              --report radar-report.json
+              --repo-slug "$REPO_SLUG"
+              --head-sha "$HEAD_SHA"
+              --check-name "$CHECK_NAME"
+              --details-url "$DETAILS_URL"
+            )
+            if [ "$FAIL_ON_INCOMPLETE" = "true" ]; then
+              publish_args+=(--fail-on-incomplete)
+            fi
+            if ! ./crates/waylode-worktree/target/debug/waylode-worktree "${publish_args[@]}" > radar-publish.json 2> radar-publish-stderr.log; then
+              if [ -s radar-publish-stderr.log ]; then
+                cat radar-publish-stderr.log >&2
+              fi
+              echo "warning: radar PR check publish failed (non-fatal)" >&2
+            fi
           fi
 
           exit "$radar_code"

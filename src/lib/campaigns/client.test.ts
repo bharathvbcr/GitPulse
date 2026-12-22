@@ -17,6 +17,7 @@ import {
   createCampaign,
   exportCampaignReplayBundle,
   formatDurationMs,
+  formatPromotionOutcome,
   getBestOfNCandidateCompareDiff,
   getBestOfNCandidateCompareFiles,
   listBestOfNRaces,
@@ -29,8 +30,10 @@ import {
   startBestOfNRace,
   syncMatrixWithRaceUpdate,
   verifyBestOfNCandidate,
+  type BestOfNPromoteResponse,
   type BestOfNRaceView,
   type ComparisonMatrix,
+  type PromotionReport,
 } from "./client";
 
 describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
@@ -87,21 +90,79 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
 
     const candidates = [{ label: "A", provider: "claude", model: "sonnet" }];
     invokeMock.mockResolvedValueOnce({ id: "race-1" });
-    await startBestOfNRace("/repo", "Fix bug", "Fix it cleanly", candidates);
+    await startBestOfNRace("/repo", "Fix bug", "Fix it cleanly", candidates, true);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_start", {
       repoPath: "/repo",
       title: "Fix bug",
       prompt: "Fix it cleanly",
       candidates,
+      acknowledged: true,
+    });
+    // The consent is passed through as given, never defaulted to true.
+    await startBestOfNRace("/repo", "Fix bug", "Fix it cleanly", candidates, false);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_start", {
+      repoPath: "/repo",
+      title: "Fix bug",
+      prompt: "Fix it cleanly",
+      candidates,
+      acknowledged: false,
     });
 
-    invokeMock.mockResolvedValueOnce({ id: "race-1", winner_id: "cand-1" });
-    await promoteBestOfNWinner("/repo", "race-1", "cand-1");
+    const promoteResponse: BestOfNPromoteResponse = {
+      race: {
+        id: "race-1",
+        repo_path: "/repo",
+        base_oid: "abc123",
+        title: "Fix bug",
+        prompt: "Fix it cleanly",
+        status: "promoted",
+        winner_id: "cand-1",
+        created_at: "100",
+        candidates: [],
+      },
+      report: {
+        race_id: "race-1",
+        winner_id: "cand-1",
+        winner_branch: "race/race-1/cand-1",
+        target_branch: "main",
+        merge: {
+          merged: true,
+          merged_branch: "race/race-1/cand-1",
+          target_branch: "main",
+          commits_merged: 1,
+          before_oid: "abc123",
+          after_oid: "def456",
+          base_oid: "abc123",
+          worktree_removed: false,
+          removal_error: "Winner worktree has uncommitted changes.",
+          branch_deleted: false,
+          branch_error: null,
+        },
+        retired: [],
+      },
+    };
+    invokeMock.mockResolvedValueOnce(promoteResponse);
+    const promoted = await promoteBestOfNWinner("/repo", "race-1", "cand-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_promote", {
       repoPath: "/repo",
       raceId: "race-1",
       candidateId: "cand-1",
     });
+    expect(promoted.race.winner_id).toBe("cand-1");
+    expect(promoted.report.merge.commits_merged).toBe(1);
+    expect(promoted.report.merge.removal_error).toBe("Winner worktree has uncommitted changes.");
+
+    const formattedWithWarn = formatPromotionOutcome("Fix bug", promoted.report);
+    expect(formattedWithWarn.notice).toContain("1 commit merged into main");
+    expect(formattedWithWarn.warning).toContain("Winner worktree has uncommitted changes.");
+
+    const cleanReport: PromotionReport = {
+      ...promoted.report,
+      merge: { ...promoted.report.merge, commits_merged: 3, worktree_removed: true, removal_error: null },
+    };
+    const formattedClean = formatPromotionOutcome("Fix bug", cleanReport);
+    expect(formattedClean.notice).toContain("3 commits merged into main");
+    expect(formattedClean.warning).toBeNull();
 
     invokeMock.mockResolvedValueOnce({ race_id: "race-1", rows: [] });
     await verifyBestOfNCandidate("/repo", "race-1", "cand-1");
@@ -253,5 +314,31 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     expect(synced["race-1"]?.rows[0]?.status).toBe("completed");
     expect(synced["race-1"]?.rows[0]?.files_changed).toBe(2);
     expect(syncMatrixWithRaceUpdate({}, readyRace)).toEqual({});
+  });
+
+  it("formats PromotionReport outcomes with commits_merged, removal_error, and branch_error", () => {
+    const withBoth = formatPromotionOutcome("Fix bug", {
+      race_id: "race-1",
+      winner_id: "cand-1",
+      winner_branch: "race/race-1/cand-1",
+      target_branch: "main",
+      merge: {
+        merged: true,
+        merged_branch: "race/race-1/cand-1",
+        target_branch: "main",
+        commits_merged: 3,
+        before_oid: "11111111",
+        after_oid: "deadbeef00000000",
+        base_oid: "11111111",
+        worktree_removed: false,
+        removal_error: "Worktree locked by another process.",
+        branch_deleted: false,
+        branch_error: "Branch could not be deleted.",
+      },
+      retired: [],
+    });
+    expect(withBoth.notice).toContain("3 commits merged into main");
+    expect(withBoth.warning).toContain("Worktree locked by another process.");
+    expect(withBoth.warning).toContain("Branch could not be deleted.");
   });
 });

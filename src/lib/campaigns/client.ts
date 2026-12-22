@@ -85,6 +85,7 @@ export interface BestOfNCandidateResult {
   files_changed: number;
   insertions: number;
   deletions: number;
+  dirty_files?: number;
   duration_ms: number;
   cost_usd: number;
   score: number;
@@ -100,6 +101,80 @@ export interface BestOfNRaceView {
   winner_id: string | null;
   created_at: string;
   candidates: BestOfNCandidateResult[];
+}
+
+/** Mirrors Rust engine::worktree::MergeTeardownResult. */
+export interface PromotionMergeResult {
+  merged: boolean;
+  merged_branch: string;
+  target_branch: string;
+  commits_merged: number;
+  before_oid: string;
+  after_oid: string | null;
+  base_oid: string | null;
+  worktree_removed: boolean;
+  removal_error: string | null;
+  branch_deleted: boolean;
+  branch_error: string | null;
+  hook_error?: string | null;
+  hook_notice?: string | null;
+  cleanup_error?: string | null;
+  sweep_problems?: string[];
+  candidate_oid?: string | null;
+  checkout_advanced?: boolean;
+  checkout_fallback?: boolean;
+  checkout_note?: string | null;
+}
+
+/** Mirrors Rust engine::best_of_n::RetiredCandidateOutcome. */
+export interface RetiredCandidateOutcome {
+  candidate_id: string;
+  branch: string;
+  worktree_path: string;
+  worktree_removed: boolean;
+  branch_deleted: boolean;
+  error: string | null;
+}
+
+/** Mirrors Rust engine::best_of_n::PromotionReport. */
+export interface PromotionReport {
+  race_id: string;
+  winner_id: string;
+  winner_branch: string;
+  target_branch: string;
+  merge: PromotionMergeResult;
+  retired: RetiredCandidateOutcome[];
+}
+
+/** Mirrors Rust engine::best_of_n::BestOfNPromoteResponse. */
+export interface BestOfNPromoteResponse {
+  race: BestOfNRaceView;
+  report: PromotionReport;
+}
+
+/**
+ * Formats a [`PromotionReport`] into a user-facing status notice (with
+ * `commits_merged` and target branch) plus an optional warning when
+ * `removal_error` or `branch_error` indicates incomplete teardown.
+ */
+export function formatPromotionOutcome(
+  raceTitle: string,
+  report: PromotionReport,
+): { notice: string; warning: string | null } {
+  const count = report.merge.commits_merged;
+  const commitLabel = count === 1 ? "1 commit" : `${count} commits`;
+  const notice = `Promoted winner ${report.winner_id} for race "${raceTitle}" (${commitLabel} merged into ${report.target_branch}).`;
+  const warnings: string[] = [];
+  const removalError = report.merge.removal_error?.trim();
+  if (removalError) {
+    warnings.push(`Winner worktree kept: ${removalError}`);
+  }
+  const branchError = report.merge.branch_error?.trim();
+  if (branchError) {
+    warnings.push(`Branch cleanup warning: ${branchError}`);
+  }
+  const warning = warnings.length > 0 ? warnings.join(" ") : null;
+  return { notice, warning };
 }
 
 /** Mirrors Rust engine::best_of_n::MIN_RACE_CANDIDATES. */
@@ -128,6 +203,7 @@ export interface ComparisonRow {
   files_changed: number;
   insertions: number;
   deletions: number;
+  dirty_files?: number;
   duration_ms: number;
   cost_usd: number;
   score: number;
@@ -177,17 +253,24 @@ export function listBestOfNRaces(repoPath: string): Promise<BestOfNRaceView[]> {
   return invoke<BestOfNRaceView[]>("cmd_best_of_n_list", { repoPath });
 }
 
+/**
+ * Starts a Best-of-N race. Every candidate agent runs in preapproved mode, so
+ * the backend refuses the race unless `acknowledged` is the user's explicit
+ * consent to this one race.
+ */
 export function startBestOfNRace(
   repoPath: string,
   title: string,
   prompt: string,
   candidates: BestOfNCandidateSpec[],
+  acknowledged: boolean,
 ): Promise<BestOfNRaceView> {
   return invoke<BestOfNRaceView>("cmd_best_of_n_start", {
     repoPath,
     title,
     prompt,
     candidates,
+    acknowledged,
   });
 }
 
@@ -195,8 +278,8 @@ export function promoteBestOfNWinner(
   repoPath: string,
   raceId: string,
   candidateId: string,
-): Promise<BestOfNRaceView> {
-  return invoke<BestOfNRaceView>("cmd_best_of_n_promote", {
+): Promise<BestOfNPromoteResponse> {
+  return invoke<BestOfNPromoteResponse>("cmd_best_of_n_promote", {
     repoPath,
     raceId,
     candidateId,
@@ -399,6 +482,7 @@ export function syncMatrixWithRaceUpdate(
           files_changed: cand.files_changed,
           insertions: cand.insertions,
           deletions: cand.deletions,
+          dirty_files: cand.dirty_files ?? row.dirty_files ?? 0,
           duration_ms: cand.duration_ms,
           cost_usd: cand.cost_usd,
           score: cand.score,

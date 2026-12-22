@@ -11,6 +11,7 @@ use crate::engine::worktree::merge_and_teardown_requiring;
 use crate::engine::worktree::{
     add_worktree_extended, merge_and_teardown_worktree, MergeTeardownError, MergeTeardownResult,
 };
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use std::path::{Path, PathBuf};
 
@@ -21,7 +22,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
         .to_string()
 }
 
-fn allow_all(_: &[&str]) -> Result<(), CommandError> {
+fn allow_all(_: &GateArgv<'_>) -> Result<(), CommandError> {
     Ok(())
 }
 
@@ -62,7 +63,7 @@ fn merge(
     lane: &Path,
     target: &str,
     squash: bool,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
     merge_and_teardown_worktree(
         repo.to_str().unwrap(),
@@ -100,7 +101,9 @@ fn a_stat_dirty_but_clean_checkout_follows_the_ref() {
     for touch_at in ["merge-tree", "update-ref"] {
         let (dir, lane) = lane_fixture();
         let repo = dir.path();
-        let result = merge(repo, lane.path(), "main", false, &mut |argv: &[&str]| {
+        let result = merge(repo, lane.path(), "main", false, &mut |argv: &GateArgv<
+            '_,
+        >| {
             if argv.first() == Some(&touch_at) {
                 let file = std::fs::File::options()
                     .write(true)
@@ -132,7 +135,9 @@ fn a_checkout_that_cannot_follow_puts_the_ref_back() {
     let repo = dir.path();
     let before = git(repo, &["rev-parse", "refs/heads/main"]);
     let lock = repo.join(".git/index.lock");
-    let refused = merge(repo, lane.path(), "main", false, &mut |argv: &[&str]| {
+    let refused = merge(repo, lane.path(), "main", false, &mut |argv: &GateArgv<
+        '_,
+    >| {
         if argv.first() == Some(&"read-tree") {
             std::fs::write(&lock, "").unwrap();
         }
@@ -336,7 +341,7 @@ fn the_wave_refuses_a_commit_that_would_skip_an_active_hook() {
         true,
         None,
         true,
-        &mut |argv: &[&str]| {
+        &mut |argv: &GateArgv<'_>| {
             asked.push(argv.join(" "));
             Ok(())
         },
@@ -897,5 +902,217 @@ fn bounded_scratch_pool_allows_two_concurrent_verifiers_and_falls_back_on_low_di
         matches!(low_disk.fallback, Some(ScratchFallback::LowDisk)),
         "expected LowDisk fallback when free space is 0, got {:?}",
         low_disk.fallback
+    );
+}
+
+#[test]
+fn join_alternate_object_dirs_appends_without_overwriting() {
+    let existing = std::env::join_paths([Path::new("/tmp/alt-one"), Path::new("/tmp/alt-two")])
+        .expect("join existing paths");
+    let joined = crate::engine::git_cli::join_alternate_object_dirs(
+        Some(existing.as_os_str()),
+        Path::new("/tmp/quarantine-dir"),
+    )
+    .expect("join_alternate_object_dirs must succeed");
+    let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+    assert_eq!(
+        parts,
+        vec![
+            PathBuf::from("/tmp/alt-one"),
+            PathBuf::from("/tmp/alt-two"),
+            PathBuf::from("/tmp/quarantine-dir"),
+        ]
+    );
+
+    let solo =
+        crate::engine::git_cli::join_alternate_object_dirs(None, Path::new("/tmp/quarantine-only"))
+            .expect("join_alternate_object_dirs with None must succeed");
+    let solo_parts: Vec<PathBuf> = std::env::split_paths(&solo).collect();
+    assert_eq!(solo_parts, vec![PathBuf::from("/tmp/quarantine-only")]);
+}
+
+#[test]
+fn scratch_pooled_and_detached_checkouts_resolve_quarantined_commit_without_migrating() {
+    use crate::engine::merge_tree::{
+        verify_in_scratch_with_pool_capacity_and_alternates, ScratchFallback,
+    };
+    use crate::engine::object_quarantine::{MergeOutcome, ObjectQuarantine};
+    use std::collections::BTreeSet;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    let repo = dir.path();
+    let base = git(repo, &["rev-parse", "HEAD"]);
+
+    // Create two side branches so we can merge them inside an ObjectQuarantine
+    // without migrating the resulting commit into `<common>/objects/pack/`.
+    git(repo, &["checkout", "-b", "q-branch-a"]);
+    std::fs::write(repo.join("quarantined_a.txt"), "from-a\n").unwrap();
+    git(repo, &["add", "quarantined_a.txt"]);
+    git(repo, &["commit", "-m", "add a"]);
+    let oid_a = git(repo, &["rev-parse", "HEAD"]);
+
+    git(repo, &["checkout", "-b", "q-branch-b", &base]);
+    std::fs::write(repo.join("quarantined_b.txt"), "from-b\n").unwrap();
+    git(repo, &["add", "quarantined_b.txt"]);
+    git(repo, &["commit", "-m", "add b"]);
+    let oid_b = git(repo, &["rev-parse", "HEAD"]);
+
+    git(repo, &["checkout", &base]);
+
+    let common = crate::engine::git_cli::resolve_git_common_dir(repo).unwrap();
+    let list_packs = || -> BTreeSet<String> {
+        let pack_dir = common.join("objects").join("pack");
+        std::fs::read_dir(&pack_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".pack") || name.ends_with(".idx"))
+            .collect()
+    };
+    let packs_before = list_packs();
+
+    let quarantine = ObjectQuarantine::new(repo).expect("create quarantine");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let tree1 = match quarantine
+        .merge_tree(repo, &oid_a, &oid_b, deadline)
+        .expect("quarantined merge-tree")
+    {
+        MergeOutcome::Clean { tree } => tree,
+        other => panic!("expected clean merge, got {other:?}"),
+    };
+    let commit1_run = quarantine
+        .run(
+            repo,
+            &[
+                "commit-tree",
+                &tree1,
+                "-p",
+                &oid_a,
+                "-p",
+                &oid_b,
+                "-m",
+                "quarantined commit 1",
+            ],
+            deadline,
+        )
+        .expect("quarantined commit-tree 1");
+    assert!(commit1_run.success);
+    let q_commit1 = String::from_utf8_lossy(&commit1_run.stdout)
+        .trim()
+        .to_string();
+
+    let commit2_run = quarantine
+        .run(
+            repo,
+            &[
+                "commit-tree",
+                &tree1,
+                "-p",
+                &q_commit1,
+                "-m",
+                "quarantined commit 2",
+            ],
+            deadline,
+        )
+        .expect("quarantined commit-tree 2");
+    assert!(commit2_run.success);
+    let q_commit2 = String::from_utf8_lossy(&commit2_run.stdout)
+        .trim()
+        .to_string();
+
+    // Confirm neither quarantined commit exists in the main object store.
+    assert!(
+        crate::engine::git_cli::git_text(
+            repo,
+            &["rev-parse", "--verify", &format!("{q_commit1}^{{commit}}")]
+        )
+        .is_err(),
+        "quarantined commit must not be present in main ODB"
+    );
+
+    // 1. Pooled checkout (initial `worktree add --detach`).
+    let pooled_first = verify_in_scratch_with_pool_capacity_and_alternates(
+        repo,
+        &q_commit1,
+        Some(&mut |scratch: &Path, _: &str| {
+            assert_eq!(
+                std::fs::read_to_string(scratch.join("quarantined_a.txt")).unwrap(),
+                "from-a\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(scratch.join("quarantined_b.txt")).unwrap(),
+                "from-b\n"
+            );
+            Ok(())
+        }),
+        &mut allow_all,
+        crate::sysload::free_bytes,
+        2,
+        Some(quarantine.path()),
+    )
+    .expect("pooled scratch checkout must resolve quarantined commit");
+    assert!(pooled_first.verified);
+    assert_eq!(pooled_first.fallback, None);
+
+    // 2. Pooled reset (`clean`, `read-tree`, `update-ref`) on the same pooled worktree.
+    let pooled_reset = verify_in_scratch_with_pool_capacity_and_alternates(
+        repo,
+        &q_commit2,
+        Some(&mut |scratch: &Path, _: &str| {
+            assert!(scratch.join("quarantined_a.txt").exists());
+            assert!(scratch.join("quarantined_b.txt").exists());
+            Ok(())
+        }),
+        &mut allow_all,
+        crate::sysload::free_bytes,
+        2,
+        Some(quarantine.path()),
+    )
+    .expect("pooled scratch reset must resolve second quarantined commit");
+    assert!(pooled_reset.verified);
+    assert_eq!(pooled_reset.fallback, None);
+
+    // 3. Detached temp_dir checkout fallback (forced via LowDisk).
+    let detached = verify_in_scratch_with_pool_capacity_and_alternates(
+        repo,
+        &q_commit1,
+        Some(&mut |scratch: &Path, _: &str| {
+            assert_eq!(
+                std::fs::read_to_string(scratch.join("quarantined_a.txt")).unwrap(),
+                "from-a\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(scratch.join("quarantined_b.txt")).unwrap(),
+                "from-b\n"
+            );
+            Ok(())
+        }),
+        &mut allow_all,
+        |_| crate::sysload::Reading::Value(0),
+        2,
+        Some(quarantine.path()),
+    )
+    .expect("detached scratch checkout must resolve quarantined commit");
+    assert!(detached.verified);
+    assert_eq!(detached.fallback, Some(ScratchFallback::LowDisk));
+
+    drop(quarantine);
+
+    assert_eq!(
+        list_packs(),
+        packs_before,
+        "quarantined scratch checkouts must not migrate any packs into <common>/objects/pack/"
+    );
+    assert!(
+        crate::engine::git_cli::git_text(
+            repo,
+            &["rev-parse", "--verify", &format!("{q_commit1}^{{commit}}")]
+        )
+        .is_err(),
+        "quarantined commit must remain absent from main ODB after drop"
     );
 }

@@ -10,6 +10,7 @@ use crate::graph::{
     global_graph_cache, next_session_handle, CommitGraphSlice, LaneSolver, MainlineHint,
     SessionKey, SessionMetadata, SolvedCommitRow, SolvedGraph, SolvedGraphSession,
 };
+pub use crate::graph::{window_key_from_session, window_key_with_digest};
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
 use std::path::Path;
@@ -337,86 +338,6 @@ fn pinned_ref_boundary_digest(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     pinned.hash(&mut hasher);
     hasher.finish()
-}
-
-/// The hash of what a page draws that the walk decides: every field of every
-/// commit read (a replace ref changes a commit's parents under the same id),
-/// the refs that anchor the straight mainline column, and (when coarsening or
-/// linear-run collapsing is active) the pinned ref-boundary digest. Equal hashes
-/// mean the lane solver gets the exact same input, so a ref that moved without
-/// changing either leaves the drawn page as it was. Never zero, which a token
-/// carries for "no window hash".
-fn window_key_with_digest(
-    raw: &[RawCommitNode],
-    refs: &[RefDecoration],
-    default_branch: Option<&str>,
-    head_id: Option<&str>,
-    pinned_digest: Option<u64>,
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    raw.len().hash(&mut hasher);
-    for commit in raw {
-        commit.id.hash(&mut hasher);
-        commit.parent_ids.hash(&mut hasher);
-        commit.timestamp.hash(&mut hasher);
-        commit.author_name.hash(&mut hasher);
-        commit.author_email.hash(&mut hasher);
-        commit.summary.hash(&mut hasher);
-    }
-    let mainline = resolve_mainline_hint(refs, default_branch, head_id);
-    mainline.tips.hash(&mut hasher);
-    mainline.hint.fallback_tip.hash(&mut hasher);
-    // The fallback rail is labelled by the HEAD branch's name.
-    refs.iter()
-        .find(|r| r.is_head)
-        .map(|r| r.name.as_str())
-        .hash(&mut hasher);
-    if let Some(digest) = pinned_digest {
-        true.hash(&mut hasher);
-        digest.hash(&mut hasher);
-    }
-    hasher.finish() | 1
-}
-
-/// Computes the exact same [`window_key_with_digest`] hash directly from solved
-/// uncoarsened [`SolvedCommitRow`]s plus optional `has_more` probe tail,
-/// avoiding a duplicate `Vec<RawCommitNode>` clone.
-fn window_key_from_rows(
-    rows: &[SolvedCommitRow],
-    probe_tail: Option<&RawCommitNode>,
-    refs: &[RefDecoration],
-    default_branch: Option<&str>,
-    head_id: Option<&str>,
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let total_len = rows.len() + usize::from(probe_tail.is_some());
-    total_len.hash(&mut hasher);
-    for row in rows {
-        row.id.hash(&mut hasher);
-        row.parent_ids.hash(&mut hasher);
-        row.timestamp.hash(&mut hasher);
-        row.author_name.hash(&mut hasher);
-        row.author_email.hash(&mut hasher);
-        row.summary.hash(&mut hasher);
-    }
-    if let Some(commit) = probe_tail {
-        commit.id.hash(&mut hasher);
-        commit.parent_ids.hash(&mut hasher);
-        commit.timestamp.hash(&mut hasher);
-        commit.author_name.hash(&mut hasher);
-        commit.author_email.hash(&mut hasher);
-        commit.summary.hash(&mut hasher);
-    }
-    let mainline = resolve_mainline_hint(refs, default_branch, head_id);
-    mainline.tips.hash(&mut hasher);
-    mainline.hint.fallback_tip.hash(&mut hasher);
-    refs.iter()
-        .find(|r| r.is_head)
-        .map(|r| r.name.as_str())
-        .hash(&mut hasher);
-    hasher.finish() | 1
 }
 
 /// True when `known` was issued for this view, is still fresh and names this
@@ -1073,7 +994,7 @@ fn commit_graph_page_full_wire(
                     unchanged: true,
                     window_unchanged: false,
                     handle: cached_meta.as_ref().map(|s| s.handle.clone()),
-                    total_rows: cached_meta.as_ref().map(|s| s.rows.len()),
+                    total_rows: cached_meta.as_ref().map(|s| s.len()),
                     max_lane: cached_meta.as_ref().map(|s| s.max_lane),
                 }));
             }
@@ -1181,18 +1102,13 @@ fn commit_graph_page_full_wire(
         let mut fallback_spliced_raw: Option<Vec<RawCommitNode>> = None;
         if let Some(SpliceOutcome::Prefix(prefix)) = splice_outcome {
             if let Some(cached) = cached_session.take() {
-                let effective_after = prefix
-                    .len()
-                    .saturating_add(cached.rows.len())
-                    .min(max_commits);
+                let effective_after = prefix.len().saturating_add(cached.len()).min(max_commits);
                 let coarsen_after = coarsen_options.should_activate(effective_after);
                 let collapse_after = collapse_opts.should_collapse(effective_after);
                 let prefix_solved = if !coarsen_after && !collapse_after {
-                    LaneSolver::new(12).solve_incremental_prefix_sparse(
+                    LaneSolver::new(12).solve_incremental_prefix_session(
                         &prefix,
-                        &cached.rows,
-                        cached.segments(),
-                        cached.max_end_prefix(),
+                        &cached,
                         max_commits,
                         &resolved_mainline.hint,
                         cached.metadata.mainline_id.as_deref(),
@@ -1204,15 +1120,15 @@ fn commit_graph_page_full_wire(
 
                 if let Some(solved) = prefix_solved {
                     let old_handle = cached.handle.clone();
-                    let new_has_more = prefix.len().saturating_add(cached.rows.len()) > max_commits
+                    let new_has_more = prefix.len().saturating_add(cached.len()) > max_commits
                         || cached.metadata.has_more;
-                    let new_probe_tail =
-                        if prefix.len().saturating_add(cached.rows.len()) > max_commits {
-                            let probe_old_idx = max_commits.saturating_sub(prefix.len());
-                            cached.rows.get(probe_old_idx).map(raw_from_solved_row)
-                        } else {
-                            cached.metadata.probe_tail.clone()
-                        };
+                    let new_probe_tail = if prefix.len().saturating_add(cached.len()) > max_commits
+                    {
+                        let probe_old_idx = max_commits.saturating_sub(prefix.len());
+                        cached.row(probe_old_idx).map(raw_from_solved_row)
+                    } else {
+                        cached.metadata.probe_tail.clone()
+                    };
                     let new_mainline_id = solved
                         .prefix_rows
                         .iter()
@@ -1265,9 +1181,8 @@ fn commit_graph_page_full_wire(
                                 && crate::engine::ref_cache::history_rewrite_fingerprint(
                                     Path::new(&repo_path),
                                 ) == rewrite_stamp_before;
-                            let window_hash = window_key_from_rows(
-                                &updated_session.rows,
-                                updated_session.metadata.probe_tail.as_ref(),
+                            let window_hash = window_key_from_session(
+                                &updated_session,
                                 &refs,
                                 default_branch.as_deref(),
                                 head_id.as_deref(),
@@ -1285,7 +1200,7 @@ fn commit_graph_page_full_wire(
                             }
                             updated_session.key.graph_token = graph_token.clone();
 
-                            let total_rows = updated_session.rows.len();
+                            let total_rows = updated_session.len();
                             let max_lane = updated_session.max_lane;
                             let session = if let Ok(mut cache) = global_graph_cache().lock() {
                                 cache.insert_session(updated_session)
@@ -1336,7 +1251,7 @@ fn commit_graph_page_full_wire(
                             let mut spliced = Vec::with_capacity(
                                 prefix
                                     .len()
-                                    .saturating_add(prior_back.rows.len())
+                                    .saturating_add(prior_back.len())
                                     .saturating_add(1)
                                     .min(fetch_limit),
                             );
@@ -1344,8 +1259,7 @@ fn commit_graph_page_full_wire(
                             let remaining = fetch_limit.saturating_sub(spliced.len());
                             spliced.extend(
                                 prior_back
-                                    .rows
-                                    .iter()
+                                    .iter_rows()
                                     .take(remaining)
                                     .map(raw_from_solved_row),
                             );
@@ -1366,13 +1280,13 @@ fn commit_graph_page_full_wire(
                     let mut spliced = Vec::with_capacity(
                         prefix
                             .len()
-                            .saturating_add(cached.rows.len())
+                            .saturating_add(cached.len())
                             .saturating_add(1)
                             .min(fetch_limit),
                     );
                     spliced.extend(prefix);
                     let remaining = fetch_limit.saturating_sub(spliced.len());
-                    spliced.extend(cached.rows.iter().take(remaining).map(raw_from_solved_row));
+                    spliced.extend(cached.iter_rows().take(remaining).map(raw_from_solved_row));
                     if spliced.len() < fetch_limit {
                         if let Some(probe) = cached.metadata.probe_tail.as_ref() {
                             spliced.push(probe.clone());
@@ -1477,9 +1391,10 @@ fn commit_graph_page_full_wire(
         }
         let probe_tail =
             (raw_commits.len() > max_commits).then(|| raw_commits[max_commits].clone());
-        let prior_rows = cached_session
+        let prior_rows: Vec<&SolvedCommitRow> = cached_session
             .as_deref()
-            .map_or(&[][..], |s| s.rows.as_slice());
+            .map(|s| s.iter_rows().collect())
+            .unwrap_or_default();
         let (mut payload, frontier, assembly_notices) =
             assemble_commit_graph_full_solved_with_row_hints(
                 raw_commits,
@@ -1489,7 +1404,7 @@ fn commit_graph_page_full_wire(
                 default_branch.as_deref(),
                 head_id,
                 notes,
-                prior_rows,
+                &prior_rows,
                 &coarsen_options,
                 &collapse_opts,
             );

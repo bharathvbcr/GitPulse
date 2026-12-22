@@ -9,6 +9,7 @@
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
   import { offerBranchUndo } from "../repos/branchUndo";
+  import { offerForceMoveUndo } from "../branches/commitActions";
   import { filterStore } from "../stores/filterStore";
   import { debounce } from "../async/debounce";
   import { describeError } from "../ui/copy/describeFailure";
@@ -195,6 +196,7 @@
   let pinnedNames = $state<Set<string>>(new Set());
   let creating = $state(false);
   let createName = $state("");
+  let createOrphan = $state(false);
   let suggesting = $state(false);
   let collapsed = $state<Record<string, boolean>>({});
   let selectedIndex = $state<number>(-1);
@@ -535,6 +537,22 @@
   async function submitCreate() {
     const name = createName.trim();
     if (!name) return;
+    if (createOrphan) {
+      const target = repoStore.captureTarget();
+      const confirmed = await askConfirm({
+        title: "Create orphan branch?",
+        message: `Create and switch to orphan branch "${name}"? Tracked files will be cleared from the working tree and index for a new root commit.`,
+        confirmLabel: "Create orphan",
+        destructive: true,
+      });
+      if (!confirmed) return;
+      const outcome = await repoStore.createOrphanBranch(name, target);
+      if (!reportFailure(outcome, "Couldn't create the orphan branch")) return;
+      createName = "";
+      createOrphan = false;
+      creating = false;
+      return;
+    }
     const outcome = await repoStore.createBranch(name);
     // F14: a failed create keeps the form open and the typed name intact.
     if (!outcome.ok) return;
@@ -627,6 +645,7 @@
   function chooseCreateBranch() {
     closeCreateMenu();
     creating = !creating;
+    if (!creating) createOrphan = false;
   }
 
   function chooseCreateTag() {
@@ -769,6 +788,30 @@
     if (!trimmed || trimmed === branch.name) return;
     const outcome = await repoStore.renameBranch(branch.name, trimmed, target);
     reportFailure(outcome, "Couldn't rename the branch");
+  }
+
+  async function runForceMove(branch: BranchInfo) {
+    closeMenu();
+    const target = repoStore.captureTarget();
+    const destination = await askText({
+      title: "Move branch to commit",
+      message: `Target commit or revision for "${branch.name}"`,
+      placeholder: "HEAD or commit SHA",
+      confirmLabel: "Next",
+      validate: (value) => (value.trim() ? null : "Enter a commit SHA or revision."),
+    });
+    const trimmed = destination?.trim();
+    if (!trimmed) return;
+    const confirmed = await askConfirm({
+      title: "Move branch pointer?",
+      message: `Force-move "${branch.name}" to ${trimmed}? Commits unique to "${branch.name}" may become unreachable until undone.`,
+      confirmLabel: "Move branch",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    const outcome = await repoStore.forceMoveBranch(branch.name, trimmed, target);
+    if (!reportFailure(outcome, "Couldn't move the branch")) return;
+    offerForceMoveUndo(branch.name, outcome.output, trimmed, target);
   }
 
   async function runDelete(branch: BranchInfo) {
@@ -1511,29 +1554,39 @@
   <!-- Create branch form -->
   {#if creating}
     <form
-      class="px-1 mb-2 flex items-center gap-1"
+      class="px-1 mb-2 flex flex-col gap-1.5"
       onsubmit={(e) => {
         e.preventDefault();
         void submitCreate();
       }}
     >
-      <input
-        bind:value={createName}
-        placeholder="feat/name"
-        aria-label="New branch name"
-        class="gp-field flex-1 min-w-0 text-meta! font-mono"
-      />
-      <button
-        type="button"
-        onclick={() => void suggestName()}
-        title="Suggest name"
-        aria-label="Suggest branch name"
-        class="p-1 rounded-full hover:bg-surfaceHover text-textMuted transition-colors"
-        disabled={suggesting}
-      >
-        <Sparkles size={12} class={suggesting ? "animate-pulse text-accent" : ""} />
-      </button>
-      <button type="submit" class="gp-btn" data-variant="primary" data-size="sm">Create</button>
+      <div class="flex items-center gap-1">
+        <input
+          bind:value={createName}
+          placeholder="feat/name"
+          aria-label="New branch name"
+          class="gp-field flex-1 min-w-0 text-meta! font-mono"
+        />
+        <button
+          type="button"
+          onclick={() => void suggestName()}
+          title="Suggest name"
+          aria-label="Suggest branch name"
+          class="p-1 rounded-full hover:bg-surfaceHover text-textMuted transition-colors"
+          disabled={suggesting}
+        >
+          <Sparkles size={12} class={suggesting ? "animate-pulse text-accent" : ""} />
+        </button>
+        <button type="submit" class="gp-btn" data-variant="primary" data-size="sm">Create</button>
+      </div>
+      <div class="flex items-center">
+        <Checkbox
+          label="Orphan"
+          ariaLabel="Create orphan branch"
+          checked={createOrphan}
+          onchange={(next) => (createOrphan = next)}
+        />
+      </div>
     </form>
   {/if}
 
@@ -1795,6 +1848,9 @@
           <Download size={12} /> Pull
         </button>
         {#if !b.is_current}
+          <button role="menuitem" class="gp-menu-item" onclick={() => void runForceMove(b)}>
+            <Crosshair size={12} /> Move branch to commit…
+          </button>
           <button role="menuitem" class="gp-menu-item text-danger" onclick={() => void runDelete(b)}>
             <Trash2 size={12} /> Delete…
           </button>

@@ -549,6 +549,295 @@ pub fn run(
     })
 }
 
+/// Runs a validated [`transport::via::TransportCommandSpec`] (such as
+/// `podman exec -i` or `docker exec -i`) through the gated process seam over
+/// clean non-TTY stdio pipes.
+pub fn run_transport_spec(
+    spec: &transport::via::TransportCommandSpec,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    stdout_cap: usize,
+) -> Result<Run, RunnerRefusal> {
+    let limit = crate::engine::process::MAX_OUTPUT_BYTES;
+    if stdin.is_some_and(|bytes| bytes.len() > limit) {
+        return Err(RunnerRefusal::new(
+            Code::SnapshotRefused,
+            format!(
+                "What would be sent is larger than {} MiB, the most Waylode sends to a runner \
+                 in one piece.",
+                limit / (1024 * 1024)
+            ),
+        ));
+    }
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME");
+    let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+    let mut cmd = crate::engine::process::build_capture_command(
+        &spec.program,
+        &arg_refs,
+        None,
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    if spec.windows_no_window {
+        transport::apply_no_window(&mut cmd);
+    }
+    for name in &spec.scrubbed_env {
+        cmd.env_remove(name);
+    }
+    for name in crate::runner::launch::STRIPPED_ENV {
+        cmd.env_remove(name);
+    }
+    let out =
+        run_bounded_capped(cmd, &spec.program, timeout, stdin, stdout_cap).map_err(|error| {
+            RunnerRefusal::new(
+                Code::RunnerUnreachable,
+                format!("{} did not finish: {}", spec.program, error.message()),
+            )
+        })?;
+    if let Some(reason) = out.incomplete {
+        return Err(RunnerRefusal::new(
+            Code::RemoteFailed,
+            format!(
+                "The runner's answer was refused: its output {}.",
+                reason.describe()
+            ),
+        ));
+    }
+    Ok(Run {
+        status: out.status_code,
+        stdout: out.stdout,
+        stderr: stderr_tail(&out.stderr),
+    })
+}
+
+/// Whether `text` is a full container ID as podman and docker print it from
+/// `run -d`: 64 lowercase hex digits. A runner is pinned to that ID, never to a
+/// name, so a container later started under the same name is never adopted.
+pub fn is_container_id(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The pinned SSH hop in front of a container on another host.
+#[derive(Debug, Clone)]
+struct SshHop {
+    env: SshEnv,
+    alias: String,
+}
+
+/// How a command reaches a container runner: `podman exec -i` / `docker exec
+/// -i` on this machine, or the same `exec` sent to another host over the
+/// runner's pinned ssh (its own `ssh_config` and `known_hosts`, the hard options
+/// and batch mode every SSH runner call carries). Every command for a container
+/// runner is built here, so none can run on that host outside the container.
+#[derive(Debug, Clone)]
+pub struct ExecRoute {
+    via: transport::via::ViaTransport,
+    hop: Option<SshHop>,
+}
+
+impl ExecRoute {
+    /// `via` run on this machine.
+    pub fn local(via: transport::via::ViaTransport) -> Self {
+        Self { via, hop: None }
+    }
+
+    /// `via` run on the host `alias` names, reached with `env`. `env` must name
+    /// the runner's own pinned `known_hosts`: a hop never falls back to the
+    /// person's own file.
+    pub fn over_ssh(
+        via: transport::via::ViaTransport,
+        env: SshEnv,
+        alias: &str,
+    ) -> Result<Self, RunnerRefusal> {
+        validate_alias(alias)?;
+        if env.known_hosts_file.is_none() {
+            return Err(RunnerRefusal::new(
+                Code::HostKeyUnknown,
+                "The container's host has no pinned known_hosts file, so Waylode will not \
+                 connect to it.",
+            ));
+        }
+        Ok(Self {
+            via,
+            hop: Some(SshHop {
+                env,
+                alias: alias.to_string(),
+            }),
+        })
+    }
+
+    /// Whether the `exec` is sent to another host over ssh.
+    pub fn is_remote(&self) -> bool {
+        self.hop.is_some()
+    }
+
+    /// The command that runs `argv` inside the container over clean pipes.
+    /// Over ssh, the container `exec` argv becomes one remote command of
+    /// single-quoted words (`exec 'podman' 'exec' '-i' … '<id>' 'argv'…`), so
+    /// the host's shell only ever runs the runtime, and any text in `argv`
+    /// (spaces, `;`, `$()`, quotes, newlines) arrives as the same bytes.
+    pub fn build_pipe_command(
+        &self,
+        argv: &[String],
+    ) -> Result<transport::via::TransportCommandSpec, RunnerRefusal> {
+        let inner = self.via.build_pipe_command(argv)?;
+        let Some(hop) = &self.hop else {
+            return Ok(inner);
+        };
+        if !hop.env.available() {
+            return Err(RunnerRefusal::new(
+                Code::SshUnavailable,
+                "/usr/bin/ssh is not available here, so remote runners cannot be used.",
+            ));
+        }
+        let mut words = Vec::with_capacity(inner.args.len() + 1);
+        words.push(inner.program);
+        words.extend(inner.args);
+        let remote = transport::via::posix_exec_string(&words);
+        Ok(transport::via::TransportCommandSpec {
+            program: hop.env.ssh.to_string_lossy().into_owned(),
+            args: batch_argv(&hop.env, &hop.alias, &remote)?,
+            stdio_clean: true,
+            scrubbed_env: inner.scrubbed_env,
+            windows_no_window: true,
+        })
+    }
+
+    /// Git's `core.sshCommand` and `ssh.variant` for this route.
+    ///
+    /// Local: a wrapper that drops the options and dummy host git passes and
+    /// runs git's last argument (the pack program and the quoted path) with
+    /// `/bin/sh -c` inside the container. Remote: the runner's own pinned
+    /// [`git_ssh_command`]; the container `exec` is then carried by
+    /// [`Self::git_program`], which git puts verbatim at the front of the
+    /// command the host's shell runs.
+    pub fn git_transport(&self) -> Result<(String, &'static str), RunnerRefusal> {
+        if let Some(hop) = &self.hop {
+            return Ok((git_ssh_command(&hop.env)?, "ssh.variant=ssh"));
+        }
+        let spec = self
+            .via
+            .build_pipe_command(&["/bin/sh".into(), "-c".into()])?;
+        let mut inner = String::from("while [ $# -gt 1 ]; do shift; done; exec ");
+        inner.push_str(&sh_quote(&spec.program)?);
+        for arg in &spec.args {
+            inner.push(' ');
+            inner.push_str(&sh_quote(arg)?);
+        }
+        inner.push_str(" \"$1\"");
+        Ok((
+            format!("sh -c {} _", sh_quote(&inner)?),
+            "ssh.variant=simple",
+        ))
+    }
+
+    /// The `--upload-pack` / `--receive-pack` program for `tool` (a path inside
+    /// the container). Git places this text unquoted before the quoted
+    /// repository path, so it is single-quoted words: just `tool` locally, and
+    /// over ssh the container `exec` followed by `tool`, so the host's shell
+    /// runs the runtime and the pack program runs in the container.
+    pub fn git_program(&self, tool: &str) -> Result<String, RunnerRefusal> {
+        if self.hop.is_none() {
+            return sh_quote(tool);
+        }
+        let spec = self.via.build_pipe_command(&[tool.to_string()])?;
+        let mut words = vec![sh_quote(&spec.program)?];
+        for arg in &spec.args {
+            words.push(sh_quote(arg)?);
+        }
+        Ok(words.join(" "))
+    }
+}
+
+/// Writes `body` to `<dir>/<stem><suffix>`, mode 0600, creating `dir`. The path
+/// must be one GitPulse will put on an ssh command line.
+fn write_owned_ssh_file(
+    dir: &Path,
+    stem: &str,
+    suffix: &str,
+    what: &str,
+    body: &[u8],
+) -> Result<PathBuf, RunnerRefusal> {
+    use std::io::Write as _;
+    let refusal = |message: String| RunnerRefusal::new(Code::InvalidConfig, message);
+    std::fs::create_dir_all(dir)
+        .map_err(|_| refusal(format!("Could not create the folder for the {what} file.")))?;
+    let path = dir.join(format!("{stem}{suffix}"));
+    if !path.to_str().is_some_and(is_recorded_path) {
+        return Err(refusal(format!(
+            "The {what} path contains characters Waylode will not pass to ssh."
+        )));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut handle = options
+        .open(&path)
+        .map_err(|_| refusal(format!("Could not write the {what} file.")))?;
+    handle
+        .write_all(body)
+        .and_then(|()| handle.sync_all())
+        .map_err(|_| {
+            let _ = std::fs::remove_file(&path);
+            refusal(format!("Could not write the {what} file."))
+        })?;
+    Ok(path)
+}
+
+/// The folder, beside `runners.json`, that holds GitPulse-owned pinned
+/// `known_hosts` files.
+pub const KNOWN_HOSTS_DIR: &str = "runner-known-hosts";
+/// The folder, beside `runners.json`, that holds GitPulse-owned `ssh_config`
+/// files for provisioned hosts.
+pub const SSH_CONFIGS_DIR: &str = "runner-ssh-configs";
+
+/// Writes `line` (one `known_hosts` line from [`super::hostkey`]) to
+/// `<base>/runner-known-hosts/<stem>.known_hosts`, mode 0600.
+pub fn write_pinned_known_hosts(
+    base: &Path,
+    stem: &str,
+    line: &str,
+) -> Result<PathBuf, RunnerRefusal> {
+    write_owned_ssh_file(
+        &base.join(KNOWN_HOSTS_DIR),
+        stem,
+        ".known_hosts",
+        "pinned known_hosts",
+        line.as_bytes(),
+    )
+}
+
+/// Writes the `ssh_config` that maps `reg.alias` to its host, port, user and
+/// identity to `<base>/runner-ssh-configs/<stem>.ssh_config`, mode 0600.
+/// `reg` must have passed [`super::provision::Registration::validate`].
+pub fn write_provisioned_ssh_config(
+    base: &Path,
+    stem: &str,
+    reg: &super::provision::Registration,
+) -> Result<PathBuf, RunnerRefusal> {
+    let body = format!(
+        "Host {alias}\n  HostName {host}\n  Port {port}\n  User {user}\n  IdentityFile {identity}\n  IdentitiesOnly yes\n",
+        alias = reg.alias,
+        host = reg.host,
+        port = reg.effective_port(),
+        user = reg.user,
+        identity = reg.identity_file,
+    );
+    write_owned_ssh_file(
+        &base.join(SSH_CONFIGS_DIR),
+        stem,
+        ".ssh_config",
+        "provisioned ssh_config",
+        body.as_bytes(),
+    )
+}
+
 /// Spawns a long-lived clean-pipe `ssh` child (stdin/stdout/stderr piped) with
 /// all `GITPULSE_*`, `WAYLODE_*`, and [`crate::runner::launch::STRIPPED_ENV`]
 /// variables scrubbed and spawned under `procguard::LockedSpawn`.
@@ -574,6 +863,46 @@ pub fn spawn_stream(env: &SshEnv, argv: &[String]) -> Result<std::process::Child
     })
 }
 
+/// Spawns a long-lived clean-pipe child for a validated
+/// [`transport::via::TransportCommandSpec`] (such as `podman exec -i` or
+/// `docker exec -i`) with stdin/stdout/stderr piped and scrubbed environment,
+/// spawned under `procguard::LockedSpawn`.
+pub fn spawn_transport_stream(
+    spec: &transport::via::TransportCommandSpec,
+) -> Result<std::process::Child, RunnerRefusal> {
+    use crate::procguard::LockedSpawn as _;
+    use std::process::Stdio;
+
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME");
+    let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+    let mut cmd = crate::engine::process::build_capture_command(
+        &spec.program,
+        &arg_refs,
+        None,
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    if spec.windows_no_window {
+        transport::apply_no_window(&mut cmd);
+    }
+    for name in &spec.scrubbed_env {
+        cmd.env_remove(name);
+    }
+    for name in crate::runner::launch::STRIPPED_ENV {
+        cmd.env_remove(name);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.spawn_locked().map_err(|error| {
+        RunnerRefusal::new(
+            Code::RunnerUnreachable,
+            format!("{} stream could not start: {error}", spec.program),
+        )
+    })
+}
 /// The last [`MAX_STDERR_TAIL`] bytes of `stderr`, as printable text with
 /// credentials masked.
 pub fn stderr_tail(stderr: &[u8]) -> String {

@@ -12,7 +12,7 @@ pub async fn cmd_stage_file(repo_path: String, file_path: String) -> Result<Guar
     off_thread(move || {
         let (verdicts, _) =
             GitWriter::change_index_with(&repo_path, &[file_path], IndexAction::Stage, |argv| {
-                guard(&repo_path, argv).map_err(CommandError::from)
+                guard_argv(&repo_path, argv).map_err(CommandError::from)
             })?;
         let policy = verdicts
             .into_iter()
@@ -31,7 +31,7 @@ pub async fn cmd_unstage_file(
     off_thread(move || {
         let (verdicts, _) =
             GitWriter::change_index_with(&repo_path, &[file_path], IndexAction::Unstage, |argv| {
-                guard(&repo_path, argv).map_err(CommandError::from)
+                guard_argv(&repo_path, argv).map_err(CommandError::from)
             })?;
         let policy = verdicts
             .into_iter()
@@ -52,7 +52,7 @@ pub async fn cmd_change_index(
     off_thread(move || {
         let (verdicts, output) =
             GitWriter::change_index_with(&repo_path, &file_paths, action, |argv| {
-                guard(&repo_path, argv).map_err(CommandError::from)
+                guard_argv(&repo_path, argv).map_err(CommandError::from)
             })?;
         let policy = verdicts
             .into_iter()

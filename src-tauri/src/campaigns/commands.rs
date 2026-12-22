@@ -184,8 +184,12 @@ fn slug_campaign_id(title: &str, ms: u64) -> String {
 #[tauri::command(async)]
 pub async fn cmd_campaign_list(repo_path: String) -> Result<Vec<CampaignDagView>, IpcError> {
     off_thread(move || {
-        let sups =
+        let mut sups =
             list_supervisor_records(&repo_path).map_err(|e| CommandError::plain(e.to_string()))?;
+        let now_ms = ids::now_millis();
+        for sup in &mut sups {
+            crate::engine::research_runtime::on_campaign_supervisor_tick(sup, now_ms);
+        }
         Ok(sups.iter().map(to_dag_view).collect())
     })
     .await
@@ -238,8 +242,9 @@ pub async fn cmd_campaign_create(
             created_at_ms: ms,
             updated_at_ms: ms,
         };
-        let sup =
+        let mut sup =
             CampaignDagSupervisor::new(dag).map_err(|e| CommandError::plain(e.to_string()))?;
+        crate::engine::research_runtime::on_campaign_supervisor_tick(&mut sup, ms);
         save_supervisor(&sup).map_err(|e| CommandError::plain(e.to_string()))?;
         Ok(to_dag_view(&sup))
     })

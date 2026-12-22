@@ -2373,7 +2373,9 @@ pub struct LandQueueSettings {
     pub speculative_train_depth: usize,
     /// Whether LandQueue pre-merges and pre-verifies the next queued prefix behind
     /// the active batch when host load and disk headroom allow.
-    #[serde(default = "bool_true")]
+    /// Defaults to `false` and is only honored when built with
+    /// `--features research-speculative-train` and `WAYLODE_RESEARCH_SPECULATIVE_TRAIN=1`.
+    #[serde(default)]
     pub speculative_lookahead: bool,
     /// Post-land stack restack policy (`off`, `suggest`, `auto`). Defaults to `suggest`
     /// so existing repositories never undergo unexpected automatic history rewrites.
@@ -2393,7 +2395,7 @@ impl Default for LandQueueSettings {
         Self {
             speculative_train_enabled: false,
             speculative_train_depth: crate::engine::land_queue::DEFAULT_SPECULATIVE_TRAIN_DEPTH,
-            speculative_lookahead: true,
+            speculative_lookahead: false,
             post_land_restack: crate::engine::land_queue::PostLandRestackMode::Suggest,
             extra: serde_json::Map::new(),
         }
@@ -3879,6 +3881,7 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_import_tasks", &[Tasks]),
     ("waylode_list_tasks", &[Tasks]),
     ("waylode_get_task", &[Tasks]),
+    ("waylode_set_task_symbols", &[Tasks]),
     ("waylode_complete_task", &[Tasks]),
     ("waylode_delete_task", &[Tasks]),
     ("waylode_merge_tasks", &[Tasks]),
@@ -8978,15 +8981,15 @@ mod model_setting_tests {
 
     #[test]
     fn land_queue_settings_default_lenient_clamped_and_round_trip() {
-        // Default posture keeps speculative_train_enabled = false and omits the
-        // default block when serializing tools.json.
+        // Default posture keeps speculative_train_enabled = false and
+        // speculative_lookahead = false, omitting the default block when serializing tools.json.
         let def = ToolConfig::default();
         assert!(!def.land_queue.speculative_train_enabled);
         assert_eq!(
             def.land_queue.speculative_train_depth,
             crate::engine::land_queue::DEFAULT_SPECULATIVE_TRAIN_DEPTH
         );
-        assert!(def.land_queue.speculative_lookahead);
+        assert!(!def.land_queue.speculative_lookahead);
         assert!(def.land_queue.is_default());
         let serialized_def = serde_json::to_value(&def).unwrap();
         assert!(serialized_def.get("land_queue").is_none());
@@ -9009,7 +9012,7 @@ mod model_setting_tests {
             parsed.land_queue.speculative_train_depth,
             crate::engine::land_queue::DEFAULT_SPECULATIVE_TRAIN_DEPTH
         );
-        assert!(parsed.land_queue.speculative_lookahead);
+        assert!(!parsed.land_queue.speculative_lookahead);
 
         // Individual invalid fields degrade to safe defaults and out-of-range
         // depths clamp into 1..=MAX_SPECULATIVE_TRAIN_DEPTH while preserving unknown keys.
@@ -9018,7 +9021,7 @@ mod model_setting_tests {
             "land_queue": {
                 "speculative_train_enabled": "yes",
                 "speculative_train_depth": 99,
-                "speculative_lookahead": false,
+                "speculative_lookahead": true,
                 "future_knob": "keep-me"
             }
         }"#;
@@ -9028,7 +9031,7 @@ mod model_setting_tests {
             parsed_mixed.land_queue.speculative_train_depth,
             crate::engine::land_queue::MAX_SPECULATIVE_TRAIN_DEPTH
         );
-        assert!(!parsed_mixed.land_queue.speculative_lookahead);
+        assert!(parsed_mixed.land_queue.speculative_lookahead);
         assert_eq!(
             parsed_mixed.land_queue.extra.get("future_knob"),
             Some(&serde_json::json!("keep-me"))
@@ -9050,7 +9053,7 @@ mod model_setting_tests {
             let mut next = ToolConfig::default();
             next.land_queue.speculative_train_enabled = true;
             next.land_queue.speculative_train_depth = 42;
-            next.land_queue.speculative_lookahead = false;
+            next.land_queue.speculative_lookahead = true;
             save_confirmed(&next, &|_, _| true).expect("save_confirmed");
             let loaded_view = view().expect("view");
             assert!(loaded_view.config.land_queue.speculative_train_enabled);
@@ -9058,14 +9061,14 @@ mod model_setting_tests {
                 loaded_view.config.land_queue.speculative_train_depth,
                 crate::engine::land_queue::MAX_SPECULATIVE_TRAIN_DEPTH
             );
-            assert!(!loaded_view.config.land_queue.speculative_lookahead);
+            assert!(loaded_view.config.land_queue.speculative_lookahead);
             let live = land_queue();
             assert!(live.speculative_train_enabled);
             assert_eq!(
                 live.speculative_train_depth,
                 crate::engine::land_queue::MAX_SPECULATIVE_TRAIN_DEPTH
             );
-            assert!(!live.speculative_lookahead);
+            assert!(live.speculative_lookahead);
         });
     }
 }
