@@ -27,13 +27,10 @@ use waylode_lib::sysload::{
 const HOOK: &str = env!("CARGO_BIN_EXE_waylode-hook");
 const SESSION: &str = "7b1f5c2e-1111-4222-8333-944455556666";
 
-/// Where `tool_config::default_config_dir` puts the snapshot for this `HOME`.
-fn config_dir(home: &Path) -> PathBuf {
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/Waylode")
-    } else {
-        home.join(".config").join("waylode")
-    }
+/// Where the app, the hook and a build lease of this `HOME` meet: the snapshot,
+/// the slots and the links.
+fn state_dir(home: &Path) -> PathBuf {
+    hermetic_env::in_profile(home, waylode_lib::path_layout::state_dir).expect("a state folder")
 }
 
 struct World {
@@ -55,7 +52,7 @@ impl World {
         for dir in [&home, &tmp, &logs] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::create_dir_all(config_dir(&home)).unwrap();
+        std::fs::create_dir_all(state_dir(&home)).unwrap();
         let config = base.join("tools.json");
         Self {
             _root: root,
@@ -71,11 +68,11 @@ impl World {
     fn publish(&self, verdict: Reading<PublishedVerdict>) {
         let mut snapshot = Snapshot::empty(Clock::now(), WriterIdentity::default(), true);
         snapshot.verdict = verdict;
-        let mut writer = SnapshotWriter::elect(&config_dir(&self.home))
+        let mut writer = SnapshotWriter::elect(&state_dir(&self.home))
             .unwrap()
             .expect("the election is free in a fresh home");
         writer.publish(&snapshot).unwrap();
-        assert!(config_dir(&self.home).join(SNAPSHOT_FILE_NAME).exists());
+        assert!(state_dir(&self.home).join(SNAPSHOT_FILE_NAME).exists());
     }
 
     fn ask(&self, command: &str, mode: &str, tool_use_id: &str) -> (Option<i32>, String) {
@@ -115,9 +112,8 @@ impl World {
         let mut child = Command::new(HOOK)
             .arg("command-gate")
             .env(waylode_lib::logging::LOG_DIR_ENV, &self.logs)
-            .env("HOME", &self.home)
+            .envs(hermetic_env::profile_vars(&self.home))
             .env("TMPDIR", &self.tmp)
-            .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("GITPULSE_TOOL_CONFIG", &self.config)
             .env("WAYLODE_MANVI_BIN", self.home.join("no-such-manvi"))
             .env_remove("MAC_HEAVY_LABEL")
@@ -319,9 +315,8 @@ fn the_session_brief_carries_one_load_line_read_from_the_snapshot() {
     let mut child = Command::new(HOOK)
         .arg("session-brief")
         .env(waylode_lib::logging::LOG_DIR_ENV, &world.logs)
-        .env("HOME", &world.home)
+        .envs(hermetic_env::profile_vars(&world.home))
         .env("TMPDIR", &world.tmp)
-        .env("XDG_CONFIG_HOME", world.home.join(".config"))
         .env("GITPULSE_TOOL_CONFIG", &world.config)
         .env("WAYLODE_MANVI_BIN", world.home.join("no-such-manvi"))
         .stdin(Stdio::piped())
@@ -389,9 +384,8 @@ fn a_heavy_command_with_all_slots_held_is_told_it_will_queue() {
     let mut holder = Command::new(HOOK)
         .args(["lease", "--", "cargo", "build"])
         .env_clear()
-        .env("HOME", &world.home)
+        .envs(hermetic_env::profile_vars(&world.home))
         .env("TMPDIR", &world.tmp)
-        .env("XDG_CONFIG_HOME", world.home.join(".config"))
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("GITPULSE_TOOL_CONFIG", &world.config)
         .env("GITPULSE_TERMINAL_SESSION", "term-other")
@@ -401,7 +395,7 @@ fn a_heavy_command_with_all_slots_held_is_told_it_will_queue() {
         .stderr(Stdio::null())
         .spawn_locked()
         .expect("spawn the holder");
-    let record = config_dir(&world.home).join("leases/slot-1.json");
+    let record = state_dir(&world.home).join("leases/slot-1.json");
     wait_until("the holder's slot record", || record.exists());
     let (code, out) = world.ask("cargo build", "default", "toolu_1");
     assert_eq!(code, Some(0));
@@ -431,7 +425,7 @@ fn a_heavy_command_with_all_slots_held_is_told_it_will_queue() {
 #[test]
 fn session_brief_writes_lease_path_to_claude_env_file() {
     let world = World::new();
-    let config = config_dir(&world.home);
+    let config = state_dir(&world.home);
     waylode_lib::sysload::lease::ensure_links(&config, Path::new(HOOK)).unwrap();
     let repo = world.home.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -452,9 +446,8 @@ fn session_brief_writes_lease_path_to_claude_env_file() {
     let mut child = Command::new(HOOK)
         .arg("session-brief")
         .env(waylode_lib::logging::LOG_DIR_ENV, &world.logs)
-        .env("HOME", &world.home)
+        .envs(hermetic_env::profile_vars(&world.home))
         .env("TMPDIR", &world.tmp)
-        .env("XDG_CONFIG_HOME", world.home.join(".config"))
         .env("GITPULSE_TOOL_CONFIG", &world.config)
         .env("WAYLODE_MANVI_BIN", world.home.join("no-such-manvi"))
         .env("CLAUDE_ENV_FILE", &env_file)
@@ -506,7 +499,7 @@ fn a_session_with_only_the_launch_variable_is_not_called_lease_gated() {
     // Only the session-start hook's record of the PATH line makes a session
     // gated.
     let world = World::new();
-    let bin = config_dir(&world.home).join("lease-bin");
+    let bin = state_dir(&world.home).join("lease-bin");
     let (_, out) = world.ask_env(SESSION, "cargo build", "default", "toolu_1", Some(&bin));
     assert!(
         out.contains("did NOT lease-gate this build"),

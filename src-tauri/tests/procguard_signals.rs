@@ -107,8 +107,7 @@ impl Fixture {
         command
             .env("PATH", path)
             .env("PIDDIR", self.dir.path())
-            .env("HOME", self.dir.path().join("home"))
-            .env("XDG_CONFIG_HOME", self.dir.path().join("home/.config"));
+            .envs(process_trust::profile_env(&self.dir.path().join("home")));
     }
 
     fn create(&self, name: &str) -> std::fs::File {
@@ -244,9 +243,7 @@ fn sigterm_reaps_the_git_child_and_its_grandchild() {
         .arg("--once")
         .arg(fixture.repo())
         .env("WAYLODE_LOG_DIR", log_dir.path())
-        .env("HOME", profile.path())
-        .env("XDG_CONFIG_HOME", profile.path())
-        .env("APPDATA", profile.path())
+        .envs(process_trust::profile_env(profile.path()))
         .stdin(Stdio::null())
         // To files rather than to `null`: a failure here has to be able to say
         // what the daemon thought it was doing, and pipes would need a drain
