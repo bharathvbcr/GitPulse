@@ -12,6 +12,7 @@
 //! Everything here degrades: with no harness installed Waylode still commits,
 //! pushes and rebases, and every unguarded action is reported as unguarded.
 
+pub(crate) mod absence_memo;
 pub(crate) mod anthropic_account;
 pub(crate) mod claude_key;
 pub use claude_key::declare_headless_key_owner;

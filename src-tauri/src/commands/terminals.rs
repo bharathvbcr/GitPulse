@@ -351,7 +351,13 @@ pub async fn cmd_peer_set_auto_wake(
 }
 
 /// One split group as the terminal panel sends it: backend session ids in pane order.
+///
+/// Tauri renames a command's top-level arguments from camelCase but never the
+/// fields of a struct inside one, so this struct names the page's own spelling
+/// (`SplitPublishGroup` in `src/lib/terminal/splitPeers.ts`: `{ groupId, members }`).
+/// Without it every publish failed with "missing field `group_id`".
 #[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SplitGroupInput {
     pub group_id: String,
     pub members: Vec<String>,
@@ -1099,5 +1105,40 @@ mod preflight_tests {
             true,
         )
         .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SplitGroupInput;
+
+    /// What `splitPublishPayload` in `src/lib/terminal/splitPeers.ts` builds; its test asserts it
+    /// produces this same file. Tauri hands nested structs to serde untouched, so this is what
+    /// `groups` deserializes from.
+    const PANEL_PAYLOAD: &str = include_str!("../../../src/lib/terminal/splitPublish.fixture.json");
+
+    #[test]
+    fn split_group_input_reads_the_panels_camel_case_payload() {
+        let payload: serde_json::Value =
+            serde_json::from_str(PANEL_PAYLOAD).expect("the shared fixture is JSON");
+        let groups: Vec<SplitGroupInput> = serde_json::from_value(payload["groups"].clone())
+            .expect("the panel's payload must deserialize");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].group_id, "g-1");
+        assert_eq!(groups[0].members, vec!["s-a".to_owned(), "s-b".to_owned()]);
+    }
+
+    #[test]
+    fn split_group_input_refuses_a_misspelled_payload_loudly() {
+        for wrong in [
+            serde_json::json!({ "group_id": "g-1", "members": [] }),
+            serde_json::json!({ "groupId": "g-1", "members": [], "extra": true }),
+            serde_json::json!({ "members": ["s-a"] }),
+        ] {
+            assert!(
+                serde_json::from_value::<SplitGroupInput>(wrong.clone()).is_err(),
+                "{wrong} must not deserialize"
+            );
+        }
     }
 }
