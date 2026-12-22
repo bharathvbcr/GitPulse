@@ -191,7 +191,7 @@ fn an_idle_host_that_does_not_say_it_encrypts_is_replaced_whatever_its_version()
     host.join().unwrap();
 }
 
-fn client_for(dir: &std::path::Path) -> Arc<HostClient> {
+fn client_for(dir: &std::path::Path) -> HostClient {
     HostClient::new(HostConfig {
         dir: dir.to_path_buf(),
         binary: Some("/nonexistent/waylode-ptyd".into()),
