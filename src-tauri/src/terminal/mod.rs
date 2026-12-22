@@ -1424,7 +1424,10 @@ pub(crate) fn foreign_holds(reports: &[LegacyHostReport]) -> session_ledger::For
             LegacyStatus::NoCompat => {
                 let lock_free = report.socket.parent().is_some_and(|dir| {
                     matches!(
-                        crate::daemon_lock::running_named(dir, &host::lock_name(report.protocol)),
+                        crate::daemon_lock::running_in(
+                            &host::lock_dirs(dir),
+                            &host::lock_name(report.protocol)
+                        ),
                         Ok(None)
                     )
                 });

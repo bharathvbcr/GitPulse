@@ -11,7 +11,9 @@
 //!   `terminal-sessions.v1.jsonl`, `agy-workspaces/`, `spend-snapshot.json`,
 //!   `spend-live.jsonl`, and other durable per-user state.
 //! - [`PathLayout::runtime_dir`]: `wayloded/`, `pty-host/`, `manvi-host/serve.sock`,
-//!   `agent-notify.sock`, `approval-broker.sock`, and process locks.
+//!   `agent-notify.sock`, `approval-broker.sock`.
+//! - [`lock_dir`]: the locks of the one app, daemon and terminal host of a
+//!   profile, in one place whatever the environment of the process.
 //!
 //! Precedence (deterministic, rejecting relative paths):
 //! 1. Explicit category override (`WAYLODE_CONFIG_DIR`, `WAYLODE_STATE_DIR`, `WAYLODE_RUNTIME_DIR`).
@@ -214,6 +216,65 @@ pub fn runtime_dir() -> Option<PathBuf> {
         EnvOverride::Invalid => None,
         EnvOverride::Unset => platform_runtime_dir("Waylode", "waylode"),
     }
+}
+
+/// Where the locks live that let one process at a time own a profile: the
+/// app's, the daemon's and the terminal host's.
+///
+/// On Linux `<state_dir>/run`, never [`runtime_dir`]: that follows
+/// `XDG_RUNTIME_DIR`, which a desktop session sets and a cron job or `su` does
+/// not, so one person's two starts would each lock a file of their own and both
+/// own the profile. Elsewhere it is [`runtime_dir`], which is one folder there.
+pub fn lock_dir() -> Option<PathBuf> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        runtime_dir()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        state_dir().map(|state| state.join(LOCKS))
+    }
+}
+
+/// The folder under [`state_dir`] that [`lock_dir`] names on Linux.
+pub(crate) const LOCKS: &str = "run";
+
+/// The folders to look in for the lock of whoever owns `dir`: first the one the
+/// lock is taken in, then `dir` itself, where a build from before [`lock_dir`]
+/// may still hold it. `own` is what `dir` is in the person's own profile and
+/// `name` its folder there; any other `dir` (a test's, one named on a command
+/// line) keeps its lock inside, and so does every `dir` on macOS and Windows.
+pub(crate) fn owner_lock_dirs(dir: &Path, own: Option<PathBuf>, name: &str) -> Vec<PathBuf> {
+    let one_folder = cfg!(any(target_os = "macos", target_os = "windows"));
+    let locks = (!one_folder).then(lock_dir).flatten();
+    owner_lock_dirs_in(dir, own, locks, name)
+}
+
+fn owner_lock_dirs_in(
+    dir: &Path,
+    own: Option<PathBuf>,
+    locks: Option<PathBuf>,
+    name: &str,
+) -> Vec<PathBuf> {
+    let same = |own: &PathBuf| {
+        own == dir
+            || match (own.canonicalize(), dir.canonicalize()) {
+                (Ok(own), Ok(dir)) => own == dir,
+                _ => false,
+            }
+    };
+    let mut dirs = Vec::with_capacity(2);
+    if let (Some(_), Some(locks)) = (own.filter(same), locks) {
+        dirs.push(if name.is_empty() {
+            locks
+        } else {
+            locks.join(name)
+        });
+    }
+    if !dirs.iter().any(|locks| same(locks)) {
+        dirs.push(dir.to_path_buf());
+    }
+    dirs
 }
 
 impl PathLayout {
@@ -579,6 +640,129 @@ mod tests {
                 .remove("XDG_RUNTIME_DIR");
             let layout = PathLayout::resolve().expect("linux xdg fallback layout");
             assert_eq!(layout.runtime_dir, xdg_state.join("waylode").join("run"));
+        }
+    }
+
+    /// The folders on macOS and Windows, spelled out: what an installed app
+    /// finds there must not move.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn the_macos_and_windows_folders_are_the_ones_they_always_were() {
+        let serial = env_serial();
+        let root = tempfile::tempdir().expect("tempdir");
+        let _env = bind_env(&serial)
+            .remove(WAYLODE_HOME_ENV)
+            .remove(WAYLODE_CONFIG_DIR_ENV)
+            .remove(WAYLODE_STATE_DIR_ENV)
+            .remove(WAYLODE_RUNTIME_DIR_ENV)
+            .set("HOME", root.path())
+            .set("APPDATA", root.path())
+            .set("XDG_CONFIG_HOME", root.path().join("ignored"))
+            .set("XDG_STATE_HOME", root.path().join("ignored"))
+            .set("XDG_RUNTIME_DIR", root.path().join("ignored"));
+        let base = if cfg!(target_os = "macos") {
+            root.path().join("Library").join("Application Support")
+        } else {
+            root.path().to_path_buf()
+        };
+        let profile = base.join("Waylode");
+        for dir in [config_dir(), state_dir(), runtime_dir(), lock_dir()] {
+            assert_eq!(dir.as_deref(), Some(profile.as_path()));
+        }
+        assert_eq!(
+            crate::tool_config::legacy_config_dir(),
+            Some(base.join("GitPulse"))
+        );
+        assert_eq!(
+            crate::daemon_lock::default_dirs(),
+            [profile.join("wayloded")]
+        );
+        assert_eq!(owner_lock_dirs(&profile, runtime_dir(), ""), [profile]);
+    }
+
+    /// The lock of the person's own profile has one place, however `dir` is
+    /// spelled and wherever the sockets go; a folder of someone's own keeps it.
+    #[test]
+    fn an_owner_lock_has_one_place_and_the_earlier_one_is_still_looked_in() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (run, state) = (root.path().join("run"), root.path().join("state/run"));
+        let dirs = |dir: &Path, own: &Path, name: &str| {
+            owner_lock_dirs_in(dir, Some(own.to_path_buf()), Some(state.clone()), name)
+        };
+        assert_eq!(dirs(&run, &run, ""), [state.clone(), run.clone()]);
+        let hosts = run.join("pty-host");
+        assert_eq!(
+            dirs(&hosts, &hosts, "pty-host"),
+            [state.join("pty-host"), hosts.clone()]
+        );
+        // Sockets and locks in one folder, as without XDG_RUNTIME_DIR.
+        assert_eq!(dirs(&state, &state, ""), [state.clone()]);
+        // Not the person's own profile.
+        let other = root.path().join("other");
+        assert_eq!(dirs(&other, &run, ""), [other.clone()]);
+        assert_eq!(
+            owner_lock_dirs_in(&other, None, Some(state.clone()), ""),
+            [other]
+        );
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(&run).unwrap();
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink(&run, &link).unwrap();
+            assert_eq!(dirs(&link, &run, "")[0], state);
+        }
+    }
+
+    /// Two starts of one person, from the desktop and from a cron job: the
+    /// sockets are in different folders, the locks are not.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn a_second_start_without_the_runtime_variable_is_refused() {
+        use crate::daemon_lock::{acquire_in, Acquire};
+        let serial = env_serial();
+        let root = tempfile::tempdir().expect("tempdir");
+        let desktop_run = root.path().join("run-user");
+        let bind = || {
+            bind_env(&serial)
+                .remove(WAYLODE_HOME_ENV)
+                .remove(WAYLODE_CONFIG_DIR_ENV)
+                .remove(WAYLODE_STATE_DIR_ENV)
+                .remove(WAYLODE_RUNTIME_DIR_ENV)
+                .set("HOME", root.path())
+                .set("XDG_CONFIG_HOME", root.path().join(".config"))
+                .set("XDG_STATE_HOME", root.path().join(".local/state"))
+        };
+        let places = || {
+            [
+                (crate::daemon_lock::default_dirs(), "wayloded.lock"),
+                (
+                    owner_lock_dirs(&runtime_dir().unwrap(), runtime_dir(), ""),
+                    "instance.lock",
+                ),
+                (
+                    crate::terminal::host::lock_dirs(
+                        &crate::terminal::host::default_dir().unwrap(),
+                    ),
+                    "ptyd.lock",
+                ),
+            ]
+        };
+        let (desktop, sockets) = {
+            let _env = bind().set("XDG_RUNTIME_DIR", &desktop_run);
+            (places(), runtime_dir())
+        };
+        let _env = bind().remove("XDG_RUNTIME_DIR");
+        assert_ne!(sockets, runtime_dir(), "the sockets do move");
+        for ((first, file), (second, _)) in desktop.into_iter().zip(places()) {
+            let held = acquire_in(&first, file, "1");
+            assert!(matches!(held, Acquire::Held(_)), "{file}: {held:?}");
+            let refused = acquire_in(&second, file, "1");
+            assert!(
+                matches!(refused, Acquire::Occupied(_)),
+                "{file}: {refused:?}"
+            );
+            drop(held);
+            assert!(matches!(acquire_in(&second, file, "1"), Acquire::Held(_)));
         }
     }
 

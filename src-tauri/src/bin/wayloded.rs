@@ -535,28 +535,24 @@ fn main() {
             // writers on one ledger duplicate transcript rows, and an old
             // daemon left over from before an upgrade writes with the old
             // build's cursors.
-            let _daemon = match waylode_lib::daemon_lock::default_dir() {
-                None => {
-                    log::error!(target: "wayloded", "application config directory unavailable; cannot take the daemon lock");
-                    waylode_lib::procguard::exit(1);
+            let _daemon = match waylode_lib::daemon_lock::acquire_in(
+                &waylode_lib::daemon_lock::default_dirs(),
+                waylode_lib::daemon_lock::LOCK_FILE,
+                env!("CARGO_PKG_VERSION"),
+            ) {
+                waylode_lib::daemon_lock::Acquire::Held(lock) => lock,
+                waylode_lib::daemon_lock::Acquire::Occupied(owner) => {
+                    log::error!(
+                        target: "wayloded",
+                        "another wayloded already runs for this profile (pid {}, version {}); not starting a second",
+                        owner.pid.map_or("unknown".into(), |pid| pid.to_string()),
+                        owner.version.as_deref().unwrap_or("unknown"),
+                    );
+                    waylode_lib::procguard::exit(3);
                 }
-                Some(dir) => {
-                    match waylode_lib::daemon_lock::acquire(&dir, env!("CARGO_PKG_VERSION")) {
-                        waylode_lib::daemon_lock::Acquire::Held(lock) => lock,
-                        waylode_lib::daemon_lock::Acquire::Occupied(owner) => {
-                            log::error!(
-                                target: "wayloded",
-                                "another wayloded already runs for this profile (pid {}, version {}); not starting a second",
-                                owner.pid.map_or("unknown".into(), |pid| pid.to_string()),
-                                owner.version.as_deref().unwrap_or("unknown"),
-                            );
-                            waylode_lib::procguard::exit(3);
-                        }
-                        waylode_lib::daemon_lock::Acquire::Unavailable(reason) => {
-                            log::error!(target: "wayloded", "the daemon lock could not be taken, so nothing runs: {reason}");
-                            waylode_lib::procguard::exit(1);
-                        }
-                    }
+                waylode_lib::daemon_lock::Acquire::Unavailable(reason) => {
+                    log::error!(target: "wayloded", "the daemon lock could not be taken, so nothing runs: {reason}");
+                    waylode_lib::procguard::exit(1);
                 }
             };
             waylode_lib::ledger::enable_write_batching();

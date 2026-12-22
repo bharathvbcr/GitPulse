@@ -2634,7 +2634,7 @@ impl HelloFailure {
 }
 
 /// Waits, at most two seconds, until nothing accepts on `socket` and nobody
-/// holds this protocol's host lock beside it. A retiring host closes its socket
+/// holds this protocol's host lock. A retiring host closes its socket
 /// first, then writes out its transcripts, and gives up the lock last; a host
 /// started before that finds the lock taken and exits.
 fn wait_for_socket_gone(socket: &std::path::Path) {
@@ -2642,7 +2642,10 @@ fn wait_for_socket_gone(socket: &std::path::Path) {
     let lock_file = super::lock_name(PROTOCOL);
     let lock_free = || {
         socket.parent().is_none_or(|dir| {
-            matches!(crate::daemon_lock::running_named(dir, &lock_file), Ok(None))
+            matches!(
+                crate::daemon_lock::running_in(&super::lock_dirs(dir), &lock_file),
+                Ok(None)
+            )
         })
     };
     while Instant::now() < deadline {

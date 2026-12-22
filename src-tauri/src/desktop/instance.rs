@@ -680,9 +680,14 @@ pub struct Paths {
 }
 
 impl Paths {
+    /// The mailbox is in `dir`; so is the lock, except in the person's own
+    /// profile on Linux (`path_layout::lock_dir`). A build that still locks in
+    /// `dir` is found by its answer on the mailbox ([`claim`]).
     pub fn in_dir(dir: &Path) -> Self {
+        let own = crate::path_layout::runtime_dir();
+        let locks = crate::path_layout::owner_lock_dirs(dir, own, "");
         Self {
-            lock: dir.join(LOCK_FILE),
+            lock: locks.first().map_or(dir, PathBuf::as_path).join(LOCK_FILE),
             socket: dir.join(SOCKET_FILE),
         }
     }
@@ -730,6 +735,12 @@ pub fn claim(dir: &Path, deadline: Duration) -> Claim {
         }
     };
     let paths = Paths::in_dir(&dir);
+    if let Some(Err(error)) = paths.lock.parent().map(std::fs::create_dir_all) {
+        return Claim::Unavailable(format!(
+            "cannot create the folder of {}: {error}",
+            paths.lock.display()
+        ));
+    }
     let started = Instant::now();
     loop {
         let file = match open_lock(&paths.lock) {
