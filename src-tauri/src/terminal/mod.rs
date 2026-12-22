@@ -737,7 +737,69 @@ struct ContainerLaneState {
 impl Drop for ContainerLaneState {
     fn drop(&mut self) {
         if !self.preserve_on_drop {
-            let _ = std::fs::remove_dir_all(&self.lane_root);
+            remove_container_lane_files(&self.lane_root);
+        }
+    }
+}
+
+/// The clone a container lane works in, and its signing helper: all Waylode
+/// puts in a lane's folder.
+const CONTAINER_LANE_WORKSPACE: &str = "workspace";
+const CONTAINER_LANE_SIGNING: &str = "signing";
+
+/// Removes what Waylode put in a lane's folder, then the folder if that leaves
+/// it empty. Anything else in it is somebody's.
+fn remove_container_lane_files(lane_root: &std::path::Path) {
+    for ours in [CONTAINER_LANE_WORKSPACE, CONTAINER_LANE_SIGNING] {
+        let _ = std::fs::remove_dir_all(lane_root.join(ours));
+    }
+    match std::fs::remove_dir(lane_root) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => log::warn!(
+            target: "terminal",
+            "container lane folder '{}' was kept: {error}",
+            lane_root.display()
+        ),
+        _ => {}
+    }
+}
+
+/// The folder of a container lane that is still starting. Dropping it undoes
+/// the start, so every early return does.
+struct StartingContainerLane(Option<std::path::PathBuf>);
+
+impl StartingContainerLane {
+    /// Makes the folder, in one step that fails if anything is at the path. A
+    /// folder that is already there belongs to another start of the same lane,
+    /// or holds what a lane or a person left, and undoing this start would
+    /// delete it.
+    fn claim(lane_root: std::path::PathBuf, lane_id: &str) -> Result<Self, CommandError> {
+        lane_root
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::create_dir(&lane_root))
+            .map_err(|error| {
+                CommandError::plain(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "container lane folder '{}' already exists; resolve or remove it before reusing lane '{lane_id}'",
+                        lane_root.display()
+                    )
+                } else {
+                    format!("failed to create container lane dir: {error}")
+                })
+            })?;
+        Ok(Self(Some(lane_root)))
+    }
+
+    /// The lane has started: its folder is the running lane's to remove.
+    fn started(mut self) -> std::path::PathBuf {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for StartingContainerLane {
+    fn drop(&mut self) {
+        if let Some(lane_root) = self.0.take() {
+            remove_container_lane_files(&lane_root);
         }
     }
 }
@@ -6213,27 +6275,14 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 )));
             }
             let lane_root = crate::isolation::git_boundary::default_container_lane_root(&lane_id);
-            let clone_dir = lane_root.join("workspace");
-            if clone_dir.exists() {
-                return Err(CommandError::plain(format!(
-                    "container lane workspace '{}' already exists; resolve or remove it before reusing lane '{lane_id}'",
-                    clone_dir.display()
-                )));
-            }
-            std::fs::create_dir_all(&lane_root).map_err(|e| {
-                CommandError::plain(format!("failed to create container lane dir: {e}"))
-            })?;
-            let isolated_git = match crate::isolation::git_boundary::prepare_isolated_shallow_clone(
+            let clone_dir = lane_root.join(CONTAINER_LANE_WORKSPACE);
+            let starting = StartingContainerLane::claim(lane_root.clone(), &lane_id)?;
+            let isolated_git = crate::isolation::git_boundary::prepare_isolated_shallow_clone(
                 &repo,
                 &clone_dir,
                 &lane_branch,
-            ) {
-                Ok(lane) => lane,
-                Err(err) => {
-                    let _ = std::fs::remove_dir_all(&lane_root);
-                    return Err(CommandError::plain(err));
-                }
-            };
+            )
+            .map_err(CommandError::plain)?;
 
             let git_common_dir = spec
                 .git_common_dir
@@ -6250,21 +6299,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             let mut extra_ro_mounts: Vec<String> = Vec::new();
             if spec.starts_egress_proxy() {
                 let secrets = collect_proxy_secrets(&spec.egress, env.as_ref());
-                let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()
-                    .inspect_err(|_| {
-                        let _ = std::fs::remove_dir_all(&lane_root);
-                    })?;
-                let proxy = match spawn_egress_proxy_thread(
+                let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()?;
+                let proxy = spawn_egress_proxy_thread(
                     spec.egress.clone(),
                     secrets,
                     proxy_auth_token.clone(),
-                ) {
-                    Ok(proxy) => proxy,
-                    Err(err) => {
-                        let _ = std::fs::remove_dir_all(&lane_root);
-                        return Err(CommandError::plain(err));
-                    }
-                };
+                )
+                .map_err(CommandError::plain)?;
                 let gateway_url = format!(
                     "http://waylode:{}@{}",
                     proxy_auth_token,
@@ -6287,7 +6328,6 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if let Some(ref tx) = proxy_shutdown {
                             let _ = tx.send(());
                         }
-                        let _ = std::fs::remove_dir_all(&lane_root);
                     })?;
                 let host_signer =
                     match crate::isolation::git_signing_broker::HostSigner::from_host_git_config(
@@ -6298,16 +6338,14 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                             if let Some(tx) = proxy_shutdown {
                                 let _ = tx.send(());
                             }
-                            let _ = std::fs::remove_dir_all(&lane_root);
                             return Err(CommandError::plain(err));
                         }
                     };
-                let signing_dir = lane_root.join("signing");
+                let signing_dir = lane_root.join(CONTAINER_LANE_SIGNING);
                 if let Err(err) = write_container_signing_helper(&signing_dir) {
                     if let Some(tx) = proxy_shutdown {
                         let _ = tx.send(());
                     }
-                    let _ = std::fs::remove_dir_all(&lane_root);
                     return Err(CommandError::plain(err));
                 }
                 let broker = match spawn_signing_broker_thread(
@@ -6325,7 +6363,6 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if let Some(tx) = proxy_shutdown {
                             let _ = tx.send(());
                         }
-                        let _ = std::fs::remove_dir_all(&lane_root);
                         return Err(CommandError::plain(err));
                     }
                 };
@@ -6366,14 +6403,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 if let Some(tx) = signing_broker_shutdown {
                     let _ = tx.send(());
                 }
-                let _ = std::fs::remove_dir_all(&lane_root);
                 return Err(CommandError::plain(err));
             }
             container_lane = Some(Arc::new(ContainerLaneGuard::new(ContainerLaneState {
                 runtime: backend.kind(),
                 lane_id: lane_id.clone(),
                 isolated_git,
-                lane_root,
+                lane_root: starting.started(),
                 proxy_shutdown,
                 signing_broker_shutdown,
                 preserve_on_drop: false,
@@ -16424,6 +16460,107 @@ mod tests {
             !sock_dir.exists(),
             "socket directory must be removed on drop"
         );
+    }
+
+    /// Starts a container lane in a repository with no commit, so its clone
+    /// fails: no container command runs. Returns the refusal and the lane's
+    /// folder, which `before` can fill first.
+    fn failed_container_lane(
+        before: impl FnOnce(&std::path::Path),
+    ) -> (tempfile::TempDir, std::path::PathBuf, String) {
+        use crate::isolation::policy::{
+            ContainerRuntimeKind, EgressMode, EgressPolicy, IsolationPosture, IsolationSpawnSpec,
+            ResourceLimits, SandboxOwner,
+        };
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let lanes = tmp.path().join("lanes");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONTAINER_LANE_ROOT", lanes.to_str().unwrap());
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        let root = lanes.join("lane-7");
+        before(&root);
+        let spec = IsolationSpawnSpec {
+            posture: IsolationPosture::Container,
+            owner: SandboxOwner::OciContainer,
+            runtime: ContainerRuntimeKind::Docker,
+            egress: EgressPolicy {
+                mode: EgressMode::Open,
+                allowed_domains: vec![],
+                deny_raw_ips: true,
+                inject_credential_origins: vec![],
+                credential_bindings: vec![],
+            },
+            limits: ResourceLimits::default(),
+            repo_root: Some(repo.to_string_lossy().into_owned()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: Some("lane-7".into()),
+            provider: None,
+            egress_proxy_addr: None,
+            egress_proxy_bridge_socket: None,
+            degraded_reason: None,
+            slirp4netns_verified: false,
+            scoped_git_signing: false,
+            signing_broker_endpoint: None,
+        };
+        let started = super::engine_start_session(
+            &super::Engine::default(),
+            SpawnRequest {
+                session_id: "term-7-1".into(),
+                place: super::Place::Repo {
+                    repo_path: repo.to_string_lossy().into_owned(),
+                    start_dir: None,
+                },
+                rows: 24,
+                cols: 80,
+                program: None,
+                args: None,
+                env: None,
+                run_id: None,
+                parent_session_id: None,
+                child_launcher: None,
+                child_title: None,
+                token_hash_hex: None,
+                isolation: Some(spec),
+            },
+            OutputSink::from_fn(|_, _| Ok(())),
+            Arc::new(RecordedEvents::default()),
+            None,
+        );
+        let Err(error) = started else {
+            panic!("a lane with nothing to clone started");
+        };
+        (tmp, root, error.into_message())
+    }
+
+    /// The lane's folder can be there already, without a `workspace`: another
+    /// start that has not cloned yet, or files somebody left.
+    #[test]
+    fn a_failed_container_lane_keeps_a_folder_it_did_not_make() {
+        let (_tmp, root, error) = failed_container_lane(|root| {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join("notes.txt"), "work").unwrap();
+        });
+        assert!(root.join("notes.txt").is_file(), "deleted: {error}");
+        assert!(error.contains("already exists"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_container_lane_removes_the_folder_it_made() {
+        let (_tmp, root, error) = failed_container_lane(|_| {});
+        assert!(
+            error.contains("rev-parse"),
+            "the clone step failed: {error}"
+        );
+        assert!(!root.exists(), "{error}");
+        assert!(root.parent().unwrap().is_dir());
     }
 
     #[test]

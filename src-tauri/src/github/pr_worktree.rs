@@ -7,7 +7,7 @@
 //! the post-create hooks and the copy-on-write cache copy every other added
 //! worktree gets. This fetches `refs/pull/N/head` (advertised for same-repo
 //! and fork pull requests) onto a staging ref, then adds the worktree through
-//! [`crate::engine::worktree::add_worktree_configured`]. The local branch is
+//! [`crate::engine::worktree::make_worktree`]. The local branch is
 //! `pr/N`, never the head ref name: a fork whose head is `main` must not
 //! become this repository's `main`.
 //!
@@ -25,10 +25,11 @@ use crate::engine::git_cli::{git_text, git_text_network, validate_repo};
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::process::run_command_in;
 use crate::engine::worktree::{
-    add_worktree_argv_configured, add_worktree_configured, read_worktree_entries,
-    remove_worktree_argv, resolve_worktree_path_for_branch, worktree_list_porcelain_argv,
-    DevmapMode, ParsedWorktree, WorktreeCreated,
+    add_worktree_argv_configured, make_worktree, read_worktree_entries,
+    resolve_worktree_path_for_branch, worktree_list_porcelain_argv, DevmapMode, ParsedWorktree,
+    TargetDir, WorktreeCreated,
 };
+use crate::engine::worktree_undo::{undo_new_worktree, MadeWorktree};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -141,9 +142,9 @@ struct Attempt {
     branch: String,
     /// This call's own staging ref. Never shared with another call.
     staging: String,
-    /// `git worktree add` returned. A directory that was merely at the
-    /// target is not this call's.
-    owns_worktree: bool,
+    /// The worktree, once git made it, and what was put in it. A directory
+    /// that was merely at the target is not this call's.
+    made: Option<MadeWorktree>,
     /// This call asked git to create the branch.
     created_branch: bool,
     fetched_staging: bool,
@@ -186,8 +187,9 @@ fn fetchable_remote_name(name: &str) -> Result<(), PrWorktreeError> {
 /// Opens pull request `number` in a new worktree of `repo_path`.
 ///
 /// `gate` judges every git and gh command this runs, in order, before it
-/// starts. The `gh --version` probe is the exception, matching every other
-/// GitHub command: a missing CLI is not a command to judge.
+/// starts. The exceptions are the `gh --version` probe, matching every other
+/// GitHub command (a missing CLI is not a command to judge), and the reads the
+/// engine makes around the add and its undo.
 pub fn open_pull_request_worktree(
     repo_path: &str,
     number: u64,
@@ -262,7 +264,7 @@ pub fn open_pull_request_worktree(
         target: target.clone(),
         branch: branch.clone(),
         staging: staging_ref(number),
-        owns_worktree: false,
+        made: None,
         created_branch: false,
         fetched_staging: false,
     };
@@ -343,42 +345,31 @@ fn create_worktree(
     if let Err(error) = judge(&repo_key, &argv, gate) {
         return Err(rollback(attempt, error, gate));
     }
-    // `git worktree add` accepts an empty directory somebody else made, and a
-    // rollback would then remove it. Making the directory here, in one step
-    // that fails if anything is at the path, is what makes it this call's.
-    if let Err(error) = claim_target(Path::new(&target)) {
-        return Err(rollback(attempt, error, gate));
-    }
-    let mut refuse_sparse = |args: &[&str]| -> Result<(), CommandError> {
-        Err(CommandError::plain(format!(
-            "pull-request worktrees are full checkouts; refused git {}",
-            args.join(" ")
-        )))
-    };
-    let created = match add_worktree_configured(
+    let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
+    let created = match make_worktree(
         &repo_key,
         &target,
         new_branch,
         start,
         false,
-        cow_caches,
+        cow_caches.then_some(&selection),
         run_hooks,
         // A PR worktree is a review checkout: no DevMap seeding, as before the
         // engine took a mode.
         DevmapMode::None,
-        None,
-        &mut refuse_sparse,
+        TargetDir::New,
+        &mut attempt.made,
     ) {
-        // Only an add that returned is this call's worktree. A failed add
-        // removes at most the empty directory made above: git cleans up its
-        // own failed add, and `remove_dir` leaves anything that holds a file.
-        Ok(created) => {
-            attempt.owns_worktree = true;
-            created
-        }
+        Ok(created) => created,
         Err(error) => {
-            let _ = std::fs::remove_dir(&target);
-            return Err(rollback(attempt, PrWorktreeError::Command(error), gate));
+            // A failed add takes its own directory away, so one still here was
+            // here first.
+            let error = if attempt.made.is_none() && Path::new(&target).symlink_metadata().is_ok() {
+                refused(PrWorktreeRefusalCode::TargetExists, error.into_message())
+            } else {
+                PrWorktreeError::Command(error)
+            };
+            return Err(rollback(attempt, error, gate));
         }
     };
 
@@ -396,28 +387,6 @@ fn create_worktree(
     let mut opened = opened_from(target, branch, false, head_oid, view, Some(created));
     opened.update_error = update_error;
     Ok(opened)
-}
-
-/// Makes the empty directory the worktree goes into. Fails if anything is
-/// already there, so a directory this call did not make is never its worktree.
-fn claim_target(target: &Path) -> Result<(), PrWorktreeError> {
-    let made = target
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::create_dir(target));
-    made.map_err(|error| {
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            refused(
-                PrWorktreeRefusalCode::TargetExists,
-                format!("Worktree path already exists: {}", target.display()),
-            )
-        } else {
-            PrWorktreeError::Command(CommandError::plain(format!(
-                "Cannot create the worktree directory {}: {error}",
-                target.display()
-            )))
-        }
-    })
 }
 
 /// Creates `refs/heads/pr/N` at this call's staging commit, only if the branch
@@ -828,31 +797,21 @@ fn rollback_staging(attempt: &Attempt, gate: Gate<'_>) -> Result<(), PrWorktreeE
     .map_err(|message| PrWorktreeError::Command(CommandError::plain(message)))
 }
 
-/// Removes what this call made and nothing else: a worktree whose add
-/// returned (never a directory it merely found), the branch it created while
-/// that branch still points at its own staging commit and no worktree holds
-/// it, and its own staging ref.
-///
-/// The worktree has been on disk, and in every other process's listing, for as
-/// long as the fetch took. So it is removed without `--force`: git refuses when
-/// it holds a modified or untracked file, the worktree stays, and the error
-/// says so. No `git worktree prune` follows: the removal deletes this
-/// worktree's record itself, and a prune would delete the record of every
-/// other worktree whose directory is away, such as one on an unmounted disk.
+/// Removes what this call made and nothing else: the worktree git made for it
+/// ([`undo_new_worktree`]), the branch it created while that branch still
+/// points at its own staging commit and no worktree holds it, and its own
+/// staging ref. A worktree somebody has worked in is kept, and the error says
+/// so.
 fn rollback(attempt: &Attempt, origin: PrWorktreeError, gate: Gate<'_>) -> PrWorktreeError {
     let mut origin = origin;
-    if attempt.owns_worktree {
-        let remove = remove_worktree_argv(&attempt.target, false);
-        if let Err(error) = judge(&attempt.repo_key, &remove, gate) {
-            return cleanup_refused(origin, error_text(&error));
-        }
-        let args: Vec<&str> = remove.iter().skip(1).map(String::as_str).collect();
-        if let Err(error) = git_text(&attempt.repo, &args) {
+    if let Some(made) = &attempt.made {
+        let judge = &mut |argv: &[&str]| gate(&attempt.repo_key, argv);
+        if let Err(why) = undo_new_worktree(&attempt.repo_key, made, judge) {
             origin = PrWorktreeError::Command(CommandError::plain(format!(
                 "{}; the new worktree at {} was kept: {}",
                 error_text(&origin),
                 attempt.target,
-                bounded_error(error.into_message())
+                bounded_error(why.into_message())
             )));
         }
     }
@@ -1169,6 +1128,11 @@ exec "$real" "$@"
     fn with_pr_repo(remote_url: &str, dirty: bool, hooks: bool, body: impl FnOnce(&Case)) {
         let serial = crate::harness::sidecar::test_serial();
         let parent = tempfile::tempdir().expect("parent");
+        // The gate answers as with no harness installed. The `PATH` below names
+        // none either, but the lookup is cached for the whole process: after a
+        // test that found the installed Manvi, that one judged these commands,
+        // and refused `git update-ref` before anything here was tried.
+        let _no_harness = crate::harness::sidecar::bind_no_binary(&serial);
         let log = install_fake_gh(parent.path());
         let path = format!("{}:/usr/bin:/bin", parent.path().join("bin").display());
         let _env = crate::test_support::env::bind_env(&serial)
@@ -1944,6 +1908,15 @@ exec "$real" "$@"
     /// is on disk by then, and has been for as long as the fetch took.
     #[cfg(unix)]
     fn refused_fast_forward(case: &Case, before_merge: impl Fn()) -> PrWorktreeError {
+        refused_fast_forward_with(case, false, before_merge)
+    }
+
+    #[cfg(unix)]
+    fn refused_fast_forward_with(
+        case: &Case,
+        cow_caches: bool,
+        before_merge: impl Fn(),
+    ) -> PrWorktreeError {
         let _ahead = publish_fast_forward(case);
         let gate = |_: &str, argv: &[&str]| -> Result<(), String> {
             if argv.first() == Some(&"git") && argv.get(1) == Some(&"merge") {
@@ -1952,10 +1925,97 @@ exec "$real" "$@"
             }
             Ok(())
         };
-        let error = open_pull_request_worktree(&case.repo_s, 7, false, false, &gate)
+        let error = open_pull_request_worktree(&case.repo_s, 7, cow_caches, false, &gate)
             .expect_err("the fast-forward gate must refuse");
         refuses_message(&error, "fast-forward refused");
         error
+    }
+
+    /// Ignores `.env`, which the main checkout holds and `.worktreeinclude`
+    /// copies, beside the ignored `node_modules/` cache.
+    #[cfg(unix)]
+    fn with_ignored_files(case: &Case) {
+        let exclude = case.repo.join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, ".env\n.env.local\n.worktreeinclude\n").unwrap();
+        std::fs::write(case.repo.join(".env"), "copied=1\n").unwrap();
+        std::fs::write(case.repo.join(".worktreeinclude"), ".env\n").unwrap();
+        std::fs::create_dir_all(case.repo.join("node_modules/pkg")).unwrap();
+        std::fs::write(case.repo.join("node_modules/pkg/index.js"), "cached\n").unwrap();
+    }
+
+    /// Git does not count ignored files as work, so an unforced removal still
+    /// deletes them. What the open copied in is its own to delete.
+    #[cfg(unix)]
+    #[test]
+    fn rollback_removes_a_worktree_holding_only_what_the_open_copied_in() {
+        with_pr_repo(
+            "https://github.com/acme/gitpulse.git",
+            false,
+            false,
+            |case| {
+                with_ignored_files(case);
+                let target = resolve_worktree_path_for_branch(&case.repo_s, "pr/7", None).unwrap();
+                refused_fast_forward_with(case, true, || {
+                    assert!(target.join(".env").is_file(), "the open copied .env");
+                    assert!(target.join("node_modules/pkg/index.js").is_file());
+                });
+                assert!(!target.exists(), "{} was left behind", target.display());
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    fn an_ignored_file_is_kept(write: impl Fn(&Path) -> PathBuf) {
+        with_pr_repo(
+            "https://github.com/acme/gitpulse.git",
+            false,
+            false,
+            |case| {
+                with_ignored_files(case);
+                let target = resolve_worktree_path_for_branch(&case.repo_s, "pr/7", None).unwrap();
+                let written = std::cell::RefCell::new(PathBuf::new());
+                let error = refused_fast_forward_with(case, true, || {
+                    *written.borrow_mut() = write(&target);
+                });
+                let written = written.into_inner();
+                assert_eq!(
+                    std::fs::read_to_string(&written).ok().as_deref(),
+                    Some("user work"),
+                    "rollback deleted {}",
+                    written.display()
+                );
+                refuses_message(&error, "was kept");
+                refuses_message(
+                    &error,
+                    written.strip_prefix(&target).unwrap().to_str().unwrap(),
+                );
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    fn user_writes(path: PathBuf) -> PathBuf {
+        std::fs::write(&path, "user work").unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_keeps_an_ignored_file_the_open_did_not_put_there() {
+        an_ignored_file_is_kept(|target| user_writes(target.join(".env.local")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_keeps_a_copied_file_somebody_edited_since() {
+        an_ignored_file_is_kept(|target| user_writes(target.join(".env")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_keeps_a_file_added_inside_a_copied_cache() {
+        an_ignored_file_is_kept(|target| user_writes(target.join("node_modules/pkg/patch.js")));
     }
 
     /// The new worktree is visible while the fetch runs, and another process

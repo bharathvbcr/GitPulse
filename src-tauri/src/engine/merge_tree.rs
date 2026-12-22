@@ -873,6 +873,17 @@ fn is_pooled_worktree_valid(common: &Path, checkout_dir: &Path) -> bool {
     !git_dir.join("index.lock").exists()
 }
 
+fn forget_pooled_record(repo: &Path, checkout_dir: &str) {
+    if let Err(error) =
+        crate::engine::worktree::remove_own_worktree_record(repo, &plain_path_text(checkout_dir))
+    {
+        log::info!(
+            "Pooled verify worktree record not cleared: {}",
+            error.message()
+        );
+    }
+}
+
 /// Returns `Ok(true)` if the pooled worktree is ready at `candidate`, `Ok(false)`
 /// if pooled setup failed non-fatally and the caller should fall back to
 /// `temp_dir()`, or `Err` on a `gate` refusal.
@@ -893,10 +904,12 @@ fn prepare_pooled_worktree(
         if checkout_dir.exists() {
             let _ = std::fs::remove_dir_all(checkout_dir);
         }
-        let _ = git_text(repo, &["worktree", "prune"]);
         let Some(path_str) = checkout_dir.to_str() else {
             return Ok(false);
         };
+        // Its own stale record, which would stop the add. Never a prune, which
+        // deletes the record of every worktree whose directory is away.
+        forget_pooled_record(repo, path_str);
         let add = ["worktree", "add", "--detach", path_str, candidate];
         gate(&add).map_err(refused)?;
         if let Err(err) = git_text_with_alternate_objects(repo, &add, alternate_objects) {
@@ -906,7 +919,7 @@ fn prepare_pooled_worktree(
                 err.message()
             );
             let _ = std::fs::remove_dir_all(checkout_dir);
-            let _ = git_text(repo, &["worktree", "prune"]);
+            forget_pooled_record(repo, path_str);
             return Ok(false);
         }
     }

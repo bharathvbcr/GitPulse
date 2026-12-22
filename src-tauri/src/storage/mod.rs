@@ -4567,7 +4567,11 @@ mod tests {
         let git_dir = tmp.path().join(".git");
         let live = tmp.path().join("live-checkout");
         std::fs::create_dir_all(&live).unwrap();
-        for (name, target) in [("live", live.clone()), ("gone", tmp.path().join("gone"))] {
+        for (name, target) in [
+            ("live", live.clone()),
+            ("live-relative", "../../../live-checkout".into()),
+            ("gone", tmp.path().join("gone")),
+        ] {
             let admin = git_dir.join("worktrees").join(name);
             std::fs::create_dir_all(&admin).unwrap();
             std::fs::write(admin.join("gitdir"), target.to_str().unwrap()).unwrap();
@@ -4589,6 +4593,19 @@ mod tests {
         found.sort();
         assert_eq!(found, ["gone", "gone-rel"]);
         assert!(!budget.truncated);
+    }
+
+    #[test]
+    fn the_index_audit_names_a_relative_worktree_by_its_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(tmp.path()).unwrap();
+        let live = root.join("live-checkout");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join(".git"), "gitdir: unused").unwrap();
+        let private = root.join("repo/.git/worktrees/live");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("gitdir"), "../../../../live-checkout/.git\n").unwrap();
+        assert_eq!(repo_tuning::checkout_of(&private).as_deref(), live.to_str());
     }
 
     #[test]

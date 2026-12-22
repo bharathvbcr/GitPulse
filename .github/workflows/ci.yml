@@ -711,6 +711,24 @@ jobs:
           out="$(xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --ignored --exact procguard::tests::concurrent_spawns_never_inherit_a_siblings_descriptors --test-threads=1 2>&1 | tee /dev/stderr)"
           grep -q "test result: ok. 1 passed" <<<"$out"
 
+      - name: Real bubblewrap sandbox
+        # The shards have no bwrap, so there the test only says NOT CHECKED. Here
+        # it must run: Ubuntu's AppArmor otherwise refuses the user namespace
+        # bwrap needs. This runner is thrown away after the job.
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          WAYLODE_REQUIRE_BWRAP: '1'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y bubblewrap
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --version
+          out="$(cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --exact isolation::os_sandbox::tests::a_real_bwrap_session_cannot_plant_what_git_reads_next --test-threads=1 2>&1 | tee /dev/stderr)"
+          grep -q "test result: ok. 1 passed" <<<"$out"
+
       - name: List the whole Rust suite
         if: ${{ !cancelled() }}
         shell: bash

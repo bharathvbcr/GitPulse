@@ -210,6 +210,10 @@ pub struct CacheReport {
     /// The files `.worktreeinclude` named that were copied, relative to the
     /// worktree root ([`worktree_include`]).
     pub included: Vec<String>,
+    /// Everything put in the worktree, relative to its root, each with when
+    /// its copy was finished (nanoseconds since the epoch): what an undo may
+    /// delete (`engine::worktree_undo`).
+    pub placed: Vec<(String, u64)>,
     /// A Cargo `target` was not cloned because the clone budget was reached:
     /// advice, not a failure, naming the count and the setting.
     pub clone_budget: Option<String>,
@@ -2320,6 +2324,9 @@ pub fn clone_ignored_caches(
                     record_worktree_target_meta(anchor, worktree, dir_name, &res);
                 }
                 report.copied.push(res);
+                report
+                    .placed
+                    .push((dir_name.clone(), crate::engine::worktree_undo::now_ns()));
             }
             Err(CopyStop::BelowFloor { free }) => {
                 cause = LowDiskCause::BelowFloor;
