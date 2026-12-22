@@ -35,7 +35,9 @@
 //! family moves its epoch), its loop thread, and the git reads its ignore
 //! rules and narrowing take on start and after index writes.
 
-use super::budget_controller::{WatcherBudgetController, DEFAULT_TIER3_SCAN_FLOOR};
+use super::budget_controller::WatcherBudgetController;
+#[cfg(test)]
+use super::budget_controller::DEFAULT_TIER3_SCAN_FLOOR;
 use super::common_dir_hub::RefInterest;
 use super::multiplexer::WorktreeWatchMultiplexer;
 use super::WatcherState;
