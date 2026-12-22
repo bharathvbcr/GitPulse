@@ -2375,6 +2375,10 @@ pub struct LandQueueSettings {
     /// the active batch when host load and disk headroom allow.
     #[serde(default = "bool_true")]
     pub speculative_lookahead: bool,
+    /// Post-land stack restack policy (`off`, `suggest`, `auto`). Defaults to `suggest`
+    /// so existing repositories never undergo unexpected automatic history rewrites.
+    #[serde(default)]
+    pub post_land_restack: crate::engine::land_queue::PostLandRestackMode,
     /// Unknown future keys preserved verbatim across save/load round-trips.
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -2390,6 +2394,7 @@ impl Default for LandQueueSettings {
             speculative_train_enabled: false,
             speculative_train_depth: crate::engine::land_queue::DEFAULT_SPECULATIVE_TRAIN_DEPTH,
             speculative_lookahead: true,
+            post_land_restack: crate::engine::land_queue::PostLandRestackMode::Suggest,
             extra: serde_json::Map::new(),
         }
     }
@@ -2410,6 +2415,7 @@ impl LandQueueSettings {
         self.speculative_train_enabled == def.speculative_train_enabled
             && self.speculative_train_depth == def.speculative_train_depth
             && self.speculative_lookahead == def.speculative_lookahead
+            && self.post_land_restack == def.post_land_restack
             && self.extra.is_empty()
     }
 
@@ -2457,10 +2463,14 @@ impl LandQueueSettings {
             "speculative_lookahead",
             &mut settings.speculative_lookahead,
         );
+        field(object, "post_land_restack", &mut settings.post_land_restack);
         for (k, v) in object {
             if !matches!(
                 k.as_str(),
-                "speculative_train_enabled" | "speculative_train_depth" | "speculative_lookahead"
+                "speculative_train_enabled"
+                    | "speculative_train_depth"
+                    | "speculative_lookahead"
+                    | "post_land_restack"
             ) {
                 settings.extra.insert(k.clone(), v.clone());
             }

@@ -88,6 +88,7 @@ export interface InstallOutcome {
 }
 
 export type SharedCheckoutGuardMode = "off" | "ask" | "enforce";
+export type PostLandRestackMode = "off" | "suggest" | "auto";
 
 export interface ToolConfigView {
   config: {
@@ -106,6 +107,7 @@ export interface ToolConfigView {
       speculative_train_enabled: boolean;
       speculative_train_depth: number;
       speculative_lookahead: boolean;
+      post_land_restack?: PostLandRestackMode;
     };
   };
   path: string;
