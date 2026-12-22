@@ -3118,13 +3118,14 @@ fn check_legacy_locks(legacy_dir: &Path) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// Where whoever uses the profile `target_dir` holds its locks. For the
-/// person's own profile these are the folders the owners themselves use, which
-/// on Linux are not in `target_dir`; for any other they are inside it.
+/// Where whoever uses the profile `target_dir` holds its locks: inside it, and
+/// for the person's own profile also in the folders the owners themselves use,
+/// which on Linux are elsewhere.
 struct OwnerPlaces {
     app: Vec<PathBuf>,
     daemon: Vec<PathBuf>,
     terminal_hosts: Vec<PathBuf>,
+    /// The sockets of the hosts that do not lock inside `target_dir`.
     terminal_sockets: PathBuf,
 }
 
@@ -3133,30 +3134,30 @@ impl OwnerPlaces {
         let own = (crate::path_layout::config_dir().as_deref() == Some(target_dir))
             .then(crate::path_layout::runtime_dir)
             .flatten();
-        let inside = |name: &str| target_dir.join(name);
-        let app = own.as_ref().map_or_else(
-            || vec![target_dir.to_path_buf()],
-            |dir| crate::path_layout::owner_lock_dirs(dir, own.clone(), ""),
-        );
-        let daemon = match own {
-            Some(_) => crate::daemon_lock::default_dirs(),
-            None => vec![inside(crate::daemon_lock::DIR)],
+        let hosts_inside = target_dir.join("pty-host");
+        let mut places = Self {
+            app: Vec::new(),
+            daemon: Vec::new(),
+            terminal_hosts: Vec::new(),
+            terminal_sockets: hosts_inside.clone(),
         };
-        #[cfg(unix)]
-        if let Some(dir) = own.and_then(|_| crate::terminal::host::default_dir()) {
-            return Self {
-                app,
-                daemon,
-                terminal_hosts: crate::terminal::host::lock_dirs(&dir),
-                terminal_sockets: dir,
-            };
+        if let Some(dir) = own {
+            places.app = crate::path_layout::owner_lock_dirs(&dir, Some(dir.clone()), "");
+            places.daemon = crate::daemon_lock::default_dirs();
+            #[cfg(unix)]
+            if let Some(hosts) = crate::terminal::host::default_dir() {
+                places.terminal_hosts = crate::terminal::host::lock_dirs(&hosts);
+                places.terminal_sockets = hosts;
+            }
         }
-        Self {
-            app,
-            daemon,
-            terminal_hosts: vec![inside("pty-host")],
-            terminal_sockets: inside("pty-host"),
+        for (dirs, inside) in [
+            (&mut places.app, target_dir.to_path_buf()),
+            (&mut places.daemon, target_dir.join(crate::daemon_lock::DIR)),
+            (&mut places.terminal_hosts, hosts_inside),
+        ] {
+            crate::path_layout::push_folder(dirs, inside);
         }
+        places
     }
 }
 
@@ -3182,7 +3183,12 @@ fn check_target_locks(target_dir: &Path) -> Result<Option<String>, String> {
         )));
     }
     for dir in &places.terminal_hosts {
-        if let Some(holder) = check_pty_host_locks(dir, &places.terminal_sockets, "target")? {
+        let sockets = if dir.starts_with(target_dir) {
+            dir
+        } else {
+            &places.terminal_sockets
+        };
+        if let Some(holder) = check_pty_host_locks(dir, sockets, "target")? {
             return Ok(Some(holder));
         }
     }
@@ -9769,6 +9775,13 @@ mod model_setting_tests {
             crate::daemon_lock::LOCK_FILE,
         );
         in_use(crate::terminal::host::lock_dirs(&hosts), "ptyd-v5.lock");
+
+        // 0.2.0-beta.2 has them in the profile itself. Each round starts with
+        // the file the one before left behind, which must not count.
+        in_use(vec![target.clone()], "instance.lock");
+        in_use(vec![target.join("wayloded")], crate::daemon_lock::LOCK_FILE);
+        in_use(vec![target.join("pty-host")], "ptyd-v5.lock");
+        assert_eq!(check_target_locks(&target), Ok(None));
     }
 
     /// The folder of the locks says nothing about whether the app was used; the
