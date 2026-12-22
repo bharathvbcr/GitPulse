@@ -336,6 +336,9 @@ pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError>
         return Ok(());
     }
     let unknown = |what: &str| refuse_unknown(&root, &current, what, "");
+    if matches!(step, Step::Aborts(_) | Step::Goes { .. }) && goes_into_submodules(repo, args)? {
+        unknown("which nested repositories a submodule's other commit lists")?;
+    }
     if let Step::Aborts(command) = step {
         return match leads_back_to(repo, command)? {
             Some(trees) => goes_to(repo, &root, &current, true, &trees),
@@ -361,29 +364,41 @@ pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError>
         Step::Unknown => return unknown("what this command brings into the checkout"),
         Step::Goes { enters, trees } => (enters, trees),
     };
-    if goes_into_submodules(repo, args)? {
-        unknown("which nested repositories a submodule's other commit lists")?;
-    }
     goes_to(repo, &root, &current, enters, &targets)
 }
 
-/// Whether a command that moves the working tree moves the submodules in it as well. Then
+/// Whether a command that moves the working tree moves the submodules in use as well. Then
 /// it also enters what their other commits list, which only the submodules know.
 fn goes_into_submodules(repo: &Path, args: &[&str]) -> Result<bool, CommandError> {
     let flag = args
         .iter()
         .rev()
         .find(|arg| arg.contains("recurse-submodules"));
-    if let Some(flag) = flag {
-        return Ok(!flag.starts_with("--no-"));
-    }
-    let run = crate::engine::git_cli::git_captured(
-        repo,
-        &["config", "--type=bool", "--get", "submodule.recurse"],
-    )?;
+    let moves = match flag {
+        Some(flag) => !flag.starts_with("--no-"),
+        None => {
+            let all = setting(repo, &["--type=bool", "--get", "submodule.recurse"])?;
+            all.as_deref() == Some("true")
+        }
+    };
+    Ok(moves && submodules_in_use(repo)?)
+}
+
+/// Whether Git counts any submodule as active, which is what makes it go into one.
+fn submodules_in_use(repo: &Path) -> Result<bool, CommandError> {
+    let names = r"^submodule\.(.*\.(url|active)|active)$";
+    Ok(setting(repo, &["--name-only", "--get-regexp", names])?.is_some())
+}
+
+/// What `git config <how>` prints, in lower case; `None` when nothing is set.
+fn setting(repo: &Path, how: &[&str]) -> Result<Option<String>, CommandError> {
+    let args = [&["config"], how].concat();
+    let run = crate::engine::git_cli::git_captured(repo, &args)?;
     match (run.success, run.status_code) {
-        (true, _) => Ok(String::from_utf8_lossy(&run.stdout).trim() == "true"),
-        (false, 1) => Ok(false),
+        (true, _) => Ok(Some(
+            String::from_utf8_lossy(&run.stdout).trim().to_lowercase(),
+        )),
+        (false, 1) => Ok(None),
         _ => Err(format!(
             "Cannot read a setting: {}",
             String::from_utf8_lossy(&run.stderr)
@@ -721,21 +736,7 @@ fn setting_that_enters(
     command: &str,
     args: &[&str],
 ) -> Result<Option<String>, CommandError> {
-    let read = |how: &[&str]| -> Result<Option<String>, CommandError> {
-        let args = [&["config"], how].concat();
-        let run = crate::engine::git_cli::git_captured(repo, &args)?;
-        match (run.success, run.status_code) {
-            (true, _) => Ok(Some(
-                String::from_utf8_lossy(&run.stdout).trim().to_lowercase(),
-            )),
-            (false, 1) => Ok(None),
-            _ => Err(format!(
-                "Cannot read a setting: {}",
-                String::from_utf8_lossy(&run.stderr)
-            )
-            .into()),
-        }
-    };
+    let read = |how: &[&str]| setting(repo, how);
     let off =
         |value: &Option<String>| matches!(value.as_deref(), Some("no" | "false" | "off" | "0"));
     let named = |name: &str| Ok(Some(name.to_string()));
@@ -773,12 +774,7 @@ fn setting_that_enters(
         };
     }
     // Fetching goes into the ones that new commits list, for each submodule in use.
-    let in_use = read(&[
-        "--name-only",
-        "--get-regexp",
-        r"^submodule\.(.*\.(url|active)|active)$",
-    ])?;
-    if in_use.is_none() || off(&read(&["--get", "fetch.recurseSubmodules"])?) {
+    if !submodules_in_use(repo)? || off(&read(&["--get", "fetch.recurseSubmodules"])?) {
         return Ok(None);
     }
     named("the submodules in use")
@@ -2286,8 +2282,42 @@ mod tests {
                 git_text(&repo, &["switch", branch]).unwrap();
             }
             git_in(&repo, setting);
+            // Nor does the setting, while no submodule is in use.
+            git_text(&repo, command).unwrap();
+            git_text(&repo, &["switch", "main"]).unwrap();
+            git_in(&repo, &["config", "submodule.old.url", "x"]);
             let error = git_text(&repo, command).expect_err("the submodule could enter it");
             assert!(error.message().contains("deep"), "{command:?}: {error:?}");
+        }
+    }
+
+    /// Giving a merge up goes back to a commit as well, so the same holds for it.
+    #[test]
+    fn giving_a_merge_up_is_held_back_when_submodules_move_too() {
+        use crate::engine::git_cli::git_text;
+        for in_use in [false, true] {
+            let (_tmp, repo, _) = fixture();
+            for (branch, text) in [("theirs", "2\n"), ("main", "3\n")] {
+                if branch != "main" {
+                    git_in(&repo, &["switch", "-q", "-c", branch]);
+                } else {
+                    git_in(&repo, &["switch", "-q", branch]);
+                }
+                fs::write(repo.join("f"), text).unwrap();
+                git_in(&repo, &["commit", "-q", "-am", branch]);
+            }
+            begin(&repo).unwrap();
+            git_text(&repo, &["merge", "theirs"]).expect_err("both changed the file");
+            git_in(&repo, &["config", "submodule.recurse", "true"]);
+            if in_use {
+                git_in(&repo, &["config", "submodule.old.url", "x"]);
+            }
+            nest(&repo.join("old"), "deep");
+            let gave_up = git_text(&repo, &["merge", "--abort"]);
+            assert_eq!(gave_up.is_err(), in_use, "{gave_up:?}");
+            if let Err(error) = gave_up {
+                assert!(error.message().contains("deep"), "{error:?}");
+            }
         }
     }
 
