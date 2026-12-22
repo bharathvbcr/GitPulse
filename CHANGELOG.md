@@ -67,13 +67,18 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **The work of lanes that lose a best-of-N race is kept.** Promoting a winner or
   cancelling a race removed the other lanes with their commits and uncommitted files.
-  Waylode now saves both first, under `refs/waylode/retired/<race>/<candidate>/<n>` in
-  the same repository, and shows the `git branch` command that brings them back. A lane
-  that cannot be saved stays, with the reason: a file that looks like a secret, more
-  than 2,048 changed files, more than 256 MiB of them, a repository inside the lane, or
-  a Git hook or policy that refuses the ref. Cancelling asks first and names how many
-  lanes have uncommitted files. Files that Git ignores are not saved. The refs are never
-  pushed or cleaned up by Waylode.
+  Waylode now saves both first, under
+  `refs/waylode/retired/<race>/<candidate>/<n>-<kind>` in the same repository, and shows
+  the `git branch` command that brings them back. A staged version that differs from the
+  file on disk is saved beside it. Waylode waits for the lane's agent to end, looks once
+  more right before it removes anything, and saves what was added in between. A lane
+  that cannot be saved stays, with the reason: an agent that is still running, a file
+  that looks like a secret, more than 2,048 changed files, more than 256 MiB of them, a
+  repository or submodule inside the lane, a merge, rebase or bisect under way, or a Git
+  hook or policy that refuses the ref. Commits made in the winner's lane after it landed
+  are saved the same way. Cancelling asks first and names how many
+  lanes have uncommitted files. Files that Git ignores and commits an agent threw
+  away itself are not saved. The refs are never pushed or cleaned up by Waylode.
 
 - **Removing a worktree asks Git first.** Whether a worktree has uncommitted files was
   answered from a faster check inside Waylode, which could miss an untracked file after

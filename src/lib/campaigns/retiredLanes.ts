@@ -54,7 +54,7 @@ export function cancelRaceMessage(
   parts.push(
     "This stops the agents and removes the worktree and branch of each lane.",
     "Waylode first saves each lane's commits and uncommitted files in this repository and shows how to get them back.",
-    "Files that Git ignores are not saved.",
+    "Not saved: files that Git ignores, and commits an agent threw away itself, for example with a reset.",
   );
   return parts.join(" ");
 }
@@ -84,11 +84,29 @@ export async function confirmCancelRace(
   });
 }
 
+export interface SavedLaneState {
+  /** What this state holds. */
+  label: string;
+  /** Brings it back as a branch. */
+  command: string;
+}
+
 export interface SavedLaneNote {
   candidateId: string;
   text: string;
-  /** One command per saved state, oldest first. */
-  commands: string[];
+  /** One per ref, oldest first. */
+  states: SavedLaneState[];
+}
+
+/** Mirrors Rust engine::retired_lane::Kind: the end of each ref's name. */
+const STATE_LABELS: Record<string, string> = {
+  files: "Commits, and files as they were on disk",
+  staged: "Staged version, where it differs from the files on disk",
+  commits: "Commits",
+};
+
+function stateLabel(ref: string): string {
+  return STATE_LABELS[ref.slice(ref.lastIndexOf("-") + 1)] ?? "Saved work";
 }
 
 /** The command that brings a saved lane back as a branch. */
@@ -102,16 +120,20 @@ export function savedLaneNotes(race: BestOfNRaceView): SavedLaneNote[] {
     const refs = c.saved_refs ?? [];
     if (refs.length === 0) return [];
     const files = c.saved_files ?? 0;
-    const what =
-      files === 0
-        ? "commits are saved"
-        : `commits and ${files === 1 ? "1 uncommitted file" : `${files} uncommitted files`} are saved`;
+    const parts = ["commits"];
+    if (files > 0) parts.push(files === 1 ? "1 uncommitted file" : `${files} uncommitted files`);
+    if (refs.some((ref) => ref.endsWith("-staged"))) parts.push("a separate staged version");
+    const what = `${parts.length > 2 ? `${parts[0]}, ${parts[1]} and ${parts[2]}` : parts.join(" and ")} are saved`;
     const how =
       refs.length === 1
         ? "To get them back as a branch, run this in the repository:"
         : `There are ${refs.length} saved states, oldest first. To get one back as a branch, run its line in the repository:`;
     return [
-      { candidateId: c.id, text: `${c.label}: ${what}. ${how}`, commands: refs.map(restoreCommand) },
+      {
+        candidateId: c.id,
+        text: `${c.label}: ${what}. ${how}`,
+        states: refs.map((ref) => ({ label: stateLabel(ref), command: restoreCommand(ref) })),
+      },
     ];
   });
 }
