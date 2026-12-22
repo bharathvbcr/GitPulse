@@ -3603,14 +3603,16 @@ print("PROXIED_ALLOWED_OK")
         for (k, v) in &wrapped.env {
             cmd.env(k, v);
         }
-        let child = crate::procguard::with_inheritance_lock(|| {
-            pipes.make_child_ends_inheritable().unwrap();
-            // Already serialized under procguard::with_inheritance_lock.
-            #[allow(clippy::disallowed_methods)]
-            let res = cmd.spawn();
-            pipes.close_child_ends();
-            res
-        })
+        let child = crate::procguard::spawn_handing_over(
+            &mut cmd,
+            &mut pipes,
+            |pipes| {
+                pipes
+                    .make_child_ends_inheritable()
+                    .map_err(std::io::Error::other)
+            },
+            BwrapSlirpPipes::close_child_ends,
+        )
         .unwrap();
 
         let slirp_guard =
