@@ -58,6 +58,11 @@ impl Machine {
     }
 }
 
+fn notice(target: &Path) -> Option<String> {
+    let said: Vec<String> = notices(target).into_iter().map(|(_, said)| said).collect();
+    (!said.is_empty()).then(|| said.join("\n"))
+}
+
 fn request(store: &Store, method: &str, input: serde_json::Value) {
     store
         .workbench_request(method, &input.to_string())
@@ -185,7 +190,7 @@ fn an_empty_new_board_gives_way_and_is_kept_as_a_backup() {
         .into_iter()
         .find(|name| name.ends_with(".bak"))
         .unwrap();
-    assert_eq!(inspect(&machine.dir().join(backup)).unwrap(), None);
+    assert_eq!(inspect(&machine.dir().join(backup)).unwrap(), Held::Nothing);
 }
 
 #[cfg(unix)]
@@ -227,7 +232,7 @@ fn a_new_board_with_anything_in_it_is_kept_and_the_older_one_named() {
 fn a_workspace_or_a_changed_setting_is_content() {
     let machine = Machine::new();
     board(&machine.target(), &[]);
-    let holds = || board_holds_content(&machine.target()).unwrap();
+    let holds = || held_by(&machine.target()).unwrap() == Held::Live;
     assert!(!holds());
     let conn = Connection::open(machine.target()).unwrap();
     for (change, undo) in [
@@ -360,7 +365,7 @@ fn a_crash_at_any_step_is_finished_by_the_next_start() {
             }
             // A panic unwinds past the clean-up, as a killed process would.
             let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                adopt_with(&machine.target(), &machine.sources(), &|at| {
+                adopt_with(&machine.target(), &machine.sources(), false, &|at| {
                     assert_ne!(at, step, "crash");
                     Ok(())
                 })
@@ -386,7 +391,7 @@ fn a_board_filled_after_an_interrupted_run_is_kept_as_its_own() {
     let machine = Machine::new();
     board(&machine.waylode(), &["old"]);
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        adopt_with(&machine.target(), &machine.sources(), &|at| {
+        adopt_with(&machine.target(), &machine.sources(), false, &|at| {
             assert_ne!(at, Step::Recorded, "crash");
             Ok(())
         })
@@ -432,7 +437,7 @@ fn a_corrupt_older_board_is_an_error_and_never_an_empty_board() {
     let mut bytes = fs::read(machine.waylode()).unwrap();
     bytes[(page - 1) * size..page * size].fill(0xA5);
     fs::write(machine.waylode(), &bytes).unwrap();
-    assert_eq!(inspect(&machine.waylode()).unwrap(), Some(1));
+    assert_eq!(inspect(&machine.waylode()).unwrap(), Held::Live);
     let error = machine.adopt().unwrap_err();
     assert!(error.contains("could not be brought over"), "{error}");
     assert!(!machine.target().exists());
@@ -474,7 +479,7 @@ fn a_board_someone_emptied_later_stays_empty() {
     )
     .unwrap();
     drop(conn);
-    assert!(!board_holds_content(&machine.target()).unwrap());
+    assert_eq!(held_by(&machine.target()).unwrap(), Held::Nothing);
     machine.adopt().unwrap();
     assert!(titles(&machine.target()).is_empty());
 
@@ -497,7 +502,7 @@ fn a_new_board_open_in_another_process_is_not_replaced() {
     let other = Store::open(machine.target()).unwrap();
     other.ensure_local_repository().unwrap();
     let steps = AtomicUsize::new(0);
-    let error = adopt_with(&machine.target(), &machine.sources(), &|_| {
+    let error = adopt_with(&machine.target(), &machine.sources(), false, &|_| {
         steps.fetch_add(1, Ordering::Relaxed);
         Ok(())
     })
@@ -511,6 +516,157 @@ fn a_new_board_open_in_another_process_is_not_replaced() {
     drop(other);
     machine.adopt().unwrap();
     assert_eq!(titles(&machine.target()), ["a"]);
+}
+
+/// The swap failed because an agent server had the new board open, and that
+/// server then added a task.
+#[test]
+fn a_task_added_after_a_failed_swap_does_not_pass_for_the_adopted_board() {
+    for crash in [false, true] {
+        let machine = Machine::new();
+        board(&machine.waylode(), &["old-1", "old-2"]);
+        board(&machine.target(), &[]);
+        if crash {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                adopt_with(&machine.target(), &machine.sources(), false, &|at| {
+                    assert_ne!(at, Step::Recorded, "crash");
+                    Ok(())
+                })
+            }))
+            .unwrap_err();
+        }
+        let server = Store::open(machine.target()).unwrap();
+        server.ensure_local_repository().unwrap();
+        machine.adopt().unwrap_err();
+        add(&server, &["new"]);
+        drop(server);
+
+        machine.adopt().unwrap();
+        assert_eq!(titles(&machine.target()), ["new"]);
+        let record = read_record(&machine.dir()).unwrap().unwrap();
+        assert_eq!(record.state, State::Kept);
+        let said = notice(&machine.target()).unwrap();
+        assert!(
+            said.contains(&format!("{} (2 tasks)", machine.waylode().display())),
+            "{said}"
+        );
+        // Doing what it says gives the older board.
+        assert!(said.contains(&format!("move {} to", machine.dir().display())));
+        fs::rename(machine.dir(), machine.root.path().join("away")).unwrap();
+        machine.adopt().unwrap();
+        assert_eq!(titles(&machine.target()), ["old-1", "old-2"]);
+    }
+}
+
+#[test]
+fn a_change_to_the_old_board_after_the_copy_is_said() {
+    let machine = Machine::new();
+    board(&machine.gitpulse(), &["a", "b"]);
+    as_beta_1(&machine.gitpulse());
+    machine.adopt().unwrap();
+    // Work on the new board is no news about the old one.
+    add(&Store::open(machine.target()).unwrap(), &["c"]);
+    assert_eq!(notice(&machine.target()), None);
+
+    let old = Connection::open(machine.gitpulse()).unwrap();
+    old.execute_batch(
+        "UPDATE work_items SET revision=2,body=json_set(body,'$.revision',2) WHERE id='a'",
+    )
+    .unwrap();
+    let said = notice(&machine.target()).unwrap();
+    assert!(said.contains("tasks were changed there"), "{said}");
+    old.execute_batch(
+        "INSERT INTO work_items(id,revision,body,primary_repository_id)
+         SELECT 'late',1,json_set(body,'$.id','late','$.revision',1),primary_repository_id
+         FROM work_items WHERE id='b'",
+    )
+    .unwrap();
+    let said = notice(&machine.target()).unwrap();
+    assert!(said.contains("1 task was added there"), "{said}");
+    assert!(
+        said.contains(&machine.gitpulse().display().to_string()),
+        "{said}"
+    );
+    assert_eq!(titles(&machine.target()), ["a", "b", "c"]);
+}
+
+fn delete(path: &Path, id: &str) {
+    let store = Store::open(path).unwrap();
+    request(
+        &store,
+        "items.delete",
+        json!({"request_id":format!("delete-{id}"),"id":id,"expected_revision":1}),
+    );
+}
+
+#[test]
+fn deleted_tasks_alone_do_not_keep_a_new_board() {
+    let machine = Machine::new();
+    board(&machine.waylode(), &["old"]);
+    board(&machine.target(), &["tried"]);
+    delete(&machine.target(), "tried");
+    assert_eq!(held_by(&machine.target()).unwrap(), Held::OnlyDeleted);
+    assert!(machine.pending().is_err());
+    machine.adopt().unwrap();
+    assert_eq!(titles(&machine.target()), ["old"]);
+    let backup = machine
+        .files()
+        .into_iter()
+        .find(|name| name.ends_with(".bak"))
+        .unwrap();
+    assert_eq!(titles(&machine.dir().join(backup)), ["tried"]);
+
+    // After a completed adoption, deleting everything brings nothing back.
+    delete(&machine.target(), "old");
+    machine.adopt().unwrap();
+    assert_eq!(held_by(&machine.target()).unwrap(), Held::OnlyDeleted);
+    assert_eq!(machine.backups(), 1);
+
+    // And an older board with nothing live either is no reason to swap.
+    let machine = Machine::new();
+    board(&machine.waylode(), &["old"]);
+    delete(&machine.waylode(), "old");
+    board(&machine.target(), &["tried"]);
+    delete(&machine.target(), "tried");
+    machine.pending().unwrap();
+    machine.adopt().unwrap();
+    assert_eq!(titles(&machine.target()), ["tried"]);
+    assert_eq!(notice(&machine.target()), None);
+}
+
+/// A downgrade restores the newest `pre-schema` copy beside the board.
+#[test]
+fn copies_of_the_empty_board_go_aside_with_it() {
+    let machine = Machine::new();
+    board(&machine.waylode(), &["a"]);
+    board(&machine.target(), &[]);
+    let stale = machine.dir().join("workbench.sqlite.pre-schema-19.bak");
+    fs::copy(machine.target(), &stale).unwrap();
+    machine.adopt().unwrap();
+    assert!(!stale.exists());
+    let files = machine.files();
+    let aside = |name: &&String| {
+        name.starts_with("workbench.sqlite.before-adoption-")
+            && name.ends_with(".pre-schema-19.bak")
+    };
+    assert_eq!(files.iter().filter(aside).count(), 1, "{files:?}");
+}
+
+/// `workspace export --profile-dir` and its siblings name a folder the app
+/// never opens, so opening the app is no advice there.
+#[test]
+fn a_named_folder_in_the_old_layout_gets_advice_that_works() {
+    let machine = Machine::new();
+    board(&machine.waylode(), &["a"]);
+    let said = settled_board_in(&machine.profile()).unwrap_err();
+    assert!(!said.contains("Open the Waylode app"), "{said}");
+    for path in [machine.waylode(), machine.target()] {
+        assert!(said.contains(&path.display().to_string()), "{said}");
+    }
+    fs::create_dir_all(machine.dir()).unwrap();
+    fs::rename(machine.waylode(), machine.target()).unwrap();
+    let board = settled_board_in(&machine.profile()).unwrap();
+    assert_eq!(titles(&board), ["a"]);
 }
 
 /// The path every opener asks for, end to end: the host brings the board over,

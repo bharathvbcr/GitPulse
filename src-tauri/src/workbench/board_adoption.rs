@@ -17,9 +17,13 @@
 //! - The earlier board is copied, never moved or changed.
 //! - It is adopted when there is no board yet, or the one there holds nothing a
 //!   person or an agent made. That empty board is kept as a backup.
-//! - A board that holds anything is never replaced or merged into.
+//! - A board that holds anything is never replaced or merged into. Deleted tasks
+//!   alone do not keep a new board from giving way to an older one with live tasks.
 //! - It is decided once. The answer is written beside the board, so a board
 //!   someone empties later stays empty.
+//! - A board counts as adopted when the one in place is seen to be the copy.
+//! - Tasks an earlier board has and this one lacks are named, also when an old
+//!   server adds them after the copy was made.
 //! - An earlier board that cannot be read is an error that names it, never an
 //!   empty board.
 
@@ -82,6 +86,35 @@ struct Record {
     source: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     older: Vec<OlderBoard>,
+    /// The id the store gave the copied board, by which it is known in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    board: Option<String>,
+    /// What `source` held when it was copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seen: Option<Tally>,
+}
+
+/// The tasks of a board. Any write to one raises the sum of the revisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Tally {
+    items: u64,
+    revisions: u64,
+}
+
+/// What a board holds, in the order in which it is worth keeping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Held {
+    Nothing,
+    /// Deleted tasks and workspaces, and what belongs to them.
+    OnlyDeleted,
+    Live,
+}
+
+impl Held {
+    /// Whether a board holding this makes room for one holding `other`.
+    fn gives_way_to(self, other: Self) -> bool {
+        self == Self::Nothing || (self == Self::OnlyDeleted && other == Self::Live)
+    }
 }
 
 /// Where an earlier build may have left this edition's board, newest first.
@@ -116,16 +149,30 @@ pub(crate) fn board_in(profile: &Path) -> PathBuf {
 }
 
 /// [`board_in`], refused while that profile's own earlier board still waits:
-/// an archive or a rebind would otherwise leave the person's tasks out.
+/// an archive or a rebind would otherwise leave the person's tasks out. The
+/// profile may be a folder someone named, which the app never opens.
 pub(crate) fn settled_board_in(profile: &Path) -> Result<PathBuf, String> {
     let board = board_in(profile);
-    pending(&board, &[profile.join("workbench.sqlite")])?;
+    let earlier = profile.join("workbench.sqlite");
+    pending(&board, std::slice::from_ref(&earlier)).map_err(|error| {
+        if crate::path_layout::state_dir().as_deref() == Some(profile) {
+            return error;
+        }
+        format!(
+            "{} has the layout of an earlier version: its task board is {}, and this version looks \
+             for it at {}. While nothing uses that folder, move the board there, with \
+             workbench.sqlite-wal and workbench.sqlite-shm if they exist, then try again.",
+            profile.display(),
+            earlier.display(),
+            board.display()
+        )
+    })?;
     Ok(board)
 }
 
 /// Adopts the first of `sources` that holds anything, by the rules above.
 pub(super) fn adopt(target: &Path, sources: &[PathBuf]) -> Result<(), String> {
-    adopt_with(target, sources, &|_| Ok(()))
+    adopt_with(target, sources, false, &|_| Ok(()))
 }
 
 /// The points a crash is tested at.
@@ -139,6 +186,7 @@ enum Step {
 fn adopt_with(
     target: &Path,
     sources: &[PathBuf],
+    leave: bool,
     reached: &dyn Fn(Step) -> Result<(), String>,
 ) -> Result<(), String> {
     let dir = target
@@ -168,51 +216,61 @@ fn adopt_with(
         return Ok(());
     }
 
-    if target.exists() && board_holds_content(target)? {
-        // The rename that puts the copy in place also takes it away, so an
-        // interrupted run that left no copy had finished the swap.
-        let interrupted = read_record(dir)?
-            .filter(|record| record.state == State::Adopting)
-            .filter(|_| matches!(leftovers(dir), Ok(left) if left.is_empty()));
+    let held = held_by(target)?;
+    let source = if leave || held == Held::Live {
+        None
+    } else {
+        match worth_most(&present)? {
+            None => return Ok(()),
+            found => found.filter(|(_, theirs)| held.gives_way_to(*theirs)),
+        }
+    };
+    let Some((source, theirs)) = source else {
+        // An interrupted run had finished the swap if the board is its copy.
+        let interrupted = read_record(dir)?.filter(|record| record.board.is_some());
         remove_leftovers(dir)?;
         let record = match interrupted {
-            Some(record) => Record {
+            Some(record) if board_id(target) == record.board => Record {
                 state: State::Adopted,
                 ..record
             },
-            None => Record {
+            _ => Record {
                 state: State::Kept,
                 source: None,
                 older: older_boards(&present, target),
+                board: None,
+                seen: None,
             },
         };
         return write_record(dir, &record);
-    }
-
-    let Some((source, items)) = first_with_content(&present)? else {
-        return Ok(());
     };
     let copy = dir.join(format!("workbench.sqlite.adopting.{}", std::process::id()));
     remove_leftovers(dir)?;
     let result = check_room(source, dir)
-        .and_then(|()| prepare_copy(source, &copy, items))
+        .and_then(|()| prepare_copy(source, &copy))
         .map_err(|error| not_adopted(source, &error))
-        .and_then(|()| {
+        .and_then(|seen| {
             reached(Step::Copied)?;
             let mut record = Record {
                 state: State::Adopting,
                 source: Some(source.clone()),
                 older: older_boards(&present, source),
+                board: board_id(&copy),
+                seen: Some(seen),
             };
             write_record(dir, &record)?;
             reached(Step::Recorded)?;
-            swap_in(&copy, target)?;
+            swap_in(&copy, target, theirs)?;
             reached(Step::Swapped)?;
+            if record.board.is_none() || board_id(target) != record.board {
+                return Err(not_adopted(source, "another board is in its place"));
+            }
             record.state = State::Adopted;
-            write_record(dir, &record)
+            write_record(dir, &record)?;
+            Ok(seen.items)
         });
     match &result {
-        Ok(()) => log::info!(
+        Ok(items) => log::info!(
             target: "workbench",
             "adopted the task board {} ({items} tasks) into {}",
             source.display(),
@@ -221,7 +279,7 @@ fn adopt_with(
         // What could not be removed now is removed by the next run.
         Err(_) => drop(remove_leftovers(dir)),
     }
-    result
+    result.map(drop)
 }
 
 /// Why this board must not be opened yet, for a process that does not own the
@@ -234,10 +292,14 @@ pub(super) fn pending(target: &Path, sources: &[PathBuf]) -> Result<(), String> 
         return Ok(());
     }
     let present = present(sources)?;
-    if present.is_empty() || (target.exists() && board_holds_content(target)?) {
+    if present.is_empty() {
         return Ok(());
     }
-    match first_with_content(&present)? {
+    let held = held_by(target)?;
+    if held == Held::Live {
+        return Ok(());
+    }
+    match worth_most(&present)?.filter(|(_, theirs)| held.gives_way_to(*theirs)) {
         None => Ok(()),
         Some((source, _)) => Err(format!(
             "The task board of an earlier version has not been brought over yet: {}. Open the \
@@ -259,21 +321,46 @@ fn present(sources: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     Ok(present)
 }
 
-fn board_holds_content(board: &Path) -> Result<bool, String> {
-    open_read_only(board)
-        .and_then(|conn| holds_content(&conn))
-        .map_err(|error| format!("cannot read the task board {}: {error}", board.display()))
+/// What the board at `target` holds; nothing when there is none.
+fn held_by(target: &Path) -> Result<Held, String> {
+    if !target.exists() {
+        return Ok(Held::Nothing);
+    }
+    inspect(target)
+        .map_err(|error| format!("cannot read the task board {}: {error}", target.display()))
 }
 
-/// Refuses before filling the disk: the copy, and the backup its upgrade takes.
-fn check_room(source: &Path, dir: &Path) -> Result<(), String> {
-    let board = fs::metadata(source)
-        .map_err(|error| error.to_string())?
-        .len();
+/// The random id the store gives every board with its notification settings.
+fn board_id(board: &Path) -> Option<String> {
+    open_read_only(board)
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT json_extract(body,'$.profile_id') FROM work_notification_settings",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .ok()
+}
+
+/// The disk space a copy of `source` takes, and, on an older schema, the backup
+/// its upgrade makes first. SQLite writes the copy anew, so none of it is shared.
+fn room(source: &Path) -> std::io::Result<u64> {
+    let board = fs::metadata(source)?.len();
     let mut log = source.as_os_str().to_owned();
     log.push("-wal");
     let log = fs::metadata(PathBuf::from(log)).map_or(0, |meta| meta.len());
-    let needed = board.saturating_add(log).saturating_mul(2);
+    let current = open_read_only(source)
+        .and_then(|conn| conn.query_row("SELECT version FROM work_meta", [], |row| row.get(0)))
+        .is_ok_and(|version: i64| version >= super::WORKBENCH_SCHEMA);
+    Ok(board
+        .saturating_add(log)
+        .saturating_mul(if current { 1 } else { 2 }))
+}
+
+/// Refuses before filling the disk.
+fn check_room(source: &Path, dir: &Path) -> Result<(), String> {
+    let needed = room(source).map_err(|error| error.to_string())?;
     match crate::sysload::free_bytes(dir).value() {
         Some(free) if free < needed => Err(format!(
             "copying it needs {} MB of free disk space and {} MB are free",
@@ -284,12 +371,48 @@ fn check_room(source: &Path, dir: &Path) -> Result<(), String> {
     }
 }
 
-/// What to tell the person about earlier boards that were left alone, or
-/// `None`. Read by the app when it opens the board, so the answer does not
-/// depend on which process made the decision.
-pub(super) fn notice(target: &Path) -> Option<String> {
-    let dir = target.parent()?;
-    let record = read_record(dir).ok().flatten()?;
+/// What to tell the person about earlier boards, each with its title. Read by
+/// the app when it opens the board, so the answer does not depend on which
+/// process made the decision.
+pub(super) fn notices(target: &Path) -> Vec<(&'static str, String)> {
+    let Some((dir, record)) = target
+        .parent()
+        .and_then(|dir| Some((dir, read_record(dir).ok()??)))
+    else {
+        return Vec::new();
+    };
+    [
+        ("Older task board", left_alone(dir, &record)),
+        ("Earlier task board changed", changed_since(dir, &record)),
+    ]
+    .into_iter()
+    .filter_map(|(title, said)| Some((title, said?)))
+    .collect()
+}
+
+/// The board this one was copied from has tasks this one never saw: an agent
+/// server of the earlier build still writes there, or that build was used again.
+fn changed_since(dir: &Path, record: &Record) -> Option<String> {
+    let (source, seen) = (record.source.as_ref()?, record.seen?);
+    let now = open_read_only(source).and_then(|conn| tally(&conn)).ok()?;
+    let what = match now.items.saturating_sub(seen.items) {
+        0 if now.revisions <= seen.revisions => return None,
+        0 => "tasks were changed there".to_string(),
+        1 => "1 task was added there".to_string(),
+        more => format!("{more} tasks were added there"),
+    };
+    Some(format!(
+        "After Waylode copied its tasks from {}, {what}. This board does not have that. An agent \
+         started by the earlier version may still be writing to it: restart your agents. Boards \
+         are never merged. To use that board instead of this one, quit Waylode and your agents, \
+         move {} to another folder, and open Waylode again.",
+        source.display(),
+        dir.display()
+    ))
+}
+
+/// The earlier boards that were not adopted and hold more than this one.
+fn left_alone(dir: &Path, record: &Record) -> Option<String> {
     let left: Vec<&OlderBoard> = record
         .older
         .iter()
@@ -352,6 +475,8 @@ fn read_record(dir: &Path) -> Result<Option<Record>, String> {
             state: State::Kept,
             source: None,
             older: Vec::new(),
+            board: None,
+            seen: None,
         }))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("cannot read {}: {error}", path.display())),
@@ -381,11 +506,13 @@ fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-fn holds_content(conn: &Connection) -> rusqlite::Result<bool> {
+/// What `conn` holds, by the tables that say so.
+fn holds(conn: &Connection) -> rusqlite::Result<Held> {
     let tables: Vec<String> = conn
         .prepare("SELECT name FROM sqlite_schema WHERE type='table'")?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    let mut held = Held::Nothing;
     for table in tables {
         let name = table.as_str();
         if name.starts_with("sqlite_")
@@ -394,21 +521,52 @@ fn holds_content(conn: &Connection) -> rusqlite::Result<bool> {
         {
             continue;
         }
-        let changed = if SEEDED_SETTINGS.contains(&name) {
-            " WHERE revision>1"
-        } else {
-            ""
-        };
         let quoted = name.replace('"', "\"\"");
-        if conn.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM \"{quoted}\"{changed})"),
-            [],
-            |row| row.get(0),
-        )? {
-            return Ok(true);
+        let any = |of: &str| -> rusqlite::Result<bool> {
+            conn.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM \"{quoted}\" WHERE {of})"),
+                [],
+                |row| row.get(0),
+            )
+        };
+        // Rows that belong to a deleted task or workspace are deleted with it.
+        let live = match name {
+            "work_items" | "work_workspaces" => "deleted=0",
+            "work_item_repositories" | "work_item_links" => {
+                "item_id IN (SELECT id FROM work_items WHERE deleted=0)"
+            }
+            "work_enhancement_queue" | "work_attention" => {
+                "task_id IN (SELECT id FROM work_items WHERE deleted=0)"
+            }
+            "work_workspace_repositories" => {
+                "workspace_id IN (SELECT id FROM work_workspaces WHERE deleted=0)"
+            }
+            _ if SEEDED_SETTINGS.contains(&name) => "revision>1",
+            _ => "1",
+        };
+        if any(live)? {
+            return Ok(Held::Live);
+        }
+        if !SEEDED_SETTINGS.contains(&name) && any("1")? {
+            held = Held::OnlyDeleted;
         }
     }
-    Ok(false)
+    Ok(held)
+}
+
+fn tally(conn: &Connection) -> rusqlite::Result<Tally> {
+    if count_items(conn)? == 0 {
+        return Ok(Tally {
+            items: 0,
+            revisions: 0,
+        });
+    }
+    conn.query_row("SELECT count(*),sum(revision) FROM work_items", [], |row| {
+        Ok(Tally {
+            items: row.get::<_, i64>(0)?.unsigned_abs(),
+            revisions: row.get::<_, i64>(1)?.unsigned_abs(),
+        })
+    })
 }
 
 /// How many tasks a board holds; zero for one that never had the table.
@@ -427,37 +585,35 @@ fn count_items(conn: &Connection) -> rusqlite::Result<u64> {
     .map(|count| count.unsigned_abs())
 }
 
-/// What a board holds: `None` for nothing, else its number of tasks.
-fn inspect(path: &Path) -> rusqlite::Result<Option<u64>> {
-    let conn = open_read_only(path)?;
-    if holds_content(&conn)? {
-        count_items(&conn).map(Some)
-    } else {
-        Ok(None)
-    }
+fn inspect(path: &Path) -> rusqlite::Result<Held> {
+    holds(&open_read_only(path)?)
 }
 
-fn first_with_content(present: &[PathBuf]) -> Result<Option<(&PathBuf, u64)>, String> {
+/// The first board with anything live in it, or else the first with anything.
+fn worth_most(present: &[PathBuf]) -> Result<Option<(&PathBuf, Held)>, String> {
+    let mut best: Option<(&PathBuf, Held)> = None;
     for source in present {
-        match inspect(source) {
-            Ok(Some(items)) => return Ok(Some((source, items))),
-            Ok(None) => {}
-            Err(error) => return Err(not_adopted(source, &error.to_string())),
+        let held = inspect(source).map_err(|error| not_adopted(source, &error.to_string()))?;
+        if held > best.map_or(Held::Nothing, |(_, best)| best) {
+            best = Some((source, held));
+        }
+        if held == Held::Live {
+            break;
         }
     }
-    Ok(None)
+    Ok(best)
 }
 
-/// The boards of `present` that hold a task `board` does not, or a later version
+/// The boards of `present` that hold a live task `board` does not, or a later version
 /// of one. The copy the profile migration made leaves its GitPulse original
 /// behind, which has nothing to offer.
 fn older_boards(present: &[PathBuf], board: &Path) -> Vec<OlderBoard> {
-    let known = revisions(board).unwrap_or_default();
+    let known = revisions(board, "").unwrap_or_default();
     present
         .iter()
         .filter(|path| *path != board)
         .filter_map(|path| {
-            let items = match revisions(path) {
+            let items = match revisions(path, " WHERE deleted=0") {
                 Ok(found) => {
                     let offers = found
                         .iter()
@@ -477,24 +633,27 @@ fn older_boards(present: &[PathBuf], board: &Path) -> Vec<OlderBoard> {
         .collect()
 }
 
-/// Every task of a board with its revision.
-fn revisions(board: &Path) -> rusqlite::Result<HashMap<String, i64>> {
+/// The tasks of a board, or those of them that `which` picks, with their revisions.
+fn revisions(board: &Path, which: &str) -> rusqlite::Result<HashMap<String, i64>> {
     let conn = open_read_only(board)?;
     if count_items(&conn)? == 0 {
         return Ok(HashMap::new());
     }
-    let mut rows = conn.prepare("SELECT id,revision FROM work_items")?;
+    let mut rows = conn.prepare(&format!("SELECT id,revision FROM work_items{which}"))?;
     let found = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     found.collect()
 }
 
 /// A verified copy of `source` at `copy`, on this build's schema and in one
-/// file. SQLite takes the snapshot, so what the source's write-ahead log holds
-/// is in it.
-fn prepare_copy(source: &Path, copy: &Path, items: u64) -> Result<(), String> {
+/// file, and what the source held then. SQLite takes the snapshot, so what the
+/// source's write-ahead log holds is in it.
+fn prepare_copy(source: &Path, copy: &Path) -> Result<Tally, String> {
     snapshot_sqlite(source, copy)?;
     restrict(copy).map_err(|error| error.to_string())?;
     verify_sqlite_integrity(copy)?;
+    let seen = open_read_only(copy)
+        .and_then(|conn| tally(&conn))
+        .map_err(|error| error.to_string())?;
     {
         let store = dc_store::Store::open(copy).map_err(|error| error.to_string())?;
         store
@@ -506,27 +665,29 @@ fn prepare_copy(source: &Path, copy: &Path, items: u64) -> Result<(), String> {
         "{}.pre-schema-",
         copy.file_name().unwrap_or_default().to_string_lossy()
     );
-    for file in leftovers(copy.parent().unwrap_or_else(|| Path::new(".")))? {
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
-        if name.starts_with(&own) {
-            fs::remove_file(&file).map_err(|error| error.to_string())?;
-        }
+    for file in named_like(copy.parent().unwrap_or_else(|| Path::new(".")), &own)? {
+        fs::remove_file(&file).map_err(|error| error.to_string())?;
     }
     let conn = Connection::open(copy).map_err(|error| error.to_string())?;
     fold_into_one_file(&conn).map_err(|error| error.to_string())?;
     let copied = count_items(&conn).map_err(|error| error.to_string())?;
     drop(conn);
-    if copied < items {
-        return Err(format!("the copy holds {copied} of its {items} tasks"));
+    if copied != seen.items {
+        return Err(format!(
+            "the copy holds {copied} of its {} tasks",
+            seen.items
+        ));
     }
     verify_sqlite_integrity(copy)?;
-    sync_file(copy).map_err(|error| error.to_string())
+    sync_file(copy).map_err(|error| error.to_string())?;
+    Ok(seen)
 }
 
-/// Puts `copy` at `target` in one rename. A board already there holds nothing;
+/// Puts `copy`, which holds `theirs`, at `target` in one rename. A board already
+/// there holds nothing, or only deleted tasks;
 /// it is backed up first, and no other process may have it open: one writing to
 /// the old file while the new one takes its name would corrupt the new one.
-fn swap_in(copy: &Path, target: &Path) -> Result<(), String> {
+fn swap_in(copy: &Path, target: &Path, theirs: Held) -> Result<(), String> {
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
     let failed = |error: std::io::Error| {
         format!(
@@ -534,8 +695,11 @@ fn swap_in(copy: &Path, target: &Path) -> Result<(), String> {
             target.display()
         )
     };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
     let held = if target.exists() {
-        Some(take_empty_board(target).map_err(|error| {
+        Some(take_empty_board(target, theirs, stamp).map_err(|error| {
             format!(
                 "the empty task board {} could not be replaced by the one from an earlier version: \
                  {error}. If another Waylode process or agent has it open, quit it and restart Waylode",
@@ -545,6 +709,16 @@ fn swap_in(copy: &Path, target: &Path) -> Result<(), String> {
     } else {
         None
     };
+    // An older build restores the newest of these over the board it finds.
+    for file in named_like(dir, "workbench.sqlite.pre-schema-")? {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let aside = name.replacen(
+            "workbench.sqlite.",
+            &format!("workbench.sqlite.before-adoption-{stamp}."),
+            1,
+        );
+        fs::rename(&file, dir.join(aside)).map_err(failed)?;
+    }
     // What the old board's log leaves belongs to nothing now: that board is
     // folded into one file and held, or is not there.
     for file in beside(target).map_err(failed)? {
@@ -575,9 +749,9 @@ fn beside(board: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// Opens the board so that nothing else can, checks again that it holds
-/// nothing, and writes the backup of it.
-fn take_empty_board(target: &Path) -> Result<Connection, String> {
+/// Opens the board so that nothing else can, checks again that it gives way to
+/// one holding `theirs`, and writes the backup of it.
+fn take_empty_board(target: &Path, theirs: Held, stamp: u128) -> Result<Connection, String> {
     let sql = |error: rusqlite::Error| error.to_string();
     let conn = Connection::open_with_flags(
         target,
@@ -592,12 +766,9 @@ fn take_empty_board(target: &Path) -> Result<Connection, String> {
     fold_into_one_file(&conn).map_err(sql)?;
     conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;")
         .map_err(sql)?;
-    if holds_content(&conn).map_err(sql)? {
+    if !holds(&conn).map_err(sql)?.gives_way_to(theirs) {
         return Err("something was added to it meanwhile".into());
     }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis());
     let backup = target.with_file_name(format!("workbench.sqlite.before-adoption-{stamp}.bak"));
     let name = backup
         .to_str()
@@ -626,15 +797,21 @@ fn fold_into_one_file(conn: &Connection) -> rusqlite::Result<()> {
 /// Copies an interrupted run left, and what SQLite and the upgrade wrote beside
 /// them. Read under the lock, so none belongs to a run still going.
 fn leftovers(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut found = named_like(dir, "workbench.sqlite.adopting.")?;
+    found.extend(
+        named_like(dir, RECORD)?
+            .into_iter()
+            .filter(|path| path.extension().is_some_and(|e| e == "partial")),
+    );
+    Ok(found)
+}
+
+fn named_like(dir: &Path, start: &str) -> Result<Vec<PathBuf>, String> {
     let failed = |error: std::io::Error| format!("cannot read {}: {error}", dir.display());
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).map_err(failed)? {
         let entry = entry.map_err(failed)?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("workbench.sqlite.adopting.")
-            || (name.starts_with(RECORD) && name.ends_with(".partial"))
-        {
+        if entry.file_name().to_string_lossy().starts_with(start) {
             found.push(entry.path());
         }
     }

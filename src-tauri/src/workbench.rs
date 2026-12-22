@@ -652,8 +652,8 @@ impl WorkbenchState {
             // until it is fixed rather than leaving reads against an old schema.
             upgrade_owned_profile(&store, &path)?;
             if self.0.path.is_none() {
-                if let Some(notice) = board_adoption::notice(&path) {
-                    crate::supervisor::note_degraded("Older task board", &notice);
+                for (title, notice) in board_adoption::notices(&path) {
+                    crate::supervisor::note_degraded(title, &notice);
                 }
             }
             *guard = Some(store);
