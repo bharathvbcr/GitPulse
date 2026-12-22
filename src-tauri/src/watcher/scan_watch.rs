@@ -293,6 +293,7 @@ pub(crate) fn configured_combined_cap() -> usize {
 /// Reserves a minimum Tier 3 floor ([`DEFAULT_TIER3_SCAN_FLOOR`]) whenever
 /// `combined_cap > 0` so high tab counts never starve background scan watches
 /// to zero. Setting `combined_cap == 0` explicitly disables scan watches.
+#[cfg(test)]
 pub(crate) fn effective_cap(active_tab_streams: usize, combined_cap: usize) -> usize {
     if combined_cap == 0 {
         return 0;

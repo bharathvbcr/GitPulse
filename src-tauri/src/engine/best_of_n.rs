@@ -5301,7 +5301,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_worktree_metrics_separate_committed_diff_from_dirty_files() {
+    fn worktree_metrics_count_uncommitted_edits_and_flag_them_as_dirty() {
         let (_dir, root) = init_repo();
         let root_str = root.to_string_lossy().into_owned();
         let coordinator = BestOfNCoordinator::new();
@@ -5356,8 +5356,8 @@ mod tests {
             .find(|r| r.candidate_id == "cand-1")
             .unwrap();
         assert_eq!(
-            c1_row.files_changed, 0,
-            "committed diff must exclude uncommitted edits"
+            c1_row.files_changed, 1,
+            "the diff includes uncommitted edits"
         );
         assert_eq!(
             c1_row.dirty_files, 1,

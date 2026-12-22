@@ -260,7 +260,9 @@ mod tests {
         assert!(panicked.is_err());
         claim(repo, "claude:one", "feat/child").expect("a panic releases the hold");
 
-        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let mut gone =
+            crate::procguard::LockedSpawn::spawn_locked(&mut std::process::Command::new("true"))
+                .unwrap();
         let pid = gone.id();
         gone.wait().unwrap();
         let (_, lanes_dir) = lanes_dir_for_repo(repo).unwrap();

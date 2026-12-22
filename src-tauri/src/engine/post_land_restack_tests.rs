@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
+use crate::procguard::LockedSpawn as _;
 use std::cell::RefCell;
 
 type Hook = Box<dyn FnMut(&str)>;
@@ -1267,7 +1268,7 @@ fn landing_a_parent_restacks_what_it_can_and_loses_nothing() {
         .current_dir(&busy)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
-        .spawn()
+        .spawn_locked()
         .unwrap();
 
     let restacked = ["feat/one", "feat/two", "feat/three", "feat/sibling"];
@@ -1663,7 +1664,7 @@ fn an_interrupted_restack_is_reported_and_never_continued() {
     // The process goes on after a panic, and nobody works on the restack any more.
     assert!(records(repo.path()).unwrap()[0].interrupted);
 
-    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    let mut gone = std::process::Command::new("true").spawn_locked().unwrap();
     let pid = gone.id();
     gone.wait().unwrap();
     let crashed = Stored {

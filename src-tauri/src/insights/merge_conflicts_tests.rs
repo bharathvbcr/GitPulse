@@ -443,8 +443,14 @@ fn a_pair_turned_round_is_another_question() {
     let (one, other) = (git(&a, &b), git(&b, &a));
     assert_ne!(one, other, "the order no longer matters to git");
     for _ in 0..2 {
-        assert_eq!(verdicts(&root, &[(&a, &b)], deadline), [one.clone()]);
-        assert_eq!(verdicts(&root, &[(&b, &a)], deadline), [other.clone()]);
+        assert_eq!(
+            verdicts(&root, &[(&a, &b)], deadline),
+            std::slice::from_ref(&one)
+        );
+        assert_eq!(
+            verdicts(&root, &[(&b, &a)], deadline),
+            std::slice::from_ref(&other)
+        );
     }
 }
 

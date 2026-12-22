@@ -31,6 +31,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 pub(super) type Oid = gix::ObjectId;
+/// Merges each file asked for, or says which it could not.
+type ResolveContents<'a> = dyn FnMut(&[Content]) -> Result<Vec<Option<Oid>>, String> + 'a;
 
 const TREE: u32 = 0o040000;
 const FILE: u32 = 0o100644;
@@ -231,7 +233,7 @@ impl Planner {
         base: Oid,
         m: Oid,
         n: Oid,
-        resolve: &mut dyn FnMut(&[Content]) -> Result<Vec<Option<Oid>>, String>,
+        resolve: &mut ResolveContents<'_>,
     ) -> Result<Option<Oid>, String> {
         let walk = self.walk([Some(base), Some(m), Some(n)], 0)?;
         if walk.needs_git
@@ -834,7 +836,7 @@ fn canonical(mode: u32) -> u32 {
 }
 
 /// The entries of three trees side by side, by name.
-fn zip<'t>(trees: [&'t Tree; 3]) -> Vec<(&'t [u8], [Option<Entry>; 3])> {
+fn zip(trees: [&Tree; 3]) -> Vec<(&[u8], [Option<Entry>; 3])> {
     let mut at = [0usize; 3];
     let mut out = Vec::with_capacity(trees[0].len().max(trees[1].len()));
     loop {

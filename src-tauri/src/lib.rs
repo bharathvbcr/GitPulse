@@ -228,7 +228,7 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if sysload::should_emit_pulse(guard.as_ref(), &pulse) {
-                *guard = Some(pulse.clone());
+                *guard = Some(pulse);
                 true
             } else {
                 false

@@ -2157,7 +2157,7 @@ fn register_or_update_lane_with_owner_and_file_symbols(
         if !clean_syms.is_empty() {
             symbols_set.extend(clean_syms.iter().cloned());
             let entry = file_symbols_clean.entry(clean_path).or_default();
-            let merged: BTreeSet<String> = entry.drain(..).chain(clean_syms.into_iter()).collect();
+            let merged: BTreeSet<String> = entry.drain(..).chain(clean_syms).collect();
             *entry = merged.into_iter().collect();
         }
     }

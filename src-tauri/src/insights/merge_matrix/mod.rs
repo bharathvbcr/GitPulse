@@ -670,7 +670,7 @@ fn read_attributes<'c>(
     if !run.success || fields.len() != wanted.len() * 3 + 1 {
         return Err("git check-attr did not answer for every path".into());
     }
-    for (path, row) in wanted.into_iter().zip(fields.chunks_exact(3)) {
+    for (path, row) in wanted.into_iter().zip(fields.as_chunks::<3>().0) {
         if row[0] != path {
             return Err("git check-attr answered for another path".into());
         }

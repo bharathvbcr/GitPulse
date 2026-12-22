@@ -4131,7 +4131,7 @@ mod tests {
         };
 
         for i in 0..(MAX_PULSE_HISTORY + 15) {
-            let mut p = base.clone();
+            let mut p = base;
             p.cpu_pct = Some(i as f64);
             p.snapshot_seq = Some(i as u64);
             push_pulse_history(&mut ring, &mut last_seq, p);
@@ -4146,17 +4146,17 @@ mod tests {
         // Reader ticks with unchanged snapshot_seq are deduplicated.
         let mut reader_ring = VecDeque::with_capacity(MAX_PULSE_HISTORY);
         let mut reader_seq = None;
-        let mut r1 = base.clone();
+        let mut r1 = base;
         r1.role = Role::Reader;
         r1.snapshot_seq = Some(42);
-        push_pulse_history(&mut reader_ring, &mut reader_seq, r1.clone());
+        push_pulse_history(&mut reader_ring, &mut reader_seq, r1);
         push_pulse_history(&mut reader_ring, &mut reader_seq, r1);
         assert_eq!(reader_ring.len(), 1);
 
         // Repeated non-live ticks collapse to a single gap entry.
-        let mut dead = base.clone();
+        let mut dead = base;
         dead.state = SensorState::Dead;
-        push_pulse_history(&mut reader_ring, &mut reader_seq, dead.clone());
+        push_pulse_history(&mut reader_ring, &mut reader_seq, dead);
         push_pulse_history(&mut reader_ring, &mut reader_seq, dead);
         assert_eq!(reader_ring.len(), 2);
     }
@@ -4202,7 +4202,7 @@ mod tests {
 
         // Steady tick with updated age_ms, snapshot_seq, sub-rounding jitter,
         // and non-status-bar metrics must NOT emit.
-        let mut steady = base.clone();
+        let mut steady = base;
         steady.age_ms = Some(2_100);
         steady.snapshot_seq = Some(2);
         steady.cpu_pct = Some(25.3);
@@ -4213,28 +4213,28 @@ mod tests {
         assert!(!should_emit_pulse(Some(&base), &steady));
 
         // Governor admission refusal (StatusBar forced-visibility override) emits immediately.
-        let mut refused = base.clone();
+        let mut refused = base;
         refused.governor.admit = false;
         assert!(should_emit_pulse(Some(&base), &refused));
 
         // Governor refusal notice emits immediately.
-        let mut notice = refused.clone();
+        let mut notice = refused;
         notice.governor.notice = true;
         assert!(should_emit_pulse(Some(&refused), &notice));
 
         // Governor override toggle emits immediately.
-        let mut overridden = refused.clone();
+        let mut overridden = refused;
         overridden.governor.overridden = true;
         assert!(should_emit_pulse(Some(&refused), &overridden));
 
         // Pressure / level tier change emits immediately.
-        let mut warn_level = base.clone();
+        let mut warn_level = base;
         warn_level.level = Some(Level::Warn);
         warn_level.pressure = PressureInput::Warn;
         assert!(should_emit_pulse(Some(&base), &warn_level));
 
         // Displayed CPU % change emits immediately.
-        let mut cpu_moved = base.clone();
+        let mut cpu_moved = base;
         cpu_moved.cpu_pct = Some(26.0);
         assert!(should_emit_pulse(Some(&base), &cpu_moved));
     }
