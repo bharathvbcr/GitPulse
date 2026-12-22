@@ -77,7 +77,8 @@ import {
 import { shallowRecordListEqual } from "../repos/statusPoll";
 import { readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence } from "../runtime/loadCadence";
-import { parseRemoteList, type RemoteChange, type RemoteInfo } from "../repos/remotes";
+import { parseRemoteList, type FetchOptions, type RemoteChange, type RemoteInfo } from "../repos/remotes";
+export type { FetchOptions };
 import { parseConfigEntries, type ConfigEntry, type ConfigScope } from "../repos/repoConfig";
 export type { ConfigEntry, ConfigScope };
 import { parseSubmoduleList, type SubmoduleChange, type SubmoduleInfo } from "../repos/submodules";
@@ -1459,11 +1460,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating(mode === "squash" ? "merge-squash" : "merge", branchName, (path) =>
         invokeFn("cmd_merge_branch", { repoPath: path, branchName, mode }),
       ),
-    fetch: async (remote?: string, target?: MutationTarget | null) =>
+    fetch: async (remote?: string, target?: MutationTarget | null, options?: FetchOptions) =>
       runMutating(
         "fetch",
         remote ?? "origin",
-        (path) => invokeFn("cmd_fetch", { repoPath: path, remote }),
+        (path) =>
+          invokeFn("cmd_fetch", {
+            repoPath: path,
+            remote,
+            ...(options ? { options } : {}),
+          }),
         { target },
       ),
     pull: async (

@@ -60,10 +60,13 @@
     describeRemotes,
     hasSplitUrls,
     isDestructiveRemoteChange,
+    MAX_FETCH_DEEPEN,
+    parseFetchDeepen,
     remoteChangeConsequence,
     remoteHost,
     validateRemoteName,
     validateRemoteUrl,
+    type FetchOptions,
     type RemoteChange,
     type RemoteInfo,
   } from "../repos/remotes";
@@ -133,6 +136,14 @@
   type PullStrategy = "config" | "merge" | "rebase";
   let pullStrategy = $state<PullStrategy>("config");
   let pullRebaseConfig = $state<string | null>(null);
+  let fetchRemote = $state("");
+  let fetchPrune = $state(true);
+  let fetchTags = $state(false);
+  let fetchPruneTags = $state(false);
+  let fetchDeepen = $state("");
+  let fetchUnshallow = $state(false);
+  const parsedFetchDeepen = $derived(fetchUnshallow ? null : parseFetchDeepen(fetchDeepen));
+  const fetchDeepenInvalid = $derived(parsedFetchDeepen === "invalid");
   let autoFetchOn = $state(false);
   let autoFetchMinutes = $state(DEFAULT_AUTO_FETCH_MINUTES);
   const changedPaths = $derived([...new Set($repoStore.statuses.map((status) => status.path))]);
@@ -192,6 +203,12 @@
     stashPaths = [];
     pullStrategy = "config";
     pullRebaseConfig = null;
+    fetchRemote = "";
+    fetchPrune = true;
+    fetchTags = false;
+    fetchPruneTags = false;
+    fetchDeepen = "";
+    fetchUnshallow = false;
     identityNameDraft = "";
     identityEmailDraft = "";
     identityNameSaved = "";
@@ -267,6 +284,18 @@
     await run("pull", () => repoStore.pull(undefined, undefined, rebase));
   }
 
+  async function fetchWithOptions() {
+    if (parsedFetchDeepen === "invalid") return;
+    const options: FetchOptions = {
+      prune: fetchPruneTags ? true : fetchPrune,
+      tags: fetchTags,
+      prune_tags: fetchPruneTags,
+      deepen: fetchUnshallow ? null : parsedFetchDeepen,
+      unshallow: fetchUnshallow,
+    };
+    await run("fetch", () => repoStore.fetch(fetchRemote || undefined, undefined, options));
+  }
+
   function setAutoFetch(enabled: boolean, minutes: number) {
     const path = repoPath;
     if (!path) return;
@@ -297,6 +326,9 @@
           const list = await repoStore.listRemotes();
           if (!active.isLive()) return;
           remotes = list.remotes;
+          if (fetchRemote && !list.remotes.some((r) => r.name === fetchRemote)) {
+            fetchRemote = "";
+          }
           remotesTruncated = list.truncated;
           remotesError = null;
         } catch (err) {
@@ -577,6 +609,80 @@
           <RefreshCw size={11} />
         </button>
       </header>
+
+      <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textMuted">
+        <label class="inline-flex items-center gap-1.5">
+          Fetch
+          <select class="gp-select" data-size="sm" bind:value={fetchRemote} aria-label="Fetch remote" disabled={busy !== null || remotes.length === 0}>
+            <option value="">All remotes</option>
+            {#each remotes as r (r.name)}
+              <option value={r.name}>{r.name}</option>
+            {/each}
+          </select>
+        </label>
+        <span title={fetchPruneTags ? "Prune tags requires --prune, so prune stays enabled." : "Remove remote-tracking references that no longer exist on the remote (--prune)."}>
+          <Checkbox
+            label="Prune"
+            checked={fetchPrune || fetchPruneTags}
+            disabled={busy !== null || fetchPruneTags}
+            onchange={(next) => (fetchPrune = next)}
+          />
+        </span>
+        <Checkbox
+          label="Tags"
+          checked={fetchTags}
+          disabled={busy !== null}
+          onchange={(next) => (fetchTags = next)}
+        />
+        <span title="Remove local tags absent from the remote (--prune-tags; enables --prune).">
+          <Checkbox
+            label="Prune tags"
+            checked={fetchPruneTags}
+            disabled={busy !== null}
+            onchange={(next) => {
+              fetchPruneTags = next;
+              if (next) fetchPrune = true;
+            }}
+          />
+        </span>
+        <label class="inline-flex items-center gap-1" title="Deepen a shallow repository by N commits (--deepen).">
+          Deepen
+          <input
+            type="text"
+            inputmode="numeric"
+            placeholder="—"
+            class="gp-field w-16 font-mono text-meta!"
+            aria-label="Deepen commit count"
+            aria-invalid={fetchDeepenInvalid ? "true" : undefined}
+            bind:value={fetchDeepen}
+            disabled={busy !== null || fetchUnshallow}
+          />
+        </label>
+        <span title="Convert a shallow repository into a full clone (--unshallow).">
+          <Checkbox
+            label="Unshallow"
+            checked={fetchUnshallow}
+            disabled={busy !== null}
+            onchange={(next) => {
+              fetchUnshallow = next;
+              if (next) fetchDeepen = "";
+            }}
+          />
+        </span>
+        <span class="flex-1"></span>
+        {#if fetchDeepenInvalid}
+          <span role="alert" class="text-danger">1–{MAX_FETCH_DEEPEN.toLocaleString()}</span>
+        {/if}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={busy !== null || remotes.length === 0 || fetchDeepenInvalid}
+          onclick={() => void fetchWithOptions()}
+        >
+          {#if busy === "fetch"}<Loader2 size={11} class="animate-spin" />{:else}<Download size={11} />{/if} Fetch
+        </button>
+      </div>
 
       <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textMuted">
         <label class="inline-flex items-center gap-1.5">
