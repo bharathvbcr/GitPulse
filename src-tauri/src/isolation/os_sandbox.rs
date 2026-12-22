@@ -3167,11 +3167,12 @@ print("ALL_BWRAP_ASSERTIONS_PASSED")
     fn linux_falls_back_to_landlock_when_apparmor_blocks_bwrap_userns() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
-        let ssh = tmp.path().join("ssh");
         std::fs::create_dir_all(&repo).unwrap();
-        std::fs::create_dir_all(&ssh).unwrap();
 
-        let mut spec = sample_spec(&repo, &repo.join(".git"), &ssh);
+        // Where a home folder is: the test's own temporary folder can be inside
+        // /tmp, which a contained session may use, and that is refused (below).
+        let ssh = Path::new("/home/someone/.ssh");
+        let mut spec = sample_spec(&repo, &repo.join(".git"), ssh);
         spec.owner = SandboxOwner::WaylodeBwrap;
         spec.egress.mode = EgressMode::DenyAll;
 
@@ -3195,6 +3196,15 @@ print("ALL_BWRAP_ASSERTIONS_PASSED")
         let policy: crate::isolation::landlock::LandlockSeccompPolicy =
             serde_json::from_str(&wrapped.args[2]).unwrap();
         assert!(policy.deny_all_sockets);
+
+        // Landlock cannot hide a secret inside a folder it allows.
+        spec.deny_read = vec![repo.join(".env").to_string_lossy().into_owned()];
+        let refused =
+            wrap_linux_command_with_probe("/bin/echo", &["hi".into()], &spec, &probe).unwrap_err();
+        assert!(
+            refused.contains("cannot exclude denied secret path"),
+            "{refused}"
+        );
     }
 
     /// Landlock cannot keep part of a writable folder read-only, so a repository is refused
