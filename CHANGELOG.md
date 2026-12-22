@@ -65,6 +65,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A resolved conflict no longer lands past the repository's commit hooks.** The
+  landing queue already refuses to write a merge commit where a commit hook is set
+  up, because it would not run. A conflict resolved from a proposal skipped that
+  check. It is refused in the same way now, and the proposal stays.
+
 - **The work of lanes that lose a best-of-N race is kept.** Promoting a winner or
   cancelling a race removed the other lanes with their commits and uncommitted files.
   Waylode now saves both first, under

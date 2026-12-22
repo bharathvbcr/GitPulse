@@ -1770,6 +1770,16 @@ impl LandQueueRegistry {
         let message =
             apply_provenance_trailers(&req.repo, &raw_message, effective_session.as_ref());
 
+        // The commit below runs no hook, so like any other landing it is refused
+        // where one is set up. The proposal stays.
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(&req.repo, args);
+        let hooks = active_commit_hooks(&req.repo, &mut gate).map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?;
+        if !hooks.is_empty() {
+            return Err(LandError::CommitHooks { hooks });
+        }
+
         let mut quarantine = QuarantineSession::open(&req.repo, Instant::now() + DEFAULT_TIMEOUT)?;
         if !quarantine.commit_exists(&pkg.summary.source_commit_oid)? {
             return Err(LandError::InvalidArgument {
@@ -10784,6 +10794,63 @@ main = "require_full_suite"
         let body = git(repo, &["show", "-s", "--format=%B", &outcome.landed_oid]);
         assert!(body.contains("Resolver: test-model"), "{body}");
         assert!(body.contains("Requested-By: tester"), "{body}");
+    }
+
+    /// A resolved proposal is committed without running hooks, so it is refused
+    /// where a commit hook is set up, and nothing is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_resolved_proposal_does_not_land_past_a_commit_hook() {
+        use crate::engine::land_proposals::{FileResolutionVerdict, LandAnswer};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = init_repo();
+        let repo = dir.path();
+        let (main_oid, _feat_oid, summary, built) = setup_conflict_proposal_fixture(repo);
+        let hook = repo.join(".git/hooks/commit-msg");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let registry = LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_scratch, _candidate| Ok(())),
+        );
+        let refused = registry
+            .land_resolved_proposal(ResolvedProposalLandRequest {
+                repo: repo.to_path_buf(),
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                expected_target_tip_oid: main_oid.clone(),
+                tree_oid: built.tree_oid.clone(),
+                answer: LandAnswer {
+                    files: built
+                        .keys
+                        .iter()
+                        .cloned()
+                        .map(|k| FileResolutionVerdict::proposed_by_model(k, None, None))
+                        .collect(),
+                },
+                resolver: "test-model".to_string(),
+                requested_by: "tester".to_string(),
+                commit_message: None,
+                session: None,
+                resolver_session: None,
+                cancel: None,
+            })
+            .unwrap_err();
+
+        assert!(
+            matches!(&refused, LandError::CommitHooks { hooks } if hooks.iter().any(|h| h.contains("commit-msg"))),
+            "{refused:?}"
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), main_oid);
+        assert_eq!(
+            git(repo, &["rev-parse", &summary.ref_name]),
+            summary.proposal_commit_oid,
+            "the proposal stays"
+        );
     }
 
     #[test]
