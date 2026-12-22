@@ -597,10 +597,6 @@ pub fn new_shared_telemetry() -> SharedSessionTelemetry {
     ))
 }
 
-/// A session's PTY master. `None` once its console was closed because the
-/// shell had exited (Windows: see `close_console_when_the_shell_exits`); a
-/// resize or a size read then answers that the terminal has closed. On Unix it
-/// is always `Some`.
 /// The pipes that attach a sandboxed session's network. Only Linux has them.
 #[cfg(target_os = "linux")]
 type SandboxPipes = crate::isolation::os_sandbox::BwrapSlirpPipes;
@@ -626,6 +622,10 @@ fn offer<T>(
     Ok(spawn())
 }
 
+/// A session's PTY master. `None` once its console was closed because the
+/// shell had exited (Windows: see `close_console_when_the_shell_exits`); a
+/// resize or a size read then answers that the terminal has closed. On Unix it
+/// is always `Some`.
 type SharedMaster = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
 
 /// What a resize or size read of a closed terminal answers.

@@ -50,6 +50,11 @@ const MAX_REQUEST_LINE_BYTES: usize = 1536 * 1024;
 const MAX_CONCURRENT_SIGNING_CONNS: usize = 32;
 const SIGNING_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const HOST_SIGN_TIMEOUT: Duration = Duration::from_secs(15);
+/// `gpg` may ask the person for a passphrase first.
+const HOST_GPG_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a request waits for its signature: longer than any host signer has,
+/// so the signer's own answer arrives.
+const SIGNING_ANSWER_TIMEOUT: Duration = Duration::from_secs(135);
 
 static SIGNING_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -548,7 +553,7 @@ impl HostSigner {
                 sign_with_ssh_keygen(program, key_path, payload)
             }
             Self::Gpg { key_id, program } => {
-                sign_with_gpg(program, key_id.as_deref(), payload, HOST_SIGN_TIMEOUT)
+                sign_with_gpg(program, key_id.as_deref(), payload, HOST_GPG_TIMEOUT)
             }
         }
     }
@@ -1230,7 +1235,7 @@ fn send_signing_request(
         {
             let mut stream = std::os::unix::net::UnixStream::connect(sock)
                 .map_err(|e| format!("cannot connect to signing broker socket: {e}"))?;
-            let _ = stream.set_read_timeout(Some(SIGNING_IO_TIMEOUT));
+            let _ = stream.set_read_timeout(Some(SIGNING_ANSWER_TIMEOUT));
             let _ = stream.set_write_timeout(Some(SIGNING_IO_TIMEOUT));
             stream
                 .write_all(&line)
@@ -1252,7 +1257,7 @@ fn send_signing_request(
         let addr = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
         let mut stream = std::net::TcpStream::connect(addr)
             .map_err(|e| format!("cannot connect to signing broker TCP endpoint: {e}"))?;
-        let _ = stream.set_read_timeout(Some(SIGNING_IO_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(SIGNING_ANSWER_TIMEOUT));
         let _ = stream.set_write_timeout(Some(SIGNING_IO_TIMEOUT));
         stream
             .write_all(&line)
@@ -1297,7 +1302,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gpg = fake_gpg(dir.path(), "cat; echo \" $*\"; echo SIG_CREATED >&2");
         let (signature, status) =
-            sign_with_gpg(&gpg, Some(" KEY "), b"payload", HOST_SIGN_TIMEOUT).expect("signed");
+            sign_with_gpg(&gpg, Some(" KEY "), b"payload", HOST_GPG_TIMEOUT).expect("signed");
         assert_eq!(
             String::from_utf8_lossy(&signature),
             "payload --status-fd=2 -bsa -u KEY\n"
