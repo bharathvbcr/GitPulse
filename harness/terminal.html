@@ -5370,7 +5370,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("a worker that stops answering is given up, and the terminal goes on in xterm", () => went, () => JSON.stringify(get(terminalEngineStatus)));
           check("it shows all the host kept, each line once, also what was printed into the silence", () => ["before the view", "on rust", "into the silence"].every((part) => times(`loss-1 ${part}`) === 1), text);
           const note = visible("[data-terminal-engine-note]")[0]?.textContent ?? "";
-          if (neverRuns) check("the terminal says that its engine didn't start, and nothing about older output", () => /didn't start/.test(note) && !/Older output/.test(note), () => note);
+          // Only a terminal that had to change says so: one opened after the refusal starts in xterm.
+          const notes = [...document.querySelectorAll("[data-terminal-engine-note]")].map((el) => el.textContent);
+          if (neverRuns) check("a terminal that had to change says that its engine didn't start, and nothing about older output", () => notes.length > 0 && notes.every((one) => /didn't start/.test(one) && !/Older output/.test(one)), () => JSON.stringify(notes));
           else check("the terminal says that its engine stopped, and what of the typing may be lost", () => /engine stopped/.test(note) && /3 keystrokes may not have reached/.test(note) === (loss === "hang"), () => note);
           check("clipboard writes from before the view are not done again", () => visible('[data-testid="terminal-osc52-ask"]').length === 0);
           printTo("loss-1", "loss-1 after\r\n");
