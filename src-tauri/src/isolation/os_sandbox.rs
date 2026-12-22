@@ -3746,7 +3746,7 @@ print("PROXIED_ALLOWED_OK")
         assert!(sbpl.contains("(deny network*)"));
         assert!(sbpl.contains(&format!(
             "(allow network-outbound (remote unix-socket (path-literal \"{}\")))",
-            sock_path.display()
+            escape_sbpl_string(&sock_path.to_string_lossy())
         )));
 
         let bwrap = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();

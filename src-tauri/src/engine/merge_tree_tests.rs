@@ -844,7 +844,9 @@ fn a_busy_pool_falls_back_loudly_and_the_report_names_the_reason() {
     assert!(ScratchFallback::PoolBusy.note().contains("pool busy"));
     assert!(report.verified, "the verifier ran and passed");
     assert!(
-        !seen.unwrap().starts_with(&pool_root),
+        !seen
+            .unwrap()
+            .starts_with(crate::test_support::plain_git_path(&pool_root)),
         "a busy pool must not be used"
     );
     lock_file.unlock().unwrap();
@@ -928,7 +930,9 @@ fn bounded_scratch_pool_allows_two_concurrent_verifiers_and_falls_back_on_low_di
         "concurrent pooled verifiers must use distinct scratch worktrees"
     );
     assert!(
-        paths.iter().all(|p| p.starts_with(&pool_root)),
+        paths
+            .iter()
+            .all(|p| p.starts_with(crate::test_support::plain_git_path(&pool_root))),
         "both scratch paths must live under pool root: {paths:?}"
     );
 

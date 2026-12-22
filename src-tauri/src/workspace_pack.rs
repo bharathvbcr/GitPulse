@@ -1044,6 +1044,8 @@ mod tests {
             store_b.latest_repo_root().unwrap().as_deref(),
             Some(repo_b_canon.to_string_lossy().as_ref())
         );
+        // Windows lets nobody replace a database that is still open.
+        drop(store_b);
 
         // Verify unpacked refs JSON exists.
         assert!(repo_b_canon
