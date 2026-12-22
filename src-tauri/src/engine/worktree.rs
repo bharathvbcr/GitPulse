@@ -840,10 +840,42 @@ pub(crate) struct ParsedWorktree {
 /// second read as an unknown line, or as a bogus entry), and a trailing space
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
+    #[cfg(test)]
+    listing_log::record(repo);
     if let Some(entries) = read_worktree_entries_in_process(repo)? {
         return Ok(entries);
     }
     read_worktree_entries_cli(repo)
+}
+
+/// How often each repository's worktree list was read, whichever route
+/// [`read_worktree_entries`] took: the in-process one leaves nothing in the
+/// process spawn log.
+#[cfg(test)]
+mod listing_log {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    static READS: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+
+    fn key(repo: &Path) -> PathBuf {
+        crate::engine::process::canonicalize_plain(repo).unwrap_or_else(|_| repo.to_path_buf())
+    }
+
+    pub(super) fn record(repo: &Path) {
+        let mut reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
+        *reads.get_or_insert_default().entry(key(repo)).or_default() += 1;
+    }
+
+    pub(super) fn reads_of(repo: &Path) -> usize {
+        let reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
+        reads
+            .as_ref()
+            .and_then(|reads| reads.get(&key(repo)))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 fn read_worktree_entries_cli(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
@@ -14854,14 +14886,27 @@ some-future-field whatever
         }
     }
 
-    /// `worktree list` processes run in `root`.
+    /// Reads of `root`'s worktree list so far, in-process or by `git`.
     fn listings_in(root: &Path) -> usize {
-        crate::engine::process::spawn_log::spawns_in(root)
-            .iter()
-            .filter(|argv| {
-                argv.iter().any(|a| a == "list") && argv.iter().any(|a| a == "--porcelain")
-            })
-            .count()
+        listing_log::reads_of(root)
+    }
+
+    /// The counter the sharing tests rely on moves by one for either route.
+    #[test]
+    fn a_read_of_the_worktree_list_is_counted_once_by_either_route() {
+        let (main, _parent, _linked) = repo_with_worktrees(1);
+        let root = plain(main.path());
+        let read = || {
+            let before = listings_in(&root);
+            let (entries, labels) =
+                crate::engine::process::spawn_labels_during(|| read_worktree_entries(&root));
+            assert_eq!(entries.expect("listed").len(), 2);
+            (listings_in(&root) - before, labels.len())
+        };
+        assert_eq!(read(), (1, 0), "in-process: one read, no git");
+        // A configured core.worktree is a layout the in-process reader leaves to git.
+        git_in(&root, &["config", "core.worktree", root.to_str().unwrap()]);
+        assert_eq!(read(), (1, 1), "through git: one read, one process");
     }
 
     /// Whether a listing of `root` is gathering callers right now.
