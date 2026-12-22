@@ -509,6 +509,14 @@ fn stays_inside(repo_root: &Path, tokens: &[String], wd_rel: Option<&str>, glob:
                 && !token.starts_with("--")
                 && token.contains(['r', 'R', 'a']))
     });
+    // These copy what is in a folder, under names that are not on the command line.
+    if deep
+        && named
+            .iter()
+            .any(|path| path.ends_with('/') || path.ends_with("/.") || path == ".")
+    {
+        return false;
+    }
     let folders = named.iter().filter(|path| repo_root.join(path).is_dir());
     folders.into_iter().all(|folder| {
         named.iter().filter(|path| *path != folder).all(|source| {
@@ -1552,6 +1560,10 @@ mod tests {
         };
         std::fs::create_dir_all(root.join("src/tree")).unwrap();
         std::fs::create_dir_all(root.join("src/sub/tree")).unwrap();
+        // Copying the tree's contents here would write through the link.
+        std::fs::create_dir_all(root.join("src/dest")).unwrap();
+        std::fs::write(root.join("src/tree/out"), "").unwrap();
+        std::os::unix::fs::symlink("../../docs/x", root.join("src/dest/out")).unwrap();
         for (name, to) in [("out", "../../docs/x"), ("new", "../../docs/not-yet")] {
             std::os::unix::fs::symlink(to, root.join("src/sub").join(name)).unwrap();
         }
@@ -1598,6 +1610,8 @@ mod tests {
             ("cp --target-directory=src/sub src/out", None),
             ("cp -r src/tree src/sub", None),
             ("cp --parents src/out src/sub", None),
+            ("cp -r src/tree/. src/dest", None),
+            ("cp -r src/tree/ src/dest", None),
             ("cp src/a src/sub/out", None),
             ("touch src/sub/out", None),
             ("touch src/sub/new", None),
