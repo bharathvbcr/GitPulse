@@ -5248,6 +5248,155 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
     }
 
+    /// Previews which untracked files and directories `git clean -f -d` would
+    /// remove, without modifying the working tree.
+    ///
+    /// Runs `git clean -n -d` (never `-x`, so ignored files are always
+    /// preserved). Because `git_text` passes `-c core.quotepath=false` and
+    /// scrubs locale variables, paths containing spaces, glob metacharacters,
+    /// or non-ASCII characters are returned literally. Nested Git repositories
+    /// (`Would skip repository ...`) are excluded because `git clean -f -d`
+    /// does not remove them.
+    pub fn preview_clean_untracked(repo_path: &str) -> Result<Vec<String>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let out = git_text(&repo, &["clean", "-n", "-d"])?;
+        let mut paths = Vec::new();
+        for line in out.lines() {
+            if let Some(raw) = line.strip_prefix("Would remove ") {
+                let trimmed = raw.trim_end_matches('/');
+                if !trimmed.is_empty() {
+                    sandbox_join(&repo, trimmed)?;
+                    paths.push(trimmed.to_string());
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Discards working-tree changes across many paths under one
+    /// `worktree_mutation_lock`.
+    ///
+    /// Validates every path with [`sandbox_join`] and evaluates `judge` for
+    /// every unique path before touching the working tree. Any single refusal
+    /// or invalid path aborts the entire batch with zero writes. Tracked paths
+    /// are restored via `git restore -- :(literal)...` and untracked paths are
+    /// removed via `git clean -f -d -- :(literal)...` (never `-x`, preserving
+    /// ignored files). If a later chunk or clean step fails after earlier
+    /// paths were already updated, the error reports how many paths had been
+    /// processed so the caller knows to refresh.
+    pub fn discard_changes_batch_with<J, V>(
+        repo_path: &str,
+        files: &[String],
+        mut judge: J,
+    ) -> Result<(Vec<V>, usize), CommandError>
+    where
+        J: FnMut(&str) -> Result<V, CommandError>,
+    {
+        let repo = validate_repo(repo_path)?;
+        if files.is_empty() || files.len() > MAX_INDEX_PATHS {
+            return Err(format!("Select between 1 and {MAX_INDEX_PATHS} paths").into());
+        }
+        let mut bytes = 0usize;
+        let mut seen = HashSet::new();
+        let mut unique_files: Vec<(String, PathBuf)> = Vec::with_capacity(files.len());
+        for file in files {
+            let dest = sandbox_join(&repo, file)?;
+            if file.len() > 4096 {
+                return Err("A selected path exceeds 4096 bytes".into());
+            }
+            bytes = bytes.saturating_add(file.len() + 16);
+            if bytes > MAX_INDEX_PATH_BYTES {
+                return Err("Selected paths exceed the 4 MiB request limit".into());
+            }
+            if seen.insert(file.as_str()) {
+                unique_files.push((file.clone(), dest));
+            }
+        }
+
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // Pre-write gate: evaluate policy for every unique path before any write.
+        let mut verdicts = Vec::with_capacity(unique_files.len());
+        for (file, _) in &unique_files {
+            verdicts.push(judge(file)?);
+        }
+
+        // Partition into tracked vs untracked in bounded `git ls-files -z` chunks
+        // so `git restore` only receives tracked paths (avoiding fatal pathspec
+        // errors on untracked entries) and nonexistent paths fail before any write.
+        let all_specs: Vec<String> = unique_files
+            .iter()
+            .map(|(file, _)| format!(":(literal){file}"))
+            .collect();
+        let ls_prefix = vec!["ls-files".to_string(), "-z".to_string(), "--".to_string()];
+        let mut tracked_set: HashSet<String> = HashSet::new();
+        for chunk in index_chunks(&ls_prefix, &all_specs) {
+            let args: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            let out = git_text(&repo, &args)?;
+            for entry in out.split('\0').filter(|s| !s.is_empty()) {
+                tracked_set.insert(entry.to_string());
+            }
+        }
+
+        let mut tracked_specs = Vec::new();
+        let mut untracked_specs = Vec::new();
+        for (file, dest) in &unique_files {
+            if tracked_set.contains(file) {
+                tracked_specs.push(format!(":(literal){file}"));
+            } else if std::fs::symlink_metadata(dest).is_ok() {
+                untracked_specs.push(format!(":(literal){file}"));
+            } else {
+                return Err(
+                    format!("Path does not match any tracked or untracked file: {file}").into(),
+                );
+            }
+        }
+
+        let total = unique_files.len();
+        let mut processed = 0usize;
+        let format_partial = |stage: &str, processed: usize, error: CommandError| {
+            error.wrap(|msg| {
+                if processed > 0 {
+                    format!(
+                        "Batch discard failed during {stage} after processing {processed} of {total} paths: {msg}. Refresh to review the working tree."
+                    )
+                } else {
+                    format!("Batch discard failed during {stage}: {msg}")
+                }
+            })
+        };
+
+        if !tracked_specs.is_empty() {
+            let restore_prefix = vec!["restore".to_string(), "--".to_string()];
+            for chunk in index_chunks(&restore_prefix, &tracked_specs) {
+                let count = chunk.len() - restore_prefix.len();
+                let args: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                git_text(&repo, &args).map_err(|e| format_partial("restore", processed, e))?;
+                processed += count;
+            }
+        }
+
+        if !untracked_specs.is_empty() {
+            let clean_prefix = vec![
+                "clean".to_string(),
+                "-f".to_string(),
+                "-d".to_string(),
+                "--".to_string(),
+            ];
+            for chunk in index_chunks(&clean_prefix, &untracked_specs) {
+                let count = chunk.len() - clean_prefix.len();
+                let args: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                git_text(&repo, &args).map_err(|e| format_partial("clean", processed, e))?;
+                processed += count;
+            }
+        }
+
+        Ok((verdicts, total))
+    }
+
     /// Builds the exact `git restore` argv for restoring `file_path` from
     /// `commit_id` (or its first parent `<commit_id>^` when `parent` is true).
     ///
@@ -9864,6 +10013,225 @@ mod tests {
         assert!(
             !dir.path().join("fresh.txt").exists(),
             "untracked file should be gone"
+        );
+    }
+
+    #[test]
+    fn preview_clean_untracked_lists_literal_paths_without_modifying_tree_or_ignored_files() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+
+        // Empty preview on a clean tree.
+        assert_eq!(
+            GitWriter::preview_clean_untracked(root).unwrap(),
+            Vec::<String>::new()
+        );
+
+        // Create .gitignore (tracked) and ignored + untracked + metachar + non-ASCII + dir entries.
+        write_commit(&dir, ".gitignore", "*.ignored\n", "add gitignore");
+        std::fs::write(dir.path().join("keep.ignored"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("plain.txt"), "u\n").unwrap();
+        std::fs::write(dir.path().join("with space.txt"), "u\n").unwrap();
+        std::fs::write(dir.path().join("star*.txt"), "u\n").unwrap();
+        std::fs::write(dir.path().join("café.txt"), "u\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("sub dir")).unwrap();
+        std::fs::write(dir.path().join("sub dir/nested.txt"), "u\n").unwrap();
+
+        let preview = GitWriter::preview_clean_untracked(root).unwrap();
+        assert_eq!(
+            preview,
+            vec![
+                "café.txt".to_string(),
+                "plain.txt".to_string(),
+                "star*.txt".to_string(),
+                "sub dir".to_string(),
+                "with space.txt".to_string(),
+            ]
+        );
+
+        // Dry-run must not modify or remove anything.
+        assert!(dir.path().join("plain.txt").exists());
+        assert!(dir.path().join("sub dir/nested.txt").exists());
+        assert!(dir.path().join("keep.ignored").exists());
+    }
+
+    #[test]
+    fn discard_changes_batch_handles_mixed_tracked_untracked_and_literal_metacharacters() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        write_commit(&dir, ".gitignore", "*.ignored\n", "add gitignore");
+        write_commit(&dir, "café_tracked.txt", "orig\n", "add non-ascii tracked");
+
+        // Dirty tracked files (including one deleted on disk).
+        std::fs::write(dir.path().join("tracked.txt"), "dirty\n").unwrap();
+        std::fs::write(dir.path().join("café_tracked.txt"), "dirty\n").unwrap();
+
+        // Untracked files with metacharacters, spaces, directory, plus an ignored file.
+        std::fs::write(dir.path().join("keep.ignored"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("star*.txt"), "u\n").unwrap();
+        std::fs::write(dir.path().join("star_other.txt"), "do-not-touch\n").unwrap();
+        std::fs::write(dir.path().join("with space.txt"), "u\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("untracked dir")).unwrap();
+        std::fs::write(dir.path().join("untracked dir/file.txt"), "u\n").unwrap();
+
+        let batch = vec![
+            "tracked.txt".to_string(),
+            "café_tracked.txt".to_string(),
+            "star*.txt".to_string(),
+            "with space.txt".to_string(),
+            "untracked dir".to_string(),
+            // Duplicate should be deduplicated cleanly.
+            "tracked.txt".to_string(),
+        ];
+        let mut judged = Vec::new();
+        let (verdicts, count) = GitWriter::discard_changes_batch_with(root, &batch, |p| {
+            judged.push(p.to_string());
+            Ok(p.to_string())
+        })
+        .expect("mixed batch discard should succeed");
+
+        assert_eq!(count, 5);
+        assert_eq!(verdicts.len(), 5);
+        assert_eq!(judged.len(), 5);
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+            "base\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("café_tracked.txt")).unwrap(),
+            "orig\n"
+        );
+        assert!(!dir.path().join("star*.txt").exists());
+        assert!(
+            dir.path().join("star_other.txt").exists(),
+            "literal pathspec must not glob-expand star*.txt to star_other.txt"
+        );
+        assert!(!dir.path().join("with space.txt").exists());
+        assert!(!dir.path().join("untracked dir").exists());
+        assert!(
+            dir.path().join("keep.ignored").exists(),
+            "ignored files must never be removed"
+        );
+    }
+
+    #[test]
+    fn discard_changes_batch_aborts_before_any_write_when_gate_refuses_one_path() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("tracked.txt"), "dirty\n").unwrap();
+        std::fs::write(dir.path().join("fresh.txt"), "u\n").unwrap();
+        std::fs::write(dir.path().join(".env"), "SECRET=1\n").unwrap();
+
+        let batch = vec![
+            "tracked.txt".to_string(),
+            "fresh.txt".to_string(),
+            ".env".to_string(),
+        ];
+        let err = GitWriter::discard_changes_batch_with(root, &batch, |p| {
+            if p == ".env" {
+                Err(CommandError::from("policy denied restricted path .env"))
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("batch must fail when any single path is denied");
+
+        assert!(err.message().contains("policy denied"));
+        // Zero writes must have happened to any earlier path in the batch.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+            "dirty\n",
+            "tracked file must remain untouched after gate refusal"
+        );
+        assert!(
+            dir.path().join("fresh.txt").exists(),
+            "untracked file must remain untouched after gate refusal"
+        );
+        assert!(dir.path().join(".env").exists());
+    }
+
+    #[test]
+    fn discard_changes_batch_rejects_empty_traversal_and_nonexistent_paths() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("tracked.txt"), "dirty\n").unwrap();
+
+        assert!(GitWriter::discard_changes_batch_with(root, &[], |_| Ok(())).is_err());
+
+        let traversal = vec!["tracked.txt".to_string(), "../escape.txt".to_string()];
+        assert!(GitWriter::discard_changes_batch_with(root, &traversal, |_| Ok(())).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+            "dirty\n",
+            "traversal rejection must occur before any write"
+        );
+
+        let missing = vec!["tracked.txt".to_string(), "ghost.txt".to_string()];
+        assert!(GitWriter::discard_changes_batch_with(root, &missing, |_| Ok(())).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+            "dirty\n",
+            "missing path rejection must occur before any write"
+        );
+    }
+
+    #[test]
+    fn discard_changes_batch_20_untracked_files_beats_single_file_baseline() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let runs = 15usize;
+        let file_count = 20usize;
+
+        let create_untracked = |prefix: &str| -> Vec<String> {
+            (0..file_count)
+                .map(|i| {
+                    let name = format!("{prefix}_{i:02}.txt");
+                    std::fs::write(dir.path().join(&name), format!("payload {i}\n")).unwrap();
+                    name
+                })
+                .collect()
+        };
+
+        let mut baseline_ms = Vec::with_capacity(runs);
+        let mut batch_ms = Vec::with_capacity(runs);
+
+        for run in 0..runs {
+            let names = create_untracked(&format!("single_{run}"));
+            let start = Instant::now();
+            for name in &names {
+                GitWriter::discard_changes(root, name).unwrap();
+            }
+            baseline_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+
+            let _names = create_untracked(&format!("batch_{run}"));
+            let start = Instant::now();
+            let preview = GitWriter::preview_clean_untracked(root).unwrap();
+            assert_eq!(preview.len(), file_count);
+            let (_, removed) =
+                GitWriter::discard_changes_batch_with(root, &preview, |_| Ok(())).unwrap();
+            assert_eq!(removed, file_count);
+            batch_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let stats = |samples: &[f64]| {
+            let mut sorted = samples.to_vec();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let min = sorted[0];
+            let max = sorted[sorted.len() - 1];
+            let median = sorted[sorted.len() / 2];
+            let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
+            (min, median, mean, max, max - min)
+        };
+        let (b_min, b_med, b_mean, b_max, b_spread) = stats(&baseline_ms);
+        let (n_min, n_med, n_mean, n_max, n_spread) = stats(&batch_ms);
+        eprintln!(
+            "20-file untracked cleanup ({runs} runs): baseline single-file min={b_min:.2}ms median={b_med:.2}ms mean={b_mean:.2}ms max={b_max:.2}ms spread={b_spread:.2}ms | batch (preview+discard_batch) min={n_min:.2}ms median={n_med:.2}ms mean={n_mean:.2}ms max={n_max:.2}ms spread={n_spread:.2}ms | speedup={:.2}x",
+            b_med / n_med
+        );
+        assert!(
+            n_med < b_med,
+            "expected batch median ({n_med:.2}ms) to beat single-file baseline ({b_med:.2}ms)"
         );
     }
 

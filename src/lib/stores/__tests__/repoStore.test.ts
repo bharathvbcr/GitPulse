@@ -5211,6 +5211,11 @@ describe("repoStore mutation targets", () => {
       };
     const invoke = makeInvoke({
       cmd_discard_changes: track("cmd_discard_changes"),
+      cmd_discard_changes_batch: track("cmd_discard_changes_batch"),
+      cmd_preview_clean_untracked: async (_c, args) => {
+        calls.push({ cmd: "cmd_preview_clean_untracked", repoPath: String(args?.repoPath) });
+        return ["u1.txt", "u2.txt"] as never;
+      },
       cmd_restore_file_from_commit: track("cmd_restore_file_from_commit"),
       cmd_reset: track("cmd_reset"),
       cmd_delete_branch: track("cmd_delete_branch"),
@@ -5284,6 +5289,11 @@ describe("repoStore mutation targets", () => {
   it.each([
     ["discardChanges", (s: Mutating, t: never) => s.discardChanges("f", t), "cmd_discard_changes"],
     [
+      "discardChangesBatch",
+      (s: Mutating, t: never) => s.discardChangesBatch(["f1", "f2"], t),
+      "cmd_discard_changes_batch",
+    ],
+    [
       "restoreFileFromCommit",
       (s: Mutating, t: never) => s.restoreFileFromCommit("a".repeat(40), "f", false, t),
       "cmd_restore_file_from_commit",
@@ -5304,6 +5314,42 @@ describe("repoStore mutation targets", () => {
     expect(await pending).toBe(true);
     await run(store, target as never);
     expect(calls).toEqual([{ cmd, repoPath: "/r/a" }]);
+  });
+
+  it("previewCleanUntracked and discardChangesBatch clean 20 files in one preview and one write IPC call", async () => {
+    const twenty = Array.from({ length: 20 }, (_, i) => `tmp_${i}.txt`);
+    const ipcCalls: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
+    const invoke = makeInvoke({
+      cmd_preview_clean_untracked: async (cmd, args) => {
+        ipcCalls.push({ cmd, args });
+        return twenty as never;
+      },
+      cmd_discard_changes_batch: async (cmd, args) => {
+        ipcCalls.push({ cmd, args });
+        return { policy: { status: "allowed", checked: true }, output: twenty.length } as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/a");
+    const target = store.captureTarget()!;
+
+    const preview = await store.previewCleanUntracked(target);
+    expect(preview).toEqual(twenty);
+
+    const outcome = await store.discardChangesBatch(preview, target);
+    expect(outcome.ok).toBe(true);
+    expect(ipcCalls).toEqual([
+      { cmd: "cmd_preview_clean_untracked", args: { repoPath: "/r/a" } },
+      { cmd: "cmd_discard_changes_batch", args: { repoPath: "/r/a", filePaths: twenty } },
+    ]);
+  });
+
+  it("previewCleanUntracked returns empty list without invoking when target is null or no repo is open", async () => {
+    const { store, calls } = recording();
+    expect(await store.previewCleanUntracked()).toEqual([]);
+    await store.openRepo("/r/a");
+    expect(await store.previewCleanUntracked(null)).toEqual([]);
+    expect(calls).toEqual([]);
   });
 
   it("an Undo created after a delete restores into the originating repository", async () => {

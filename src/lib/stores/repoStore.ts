@@ -918,6 +918,29 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
         { target, ...WORKTREE_ONLY },
       ),
+    /**
+     * Dry-run preview of untracked paths that `git clean -n -d` would remove,
+     * without modifying the working tree or touching ignored files.
+     */
+    previewCleanUntracked: async (target?: MutationTarget | null): Promise<string[]> => {
+      const session =
+        target === undefined ? activeSession() : target ? resolveTarget(target) : null;
+      if (!session) return [];
+      return invokeFn<string[]>("cmd_preview_clean_untracked", { repoPath: session.path });
+    },
+    /**
+     * Discards working-tree changes across multiple paths in one guarded batch
+     * IPC call under a single worktree lock.
+     */
+    discardChangesBatch: async (filePaths: string[], target?: MutationTarget | null) => {
+      const label = filePaths.length === 1 ? filePaths[0] : `${filePaths.length} files`;
+      return runMutating(
+        "discard",
+        label,
+        (path) => invokeFn("cmd_discard_changes_batch", { repoPath: path, filePaths }),
+        { target, ...WORKTREE_ONLY },
+      );
+    },
     restoreFileFromCommit: async (
       commitId: string,
       filePath: string,
