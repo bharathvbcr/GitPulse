@@ -188,8 +188,8 @@ fn the_fork_point_is_where_the_child_was_cut_not_the_parents_tip() {
     let steps = repo.plan();
     assert_eq!(steps[0].fork_point, p1, "not {p2}");
 
-    // Nothing recorded: git finds the same commit.
-    GitWriter::clear_stack_metadata(repo.path(), "feat/child").unwrap();
+    // The parent is recorded without the commit: git finds the same one.
+    GitWriter::set_stack_parent(repo.path(), "feat/child", "feat/parent", None).unwrap();
     assert_eq!(repo.plan()[0].fork_point, p1);
 
     // And the restack applies the child's commit alone, without a conflict.
@@ -341,13 +341,13 @@ fn a_branch_that_may_not_be_rewritten_is_untouched() {
         repo.child("feat/child", "feat/parent");
         repo.child("feat/grandchild", "feat/child");
         let stack = repo.stack();
-        // The target moves without a checkout, so any branch can be checked out.
-        repo.git(&["update-ref", "refs/heads/main", "feat/parent"]);
         arrange(&repo);
         let stack = match what {
             "merge commit" => repo.stack(),
             _ => stack,
         };
+        // The target moves without a checkout, so any branch can be checked out.
+        repo.git(&["update-ref", "refs/heads/main", "feat/parent"]);
         let before = (what != "moved").then(|| (repo.tip("feat/child"), repo.files("feat/child")));
         let after = repo.after_with(PostLandRestackMode::Auto, Ok(stack), &FREE);
         BETWEEN.with(|slot| slot.borrow_mut().take());
@@ -1046,8 +1046,7 @@ fn a_conflict_stops_its_chain_only_and_runs_nothing_in_the_worktree() {
     let at = repo.worktree("feat/bad");
     std::fs::write(repo.path().join(".git/info/exclude"), "wts/\nnested/\n").unwrap();
     let nested = at.join("nested");
-    std::fs::create_dir(&nested).unwrap();
-    git_text(&nested, &["init", "-q"]).unwrap();
+    crate::engine::git_cli::git_global(&["init", "-q", nested.to_str().unwrap()]).unwrap();
     std::fs::write(nested.join("work.txt"), "somebody's").unwrap();
     let before = (repo.tip("feat/bad"), repo.tip("feat/bad-child"));
 
