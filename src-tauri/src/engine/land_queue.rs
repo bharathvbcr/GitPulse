@@ -15152,12 +15152,12 @@ qa = "require_full_suite"
             "pub fn probe_caller() -> i32 { crate::callee::probe_callee() + 10 }\n",
             &base,
         );
-        // Branch 2: edits callee.rs (callee prerequisite of probe_caller).
+        // Branch 2: edits callee.rs with a signature change (declaration drift prerequisite of probe_caller).
         let callee_oid = make_branch_commit(
             repo,
             "feat/callee",
             "src/callee.rs",
-            "pub fn probe_callee() -> i32 { 42 }\n",
+            "pub fn probe_callee() -> i64 { 42 }\n",
             &base,
         );
         git(repo, &["checkout", "-q", "main"]);
@@ -15379,7 +15379,7 @@ qa = "require_full_suite"
             repo,
             "feat/callee",
             "src/callee.rs",
-            "pub fn probe_callee() -> i32 { 42 }\n",
+            "pub fn probe_callee() -> i64 { 42 }\n",
             &base,
         );
         git(repo, &["checkout", "-q", "main"]);
@@ -15409,13 +15409,13 @@ qa = "require_full_suite"
             "expected verified planner report, got status={} degraded_reason={:?}",
             report.status, report.degraded_reason
         );
-        // The planner itself, before any landing, must keep the callee in an earlier
-        // batch than both callers. Waylode links devmap-query without `parse`, so a
-        // touched callee counts as declaration drift and its 1-hop links stay hard
-        // conflicts, never `advisory_links` merged into one batch.
+        // The planner itself, before any landing, must keep the declaration-drifted
+        // callee in an earlier batch than both callers: a signature change on the
+        // callee keeps its 1-hop links as hard conflicts, never `advisory_links`
+        // merged into one batch.
         assert!(
             report.advisory_links.is_empty(),
-            "no-parse planner must not soften a touched callee's 1-hop links: {:?}",
+            "declaration-drifted callee must not soften 1-hop links into advisories: {:?}",
             report.advisory_links
         );
         let batch_of = |oid: &str| {
@@ -15919,7 +15919,7 @@ qa = "require_full_suite"
             repo,
             "feat/callee",
             "src/callee.rs",
-            "pub fn probe_callee() -> i32 { 42 }\n",
+            "pub fn probe_callee() -> i64 { 42 }\n",
             &base,
         );
         git(repo, &["checkout", "-q", "main"]);
@@ -15990,6 +15990,301 @@ qa = "require_full_suite"
             verify_calls.load(Ordering::SeqCst),
             0,
             "speculative slot must not verify a caller ahead of its unlanded callee"
+        );
+    }
+
+    #[test]
+    fn merge_planner_batches_body_only_callee_and_caller_edits_in_parallel() {
+        let dir = seed_indexed_repo_with_shared_callee_and_two_callers_csr();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "main"]);
+
+        // Caller edits its own body; callee makes a body-only edit (signature unchanged).
+        let caller_oid = make_branch_commit(
+            repo,
+            "feat/caller-body",
+            "src/caller_1.rs",
+            "pub fn probe_caller_1() -> i32 { crate::callee::probe_callee() + 10 }\n",
+            &base,
+        );
+        let callee_oid = make_branch_commit(
+            repo,
+            "feat/callee-body",
+            "src/callee.rs",
+            "pub fn probe_callee() -> i32 { 42 }\n",
+            &base,
+        );
+        git(repo, &["checkout", "-q", "main"]);
+
+        let report = plan_merge_queue_report(
+            &repo.to_string_lossy(),
+            Some(&base),
+            &[caller_oid.clone(), callee_oid.clone()],
+            Vec::new(),
+            Some(5_000),
+        )
+        .expect("plan_merge_queue_report should succeed");
+        assert!(
+            report.verified,
+            "expected verified AST-backed plan, got status={} degraded_reason={:?}",
+            report.status, report.degraded_reason
+        );
+        assert_eq!(report.status, "clean");
+        assert!(report.degraded_reason.is_none());
+        assert!(
+            report.conflict_matrix.is_empty(),
+            "body-only callee edit must not create a hard 1-hop conflict: {:?}",
+            report.conflict_matrix
+        );
+        assert!(
+            !report.advisory_links.is_empty(),
+            "body-only 1-hop pair should be recorded as a soft advisory link"
+        );
+        assert_eq!(
+            report.compatible_batches.len(),
+            1,
+            "body-only caller/callee edits must land in one compatible batch: {:?}",
+            report.compatible_batches
+        );
+
+        let reg = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(40),
+                ..Default::default()
+            },
+            passing_scratch_verifier(),
+        ));
+        let results = reg.submit_batch_with_plan(vec![
+            LandRequest::new(repo, "feat/caller-body", "main", &caller_oid),
+            LandRequest::new(repo, "feat/callee-body", "main", &callee_oid),
+        ]);
+        assert_eq!(results.len(), 2);
+        let (caller_res, caller_meta) = &results[0];
+        let (callee_res, callee_meta) = &results[1];
+        caller_res.as_ref().expect("caller should land");
+        callee_res.as_ref().expect("callee should land");
+        assert!(caller_meta.plan_applied);
+        assert!(callee_meta.plan_applied);
+        assert_eq!(caller_meta.batch_index, Some(0));
+        assert_eq!(callee_meta.batch_index, Some(0));
+    }
+
+    #[test]
+    fn merge_planner_batches_comment_only_callee_edit_in_parallel_without_conflicts() {
+        let dir = seed_indexed_repo_with_caller_callee_csr();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "main"]);
+
+        let caller_oid = make_branch_commit(
+            repo,
+            "feat/caller-edit",
+            "src/caller.rs",
+            "pub fn probe_caller() -> i32 { crate::callee::probe_callee() + 5 }\n",
+            &base,
+        );
+        let callee_comment_oid = make_branch_commit(
+            repo,
+            "feat/callee-comment",
+            "src/callee.rs",
+            "// Clarifying comment only\npub fn probe_callee() -> i32 { 1 }\n",
+            &base,
+        );
+        git(repo, &["checkout", "-q", "main"]);
+
+        let report = plan_merge_queue_report(
+            &repo.to_string_lossy(),
+            Some(&base),
+            &[caller_oid.clone(), callee_comment_oid.clone()],
+            Vec::new(),
+            Some(5_000),
+        )
+        .expect("plan_merge_queue_report should succeed");
+        assert!(
+            report.verified,
+            "expected verified AST-backed plan, got status={} degraded_reason={:?}",
+            report.status, report.degraded_reason
+        );
+        assert_eq!(report.status, "clean");
+        assert!(report.degraded_reason.is_none());
+        assert!(
+            report.conflict_matrix.is_empty(),
+            "comment-only callee edit must not produce hard conflicts: {:?}",
+            report.conflict_matrix
+        );
+        assert_eq!(
+            report.compatible_batches.len(),
+            1,
+            "comment-only callee edit must batch in parallel with caller: {:?}",
+            report.compatible_batches
+        );
+
+        let reg = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(40),
+                ..Default::default()
+            },
+            passing_scratch_verifier(),
+        ));
+        let results = reg.submit_batch_with_plan(vec![
+            LandRequest::new(repo, "feat/caller-edit", "main", &caller_oid),
+            LandRequest::new(repo, "feat/callee-comment", "main", &callee_comment_oid),
+        ]);
+        assert_eq!(results.len(), 2);
+        let (caller_res, caller_meta) = &results[0];
+        let (callee_res, callee_meta) = &results[1];
+        caller_res.as_ref().expect("caller should land");
+        callee_res.as_ref().expect("callee should land");
+        assert!(caller_meta.plan_applied);
+        assert!(callee_meta.plan_applied);
+        assert_eq!(caller_meta.batch_index, Some(0));
+        assert_eq!(callee_meta.batch_index, Some(0));
+    }
+
+    #[test]
+    fn merge_planner_extracts_ast_deltas_for_newly_added_files_and_surfaces_symbol_conflicts() {
+        let dir = seed_indexed_repo_with_caller_callee_csr();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "main"]);
+
+        // Branch 1 adds a brand-new file (absent from the base DevMap index) calling `probe_callee`.
+        let new_caller_oid = make_branch_commit(
+            repo,
+            "feat/new-caller",
+            "src/new_consumer.rs",
+            "pub fn consume_callee() -> i32 { crate::callee::probe_callee() + 1 }\n",
+            &base,
+        );
+        // Branch 2 changes `probe_callee`'s signature (declaration drift).
+        let callee_sig_oid = make_branch_commit(
+            repo,
+            "feat/callee-sig",
+            "src/callee.rs",
+            "pub fn probe_callee() -> i64 { 42 }\n",
+            &base,
+        );
+        git(repo, &["checkout", "-q", "main"]);
+
+        let report = plan_merge_queue_report(
+            &repo.to_string_lossy(),
+            Some(&base),
+            &[new_caller_oid.clone(), callee_sig_oid.clone()],
+            Vec::new(),
+            Some(5_000),
+        )
+        .expect("plan_merge_queue_report should succeed");
+        assert!(
+            report.verified,
+            "expected verified AST-backed plan, got status={} degraded_reason={:?}",
+            report.status, report.degraded_reason
+        );
+        assert_eq!(report.status, "conflicts");
+        assert_eq!(report.has_conflicts, Some(true));
+        assert!(
+            report.conflict_matrix.iter().any(|edge| {
+                edge.relation == "caller_callee_1hop"
+                    && edge.caller_callee_edges.iter().any(|link| {
+                        link.caller_file == "src/new_consumer.rs"
+                            && link.callee_file == "src/callee.rs"
+                    })
+            }),
+            "newly added file must populate AST delta call edges and surface 1-hop conflict: {:?}",
+            report.conflict_matrix
+        );
+        assert_eq!(
+            report.compatible_batches.len(),
+            2,
+            "declaration-drifted callee must split ahead of newly added caller: {:?}",
+            report.compatible_batches
+        );
+        assert_eq!(report.compatible_batches[0].targets, vec![callee_sig_oid]);
+        assert_eq!(report.compatible_batches[1].targets, vec![new_caller_oid]);
+    }
+
+    #[cfg(feature = "research-speculative-train")]
+    #[test]
+    fn run_speculative_slot_stays_ready_for_body_only_and_comment_only_caller_callee_edits() {
+        let dir = seed_indexed_repo_with_shared_callee_and_two_callers_csr();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "main"]);
+
+        let caller_oid = make_branch_commit(
+            repo,
+            "feat/caller-1",
+            "src/caller_1.rs",
+            "pub fn probe_caller_1() -> i32 { crate::callee::probe_callee() + 10 }\n",
+            &base,
+        );
+        let callee_oid = make_branch_commit(
+            repo,
+            "feat/callee-body",
+            "src/callee.rs",
+            "// body-only edit\npub fn probe_callee() -> i32 { 42 }\n",
+            &base,
+        );
+        git(repo, &["checkout", "-q", "main"]);
+
+        let verify_calls = Arc::new(AtomicUsize::new(0));
+        let verify_calls_clone = Arc::clone(&verify_calls);
+        let reg = LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(1),
+                speculative_train_enabled: true,
+                ..Default::default()
+            },
+            Arc::new(move |_repo: &Path, _candidate: &str| {
+                verify_calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+
+        let lane = Arc::new(Lane {
+            key: LaneKey {
+                repo_common_dir: repo.join(".git"),
+                target_branch: "main".to_string(),
+            },
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            max_size: Mutex::new(8),
+            conflict_cache: Mutex::new(ConflictVerdictCache::new()),
+            active_speculation: Mutex::new(None),
+        });
+
+        {
+            let mut q = lane.queue.lock().unwrap();
+            let past = Instant::now() - Duration::from_secs(1);
+            for (id, (branch, oid)) in [
+                ("feat/caller-1", &caller_oid),
+                ("feat/callee-body", &callee_oid),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut req = LandRequest::new(repo, branch, "main", oid);
+                req.verify_in_scratch = true;
+                q.push_back(Arc::new(QueueEntry {
+                    id: (id + 1) as u64,
+                    req,
+                    enqueued: past,
+                    state: Mutex::new(EntryState::Queued),
+                    outcome: Mutex::new(None),
+                    plan_meta: Mutex::new(LandPlanMeta::default()),
+                    done_cv: Condvar::new(),
+                }));
+            }
+        }
+
+        let stop_flag = AtomicBool::new(false);
+        let prepared = reg
+            .run_speculative_slot(&lane, &base, 1, &stop_flag)
+            .expect("speculative slot should return a SpeculativePrepared outcome");
+        assert!(
+            matches!(prepared.prepared, SpeculativePrepOutcome::Ready(_)),
+            "parallel-safe body/comment-only caller-callee edits must keep speculative merge train active"
+        );
+        assert_eq!(
+            verify_calls.load(Ordering::SeqCst),
+            1,
+            "speculative slot should verify the single compatible batch"
         );
     }
 
