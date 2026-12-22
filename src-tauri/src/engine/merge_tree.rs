@@ -24,6 +24,7 @@ use crate::engine::object_quarantine::{
     parse_merge_tree_output, refuse_partial_clone, MergeOutcome, QuarantineError,
 };
 use crate::engine::process::plain_path_text;
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use crate::sysload::{free_bytes, FreeSpace, Reading, LOW_DISK_FLOOR};
 use serde::{Deserialize, Serialize};
@@ -198,7 +199,7 @@ pub(crate) fn integrate(
     squash: bool,
     checkout: &CheckoutTouch,
     verify: Option<&mut CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<ObjectLanded, IntegrateFailure> {
     let candidate = prepare(repo, branch, target, target_sha, branch_sha, squash, gate)?;
     let mut verified = false;
@@ -223,7 +224,7 @@ pub(crate) fn prepare(
     target_sha: &str,
     branch_sha: &str,
     squash: bool,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<String, IntegrateFailure> {
     prepare_with_message(
         repo, branch, target, target_sha, branch_sha, squash, None, gate,
@@ -240,7 +241,7 @@ pub(crate) fn prepare_with_message(
     branch_sha: &str,
     squash: bool,
     commit_message: Option<&str>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<String, IntegrateFailure> {
     refuse_partial_clone(repo).map_err(refused)?;
     let fast_forward = is_ancestor(repo, target_sha, branch_sha)?;
@@ -357,19 +358,19 @@ fn merge_trees(
     repo: &Path,
     target_sha: &str,
     branch_sha: &str,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<MergeOutcome, IntegrateFailure> {
-    let args = [
+    let merge = HostCommand::git([
         "merge-tree",
         "--write-tree",
         "--name-only",
         "--no-messages",
         "-z",
-        target_sha,
-        branch_sha,
-    ];
-    gate(&args).map_err(refused)?;
-    let run = without_lazy_fetch(|| git_captured(repo, &args))
+    ])
+    .oid(target_sha)
+    .oid(branch_sha);
+    gate(&merge.args()).map_err(refused)?;
+    let run = without_lazy_fetch(|| git_captured(repo, &merge.args()))
         .map_err(refused)?
         .require_complete("git merge-tree")
         .map_err(|error| refused_text(error.message().to_string()))?;
@@ -402,23 +403,18 @@ fn commit_tree(
     first_parent: &str,
     second_parent: Option<&str>,
     message: &str,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<String, IntegrateFailure> {
-    let mut owned = vec![
-        "commit-tree".to_string(),
-        tree.to_string(),
-        "-p".to_string(),
-        first_parent.to_string(),
-    ];
+    let mut commit = HostCommand::git(["commit-tree"])
+        .oid(tree)
+        .word("-p")
+        .oid(first_parent);
     if let Some(second) = second_parent {
-        owned.push("-p".to_string());
-        owned.push(second.to_string());
+        commit = commit.word("-p").oid(second);
     }
-    owned.push("-m".to_string());
-    owned.push(message.to_string());
-    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
-    gate(&args).map_err(refused)?;
-    let text = git_text(repo, &args).map_err(refused)?;
+    let commit = commit.text_for("-m", message);
+    gate(&commit.args()).map_err(refused)?;
+    let text = git_text(repo, &commit.args()).map_err(refused)?;
     let oid = text.trim();
     if !is_full_oid(oid) {
         return Err(refused_text(format!(
@@ -482,7 +478,7 @@ pub(crate) fn verify_in_scratch(
     repo: &Path,
     candidate: &str,
     verify: &mut CandidateVerifier<'_>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<(), IntegrateFailure> {
     verify_in_scratch_with_free_space(repo, candidate, Some(verify), gate, free_bytes).map(|_| ())
 }
@@ -543,7 +539,7 @@ pub(crate) fn verify_in_scratch_with_free_space(
     repo: &Path,
     candidate: &str,
     verify: Option<&mut CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     free_space: FreeSpace,
 ) -> Result<ScratchReport, IntegrateFailure> {
     verify_in_scratch_with_pool_capacity(repo, candidate, verify, gate, free_space, 1)
@@ -561,7 +557,7 @@ pub(crate) fn verify_in_scratch_with_pool_capacity(
     repo: &Path,
     candidate: &str,
     verify: Option<&mut CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     free_space: FreeSpace,
     pool_capacity: usize,
 ) -> Result<ScratchReport, IntegrateFailure> {
@@ -584,7 +580,7 @@ pub(crate) fn verify_in_scratch_with_pool_capacity_and_alternates(
     repo: &Path,
     candidate: &str,
     verify: Option<&mut CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     free_space: FreeSpace,
     pool_capacity: usize,
     alternate_objects: Option<&Path>,
@@ -619,7 +615,7 @@ pub(crate) fn verify_in_scratch_with_free_space_in_slot_and_alternates(
     candidate: &str,
     slot_index: usize,
     verify: Option<&mut CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     free_space: FreeSpace,
     alternate_objects: Option<&Path>,
 ) -> Result<ScratchReport, IntegrateFailure> {
@@ -644,7 +640,7 @@ fn verify_in_scratch_with_slot_mode(
     candidate: &str,
     mode: ScratchSlotMode,
     verify: Option<&mut CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     free_space: FreeSpace,
     alternate_objects: Option<&Path>,
 ) -> Result<ScratchReport, IntegrateFailure> {
@@ -881,7 +877,7 @@ fn prepare_pooled_worktree(
     common: &Path,
     checkout_dir: &Path,
     candidate: &str,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     free_space: FreeSpace,
     alternate_objects: Option<&Path>,
 ) -> Result<bool, IntegrateFailure> {
@@ -897,9 +893,11 @@ fn prepare_pooled_worktree(
         let Some(path_str) = checkout_dir.to_str() else {
             return Ok(false);
         };
-        let add = ["worktree", "add", "--detach", path_str, candidate];
-        gate(&add).map_err(refused)?;
-        if let Err(err) = git_text_with_alternate_objects(repo, &add, alternate_objects) {
+        let add = HostCommand::git(["worktree", "add", "--detach"])
+            .path(path_str)
+            .revision(candidate);
+        gate(&add.args()).map_err(refused)?;
+        if let Err(err) = git_text_with_alternate_objects(repo, &add.args(), alternate_objects) {
             log::warn!(
                 "Pooled verify worktree add failed at {} ({}); falling back to temp_dir",
                 checkout_dir.display(),
@@ -931,12 +929,14 @@ fn prepare_pooled_worktree(
 fn reset_pooled_worktree(
     checkout_dir: &Path,
     candidate: &str,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     alternate_objects: Option<&Path>,
 ) -> Result<bool, IntegrateFailure> {
-    let clean = ["clean", "-fdx", "-e", "target", "-e", "node_modules"];
-    gate(&clean).map_err(refused)?;
-    if let Err(err) = git_text_with_alternate_objects(checkout_dir, &clean, alternate_objects) {
+    let clean = HostCommand::git(["clean", "-fdx", "-e", "target", "-e", "node_modules"]);
+    gate(&clean.args()).map_err(refused)?;
+    if let Err(err) =
+        git_text_with_alternate_objects(checkout_dir, &clean.args(), alternate_objects)
+    {
         log::warn!(
             "Pooled verify clean failed ({}); recreating pooled worktree",
             err.message()
@@ -944,9 +944,11 @@ fn reset_pooled_worktree(
         return Ok(false);
     }
 
-    let read_tree = ["read-tree", "--reset", "-u", candidate];
-    gate(&read_tree).map_err(refused)?;
-    if let Err(err) = git_text_with_alternate_objects(checkout_dir, &read_tree, alternate_objects) {
+    let read_tree = HostCommand::git(["read-tree", "--reset", "-u"]).revision(candidate);
+    gate(&read_tree.args()).map_err(refused)?;
+    if let Err(err) =
+        git_text_with_alternate_objects(checkout_dir, &read_tree.args(), alternate_objects)
+    {
         log::warn!(
             "Pooled verify read-tree failed ({}); recreating pooled worktree",
             err.message()
@@ -954,9 +956,10 @@ fn reset_pooled_worktree(
         return Ok(false);
     }
 
-    let update_head = ["update-ref", "--no-deref", "HEAD", candidate];
-    gate(&update_head).map_err(refused)?;
-    if let Err(err) = git_text_with_alternate_objects(checkout_dir, &update_head, alternate_objects)
+    let update_head = HostCommand::git(["update-ref", "--no-deref", "HEAD"]).revision(candidate);
+    gate(&update_head.args()).map_err(refused)?;
+    if let Err(err) =
+        git_text_with_alternate_objects(checkout_dir, &update_head.args(), alternate_objects)
     {
         log::warn!(
             "Pooled verify HEAD update failed ({}); recreating pooled worktree",
@@ -972,7 +975,7 @@ fn verify_in_detached_temp_dir(
     repo: &Path,
     candidate: &str,
     verify: Option<&mut CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     fallback: ScratchFallback,
     alternate_objects: Option<&Path>,
 ) -> Result<ScratchReport, IntegrateFailure> {
@@ -993,9 +996,11 @@ fn verify_in_detached_temp_dir(
             "The scratch checkout path is not UTF-8, so the candidate was not checked. Nothing was merged.",
         )
     })?;
-    let add = ["worktree", "add", "--detach", path, candidate];
-    gate(&add).map_err(refused)?;
-    git_text_with_alternate_objects(repo, &add, alternate_objects).map_err(refused)?;
+    let add = HostCommand::git(["worktree", "add", "--detach"])
+        .path(path)
+        .revision(candidate);
+    gate(&add.args()).map_err(refused)?;
+    git_text_with_alternate_objects(repo, &add.args(), alternate_objects).map_err(refused)?;
 
     let ran = verify.is_some();
     let verdict = match verify {
@@ -1003,9 +1008,9 @@ fn verify_in_detached_temp_dir(
         None => Ok(()),
     };
 
-    let remove = ["worktree", "remove", "--force", path];
-    let removed = gate(&remove)
-        .and_then(|()| git_text_with_alternate_objects(repo, &remove, alternate_objects));
+    let remove = HostCommand::git(["worktree", "remove", "--force"]).path(path);
+    let removed = gate(&remove.args())
+        .and_then(|()| git_text_with_alternate_objects(repo, &remove.args(), alternate_objects));
     let leftover = match &removed {
         Err(error) => format!(
             " The scratch worktree at {path} could not be removed: {}.",
@@ -1065,7 +1070,7 @@ const COMMIT_HOOKS: [&str; 4] = [
 /// [`active_commit_hooks_with`] with this git's own `hook list` support.
 pub(crate) fn active_commit_hooks(
     repo: &Path,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<Vec<String>, CommandError> {
     active_commit_hooks_with(repo, git_supports(HOOK_LIST), gate)
 }
@@ -1084,7 +1089,7 @@ pub(crate) fn active_commit_hooks(
 pub(crate) fn active_commit_hooks_with(
     repo: &Path,
     hook_list: bool,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<Vec<String>, CommandError> {
     let spelled = git_text(repo, &["rev-parse", "--git-path", "hooks"])?;
     let dir = repo.join(spelled.trim());
@@ -1118,11 +1123,11 @@ pub(crate) fn active_commit_hooks_with(
 fn listed_hook(
     repo: &Path,
     event: &str,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<Option<String>, CommandError> {
-    let args = ["hook", "list", event];
-    gate(&args)?;
-    let run = match git_captured(repo, &args) {
+    let list = HostCommand::git(["hook", "list"]).reference(event);
+    gate(&list.args())?;
+    let run = match git_captured(repo, &list.args()) {
         Ok(run) => run,
         Err(error) => {
             return Ok(Some(format!(
@@ -1658,14 +1663,16 @@ fn advance_checkout(
     path: &Path,
     from_tree: &str,
     to_tree: &str,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<(), CommandError> {
-    let refresh = ["update-index", "-q", "--refresh"];
-    gate(&refresh)?;
-    git_text(path, &refresh)?;
-    let read = ["read-tree", "-m", "-u", from_tree, to_tree];
-    gate(&read)?;
-    git_text(path, &read).map(|_| ())
+    let refresh = HostCommand::git(["update-index", "-q", "--refresh"]);
+    gate(&refresh.args())?;
+    git_text(path, &refresh.args())?;
+    let read = HostCommand::git(["read-tree", "-m", "-u"])
+        .oid(from_tree)
+        .oid(to_tree);
+    gate(&read.args())?;
+    git_text(path, &read.args()).map(|_| ())
 }
 
 /// SHA-256 of the raw staged index diff against `old_tree` (`git diff-index --cached --raw -z <old_tree>`).
@@ -1700,7 +1707,7 @@ fn restore_after_failed_advance(
     advanced: &[(&CheckoutHolder, [u8; 32])],
     trees: (&str, &str),
     why: &CommandError,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> String {
     let (old_tree, new_tree) = trees;
     let mut unresolved: Vec<String> = Vec::new();
@@ -1728,8 +1735,11 @@ fn restore_after_failed_advance(
         }
     }
     let refname = format!("refs/heads/{target}");
-    let back = ["update-ref", refname.as_str(), target_sha, candidate];
-    if let Err(error) = gate(&back).and_then(|()| git_text(repo, &back)) {
+    let back = HostCommand::git(["update-ref"])
+        .reference(&refname)
+        .oid(target_sha)
+        .oid(candidate);
+    if let Err(error) = gate(&back.args()).and_then(|()| git_text(repo, &back.args())) {
         unresolved.push(format!(
             "{refname} could not be put back at {target_sha} ({})",
             error.message()
@@ -1831,7 +1841,7 @@ pub(crate) fn land(
     target_sha: &str,
     candidate: &str,
     checkout: &CheckoutTouch,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<ObjectLanded, IntegrateFailure> {
     let verified = take_verified_candidate(repo, candidate);
     land_verified(
@@ -1850,7 +1860,7 @@ pub(crate) fn land_verified(
     candidate: &str,
     checkout: &CheckoutTouch,
     verified: bool,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<ObjectLanded, IntegrateFailure> {
     let moving = candidate != target_sha;
     // Read before the ref moves: nothing after the CAS may fail for want of them.
@@ -1876,14 +1886,11 @@ pub(crate) fn land_verified(
     };
 
     let refname = format!("refs/heads/{target}");
-    let update = [
-        "update-ref".to_string(),
-        refname,
-        candidate.to_string(),
-        target_sha.to_string(),
-    ];
-    let update_args: Vec<&str> = update.iter().map(String::as_str).collect();
-    if let Err(error) = gate(&update_args).and_then(|()| git_text(repo, &update_args)) {
+    let update = HostCommand::git(["update-ref"])
+        .reference(&refname)
+        .oid(candidate)
+        .oid(target_sha);
+    if let Err(error) = gate(&update.args()).and_then(|()| git_text(repo, &update.args())) {
         return Err(refused_text(format!(
             "{target} changed while {branch} was being integrated, so the update was refused and nothing was written to refs/heads/{target}: {}",
             error.message()

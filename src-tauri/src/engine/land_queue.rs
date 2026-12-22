@@ -61,6 +61,7 @@ use crate::engine::provenance::{
     SESSION_NOTES_REF,
 };
 use crate::engine::sqlite_wal::{enter_wal, LEDGER_WAL_PATIENCE};
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use crate::ledger::land_identity::{
     abort_land_intent, check_already_landed, confirm_land_intent, record_land_intent,
@@ -890,6 +891,9 @@ pub struct ResolvedSpeculativeSettings {
 /// files between `base_tip` and `candidate_tip`. When `quarantine` is `Some`,
 /// reads the diff inside the quarantine object environment without requiring
 /// `candidate_tip` to exist in `<common>/objects`.
+///
+/// The code map answers for `base_tip` only while it describes that commit.
+/// Otherwise the manifest asks for the full suite and says why.
 fn pre_resolve_affected_manifest(
     repo: &Path,
     base_tip: &str,
@@ -929,11 +933,11 @@ fn pre_resolve_affected_manifest(
         );
     }
     let repo_str = repo.to_string_lossy();
-    let affected = crate::codeintel::affected_tests(
+    let affected = crate::codeintel::affected_tests_on_base(
         &repo_str,
         &seeds,
-        None,
         crate::codeintel::WalkBounds::default(),
+        base_tip,
     );
     crate::ci_local::PreResolvedTestManifest { seeds, affected }
 }
@@ -1111,6 +1115,21 @@ impl std::ops::Deref for RegistryRef {
 /// The runner fingerprint covers the selected tests, which shrink as the base
 /// advances, so a narrower later check could pass a tree that is known to fail.
 type FailedTrees = Mutex<HashMap<String, LandError>>;
+
+/// The failure `tree_oid` already had in this batch, if it had one.
+fn known_failure(failed_trees: &FailedTrees, tree_oid: Option<&str>) -> Option<LandError> {
+    failed_trees
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(tree_oid?)
+        .cloned()
+        .map(|err| match err {
+            LandError::Failed { message } => LandError::Failed {
+                message: format!("the same content already failed in this batch: {message}"),
+            },
+            other => other,
+        })
+}
 
 type LaneOutcome = Result<LandOutcome, LandError>;
 
@@ -1796,7 +1815,7 @@ impl LandQueueRegistry {
             }
         };
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
-        let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(&req.repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
             let outcome = self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
             verify_outcome = Some(outcome);
@@ -2091,12 +2110,7 @@ impl LandQueueRegistry {
         scoped_cache: &ScopedTreeVerificationCache,
         failed_trees: &FailedTrees,
     ) -> Result<ScratchVerifyResult, LandError> {
-        if let Some(err) = candidate_tree_oid.and_then(|tree_oid| {
-            let failed = failed_trees
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            failed.get(tree_oid).cloned()
-        }) {
+        if let Some(err) = known_failure(failed_trees, candidate_tree_oid) {
             return Err(err);
         }
         let policy = self.config.resolve_verification_policy(repo, target_branch);
@@ -2148,7 +2162,7 @@ impl LandQueueRegistry {
 
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
         let mut check_failed = false;
-        let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
             let outcome = self
                 .verify_candidate(scratch, candidate, policy, Some(&manifest))
@@ -2428,7 +2442,7 @@ impl LandQueueRegistry {
             .fetch_add(1, Ordering::AcqRel);
 
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
-        let mut gate = |args: &[&str]| harness_policy_gate(&job.repo, args);
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(&job.repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
             let outcome = self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
             verify_outcome = Some(outcome);
@@ -3475,11 +3489,13 @@ impl LandQueueRegistry {
                 let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
                 let mut scratch_note: Option<String> = None;
                 let mut active_verify_scope: Option<(ScratchVerificationPolicy, String)> = None;
+                // Opting out skips a check; it does not undo one that failed.
                 let any_verify = has_auto_resolved
                     || attempt
                         .members
                         .iter()
-                        .any(|&idx| batch[idx].req.verify_in_scratch);
+                        .any(|&idx| batch[idx].req.verify_in_scratch)
+                    || known_failure(&failed_trees, candidate_tree_oid.as_deref()).is_some();
                 if any_verify {
                     #[cfg(feature = "research-speculative-train")]
                     if !allow_speculation {
@@ -4134,7 +4150,7 @@ impl LandQueueRegistry {
                     ));
                 }
             } else {
-                let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
+                let mut gate = |args: &GateArgv<'_>| harness_policy_gate(&repo, args);
                 let mut verifier = |scratch: &Path, candidate: &str| {
                     let outcome =
                         self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
@@ -4516,7 +4532,8 @@ impl LandQueueRegistry {
                 || attempt
                     .members
                     .iter()
-                    .any(|&idx| batch[idx].req.verify_in_scratch);
+                    .any(|&idx| batch[idx].req.verify_in_scratch)
+                || known_failure(failed_trees, candidate_tree_oid.as_deref()).is_some();
 
             let verify_res = if any_verify {
                 match self.verify_or_reuse_cached_tree(
@@ -5316,7 +5333,7 @@ impl LandQueueRegistry {
                 continue;
             } else {
                 let hooks_res = active_hooks_checked.get_or_insert_with(|| {
-                    let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
+                    let mut gate = |args: &GateArgv<'_>| harness_policy_gate(repo, args);
                     active_commit_hooks(repo, &mut gate).map_err(|e| e.into_message())
                 });
                 let hooks = match hooks_res {
@@ -5473,7 +5490,7 @@ impl LandQueueRegistry {
             }
         };
 
-        let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(repo, args);
         let is_verified = match verified_tip {
             Some(vt) => {
                 already_covered(repo, candidate_tip, expected_tip, Some(vt)).unwrap_or(false)
@@ -6359,7 +6376,7 @@ fn verify_candidate_in_scratch_pooled(
     repo: &Path,
     candidate: &str,
     verifier: &mut CandidateVerifier<'_>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     free_space: FreeSpace,
     pool_capacity: usize,
 ) -> Result<ScratchReport, IntegrateFailure> {
@@ -6379,7 +6396,7 @@ fn verify_candidate_in_scratch_pooled_with_alternates(
     candidate: &str,
     alternate_objects: Option<&Path>,
     verifier: &mut CandidateVerifier<'_>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     free_space: FreeSpace,
     pool_capacity: usize,
 ) -> Result<ScratchReport, IntegrateFailure> {
@@ -6401,7 +6418,7 @@ fn verify_candidate_in_scratch_in_slot(
     candidate: &str,
     slot_index: usize,
     verifier: &mut CandidateVerifier<'_>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<ScratchReport, IntegrateFailure> {
     verify_candidate_in_scratch_in_slot_with_alternates(
         repo, candidate, slot_index, None, verifier, gate,
@@ -6417,7 +6434,7 @@ fn verify_candidate_in_scratch_in_slot_with_alternates(
     slot_index: usize,
     alternate_objects: Option<&Path>,
     verifier: &mut CandidateVerifier<'_>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<ScratchReport, IntegrateFailure> {
     verify_in_scratch_with_free_space_in_slot_and_alternates(
         repo,
@@ -6602,12 +6619,11 @@ fn read_target_tip(repo: &Path, target_branch: &str) -> Result<String, LandError
     })
 }
 
-pub(crate) fn harness_policy_gate(repo: &Path, args: &[&str]) -> Result<(), CommandError> {
+pub(crate) fn harness_policy_gate(repo: &Path, args: &GateArgv<'_>) -> Result<(), CommandError> {
     let repo_str = repo
         .to_str()
         .ok_or_else(|| CommandError::plain("repository path is not valid UTF-8"))?;
-    let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
-    crate::harness::guard_command(repo_str, &argv)
+    crate::harness::guard_argv(repo_str, args)
         .map(|_| ())
         .map_err(CommandError::plain)
 }
@@ -12941,19 +12957,45 @@ qa = "require_full_suite"
     }
 
     fn seed_indexed_repo_with_caller_callee_csr() -> tempfile::TempDir {
+        seed_indexed_repo(
+            &[
+                (
+                    "src/caller.rs",
+                    "probe_caller",
+                    "pub fn probe_caller() -> i32 { crate::callee::probe_callee() }\n",
+                ),
+                (
+                    "src/callee.rs",
+                    "probe_callee",
+                    "pub fn probe_callee() -> i32 { 1 }\n",
+                ),
+                (
+                    "src/clean.rs",
+                    "probe_clean",
+                    "pub fn probe_clean() -> i32 { 2 }\n",
+                ),
+            ],
+            &[(0, 1)],
+        )
+    }
+
+    /// A repository whose code map holds one function per `(path, name, source)`
+    /// and a call for each `(caller, callee)` pair of positions in `files`.
+    fn seed_indexed_repo(
+        files: &[(&str, &str, &str)],
+        calls: &[(usize, usize)],
+    ) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         crate::test_support::git_in(repo, &["init", "-q", "-b", "main", "."]);
         git(repo, &["config", "user.email", "test@gitpulse.local"]);
         git(repo, &["config", "user.name", "GitPulse Tester"]);
 
-        std::fs::create_dir_all(repo.join("src")).unwrap();
-        let caller_src = "pub fn probe_caller() -> i32 { crate::callee::probe_callee() }\n";
-        let callee_src = "pub fn probe_callee() -> i32 { 1 }\n";
-        let clean_src = "pub fn probe_clean() -> i32 { 2 }\n";
-        std::fs::write(repo.join("src/caller.rs"), caller_src).unwrap();
-        std::fs::write(repo.join("src/callee.rs"), callee_src).unwrap();
-        std::fs::write(repo.join("src/clean.rs"), clean_src).unwrap();
+        for (path, _, source) in files {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
         std::fs::write(repo.join("notes.txt"), "base line\n").unwrap();
         git(repo, &["add", "."]);
         git(repo, &["commit", "-q", "-m", "initial"]);
@@ -12994,12 +13036,8 @@ qa = "require_full_suite"
         .unwrap();
         crate::test_support::stamp_current_resolver_epoch(&conn);
 
-        let entries = [
-            ("src/caller.rs", "probe_caller", caller_src.len() as i64),
-            ("src/callee.rs", "probe_callee", callee_src.len() as i64),
-            ("src/clean.rs", "probe_clean", clean_src.len() as i64),
-        ];
-        for (idx, (path, sym, span_end)) in entries.iter().enumerate() {
+        for (idx, (path, sym, source)) in files.iter().enumerate() {
+            let span_end = source.len() as i64;
             let id = (idx + 1) as i64;
             let raw_hash = *hashes.get(*path).expect("scanned hash");
             conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, *path))
@@ -13013,7 +13051,7 @@ qa = "require_full_suite"
                     "name": *sym,
                     "qualified_name": format!("{path}::{sym}"),
                     "kind": "Function",
-                    "span": { "start_byte": 0, "end_byte": *span_end as usize },
+                    "span": { "start_byte": 0, "end_byte": source.len() },
                     "is_exported": true
                 }],
                 "imports": [],
@@ -13048,7 +13086,7 @@ qa = "require_full_suite"
                    (payload_id, ord_in_file, name, qualified_name, kind,
                     span_start, span_end, is_exported)
                  VALUES (?1, 0, ?2, ?3, 'Function', 0, ?4, 1)",
-                (id, *sym, &qname, *span_end),
+                (id, *sym, &qname, span_end),
             )
             .unwrap();
             conn.execute(
@@ -13058,16 +13096,23 @@ qa = "require_full_suite"
             )
             .unwrap();
         }
-        // 1-hop edge: probe_caller (file 1) Calls probe_callee (file 2).
-        conn.execute(
-            "INSERT INTO edge_rows
-               (edge_id, source_file_id, target_file_id,
-                source_symbol, target_symbol, edge_kind, confidence,
-                valid_from, valid_to)
-             VALUES (0, 1, 2, 'probe_caller', 'probe_callee', 'Calls', 0.95, 1, NULL)",
-            [],
-        )
-        .unwrap();
+        for (idx, (caller, callee)) in calls.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO edge_rows
+                   (edge_id, source_file_id, target_file_id,
+                    source_symbol, target_symbol, edge_kind, confidence,
+                    valid_from, valid_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'Calls', 0.95, 1, NULL)",
+                (
+                    idx as i64,
+                    (caller + 1) as i64,
+                    (callee + 1) as i64,
+                    files[*caller].1,
+                    files[*callee].1,
+                ),
+            )
+            .unwrap();
+        }
         drop(conn);
 
         let store = devmap_store::Store::open(&db).unwrap();
@@ -13076,6 +13121,342 @@ qa = "require_full_suite"
         edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
         drop(store);
         dir
+    }
+
+    /// Two functions, a test of each, and `probe_caller` not calling
+    /// `probe_callee` yet. The map describes `main`, which is checked out.
+    fn seed_indexed_repo_with_two_tests() -> tempfile::TempDir {
+        seed_indexed_repo(
+            &[
+                (
+                    "src/callee.rs",
+                    "probe_callee",
+                    "pub fn probe_callee() -> i32 { 1 }\n",
+                ),
+                (
+                    "src/caller.rs",
+                    "probe_caller",
+                    "pub fn probe_caller() -> i32 { 5 }\n",
+                ),
+                (
+                    "tests/caller_test.rs",
+                    "caller_works",
+                    "#[test]\nfn caller_works() { assert!(probe_caller() > 0) }\n",
+                ),
+                (
+                    "tests/callee_test.rs",
+                    "callee_works",
+                    "#[test]\nfn callee_works() { assert!(probe_callee() > 0) }\n",
+                ),
+            ],
+            &[(2, 1), (3, 0)],
+        )
+    }
+
+    /// The commit on `parent` that writes `contents` to `path`, made in a
+    /// throwaway worktree so the checkout the map describes is not touched.
+    fn commit_on(repo: &Path, parent: &str, path: &str, contents: &str) -> String {
+        let scratch = tempfile::tempdir().unwrap();
+        let work = scratch.path().join("work");
+        let work_arg = work.to_str().unwrap();
+        git(
+            repo,
+            &["worktree", "add", "-q", "--detach", work_arg, parent],
+        );
+        std::fs::write(work.join(path), contents).unwrap();
+        git(&work, &["add", path]);
+        git(&work, &["commit", "-q", "-m", "change"]);
+        let oid = git(&work, &["rev-parse", "HEAD"]);
+        git(repo, &["worktree", "remove", "--force", work_arg]);
+        oid
+    }
+
+    fn merge_of(repo: &Path, ours: &str, theirs: &str) -> String {
+        let tree = git(repo, &["merge-tree", "--write-tree", ours, theirs]);
+        git(
+            repo,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                ours,
+                "-p",
+                theirs,
+                "-m",
+                "merge",
+            ],
+        )
+    }
+
+    /// The tests picked for landing `candidate` on `base`, or why all of them run.
+    fn picked(repo: &Path, base: &str, candidate: &str) -> Result<Vec<String>, String> {
+        let affected = pre_resolve_affected_manifest(repo, base, candidate, None).affected;
+        if affected.fail_closed {
+            return Err(affected.fail_closed_reason.expect("a reason"));
+        }
+        Ok(affected.tests.items.into_iter().map(|t| t.path).collect())
+    }
+
+    const CALLEE_CHANGED: &str = "pub fn probe_callee() -> i32 { 42 }\n";
+
+    /// The target gained a call the map has never seen, and the lane changes the
+    /// function it calls. The tests of that caller would be left out in silence.
+    #[test]
+    fn a_caller_added_on_the_target_is_not_missed() {
+        let dir = seed_indexed_repo_with_two_tests();
+        let repo = dir.path();
+        let indexed = git(repo, &["rev-parse", "HEAD"]);
+        let theirs = commit_on(repo, &indexed, "src/callee.rs", CALLEE_CHANGED);
+        assert_eq!(
+            picked(repo, &indexed, &theirs).as_deref(),
+            Ok(&["tests/callee_test.rs".to_string()][..]),
+            "the map describes this base, so its answer is used"
+        );
+
+        let ours = commit_on(
+            repo,
+            &indexed,
+            "src/caller.rs",
+            "pub fn probe_caller() -> i32 { crate::callee::probe_callee() }\n",
+        );
+        let reason = picked(repo, &ours, &merge_of(repo, &ours, &theirs))
+            .expect_err("tests/caller_test.rs must not be left out");
+        assert!(
+            reason.contains("src/caller.rs") && reason.contains(&ours[..10]),
+            "{reason}"
+        );
+        let manifest = pre_resolve_affected_manifest(repo, &ours, &theirs, None);
+        let plan = crate::ci_local::plan_ci_from_affected(
+            repo,
+            &manifest.seeds,
+            &manifest.affected,
+            false,
+        );
+        assert_eq!(plan.test_scope.mode, "full_suite");
+        assert!(plan.test_scope.reason.contains("src/caller.rs"));
+    }
+
+    /// Each way the map can fail to describe the base while nothing else is
+    /// wrong with it, and what must not count as a difference.
+    #[test]
+    fn a_map_that_does_not_describe_the_base_selects_nothing() {
+        type Arrange = fn(&Path, &str) -> String;
+        fn db(repo: &Path) -> PathBuf {
+            crate::codeintel::devmap_db_path(&repo.canonicalize().unwrap().to_string_lossy())
+        }
+        // Moves the checked-out branch without touching a file, and stamps the
+        // map with the new commit, as a build of edited files would.
+        fn move_head_and_stamp(repo: &Path, commit: &str) {
+            git(repo, &["reset", "-q", "--soft", commit]);
+            devmap_store::Store::open(db(repo))
+                .unwrap()
+                .restamp_latest_head(commit)
+                .unwrap();
+        }
+        let refused: [(&str, &str, Arrange); 7] = [
+            ("built from edited files", "src/caller.rs", |repo, base| {
+                let edited = commit_on(repo, base, "src/caller.rs", "pub fn probe_caller() {}\n");
+                move_head_and_stamp(repo, &edited);
+                edited
+            }),
+            (
+                "holds a file the base lacks",
+                "src/caller.rs",
+                |repo, base| {
+                    git(repo, &["rm", "-q", "--cached", "src/caller.rs"]);
+                    git(
+                        repo,
+                        &["commit", "-q", "-m", "caller leaves the repository"],
+                    );
+                    assert_ne!(git(repo, &["rev-parse", "HEAD"]), base);
+                    git(repo, &["rev-parse", "HEAD"])
+                },
+            ),
+            (
+                "git does not compare a file",
+                "src/caller.rs",
+                |repo, base| {
+                    git(
+                        repo,
+                        &["update-index", "--assume-unchanged", "src/caller.rs"],
+                    );
+                    base.to_string()
+                },
+            ),
+            ("sparse checkout", "src/caller.rs", |repo, base| {
+                git(repo, &["update-index", "--skip-worktree", "src/caller.rs"]);
+                base.to_string()
+            }),
+            ("changes wait to be indexed", "pending", |repo, base| {
+                devmap_store::Store::open(db(repo))
+                    .unwrap()
+                    .enqueue_pending_paths(&["src/caller.rs".to_string()])
+                    .unwrap();
+                base.to_string()
+            }),
+            ("the map is unreadable", "", |repo, base| {
+                std::fs::write(db(repo), b"not a database").unwrap();
+                base.to_string()
+            }),
+            ("there is no map", "", |repo, base| {
+                std::fs::remove_file(db(repo)).unwrap();
+                base.to_string()
+            }),
+        ];
+        let mut trusted = Vec::new();
+        for (what, reason_has, arrange) in refused {
+            let dir = seed_indexed_repo_with_two_tests();
+            let repo = dir.path();
+            let base = arrange(repo, &git(repo, &["rev-parse", "HEAD"]));
+            let candidate = commit_on(repo, &base, "src/callee.rs", CALLEE_CHANGED);
+            match picked(repo, &base, &candidate) {
+                Ok(_) => trusted.push(what),
+                Err(reason) => assert!(reason.contains(reason_has), "{what}: {reason}"),
+            }
+        }
+        assert_eq!(trusted, [""; 0], "the map was used all the same");
+
+        let used: [(&str, Arrange); 2] = [
+            ("an untracked file the map does not hold", |repo, base| {
+                std::fs::write(repo.join("scratch.txt"), "notes\n").unwrap();
+                base.to_string()
+            }),
+            ("a later commit with the same content", |repo, _| {
+                git(repo, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+                git(repo, &["rev-parse", "HEAD"])
+            }),
+        ];
+        for (what, arrange) in used {
+            let dir = seed_indexed_repo_with_two_tests();
+            let repo = dir.path();
+            let base = arrange(repo, &git(repo, &["rev-parse", "HEAD"]));
+            let candidate = commit_on(repo, &base, "src/callee.rs", CALLEE_CHANGED);
+            assert_eq!(
+                picked(repo, &base, &candidate).as_deref(),
+                Ok(&["tests/callee_test.rs".to_string()][..]),
+                "{what}"
+            );
+        }
+    }
+
+    /// Lands `n` lanes on `target` with the real selection, `per_batch` at a time,
+    /// and returns for each check, in order, whether it ran a selection.
+    fn narrowed_checks(target: &str, n: usize, per_batch: usize, bad: Option<usize>) -> Vec<bool> {
+        let files: Vec<(String, String, String)> = (0..n)
+            .map(|i| {
+                let source = format!("pub fn unit_{i}() -> i32 {{ 1 }}\n");
+                (format!("src/unit_{i}.rs"), format!("unit_{i}"), source)
+            })
+            .chain((0..n).map(|i| {
+                let source = format!("#[test]\nfn unit_{i}_works() {{ unit_{i}(); }}\n");
+                (
+                    format!("tests/unit_{i}_test.rs"),
+                    format!("unit_{i}_works"),
+                    source,
+                )
+            }))
+            .collect();
+        let files: Vec<(&str, &str, &str)> = files
+            .iter()
+            .map(|(path, name, source)| (path.as_str(), name.as_str(), source.as_str()))
+            .collect();
+        let calls: Vec<(usize, usize)> = (0..n).map(|i| (n + i, i)).collect();
+        let dir = seed_indexed_repo(&files, &calls);
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "HEAD"]);
+        if target != "main" {
+            git(repo, &["branch", target, &base]);
+        }
+        let reqs: Vec<LandRequest> = (0..n)
+            .map(|i| {
+                let branch = format!("lane-{i}");
+                let source = format!("pub fn unit_{i}() -> i32 {{ 2 }}\n");
+                let path = format!("src/unit_{i}.rs");
+                let oid = make_branch_commit(repo, &branch, &path, &source, &base);
+                LandRequest::new(repo, branch, target, oid)
+            })
+            .collect();
+
+        let checks = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&checks);
+        let verifier: PolicyScratchVerifier = Arc::new(move |scratch, _, _, manifest| {
+            let affected = &manifest.expect("a manifest").affected;
+            seen.lock().unwrap().push(!affected.fail_closed);
+            let holds = |i: usize| {
+                let text = std::fs::read_to_string(scratch.join(format!("src/unit_{i}.rs")));
+                text.is_ok_and(|text| text.contains("{ 2 }"))
+            };
+            match bad {
+                Some(i) if holds(i) => Err(format!("unit_{i} is bad")),
+                _ if affected.fail_closed => Ok(ScratchVerifyOutcome::FullSuitePassed),
+                _ => Ok(ScratchVerifyOutcome::NarrowedPassed),
+            }
+        });
+        let registry = on_an_idle_host(LandQueueRegistry::with_policy_verifier(
+            LandQueueConfig {
+                scratch_pool_capacity: 1,
+                ..one_batch_of(per_batch)
+            },
+            verifier,
+        ));
+        for batch in reqs.chunks(per_batch) {
+            submit_batch_within_limit(&registry, batch.to_vec());
+        }
+        let checks = checks.lock().unwrap().clone();
+        eprintln!("{n} lanes on {target}, {per_batch} at a time, bad {bad:?}: {checks:?}");
+        checks
+    }
+
+    /// The map is compared again for each base. Nothing rebuilds it here, so it
+    /// is right for the first base only: a landing moves the target past it.
+    #[test]
+    fn every_base_is_compared_with_the_map_again() {
+        for target in ["main", "train"] {
+            assert_eq!(narrowed_checks(target, 1, 1, None), [true], "{target}");
+            assert_eq!(narrowed_checks(target, 4, 4, None), [true], "{target}");
+            assert_eq!(
+                narrowed_checks(target, 8, 1, None),
+                [true, false, false, false, false, false, false, false],
+                "{target}"
+            );
+        }
+        // Lane 3 is bad: {0..3}, {0, 1}, then on a new base {2, 3}, {2}, {3}.
+        let split = narrowed_checks("train", 4, 4, Some(3));
+        assert_eq!(split.first(), Some(&true), "{split:?}");
+        assert_eq!(split.last(), Some(&false), "{split:?}");
+    }
+
+    /// Lane 1 is not to be checked, but with lane 0 it is the very content that
+    /// just failed. Once lane 0 has landed, landing lane 1 would publish it.
+    #[test]
+    fn a_lane_that_skips_checks_cannot_land_a_tree_that_failed() {
+        for scratch_pool_capacity in [1, 2] {
+            let lanes = LaneSet::new(2);
+            let mut reqs = lanes.requests("train");
+            reqs[1].verify_in_scratch = false;
+            let registry = on_an_idle_host(LandQueueRegistry::with_verifier(
+                LandQueueConfig {
+                    scratch_pool_capacity,
+                    ..one_batch_of(2)
+                },
+                Arc::new(|scratch, _| {
+                    let has = |i: usize| scratch.join(format!("lane-{i}.txt")).exists();
+                    if has(0) && has(1) {
+                        return Err("the two lanes do not work together".into());
+                    }
+                    Ok(())
+                }),
+            ));
+            let outcomes = submit_batch_within_limit(&registry, reqs);
+            assert_eq!(lanes.landed("train"), [0], "{outcomes:?}");
+            assert!(
+                matches!(&outcomes[1], Err(LandError::Failed { message })
+                    if message.contains("the two lanes do not work together")
+                        && message.contains("already failed")),
+                "{:?}",
+                outcomes[1]
+            );
+        }
     }
 
     #[test]
@@ -17620,7 +18001,11 @@ qa = "require_full_suite"
             "tab\tand unicode \u{e9}",
         ];
         {
-            let mut session = open();
+            // The session reads its identity when it opens.
+            let mut session = {
+                let _env = scenario_env(&[]);
+                open()
+            };
             assert!(session.uses_gix_commit_write());
             for date in dates {
                 let _env = scenario_env(&[("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)]);

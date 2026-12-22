@@ -4,6 +4,7 @@
 //! GitHub, Firebase and local CI commands.
 
 use super::*;
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
@@ -164,8 +165,8 @@ pub async fn cmd_github_open_pr_worktree(
 ) -> Result<Guarded<crate::github::pr_worktree::PrWorktreeOpened>, IpcError> {
     off_thread(move || {
         let fold = VerdictFold::default();
-        let gate = |repo: &str, argv: &[&str]| -> Result<(), String> {
-            let verdict = guard(repo, argv)?;
+        let gate = |repo: &str, argv: &GateArgv<'_>| -> Result<(), String> {
+            let verdict = guard_argv(repo, argv)?;
             fold.record(verdict);
             Ok(())
         };

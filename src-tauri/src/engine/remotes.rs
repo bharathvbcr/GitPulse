@@ -21,6 +21,7 @@
 
 use crate::engine::git_cli::{git_captured, git_text, git_text_network, validate_repo};
 use crate::engine::git_writer::{repo_mutation_lock, validate_clone_url, validate_ref_name};
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use crate::ledger::redact::url_for_display;
 use serde::{Deserialize, Serialize};
@@ -377,45 +378,25 @@ impl RemoteChange {
     /// The executor runs `argv()` of the change as resolved; the judge is shown
     /// `redacted().argv()`, which differs only in carrying display URLs (see
     /// [`apply_with`]).
-    pub fn argv(&self) -> Vec<String> {
+    pub fn argv(&self) -> HostCommand {
         match self {
-            RemoteChange::Add { name, url } => vec![
-                "git".into(),
-                "remote".into(),
-                "add".into(),
-                name.clone(),
-                url.clone(),
-            ],
-            RemoteChange::Remove { name } => {
-                vec!["git".into(), "remote".into(), "remove".into(), name.clone()]
-            }
-            RemoteChange::Rename { name, new_name } => vec![
-                "git".into(),
-                "remote".into(),
-                "rename".into(),
-                name.clone(),
-                new_name.clone(),
-            ],
+            RemoteChange::Add { name, url } => HostCommand::git(["remote", "add"])
+                .reference(name)
+                .setting(url),
+            RemoteChange::Remove { name } => HostCommand::git(["remote", "remove"]).reference(name),
+            RemoteChange::Rename { name, new_name } => HostCommand::git(["remote", "rename"])
+                .reference(name)
+                .reference(new_name),
             RemoteChange::SetUrl {
                 name, url, push, ..
-            } => {
-                let mut argv = vec!["git".into(), "remote".into(), "set-url".into()];
-                if *push {
-                    argv.push("--push".into());
-                }
-                argv.push(name.clone());
-                argv.push(url.clone());
-                argv
+            } => HostCommand::git(["remote", "set-url"])
+                .word_if(*push, "--push")
+                .reference(name)
+                .setting(url),
+            RemoteChange::Prune { name } => HostCommand::git(["remote", "prune"]).reference(name),
+            RemoteChange::ClearPushUrl { name } => {
+                HostCommand::git(["config", "--unset-all"]).remote_pushurl_key(name)
             }
-            RemoteChange::Prune { name } => {
-                vec!["git".into(), "remote".into(), "prune".into(), name.clone()]
-            }
-            RemoteChange::ClearPushUrl { name } => vec![
-                "git".into(),
-                "config".into(),
-                "--unset-all".into(),
-                format!("remote.{name}.pushurl"),
-            ],
         }
     }
 
@@ -496,7 +477,7 @@ pub fn apply_with<J, V>(
     judge: J,
 ) -> Result<(V, String), CommandError>
 where
-    J: FnOnce(&[&str]) -> Result<V, CommandError>,
+    J: FnOnce(&GateArgv<'_>) -> Result<V, CommandError>,
 {
     let repo = validate_repo(repo_path)?;
     change.validate()?;
@@ -546,8 +527,7 @@ where
     // password or token. Only the argv that runs carries the credentialed URL.
     let judged = executed.redacted();
     let judged_argv = judged.argv();
-    let judged_refs: Vec<&str> = judged_argv.iter().map(String::as_str).collect();
-    let verdict = judge(&judged_refs)?;
+    let verdict = judge(&judged_argv.line())?;
     let argv = executed.argv();
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let output = if matches!(executed, RemoteChange::ClearPushUrl { .. }) {

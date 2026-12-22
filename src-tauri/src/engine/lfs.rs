@@ -13,6 +13,7 @@ use crate::engine::git_cli::{
 };
 use crate::engine::git_reader::{build_file_blob, FileBlob};
 use crate::engine::git_writer::repo_mutation_lock;
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -202,8 +203,8 @@ pub(crate) fn read_lfs_object_preview_in_repo(
 }
 
 /// Builds the Git CLI argv for `git lfs pull`.
-pub fn pull_argv() -> Vec<String> {
-    vec!["lfs".into(), "pull".into()]
+pub fn pull_argv() -> HostCommand {
+    HostCommand::git(["lfs", "pull"])
 }
 
 /// Runs `git lfs pull` under the repository mutation lock and policy gate,
@@ -215,15 +216,12 @@ pub fn run_pull_with<G, F>(
     on_progress: &mut F,
 ) -> Result<(crate::harness::PolicyVerdict, String), CommandError>
 where
-    G: FnOnce(&[&str]) -> Result<crate::harness::PolicyVerdict, CommandError>,
+    G: FnOnce(&GateArgv<'_>) -> Result<crate::harness::PolicyVerdict, CommandError>,
     F: FnMut(&RepoTaskProgressEvent),
 {
     let repo = validate_repo(repo_path)?;
     let argv = pull_argv();
-    let mut judged_argv = Vec::with_capacity(argv.len() + 1);
-    judged_argv.push("git");
-    judged_argv.extend(argv.iter().map(String::as_str));
-    let policy = guard_fn(&judged_argv)?;
+    let policy = guard_fn(&argv.line())?;
     let op_id = operation_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -248,8 +246,7 @@ where
     let _guard = repo_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let result = git_text_network(&repo, &refs);
+    let result = git_text_network(&repo, &argv.args());
 
     match result {
         Ok(output) => {

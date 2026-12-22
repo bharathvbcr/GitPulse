@@ -14,6 +14,7 @@ use crate::engine::merge_tree::{active_commit_hooks_with, classify_hook_list};
 use crate::engine::worktree::{add_worktree_extended, merge_and_teardown_worktree};
 #[cfg(unix)]
 use crate::engine::worktree::{merge_and_teardown_requiring, MergeTeardownError};
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -156,7 +157,7 @@ fn dirt_after_the_check_is_never_clobbered() {
             Some("main"),
             false,
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 if argv.first() == Some(&"update-index") && injected.is_none() {
                     dirt(&repo);
                     injected = Some(snapshot(&repo));
@@ -224,7 +225,7 @@ fn the_revert_never_overwrites_another_actors_ref_move() {
         Some("main"),
         false,
         None,
-        &mut |argv: &[&str]| {
+        &mut |argv: &GateArgv<'_>| {
             if argv.first() == Some(&"read-tree") && !failed_once {
                 failed_once = true;
                 let candidate = git(&repo, &["rev-parse", "refs/heads/main"]);
@@ -297,7 +298,7 @@ fn a_holder_that_cannot_be_moved_back_is_reported_and_its_work_kept() {
         Some("main"),
         false,
         None,
-        &mut |argv: &[&str]| {
+        &mut |argv: &GateArgv<'_>| {
             if argv.first() == Some(&"update-index") {
                 refreshes += 1;
                 if refreshes == 2 {
@@ -361,7 +362,7 @@ fn a_restore_is_byte_identical_for_every_holder() {
         Some("main"),
         false,
         None,
-        &mut |argv: &[&str]| {
+        &mut |argv: &GateArgv<'_>| {
             if argv.first() == Some(&"read-tree") {
                 reads += 1;
                 if reads == 2 {
@@ -395,7 +396,7 @@ fn wave(dir: &Path, lane: &Path) -> Result<(), MergeTeardownError> {
         false,
         None,
         true,
-        &mut |_: &[&str]| Ok(()),
+        &mut |_: &GateArgv<'_>| Ok(()),
     )
     .map(drop)
 }
@@ -503,7 +504,7 @@ fn hook_list_support_decides_whether_config_hooks_are_looked_for() {
     git(repo, &["config", "hook.scan.command", "exit 1"]);
     git(repo, &["config", "hook.scan.event", "pre-commit"]);
     let asked = std::cell::RefCell::new(Vec::<String>::new());
-    let mut gate = |argv: &[&str]| {
+    let mut gate = |argv: &GateArgv<'_>| {
         asked.borrow_mut().push(argv.join(" "));
         Ok(())
     };
@@ -531,7 +532,7 @@ fn hook_list_support_decides_whether_config_hooks_are_looked_for() {
 #[test]
 fn a_gate_that_refuses_hook_list_refuses_the_check() {
     let (dir, _lane) = diverged_fixture();
-    let refused = active_commit_hooks_with(dir.path(), true, &mut |argv: &[&str]| {
+    let refused = active_commit_hooks_with(dir.path(), true, &mut |argv: &GateArgv<'_>| {
         if argv.first() == Some(&"hook") {
             Err(CommandError::plain("the gate refused hook list"))
         } else {
@@ -944,7 +945,7 @@ fn rollback_with_preexisting_staged_edits_preserves_edits_and_passes_digest_chec
             Some("main"),
             false,
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 if argv.first() == Some(&"read-tree") {
                     return Err(CommandError::plain("injected read-tree failure"));
                 }
@@ -1009,7 +1010,7 @@ fn rollback_with_preexisting_staged_edits_preserves_edits_and_passes_digest_chec
             Some("main"),
             false,
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 if argv.first() == Some(&"read-tree") {
                     reads += 1;
                     if reads == 2 {
