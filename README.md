@@ -73,7 +73,7 @@ work. [Waylode philosophy](docs/PHILOSOPHY.md) explains the design thesis ("a wo
 window"), host-resource invariants, and deliberate boundaries with Manvi and DevCouncil; [Why Waylode](docs/WHY_WAYLODE.md) has the dated comparison with other tools, including where
 they are stronger. The [agents guide](docs/AGENTS_GUIDE.md) covers running agents.
 
-**Platforms.** Waylode is tested on macOS. beta.2 ships Windows and Linux installers for the first time; they are built and covered by CI; Windows has had one scripted run on Windows 11 x64 (see Install for what that did and did not cover), Linux has had none by hand, and the Windows installers are not code-signed. See [Install](docs/INSTALLATION.md).
+**Platforms.** Waylode is tested on macOS. beta.2 ships Windows and Linux installers for the first time; they are built and covered by CI; Windows has had one scripted run on Windows 11 x64 (see Install for what that did and did not cover), Linux has had none by hand. From beta.2, macOS installers are signed with a Developer ID and notarized by Apple; Windows installers are not code-signed yet, so SmartScreen warns. See [Install](docs/INSTALLATION.md).
 
 - **Waylode Primary (Free & Open Source, `MIT OR Apache-2.0`):** Everything on your machine requires zero sign-in and has zero local paywalls, including the full desktop app, local DevCouncil engines (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, public OSS PR Gate), local Manvi harness and policy enforcement, and local MarkDev. beta.1 has no remote execution. From beta.2, Mavi (Claude Code conversations) can run on your SSH hosts, and on `main` an off-by-default, CLI-only (`wayloded --relay`) remote-approval relay exists for paid tiers. Bring-your-own-key runners are planned, not shipped.
 - **Waylode Labs (Hosted Cloud & Team Collaboration — *in development & testing*):** Optional signed-in tiers (*Labs Geek*, *Labs Geek Squad*, *Enterprise*, served by the separate `gitpulse-relay` / `GitPulse-labs` stack) add **DevMap on Cloud** (R2 index cache and cross-repo team blast), **Team Collaboration** (Spaces, live team presence and cross-machine Space Radar, task sharing, Cloud A2A, team spend rollups, and team kill switch), **E2EE Device Sync & Mobile Steering**, and **Private PR Gates & Enterprise Governance** (org-signed policy bundles, SIEM/SOC 2 export, OIDC/SCIM, BYOC relay, MDM). Labs features are currently being built and tested, so rollout may take a while and plans or features may change. Primary stays offline unless you opt in, and E2EE capabilities remain fail-closed pending external crypto review. See [Waylode Labs](docs/LABS.md) and [Waylode Primary & Labs](docs/FEATURES.md#waylode-primary-free--waylode-labs).
@@ -108,10 +108,11 @@ The [feature reference](docs/FEATURES.md) lists every area.
 
 1. [Install Waylode](docs/INSTALLATION.md) and Git for your platform. On macOS, drag
    `Waylode.app` into `/Applications` before opening it so macOS does not run it
-   under temporary App Translocation; for ad-hoc signed beta builds you choose to
-   trust, clear the quarantine attribute with:
+   under temporary App Translocation. From beta.2 the app is signed and notarized by
+   Apple, so it opens normally. beta.1 is not: it installs as `GitPulse.app`, and if you
+   choose to trust it, clear its quarantine attribute with:
    ```sh
-   xattr -dr com.apple.quarantine /Applications/Waylode.app
+   xattr -dr com.apple.quarantine /Applications/GitPulse.app
    ```
 2. Complete the **9-step interactive walkthrough** on first launch (on `main`; beta.1 has a 6-step one; replay any time
    from **Help → Guided Walkthrough…** or **Settings → Appearance → Guided walkthrough**)
