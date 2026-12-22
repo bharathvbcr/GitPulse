@@ -3,13 +3,14 @@
 
 //! `waylode workspace <pack|unpack|export|import|rebind>` CLI subcommands.
 
+use crate::repository_trust::TrustTarget;
 use crate::workspace::migrate::{
     export_workspace, import_workspace, rebind_workspace, ExportOptions, ImportOptions,
     RebindOptions,
 };
 use crate::workspace_pack::{pack_workspace, unpack_workspace, PackOptions, UnpackOptions};
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
 pub const WORKSPACE_USAGE: &str = "\
@@ -20,14 +21,15 @@ USAGE:
     waylode workspace unpack --in <archive> [--repo <path>] [--profile-dir <dir>] [--force] [--json]
     waylode workspace export --output <archive> [--repo <path>] [--config-dir <dir>] [--json]
     waylode workspace import --archive <archive> [--repo <path>] [--config-dir <dir>] [--json]
-    waylode workspace rebind --old-root <path> --new-root <path> [--config-dir <dir>] [--json]
+    waylode workspace rebind --old-root <path> --new-root <path> [--trust] [--config-dir <dir>] [--json]
 
 SUBCOMMANDS:
     pack      Pack a portable offline workspace archive keyed by portable repository ID
-    unpack    Verify and unpack a portable workspace archive into a checkout
+    unpack    Verify and unpack a portable workspace archive into a checkout (never trusts it)
     export    Bundle workbench, ledger, terminal sessions, stack lease, devmap, and trust records
     import    Verify archive checksums and SQLite integrity, then stage and install offline
-    rebind    Rewrite host paths, recompute fnv1a64 keys, and re-stamp trust & stack leases
+    rebind    Rewrite host paths, recompute fnv1a64 keys, and re-stamp stack leases; lists the
+              repositories and folders it would trust and asks before trusting them
 
 OPTIONS:
     --repo <path>        Repository root (defaults to current working directory / git checkout)
@@ -40,6 +42,8 @@ OPTIONS:
     --archive <archive>  Input archive path for `import`
     --old-root <path>    Previous absolute repository root path for `rebind`
     --new-root <path>    Destination absolute repository root path for `rebind`
+    --trust              Let `rebind` trust what it lists without asking (for a setup script;
+                         refused inside an agent session)
     --config-dir <dir>   Override Waylode profile directory (defaults to host profile dir)
     --json               Emit machine-readable JSON output
     -h, --help           Print this help message
@@ -76,6 +80,7 @@ pub enum WorkspaceCommand {
     Rebind {
         old_root: String,
         new_root: String,
+        trust: bool,
         config_dir: Option<String>,
         json: bool,
     },
@@ -312,6 +317,7 @@ fn parse_rebind(args: &[OsString]) -> Result<WorkspaceCommand, String> {
     let mut new_root = None;
     let mut config_dir = None;
     let mut json = false;
+    let mut trust = false;
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i]
@@ -321,6 +327,8 @@ fn parse_rebind(args: &[OsString]) -> Result<WorkspaceCommand, String> {
             return Ok(WorkspaceCommand::Help(WORKSPACE_USAGE));
         } else if arg == "--json" {
             json = true;
+        } else if arg == "--trust" {
+            trust = true;
         } else if arg == "--old-root" {
             old_root = Some(take_value(args, &mut i, "--old-root")?);
         } else if let Some(val) = strip_eq_value(arg, "--old-root=")? {
@@ -347,6 +355,7 @@ fn parse_rebind(args: &[OsString]) -> Result<WorkspaceCommand, String> {
     Ok(WorkspaceCommand::Rebind {
         old_root,
         new_root,
+        trust,
         config_dir,
         json,
     })
@@ -399,6 +408,74 @@ fn emit_error(json: bool, err: &str) -> i32 {
         let _ = writeln!(std::io::stderr().lock(), "waylode workspace: {err}");
     }
     1
+}
+
+fn approve_trust_here(flag: bool, targets: &[TrustTarget]) -> bool {
+    let stdin = std::io::stdin();
+    let terminal = stdin.is_terminal() && std::io::stderr().is_terminal();
+    approve_trust(
+        targets,
+        flag,
+        crate::agent_env::running_under_current(),
+        terminal,
+        &mut stdin.lock(),
+        &mut std::io::stderr().lock(),
+    )
+}
+
+/// Whether a person lets `rebind` trust `targets`: every one is listed, then it takes a
+/// typed `yes`, or `flag` where nobody can be asked. Never inside an agent session, as
+/// `waylode-mcp trust` refuses there. Paths are printed quoted and escaped: they can come
+/// from an archive.
+fn approve_trust(
+    targets: &[TrustTarget],
+    flag: bool,
+    agent: Option<&str>,
+    terminal: bool,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> bool {
+    let _ = writeln!(out, "This rebind would let code run without asking in:");
+    for target in targets {
+        let _ = match target {
+            TrustTarget::Repository(path) => writeln!(out, "  repository {path:?}"),
+            TrustTarget::Folder(path) => writeln!(
+                out,
+                "  folder {path:?}, and every repository inside it, now or later"
+            ),
+        };
+    }
+    if let Some(marker) = agent {
+        let _ = writeln!(
+            out,
+            "Trust was left as it was: this is an agent session ({marker} is set), and only the \
+             person who owns this computer can approve these. Do not retry; ask them to run the \
+             same command in their own terminal."
+        );
+        return false;
+    }
+    if flag {
+        return true;
+    }
+    if !terminal {
+        let _ = writeln!(
+            out,
+            "Trust was left as it was: there is no terminal to ask in. Run this in a terminal, or \
+             pass --trust to approve everything listed above."
+        );
+        return false;
+    }
+    let _ = write!(out, "Type yes to trust all of these: ");
+    let _ = out.flush();
+    let mut answer = String::new();
+    let yes = std::io::Read::take(&mut *input, 16)
+        .read_line(&mut answer)
+        .is_ok()
+        && answer.trim() == "yes";
+    if !yes {
+        let _ = writeln!(out, "Trust was left as it was.");
+    }
+    yes
 }
 
 pub fn run(cmd: WorkspaceCommand) -> i32 {
@@ -482,6 +559,11 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                             report.dest_repo_path,
                             report.restored_entries.len(),
                             report.rebound_terminal_rows
+                        );
+                        let _ = writeln!(
+                            stdout,
+                            "Trust does not travel in an archive: the repository asks for approval \
+                             unless you have already approved it here."
                         );
                     }
                     0
@@ -569,6 +651,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
         WorkspaceCommand::Rebind {
             old_root,
             new_root,
+            trust,
             config_dir,
             json,
         } => {
@@ -576,11 +659,13 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                 Ok(p) => p,
                 Err(e) => return emit_error(json, &e),
             };
-            match rebind_workspace(&RebindOptions {
+            let approve = |targets: &[TrustTarget]| approve_trust_here(trust, targets);
+            let options = RebindOptions {
                 old_root: PathBuf::from(old_root),
                 new_root: PathBuf::from(new_root),
                 config_dir,
-            }) {
+            };
+            match rebind_workspace(&options, &approve) {
                 Ok(report) => {
                     if json {
                         let rendered = serde_json::to_string_pretty(&report)
@@ -608,5 +693,54 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                 Err(e) => emit_error(json, &e),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebind_trusts_only_what_a_person_saw_and_approved() {
+        let targets = [
+            TrustTarget::Repository(PathBuf::from("/vm/repo/.git")),
+            TrustTarget::Folder(PathBuf::from("/vm/co\u{1b}[2Jde")),
+        ];
+        let ask = |flag, agent, terminal, typed: &str| {
+            let mut out = Vec::new();
+            let yes = approve_trust(
+                &targets,
+                flag,
+                agent,
+                terminal,
+                &mut typed.as_bytes(),
+                &mut out,
+            );
+            (yes, String::from_utf8(out).unwrap())
+        };
+        for (flag, agent, terminal, typed, expected) in [
+            (false, None, true, "yes\n", true),
+            (false, None, true, "y\n", false),
+            (false, None, true, "\n", false),
+            (false, None, true, "", false),
+            (false, None, false, "yes\n", false),
+            (true, None, false, "", true),
+            (true, Some("CLAUDECODE"), true, "yes\n", false),
+            (false, Some("CLAUDECODE"), true, "yes\n", false),
+        ] {
+            let (yes, said) = ask(flag, agent, terminal, typed);
+            assert_eq!(yes, expected, "{flag} {agent:?} {terminal} {typed:?}");
+            assert!(said.contains("/vm/repo/.git"), "{said}");
+            assert!(said.contains("every repository inside it"), "{said}");
+            assert!(
+                !said.contains('\u{1b}'),
+                "a path must not drive the terminal"
+            );
+        }
+        let (_, agent) = ask(true, Some("CLAUDECODE"), false, "");
+        assert!(
+            !agent.contains("--trust"),
+            "an agent is not told of the flag: {agent}"
+        );
     }
 }

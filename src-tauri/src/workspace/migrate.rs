@@ -112,6 +112,8 @@ pub struct RebindReport {
     pub trust_repo_grants_restamped: usize,
     pub trust_legacy_grants_restamped: usize,
     pub trust_folder_grants_restamped: usize,
+    /// Approvals that would have been moved and were not, because nobody said yes.
+    pub trust_grants_left: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -432,7 +434,7 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
             let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
                 continue;
             };
-            if name.starts_with('.') {
+            if name.starts_with('.') || crate::repository_trust::is_retired_record(&name) {
                 continue;
             }
             let meta = fs::symlink_metadata(entry.path())
@@ -650,12 +652,19 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
                 if file_name.contains('/') || file_name.is_empty() || file_name.starts_with('.') {
                     return Err(format!("invalid trust record file name {file_name:?}"));
                 }
+                if crate::repository_trust::is_retired_record(file_name) {
+                    continue;
+                }
                 let bytes = fs::read(staged_path)
                     .map_err(|e| format!("cannot read staged trust record {file_name}: {e}"))?;
                 crate::repository_trust::validate_trust_record_bytes(file_name, &bytes)?;
                 let dst = opts.config_dir.join("repository-trust-v1").join(file_name);
-                install_plan.push((staged_path.clone(), dst, Some(0o600), false));
-                saw_trust = true;
+                // What was decided on this machine stands: an archive's record must not
+                // replace an "always ask", or an approval, that is already here.
+                if fs::symlink_metadata(&dst).is_err() {
+                    install_plan.push((staged_path.clone(), dst, Some(0o600), false));
+                    saw_trust = true;
+                }
             }
         }
     }
@@ -684,6 +693,9 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
     };
     if let Some(shared) = &shared_base {
         shared.publish()?;
+    }
+    if saw_trust {
+        crate::repository_trust::prepare_import(&opts.config_dir.join("repository-trust-v1"))?;
     }
     for (staged_path, dst_path, mode, is_sqlite) in &install_plan {
         atomic_install_file(staged_path, dst_path, *mode)?;
@@ -718,7 +730,15 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
 /// Every store rewrite is staged in a private temporary directory, schema-checked,
 /// integrity-checked, and (for trust grants) ownership/permission-checked BEFORE
 /// any live destination file is modified.
-pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
+///
+/// Trust is not moved on the archive's or the caller's say-so: `approve_trust` is given
+/// every repository and folder the rebind would trust, and unless it answers `true` the
+/// approvals stay bound to the directories they named and the report says so. It is not
+/// asked when there is nothing to trust.
+pub fn rebind_workspace(
+    opts: &RebindOptions,
+    approve_trust: &dyn Fn(&[crate::repository_trust::TrustTarget]) -> bool,
+) -> Result<RebindReport, String> {
     if opts.old_root.as_os_str().is_empty() || !opts.old_root.is_absolute() {
         return Err(format!(
             "`--old-root` must be an absolute path, got {}",
@@ -759,6 +779,7 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
         trust_repo_grants_restamped: 0,
         trust_legacy_grants_restamped: 0,
         trust_folder_grants_restamped: 0,
+        trust_grants_left: 0,
     };
 
     // Pending atomic swaps: (staged_file, live_dst, optional_mode, is_sqlite)
@@ -838,8 +859,12 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
 
     // 6. repository-trust-v1/ (staged validation + private ownership check)
     let trust_root = opts.config_dir.join("repository-trust-v1");
-    let staged_trust =
+    let mut staged_trust =
         crate::repository_trust::stage_rebind_trust_store(&trust_root, &old_root, &new_root)?;
+    if !staged_trust.targets.is_empty() && !approve_trust(&staged_trust.targets) {
+        report.trust_grants_left = staged_trust.targets.len();
+        staged_trust = Default::default();
+    }
     report.trust_repo_grants_restamped = staged_trust.repo_grants_restamped;
     report.trust_legacy_grants_restamped = staged_trust.legacy_grants_restamped;
     report.trust_folder_grants_restamped = staged_trust.folder_grants_restamped;

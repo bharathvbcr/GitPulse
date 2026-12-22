@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use waylode_lib::repository_trust::TrustScope;
+use waylode_lib::repository_trust::{TrustScope, TrustTarget};
 use waylode_lib::workspace::migrate::{
     export_workspace, import_workspace, rebind_workspace, verify_persisted_trust_at,
     ArchiveManifest, ExportOptions, ImportOptions, ManifestEntry, RebindOptions,
@@ -616,7 +616,7 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
     );
 
     // Rebind VM B from VM A's root to VM B's root
-    let rebind_rep = rebind_workspace(&RebindOptions {
+    let rebind_rep = rebind(&RebindOptions {
         old_root: canon_a.clone(),
         new_root: canon_b.clone(),
         config_dir: vm_b_cfg.clone(),
@@ -854,7 +854,7 @@ fn same_path_vm_rebuild_refreshes_trust_and_stack_lease_stamps() {
         TrustScope::None
     );
 
-    let rep = rebind_workspace(&RebindOptions {
+    let rep = rebind(&RebindOptions {
         old_root: canon.clone(),
         new_root: canon.clone(),
         config_dir: cfg.clone(),
@@ -934,7 +934,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
     fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
     fs::write(&ledger_path, b"not-a-valid-sqlite-file").unwrap();
 
-    let err = rebind_workspace(&RebindOptions {
+    let err = rebind(&RebindOptions {
         old_root: PathBuf::from("/old/repo"),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
@@ -957,7 +957,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         let conn = Connection::open(&ledger_path).unwrap();
         conn.pragma_update(None, "user_version", 99).unwrap();
     }
-    let err = rebind_workspace(&RebindOptions {
+    let err = rebind(&RebindOptions {
         old_root: PathBuf::from("/old/repo"),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
@@ -978,7 +978,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
             .unwrap();
     }
     let wb_future = fs::read(cfg.join("workbench.sqlite")).unwrap();
-    let err = rebind_workspace(&RebindOptions {
+    let err = rebind(&RebindOptions {
         old_root: PathBuf::from("/old/repo"),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
@@ -992,6 +992,94 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
     assert_eq!(
         fs::read(cfg.join(waylode_lib::terminal::session_ledger::SESSION_LEDGER_FILE)).unwrap(),
         term_before
+    );
+}
+
+/// `rebind_workspace` with the person saying yes to the trust it lists.
+fn rebind(opts: &RebindOptions) -> Result<waylode_lib::workspace::migrate::RebindReport, String> {
+    rebind_workspace(opts, &|_| true)
+}
+
+#[test]
+fn trust_from_an_archive_waits_for_a_person_and_never_replaces_a_local_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_a = tmp.path().join("a/repo");
+    let cfg_a = tmp.path().join("a/cfg");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&cfg_a).unwrap();
+    create_minimal_git_repo(&repo_a);
+    seed_trust_records(&cfg_a, &repo_a, Some(&repo_a));
+    let trust_a = cfg_a.join("repository-trust-v1");
+    // What builds from 2026-12-19 left beside the records is neither carried nor in the way.
+    fs::write(trust_a.join("portable-trust-key.v1"), "secret-key").unwrap();
+    fs::write(trust_a.join("0123456789abcdef.portable-repo.json"), "{}").unwrap();
+    let canon_a = repo_a.canonicalize().unwrap();
+    let archive = tmp.path().join("ws.tar");
+    export_workspace(&ExportOptions {
+        repo_root: canon_a.clone(),
+        config_dir: cfg_a.clone(),
+        output_archive: archive.clone(),
+    })
+    .unwrap();
+    let packed = fs::read(&archive).unwrap();
+    assert!(!packed.windows(10).any(|w| w == b"secret-key"));
+
+    let repo_b = tmp.path().join("b/repo");
+    let cfg_b = tmp.path().join("b/cfg");
+    let trust_b = cfg_b.join("repository-trust-v1");
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(&trust_b).unwrap();
+    create_minimal_git_repo(&repo_b);
+    let canon_b = repo_b.canonicalize().unwrap();
+    let import = || {
+        import_workspace(&ImportOptions {
+            archive_path: archive.clone(),
+            repo_root: canon_b.clone(),
+            config_dir: cfg_b.clone(),
+        })
+        .unwrap()
+    };
+    let folder_record = fs::read_dir(&trust_a)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .find(|n| n.to_string_lossy().ends_with(".trusted-folder"))
+        .unwrap();
+    fs::write(trust_b.join(&folder_record), "decided here").unwrap();
+    import();
+    assert_eq!(
+        fs::read_to_string(trust_b.join(&folder_record)).unwrap(),
+        "decided here"
+    );
+    fs::remove_file(trust_b.join(&folder_record)).unwrap();
+    import();
+
+    let options = RebindOptions {
+        old_root: canon_a,
+        new_root: canon_b.clone(),
+        config_dir: cfg_b,
+    };
+    let seen = std::cell::RefCell::new(Vec::new());
+    let report = rebind_workspace(&options, &|targets| {
+        seen.borrow_mut().extend_from_slice(targets);
+        false
+    })
+    .unwrap();
+    assert!(report.ok);
+    let seen = seen.into_inner();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen.contains(&TrustTarget::Repository(canon_b.join(".git"))));
+    assert!(seen.contains(&TrustTarget::Folder(canon_b.clone())));
+    assert_eq!(report.trust_grants_left, 2);
+    assert_eq!(report.trust_repo_grants_restamped, 0);
+    assert_eq!(
+        verify_persisted_trust_at(&trust_b, &canon_b).unwrap(),
+        TrustScope::None,
+        "nobody said yes"
+    );
+    rebind(&options).unwrap();
+    assert_eq!(
+        verify_persisted_trust_at(&trust_b, &canon_b).unwrap(),
+        TrustScope::Repository
     );
 }
 
@@ -1020,7 +1108,7 @@ fn refuses_trust_restamp_when_destination_directory_is_world_writable() {
         .map(|e| e.unwrap().file_name())
         .collect();
 
-    let err = rebind_workspace(&RebindOptions {
+    let err = rebind(&RebindOptions {
         old_root: repo_a.canonicalize().unwrap(),
         new_root: repo_b.canonicalize().unwrap(),
         config_dir: cfg.clone(),
@@ -1054,7 +1142,7 @@ fn refuses_stack_lease_rebind_on_base_sha256_mismatch() {
     fs::write(&base_path, b"tampered-base-bytes").unwrap();
 
     let lease_before = fs::read(stack_lease_path(&canon)).unwrap();
-    let err = rebind_workspace(&RebindOptions {
+    let err = rebind(&RebindOptions {
         old_root: canon.clone(),
         new_root: canon.clone(),
         config_dir: cfg,
@@ -1095,7 +1183,7 @@ fn legacy_format2_lane_still_exports_imports_and_rebinds() {
         config_dir: cfg_b.clone(),
     })
     .expect("a format-2 archive must still import");
-    rebind_workspace(&RebindOptions {
+    rebind(&RebindOptions {
         old_root: canon_a,
         new_root: canon_b.clone(),
         config_dir: cfg_b,
@@ -1465,7 +1553,7 @@ fn format3_rebind_errors_fire_before_any_live_file_is_touched() {
         // rebinder's staging directory, which must be gone too.
         let vm_b = cfg_b.parent().unwrap().to_path_buf();
         let before = snapshot_tree(&[&vm_b]);
-        let err = rebind_workspace(&RebindOptions {
+        let err = rebind(&RebindOptions {
             old_root: exported.canon_a.clone(),
             new_root: canon_b.clone(),
             config_dir: cfg_b.clone(),
@@ -1482,7 +1570,7 @@ fn format3_rebind_errors_fire_before_any_live_file_is_touched() {
     // the one thing it breaks.
     {
         let (canon_b, cfg_b) = imported_format3_destination(&exported, "control");
-        let rep = rebind_workspace(&RebindOptions {
+        let rep = rebind(&RebindOptions {
             old_root: exported.canon_a.clone(),
             new_root: canon_b.clone(),
             config_dir: cfg_b,

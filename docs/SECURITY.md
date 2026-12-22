@@ -246,6 +246,19 @@ flowchart TD
   `waylode-mcp trust --folder <parent>` beside the command for the repository.
   Security impact: it fully trusts repositories added to the folder later,
   which is the trade the owner chose and the confirmation names.
+- **Trust stays with the directory that was approved.** A repository that is
+  moved, copied or restored asks again, and so does one that holds another
+  repository's `.git/waylode-repo-id`: that ID joins up ledger, session and
+  DevMap records and is never read as an approval. `waylode workspace pack`
+  writes no approval and no key, and `unpack` ignores both in an older archive.
+  `waylode workspace export` does carry approval records for a rebuilt machine,
+  and `import` stores them without letting them admit anything or replace a
+  record already on this machine. Only `waylode workspace rebind` moves
+  approvals: it lists every repository and folder it would trust and needs a
+  typed `yes`, or `--trust` where there is no terminal, and it never does so
+  inside an agent session (the same markers, and the same limits, as
+  `waylode-mcp trust` below). Read that list before agreeing to an archive
+  someone else made.
 - **Granting on a host with no desktop.** `waylode-mcp trust` exists only in
   the headless build (built from source; no Linux build is published): the
   copy inside the desktop app says so and exits 1, and the MCP server never
