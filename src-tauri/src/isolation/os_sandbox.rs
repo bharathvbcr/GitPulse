@@ -3057,7 +3057,7 @@ print("ALL_BWRAP_ASSERTIONS_PASSED")
             .expect("wrap allowlist command");
         let output = std::process::Command::new(&wrapped.program)
             .args(&wrapped.args)
-            .output()
+            .output_locked()
             .expect("spawn pasta+bwrap");
         drop(blocked_listener);
         let _ = proxy_handle.join();
