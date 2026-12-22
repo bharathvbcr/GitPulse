@@ -178,11 +178,35 @@ fi
   return { root, binDir, serverDir, prefixDir, cfgDir, verifierLog, manifestLog };
 }
 
-describe("distribution/install.sh (lockfile suite meta-installer)", () => {
-  it("passes POSIX sh syntax check and prints suite-lock.json + Sigstore bundle URLs on --dry-run", () => {
+describe("distribution/install.sh on any host with sh", () => {
+  it("passes POSIX sh syntax check", () => {
     const syntax = spawnSync("sh", ["-n", installShPath], { encoding: "utf8" });
     expect(syntax.status, syntax.stderr).toBe(0);
+  });
 
+  it("refuses Git Bash on Windows and names install.ps1 instead", () => {
+    const fakeBin = mkdtempSync(path.join(tmpdir(), "waylode-fake-uname-"));
+    try {
+      const env = { ...process.env };
+      if (process.platform !== "win32") {
+        // Git Bash on Windows answers this itself; elsewhere a stand-in does.
+        writeFileSync(path.join(fakeBin, "uname"), "#!/bin/sh\necho MINGW64_NT-10.0-26100\n", { mode: 0o755 });
+        env.PATH = `${fakeBin}${path.delimiter}${process.env.PATH}`;
+      }
+      const res = spawnSync("sh", [installShPath, "--version", "v1.2.3", "--dry-run"], { encoding: "utf8", env });
+      expect(res.status, res.stdout + res.stderr).toBe(1);
+      expect(res.stderr).toContain("unsupported OS 'MINGW");
+      expect(res.stderr).toContain("distribution/install.ps1");
+    } finally {
+      rmSync(fakeBin, { recursive: true, force: true });
+    }
+  });
+});
+
+// install.sh refuses Windows (tested above), where install.ps1 installs the
+// suite, so nothing past its OS check can run there.
+describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile suite meta-installer)", () => {
+  it("prints suite-lock.json + Sigstore bundle URLs on --dry-run", () => {
     const dryRun = spawnSync("sh", [installShPath, "--version", "v1.2.3", "--dry-run"], { encoding: "utf8" });
     expect(dryRun.status, dryRun.stderr).toBe(0);
     expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/GitPulse/releases/download/v1.2.3/suite-lock.json");

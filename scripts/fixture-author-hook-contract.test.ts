@@ -197,7 +197,9 @@ function initPushed(): string {
   return dir;
 }
 
-describe.skipIf(!gitAvailable || !hasBash)("fixture author merge and push hooks", { timeout: 30_000 }, () => {
+// The hooks start dozens of processes per push, and a busy Windows runner is slow
+// at that: the same unchanged test took 7 s in one run and 31 s in another.
+describe.skipIf(!gitAvailable || !hasBash)("fixture author merge and push hooks", { timeout: 120_000 }, () => {
   it("refuses a merge commit recorded as a fixture", () => {
     const dir = initRepo();
     git(dir, ["commit", "-q", "-m", "base"], envWithoutIdentity());
@@ -424,7 +426,7 @@ describe.skipIf(!gitAvailable || !hasBash)("fixture-commits.sh", { timeout: 30_0
 // The multi-ref and long-history cases spawn hundreds of git processes. Their
 // limits are set per test, well above what they take, because vitest's 5 s
 // default is shorter than a loaded machine needs (measured: 5.4 s at load 28).
-describe.skipIf(!gitAvailable || !hasBash)("pre-push across remotes, tags and many refs", { timeout: 30_000 }, () => {
+describe.skipIf(!gitAvailable || !hasBash)("pre-push across remotes, tags and many refs", { timeout: 120_000 }, () => {
   it("lets a published fixture commit reach a second remote", () => {
     // Excluding only the pushed-to remote's refs would refuse every push to a
     // new remote forever: the fixture commits published before the check
