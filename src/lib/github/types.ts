@@ -583,6 +583,19 @@ export interface PrExecuteResult {
   refusal?: PrExecutionRefusal;
 }
 
+/** Mirrors `PrReviewCommentSide` in src-tauri/src/github/mod.rs. */
+export type PrReviewCommentSide = "LEFT" | "RIGHT";
+
+/** Mirrors `PrReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PrReviewComment {
+  path: string;
+  line: number;
+  side: PrReviewCommentSide;
+  body: string;
+  start_line?: number;
+  start_side?: PrReviewCommentSide;
+}
+
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | {
@@ -594,7 +607,14 @@ export type PrAction =
       override_preflight?: boolean;
       override_reason?: string;
     }
-  | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
+  | {
+      kind: "review";
+      number: number;
+      verdict: PrReviewVerdict;
+      body: string;
+      commit_id?: string;
+      comments?: PrReviewComment[];
+    }
   | {
       kind: "merge";
       number: number;

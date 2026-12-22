@@ -3878,6 +3878,31 @@ pub enum PrMergeMethod {
     Rebase,
 }
 
+/// Side of a pull-request diff an inline review comment attaches to, matching
+/// the GitHub REST Pull Request Reviews API (`LEFT` for deletions, `RIGHT` for
+/// additions and context lines).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrReviewCommentSide {
+    #[serde(rename = "LEFT")]
+    Left,
+    #[serde(rename = "RIGHT")]
+    Right,
+}
+
+/// One line- or range-anchored inline comment submitted with a pull-request
+/// review via `gh api repos/{owner}/{repo}/pulls/{number}/reviews`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReviewComment {
+    pub path: String,
+    pub line: u32,
+    pub side: PrReviewCommentSide,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_side: Option<PrReviewCommentSide>,
+}
+
 /// An outward-facing pull-request action. Every variant publishes something
 /// on GitHub, so the frontend confirms each one before sending it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3902,6 +3927,14 @@ pub enum PrAction {
         number: u64,
         verdict: PrReviewVerdict,
         body: String,
+        /// Head commit SHA the inline comments were anchored against. Pinned so
+        /// GitHub rejects stale diffs rather than attaching to an unseen head.
+        #[serde(default)]
+        commit_id: Option<String>,
+        /// Line- or range-anchored inline comments published atomically with
+        /// the review via `gh api` when non-empty.
+        #[serde(default)]
+        comments: Vec<PrReviewComment>,
     },
     /// Merges only if the head is still `head_oid` (`--match-head-commit`).
     Merge {
@@ -3970,11 +4003,35 @@ pub fn pr_action_argv(
             number,
             verdict,
             body,
+            commit_id,
+            comments,
         } => {
             if *number == 0 {
                 return Err("Invalid pull request number".into());
             }
             validate_gh_body("Review", body)?;
+            if !comments.is_empty() {
+                validate_batched_review(commit_id.as_deref(), comments)?;
+                let endpoint = format!(
+                    "repos/{}/{}/pulls/{number}/reviews",
+                    remote.owner, remote.name
+                );
+                let mut api_args = vec![
+                    "gh".to_string(),
+                    "api".to_string(),
+                    "--method".to_string(),
+                    "POST".to_string(),
+                    "-H".to_string(),
+                    "Accept: application/vnd.github+json".to_string(),
+                    "-H".to_string(),
+                    "X-GitHub-Api-Version: 2022-11-28".to_string(),
+                    endpoint,
+                    "--input".to_string(),
+                    "-".to_string(),
+                ];
+                api_args.extend(api_host_flags(remote));
+                return Ok(api_args);
+            }
             let flag = match verdict {
                 PrReviewVerdict::Approve => "--approve",
                 PrReviewVerdict::RequestChanges => "--request-changes",
@@ -4029,19 +4086,237 @@ pub fn pr_action_argv(
     Ok(args)
 }
 
-/// Runs an argv [`pr_action_argv`] built — the same value the gate judged,
-/// never a rebuild of it.
-pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, CommandError> {
-    let repo = validate_repo(repo_path)?;
-    if argv.first().map(String::as_str) != Some("gh")
-        || argv.get(1).map(String::as_str) != Some("pr")
-    {
+fn validate_batched_review(
+    commit_id: Option<&str>,
+    comments: &[PrReviewComment],
+) -> Result<(), CommandError> {
+    if let Some(oid) = commit_id {
+        if !matches!(oid.len(), 40 | 64) || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("Review commit_id must be a valid commit SHA".into());
+        }
+    }
+    for comment in comments {
+        let path = comment.path.trim();
+        if path.is_empty() || path.starts_with('/') {
+            return Err("Inline review comment path must be a relative file path".into());
+        }
+        if path
+            .chars()
+            .any(|c| c.is_control() || BIDI_OVERRIDE_CHARS.contains(&c))
+        {
+            return Err("Inline review comment path must not contain control characters".into());
+        }
+        if comment.line == 0 {
+            return Err("Inline review comment line must be at least 1".into());
+        }
+        if let Some(start_line) = comment.start_line {
+            if start_line == 0 || start_line >= comment.line {
+                return Err(
+                    "Inline review comment start_line must be at least 1 and less than line".into(),
+                );
+            }
+        }
+        if comment.body.trim().is_empty() {
+            return Err("Inline review comment body must not be empty".into());
+        }
+        validate_gh_body("Inline review comment", &comment.body)?;
+    }
+    Ok(())
+}
+
+/// Serializes the JSON request body piped to `gh api --input -` when a
+/// [`PrAction`] submits inline review comments, or returns `Ok(None)` when the
+/// action uses `gh pr` CLI flags alone.
+pub fn pr_action_stdin(action: &PrAction) -> Result<Option<Vec<u8>>, CommandError> {
+    let PrAction::Review {
+        verdict,
+        body,
+        commit_id,
+        comments,
+        ..
+    } = action
+    else {
+        return Ok(None);
+    };
+    if comments.is_empty() {
+        return Ok(None);
+    }
+    validate_gh_body("Review", body)?;
+    validate_batched_review(commit_id.as_deref(), comments)?;
+    let event = match verdict {
+        PrReviewVerdict::Approve => "APPROVE",
+        PrReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+        PrReviewVerdict::Comment => "COMMENT",
+    };
+    let serialized_comments: Vec<Value> = comments
+        .iter()
+        .map(|comment| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("path".into(), Value::String(comment.path.clone()));
+            obj.insert("line".into(), Value::Number(comment.line.into()));
+            obj.insert(
+                "side".into(),
+                serde_json::to_value(comment.side).unwrap_or(Value::String("RIGHT".into())),
+            );
+            obj.insert("body".into(), Value::String(comment.body.clone()));
+            if let Some(start_line) = comment.start_line {
+                obj.insert("start_line".into(), Value::Number(start_line.into()));
+                let start_side = comment.start_side.unwrap_or(comment.side);
+                obj.insert(
+                    "start_side".into(),
+                    serde_json::to_value(start_side).unwrap_or(Value::String("RIGHT".into())),
+                );
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    let mut payload = serde_json::Map::new();
+    payload.insert("event".into(), Value::String(event.into()));
+    payload.insert("body".into(), Value::String(body.clone()));
+    if let Some(oid) = commit_id.as_deref().filter(|s| !s.is_empty()) {
+        payload.insert("commit_id".into(), Value::String(oid.to_string()));
+    }
+    payload.insert("comments".into(), Value::Array(serialized_comments));
+    let bytes = serde_json::to_vec(&Value::Object(payload))
+        .map_err(|e| format!("could not serialize pull request review payload: {e}"))?;
+    Ok(Some(bytes))
+}
+
+fn is_valid_github_slug_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn is_pr_reviews_endpoint(endpoint: &str) -> bool {
+    if endpoint.contains('?') || endpoint.contains('#') || endpoint.contains('\\') {
+        return false;
+    }
+    let parts: Vec<&str> = endpoint.split('/').collect();
+    if parts.len() != 6 {
+        return false;
+    }
+    parts[0] == "repos"
+        && is_valid_github_slug_segment(parts[1])
+        && is_valid_github_slug_segment(parts[2])
+        && parts[3] == "pulls"
+        && !parts[4].is_empty()
+        && parts[4].chars().all(|c| c.is_ascii_digit())
+        && parts[4].parse::<u64>().ok().is_some_and(|n| n > 0)
+        && parts[5] == "reviews"
+}
+
+fn validate_pr_action_argv(argv: &[String], has_stdin: bool) -> Result<bool, CommandError> {
+    if argv.first().map(String::as_str) != Some("gh") {
         return Err("Not a pull-request command".into());
     }
+    match argv.get(1).map(String::as_str) {
+        Some("pr") => Ok(false),
+        Some("api") => {
+            let mut saw_method_post = false;
+            let mut saw_input_stdin = false;
+            let mut endpoint: Option<&str> = None;
+            let mut idx = 2;
+            while idx < argv.len() {
+                match argv[idx].as_str() {
+                    "--method" => {
+                        if saw_method_post || argv.get(idx + 1).map(String::as_str) != Some("POST")
+                        {
+                            return Err("Unsupported gh api pull-request review method".into());
+                        }
+                        saw_method_post = true;
+                        idx += 2;
+                    }
+                    "--input" => {
+                        if saw_input_stdin || argv.get(idx + 1).map(String::as_str) != Some("-") {
+                            return Err("Unsupported gh api pull-request review input".into());
+                        }
+                        saw_input_stdin = true;
+                        idx += 2;
+                    }
+                    "-H" => {
+                        let Some(header) = argv.get(idx + 1) else {
+                            return Err("Missing gh api header value".into());
+                        };
+                        if header.trim().is_empty() {
+                            return Err("Empty gh api header value".into());
+                        }
+                        idx += 2;
+                    }
+                    "--hostname" => {
+                        let Some(host) = argv.get(idx + 1) else {
+                            return Err("Missing gh api hostname value".into());
+                        };
+                        if host.trim().is_empty() || host.starts_with('-') {
+                            return Err("Invalid gh api hostname value".into());
+                        }
+                        idx += 2;
+                    }
+                    token if token.starts_with('-') => {
+                        return Err(format!(
+                            "Unsupported gh api flag in pull-request action: {token}"
+                        )
+                        .into());
+                    }
+                    token => {
+                        if endpoint.is_some() || !is_pr_reviews_endpoint(token) {
+                            return Err("Not a pull-request review API endpoint".into());
+                        }
+                        endpoint = Some(token);
+                        idx += 1;
+                    }
+                }
+            }
+            if !saw_method_post || !saw_input_stdin || endpoint.is_none() || !has_stdin {
+                return Err("Incomplete gh api pull-request review command".into());
+            }
+            Ok(true)
+        }
+        _ => Err("Not a pull-request command".into()),
+    }
+}
+
+/// Runs an argv [`pr_action_argv`] built — the same value the gate judged,
+/// never a rebuild of it. Accepts either `gh pr ...` or a scoped `gh api`
+/// pull-request reviews POST with JSON stdin bytes.
+pub fn run_pr_action(
+    repo_path: &str,
+    argv: &[String],
+    stdin: Option<&[u8]>,
+) -> Result<String, CommandError> {
+    let is_api_review =
+        validate_pr_action_argv(argv, stdin.is_some_and(|bytes| !bytes.is_empty()))?;
+    let repo = validate_repo(repo_path)?;
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
     let refs: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    if is_api_review {
+        let stdin_bytes = stdin.ok_or("Missing JSON payload for pull-request review")?;
+        let out = capture_command_with_stdin(
+            "gh",
+            &refs,
+            Some(&repo),
+            Duration::from_secs(120),
+            &[],
+            stdin_bytes,
+        )?;
+        if !out.success {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(bounded_error(detail).into());
+        }
+        if let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout) {
+            if let Some(url) = parsed.get("html_url").and_then(Value::as_str) {
+                return Ok(url.trim().to_string());
+            }
+        }
+        return Ok(String::new());
+    }
     let stdout = run_command_in("gh", &refs, Duration::from_secs(120), Some(&repo))
         .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
@@ -5142,6 +5417,8 @@ mod tests {
             number: 12,
             verdict: PrReviewVerdict::Approve,
             body: String::new(),
+            commit_id: None,
+            comments: Vec::new(),
         };
         assert_eq!(
             pr_action_argv(&acme(), &review, None).unwrap(),
@@ -5155,10 +5432,13 @@ mod tests {
                 "acme/gitpulse"
             ]
         );
+        assert!(pr_action_stdin(&review).unwrap().is_none());
         let changes = PrAction::Review {
             number: 12,
             verdict: PrReviewVerdict::RequestChanges,
             body: "-- not a flag".into(),
+            commit_id: None,
+            comments: Vec::new(),
         };
         assert_eq!(
             pr_action_argv(&acme(), &changes, None).unwrap(),
@@ -5223,6 +5503,8 @@ mod tests {
             number: 3,
             verdict: PrReviewVerdict::Comment,
             body: " ".into(),
+            commit_id: None,
+            comments: Vec::new(),
         };
         assert!(pr_action_argv(&acme(), &comment, None)
             .unwrap_err()
@@ -5231,6 +5513,8 @@ mod tests {
             number: 0,
             verdict: PrReviewVerdict::Approve,
             body: String::new(),
+            commit_id: None,
+            comments: Vec::new(),
         };
         assert!(pr_action_argv(&acme(), &zero, None).is_err());
         for head_oid in ["", "HEAD", &"g".repeat(40), &"a".repeat(39)] {
@@ -5252,7 +5536,172 @@ mod tests {
             validate_issue_payload("", "", &[]).unwrap_err(),
             "Issue title must not be empty"
         );
-        assert!(run_pr_action("/nonexistent", &["gh".into(), "issue".into()]).is_err());
+        assert!(run_pr_action("/nonexistent", &["gh".into(), "issue".into()], None).is_err());
+    }
+
+    #[test]
+    fn pr_action_batched_review_builds_gh_api_argv_and_json_payload() {
+        let oid = "b".repeat(40);
+        let action = PrAction::Review {
+            number: 148,
+            verdict: PrReviewVerdict::RequestChanges,
+            body: String::new(),
+            commit_id: Some(oid.clone()),
+            comments: vec![
+                PrReviewComment {
+                    path: "src/auth.ts".into(),
+                    line: 11,
+                    side: PrReviewCommentSide::Right,
+                    body: "Use typed DomainError here".into(),
+                    start_line: None,
+                    start_side: None,
+                },
+                PrReviewComment {
+                    path: "src/auth.ts".into(),
+                    line: 18,
+                    side: PrReviewCommentSide::Left,
+                    body: "Preserve null check".into(),
+                    start_line: Some(15),
+                    start_side: Some(PrReviewCommentSide::Left),
+                },
+            ],
+        };
+        let argv = pr_action_argv(&acme(), &action, None).unwrap();
+        assert_eq!(
+            argv,
+            [
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "X-GitHub-Api-Version: 2022-11-28",
+                "repos/acme/gitpulse/pulls/148/reviews",
+                "--input",
+                "-"
+            ]
+        );
+        assert!(!argv.iter().any(|arg| arg == "--repo"));
+
+        let ghes = GitHubRepoRef {
+            host: "git.corp.example".into(),
+            owner: "acme".into(),
+            name: "gitpulse".into(),
+        };
+        let ghes_argv = pr_action_argv(&ghes, &action, None).unwrap();
+        assert_eq!(
+            &ghes_argv[ghes_argv.len() - 2..],
+            ["--hostname", "git.corp.example"]
+        );
+
+        let stdin_bytes = pr_action_stdin(&action).unwrap().expect("stdin payload");
+        let parsed: Value = serde_json::from_slice(&stdin_bytes).unwrap();
+        assert_eq!(parsed["event"], "REQUEST_CHANGES");
+        assert_eq!(parsed["body"], "");
+        assert_eq!(parsed["commit_id"], oid);
+        let comments = parsed["comments"].as_array().unwrap();
+        assert_eq!(comments.len(), 2);
+        assert_eq!(comments[0]["path"], "src/auth.ts");
+        assert_eq!(comments[0]["line"], 11);
+        assert_eq!(comments[0]["side"], "RIGHT");
+        assert!(comments[0].get("start_line").is_none());
+        assert_eq!(comments[1]["start_line"], 15);
+        assert_eq!(comments[1]["start_side"], "LEFT");
+        assert_eq!(comments[1]["line"], 18);
+        assert_eq!(comments[1]["side"], "LEFT");
+    }
+
+    #[test]
+    fn run_pr_action_accepts_scoped_reviews_api_and_rejects_arbitrary_paths() {
+        let valid_argv: Vec<String> = [
+            "gh",
+            "api",
+            "--method",
+            "POST",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "X-GitHub-Api-Version: 2022-11-28",
+            "repos/acme/gitpulse/pulls/42/reviews",
+            "--input",
+            "-",
+            "--hostname",
+            "git.corp.example",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(validate_pr_action_argv(&valid_argv, true).unwrap(), true);
+        // run_pr_action accepts the valid argv and proceeds to repo validation.
+        let err = run_pr_action("/nonexistent", &valid_argv, Some(b"{}")).unwrap_err();
+        assert!(
+            !err.contains("Not a pull-request") && !err.contains("Unsupported gh api"),
+            "expected repo validation error, got: {err:?}"
+        );
+
+        let rejected_cases: &[&[&str]] = &[
+            &[
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/gitpulse/issues/42/comments",
+                "--input",
+                "-",
+            ],
+            &[
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/gitpulse/pulls/42/merge",
+                "--input",
+                "-",
+            ],
+            &[
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/gitpulse/pulls/42/reviews/1/dismissals",
+                "--input",
+                "-",
+            ],
+            &[
+                "gh",
+                "api",
+                "--method",
+                "DELETE",
+                "repos/acme/gitpulse/pulls/42/reviews",
+                "--input",
+                "-",
+            ],
+            &[
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/gitpulse/pulls/42/reviews?extra=1",
+                "--input",
+                "-",
+            ],
+            &["gh", "api", "--method", "POST", "user", "--input", "-"],
+        ];
+        for case in rejected_cases {
+            let argv: Vec<String> = case.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                validate_pr_action_argv(&argv, true).is_err(),
+                "expected rejection for {case:?}"
+            );
+            assert!(
+                run_pr_action("/nonexistent", &argv, Some(b"{}")).is_err(),
+                "expected run_pr_action rejection for {case:?}"
+            );
+        }
+        // Missing stdin is also rejected.
+        assert!(validate_pr_action_argv(&valid_argv, false).is_err());
     }
 
     /// The action enum's wire shape is what the frontend sends.

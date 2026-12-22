@@ -1818,6 +1818,8 @@ fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
             number: 77,
             verdict: crate::github::PrReviewVerdict::Approve,
             body: String::new(),
+            commit_id: None,
+            comments: Vec::new(),
         },
     );
     assert_eq!(appended, Some(Appended::Written));
@@ -1830,6 +1832,8 @@ fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
             number: 77,
             verdict: crate::github::PrReviewVerdict::Comment,
             body: String::new(),
+            commit_id: None,
+            comments: Vec::new(),
         },
     );
     assert_eq!(second, None);
@@ -2626,6 +2630,8 @@ fn pr_triage_records_paired_decision_and_review_or_merge_outcomes_and_respects_g
         number: 42,
         verdict: crate::github::PrReviewVerdict::Approve,
         body: "secret review body with ghp_0123456789abcdefghijklmnopqrstuvwxyzA".to_string(),
+        commit_id: None,
+        comments: Vec::new(),
     };
     let review_appended = super::pr_triage::observe_pr_action(
         Some(&store),
