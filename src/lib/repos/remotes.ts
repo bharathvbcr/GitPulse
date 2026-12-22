@@ -37,6 +37,36 @@ export type RemoteChange =
   | { kind: "prune"; name: string }
   | { kind: "clearpushurl"; name: string };
 
+/** Mirrors the Rust `FetchOptions` struct in `git_writer.rs`. */
+export interface FetchOptions {
+  /** Override `--prune`. Omit or `null` to keep default behavior. */
+  prune?: boolean | null;
+  /** Fetch all tags from the remote (`--tags`). */
+  tags?: boolean;
+  /** Prune local tags absent from the remote (`--prune-tags`, implies `--prune`). */
+  prune_tags?: boolean;
+  /** Deepen a shallow repository by N commits (`--deepen <N>`). */
+  deepen?: number | null;
+  /** Convert a shallow repository into a full clone (`--unshallow`). */
+  unshallow?: boolean;
+}
+
+/** Matches Rust `MAX_CLONE_DEPTH` for `--deepen` validation. */
+export const MAX_FETCH_DEEPEN = 1_000_000;
+
+/**
+ * Parses a user-entered `--deepen` count into `null` (blank), a valid integer
+ * in `1..=MAX_FETCH_DEEPEN`, or `"invalid"`.
+ */
+export function parseFetchDeepen(raw: string | number | null | undefined): number | null | "invalid" {
+  const text = raw == null ? "" : String(raw).trim();
+  if (text === "") return null;
+  if (!/^\d+$/.test(text)) return "invalid";
+  const value = Number(text);
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_FETCH_DEEPEN) return "invalid";
+  return value;
+}
+
 /** Wire shape of `cmd_list_remotes`. A bare array could not say when the cap cut remotes. */
 export interface RemoteList {
   remotes: RemoteInfo[];
