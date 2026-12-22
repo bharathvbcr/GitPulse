@@ -1650,12 +1650,7 @@ mod tests {
     }
 
     #[test]
-    fn provision_enforces_for_new_worktree_cache_budget() {
-        let sel = crate::engine::cow_clone::CacheSelection::for_new_worktree();
-        assert!(
-            sel.evict_lru && sel.max_private_bytes > 0,
-            "for_new_worktree must enforce private-byte cap and LRU eviction: {sel:?}"
-        );
+    fn provision_uses_the_cache_selection_of_a_new_worktree() {
         // Verify source of `provision()` delegates to `CacheSelection::for_new_worktree()`.
         let src = include_str!("agent_worktree.rs");
         let provision_fn = src

@@ -266,10 +266,9 @@ pub struct CloneBudget {
     /// without one and its report says why.
     #[serde(default = "default_max_target_clones")]
     pub max_target_clones: u32,
-    /// Maximum total clone-private bytes across linked worktrees of a
-    /// repository; 0 is no limit. Enforced at worktree creation via LRU
-    /// eviction of idle worktree `target/` directories backed by a
-    /// lightweight per-repository metadata cache.
+    /// Advisory total of clone-private bytes the Storage panel compares the
+    /// linked worktrees' sizes against; 0 is no limit. Never enforced at
+    /// creation: measuring it there would walk every worktree.
     #[serde(default = "default_max_private_bytes")]
     pub max_private_bytes: u64,
 }
@@ -278,9 +277,8 @@ pub struct CloneBudget {
 /// cold held 26.7 GB. Refusing the clone makes the next build cold, so a count
 /// limit costs disk rather than saving it; it stays available as a setting.
 pub(crate) const DEFAULT_MAX_TARGET_CLONES: u32 = 0;
-/// Default total private-byte cap for linked worktrees: 50 GiB, about two
-/// cold Cargo builds of this size. Enforced at worktree creation via LRU
-/// eviction of idle worktree `target/` directories.
+/// The advisory total for linked worktrees' private bytes: 50 GiB, about two
+/// cold Cargo builds of this size. A warning in Storage, never enforced.
 pub(crate) const DEFAULT_MAX_WORKTREE_PRIVATE_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 fn default_max_target_clones() -> u32 {
     DEFAULT_MAX_TARGET_CLONES
@@ -2780,21 +2778,6 @@ pub fn clone_budget() -> CloneBudget {
                 error.message()
             );
             CloneBudget::default()
-        }
-    }
-}
-
-/// User-configured long-lived paths from the cleaner policy, read without a
-/// lock. Worktree LRU eviction never touches any path listed here.
-pub fn long_lived_paths() -> Vec<String> {
-    match service().and_then(|cleaner| cleaner.read()) {
-        Ok(saved) => saved.config.long_lived_paths,
-        Err(error) => {
-            log::warn!(
-                "Long-lived paths unreadable, assuming empty: {}",
-                error.message()
-            );
-            Vec::new()
         }
     }
 }
