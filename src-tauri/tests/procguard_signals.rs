@@ -60,6 +60,9 @@ impl Fixture {
         run_git(&repo, &["init", "-q", "."]);
         run_git(&repo, &["config", "user.email", "test@example.com"]);
         run_git(&repo, &["config", "user.name", "Test"]);
+        // A clean repository's status is read without starting git. Asking for
+        // copies is what that reader leaves to git, and this test needs a git.
+        run_git(&repo, &["config", "status.renames", "copies"]);
         run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
 
         // Persist the explicit fixture approval in a child with its own HOME.
