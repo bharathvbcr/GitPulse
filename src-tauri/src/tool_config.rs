@@ -3514,6 +3514,18 @@ pub fn current_bundle_identifier(config_identifier: Option<&str>) -> Option<Stri
     }
 }
 
+/// The level of the "target directory already contains profile state" line.
+///
+/// That outcome is the steady state once a migration has run: `GitPulse/` is
+/// kept for rollback and `Waylode/` holds the live profile, so every launch and
+/// every 60 s `--cleaner-due` tick reaches it. At `warn` it was written 1,440
+/// times a day, and each tick's line also forced the session marker that
+/// [`crate::logging::init_for_headless_tick`] exists to keep out of the log.
+/// It stays available at `debug` for someone asking why nothing was copied.
+fn already_migrated_log_level() -> log::Level {
+    log::Level::Debug
+}
+
 /// Runs `migrate` and handles `BlockedByLiveProcess` via `on_blocked` (return
 /// `true` to retry, `false` to abort startup so Waylode never boots into an
 /// empty `Waylode/` profile that would permanently lock out migration with
@@ -3537,8 +3549,9 @@ pub fn resolve_profile_migration_with(
                 return Ok(ProfileMigrationOutcome::Copied { files });
             }
             Ok(ProfileMigrationOutcome::TargetAlreadyExists) => {
-                log::warn!(
+                log::log!(
                     target: "setup",
+                    already_migrated_log_level(),
                     "skipped profile migration from {} to {}: target directory already contains profile state",
                     legacy_display.display(),
                     target_display.display()
@@ -7838,6 +7851,18 @@ mod model_setting_tests {
         assert!(fs::read_to_string(target.join("tools.json"))
             .unwrap()
             .contains("live"));
+    }
+
+    /// A release build records `info` and above. An already-migrated profile is
+    /// the steady state every launch and every 60 s cleaner tick reaches, so its
+    /// line must sit below that or each tick writes a marker and a line.
+    #[test]
+    fn an_already_migrated_profile_is_not_recorded_at_the_release_level() {
+        assert!(
+            already_migrated_log_level() > log::Level::Info,
+            "{:?} would be written by every --cleaner-due tick",
+            already_migrated_log_level()
+        );
     }
 
     #[test]
