@@ -27,7 +27,6 @@
 
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::ffi::CString;
 use std::fs;
@@ -35,7 +34,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use crate::sysload::{free_bytes, FreeSpace, LowDisk, LowDiskCause, Reading, Why, LOW_DISK_FLOOR};
 
@@ -116,18 +115,9 @@ pub const VIRTUALENV_DIRS: &[&str] = &[".venv", "venv"];
 /// snapshot because anchor build locks were held.
 static SNAPSHOT_FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Process-wide count of idle sibling worktree `target/` directories evicted
-/// in LRU order to enforce `CloneBudget`.
-static LRU_EVICTION_COUNT: AtomicU64 = AtomicU64::new(0);
-
 /// Returns the process-lifetime count of snapshot-fallback `target/` clones.
 pub fn snapshot_fallback_count() -> u64 {
     SNAPSHOT_FALLBACK_COUNT.load(Ordering::Relaxed)
-}
-
-/// Returns the process-lifetime count of LRU-evicted worktree `target/` dirs.
-pub fn lru_eviction_count() -> u64 {
-    LRU_EVICTION_COUNT.load(Ordering::Relaxed)
 }
 
 /// Which caches [`reflink_ignored_caches`] considers, the bounds each copy
@@ -138,60 +128,43 @@ pub struct CacheSelection {
     pub caps: CowCaps,
     pub free_space: FreeSpace,
     /// Linked worktrees of the anchor's repository that may hold a cloned
-    /// Cargo `target` at once; 0 is no limit. At the limit, idle worktrees
-    /// are evicted in LRU order when `evict_lru` is enabled; otherwise the
-    /// new worktree gets none and `CacheReport::clone_budget` says why.
+    /// Cargo `target` at once; 0 is no limit. At the limit a new worktree
+    /// gets none and `CacheReport::clone_budget` says why. Creating a worktree
+    /// never deletes anything in another one.
     pub max_target_clones: u32,
-    /// Maximum total private bytes across linked worktrees' `target/`
-    /// directories for the repository; 0 is no limit. Enforced via LRU
-    /// eviction of idle worktrees backed by a lightweight metadata cache.
-    pub max_private_bytes: u64,
-    /// Whether exceeding `max_target_clones` or `max_private_bytes` evicts
-    /// idle sibling worktrees' `target/` directories in LRU order before
-    /// refusing a clone. Enabled by [`Self::for_new_worktree`].
-    pub evict_lru: bool,
 }
 
 impl CacheSelection {
     /// The selection a new worktree is made with: the safe defaults plus the
-    /// build-cache clone budget from the cleaner policy (50 GiB private-byte
-    /// cap and LRU eviction enabled), which the app, the MCP server, pooled
-    /// verification worktrees, and the `WorktreeCreate` hook all read from the
-    /// same file.
+    /// build-cache clone limit from the cleaner policy, which the app, the MCP
+    /// server, pooled verification worktrees, and the `WorktreeCreate` hook all
+    /// read from the same file.
     pub fn for_new_worktree() -> Self {
-        let budget = crate::storage::hygiene::global::clone_budget();
         Self {
             include_virtualenvs: false,
             caps: CowCaps::DEFAULT,
             free_space: free_bytes,
-            max_target_clones: budget.max_target_clones,
-            max_private_bytes: budget.max_private_bytes,
-            evict_lru: true,
+            max_target_clones: crate::storage::hygiene::global::clone_budget().max_target_clones,
         }
     }
 
     /// Overrides the volume free-space probe used during cache cloning while
-    /// preserving the rest of the selection's safety budget and LRU policy.
+    /// preserving the rest of the selection.
     pub fn with_free_space(mut self, free_space: FreeSpace) -> Self {
         self.free_space = free_space;
         self
     }
 
-    /// Constructs an unbounded [`CacheSelection`] with clone budgets and LRU
-    /// eviction disabled (`max_target_clones: 0`, `max_private_bytes: 0`,
-    /// `evict_lru: false`).
+    /// A selection without a clone limit.
     ///
     /// Intended strictly for tests and baseline benchmarks; production callers
-    /// must use [`Self::for_new_worktree`] so worktree caches stay within the
-    /// configured disk budget.
+    /// must use [`Self::for_new_worktree`] so the person's setting applies.
     pub fn unbounded_for_tests() -> Self {
         Self {
             include_virtualenvs: false,
             caps: CowCaps::DEFAULT,
             free_space: free_bytes,
             max_target_clones: 0,
-            max_private_bytes: 0,
-            evict_lru: false,
         }
     }
 }
@@ -220,11 +193,6 @@ pub struct CacheReport {
     /// Whether a Cargo `target/` in this clone was served from the immutable
     /// CoW snapshot because anchor Cargo locks were held.
     pub snapshot_fallback_used: bool,
-    /// Number of idle sibling worktree `target/` directories evicted in LRU
-    /// order to stay within `CloneBudget`.
-    pub lru_evictions: usize,
-    /// Total private bytes reclaimed by LRU eviction during this clone.
-    pub lru_evicted_bytes: u64,
     /// Whether automatic `waylode-rustc` agent shell cache wiring is active on
     /// this host.
     pub cache_wiring_active: bool,
@@ -2221,10 +2189,17 @@ pub fn clone_ignored_caches(
         if !anchor_dir.is_dir() || worktree_dir.symlink_metadata().is_ok() {
             continue;
         }
-        if *is_cargo_target && (selection.max_target_clones > 0 || selection.max_private_bytes > 0)
-        {
+        if *is_cargo_target && selection.max_target_clones > 0 {
             let siblings = siblings.get_or_insert_with(|| other_worktrees(anchor, worktree));
-            if !enforce_clone_budget(anchor, dir_name, siblings, selection, &mut report) {
+            let holding = siblings
+                .iter()
+                .filter(|sibling| sibling.join(dir_name).is_dir())
+                .count();
+            if holding >= selection.max_target_clones as usize {
+                report.clone_budget = Some(format!(
+                    "'{dir_name}' was not cloned: {holding} other worktree(s) already hold one and the build-cache clone budget is {}. A build here starts cold. Change it in Settings → Repo hygiene → Build-cache clones.",
+                    selection.max_target_clones
+                ));
                 continue;
             }
         }
@@ -2320,9 +2295,6 @@ pub fn clone_ignored_caches(
         match copied {
             Ok(res) => {
                 mark_macos_backup_excluded(&worktree_dir);
-                if *is_cargo_target {
-                    record_worktree_target_meta(anchor, worktree, dir_name, &res);
-                }
                 report.copied.push(res);
                 report
                     .placed
@@ -2365,43 +2337,10 @@ pub fn clone_ignored_caches(
     Ok(report)
 }
 
-const WORKTREE_CACHE_META_VERSION: u32 = 1;
-const WORKTREE_CACHE_META_FILE: &str = "worktree-cache-meta.json";
 const TARGET_SNAPSHOT_DIR: &str = "target-snapshot";
 
-/// Monotonic sequence counter for staging, backup, and eviction temp names.
+/// Monotonic sequence counter for staging and backup temp names.
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct WorktreeCacheMetaStore {
-    version: u32,
-    entries: BTreeMap<String, WorktreeCacheEntry>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct WorktreeCacheEntry {
-    worktree_path: String,
-    target_rel: String,
-    private_bytes: u64,
-    last_activity_at: u64,
-    measured_at: u64,
-}
-
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn mtime_secs(path: &Path) -> u64 {
-    fs::symlink_metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 fn gitpulse_common_dir(anchor_root: &Path) -> Option<PathBuf> {
     let common = crate::engine::git_cli::resolve_git_common_dir(anchor_root).ok()?;
@@ -2416,357 +2355,6 @@ fn target_snapshot_path(anchor_root: &Path, dir_name: &str) -> Option<PathBuf> {
         let sanitized = dir_name.replace(['/', '\\'], "_");
         Some(base.join(format!("{TARGET_SNAPSHOT_DIR}--{sanitized}")))
     }
-}
-
-fn worktree_meta_key(worktree: &Path, dir_name: &str) -> String {
-    let canonical = crate::engine::process::canonicalize_plain(worktree)
-        .unwrap_or_else(|_| worktree.to_path_buf());
-    format!("{}\0{dir_name}", canonical.to_string_lossy())
-}
-
-fn load_worktree_meta_store(anchor_root: &Path) -> WorktreeCacheMetaStore {
-    let Some(base) = gitpulse_common_dir(anchor_root) else {
-        return WorktreeCacheMetaStore {
-            version: WORKTREE_CACHE_META_VERSION,
-            entries: BTreeMap::new(),
-        };
-    };
-    let path = base.join(WORKTREE_CACHE_META_FILE);
-    let Ok(bytes) = fs::read(&path) else {
-        return WorktreeCacheMetaStore {
-            version: WORKTREE_CACHE_META_VERSION,
-            entries: BTreeMap::new(),
-        };
-    };
-    match serde_json::from_slice::<WorktreeCacheMetaStore>(&bytes) {
-        Ok(store) if store.version == WORKTREE_CACHE_META_VERSION => store,
-        _ => WorktreeCacheMetaStore {
-            version: WORKTREE_CACHE_META_VERSION,
-            entries: BTreeMap::new(),
-        },
-    }
-}
-
-fn save_worktree_meta_store(anchor_root: &Path, store: &WorktreeCacheMetaStore) {
-    let Some(base) = gitpulse_common_dir(anchor_root) else {
-        return;
-    };
-    if fs::create_dir_all(&base).is_err() {
-        return;
-    }
-    let path = base.join(WORKTREE_CACHE_META_FILE);
-    let Ok(bytes) = serde_json::to_vec(store) else {
-        return;
-    };
-    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = base.join(format!(
-        ".{WORKTREE_CACHE_META_FILE}.tmp-{}-{seq}",
-        std::process::id()
-    ));
-    if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &path).is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-}
-
-fn record_worktree_target_meta(
-    anchor_root: &Path,
-    worktree: &Path,
-    dir_name: &str,
-    res: &ReflinkResult,
-) {
-    let mut store = load_worktree_meta_store(anchor_root);
-    let now = unix_now_secs();
-    let canonical = crate::engine::process::canonicalize_plain(worktree)
-        .unwrap_or_else(|_| worktree.to_path_buf());
-    let key = worktree_meta_key(worktree, dir_name);
-    // A CoW clone shares extents with the anchor (near-zero initial private
-    // bytes); a non-CoW copy occupies its cloned bytes immediately.
-    let initial_private = if res.is_cow { 0 } else { res.bytes_cloned };
-    store.version = WORKTREE_CACHE_META_VERSION;
-    store.entries.insert(
-        key,
-        WorktreeCacheEntry {
-            worktree_path: canonical.to_string_lossy().into_owned(),
-            target_rel: dir_name.to_owned(),
-            private_bytes: initial_private,
-            last_activity_at: now,
-            measured_at: now,
-        },
-    );
-    save_worktree_meta_store(anchor_root, &store);
-}
-
-/// Measures a worktree's `target/` logical byte size and newest modification
-/// timestamp in a bounded non-following walk.
-fn measure_target_dir(target: &Path, caps: CowCaps) -> (u64, u64) {
-    let mut bytes = 0u64;
-    let mut newest = mtime_secs(target);
-    let mut entries_seen = 0usize;
-    let mut stack = vec![(target.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            entries_seen += 1;
-            if entries_seen > caps.max_entries {
-                return (bytes, newest);
-            }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if let Ok(mod_t) = meta.modified() {
-                if let Ok(secs) = mod_t.duration_since(UNIX_EPOCH) {
-                    newest = newest.max(secs.as_secs());
-                }
-            }
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                if depth < caps.max_depth {
-                    stack.push((path, depth + 1));
-                }
-            } else if ft.is_file() {
-                bytes = bytes.saturating_add(meta.len());
-            }
-        }
-    }
-    (bytes, newest)
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static TEST_LONG_LIVED_PATHS: std::cell::RefCell<Option<Vec<String>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn with_long_lived_paths<T>(paths: Vec<String>, f: impl FnOnce() -> T) -> T {
-    TEST_LONG_LIVED_PATHS.with(|cell| {
-        let prev = cell.replace(Some(paths));
-        struct Restore(Option<Vec<String>>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                TEST_LONG_LIVED_PATHS.with(|c| {
-                    c.replace(self.0.take());
-                });
-            }
-        }
-        let _restore = Restore(prev);
-        f()
-    })
-}
-
-fn effective_long_lived_paths() -> Vec<String> {
-    #[cfg(test)]
-    if let Some(paths) = TEST_LONG_LIVED_PATHS.with(|cell| cell.borrow().clone()) {
-        return paths;
-    }
-    crate::storage::hygiene::global::long_lived_paths()
-}
-
-fn matches_long_lived_path(worktree: &Path, target: &Path, long_lived: &[PathBuf]) -> bool {
-    let wt_canon = crate::engine::process::canonicalize_plain(worktree)
-        .unwrap_or_else(|_| worktree.to_path_buf());
-    let target_canon =
-        crate::engine::process::canonicalize_plain(target).unwrap_or_else(|_| target.to_path_buf());
-    long_lived.iter().any(|protected| {
-        wt_canon == *protected
-            || wt_canon.starts_with(protected)
-            || protected.starts_with(&wt_canon)
-            || target_canon == *protected
-            || target_canon.starts_with(protected)
-    })
-}
-
-fn evict_target_dir(target: &Path) -> Result<(), String> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| format!("'{}' has no parent directory", target.display()))?;
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(CARGO_TARGET_DIR);
-    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let trash = parent.join(format!(".{name}.evict-{}-{seq}", std::process::id()));
-    fs::rename(target, &trash).map_err(|e| format!("rename failed: {e}"))?;
-    fs::remove_dir_all(&trash).map_err(|e| format!("remove failed: {e}"))?;
-    Ok(())
-}
-
-/// Enforces `max_target_clones` and `max_private_bytes` across linked sibling
-/// worktrees. When LRU eviction is enabled (`selection.evict_lru` or
-/// `selection.max_private_bytes > 0`), evicts idle sibling `target/`
-/// directories oldest-first while preserving active agent sessions, Cargo-
-/// locked targets, and `CleanerConfig::long_lived_paths`. Returns `true` if
-/// cloning may proceed, or `false` (after populating `report.clone_budget`).
-fn enforce_clone_budget(
-    anchor: &Path,
-    dir_name: &str,
-    siblings: &[PathBuf],
-    selection: &CacheSelection,
-    report: &mut CacheReport,
-) -> bool {
-    let mut store = load_worktree_meta_store(anchor);
-    let mut store_dirty = false;
-    let now = unix_now_secs();
-
-    struct SiblingTarget {
-        worktree: PathBuf,
-        target: PathBuf,
-        key: String,
-        private_bytes: u64,
-        last_activity_at: u64,
-    }
-
-    let mut held: Vec<SiblingTarget> = Vec::new();
-    let mut live_keys = std::collections::HashSet::new();
-
-    for sibling in siblings {
-        let target = sibling.join(dir_name);
-        let Ok(meta) = fs::symlink_metadata(&target) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        let key = worktree_meta_key(sibling, dir_name);
-        live_keys.insert(key.clone());
-        let dir_mtime = mtime_secs(&target);
-        let (private_bytes, last_activity_at) = match store.entries.get(&key) {
-            Some(cached) if cached.measured_at >= dir_mtime => {
-                (cached.private_bytes, cached.last_activity_at)
-            }
-            _ => {
-                let (measured_bytes, newest_mtime) = measure_target_dir(&target, selection.caps);
-                let activity = if newest_mtime > 0 { newest_mtime } else { now };
-                let canonical = crate::engine::process::canonicalize_plain(sibling)
-                    .unwrap_or_else(|_| sibling.to_path_buf());
-                store.version = WORKTREE_CACHE_META_VERSION;
-                store.entries.insert(
-                    key.clone(),
-                    WorktreeCacheEntry {
-                        worktree_path: canonical.to_string_lossy().into_owned(),
-                        target_rel: dir_name.to_owned(),
-                        private_bytes: measured_bytes,
-                        last_activity_at: activity,
-                        measured_at: now,
-                    },
-                );
-                store_dirty = true;
-                (measured_bytes, activity)
-            }
-        };
-        held.push(SiblingTarget {
-            worktree: sibling.clone(),
-            target,
-            key,
-            private_bytes,
-            last_activity_at,
-        });
-    }
-
-    // Prune metadata entries for sibling worktrees that no longer exist.
-    let before_len = store.entries.len();
-    store.entries.retain(|k, entry| {
-        entry.target_rel != dir_name
-            || live_keys.contains(k)
-            || Path::new(&entry.worktree_path)
-                .join(&entry.target_rel)
-                .is_dir()
-    });
-    if store.entries.len() != before_len {
-        store_dirty = true;
-    }
-
-    let mut holding = held.len();
-    let mut total_private_bytes: u64 = held
-        .iter()
-        .fold(0u64, |acc, s| acc.saturating_add(s.private_bytes));
-
-    let over_count = |count: usize| {
-        selection.max_target_clones > 0 && count >= selection.max_target_clones as usize
-    };
-    let over_bytes =
-        |bytes: u64| selection.max_private_bytes > 0 && bytes > selection.max_private_bytes;
-
-    let allow_eviction = selection.evict_lru || selection.max_private_bytes > 0;
-    if (over_count(holding) || over_bytes(total_private_bytes)) && allow_eviction {
-        // Oldest activity first (LRU), with path tie-breaker for determinism.
-        held.sort_by(|a, b| {
-            a.last_activity_at
-                .cmp(&b.last_activity_at)
-                .then_with(|| a.worktree.cmp(&b.worktree))
-        });
-        let long_lived: Vec<PathBuf> = effective_long_lived_paths()
-            .into_iter()
-            .map(|p| {
-                let pb = PathBuf::from(&p);
-                crate::engine::process::canonicalize_plain(&pb).unwrap_or(pb)
-            })
-            .collect();
-
-        for candidate in &held {
-            if !over_count(holding) && !over_bytes(total_private_bytes) {
-                break;
-            }
-            if crate::terminal::has_active_session_in(&candidate.worktree) {
-                continue;
-            }
-            if matches_long_lived_path(&candidate.worktree, &candidate.target, &long_lived) {
-                continue;
-            }
-            let Ok(_locks) = hold_cargo_build_locks(&candidate.target) else {
-                continue;
-            };
-            if !matches!(ignored_in(&candidate.worktree, dir_name), Ok(true)) {
-                continue;
-            }
-            match evict_target_dir(&candidate.target) {
-                Ok(()) => {
-                    holding = holding.saturating_sub(1);
-                    total_private_bytes =
-                        total_private_bytes.saturating_sub(candidate.private_bytes);
-                    report.lru_evictions += 1;
-                    report.lru_evicted_bytes = report
-                        .lru_evicted_bytes
-                        .saturating_add(candidate.private_bytes);
-                    LRU_EVICTION_COUNT.fetch_add(1, Ordering::Relaxed);
-                    store.entries.remove(&candidate.key);
-                    store_dirty = true;
-                }
-                Err(err) => {
-                    log::warn!(
-                        "LRU eviction skipped '{}': {err}",
-                        candidate.target.display()
-                    );
-                }
-            }
-        }
-    }
-
-    if store_dirty {
-        save_worktree_meta_store(anchor, &store);
-    }
-
-    if over_count(holding) {
-        report.clone_budget = Some(format!(
-            "'{dir_name}' was not cloned: {holding} other worktree(s) already hold one and the build-cache clone budget is {}. A build here starts cold. Change it in Settings → Repo hygiene → Build-cache clones.",
-            selection.max_target_clones
-        ));
-        return false;
-    }
-    if over_bytes(total_private_bytes) {
-        report.clone_budget = Some(format!(
-            "'{dir_name}' was not cloned: {holding} other worktree(s) hold {total_private_bytes} private bytes, exceeding the {} byte clone budget, and remaining worktrees are active or protected. A build here starts cold. Change it in Settings → Repo hygiene → Build-cache clones.",
-            selection.max_private_bytes
-        ));
-        return false;
-    }
-    true
 }
 
 /// Atomically refreshes the immutable CoW snapshot of `anchor_dir` at
@@ -3454,130 +3042,12 @@ mod tests {
         });
     }
 
-    /// When sibling worktrees exceed `max_private_bytes`, LRU eviction removes
-    /// the oldest idle worktree's `target/` directory while preserving user
-    /// source files, active agent sessions, Cargo-locked targets, and
-    /// `CleanerConfig::long_lived_paths`.
+    /// Creating a worktree never deletes another one's build output, however much
+    /// there is: past the private-byte total only the Storage panel warns. Unix only: on
+    /// Windows the files that stand in for 50 GiB would take the space.
+    #[cfg(unix)]
     #[test]
-    fn private_byte_budget_evicts_oldest_idle_target_while_preserving_protected_worktrees() {
-        with_emulated_clone(|| {
-            let (main, _parent, linked) = crate::test_support::repo_with_worktrees(5);
-            fs::create_dir_all(main.path().join(".git/info")).unwrap();
-            fs::write(main.path().join(".git/info/exclude"), "target/\n").unwrap();
-            let anchor = main.path().canonicalize().unwrap();
-            fs::create_dir_all(anchor.join("target/debug/deps")).unwrap();
-            fs::write(anchor.join("target/debug/deps/liba.rlib"), "anchor").unwrap();
-
-            let wt_active = linked[0].canonicalize().unwrap();
-            let wt_locked = linked[1].canonicalize().unwrap();
-            let wt_long_lived = linked[2].canonicalize().unwrap();
-            let wt_oldest_idle = linked[3].canonicalize().unwrap();
-            let wt_fresh = linked[4].canonicalize().unwrap();
-
-            let payload = vec![b'x'; 4096];
-            for wt in [&wt_active, &wt_locked, &wt_long_lived, &wt_oldest_idle] {
-                fs::create_dir_all(wt.join("target/debug")).unwrap();
-                fs::write(wt.join("target/debug/blob.bin"), &payload).unwrap();
-            }
-            // User source file in the oldest idle worktree must never be deleted.
-            fs::create_dir_all(wt_oldest_idle.join("src")).unwrap();
-            fs::write(wt_oldest_idle.join("src/lib.rs"), "pub fn keep() {}\n").unwrap();
-
-            // Pre-seed metadata cache with explicit LRU timestamps so ordering
-            // is deterministic (active/locked/long-lived are older than idle,
-            // proving they are skipped by protection rather than timestamp).
-            let mut store = WorktreeCacheMetaStore {
-                version: WORKTREE_CACHE_META_VERSION,
-                entries: BTreeMap::new(),
-            };
-            let future_measured = unix_now_secs().saturating_add(3600);
-            for (wt, ts) in [
-                (&wt_active, 100u64),
-                (&wt_locked, 200u64),
-                (&wt_long_lived, 300u64),
-                (&wt_oldest_idle, 400u64),
-            ] {
-                store.entries.insert(
-                    worktree_meta_key(wt, CARGO_TARGET_DIR),
-                    WorktreeCacheEntry {
-                        worktree_path: wt.to_string_lossy().into_owned(),
-                        target_rel: CARGO_TARGET_DIR.to_owned(),
-                        private_bytes: 4096,
-                        last_activity_at: ts,
-                        measured_at: future_measured,
-                    },
-                );
-            }
-            save_worktree_meta_store(&anchor, &store);
-
-            // Protect wt_active with an active session guard.
-            let _active_guard = crate::terminal::ActiveSessionCwdGuard::new(&wt_active);
-
-            // Protect wt_locked with a held `.cargo-lock`.
-            let locked_file_path = wt_locked.join("target/debug/.cargo-lock");
-            fs::write(&locked_file_path, "").unwrap();
-            let held_lock = File::open(&locked_file_path).unwrap();
-            held_lock.lock().unwrap();
-
-            // Protect wt_long_lived via `long_lived_paths`.
-            let long_lived = vec![wt_long_lived.to_string_lossy().into_owned()];
-            let before_evictions = lru_eviction_count();
-
-            // Total across 4 siblings is 16384 bytes; cap at 12288 bytes so
-            // evicting the 1 idle sibling (4096 bytes) brings total to 12288.
-            let selection = CacheSelection {
-                max_private_bytes: 12288,
-                evict_lru: true,
-                ..CacheSelection::unbounded_for_tests()
-            };
-            let report = with_long_lived_paths(long_lived, || {
-                clone_ignored_caches(&anchor, &wt_fresh, &selection).expect("synced")
-            });
-            held_lock.unlock().unwrap();
-
-            assert!(report.clone_budget.is_none(), "{report:?}");
-            assert_eq!(report.lru_evictions, 1, "{report:?}");
-            assert_eq!(report.lru_evicted_bytes, 4096, "{report:?}");
-            assert!(lru_eviction_count() > before_evictions);
-
-            // Oldest idle target was evicted, but its user source file remains intact.
-            assert!(!wt_oldest_idle.join("target").exists());
-            assert_eq!(
-                fs::read_to_string(wt_oldest_idle.join("src/lib.rs")).unwrap(),
-                "pub fn keep() {}\n"
-            );
-
-            // Protected worktrees kept their target/ directories.
-            assert!(wt_active.join("target/debug/blob.bin").is_file());
-            assert!(wt_locked.join("target/debug/blob.bin").is_file());
-            assert!(wt_long_lived.join("target/debug/blob.bin").is_file());
-
-            // New worktree received its cloned target/.
-            assert!(wt_fresh.join("target/debug/deps/liba.rlib").is_file());
-        });
-    }
-
-    #[test]
-    fn for_new_worktree_enforces_50_gib_private_byte_cap_and_lru_eviction() {
-        let default_sel = CacheSelection::unbounded_for_tests();
-        assert_eq!(default_sel.max_private_bytes, 0);
-        assert!(!default_sel.evict_lru);
-
-        let new_wt_sel = CacheSelection::for_new_worktree();
-        assert_eq!(
-            new_wt_sel.max_private_bytes,
-            crate::storage::hygiene::global::DEFAULT_MAX_WORKTREE_PRIVATE_BYTES
-        );
-        assert_eq!(new_wt_sel.max_private_bytes, 50 * 1024 * 1024 * 1024);
-        assert!(new_wt_sel.evict_lru);
-    }
-
-    /// Regression test: creating worktrees past a configured `max_private_bytes`
-    /// budget evicts idle sibling `target/` directories when using
-    /// `CacheSelection::for_new_worktree()` policy (`evict_lru = true`), whereas
-    /// the pre-fix `CacheSelection::default()` leaves disk growth unbounded.
-    #[test]
-    fn exceeding_private_byte_budget_triggers_lru_eviction_on_for_new_worktree_not_default() {
+    fn a_new_worktree_leaves_the_build_output_of_the_others_alone() {
         with_emulated_clone(|| {
             let (main, _parent, linked) = crate::test_support::repo_with_worktrees(3);
             fs::create_dir_all(main.path().join(".git/info")).unwrap();
@@ -3585,57 +3055,23 @@ mod tests {
             let anchor = main.path().canonicalize().unwrap();
             fs::create_dir_all(anchor.join("target/debug/deps")).unwrap();
             fs::write(anchor.join("target/debug/deps/liba.rlib"), "anchor").unwrap();
-
-            let wt_old = linked[0].canonicalize().unwrap();
-            let wt_mid = linked[1].canonicalize().unwrap();
-            let wt_new = linked[2].canonicalize().unwrap();
-            let payload = vec![b'x'; 8192];
-            for wt in [&wt_old, &wt_mid] {
-                fs::create_dir_all(wt.join("target/debug")).unwrap();
-                fs::write(wt.join("target/debug/blob.bin"), &payload).unwrap();
+            // A sparse file has the size without taking the space.
+            let over = crate::storage::hygiene::global::DEFAULT_MAX_WORKTREE_PRIVATE_BYTES + 1;
+            for held in &linked[..2] {
+                fs::create_dir_all(held.join("target/debug")).unwrap();
+                let blob = File::create(held.join("target/debug/blob.bin")).unwrap();
+                blob.set_len(over).unwrap();
             }
 
-            let mut store = WorktreeCacheMetaStore {
-                version: WORKTREE_CACHE_META_VERSION,
-                entries: BTreeMap::new(),
-            };
-            let future_measured = unix_now_secs().saturating_add(3600);
-            for (wt, ts) in [(&wt_old, 100u64), (&wt_mid, 200u64)] {
-                store.entries.insert(
-                    worktree_meta_key(wt, CARGO_TARGET_DIR),
-                    WorktreeCacheEntry {
-                        worktree_path: wt.to_string_lossy().into_owned(),
-                        target_rel: CARGO_TARGET_DIR.to_owned(),
-                        private_bytes: 8192,
-                        last_activity_at: ts,
-                        measured_at: future_measured,
-                    },
-                );
+            let selection = CacheSelection::for_new_worktree();
+            let report = clone_ignored_caches(&anchor, &linked[2], &selection).expect("synced");
+
+            assert!(report.clone_budget.is_none(), "{report:?}");
+            assert!(linked[2].join("target/debug/deps/liba.rlib").is_file());
+            for held in &linked[..2] {
+                let blob = fs::metadata(held.join("target/debug/blob.bin")).unwrap();
+                assert_eq!(blob.len(), over);
             }
-            save_worktree_meta_store(&anchor, &store);
-
-            // Pre-fix `CacheSelection::default()` leaves both siblings untouched (0 evictions).
-            let pre_fix =
-                clone_ignored_caches(&anchor, &wt_new, &CacheSelection::unbounded_for_tests())
-                    .expect("default clone");
-            assert_eq!(pre_fix.lru_evictions, 0);
-            assert!(wt_old.join("target").exists());
-
-            // Post-fix `CacheSelection::for_new_worktree()` with a 10 KiB cap evicts `wt_old`.
-            let _ = fs::remove_dir_all(wt_new.join("target"));
-            let mut bounded = CacheSelection::for_new_worktree();
-            bounded.max_private_bytes = 10_240;
-            let post_fix = clone_ignored_caches(&anchor, &wt_new, &bounded).expect("bounded clone");
-            assert_eq!(post_fix.lru_evictions, 1, "{post_fix:?}");
-            assert!(
-                !wt_old.join("target").exists(),
-                "oldest idle target must be evicted"
-            );
-            assert!(
-                wt_mid.join("target").exists(),
-                "newer sibling stays within budget"
-            );
-            assert!(wt_new.join("target/debug/deps/liba.rlib").is_file());
         });
     }
 

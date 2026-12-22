@@ -88,8 +88,6 @@ pub struct StorageHygieneSummary {
     pub cache_wiring_status: String,
     #[serde(default)]
     pub snapshot_fallback_count: u64,
-    #[serde(default)]
-    pub lru_eviction_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -412,7 +410,6 @@ fn collect_hygiene() -> StorageHygieneSummary {
     let budget = crate::storage::hygiene::global::clone_budget();
     let cache_wiring_status = crate::terminal::cache_wiring_status().to_owned();
     let snapshot_fallback_count = crate::engine::cow_clone::snapshot_fallback_count();
-    let lru_eviction_count = crate::engine::cow_clone::lru_eviction_count();
     match crate::storage::hygiene::cache_inventory() {
         Ok(inv) => {
             let total_bytes: u64 = inv.entries.iter().filter_map(|e| e.bytes).sum();
@@ -425,7 +422,6 @@ fn collect_hygiene() -> StorageHygieneSummary {
                 cache_error: None,
                 cache_wiring_status,
                 snapshot_fallback_count,
-                lru_eviction_count,
             }
         }
         Err(err) => StorageHygieneSummary {
@@ -437,7 +433,6 @@ fn collect_hygiene() -> StorageHygieneSummary {
             cache_error: Some(err.into_message()),
             cache_wiring_status,
             snapshot_fallback_count,
-            lru_eviction_count,
         },
     }
 }
@@ -808,7 +803,6 @@ mod tests {
                 cache_error: Some("password=mySuperSecretPassword123".to_owned()),
                 cache_wiring_status: "active".to_owned(),
                 snapshot_fallback_count: 1,
-                lru_eviction_count: 2,
             },
             mcp_health: McpHealthSummary {
                 protocol_version: "2024-11-05".to_owned(),
@@ -946,7 +940,6 @@ mod tests {
                     cache_error: None,
                     cache_wiring_status: "unavailable".to_owned(),
                     snapshot_fallback_count: 0,
-                    lru_eviction_count: 0,
                 },
                 mcp_health: McpHealthSummary {
                     protocol_version: "2024-11-05".to_owned(),
