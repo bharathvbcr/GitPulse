@@ -1153,16 +1153,33 @@ pub(crate) mod diskio {
     /// adds them in, which charged a test for every `git` it ran.
     #[cfg(target_os = "linux")]
     pub(crate) fn bytes_written() -> Option<u64> {
-        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        extern "C" {
+            fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+        }
+        const RUSAGE_SELF: i32 = 0;
+        let mut usage = Rusage::default();
         // SAFETY: `usage` is a writable `rusage`; the kernel fills it for
         // this process and returns 0, or leaves it and returns -1.
-        let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
-        if status != 0 {
-            return None;
-        }
-        // SAFETY: zeroed and then filled by a successful `getrusage`.
-        let blocks = unsafe { usage.assume_init() }.ru_oublock;
-        u64::try_from(blocks).ok().map(|blocks| blocks * 512)
+        let status = unsafe { getrusage(RUSAGE_SELF, &mut usage) };
+        (status == 0)
+            .then(|| u64::try_from(usage.oublock).ok())
+            .flatten()
+            .map(|blocks| blocks * 512)
+    }
+
+    /// `struct rusage` from `<sys/resource.h>`, written out because crates
+    /// without `libc` include this file too. `test_support` checks it against
+    /// `libc`'s.
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Default)]
+    pub(crate) struct Rusage {
+        times: [std::ffi::c_long; 4],
+        before_oublock: [std::ffi::c_long; 8],
+        pub(crate) oublock: std::ffi::c_long,
+        after_oublock: [std::ffi::c_long; 5],
+        /// musl keeps room here; glibc writes nothing past `ru_nivcsw`.
+        reserved: [std::ffi::c_long; 16],
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

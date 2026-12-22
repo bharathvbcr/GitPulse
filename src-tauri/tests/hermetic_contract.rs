@@ -29,6 +29,15 @@ fn manifest(sub: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(sub)
 }
 
+fn brings_the_hermetic_environment(path: &Path) -> bool {
+    std::fs::read_to_string(path).unwrap().lines().any(|line| {
+        let line = line.trim();
+        line == "mod common;"
+            || line == "pub mod common;"
+            || (line.starts_with("#[path =") && line.contains("test_support/env.rs"))
+    })
+}
+
 /// Every integration crate links the library without `cfg(test)`, so none of
 /// them gets the hermetic environment from the library. Each one has to bring
 /// it: by declaring `mod common;` (which includes it) or by including
@@ -46,22 +55,71 @@ fn every_integration_test_crate_runs_in_the_hermetic_environment() {
     assert!(files.len() > 40, "found only {} test crates", files.len());
     let outside: Vec<String> = files
         .iter()
-        .filter(|path| {
-            let text = std::fs::read_to_string(path).unwrap();
-            let declares_common = text
-                .lines()
-                .any(|line| line.trim() == "mod common;" || line.trim() == "pub mod common;");
-            let includes_env = text.lines().any(|line| {
-                line.trim().starts_with("#[path =") && line.contains("test_support/env.rs")
-            });
-            !declares_common && !includes_env
-        })
+        .filter(|path| !brings_the_hermetic_environment(path))
         .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
     assert!(
         outside.is_empty(),
         "these test crates neither declare `mod common;` nor include \
          `src/test_support/env.rs`, so they run against the developer's home: {outside:?}"
+    );
+}
+
+/// The other targets that link the library without `cfg(test)`: the binaries,
+/// the examples, and every target of a crate under `crates/` that depends on
+/// `waylode`. Their tests reach the real stores just the same: one crate's left
+/// "always ask" trust records in the profile of whoever ran it. No list of the
+/// calls that write is kept here, because it would miss the next one.
+#[test]
+fn every_test_outside_the_library_runs_in_the_hermetic_environment() {
+    let rust_in = |dir: PathBuf| -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+            .collect()
+    };
+    let mut roots = vec![manifest("src/main.rs")];
+    roots.extend(rust_in(manifest("src/bin")));
+    roots.extend(rust_in(manifest("examples")));
+    let mut linked = 0;
+    let mut outside: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(manifest("../crates")).unwrap() {
+        let krate = entry.unwrap().path();
+        let Ok(cargo) = std::fs::read_to_string(krate.join("Cargo.toml")) else {
+            continue;
+        };
+        if !cargo.contains("path = \"../../src-tauri\"") {
+            continue;
+        }
+        linked += 1;
+        roots.extend(["src/lib.rs", "src/main.rs"].map(|root| krate.join(root)));
+        roots.extend(rust_in(krate.join("src/bin")));
+        outside.extend(rust_in(krate.join("tests")));
+    }
+    assert!(linked >= 3, "found only {linked} crates that link waylode");
+    // A target has tests when its root does, or a module file it declares does.
+    let has_test = |path: &Path| {
+        std::fs::read_to_string(path)
+            .is_ok_and(|text| text.lines().any(|line| line.trim() == "#[test]"))
+    };
+    outside.extend(roots.into_iter().filter(|root| {
+        let declared = std::fs::read_to_string(root).unwrap_or_default();
+        has_test(root)
+            || declared.lines().any(|line| {
+                line.trim_start_matches("pub ")
+                    .strip_prefix("mod ")
+                    .and_then(|rest| rest.strip_suffix(';'))
+                    .is_some_and(|name| has_test(&root.with_file_name(format!("{name}.rs"))))
+            })
+    }));
+    outside.retain(|path| !brings_the_hermetic_environment(path));
+    assert!(
+        outside.is_empty(),
+        "tests here write to the real profile of whoever runs them. Include \
+         `src/test_support/env.rs` with `#[path]` in: {outside:#?}"
     );
 }
 

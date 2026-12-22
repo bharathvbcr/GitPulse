@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+/// The test home, set up before `main`: this crate links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
 use std::path::Path;
 use std::process::Command;
 use waylode_lib::engine::agent_bus::{OdbPairConflict, ParallelAgentRadarReport};

@@ -125,6 +125,12 @@ fn main() {
     waylode_lib::procguard::exit(0);
 }
 
+/// The test home, set up before `main`: this target links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[cfg(test)]
+#[path = "test_support/env.rs"]
+mod hermetic_env;
+
 #[cfg(test)]
 mod tests {
     use super::write_usage;
