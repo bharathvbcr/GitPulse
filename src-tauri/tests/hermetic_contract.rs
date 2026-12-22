@@ -616,6 +616,18 @@ const SET_FOR_A_CHILD: &[(&str, &str)] = &[
         "repository_trust passes the linked worktree to its isolated subprocess",
     ),
     (
+        "WAYLODE_E2E_OLD",
+        "repository_trust passes the earlier repository to its isolated subprocess",
+    ),
+    (
+        "WAYLODE_E2E_NEW",
+        "repository_trust passes the repository made in its place to its isolated subprocess",
+    ),
+    (
+        "WAYLODE_E2E_RECORD",
+        "repository_trust passes the name of the trust record to its isolated subprocess",
+    ),
+    (
         "GITPULSE_E2E_READY",
         "repository_trust passes the readiness file to its isolated subprocess",
     ),
