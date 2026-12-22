@@ -503,6 +503,27 @@ impl LandQueueConfig {
     }
 }
 
+/// Checks whether `branch` is protected by an already-loaded `[land_queue]`
+/// section (`target_branch_policies` / `branches` or `protected_branches`
+/// patterns).
+pub(crate) fn land_queue_protected_branch_reason(
+    lq: &crate::ci_local::DeclarativeLandQueueConfig,
+    branch: &str,
+) -> Option<&'static str> {
+    let normalized = normalize_branch_name(branch);
+    if lq.target_branch_policies.contains_key(normalized) {
+        return Some("protected by .waylode/ci.toml [land_queue] branch policy");
+    }
+    if lq
+        .protected_branches
+        .iter()
+        .any(|pat| branch_matches_pattern(normalized, pat))
+    {
+        return Some("protected by .waylode/ci.toml [land_queue].protected_branches");
+    }
+    None
+}
+
 /// Checks whether `branch` is protected by `.waylode/ci.toml` `[land_queue]`
 /// (`protected_branches` patterns or `target_branch_policies` / `branches`).
 ///
@@ -513,27 +534,14 @@ pub(crate) fn ci_toml_protected_branch_reason(
     repo: &Path,
     branch: &str,
 ) -> Result<Option<String>, CommandError> {
-    let normalized = normalize_branch_name(branch);
     let Some(ci_cfg) = crate::ci_local::load_declarative_ci_config(repo)? else {
         return Ok(None);
     };
-    if let Some(lq) = ci_cfg.land_queue {
-        if lq.target_branch_policies.contains_key(normalized) {
-            return Ok(Some(
-                "protected by .waylode/ci.toml [land_queue] branch policy".to_string(),
-            ));
-        }
-        if lq
-            .protected_branches
-            .iter()
-            .any(|pat| branch_matches_pattern(normalized, pat))
-        {
-            return Ok(Some(
-                "protected by .waylode/ci.toml [land_queue].protected_branches".to_string(),
-            ));
-        }
-    }
-    Ok(None)
+    Ok(ci_cfg
+        .land_queue
+        .as_ref()
+        .and_then(|lq| land_queue_protected_branch_reason(lq, branch))
+        .map(str::to_string))
 }
 
 fn normalize_branch_name(branch: &str) -> &str {
