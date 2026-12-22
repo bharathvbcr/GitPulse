@@ -23,11 +23,16 @@ fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_waylode-worktree")
 }
 
-fn profile_env(home: &Path) -> [(&'static str, PathBuf); 3] {
+/// Every per-user directory, moved under `home`. On Linux the runtime and state
+/// directories come from their own variables when a login session sets them, so
+/// moving `HOME` alone would leave the shared spawn record on the real profile.
+fn profile_env(home: &Path) -> [(&'static str, PathBuf); 5] {
     [
         ("HOME", home.to_path_buf()),
         ("APPDATA", home.join("AppData")),
         ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_STATE_HOME", home.join(".local").join("state")),
+        ("XDG_RUNTIME_DIR", home.join(".run")),
     ]
 }
 

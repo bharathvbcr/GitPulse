@@ -4225,20 +4225,35 @@ mod tests {
         std::fs::write(repo.join("base.txt"), "conflict-main\n").unwrap();
         run_git(repo, &["add", "base.txt"]);
         run_git(repo, &["commit", "-q", "-m", "advance main"]);
+        run_git(repo, &["branch", "integration", "main"]);
 
-        let batch = execute_subcommand(Subcommand::LandBatch {
-            repo: repo_str,
-            branches: vec![
-                "batch/one".to_string(),
-                "batch/conflict".to_string(),
-                "batch/two".to_string(),
-            ],
-            target: Some("main".to_string()),
-            squash: true,
-            message: None,
-            verify_in_scratch: false,
-        })
-        .expect("land-batch");
+        let land_unverified_on = |target: &str| {
+            execute_subcommand(Subcommand::LandBatch {
+                repo: repo_str.clone(),
+                branches: vec![
+                    "batch/one".to_string(),
+                    "batch/conflict".to_string(),
+                    "batch/two".to_string(),
+                ],
+                target: Some(target.to_string()),
+                squash: true,
+                message: None,
+                verify_in_scratch: false,
+            })
+            .expect("land-batch")
+        };
+
+        // `main` is protected by default: an unverified batch lands nothing on it.
+        let main_before = run_git(repo, &["rev-parse", "main"]);
+        let refused = land_unverified_on("main");
+        assert_eq!(refused["ok"], json!(false), "refused={refused:#}");
+        assert_eq!(refused["failed"], json!(3), "refused={refused:#}");
+        for outcome in refused["outcomes"].as_array().expect("outcomes") {
+            assert_eq!(outcome["error_code"], json!("rejected"), "{outcome:#}");
+        }
+        assert_eq!(run_git(repo, &["rev-parse", "main"]), main_before);
+
+        let batch = land_unverified_on("integration");
         assert_eq!(batch["ok"], json!(false), "batch={batch:#}");
         assert_eq!(batch["succeeded"], json!(2), "batch={batch:#}");
         assert_eq!(batch["failed"], json!(1));
@@ -4246,8 +4261,8 @@ mod tests {
         assert_eq!(batch["outcomes"][1]["ok"], json!(false));
         assert_eq!(batch["outcomes"][1]["error_code"], json!("conflict"));
         assert_eq!(batch["outcomes"][2]["ok"], json!(true));
-        assert_eq!(run_git(repo, &["show", "main:one.txt"]), "one");
-        assert_eq!(run_git(repo, &["show", "main:two.txt"]), "two");
+        assert_eq!(run_git(repo, &["show", "integration:one.txt"]), "one");
+        assert_eq!(run_git(repo, &["show", "integration:two.txt"]), "two");
     }
 
     #[test]
