@@ -338,8 +338,14 @@ What it can miss, because it follows one line and not the whole screen:
 * a secret a program wraps before the terminal's edge, as in a pane, a table or a
   box, or whose value starts on the line after its name (YAML);
 * a token run into the word before it (`okghp_…`), an unquoted value after its
-  first word (`password: correct horse`), and names the rules do not know, such as
-  `passphrase` or `mysql -p…`;
+  first word (`password: correct horse`), a value that follows a flag without `=`
+  or a known name (`mysql -p…`, `gpg --passphrase …`), and names the rules do not
+  know;
+* a name and its value in separate columns with no `:` or `=` between them;
+* a token with a cursor jump, 16 KiB or more of escape codes or titles, or a
+  one-byte (C1) colour code inside it;
+* a private key inside a device control string (DCS), or a name in a title whose
+  value is printed on the screen;
 * a secret in another form (base64, a picture), or a private key's lines printed
   without its first line;
 * a secret with no telling name beside it and no shape the rules know.
@@ -399,11 +405,10 @@ and the reason in `.log.err` are not encrypted.
   output is not saved, and a read is `unreadable` with the reason. Nothing is
   written in the clear instead. The host tries again for the next session.
 * **Older transcripts.** Segments written before this, in the clear and not
-  redacted, still read. They are not converted or encrypted. Each stays as it is
-  until it has not been written for 14 days and a host then starts or ends a
-  session, or until the size limit reaches it first (*Bounds*, below). To be rid of
-  them sooner, delete the files in `<host dir>/transcripts` that do not begin with
-  `WLDTLOG1`, with Waylode closed.
+  redacted, still read, and are neither converted nor encrypted: each is deleted
+  once it has not been written for 14 days (*Bounds*, below), or sooner if you
+  delete the files in `<host dir>/transcripts` that do not begin with `WLDTLOG1`
+  while no host is running. Backups and disk snapshots keep plain copies of them.
 * **Older builds.** An older Waylode does not know the format. It shows an
   encrypted transcript as unreadable characters, usually with the note that the
   host did not close it, and deletes it by age and size as usual. After going back
