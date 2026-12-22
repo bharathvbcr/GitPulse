@@ -3212,6 +3212,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         branch_name: &str,
         force: bool,
     ) -> Result<String, CommandError> {
+        Self::delete_branch_confirmed(repo_path, branch_name, force).map(|(tip, _)| tip)
+    }
+
+    /// [`Self::delete_branch`], also saying whether the returned commit is the
+    /// one Git said it deleted. `false` means that could not be read, and the
+    /// commit is only where the branch was just before.
+    pub(crate) fn delete_branch_confirmed(
+        repo_path: &str,
+        branch_name: &str,
+        force: bool,
+    ) -> Result<(String, bool), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -3248,7 +3259,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         validate_oid(&tip)?;
         let said = git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         // A commit made between that read and the deletion went with the ref.
-        let tip = deleted_branch_tip(&repo, &said).unwrap_or(tip);
+        let deleted = deleted_branch_tip(&repo, &said);
+        let confirmed = deleted.is_some();
+        let tip = deleted.unwrap_or(tip);
         if validate_short_ref_name(branch_name).is_ok() {
             Self::clear_stack_metadata(&repo, branch_name)?;
         }
@@ -3272,7 +3285,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // Journal only after a successful delete so a refused `-d` never claims
         // the branch is gone. The tip itself was resolved before the ref left.
         record_deleted_branch_tip(repo_path, branch_name, &tip, &argv);
-        Ok(tip)
+        Ok((tip, confirmed))
     }
 
     pub fn rename_branch(

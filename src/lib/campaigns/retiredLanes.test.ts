@@ -99,6 +99,12 @@ describe("cancelling a race", () => {
     expect(message).toContain("commits an agent threw away itself");
   });
 
+  it("says that a lane may stay", () => {
+    expect(cancelRaceMessage(three, [])).toContain(
+      "A lane that cannot be saved, or that a program is still running in, stays, and Waylode says why.",
+    );
+  });
+
   it("never says a lane is clean when it could not be checked", () => {
     const failed = cancelRaceMessage(three, null);
     expect(failed).toContain("could not fully check 3 lanes");

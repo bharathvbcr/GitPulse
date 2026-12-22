@@ -54,6 +54,7 @@ export function cancelRaceMessage(
   parts.push(
     "This stops the agents and removes the worktree and branch of each lane.",
     "Waylode first saves each lane's commits and uncommitted files in this repository and shows how to get them back.",
+    "A lane that cannot be saved, or that a program is still running in, stays, and Waylode says why.",
     "Not saved: files that Git ignores, and commits an agent threw away itself, for example with a reset.",
   );
   return parts.join(" ");

@@ -40,8 +40,9 @@ use crate::engine::process::{plain_path_text, BoundedRun};
 use crate::engine::repo_op::parked_in;
 use crate::engine::turn_checkpoint::commit_tree_and_parent;
 use crate::engine::worktree::{
-    find_own_worktree_record, is_runtime_state_artifact_path, remove_worktree_after_look,
-    remove_worktree_argv, still_listed, user_changed_paths_before_removal,
+    files_set_aside, find_own_worktree_record, is_runtime_state_artifact_path,
+    remove_worktree_after_look, remove_worktree_argv, still_listed,
+    user_changed_paths_before_removal, WorktreeRemoval,
 };
 use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
@@ -52,6 +53,10 @@ use std::path::{Path, PathBuf};
 /// Asked about every Git command that changes the repository, with the very
 /// arguments that run.
 type Gate<'a> = &'a mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>;
+
+/// The processes whose working directory is a folder or below it. `Err` when
+/// the process table could not be read.
+type WorkingIn<'a> = &'a dyn Fn(&Path) -> Result<Vec<i32>, String>;
 
 /// Where the work of retired lanes is kept.
 pub const RETIRED_REF_PREFIX: &str = "refs/waylode/retired/";
@@ -82,6 +87,9 @@ pub(crate) struct LaneToSave<'a> {
     /// The commit the lane started from. A lane that never left it has nothing
     /// to save.
     pub base_oid: &'a str,
+    /// Commits an earlier attempt could not save after they lost their branch.
+    /// The lane is not done before they are.
+    pub unsaved: &'a [String],
 }
 
 impl LaneToSave<'_> {
@@ -270,20 +278,7 @@ fn contains(repo: &Path, saved: &SavedRef, work: &Work) -> Result<bool, String> 
         let (saved_tree, saved_parent) = commit_tree_and_parent(repo, &saved.oid)?;
         return Ok(saved_tree == *tree && saved_parent.as_ref() == Some(parent));
     }
-    let run = git_captured(
-        repo,
-        &["merge-base", "--is-ancestor", &work.oid, &saved.oid],
-    )
-    .map_err(CommandError::into_message)?;
-    match run.status_code {
-        0 => Ok(true),
-        1 => Ok(false),
-        code => Err(format!(
-            "could not tell whether {} holds it already (git exit {code}): {}",
-            saved.name,
-            stderr_of(&run.stderr)
-        )),
-    }
+    is_ancestor(repo, &work.oid, &saved.oid)
 }
 
 /// Creates one ref. The one place where this module asks `gate`: it judges the
@@ -406,7 +401,10 @@ fn has_submodule_repositories(record: &Path) -> Result<bool, String> {
 fn refuse_what_cannot_be_saved(record: &Path) -> Result<(), String> {
     if has_submodule_repositories(record)? {
         return Err(
-            "it has submodules, and commits made in them would be lost with the lane".into(),
+            "it has submodules, and commits made in them would be lost with the lane. \
+             Push or copy what you need from it, remove its worktree in the Worktrees panel, \
+             and then cancel the race again"
+                .into(),
         );
     }
     match parked_in(record) {
@@ -668,6 +666,76 @@ fn tree_of_commit(repo: &Path, commit: &str) -> Result<String, String> {
     .map_err(CommandError::into_message)
 }
 
+/// The refs only this worktree has (`refs/worktree/`), from the record: each
+/// file's name there and what it says.
+fn own_ref_files(record: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let root = record.join("refs").join("worktree");
+    let failed = |e: std::io::Error| format!("its own refs could not be read: {e}");
+    let mut found = Vec::new();
+    let mut folders = vec![root.clone()];
+    while let Some(folder) = folders.pop() {
+        let listing = match std::fs::read_dir(&folder) {
+            Ok(listing) => listing,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(failed(e)),
+        };
+        for entry in listing {
+            let path = entry.map_err(failed)?.path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let name = path.strip_prefix(&root).unwrap_or(&path);
+            let text = std::fs::read(&path).map_err(failed)?;
+            found.push((name.to_string_lossy().into_owned(), text));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+fn is_ancestor(repo: &Path, older: &str, newer: &str) -> Result<bool, String> {
+    let run = git_captured(repo, &["merge-base", "--is-ancestor", older, newer])
+        .map_err(CommandError::into_message)?;
+    match run.status_code {
+        0 => Ok(true),
+        1 => Ok(false),
+        code => Err(format!(
+            "could not tell whether {newer} holds {older} (git exit {code}): {}",
+            stderr_of(&run.stderr)
+        )),
+    }
+}
+
+/// The commits that only a ref of this worktree holds; those refs go with it.
+fn commits_of_own_refs(at: &Path, head: &str, base: &str) -> Result<Vec<String>, String> {
+    let listed = git_text(
+        at,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objecttype)%00%(objectname)",
+            "refs/worktree",
+        ],
+    )
+    .map_err(CommandError::into_message)?;
+    let mut commits = Vec::new();
+    for line in listed.lines() {
+        let fields: Vec<&str> = line.split('\0').collect();
+        let [name, kind, oid] = fields.as_slice() else {
+            return Err("its own refs could not be read".into());
+        };
+        if *kind != "commit" {
+            return Err(format!(
+                "its own ref {name} holds a {kind}, which cannot be saved; delete it if you do not need it"
+            ));
+        }
+        if !is_ancestor(at, oid, head)? && !is_ancestor(at, oid, base)? {
+            commits.push((*oid).to_string());
+        }
+    }
+    Ok(commits)
+}
+
 /// The commits that hold everything the lane's directory and record hold. They
 /// are written and not reachable yet.
 fn collect(repo: &Path, lane: &LaneToSave<'_>) -> Result<Vec<Work>, String> {
@@ -681,6 +749,15 @@ fn collect(repo: &Path, lane: &LaneToSave<'_>) -> Result<Vec<Work>, String> {
     refuse_what_cannot_be_saved(&record)?;
     let gone = is_gone(lane);
     let (at, head) = if gone {
+        // Git reads a worktree's own refs only from inside it.
+        let own: Vec<String> = own_ref_files(&record)?.into_iter().map(|r| r.0).collect();
+        if !own.is_empty() {
+            return Err(format!(
+                "its folder is gone, but its record {} still has refs of its own: {}",
+                record.display(),
+                named(&own.iter().map(String::as_str).collect::<Vec<_>>())
+            ));
+        }
         // The record still says where the lane was and what was staged.
         let head = record_head(repo, &record)?;
         (
@@ -744,9 +821,15 @@ fn collect(repo: &Path, lane: &LaneToSave<'_>) -> Result<Vec<Work>, String> {
         }
     }
     // Either of those has the lane's HEAD as its parent.
+    let own = if gone {
+        Vec::new()
+    } else {
+        commits_of_own_refs(&at, &head, lane.base_oid)?
+    };
     if works.is_empty() && head != lane.base_oid {
         works.push(Work::committed(head));
     }
+    works.extend(own.into_iter().map(Work::committed));
     Ok(works)
 }
 
@@ -784,12 +867,14 @@ pub(crate) fn save_branch_tip(
 /// Makes sure that the commit a branch was deleted at is saved. `checked` is
 /// what [`save_branch_tip`] saw just before, `deleted` what Git says it deleted:
 /// another one means a commit was made in between. No ref holds that one now, and
-/// it is saved while its objects are still there.
+/// it is saved while its objects are still there. If that fails, `unsaved` gets
+/// the commit, for the next attempt.
 pub(crate) fn save_deleted_tip(
     repo: &Path,
     lane: &LaneToSave<'_>,
     checked: &str,
     deleted: Option<String>,
+    unsaved: &mut Option<String>,
     gate: Gate<'_>,
 ) -> Result<(), String> {
     let Some(deleted) = deleted else {
@@ -802,6 +887,7 @@ pub(crate) fn save_deleted_tip(
         return Ok(());
     }
     keep(repo, &lane.prefix(), &Work::committed(deleted.clone()), gate).map_err(|why| {
+        *unsaved = Some(deleted.clone());
         format!(
             "branch {branch} was deleted at a commit made just before, and that could not be saved: {why}. To get it back, run: git branch {branch} {deleted}",
             branch = lane.branch
@@ -822,6 +908,11 @@ pub(crate) fn save_lane(
         keep(repo, &lane.prefix(), &work, gate)?;
     }
     save_branch_tip(repo, lane, gate)?;
+    for oid in lane.unsaved {
+        let commit = resolve_commit(repo, oid)
+            .map_err(|why| format!("commit {oid}, which lost its branch, is not there: {why}"))?;
+        keep(repo, &lane.prefix(), &Work::committed(commit), gate)?;
+    }
     saved_lane(repo, lane)
 }
 
@@ -888,8 +979,8 @@ impl LaneLook {
     }
 
     /// A digest of all that would be saved: where `HEAD` is, the index, and
-    /// for each file under `root` its name, size, times and, on Unix, identity
-    /// and mode. Writing to a file changes one of those.
+    /// for each file under `root` its name, size, times and attributes, and on
+    /// Unix its identity. Writing to a file changes one of those.
     fn state(&self, repo: &Path, root: &Path) -> Result<[u8; 32], String> {
         let mut digest = Sha256::new();
         let mut add = |bytes: &[u8]| {
@@ -899,6 +990,10 @@ impl LaneLook {
         if let Some(record) = &self.record {
             refuse_what_cannot_be_saved(record)?;
             add(record_head(repo, record)?.unwrap_or_default().as_bytes());
+            for (name, text) in own_ref_files(record)? {
+                add(name.as_bytes());
+                add(&text);
+            }
             for name in ["HEAD", "index"] {
                 match std::fs::read(record.join(name)) {
                     Ok(bytes) => add(&bytes),
@@ -951,6 +1046,13 @@ impl LaneLook {
                     meta.modified()
                 )
                 .as_bytes());
+                // Its creation time comes with the rest. The file's id would
+                // take opening every file.
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    add(format!("{} {}", meta.creation_time(), meta.file_attributes()).as_bytes());
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
@@ -986,18 +1088,76 @@ fn path_from_git(name: &[u8]) -> Option<PathBuf> {
 /// Saves the lane and removes its worktree, unless something in it changes in
 /// between: the removal looks once more when nothing but a rename has happened,
 /// and a changed lane is put back and saved again, up to [`MAX_ROUNDS`] times.
-/// `Ok` carries what is left to say about files that could not be deleted. `Err`
-/// means the worktree is still there, or says where its files are.
+/// A lane that a program is working in stays. `Ok` carries what is left to say
+/// about files that could not be deleted. `Err` means the worktree is still
+/// there, or says where its files are.
 pub(crate) fn save_and_remove_worktree(
     repo_path: &str,
     repo: &Path,
     lane: &LaneToSave<'_>,
     force: bool,
     gate: Gate<'_>,
-) -> Result<Option<String>, String> {
+) -> Result<WorktreeRemoval, String> {
+    save_and_remove_worktree_with(
+        repo_path,
+        repo,
+        lane,
+        force,
+        gate,
+        &crate::sysload::procscan::working_in,
+    )
+}
+
+/// Refuses while a process has its working directory at `at` or below, by what
+/// `working_in` finds. It is asked with the path the system knows the folder by.
+fn refuse_in_use(at: &Path, working_in: WorkingIn<'_>) -> Result<(), String> {
+    let at = match std::fs::canonicalize(at) {
+        Ok(at) => at,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("This lane stays, because it cannot be read: {e}")),
+    };
+    let pids = working_in(&at).map_err(|why| {
+        format!(
+            "This lane stays, because Waylode could not tell whether a program is still running in its worktree: {why}"
+        )
+    })?;
+    if pids.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "This lane stays, because a program is still running in its worktree ({})",
+        crate::terminal::foreground::describe_pids(&pids)
+    ))
+}
+
+/// Refuses while files of the lane are set aside: what is at its path, if
+/// anything, is not the lane then.
+fn refuse_set_aside(repo: &Path, lane: &LaneToSave<'_>) -> Result<(), String> {
+    match files_set_aside(repo, &plain_path_text(lane.worktree_path)) {
+        Ok(None) => Ok(()),
+        Ok(Some(at)) => Err(format!(
+            "This lane stays, because its files could not be put back at {path}. They are in {at}. \
+             Move away what is at {path} now, and then cancel the race again",
+            path = lane.worktree_path,
+            at = at.display()
+        )),
+        Err(e) => Err(format!("This lane stays, because {}", e.message())),
+    }
+}
+
+fn save_and_remove_worktree_with(
+    repo_path: &str,
+    repo: &Path,
+    lane: &LaneToSave<'_>,
+    force: bool,
+    gate: Gate<'_>,
+    working_in: WorkingIn<'_>,
+) -> Result<WorktreeRemoval, String> {
     let not_saved =
         |why: String| format!("This lane stays, because its work could not be saved: {why}");
     for _ in 0..MAX_ROUNDS {
+        refuse_set_aside(repo, lane)?;
+        refuse_in_use(Path::new(lane.worktree_path), working_in)?;
         // Looked at before it is saved, so that a change during the save counts.
         let look = LaneLook::new(repo, lane).map_err(not_saved)?;
         let before = look
@@ -1007,28 +1167,30 @@ pub(crate) fn save_and_remove_worktree(
         if is_gone(lane)
             && !still_listed(repo, lane.worktree_path).map_err(CommandError::into_message)?
         {
-            return Ok(None);
+            return Ok(WorktreeRemoval::default());
         }
         gate(&remove_worktree_argv(lane.worktree_path, force).args())
             .map_err(CommandError::into_message)?;
         let mut changed = false;
-        let removed =
-            remove_worktree_after_look(repo_path, lane.worktree_path, force, &mut |at| match look
-                .state(repo, at)
-            {
+        let removed = remove_worktree_after_look(repo_path, lane.worktree_path, force, &mut |at| {
+            refuse_in_use(at, working_in).map_err(CommandError::plain)?;
+            match look.state(repo, at) {
                 Ok(now) if now == before => Ok(()),
                 Ok(_) => {
                     changed = true;
                     Err(CommandError::plain("it changed after it was saved"))
                 }
                 Err(why) => Err(CommandError::plain(not_saved(why))),
-            });
-        match removed {
-            Ok(removal) => return Ok(removal.cleanup_error),
-            // Not there means it could not be put back, and the error says
-            // where the files are.
-            Err(e) if !changed || is_gone(lane) => return Err(e.into_message()),
-            Err(_) => {}
+            }
+        });
+        let why = match removed {
+            Ok(removal) => return Ok(removal),
+            Err(e) => e.into_message(),
+        };
+        // Not put back: nothing may be made of what is at the path now.
+        refuse_set_aside(repo, lane)?;
+        if !changed || is_gone(lane) {
+            return Err(why);
         }
     }
     Err(not_saved(format!(
@@ -1041,6 +1203,7 @@ pub(crate) fn save_and_remove_worktree(
 fn delete_lane_branch(
     repo: &Path,
     lane: &LaneToSave<'_>,
+    unsaved: &mut Option<String>,
     gate: Gate<'_>,
     run: &mut dyn FnMut(&[&str]) -> Result<BoundedRun, CommandError>,
 ) -> Result<(), String> {
@@ -1068,7 +1231,7 @@ fn delete_lane_branch(
         });
     }
     let deleted = deleted_branch_tip(repo, &String::from_utf8_lossy(&done.stdout));
-    save_deleted_tip(repo, lane, &tip, deleted, gate)
+    save_deleted_tip(repo, lane, &tip, deleted, unsaved, gate)
 }
 
 /// What became of a lane.
@@ -1078,6 +1241,8 @@ pub(crate) struct RetiredLane {
     /// The branch is gone and every commit it had is saved.
     pub branch_deleted: bool,
     pub saved: SavedLane,
+    /// A commit that lost its branch and could not be saved.
+    pub unsaved: Option<String>,
     pub errors: Vec<String>,
 }
 
@@ -1098,8 +1263,12 @@ pub(crate) fn retire_lane(repo_path: &str, lane: &LaneToSave<'_>, gate: Gate<'_>
     match save_and_remove_worktree(repo_path, &repo, lane, true, gate) {
         Ok(left) => {
             retired.worktree_removed = true;
-            retired.errors.extend(left);
-            match delete_lane_branch(&repo, lane, gate, &mut |argv| git_captured(&repo, argv)) {
+            retired.errors.extend(left.cleanup_error);
+            retired.errors.extend(left.sweep_problems);
+            let unsaved = &mut retired.unsaved;
+            match delete_lane_branch(&repo, lane, unsaved, gate, &mut |argv| {
+                git_captured(&repo, argv)
+            }) {
                 Ok(()) => retired.branch_deleted = true,
                 Err(why) => retired.errors.push(why),
             }

@@ -231,6 +231,9 @@ pub(crate) struct Session {
     /// Every process group started for this session, kept past the reap: what
     /// the agent started can outlive the agent.
     groups: Arc<Mutex<Vec<u32>>>,
+    /// What the agent had started when it was asked to stop, once somebody
+    /// watches for its end.
+    descendants: Arc<Mutex<Descendants>>,
     /// The conversation this session was started to resume, for the
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
@@ -245,20 +248,70 @@ pub(crate) struct Session {
     emit: Emit,
 }
 
+/// See [`Session::note_descendants`].
+#[derive(Default)]
+struct Descendants {
+    watched: bool,
+    /// `(pid, start_us)`, so a reused pid is not taken for one of them.
+    found: HashSet<(i32, u64)>,
+    /// Why the process table could not be read, if it once could not.
+    unread: Option<String>,
+}
+
+/// Those of `noted` that still run, by a process table read now. One whose start
+/// the OS does not say counts as running.
+fn still_running(
+    noted: &HashSet<(i32, u64)>,
+    links: &std::collections::HashMap<i32, crate::sysload::procscan::ProcLink>,
+) -> Vec<i32> {
+    let mut running: Vec<i32> = noted
+        .iter()
+        .filter(|(pid, start_us)| {
+            links
+                .get(pid)
+                .is_some_and(|now| now.start_us == *start_us || now.start_us == 0 || *start_us == 0)
+        })
+        .map(|(pid, _)| *pid)
+        .collect();
+    running.sort_unstable();
+    running
+}
+
+/// The programs in process group `group`, as far as they can be listed.
+#[cfg(unix)]
+fn named_group(group: i32) -> String {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let members: Vec<i32> = crate::sysload::procscan::all_pids()
+            .unwrap_or_default()
+            .into_iter()
+            // SAFETY: getpgid takes a numeric id; a process that is gone answers -1.
+            .filter(|pid| *pid > 1 && unsafe { libc::getpgid(*pid) } == group)
+            .collect();
+        if !members.is_empty() {
+            return crate::terminal::foreground::describe_pids(&members);
+        }
+    }
+    format!("process group {group}")
+}
+
 /// Watches the processes of one session end; see [`Session::end_watch`].
 #[derive(Clone)]
 pub(crate) struct EndWatch {
     exited: Arc<std::sync::atomic::AtomicBool>,
     groups: Arc<Mutex<Vec<u32>>>,
+    descendants: Arc<Mutex<Descendants>>,
 }
 
 impl EndWatch {
     /// Waits up to `limit` until the agent is reaped and nothing is left in the
-    /// process groups it was started in. `Err` says what still runs, or that it
-    /// could not be told. Looks at least once, and never signals anything.
+    /// process groups it was started in, nor of what was below it when it was
+    /// asked to stop. `Err` says what still runs, or that it could not be told.
+    /// Looks at least once, and never signals anything.
     ///
-    /// A process that left the group (`setsid`) is not seen. On Windows, which
-    /// has no process groups, only the agent itself is.
+    /// Not seen: a process outside the group whose parent had already ended when
+    /// the agent was asked to stop, and any outside the group when the agent
+    /// ended by itself.
     pub(crate) fn wait(&self, limit: Duration) -> Result<(), String> {
         let deadline = std::time::Instant::now() + limit;
         loop {
@@ -277,9 +330,23 @@ impl EndWatch {
         // The groups are looked at only after the reap: Linux reports a group
         // that holds nothing but an unreaped agent as alive.
         if !self.exited.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err("its agent is still running".into());
+            let agents: Vec<i32> = self
+                .groups
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter_map(|id| i32::try_from(*id).ok())
+                .collect();
+            return Err(format!(
+                "its agent is still running ({})",
+                crate::terminal::foreground::describe_pids(&agents)
+            ));
         }
-        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let groups = self
+            .groups
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         if groups.is_empty() {
             return Err("Waylode does not know which processes its agent started".into());
         }
@@ -295,7 +362,8 @@ impl EndWatch {
                 Ok(false) => {}
                 Ok(true) => {
                     return Err(format!(
-                        "processes its agent started are still running (process group {group})"
+                        "a program its agent started is still running ({})",
+                        i32::try_from(*group).map(named_group).unwrap_or_default()
                     ))
                 }
                 Err(e) => {
@@ -304,6 +372,27 @@ impl EndWatch {
                     ))
                 }
             }
+        }
+        let noted = self.descendants.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(why) = &noted.unread {
+            return Err(format!(
+                "Waylode could not list the programs its agent had started: {why}"
+            ));
+        }
+        if noted.found.is_empty() {
+            return Ok(());
+        }
+        let links = crate::sysload::procscan::process_links().map_err(|why| {
+            format!(
+                "Waylode could not tell whether the programs its agent started have ended: {why}"
+            )
+        })?;
+        let running = still_running(&noted.found, &links);
+        if !running.is_empty() {
+            return Err(format!(
+                "a program its agent started is still running ({})",
+                crate::terminal::foreground::describe_pids(&running)
+            ));
         }
         Ok(())
     }
@@ -485,6 +574,7 @@ impl Session {
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             groups: Arc::new(Mutex::new(vec![group])),
+            descendants: Arc::default(),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
@@ -627,6 +717,7 @@ impl Session {
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             groups: Arc::new(Mutex::new(Vec::new())),
+            descendants: Arc::default(),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
@@ -1280,6 +1371,7 @@ impl Session {
     /// Ends the agent: closes its input, asks its process group to stop,
     /// then kills the group if it is still there after [`STOP_GRACE`].
     pub(crate) fn stop(self: &Arc<Self>) {
+        self.note_descendants();
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
         self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -1302,8 +1394,34 @@ impl Session {
         let me = Arc::clone(self);
         let _ = crate::supervisor::spawn_one_of_many("mavi-stop", SUBSYSTEM, move || {
             std::thread::sleep(STOP_GRACE);
+            me.note_descendants();
             me.kill_now();
         });
+    }
+
+    /// Remembers the processes below the agent while it can still be told that
+    /// they are. A command it runs in a process group of its own is not in the
+    /// agent's, and has no parent to be found by once the agent is gone. Only
+    /// for a session whose end is watched, and only read: a stop signals no more
+    /// than it would without this.
+    fn note_descendants(&self) {
+        let mut noted = self.descendants.lock().unwrap_or_else(|p| p.into_inner());
+        if !noted.watched || self.has_exited() {
+            return;
+        }
+        let roots: Vec<i32> = self
+            .groups
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|id| i32::try_from(*id).ok())
+            .collect();
+        match crate::sysload::procscan::process_links() {
+            Ok(links) => noted
+                .found
+                .extend(crate::sysload::procscan::descendants_in(&links, &roots)),
+            Err(why) => noted.unread = Some(why),
+        }
     }
 
     /// SIGTERM to the agent's group while it is unreaped, through the guarded
@@ -1332,11 +1450,17 @@ impl Session {
     }
 
     /// What tells whether everything this session started has ended, without
-    /// keeping the session and its replay ring alive.
+    /// keeping the session and its replay ring alive. Ask before the session is
+    /// stopped: what it started is looked for only from then on.
     pub(crate) fn end_watch(&self) -> EndWatch {
+        self.descendants
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .watched = true;
         EndWatch {
             exited: Arc::clone(&self.exited),
             groups: Arc::clone(&self.groups),
+            descendants: Arc::clone(&self.descendants),
         }
     }
 
@@ -2453,11 +2577,51 @@ read hold
         assert_eq!(session.summary().phase, MaviPhase::Ended);
     }
 
+    /// The two ways a noted process stops counting: it is gone, or its pid
+    /// belongs to a process that started at another time.
+    #[test]
+    fn a_reused_pid_is_not_taken_for_what_the_agent_started() {
+        use crate::sysload::procscan::{descendants_in, ProcLink};
+        let link = |ppid, start_us| ProcLink { ppid, start_us };
+        let before = std::collections::HashMap::from([
+            (10, link(1, 100)),
+            (11, link(10, 110)),
+            (12, link(11, 120)),
+            (13, link(12, 130)),
+            (20, link(1, 90)),
+        ]);
+        let noted: HashSet<(i32, u64)> = descendants_in(&before, &[10]).into_iter().collect();
+        assert_eq!(noted, HashSet::from([(11, 110), (12, 120), (13, 130)]));
+        let after = std::collections::HashMap::from([
+            (11, link(1, 110)),
+            (12, link(1, 999)),
+            (20, link(1, 90)),
+        ]);
+        assert_eq!(still_running(&noted, &after), [11]);
+        assert!(still_running(&noted, &std::collections::HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_process_table_that_could_not_be_read_is_never_an_ended_agent() {
+        let watch = EndWatch {
+            exited: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            // An id no process can have: this group is gone.
+            groups: Arc::new(Mutex::new(vec![i32::MAX as u32])),
+            descendants: Arc::new(Mutex::new(Descendants {
+                watched: true,
+                found: HashSet::new(),
+                unread: Some("the table grew".into()),
+            })),
+        };
+        let why = watch.wait(Duration::ZERO).unwrap_err();
+        assert!(why.contains("the table grew"), "{why}");
+    }
+
     /// A local session that runs `script` and has printed its first line.
     #[cfg(unix)]
-    fn scripted_session(script: &str) -> (Arc<Session>, tempfile::TempDir) {
+    fn scripted_session(shell: &str, script: &str) -> (Arc<Session>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let mut command = Command::new("sh");
+        let mut command = Command::new(shell);
         command.args(["-c", script]).current_dir(dir.path());
         let (emit, seen) = collector();
         let session = Session::spawn(
@@ -2484,6 +2648,7 @@ read hold
     #[test]
     fn an_agent_that_ignores_the_ask_to_stop_has_ended_only_once_it_is_killed() {
         let (session, _dir) = scripted_session(
+            "sh",
             "trap '' TERM; echo '{\"type\":\"ready\"}'; i=0; \
              while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done",
         );
@@ -2500,6 +2665,7 @@ read hold
     fn an_agent_has_not_ended_while_something_it_started_runs() {
         use crate::procguard::signal::{signal_group, Basis};
         let (session, _dir) = scripted_session(
+            "sh",
             "(trap '' TERM; : > up; i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done) & \
              while [ ! -e up ]; do sleep 0.05; done; echo '{\"type\":\"ready\"}'; read never",
         );
@@ -2508,12 +2674,45 @@ read hold
         session.stop();
         assert!(crate::test_support::wait_until(END_LIMIT, || session.has_exited()));
         let why = watch.wait(Duration::ZERO).unwrap_err();
-        assert!(why.contains(&format!("process group {group}")), "{why}");
+        assert!(why.contains("a program its agent started"), "{why}");
+        assert!(why.contains("pid "), "it is named: {why}");
 
         // The group still has a member, so its id is still this session's.
         let id = i32::try_from(group).unwrap();
         signal_group(id, libc::SIGKILL, Basis::Spawned, "mavi test").unwrap();
         watch.wait(END_LIMIT).expect("nothing is left");
+    }
+
+    /// `set -m` gives each background job a process group of its own, as agents
+    /// give the commands they run. Not every `sh` does that without a terminal.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_command_in_a_process_group_of_its_own_is_waited_for_and_named() {
+        let (session, dir) = scripted_session(
+            "bash",
+            "set -m; (trap '' TERM; i=0; while [ ! -e end ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done) & \
+             echo $! > pid; echo '{\"type\":\"ready\"}'; read never",
+        );
+        let group = session.groups.lock().unwrap()[0];
+        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        let pid: i32 = pid.trim().parse().unwrap();
+        // SAFETY: getpgid takes a numeric id.
+        assert_ne!(unsafe { libc::getpgid(pid) }, i32::try_from(group).unwrap());
+        let watch = session.end_watch();
+        session.stop();
+        assert!(crate::test_support::wait_until(END_LIMIT, || session.has_exited()));
+
+        let why = watch.wait(Duration::ZERO).unwrap_err();
+        assert!(why.contains(&format!("pid {pid}")), "{why}");
+        // SAFETY: signal 0 delivers nothing.
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "a stop does not signal it"
+        );
+
+        std::fs::write(dir.path().join("end"), "").unwrap();
+        watch.wait(END_LIMIT).expect("it ended by itself");
     }
 
     #[cfg(unix)]

@@ -262,6 +262,7 @@ fn to_save<'a>(race: &'a BestOfNRace, lane: &'a CandidateLane) -> LaneToSave<'a>
         branch: &lane.branch,
         worktree_path: &lane.worktree_path,
         base_oid: &lane.base_oid,
+        unsaved: &lane.unsaved_commits,
     }
 }
 
@@ -858,12 +859,20 @@ fn a_commit_that_goes_with_the_branch_is_saved_from_what_git_deleted() {
     git_in(&root, &["update-ref", &branch, &seen]);
     let lane_to_save = to_save(&race, lane);
 
-    delete_lane_branch(&root, &lane_to_save, &mut allow, &mut |argv| {
-        // Made after the tip was saved, before Git deletes the branch.
-        git_in(&root, &["update-ref", &branch, &later]);
-        git_captured(&root, argv)
-    })
+    let mut unsaved = None;
+    delete_lane_branch(
+        &root,
+        &lane_to_save,
+        &mut unsaved,
+        &mut allow,
+        &mut |argv| {
+            // Made after the tip was saved, before Git deletes the branch.
+            git_in(&root, &["update-ref", &branch, &later]);
+            git_captured(&root, argv)
+        },
+    )
     .unwrap();
+    assert_eq!(unsaved, None);
 
     assert!(!has_branch(&root, lane));
     let saved = saved_lane(&root, &lane_to_save).unwrap();
@@ -1297,4 +1306,233 @@ fn the_number_of_files_comes_from_what_was_saved() {
     assert_eq!(outcomes[0].saved_refs.len(), 1);
     assert_eq!(outcomes[0].saved_files, 0, "a commit message is no count");
     assert_eq!(outcomes[1].saved_files, 1, "a renamed file is one file");
+}
+
+/// A lane whose files cannot go back, since `late.txt` came while its old path
+/// was taken again. Returns where they are and what was said.
+fn stuck_lane(root: &Path, race: &BestOfNRace, lane: &CandidateLane) -> (PathBuf, String) {
+    let place = PathBuf::from(&lane.worktree_path);
+    let aside = std::cell::RefCell::new(PathBuf::new());
+    let error = save_and_remove_worktree_with(
+        &root.to_string_lossy(),
+        root,
+        &to_save(race, lane),
+        true,
+        &mut allow,
+        &|at| {
+            if !place.exists() {
+                std::fs::write(at.join("late.txt"), "late\n").unwrap();
+                std::fs::create_dir(&place).unwrap();
+                std::fs::write(place.join("in-the-way"), "").unwrap();
+                *aside.borrow_mut() = at.to_path_buf();
+            }
+            Ok(Vec::new())
+        },
+    )
+    .expect_err("it cannot be put back");
+    (aside.into_inner(), error)
+}
+
+#[test]
+fn a_lane_that_cannot_be_put_back_says_where_it_is_and_is_never_retired() {
+    let (_dir, root) = repository();
+    let coordinator = BestOfNCoordinator::new();
+    let race = race(&coordinator, &root);
+    let lane = &race.candidates[1];
+    let place = PathBuf::from(&lane.worktree_path);
+
+    let (aside, error) = stuck_lane(&root, &race, lane);
+
+    let name = aside.file_name().unwrap().to_str().unwrap();
+    assert!(error.contains("could not be put back"), "{error}");
+    assert!(error.contains(name), "names {name}: {error}");
+    for _ in 0..2 {
+        let outcome = cancel(&coordinator, &race, lane);
+        assert!(
+            !outcome.worktree_removed && !outcome.branch_deleted,
+            "{outcome:?}"
+        );
+        let error = outcome.error.unwrap();
+        assert!(error.contains(name), "{error}");
+        assert!(aside.join("late.txt").exists() && has_branch(&root, lane));
+    }
+
+    // Not even when nothing is at its path and Git has forgotten it.
+    let record = find_own_worktree_record(&root, &lane.worktree_path)
+        .unwrap()
+        .unwrap();
+    let away = root.join(".git").join("record-kept-by-the-test");
+    std::fs::rename(&record, &away).unwrap();
+    std::fs::remove_dir_all(&place).unwrap();
+    let outcome = cancel(&coordinator, &race, lane);
+    assert!(!outcome.worktree_removed, "{outcome:?}");
+    assert!(aside.join("late.txt").exists());
+    std::fs::rename(&away, &record).unwrap();
+
+    let outcome = cancel(&coordinator, &race, lane);
+    assert_gone(&root, lane, &outcome);
+    assert_eq!(
+        show(&root, &outcome.saved_refs[0], "late.txt"),
+        "late\n",
+        "it went back, and what came late is saved"
+    );
+}
+
+#[test]
+fn a_program_running_in_the_lane_keeps_it_and_is_named() {
+    use crate::procguard::LockedSpawn;
+    let (_dir, root) = repository();
+    let coordinator = BestOfNCoordinator::new();
+    let race = race(&coordinator, &root);
+    let lane = &race.candidates[1];
+    let mut program = std::process::Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .current_dir(&lane.worktree_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn_locked()
+        .unwrap();
+
+    let outcome = cancel(&coordinator, &race, lane);
+
+    assert!(!outcome.worktree_removed && !outcome.branch_deleted);
+    let error = outcome.error.unwrap();
+    assert!(error.contains("a program is still running"), "{error}");
+    assert!(error.contains(&format!("pid {}", program.id())), "{error}");
+    drop(program.stdin.take());
+    program.wait().unwrap();
+    assert_gone(&root, lane, &cancel(&coordinator, &race, lane));
+}
+
+#[test]
+fn a_process_table_that_cannot_be_read_keeps_the_lane() {
+    let (_dir, root) = repository();
+    let coordinator = BestOfNCoordinator::new();
+    let race = race(&coordinator, &root);
+    let lane = &race.candidates[1];
+
+    let error = save_and_remove_worktree_with(
+        &root.to_string_lossy(),
+        &root,
+        &to_save(&race, lane),
+        true,
+        &mut |argv: &GateArgv<'_>| panic!("asked for {argv:?}"),
+        &|_| Err("the table grew".into()),
+    )
+    .unwrap_err();
+
+    assert!(error.contains("the table grew"), "{error}");
+    assert!(Path::new(&lane.worktree_path).is_dir());
+}
+
+#[test]
+fn a_commit_that_lost_its_branch_holds_the_lane_until_it_is_saved() {
+    let (_dir, root) = repository();
+    let coordinator = BestOfNCoordinator::new();
+    let race = race(&coordinator, &root);
+    let lane = &race.candidates[1];
+    let at = PathBuf::from(&lane.worktree_path);
+    std::fs::write(at.join("later.txt"), "later\n").unwrap();
+    commit_all(&at, "later");
+    let later = out(&at, &["rev-parse", "HEAD"]);
+    git_in(
+        &root,
+        &["worktree", "remove", "--force", &lane.worktree_path],
+    );
+    let branch = format!("refs/heads/{}", lane.branch);
+    git_in(&root, &["update-ref", &branch, &lane.base_oid]);
+    let mut refuse = |argv: &GateArgv<'_>| {
+        if argv[0] == "update-ref" {
+            return Err(CommandError::plain("the policy says no"));
+        }
+        Ok(())
+    };
+    let mut unsaved = None;
+    let error = delete_lane_branch(
+        &root,
+        &to_save(&race, lane),
+        &mut unsaved,
+        &mut refuse,
+        &mut |argv| {
+            git_in(&root, &["update-ref", &branch, &later]);
+            git_captured(&root, argv)
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains(&later), "{error}");
+    assert_eq!(unsaved.as_ref(), Some(&later));
+
+    let mut next = lane.clone();
+    next.unsaved_commits.extend(unsaved);
+    let root_text = root.to_string_lossy();
+    let refused = retire_lane(&root_text, &to_save(&race, &next), &mut refuse);
+    assert!(!refused.branch_deleted, "{refused:?}");
+    let done = retire_lane(&root_text, &to_save(&race, &next), &mut allow);
+    assert!(done.worktree_removed && done.branch_deleted, "{done:?}");
+    assert_eq!(out(&root, &["rev-parse", &done.saved.refs[0]]), later);
+}
+
+#[test]
+fn a_deleted_commit_that_git_did_not_name_is_said_and_not_passed_over() {
+    let (_dir, root) = repository();
+    let coordinator = BestOfNCoordinator::new();
+    let race = race(&coordinator, &root);
+    let lane = &race.candidates[0];
+    let base = &lane.base_oid;
+    let said = format!("Deleted branch x (was {}).\n", &base[..9]);
+    assert_eq!(deleted_branch_tip(&root, &said).as_ref(), Some(base));
+    for unclear in ["", "Deleted branch x.", "Deleted branch x (was 0000000)."] {
+        assert_eq!(deleted_branch_tip(&root, unclear), None, "{unclear}");
+    }
+
+    let error = save_deleted_tip(
+        &root,
+        &to_save(&race, lane),
+        base,
+        None,
+        &mut None,
+        &mut allow,
+    )
+    .unwrap_err();
+
+    assert!(error.contains("did not say"), "{error}");
+}
+
+#[test]
+fn a_commit_that_only_a_ref_of_the_worktree_holds_is_saved() {
+    let (_dir, root) = repository();
+    let coordinator = BestOfNCoordinator::new();
+    let race = race(&coordinator, &root);
+    let lane = &race.candidates[1];
+    let at = PathBuf::from(&lane.worktree_path);
+    git_in(&at, &["switch", "-q", "--detach"]);
+    std::fs::write(at.join("own.txt"), "own\n").unwrap();
+    commit_all(&at, "held by a ref of the worktree");
+    let own = out(&at, &["rev-parse", "HEAD"]);
+    git_in(&at, &["update-ref", "refs/worktree/kept/one", &own]);
+    git_in(&at, &["switch", "-q", &lane.branch]);
+    git_in(&at, &["update-ref", "refs/worktree/known", "HEAD"]);
+
+    let outcome = cancel(&coordinator, &race, lane);
+
+    assert_gone(&root, lane, &outcome);
+    assert_eq!(outcome.saved_refs.len(), 1, "{outcome:?}");
+    assert_eq!(out(&root, &["rev-parse", &outcome.saved_refs[0]]), own);
+}
+
+#[test]
+fn refs_of_a_worktree_whose_folder_is_gone_keep_its_record() {
+    let (_dir, root) = repository();
+    let coordinator = BestOfNCoordinator::new();
+    let race = race(&coordinator, &root);
+    let lane = &race.candidates[1];
+    let at = PathBuf::from(&lane.worktree_path);
+    git_in(&at, &["update-ref", "refs/worktree/kept", "HEAD"]);
+    std::fs::remove_dir_all(&at).unwrap();
+
+    let outcome = cancel(&coordinator, &race, lane);
+
+    assert!(!outcome.worktree_removed, "{outcome:?}");
+    assert!(outcome.error.unwrap().contains("refs of its own: kept"));
+    assert!(still_listed(&root, &lane.worktree_path).unwrap());
 }
