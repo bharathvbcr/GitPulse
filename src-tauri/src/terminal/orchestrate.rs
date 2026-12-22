@@ -4191,6 +4191,12 @@ fn spawn_child_internal(
         } else {
             None
         };
+        if let Some(reason) = resolved_resume_id
+            .as_deref()
+            .and_then(|id| state.session_ledger.conversation_elsewhere(id))
+        {
+            return Err(reason.to_owned());
+        }
         let agent_args = build_agent_child_args(
             &launcher,
             params.prompt.as_deref(),
@@ -8298,6 +8304,80 @@ pub(crate) mod tests {
         assert_eq!(offer.launcher, "claude");
         assert_eq!(offer.parent_row_id.as_deref(), Some(parent_row.as_str()));
         let _ = crate::terminal::kill_session(&state, &child.id, KillOrigin::Unspecified);
+    }
+
+    /// A conversation an older terminal host runs, or may: a person can decide to
+    /// reopen it when that host cannot be asked, an agent cannot.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_cannot_resume_a_conversation_left_to_an_older_host() {
+        use crate::terminal::session_ledger::{ForeignHolds, NewSessionRow};
+        const CONVERSATION: &str = "0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b";
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let parent = "term-90014-1";
+        let token = state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+        let ledger = state.session_ledger();
+        let row_id = ledger.record_spawn(NewSessionRow {
+            terminal_id: "term-older".into(),
+            launcher: "claude".into(),
+            native_id: Some(CONVERSATION.into()),
+            repo_path: repo.clone(),
+            start_dir: None,
+            cwd: repo.clone(),
+            mode: None,
+            reopen_row_id: None,
+            parent_row_id: None,
+        });
+        for foreign in [
+            ForeignHolds {
+                unverified: true,
+                ..ForeignHolds::default()
+            },
+            ForeignHolds {
+                held: std::iter::once("term-older".to_owned()).collect(),
+                unverified: false,
+            },
+        ] {
+            ledger.settle(&std::collections::HashSet::new(), &foreign, None);
+            for (conversation, row) in [(Some(CONVERSATION), None), (None, Some(&row_id))] {
+                let mut agent = opts(None, None, None);
+                agent.resume_conversation_id = conversation.map(str::to_owned);
+                agent.resume_row_id = row.cloned();
+                let refused = execute(
+                    &state,
+                    &TestUiSink::default(),
+                    OrchestrateCall::Spawn {
+                        repo_path: repo.clone(),
+                        caller_session_id: Some(parent.into()),
+                        caller_token: Some(token.clone()),
+                        external_caller_id: None,
+                        launcher: Some("claude".into()),
+                        cwd: None,
+                        command: None,
+                        prompt: None,
+                        title: None,
+                        split: Some(false),
+                        rows: Some(24),
+                        cols: Some(80),
+                        agent: Some(agent),
+                        name: None,
+                        labels: None,
+                        outlive_parent: None,
+                        isolate_worktree: None,
+                        worktree_branch: None,
+                        pool_id: None,
+                        claimed_files: None,
+                        claimed_symbols: None,
+                        force: None,
+                    },
+                )
+                .unwrap_err();
+                assert!(refused.contains("older terminal host"), "{refused}");
+            }
+        }
     }
 
     /// An MCP/CLI `Spawn` goes through `execute`; its shell child is recorded

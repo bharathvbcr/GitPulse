@@ -1479,3 +1479,41 @@ fn a_hundred_threads_ask_through_failing_listings_and_their_retries() {
 
 #[path = "adv_w3a_tests.rs"]
 mod adv_w3a;
+
+/// A quit before the ledger was reconciled: the sessions this app's own host lists
+/// end with it, also one carried over from the last launch. One it does not list
+/// may run in the host of an earlier version, and stays.
+#[test]
+fn a_quit_before_the_ledger_settled_marks_what_the_own_host_lists() {
+    use crate::terminal::session_ledger::{NewSessionRow, SessionLedger, SESSION_LEDGER_FILE};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SESSION_LEDGER_FILE);
+    let before = SessionLedger::open(&path);
+    for id in ["term-own", "term-other"] {
+        before.record_spawn(NewSessionRow {
+            terminal_id: id.to_owned(),
+            launcher: "shell".to_owned(),
+            native_id: None,
+            repo_path: "/".to_owned(),
+            start_dir: None,
+            cwd: "/".to_owned(),
+            mode: None,
+            reopen_row_id: None,
+            parent_row_id: None,
+        });
+    }
+    drop(before);
+    let fake = FakeHost::start(&[("term-own", None)]);
+    let app = fixture(fake.config());
+    app.sessions.connect_host().unwrap();
+    let sessions = TerminalSessions {
+        session_ledger: Arc::new(SessionLedger::open(&path)),
+        ..app.sessions.clone()
+    };
+    assert!(sessions.session_ledger().reconcile_pending());
+    assert_eq!(sessions.mark_app_quit_sessions(), 1);
+    assert_eq!(
+        sessions.session_ledger().running_terminal_ids(),
+        HashSet::from(["term-other".to_owned()])
+    );
+}

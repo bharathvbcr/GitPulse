@@ -20,46 +20,56 @@ use std::path::Path;
 
 const EARLIER: u32 = 5;
 const SESSION: &str = "term-earlier";
-/// Longer than a first look waits.
-const SLOW: Duration = Duration::from_secs(3);
+const CONVERSATION: &str = "11111111-2222-4333-8444-555555555555";
+/// The task run of [`SESSION`].
+pub(crate) const RUN: &str = "run-earlier";
 
-#[derive(Clone, Copy)]
-enum Manner {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Manner {
     Answers,
-    /// Answers, the introduction only after [`SLOW`].
-    AnswersLate,
+    /// As [`Manner::Answers`], but its agent has exited.
+    AnswersEnded,
     Refuses,
     SaysNothing,
 }
 
 /// A host of [`EARLIER`] that runs [`SESSION`], until it is dropped. Its socket
 /// file stays, as a host that dies leaves it.
-struct EarlierHost {
+pub(crate) struct EarlierHost {
     socket: PathBuf,
+    manner: Arc<Mutex<Manner>>,
     gone: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl EarlierHost {
-    fn start(dir: &Path, manner: Manner) -> Self {
+    pub(crate) fn start(dir: &Path, manner: Manner) -> Self {
         let socket = dir.join(crate::terminal::host::socket_name(EARLIER));
         let listener = UnixListener::bind(&socket).unwrap();
         let gone = Arc::new(AtomicBool::new(false));
-        let leaving = gone.clone();
+        let manner = Arc::new(Mutex::new(manner));
+        let (leaving, behaves) = (gone.clone(), manner.clone());
         let thread = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if leaving.load(Ordering::Acquire) {
                     return;
                 }
                 let stream = stream.unwrap();
-                std::thread::spawn(move || serve(stream, manner));
+                let behaves = behaves.clone();
+                std::thread::spawn(move || serve(stream, &behaves));
             }
         });
         Self {
             socket,
+            manner,
             gone,
             thread: Some(thread),
         }
+    }
+
+    /// How it treats every request from now on.
+    pub(crate) fn now(&self, manner: Manner) {
+        *lock(&self.manner) = manner;
     }
 }
 
@@ -72,26 +82,24 @@ impl Drop for EarlierHost {
 }
 
 /// Answers one connection until the app closes it.
-fn serve(mut stream: UnixStream, manner: Manner) {
+fn serve(mut stream: UnixStream, manner: &Mutex<Manner>) {
     while let Ok(Some((header, _))) = read_frame(&mut stream) {
         let Envelope { id, request } = decode(&header).unwrap();
-        let greeting = matches!(request, Request::Hello { .. });
+        let manner = *lock(manner);
         let answer = match (manner, request) {
             (Manner::SaysNothing, _) => continue,
             (Manner::Refuses, _) => Err("Another Waylode window is connected.".to_owned()),
             (_, Request::Hello { .. }) => Ok(serde_json::json!({
                 "protocol": EARLIER, "build": "0.1.0", "pid": 1, "sessions": 1
             })),
+            (Manner::AnswersEnded, Request::List) => Ok(serde_json::json!([])),
             (_, Request::List) => Ok(serde_json::json!([{
                 "id": SESSION, "shell": "sh", "cwd": "/", "repo": "/",
-                "launcher": "claude", "run_id": "run-earlier",
+                "launcher": "claude", "run_id": RUN,
                 "detached": true, "ending": false
             }])),
             _ => Ok(serde_json::Value::Null),
         };
-        if greeting && matches!(manner, Manner::AnswersLate) {
-            std::thread::sleep(SLOW);
-        }
         let (ok, error) = match answer {
             Ok(ok) => (Some(ok), None),
             Err(error) => (None, Some(error)),
@@ -103,20 +111,20 @@ fn serve(mut stream: UnixStream, manner: Manner) {
 }
 
 /// An app after an update: its ledger has [`SESSION`] as still running.
-struct Updated {
-    sessions: TerminalSessions,
+pub(crate) struct Updated {
+    pub(crate) sessions: TerminalSessions,
     ledger: tempfile::TempDir,
 }
 
 impl Updated {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let ledger = tempfile::tempdir().unwrap();
         let before = SessionLedger::open(ledger.path().join(SESSION_LEDGER_FILE));
         let repo = ledger.path().to_string_lossy().into_owned();
         before.record_spawn(NewSessionRow {
             terminal_id: SESSION.to_owned(),
             launcher: "claude".to_owned(),
-            native_id: Some("11111111-2222-4333-8444-555555555555".to_owned()),
+            native_id: Some(CONVERSATION.to_owned()),
             repo_path: repo.clone(),
             start_dir: None,
             cwd: repo,
@@ -134,8 +142,13 @@ impl Updated {
         Self { sessions, ledger }
     }
 
-    fn dir(&self) -> &Path {
+    pub(crate) fn dir(&self) -> &Path {
         &self.sessions.host.config().dir
+    }
+
+    /// Has the app look for earlier hosts in `dir` too.
+    pub(crate) fn look_also_in(&self, dir: PathBuf) {
+        self.sessions.host.inner.earlier.look_also_in(dir);
     }
 
     fn view(&self) -> SessionLedgerView {
@@ -144,12 +157,30 @@ impl Updated {
             .view_with(|_, _| conversation::Transcript::Found)
     }
 
-    /// The session is shown with `reason` and is not offered for reopening.
+    /// The session is shown with `reason` and is not offered for reopening. Only
+    /// where nobody could tell may a person reopen it; an agent never.
     fn assert_kept(&self, reason: &str) {
         let view = self.view();
         assert_eq!(view.reopenable_count, 0, "{:?}", view.offers);
         assert_eq!(view.offers.len(), 1);
-        assert_eq!(view.offers[0].reason.as_deref(), Some(reason));
+        let ledger = self.sessions.session_ledger();
+        let checked = ledger
+            .check_reopen_with(&view.offers[0].row_id, |_, _| {
+                conversation::Transcript::Found
+            })
+            .unwrap();
+        for offer in [&view.offers[0], &checked.offer] {
+            assert!(!offer.resumable);
+            assert_eq!(offer.reason.as_deref(), Some(reason));
+            assert_eq!(offer.unverified, reason == UNVERIFIED_HOST_REASON);
+        }
+        assert_eq!(ledger.conversation_elsewhere(CONVERSATION), Some(reason));
+    }
+
+    /// The runs earlier hosts list, and whether there may be others.
+    fn runs(&self) -> (Vec<String>, bool) {
+        let runs = crate::terminal::earlier_runs(&self.sessions);
+        (runs.listed.into_iter().collect(), runs.unknown)
     }
 
     fn statuses(&self) -> Vec<LegacyStatus> {
@@ -158,13 +189,20 @@ impl Updated {
     }
 }
 
-/// It answers after the first wait is over: unknown until then, and then listed
+/// It answers only after the first look: unknown until then, and then listed
 /// without anyone asking for it.
 #[test]
 fn a_host_that_answers_late_is_unknown_first_and_listed_by_the_next_look() {
     let app = Updated::new();
-    const { assert!(SLOW.as_secs() > PROBE_DEADLINE.as_secs()) };
-    let _host = EarlierHost::start(app.dir(), Manner::AnswersLate);
+    let host = EarlierHost::start(app.dir(), Manner::SaysNothing);
+    let earlier = &app.sessions.host.inner.earlier;
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    earlier.before_each_look(move |_, first| {
+        if !first {
+            let _ = lock(&gate).recv();
+        }
+    });
     app.sessions.connect_host().unwrap();
     assert!(
         matches!(app.statuses()[..], [LegacyStatus::Failed { .. }]),
@@ -180,7 +218,8 @@ fn a_host_that_answers_late_is_unknown_first_and_listed_by_the_next_look() {
     app.sessions.reconcile_session_ledger();
     app.assert_kept(UNVERIFIED_HOST_REASON);
 
-    let earlier = &app.sessions.host.inner.earlier;
+    host.now(Manner::Answers);
+    release.send(()).unwrap();
     assert!(earlier.wait_until_settled(Duration::from_secs(60)));
     assert!(matches!(app.statuses()[..], [LegacyStatus::Listed { .. }]));
     let told = app.sessions.host_trouble();
@@ -190,8 +229,10 @@ fn a_host_that_answers_late_is_unknown_first_and_listed_by_the_next_look() {
     );
     assert!(app.sessions.resettle_session_ledger());
     app.assert_kept(OLDER_HOST_REASON);
-    assert!(app.sessions.host.tracks_run("run-earlier"));
-    assert!(!app.sessions.host.tracks_run("run-other"));
+    assert_eq!(app.runs(), (vec![RUN.to_owned()], false));
+    // It is asked again each time, so an agent that has exited is not kept.
+    host.now(Manner::AnswersEnded);
+    assert_eq!(app.runs(), (Vec::new(), false));
 }
 
 /// A refusal is an answer from a host that is there. Once it is gone, so is the
@@ -208,14 +249,20 @@ fn a_host_that_refuses_is_recorded_until_it_is_gone() {
     );
     app.sessions.reconcile_session_ledger();
     app.assert_kept(UNVERIFIED_HOST_REASON);
-    assert!(app.sessions.host.tracks_run("run-other"), "it may hold any");
+    assert_eq!(app.runs(), (Vec::new(), true), "it may hold any");
+    assert!(
+        !app.sessions.host.tracks_run(RUN),
+        "this app's own host does not"
+    );
 
     drop(host);
     assert!(app.sessions.legacy_hosts().is_empty());
     assert!(app.sessions.host_trouble().is_empty());
     app.sessions.resettle_session_ledger();
     assert_eq!(app.view().reopenable_count, 1);
-    assert!(!app.sessions.host.tracks_run("run-other"));
+    let ledger = app.sessions.session_ledger();
+    assert_eq!(ledger.conversation_elsewhere(CONVERSATION), None);
+    assert_eq!(app.runs(), (Vec::new(), false));
 }
 
 /// It takes the connection and never answers. The app's own terminals work, and
@@ -265,10 +312,11 @@ fn the_ledger_waits_for_the_first_look_and_terminals_do_not() {
     let _host = EarlierHost::start(app.dir(), Manner::Answers);
     let (looking, began) = mpsc::channel();
     let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
     let earlier = &app.sessions.host.inner.earlier;
-    earlier.hold_first_look(move || {
-        looking.send(()).unwrap();
-        let _ = gate.recv();
+    earlier.before_each_look(move |_, _| {
+        let _ = looking.send(());
+        let _ = lock(&gate).recv();
     });
 
     assert!(crate::terminal::list_sessions(&app.sessions)
@@ -279,12 +327,70 @@ fn the_ledger_waits_for_the_first_look_and_terminals_do_not() {
     let view = app.view();
     assert!(view.reconcile_pending, "nothing is known yet");
     assert!(view.offers.is_empty(), "{:?}", view.offers);
-    assert!(app.sessions.host.tracks_run("run-other"), "nor of any run");
 
     release.send(()).unwrap();
     app.sessions.reconcile_session_ledger();
     assert!(!app.view().reconcile_pending);
     app.assert_kept(OLDER_HOST_REASON);
+}
+
+/// The connection is lost and opened again while the first look is under way.
+/// What that look finds is not the answer for the new connection.
+#[test]
+fn a_reconnect_during_a_look_is_settled_by_the_look_of_the_new_connection() {
+    let app = Updated::new();
+    let _host = EarlierHost::start(app.dir(), Manner::Answers);
+    let earlier = &app.sessions.host.inner.earlier;
+    let (looking, began) = mpsc::channel();
+    let (releases, gates): (Vec<_>, Vec<_>) = (0..2)
+        .map(|_| {
+            let (release, gate) = mpsc::channel::<()>();
+            (release, Mutex::new(gate))
+        })
+        .unzip();
+    earlier.before_each_look(move |opened, _| {
+        let _ = looking.send(opened);
+        if let Some(gate) = usize::try_from(opened - 1).ok().and_then(|n| gates.get(n)) {
+            let _ = lock(gate).recv();
+        }
+    });
+    let began = || began.recv_timeout(Duration::from_secs(20)).unwrap();
+
+    crate::terminal::list_sessions(&app.sessions).unwrap();
+    assert_eq!(began(), 1);
+    let conn = app.sessions.host.inner.current().unwrap();
+    app.sessions.host.inner.drop_connection(&conn);
+    // The host may still count the lost connection for a moment.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while let Err(error) = crate::terminal::list_sessions(&app.sessions) {
+        assert!(Instant::now() < deadline, "{error}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(began(), 2);
+
+    releases[0].send(()).unwrap();
+    assert!(earlier.wait_for_looks(1, Duration::from_secs(20)));
+    app.sessions.reconcile_session_ledger_within(Duration::ZERO);
+    assert!(app.view().reconcile_pending, "the second is not done");
+
+    releases[1].send(()).unwrap();
+    app.sessions.reconcile_session_ledger();
+    assert!(!app.view().reconcile_pending);
+    app.assert_kept(OLDER_HOST_REASON);
+}
+
+/// A quit ends the sessions of this app's own host, also one carried over from
+/// the last launch that the ledger never got to settle; it does not end one that
+/// host does not list.
+#[test]
+fn a_quit_marks_the_sessions_the_own_host_lists() {
+    let app = Updated::new();
+    let ledger = app.sessions.session_ledger();
+    assert!(ledger.reconcile_pending());
+    assert_eq!(ledger.mark_app_quit_with(&HashSet::new()), 0);
+    let own = HashSet::from([SESSION.to_owned()]);
+    assert_eq!(ledger.mark_app_quit_with(&own), 1);
+    assert_eq!(app.view().reopenable_count, 1);
 }
 
 /// The folder of an earlier version goes the same way, and one that cannot be

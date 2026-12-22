@@ -19,6 +19,7 @@ import { isTauri } from "../platform";
 import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import { formatError } from "../ui/formatError";
 import { isPermissionMode, type PermissionMode } from "./agentDefaults";
+import { askConfirm } from "../stores/modalStore";
 import { repoStoreFocus, type RepoFocusActions } from "./sessionFocus";
 import { launcherLabel } from "./tabs";
 import { enqueueTaskTerminal, type TaskTerminalRequest } from "./taskLaunches";
@@ -53,6 +54,11 @@ export interface SessionLedgerOffer {
   end_state: SessionEndState;
   signal: string | null;
   resumable: boolean;
+  /**
+   * Not `resumable` only because an older terminal host could not be asked
+   * whether it still runs this: a person may reopen it once told so.
+   */
+  unverified?: boolean;
   reason: string | null;
   last_error: string | null;
   title?: string;
@@ -328,6 +334,7 @@ export function describeEndState(state: SessionEndState, signal?: string | null)
 
 export interface ReopenOfferDeps {
   check?: (rowId: string) => Promise<SessionReopenCheck>;
+  confirm?: typeof askConfirm;
   repo?: Pick<
     RepoFocusActions,
     "showRepositorySurface" | "snapshot" | "activateTab" | "openRepo" | "setTerminalOpen" | "identity"
@@ -359,7 +366,14 @@ export async function reopenSessionLedgerOffer(
   }
 
   const latest = checked.offer;
-  if (!latest.resumable || !latest.native_id) {
+  const mayReopen = latest.resumable || (latest.unverified === true && await (deps.confirm ?? askConfirm)({
+    title: "Reopen this session anyway?",
+    message: `${latest.reason ?? ""} If it is, two agents would continue the same conversation.`,
+    confirmLabel: "Reopen",
+    cancelLabel: "Keep waiting",
+    destructive: true,
+  }));
+  if (!mayReopen || !latest.native_id) {
     const error = latest.last_error ?? latest.reason ?? "Session cannot be reopened.";
     return { reopened: false, offer: latest, error };
   }

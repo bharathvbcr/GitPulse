@@ -98,6 +98,10 @@ pub struct SessionLedgerOffer {
     pub end_state: SessionEndState,
     pub signal: Option<String>,
     pub resumable: bool,
+    /// Not `resumable` only because an older terminal host could not be asked
+    /// whether it still runs this: a person may reopen it once told so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
     pub reason: Option<String>,
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -933,6 +937,12 @@ impl SessionLedger {
     /// session that runs on another host, or may, does not end with this app: its
     /// row stays `running`, and the next launch asks that host again.
     pub fn mark_app_quit(&self) -> usize {
+        self.mark_app_quit_with(&HashSet::new())
+    }
+
+    /// [`Self::mark_app_quit`], given the sessions this app's own host lists:
+    /// they end with it, also when the ledger was never reconciled.
+    pub fn mark_app_quit_with(&self, own: &HashSet<String>) -> usize {
         let mut guard = self
             .state
             .lock()
@@ -968,7 +978,8 @@ impl SessionLedger {
                 continue;
             }
             if row.terminal_id.as_deref().is_some_and(|id| {
-                elsewhere.contains(id) || (unsettled && self.carried.contains(id))
+                elsewhere.contains(id)
+                    || (unsettled && self.carried.contains(id) && !own.contains(id))
             }) {
                 continue;
             }
@@ -1210,6 +1221,34 @@ impl SessionLedger {
             .collect()
     }
 
+    /// Why the row is not this app's to reopen, when the last reconcile left its
+    /// session to another host.
+    fn elsewhere_reason(&self, row: &StoredRow) -> Option<&'static str> {
+        if row.withdrawn || row.end_state != SessionEndState::Running {
+            return None;
+        }
+        self.elsewhere
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(row.terminal_id.as_deref()?)
+            .copied()
+    }
+
+    /// Why no agent may resume the conversation `native_id`: another host runs
+    /// it, or may. Only a person can decide to reopen it regardless.
+    pub fn conversation_elsewhere(&self, native_id: &str) -> Option<&'static str> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.iter().find_map(|entry| match entry {
+            Entry::Valid(row) if row.native_id.as_deref() == Some(native_id) => {
+                self.elsewhere_reason(row)
+            }
+            _ => None,
+        })
+    }
+
     /// [`Self::reconcile_startup_with`] for the sessions in `only`, when given:
     /// a caller names those it knew before it asked for `live_terminal_ids`, so
     /// one started since is not taken for lost.
@@ -1386,7 +1425,11 @@ impl SessionLedger {
                     } else if row.last_error.take().is_some() {
                         dirty = true;
                     }
-                    found = Some(project_valid_row_with_status(row, check));
+                    let offer = project_valid_row_with_status(row, check);
+                    found = Some(match self.elsewhere_reason(row) {
+                        Some(reason) => left_elsewhere(offer, reason),
+                        None => offer,
+                    });
                     break;
                 }
                 _ => {}
@@ -1434,17 +1477,30 @@ impl SessionLedger {
                 _ => None,
             })
             .collect();
-        let elsewhere = self
-            .elsewhere
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         let mut offers = Vec::new();
         if let Some(err) = &guard.load_error {
             offers.push(project_corrupt_row("corrupt-ledger-file", err));
         }
         // Cache repeated (provider, session_id) transcript filesystem probes within one view build.
         let mut cache: HashMap<(String, String), conversation::Transcript> = HashMap::new();
+        let mut offer_of = |row: &StoredRow| {
+            project_valid_row(row, |prov, sid| {
+                conversation::check_session_resumability_with(
+                    prov,
+                    Some(sid),
+                    Path::new(&row.cwd),
+                    |p, s| {
+                        let key = (p.to_owned(), s.to_owned());
+                        if let Some(hit) = cache.get(&key) {
+                            return clone_transcript(hit);
+                        }
+                        let fresh = probe(p, s);
+                        cache.insert(key, clone_transcript(&fresh));
+                        fresh
+                    },
+                )
+            })
+        };
         // One offer per conversation: the newest row of any state wins, and a
         // conversation that is running again offers nothing. A conversation
         // continued in a later tab that then ended cleanly, or was closed,
@@ -1473,21 +1529,12 @@ impl SessionLedger {
                     if is_failed_reopen(row) {
                         continue;
                     }
-                    // Alive on a host this one is not: shown, never reopenable
-                    // (a second copy would resume the same conversation twice).
-                    if !row.withdrawn && row.end_state == SessionEndState::Running {
-                        if let Some(reason) =
-                            row.terminal_id.as_deref().and_then(|id| elsewhere.get(id))
-                        {
-                            offers.push(project_valid_row_with_status(
-                                row,
-                                conversation::ProviderResumability {
-                                    resumable: false,
-                                    reason: Some((*reason).to_owned()),
-                                },
-                            ));
-                            continue;
+                    // Alive on a host this one is not, or perhaps: shown.
+                    if let Some(reason) = self.elsewhere_reason(row) {
+                        if !reopening.contains(row.row_id.as_str()) {
+                            offers.push(left_elsewhere(offer_of(row), reason));
                         }
+                        continue;
                     }
                     let newest = conversation_key(row).is_none_or(|key| taken.insert(key));
                     if !newest
@@ -1497,23 +1544,7 @@ impl SessionLedger {
                     {
                         continue;
                     }
-                    let offer = project_valid_row(row, |prov, sid| {
-                        conversation::check_session_resumability_with(
-                            prov,
-                            Some(sid),
-                            Path::new(&row.cwd),
-                            |p, s| {
-                                let key = (p.to_owned(), s.to_owned());
-                                if let Some(hit) = cache.get(&key) {
-                                    return clone_transcript(hit);
-                                }
-                                let fresh = probe(p, s);
-                                cache.insert(key, clone_transcript(&fresh));
-                                fresh
-                            },
-                        )
-                    });
-                    offers.push(offer);
+                    offers.push(offer_of(row));
                 }
             }
         }
@@ -1771,6 +1802,7 @@ fn project_corrupt_row(row_id: &str, detail: &str) -> SessionLedgerOffer {
         end_state: SessionEndState::Unreadable,
         signal: None,
         resumable: false,
+        unverified: false,
         reason: Some("unreadable".to_owned()),
         last_error: Some(detail.to_owned()),
         title: None,
@@ -1936,10 +1968,22 @@ fn project_valid_row_with_status(
         end_state: row.end_state,
         signal: row.signal.clone(),
         resumable: status.resumable,
+        unverified: false,
         reason,
         last_error: row.last_error.clone(),
         title: row.title.clone(),
         parent_row_id: row.parent_row_id.clone(),
+    }
+}
+
+/// The offer of a session left to another host for `reason`: a second copy would
+/// resume the same conversation twice.
+fn left_elsewhere(offer: SessionLedgerOffer, reason: &str) -> SessionLedgerOffer {
+    SessionLedgerOffer {
+        unverified: offer.resumable && reason == UNVERIFIED_HOST_REASON,
+        resumable: false,
+        reason: Some(reason.to_owned()),
+        ..offer
     }
 }
 
