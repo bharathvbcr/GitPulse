@@ -586,7 +586,7 @@ fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_re
         .find(|r| r.get("id") == Some(&json!(2)))
         .expect("kickoff inferred response");
     let text2 = r2["result"]["content"][0]["text"].as_str().unwrap();
-    let payload2: Value = serde_json::from_str(text2).unwrap();
+    let payload2: Value = serde_json::from_str(text2).unwrap_or_else(|_| panic!("{text2}"));
     assert_eq!(payload2["refused"], json!(true), "{payload2}");
     assert_eq!(payload2["code"], json!("preflight_conflict"), "{payload2}");
     assert_eq!(
@@ -605,7 +605,7 @@ fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_re
         .find(|r| r.get("id") == Some(&json!(3)))
         .expect("kickoff unscoped response");
     let text3 = r3["result"]["content"][0]["text"].as_str().unwrap();
-    let payload3: Value = serde_json::from_str(text3).unwrap();
+    let payload3: Value = serde_json::from_str(text3).unwrap_or_else(|_| panic!("{text3}"));
     assert_eq!(payload3["refused"], json!(true), "{payload3}");
     assert_eq!(payload3["code"], json!("preflight_conflict"), "{payload3}");
     assert_eq!(
@@ -624,7 +624,7 @@ fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_re
         .find(|r| r.get("id") == Some(&json!(4)))
         .expect("terminal_spawn inferred response");
     let text4 = r4["result"]["content"][0]["text"].as_str().unwrap();
-    let payload4: Value = serde_json::from_str(text4).unwrap();
+    let payload4: Value = serde_json::from_str(text4).unwrap_or_else(|_| panic!("{text4}"));
     assert_eq!(payload4["refused"], json!(true), "{payload4}");
     assert_eq!(payload4["code"], json!("preflight_conflict"), "{payload4}");
     assert_eq!(
@@ -643,7 +643,7 @@ fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_re
         .find(|r| r.get("id") == Some(&json!(5)))
         .expect("terminal_spawn unscoped response");
     let text5 = r5["result"]["content"][0]["text"].as_str().unwrap();
-    let payload5: Value = serde_json::from_str(text5).unwrap();
+    let payload5: Value = serde_json::from_str(text5).unwrap_or_else(|_| panic!("{text5}"));
     assert_eq!(payload5["refused"], json!(true), "{payload5}");
     assert_eq!(payload5["code"], json!("preflight_conflict"), "{payload5}");
     assert_eq!(
