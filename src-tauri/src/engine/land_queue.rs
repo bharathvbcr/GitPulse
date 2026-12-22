@@ -59,6 +59,7 @@ use crate::engine::provenance::{
     read_commit_trailer_session, read_session_note, write_session_note,
 };
 use crate::engine::sqlite_wal::{enter_wal, LEDGER_WAL_PATIENCE};
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use crate::ledger::land_identity::{
     abort_land_intent, check_already_landed, confirm_land_intent, record_land_intent,
@@ -1656,7 +1657,7 @@ impl LandQueueRegistry {
             }
         };
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
-        let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(&req.repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
             let outcome = self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
             verify_outcome = Some(outcome);
@@ -1991,7 +1992,7 @@ impl LandQueueRegistry {
         }
 
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
-        let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
             let outcome = self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
             verify_outcome = Some(outcome);
@@ -2260,7 +2261,7 @@ impl LandQueueRegistry {
             .fetch_add(1, Ordering::AcqRel);
 
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
-        let mut gate = |args: &[&str]| harness_policy_gate(&job.repo, args);
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(&job.repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
             let outcome = self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
             verify_outcome = Some(outcome);
@@ -4018,7 +4019,7 @@ impl LandQueueRegistry {
                     ));
                 }
             } else {
-                let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
+                let mut gate = |args: &GateArgv<'_>| harness_policy_gate(&repo, args);
                 let mut verifier = |scratch: &Path, candidate: &str| {
                     let outcome =
                         self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
@@ -5170,7 +5171,7 @@ impl LandQueueRegistry {
                 ));
                 continue;
             } else {
-                let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
+                let mut gate = |args: &GateArgv<'_>| harness_policy_gate(repo, args);
                 let hooks =
                     active_commit_hooks(repo, &mut gate).map_err(|e| LandError::Failed {
                         message: e.into_message(),
@@ -5314,7 +5315,7 @@ impl LandQueueRegistry {
             }
         };
 
-        let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(repo, args);
         let is_verified = match verified_tip {
             Some(vt) => {
                 already_covered(repo, candidate_tip, expected_tip, Some(vt)).unwrap_or(false)
@@ -6174,7 +6175,7 @@ fn verify_candidate_in_scratch_pooled(
     repo: &Path,
     candidate: &str,
     verifier: &mut CandidateVerifier<'_>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     free_space: FreeSpace,
     pool_capacity: usize,
 ) -> Result<ScratchReport, IntegrateFailure> {
@@ -6194,7 +6195,7 @@ fn verify_candidate_in_scratch_pooled_with_alternates(
     candidate: &str,
     alternate_objects: Option<&Path>,
     verifier: &mut CandidateVerifier<'_>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     free_space: FreeSpace,
     pool_capacity: usize,
 ) -> Result<ScratchReport, IntegrateFailure> {
@@ -6216,7 +6217,7 @@ fn verify_candidate_in_scratch_in_slot(
     candidate: &str,
     slot_index: usize,
     verifier: &mut CandidateVerifier<'_>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<ScratchReport, IntegrateFailure> {
     verify_candidate_in_scratch_in_slot_with_alternates(
         repo, candidate, slot_index, None, verifier, gate,
@@ -6232,7 +6233,7 @@ fn verify_candidate_in_scratch_in_slot_with_alternates(
     slot_index: usize,
     alternate_objects: Option<&Path>,
     verifier: &mut CandidateVerifier<'_>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<ScratchReport, IntegrateFailure> {
     verify_in_scratch_with_free_space_in_slot_and_alternates(
         repo,
@@ -6417,12 +6418,11 @@ fn read_target_tip(repo: &Path, target_branch: &str) -> Result<String, LandError
     })
 }
 
-pub(crate) fn harness_policy_gate(repo: &Path, args: &[&str]) -> Result<(), CommandError> {
+pub(crate) fn harness_policy_gate(repo: &Path, args: &GateArgv<'_>) -> Result<(), CommandError> {
     let repo_str = repo
         .to_str()
         .ok_or_else(|| CommandError::plain("repository path is not valid UTF-8"))?;
-    let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
-    crate::harness::guard_command(repo_str, &argv)
+    crate::harness::guard_argv(repo_str, args)
         .map(|_| ())
         .map_err(CommandError::plain)
 }

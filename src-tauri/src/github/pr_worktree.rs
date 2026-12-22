@@ -29,6 +29,7 @@ use crate::engine::worktree::{
     read_worktree_entries, remove_worktree_argv, resolve_worktree_path_for_branch,
     worktree_list_porcelain_argv, DevmapMode, ParsedWorktree, WorktreeCreated,
 };
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -126,7 +127,7 @@ pub fn pr_worktree_view_argv(remote: &GitHubRepoRef, number: u64) -> Vec<String>
 
 /// Judges one command line. A refusal is a [`String`] so the command gate's
 /// error passes through unchanged; the caller records the verdict.
-type Gate<'a> = &'a dyn Fn(&str, &[&str]) -> Result<(), String>;
+type Gate<'a> = &'a dyn Fn(&str, &GateArgv<'_>) -> Result<(), String>;
 
 enum StepError {
     Gate(String),
@@ -207,7 +208,13 @@ pub fn open_pull_request_worktree(
 
     let repo = validate_repo(repo_path).map_err(PrWorktreeError::Command)?;
     let repo_key = utf8_path(&repo, "repository path")?;
-    let remote_text = judged_git(&repo, &repo_key, &["remote", "-v"], gate).map_err(step_error)?;
+    let remote_text = judged_git(
+        &repo,
+        &repo_key,
+        &GateArgv::plain_args(&["remote", "-v"]),
+        gate,
+    )
+    .map_err(step_error)?;
     let named = pick_named_github_remote(&remote_text).ok_or_else(|| {
         refused(
             PrWorktreeRefusalCode::FetchFailed,
@@ -343,7 +350,7 @@ fn create_worktree(
     if let Err(error) = judge(&repo_key, &argv, gate) {
         return Err(rollback(attempt, error, gate));
     }
-    let mut refuse_sparse = |args: &[&str]| -> Result<(), CommandError> {
+    let mut refuse_sparse = |args: &GateArgv<'_>| -> Result<(), CommandError> {
         Err(CommandError::plain(format!(
             "pull-request worktrees are full checkouts; refused git {}",
             args.join(" ")
@@ -405,7 +412,11 @@ fn claim_branch(attempt: &Attempt, gate: Gate<'_>) -> Result<bool, PrWorktreeErr
     match judged_git(
         &attempt.repo,
         &attempt.repo_key,
-        &["update-ref", &branch_ref, &oid, ABSENT_OID],
+        &HostCommand::git(["update-ref"])
+            .reference(&branch_ref)
+            .oid(&oid)
+            .oid(ABSENT_OID)
+            .args(),
         gate,
     ) {
         Ok(_) => Ok(true),
@@ -524,7 +535,7 @@ fn update_in_worktree(
     match judged_git_network(
         cwd,
         repo_key,
-        &["fetch", "--no-tags", "--", remote_name, &pull],
+        &GateArgv::plain_args(&["fetch", "--no-tags", "--", remote_name, &pull]),
         gate,
     ) {
         Err(StepError::Gate(message)) => Err(PrWorktreeError::Command(CommandError::plain(message))),
@@ -532,7 +543,7 @@ fn update_in_worktree(
             "Could not fetch the pull request head, so the branch was not updated: {}",
             bounded_error(error.message().to_string())
         ))),
-        Ok(_) => match judged_git(cwd, repo_key, &["merge", "--ff-only", "FETCH_HEAD"], gate) {
+        Ok(_) => match judged_git(cwd, repo_key, &GateArgv::plain_args(&["merge", "--ff-only", "FETCH_HEAD"]), gate) {
             Err(StepError::Gate(message)) => {
                 Err(PrWorktreeError::Command(CommandError::plain(message)))
             }
@@ -562,14 +573,14 @@ fn fetch_staging(
     match judged_git_network(
         &attempt.repo,
         &attempt.repo_key,
-        &[
+        &GateArgv::plain_args(&[
             "fetch",
             "--no-tags",
             "--no-write-fetch-head",
             "--",
             remote_name,
             &spec,
-        ],
+        ]),
         gate,
     ) {
         Ok(_) => Ok(()),
@@ -598,7 +609,7 @@ fn view_pull_request(
 ) -> Result<GhPrWorktreeView, PrWorktreeError> {
     let argv = pr_worktree_view_argv(github, number);
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    gate(repo_key, &refs)
+    gate(repo_key, &GateArgv::plain_line(&refs))
         .map_err(|message| PrWorktreeError::Command(CommandError::plain(message)))?;
     let args: Vec<&str> = refs.iter().skip(1).copied().collect();
     let stdout =
@@ -660,7 +671,13 @@ fn head_oid(
     branch_ref: &str,
     gate: Gate<'_>,
 ) -> Result<String, PrWorktreeError> {
-    let text = judged_git(repo, repo_key, &["rev-parse", branch_ref], gate).map_err(step_error)?;
+    let text = judged_git(
+        repo,
+        repo_key,
+        &GateArgv::plain_args(&["rev-parse", branch_ref]),
+        gate,
+    )
+    .map_err(step_error)?;
     let oid = text.trim();
     if oid.is_empty() {
         return Err(PrWorktreeError::Command(CommandError::plain(format!(
@@ -679,7 +696,7 @@ fn ref_exists(
     let text = judged_git(
         repo,
         repo_key,
-        &["for-each-ref", "--format=%(refname)", spec],
+        &GateArgv::plain_args(&["for-each-ref", "--format=%(refname)", spec]),
         gate,
     )
     .map_err(step_error)?;
@@ -698,7 +715,7 @@ fn ref_object(
     match judged_git(
         repo,
         repo_key,
-        &["for-each-ref", "--format=%(objectname)", spec],
+        &GateArgv::plain_args(&["for-each-ref", "--format=%(objectname)", spec]),
         gate,
     ) {
         Err(StepError::Gate(message)) => {
@@ -719,7 +736,7 @@ fn ref_object(
 fn judged_git(
     cwd: &Path,
     repo_key: &str,
-    args: &[&str],
+    args: &GateArgv<'_>,
     gate: Gate<'_>,
 ) -> Result<String, StepError> {
     judged(cwd, repo_key, args, gate, git_text)
@@ -730,7 +747,7 @@ fn judged_git(
 fn judged_git_network(
     cwd: &Path,
     repo_key: &str,
-    args: &[&str],
+    args: &GateArgv<'_>,
     gate: Gate<'_>,
 ) -> Result<String, StepError> {
     judged(cwd, repo_key, args, gate, git_text_network)
@@ -739,21 +756,17 @@ fn judged_git_network(
 fn judged(
     cwd: &Path,
     repo_key: &str,
-    args: &[&str],
+    args: &GateArgv<'_>,
     gate: Gate<'_>,
     run: fn(&Path, &[&str]) -> Result<String, CommandError>,
 ) -> Result<String, StepError> {
-    let mut owned = Vec::with_capacity(args.len() + 1);
-    owned.push("git".to_string());
-    owned.extend(args.iter().copied().map(str::to_string));
-    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-    gate(repo_key, &refs).map_err(StepError::Gate)?;
+    gate(repo_key, args).map_err(StepError::Gate)?;
     run(cwd, args).map_err(StepError::Git)
 }
 
-fn judge(repo_key: &str, argv: &[String], gate: Gate<'_>) -> Result<(), PrWorktreeError> {
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    gate(repo_key, &refs).map_err(|message| PrWorktreeError::Command(CommandError::plain(message)))
+fn judge(repo_key: &str, argv: &HostCommand, gate: Gate<'_>) -> Result<(), PrWorktreeError> {
+    gate(repo_key, &argv.line())
+        .map_err(|message| PrWorktreeError::Command(CommandError::plain(message)))
 }
 
 fn run_git(cwd: &Path, argv: &[String]) {
@@ -768,13 +781,13 @@ fn delete_ref(
     repo: &Path,
     repo_key: &str,
     spec: &str,
-    delete_args: &[&str],
+    delete_args: &GateArgv<'_>,
     gate: Gate<'_>,
 ) -> Result<(), String> {
     match judged_git(
         repo,
         repo_key,
-        &["for-each-ref", "--format=%(refname)", spec],
+        &GateArgv::plain_args(&["for-each-ref", "--format=%(refname)", spec]),
         gate,
     ) {
         Err(StepError::Gate(message)) => return Err(message),
@@ -797,7 +810,9 @@ fn rollback_staging(attempt: &Attempt, gate: Gate<'_>) -> Result<(), PrWorktreeE
         &attempt.repo,
         &attempt.repo_key,
         &attempt.staging,
-        &["update-ref", "-d", &attempt.staging],
+        &HostCommand::git(["update-ref", "-d"])
+            .reference(&attempt.staging)
+            .args(),
         gate,
     )
     .map_err(|message| PrWorktreeError::Command(CommandError::plain(message)))
@@ -845,7 +860,7 @@ fn rollback(attempt: &Attempt, origin: PrWorktreeError, gate: Gate<'_>) -> PrWor
                     &attempt.repo,
                     &attempt.repo_key,
                     &branch_ref,
-                    &["branch", "-D", &attempt.branch],
+                    &GateArgv::plain_args(&["branch", "-D", &attempt.branch]),
                     gate,
                 ) {
                     return cleanup_refused(origin, message);
@@ -950,7 +965,7 @@ mod tests {
     #[test]
     fn a_zero_pull_request_number_is_refused_before_any_command() {
         let calls = AtomicUsize::new(0);
-        let gate = |_: &str, _: &[&str]| {
+        let gate = |_: &str, _: &GateArgv<'_>| {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         };
@@ -974,7 +989,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         crate::engine::process::with_forced_spawn_failure_of("--version", || {
             super::super::GH_PROBES.clear();
-            let gate = |_: &str, _: &[&str]| {
+            let gate = |_: &str, _: &GateArgv<'_>| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             };
@@ -1000,8 +1015,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn real_gate(repo: &str, argv: &[&str]) -> Result<(), String> {
-        crate::harness::guard_command(repo, argv).map(|_| ())
+    fn real_gate(repo: &str, argv: &GateArgv<'_>) -> Result<(), String> {
+        crate::harness::guard_argv(repo, argv).map(|_| ())
     }
 
     #[cfg(unix)]
@@ -1637,7 +1652,7 @@ exec "$real" "$@"
             false,
             |case| {
                 let ahead = publish_fast_forward(case);
-                let gate = |repo: &str, argv: &[&str]| {
+                let gate = |repo: &str, argv: &GateArgv<'_>| {
                     if argv.first() == Some(&"git")
                         && argv.get(1) == Some(&"worktree")
                         && argv.contains(&"add")
@@ -1729,7 +1744,7 @@ exec "$real" "$@"
             false,
             |case| {
                 let _ahead = publish_fast_forward(case);
-                let gate = |repo: &str, argv: &[&str]| {
+                let gate = |repo: &str, argv: &GateArgv<'_>| {
                     if argv.first() == Some(&"git") && argv.get(1) == Some(&"merge") {
                         return Err("fast-forward refused".into());
                     }
@@ -1767,7 +1782,7 @@ exec "$real" "$@"
             false,
             |case| {
                 let foreign = case.oid_b.clone();
-                let gate = move |repo: &str, argv: &[&str]| {
+                let gate = move |repo: &str, argv: &GateArgv<'_>| {
                     let adding = argv.first() == Some(&"git")
                         && argv.get(1) == Some(&"worktree")
                         && argv.contains(&"add");
@@ -1869,7 +1884,7 @@ exec "$real" "$@"
             |case| {
                 let target = resolve_worktree_path_for_branch(&case.repo_s, "pr/7", None).unwrap();
                 let planted = target.clone();
-                let gate = move |repo: &str, argv: &[&str]| {
+                let gate = move |repo: &str, argv: &GateArgv<'_>| {
                     let adding = argv.first() == Some(&"git")
                         && argv.get(1) == Some(&"worktree")
                         && argv.contains(&"add");
@@ -1915,9 +1930,9 @@ exec "$real" "$@"
                 let other_ref = &other;
                 // The command gate takes the serial lock this test already
                 // holds, so a second thread could never reach it.
-                let allow_all = |_: &str, _: &[&str]| -> Result<(), String> { Ok(()) };
+                let allow_all = |_: &str, _: &GateArgv<'_>| -> Result<(), String> { Ok(()) };
                 let first = std::thread::scope(|scope| {
-                    let gate = |repo: &str, argv: &[&str]| {
+                    let gate = |repo: &str, argv: &GateArgv<'_>| {
                         let adding = argv.first() == Some(&"git")
                             && argv.get(1) == Some(&"worktree")
                             && argv.contains(&"add");
@@ -2272,7 +2287,7 @@ exec "$real" "$@"
                 let planted = std::cell::Cell::new(false);
                 // Planted just before this call's first step that would create
                 // the branch or add the worktree.
-                let gate = |repo: &str, argv: &[&str]| {
+                let gate = |repo: &str, argv: &GateArgv<'_>| {
                     let creating = argv.first() == Some(&"git")
                         && ((argv.get(1) == Some(&"update-ref")
                             && argv.contains(&"refs/heads/pr/7"))

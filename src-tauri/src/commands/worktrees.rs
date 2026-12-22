@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::engine::worktree::MergeTeardownError;
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 
 // ---------------------------------------------------------------------------
@@ -60,7 +61,7 @@ pub async fn cmd_add_worktree(
                 cow_caches.unwrap_or(false),
                 run_hooks.unwrap_or(false),
                 devmap_mode(zero_copy_devmap, seed_devmap),
-                &|repo, argv| guard(repo, argv),
+                &guard_argv,
             );
         }
         add_worktree_guarded(
@@ -73,7 +74,7 @@ pub async fn cmd_add_worktree(
             run_hooks.unwrap_or(false),
             devmap_mode(zero_copy_devmap, seed_devmap),
             sparse_paths.as_deref(),
-            &|repo, argv| guard(repo, argv),
+            &guard_argv,
         )
     })
     .await
@@ -129,12 +130,10 @@ pub(crate) fn add_worktree_guarded(
             detach,
             false,
         );
-        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-        policy = Some(gate(repo_path, &refs)?);
+        policy = Some(gate(repo_path, &argv_owned.line())?);
     }
-    let mut judge = |args: &[&str]| -> Result<(), CommandError> {
-        let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
-        let verdict = gate(repo_path, &argv)?;
+    let mut judge = |args: &GateArgv<'_>| -> Result<(), CommandError> {
+        let verdict = gate(repo_path, args)?;
         policy.get_or_insert(verdict);
         Ok(())
     };
@@ -206,9 +205,8 @@ pub(crate) fn fork_worktree_guarded(
     };
 
     let mut policy = None;
-    let mut judge = |args: &[&str]| -> Result<(), CommandError> {
-        let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
-        let verdict = gate(repo_path, &argv)?;
+    let mut judge = |args: &GateArgv<'_>| -> Result<(), CommandError> {
+        let verdict = gate(repo_path, args)?;
         policy.get_or_insert(verdict);
         Ok(())
     };
@@ -286,13 +284,7 @@ pub async fn cmd_remove_worktree(
 ) -> Result<Guarded<crate::engine::worktree::WorktreeRemoval>, IpcError> {
     let workbench = workbench.inner().clone();
     off_thread(move || {
-        remove_worktree_guarded(
-            &workbench,
-            &repo_path,
-            &target_path,
-            force,
-            &|repo, argv| guard(repo, argv),
-        )
+        remove_worktree_guarded(&workbench, &repo_path, &target_path, force, &guard_argv)
     })
     .await
 }
@@ -301,7 +293,7 @@ pub async fn cmd_remove_worktree(
 /// the full argv (program first). The command supplies [`guard`]; a test
 /// supplies the harness gate without the user-action mark.
 pub(crate) type WorktreeGate<'a> =
-    &'a dyn Fn(&str, &[&str]) -> Result<crate::harness::PolicyVerdict, String>;
+    &'a dyn Fn(&str, &GateArgv<'_>) -> Result<crate::harness::PolicyVerdict, String>;
 
 /// Body of [`cmd_remove_worktree`].
 pub(crate) fn remove_worktree_guarded(
@@ -315,8 +307,7 @@ pub(crate) fn remove_worktree_guarded(
     // it; removal would pull its files out from under it.
     workbench.refuse_if_in_use(target_path)?;
     let argv_owned = crate::engine::worktree::remove_worktree_argv(target_path, force);
-    let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-    let policy = gate(repo_path, &refs)?;
+    let policy = gate(repo_path, &argv_owned.line())?;
     let output = crate::engine::worktree::remove_worktree(repo_path, target_path, force)?;
     Ok(Guarded { policy, output })
 }
@@ -330,8 +321,7 @@ pub async fn cmd_lock_worktree(
     off_thread(move || {
         let argv_owned =
             crate::engine::worktree::lock_worktree_argv(&target_path, reason.as_deref());
-        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
+        let policy = guard_argv(&repo_path, &argv_owned.line())?;
         crate::engine::worktree::lock_worktree(&repo_path, &target_path, reason.as_deref())?;
         Ok(Guarded { policy, output: () })
     })
@@ -345,8 +335,7 @@ pub async fn cmd_unlock_worktree(
 ) -> Result<Guarded<()>, IpcError> {
     off_thread(move || {
         let argv_owned = crate::engine::worktree::unlock_worktree_argv(&target_path);
-        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
+        let policy = guard_argv(&repo_path, &argv_owned.line())?;
         crate::engine::worktree::unlock_worktree(&repo_path, &target_path)?;
         Ok(Guarded { policy, output: () })
     })
@@ -357,8 +346,7 @@ pub async fn cmd_unlock_worktree(
 pub async fn cmd_prune_worktree(repo_path: String) -> Result<Guarded<()>, IpcError> {
     off_thread(move || {
         let argv_owned = crate::engine::worktree::prune_worktree_argv();
-        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
+        let policy = guard_argv(&repo_path, &argv_owned.line())?;
         crate::engine::worktree::prune_worktree(&repo_path)?;
         Ok(Guarded { policy, output: () })
     })
@@ -401,7 +389,7 @@ pub async fn cmd_worktree_merge_teardown(
             expected_tip.as_deref(),
             require_write_tree.unwrap_or(false),
             task_id.as_deref(),
-            &|repo, argv| guard(repo, argv),
+            &guard_argv,
         ))
     })
     .await
@@ -428,9 +416,8 @@ pub(crate) fn merge_teardown_guarded(
     // doc). The verdict reported is the merge's: the first mutation, and
     // the one the rest depend on.
     let mut policy = None;
-    let mut gate = |args: &[&str]| -> Result<(), CommandError> {
-        let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
-        let verdict = judge(repo_path, &argv)?;
+    let mut gate = |args: &GateArgv<'_>| -> Result<(), CommandError> {
+        let verdict = judge(repo_path, args)?;
         policy.get_or_insert(verdict);
         Ok(())
     };
@@ -651,7 +638,7 @@ pub async fn cmd_worktree_merge_batch(
             target_branch.as_deref(),
             &lanes,
             remove_worktrees.unwrap_or(false),
-            &|repo, argv| guard(repo, argv),
+            &guard_argv,
         )
     })
     .await
@@ -784,7 +771,10 @@ pub(crate) fn worktree_merge_batch_guarded(
 
         let squash = lane.squash.unwrap_or(false);
         let merge_flag = if squash { "--squash" } else { "--no-edit" };
-        fold.record(judge(repo_path, &["git", "merge", merge_flag, branch])?);
+        fold.record(judge(
+            repo_path,
+            &GateArgv::plain_line(&["git", "merge", merge_flag, branch]),
+        )?);
 
         let mut req =
             crate::engine::land_queue::LandRequest::new(&repo, branch, &target, &resolved_oid);
@@ -852,9 +842,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                             } else {
                                 let remove_argv =
                                     crate::engine::worktree::remove_worktree_argv(wt_path, false);
-                                let remove_refs: Vec<&str> =
-                                    remove_argv.iter().map(String::as_str).collect();
-                                match judge(repo_path, &remove_refs) {
+                                match judge(repo_path, &remove_argv.line()) {
                                     Ok(v) => {
                                         fold.record(v);
                                         match crate::engine::worktree::remove_worktree(
@@ -881,7 +869,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                                 Ok(del_argv) => {
                                     let del_refs: Vec<&str> =
                                         del_argv.iter().map(String::as_str).collect();
-                                    match judge(repo_path, &del_refs) {
+                                    match judge(repo_path, &GateArgv::plain_line(&del_refs)) {
                                         Ok(v) => {
                                             fold.record(v);
                                             match GitWriter::delete_branch(
@@ -1684,7 +1672,7 @@ mod tests {
 
         let repo_str = repo_dir.to_str().expect("repo_str");
         let judged: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
-        let gate = |repo: &str, argv: &[&str]| {
+        let gate = |repo: &str, argv: &GateArgv<'_>| {
             judged
                 .borrow_mut()
                 .push(argv.iter().map(|s| (*s).to_string()).collect());

@@ -22,6 +22,7 @@ use crate::engine::worktree::{
     add_worktree_extended, remove_worktree, remove_worktree_argv, user_changed_paths,
     MergeTeardownResult,
 };
+use crate::harness::GateArgv;
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -1020,7 +1021,7 @@ impl BestOfNCoordinator {
                     // Roll back any candidate worktrees created so far. A lane
                     // the rollback could not retire is named in the error, and
                     // the race directory holding it is kept.
-                    let mut gate = |argv: &[&str]| harness_policy_gate(&repo, argv);
+                    let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&repo, argv);
                     let left: Vec<String> = candidates
                         .iter()
                         .map(|partial| retire_candidate_lane(&repo_canon, partial, &mut gate))
@@ -1190,7 +1191,7 @@ impl BestOfNCoordinator {
     ) -> Result<BestOfNRace, CommandError> {
         let (expected_repo, _) = self.hydrate_and_verify_ownership(repo_path, race_id)?;
         crate::repository_trust::require(&expected_repo)?;
-        let mut gate = |argv: &[&str]| harness_policy_gate(&expected_repo, argv);
+        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&expected_repo, argv);
         let retired = self.cancel_race(race_id, &mut gate)?;
         let left: Vec<String> = retired
             .iter()
@@ -1498,7 +1499,7 @@ impl BestOfNCoordinator {
         target_branch: Option<&str>,
         squash: bool,
         require_ci_pass: bool,
-        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<PromotionReport, CommandError> {
         let race = self.get_race(race_id)?;
         if race.status == RaceStatus::Promoted {
@@ -1543,7 +1544,11 @@ impl BestOfNCoordinator {
         crate::repository_trust::require(&repo)?;
 
         let merge_flag = if squash { "--squash" } else { "--no-edit" };
-        gate(&["merge", merge_flag, &winner.branch])?;
+        gate(&GateArgv::plain_args(&[
+            "merge",
+            merge_flag,
+            &winner.branch,
+        ]))?;
 
         let actor_kind = {
             let provider = winner.provider.trim();
@@ -1734,7 +1739,7 @@ impl BestOfNCoordinator {
     pub fn cancel_race(
         &self,
         race_id: &str,
-        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<Vec<RetiredCandidateOutcome>, CommandError> {
         let race = self.get_race(race_id)?;
         let promoted = race.status == RaceStatus::Promoted;
@@ -2248,7 +2253,7 @@ fn build_candidate_patches(
 fn retire_candidate_lane(
     repo_path: &str,
     cand: &CandidateLane,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> RetiredCandidateOutcome {
     let mut errors = Vec::new();
     let (worktree_removed, branch_deleted) = match validate_repo(repo_path) {
@@ -2280,7 +2285,7 @@ fn retire_candidate_worktree(
     repo: &Path,
     repo_path: &str,
     cand: &CandidateLane,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     errors: &mut Vec<String>,
 ) -> bool {
     let dir_missing = matches!(
@@ -2298,9 +2303,9 @@ fn retire_candidate_worktree(
         }
     }
     let remove_argv = remove_worktree_argv(&cand.worktree_path, true);
-    let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
-    let remove_args = remove_refs.strip_prefix(&["git"]).unwrap_or(&remove_refs);
-    match gate(remove_args).and_then(|()| remove_worktree(repo_path, &cand.worktree_path, true)) {
+    match gate(&remove_argv.args())
+        .and_then(|()| remove_worktree(repo_path, &cand.worktree_path, true))
+    {
         Ok(removal) => {
             if let Some(err) = removal.cleanup_error {
                 errors.push(err);
@@ -2319,7 +2324,7 @@ fn retire_candidate_worktree(
 fn retire_candidate_branch(
     repo: &Path,
     cand: &CandidateLane,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     errors: &mut Vec<String>,
 ) -> bool {
     let branch_ref = format!("refs/heads/{}", cand.branch);
@@ -2333,7 +2338,7 @@ fn retire_candidate_branch(
         }
     }
     let delete = ["branch", "-D", cand.branch.as_str()];
-    match gate(&delete).and_then(|()| git_captured(repo, &delete)) {
+    match gate(&GateArgv::plain_args(&delete)).and_then(|()| git_captured(repo, &delete)) {
         Ok(out) if out.success => true,
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2656,7 +2661,7 @@ fn is_gitpulse_metadata_path(rel_path: &str) -> bool {
 fn snapshot_dirty_winner_worktree(
     winner: &CandidateLane,
     winner_session: &CommitSessionContext,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<bool, CommandError> {
     let (dirty_paths, truncated) = user_changed_paths(&winner.worktree_path)?;
     if truncated {
@@ -2686,7 +2691,7 @@ fn snapshot_dirty_winner_worktree(
     for path in &snapshot_paths {
         add_argv.push(path.as_str());
     }
-    gate(&add_argv)?;
+    gate(&GateArgv::plain_args(&add_argv))?;
 
     let snapshot_message = format!("Best-of-N snapshot for {} ({})", winner.id, winner.branch);
     let mut commit_argv: Vec<&str> = Vec::with_capacity(5 + snapshot_paths.len());
@@ -2698,7 +2703,7 @@ fn snapshot_dirty_winner_worktree(
     for path in &snapshot_paths {
         commit_argv.push(path.as_str());
     }
-    gate(&commit_argv)?;
+    gate(&GateArgv::plain_args(&commit_argv))?;
 
     GitWriter::commit_files_with_session(
         &winner.worktree_path,
@@ -2714,7 +2719,7 @@ fn teardown_winner_lane(
     worktree_path: &str,
     branch: &str,
     squash: bool,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> (bool, Option<String>, bool, Option<String>) {
     let mut worktree_removed = false;
     let mut removal_error = None;
@@ -2733,9 +2738,7 @@ fn teardown_winner_lane(
         safe_to_delete_branch = false;
     } else {
         let remove_argv = remove_worktree_argv(worktree_path, false);
-        let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
-        let remove_args = remove_refs.strip_prefix(&["git"]).unwrap_or(&remove_refs);
-        match gate(remove_args) {
+        match gate(&remove_argv.args()) {
             Ok(()) => match remove_worktree(repo_path, worktree_path, false) {
                 Ok(_) => worktree_removed = true,
                 Err(err) => {
@@ -2754,8 +2757,7 @@ fn teardown_winner_lane(
         match GitWriter::delete_branch_argv(branch, squash) {
             Ok(del_argv) => {
                 let del_refs: Vec<&str> = del_argv.iter().map(String::as_str).collect();
-                let del_args = del_refs.strip_prefix(&["git"]).unwrap_or(&del_refs);
-                match gate(del_args) {
+                match gate(&GateArgv::plain_line(&del_refs)) {
                     Ok(()) => match GitWriter::delete_branch(repo_path, branch, squash) {
                         Ok(_) => branch_deleted = true,
                         Err(err) => branch_error = Some(err.into_message()),
@@ -3029,7 +3031,7 @@ pub async fn cmd_best_of_n_promote(
         let (expected_repo, _) =
             shared_coordinator().hydrate_and_verify_ownership(&repo_path, &race_id)?;
         crate::repository_trust::require(&expected_repo)?;
-        let mut gate = |argv: &[&str]| harness_policy_gate(&expected_repo, argv);
+        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&expected_repo, argv);
         let report = shared_coordinator().promote_winner(
             &race_id,
             &candidate_id,
@@ -3318,7 +3320,7 @@ mod tests {
         assert_eq!(matrix.rows[2].ci_passed, Some(false));
 
         // Fail-closed: cannot promote CI-failed cand-1 when require_ci_pass == true.
-        let mut gate = |_argv: &[&str]| Ok(());
+        let mut gate = |_argv: &GateArgv<'_>| Ok(());
         assert!(coordinator
             .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
             .is_err());
@@ -3859,7 +3861,7 @@ mod tests {
             .unwrap();
 
         // 1. Unverified candidate must be rejected when require_ci_pass == true.
-        let mut policy_gate = |argv: &[&str]| harness_policy_gate(&root, argv);
+        let mut policy_gate = |argv: &GateArgv<'_>| harness_policy_gate(&root, argv);
         let err = coordinator
             .promote_winner(&race.id, "cand-1", None, false, true, &mut policy_gate)
             .expect_err("unverified candidate must be rejected");
@@ -3878,7 +3880,7 @@ mod tests {
 
         // 2. Policy gate denial must block promotion before landing.
         let mut denying_gate =
-            |_argv: &[&str]| Err(CommandError::plain("blocked by harness policy gate"));
+            |_argv: &GateArgv<'_>| Err(CommandError::plain("blocked by harness policy gate"));
         let denied = coordinator
             .promote_winner(&race.id, "cand-1", None, false, true, &mut denying_gate)
             .expect_err("policy gate denial must block promotion");
@@ -3893,7 +3895,7 @@ mod tests {
         );
 
         // 3. With real harness_policy_gate and passing CI, winner lands through global_land_queue().
-        let mut real_gate = |argv: &[&str]| harness_policy_gate(&root, argv);
+        let mut real_gate = |argv: &GateArgv<'_>| harness_policy_gate(&root, argv);
         let report = coordinator
             .promote_winner(&race.id, "cand-1", None, false, true, &mut real_gate)
             .expect("promote cand-1 through LandQueue");
@@ -4040,7 +4042,7 @@ mod tests {
         let loser = race.candidates[1].clone();
         put_fault(&root, &loser, &fault);
 
-        let mut gate = |argv: &[&str]| harness_policy_gate(&root, argv);
+        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&root, argv);
         let report = coordinator
             .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
             .expect("the winner lands even when a loser cannot be retired");
@@ -4340,7 +4342,7 @@ mod tests {
             );
         }
 
-        let mut gate = |argv: &[&str]| harness_policy_gate(&root, argv);
+        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&root, argv);
         coordinator
             .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
             .expect("promote winner");
@@ -4751,7 +4753,7 @@ read wait_eof
             .record_candidate_verification(&race.id, "cand-1", &ci_report(3, 0, 800), None)
             .unwrap();
 
-        let mut gate = |argv: &[&str]| harness_policy_gate(&root, argv);
+        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&root, argv);
         let report = coordinator
             .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
             .expect("promote dirty winner with auto-snapshot");
@@ -4809,7 +4811,7 @@ read wait_eof
             .record_candidate_verification(&race.id, "cand-1", &ci_report(1, 0, 200), None)
             .unwrap();
 
-        let mut gate = |argv: &[&str]| harness_policy_gate(&root, argv);
+        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&root, argv);
         let err = coordinator
             .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
             .expect_err("promoting 0-commit clean candidate must fail");

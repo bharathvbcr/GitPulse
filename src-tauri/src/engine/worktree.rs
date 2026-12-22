@@ -19,6 +19,7 @@ use crate::engine::git_writer::validate_oid_or_revision;
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::git_writer::{GitWriter, MergeMode, SquashFailure};
 use crate::engine::process::plain_path_text;
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use crate::lru_map::LruMap;
 use serde::{Deserialize, Serialize};
@@ -5177,7 +5178,7 @@ pub fn add_worktree_extended(
 /// A git write inside a multi-step worktree setup, handed to the command gate
 /// before it runs. The arguments exclude the program (`git`). A refusal stops
 /// the sequence; the engine never runs a git write nobody judged.
-pub type GitWriteGate<'a> = &'a mut dyn FnMut(&[&str]) -> Result<(), CommandError>;
+pub type GitWriteGate<'a> = &'a mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>;
 
 /// Creates a linked worktree with optional Copy-on-Write cache cloning, its
 /// DevMap state as `devmap` asks (a CoW-cloned store, the zero-copy pointer
@@ -5627,8 +5628,8 @@ fn teardown_failed_fork(
 ) -> Option<String> {
     let mut problems = Vec::new();
     let plain_target = plain_path_text(created_path);
-    let remove_args = ["worktree", "remove", "--force", plain_target.as_str()];
-    let worktree_removed = match gate(&remove_args)
+    let remove = remove_worktree_argv(created_path, true);
+    let worktree_removed = match gate(&remove.args())
         .and_then(|()| remove_worktree(repo_path, created_path, true).map(drop))
     {
         Ok(()) => true,
@@ -5643,7 +5644,7 @@ fn teardown_failed_fork(
     if worktree_removed {
         if let Some(branch) = new_branch {
             let delete_args = ["branch", "-D", branch];
-            if let Err(e) = gate(&delete_args)
+            if let Err(e) = gate(&GateArgv::plain_args(&delete_args))
                 .and_then(|()| GitWriter::delete_branch(repo_path, branch, true).map(drop))
             {
                 problems.push(format!("branch {branch} was not deleted: {}", e.message()));
@@ -5705,8 +5706,7 @@ pub fn fork_worktree_extended(
         detach,
         false,
     );
-    let add_args: Vec<&str> = add_argv.iter().skip(1).map(String::as_str).collect();
-    gate(&add_args)?;
+    gate(&add_argv.args())?;
 
     let mut created = add_worktree_configured(
         repo_path,
@@ -6037,7 +6037,7 @@ pub fn merge_and_teardown_worktree(
     target_branch: Option<&str>,
     squash: bool,
     expected_tip: Option<&str>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
     merge_and_teardown_requiring(
         repo_path,
@@ -6059,7 +6059,7 @@ pub fn merge_and_teardown_requiring(
     squash: bool,
     expected_tip: Option<&str>,
     require_write_tree: bool,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
     merge_and_teardown_verified(
         repo_path,
@@ -6085,7 +6085,7 @@ pub(crate) fn merge_and_teardown_verified(
     expected_tip: Option<&str>,
     require_write_tree: bool,
     verify: Option<&mut crate::engine::merge_tree::CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
     merge_and_teardown_configured(
         repo_path,
@@ -6113,7 +6113,7 @@ fn merge_and_teardown_with(
     target_branch: Option<&str>,
     squash: bool,
     expected_tip: Option<&str>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     sleep: &mut dyn FnMut(Duration),
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
     merge_and_teardown_with_seams(
@@ -6139,7 +6139,7 @@ fn merge_and_teardown_with_seams(
     target_branch: Option<&str>,
     squash: bool,
     expected_tip: Option<&str>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     sleep: &mut dyn FnMut(Duration),
     delete_aside: &mut dyn FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
@@ -6169,7 +6169,7 @@ pub(crate) fn merge_and_teardown_configured(
     expected_tip: Option<&str>,
     config: crate::engine::merge_tree::IntegrateConfig,
     verify: Option<&mut crate::engine::merge_tree::CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     sleep: &mut dyn FnMut(Duration),
     delete_aside: &mut dyn FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
@@ -6378,14 +6378,12 @@ pub(crate) fn merge_and_teardown_configured(
 
     // 5. Remove worktree
     let remove = remove_worktree_argv(&worktree_text, true);
-    // That builder spells the program; the gate takes git's arguments.
-    let remove: Vec<&str> = remove.iter().skip(1).map(String::as_str).collect();
     // The gate is asked about `worktree remove --force <wt>` and not about the
     // rename: the effect is the same (the lane is gone from the checkout and
     // from git's list) and no new git verb runs.
     let removal = match after_error {
         Some(kept) => Err(CommandError::from(kept)),
-        None => gate(&remove)
+        None => gate(&remove.args())
             .and_then(|()| unchanged_since_merge(&repo, true))
             .and_then(|()| {
                 remove_worktree_split(&repo, &worktree_text, true, &mut || {
@@ -6418,7 +6416,7 @@ pub(crate) fn merge_and_teardown_configured(
         branch.as_str(),
     ];
     let branch_result = if worktree_removed {
-        gate(&delete)
+        gate(&GateArgv::plain_args(&delete))
             .and_then(|()| unchanged_since_merge(&repo, false))
             .and_then(|()| git_text(&repo, &delete).map(drop))
     } else {
@@ -6527,7 +6525,7 @@ fn integrate_branch_locked<'a>(
     repo_lock: &'a crate::engine::git_writer::RepoMutationLock,
     mut guard: crate::engine::git_writer::RepoMutationGuard<'a>,
     verify: Option<&mut crate::engine::merge_tree::CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<
     (
         IntegrateBranchOutcome,
@@ -7191,7 +7189,7 @@ fn map_integrate_failure(
 /// The merge that runs in the main checkout when `merge-tree` cannot write a
 /// tree or active commit hooks require an in-checkout commit.
 fn in_checkout_merge(
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     repo: &Path,
     branch: &str,
     target: &str,
@@ -7229,7 +7227,7 @@ fn in_checkout_merge(
     } else {
         let fast_forward = merge_teardown_argv(branch, false);
         let fast_forward: Vec<&str> = fast_forward.iter().map(String::as_str).collect();
-        gate(&fast_forward)?;
+        gate(&GateArgv::plain_args(&fast_forward))?;
         if let Err(ff_err) = git_text(repo, &fast_forward) {
             // The same two guards the squash runs, before the commit a merge
             // commit is.
@@ -7238,7 +7236,7 @@ fn in_checkout_merge(
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Merge branch '{branch}' into {target}"));
             let merge = ["merge", "--no-edit", branch, "-m", commit_msg.as_str()];
-            gate(&merge)?;
+            gate(&GateArgv::plain_args(&merge))?;
             if let Err(e) = git_text(repo, &merge) {
                 return Err(failed_merge_error(
                     gate,
@@ -7262,11 +7260,11 @@ fn squash_merge_with_message_locked(
     repo: &Path,
     branch: &str,
     message: &str,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<(), SquashFailure> {
     GitWriter::require_commit_identity(repo).map_err(SquashFailure::Merge)?;
     let merge = GitWriter::merge_argv(branch, MergeMode::Squash);
-    gate(&merge).map_err(SquashFailure::Merge)?;
+    gate(&GateArgv::plain_args(&merge)).map_err(SquashFailure::Merge)?;
     git_text(repo, &merge).map_err(SquashFailure::Conflict)?;
     let staged_note = |e: CommandError| {
         SquashFailure::Commit(e.wrap(|e| {
@@ -7297,7 +7295,7 @@ fn squash_merge_with_message_locked(
         return Ok(());
     }
     let commit = ["commit", "-m", message];
-    gate(&commit).map_err(staged_note)?;
+    gate(&GateArgv::plain_args(&commit)).map_err(staged_note)?;
     git_text(repo, &commit).map_err(staged_note)?;
     Ok(())
 }
@@ -7306,7 +7304,7 @@ fn squash_merge_with_message_locked(
 /// with the checkout restored, or, when git failed for a reason that changed
 /// nothing, a plain refusal. Runs under the repository lock.
 fn failed_merge_error(
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     repo: &Path,
     branch: &str,
     target: &str,
@@ -8428,7 +8426,7 @@ pub fn add_worktree_argv(
     new_branch: Option<&str>,
     start_point: Option<&str>,
     detach: bool,
-) -> Vec<String> {
+) -> HostCommand {
     add_worktree_argv_configured(target_path, new_branch, start_point, detach, false)
 }
 
@@ -8442,25 +8440,20 @@ pub(crate) fn add_worktree_argv_with_relative(
     detach: bool,
     sparse_no_checkout: bool,
     relative_paths: bool,
-) -> Vec<String> {
-    let mut argv: Vec<String> = vec!["git".into(), "worktree".into(), "add".into()];
-    if relative_paths {
-        argv.push("--relative-paths".into());
-    }
-    if sparse_no_checkout {
-        argv.push("--no-checkout".into());
-    }
+) -> HostCommand {
+    let mut add = HostCommand::git(["worktree", "add"])
+        .word_if(relative_paths, "--relative-paths")
+        .word_if(sparse_no_checkout, "--no-checkout");
     if let Some(branch) = new_branch {
-        argv.push("-b".into());
-        argv.push(branch.into());
+        add = add.word("-b").reference(branch);
     } else if detach {
-        argv.push("--detach".into());
+        add = add.word("--detach");
     }
-    argv.push(plain_path_text(target_path));
-    if let Some(start) = start_point {
-        argv.push(start.into());
+    add = add.path(&plain_path_text(target_path));
+    match start_point {
+        Some(start) => add.revision(start),
+        None => add,
     }
-    argv
 }
 
 /// Exact `git worktree add` argv for both full checkouts and `--no-checkout`
@@ -8471,7 +8464,7 @@ pub fn add_worktree_argv_configured(
     start_point: Option<&str>,
     detach: bool,
     sparse_no_checkout: bool,
-) -> Vec<String> {
+) -> HostCommand {
     add_worktree_argv_with_relative(
         target_path,
         new_branch,
@@ -8482,56 +8475,33 @@ pub fn add_worktree_argv_configured(
     )
 }
 
-pub fn remove_worktree_argv(target_path: &str, force: bool) -> Vec<String> {
-    let mut argv: Vec<String> = vec!["git".into(), "worktree".into(), "remove".into()];
-    if force {
-        argv.push("--force".into());
+pub fn remove_worktree_argv(target_path: &str, force: bool) -> HostCommand {
+    HostCommand::git(["worktree", "remove"])
+        .word_if(force, "--force")
+        .path(&plain_path_text(target_path))
+}
+
+pub fn lock_worktree_argv(target_path: &str, reason: Option<&str>) -> HostCommand {
+    let lock = HostCommand::git(["worktree", "lock"]);
+    match reason.filter(|reason| !reason.trim().is_empty()) {
+        Some(reason) => lock.text_for("--reason", reason),
+        None => lock,
     }
-    argv.push(plain_path_text(target_path));
-    argv
+    .path(target_path)
 }
 
-pub fn lock_worktree_argv(target_path: &str, reason: Option<&str>) -> Vec<String> {
-    let mut argv: Vec<String> = vec!["git".into(), "worktree".into(), "lock".into()];
-    if let Some(r) = reason {
-        if !r.trim().is_empty() {
-            argv.push("--reason".into());
-            argv.push(r.into());
-        }
-    }
-    argv.push(target_path.into());
-    argv
+pub fn unlock_worktree_argv(target_path: &str) -> HostCommand {
+    HostCommand::git(["worktree", "unlock"]).path(target_path)
 }
 
-pub fn unlock_worktree_argv(target_path: &str) -> Vec<String> {
-    vec![
-        "git".into(),
-        "worktree".into(),
-        "unlock".into(),
-        target_path.into(),
-    ]
-}
-
-pub fn prune_worktree_argv() -> Vec<String> {
-    vec![
-        "git".into(),
-        "worktree".into(),
-        "prune".into(),
-        "--expire".into(),
-        "now".into(),
-    ]
+pub fn prune_worktree_argv() -> HostCommand {
+    HostCommand::git(["worktree", "prune", "--expire", "now"])
 }
 
 /// `git worktree list --porcelain -z`, the exact line [`read_worktree_entries`]
 /// runs, so a caller can judge it before reading the listing.
-pub fn worktree_list_porcelain_argv() -> Vec<String> {
-    vec![
-        "git".into(),
-        "worktree".into(),
-        "list".into(),
-        "--porcelain".into(),
-        "-z".into(),
-    ]
+pub fn worktree_list_porcelain_argv() -> HostCommand {
+    HostCommand::git(["worktree", "list", "--porcelain", "-z"])
 }
 
 /// Sanitizes a branch name for safe directory naming (replaces `/`, `\`, `:`, whitespace, etc. with `-`).
@@ -9325,7 +9295,7 @@ fn merge_worktree_pipeline_with_gate(
     squash: bool,
     commit_message: Option<&str>,
     remove_wt: bool,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<WorktreeMergeResult, CommandError> {
     merge_worktree_pipeline_verified(
         repo_path,
@@ -9348,7 +9318,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
     commit_message: Option<&str>,
     remove_wt: bool,
     verify: Option<&mut crate::engine::merge_tree::CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<WorktreeMergeResult, CommandError> {
     let family = resolve_worktree_family(repo_path, repo_path)?;
     let anchor = family.anchor;
@@ -9497,9 +9467,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
                         .unwrap_or(false);
                     if still_clean {
                         let remove_argv = remove_worktree_argv(wt_path, true);
-                        let remove_refs: Vec<&str> =
-                            remove_argv.iter().map(String::as_str).collect();
-                        match crate::harness::guard_command(anchor_str, &remove_refs) {
+                        match crate::harness::guard_argv(anchor_str, &remove_argv.line()) {
                             Ok(_) => {
                                 // The merge is done and stays done. Whatever is
                                 // still working in the lane keeps its worktree
@@ -9972,23 +9940,9 @@ fn add_sparse_worktree_zero_copy_optional_branch(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut add_args: Vec<&str> = vec!["worktree", "add"];
-        if worktree_relative_paths_supported() {
-            add_args.push("--relative-paths");
-        }
-        add_args.push("--no-checkout");
-        if let Some(branch) = new_branch {
-            add_args.push("-b");
-            add_args.push(branch);
-        } else if detach {
-            add_args.push("--detach");
-        }
-        add_args.push(&target_plain);
-        if let Some(start) = base {
-            add_args.push(start);
-        }
-        gate(&add_args)?;
-        git_text(&repo, &add_args)?;
+        let add = add_worktree_argv_configured(&target_plain, new_branch, base, detach, true);
+        gate(&add.args())?;
+        git_text(&repo, &add.args())?;
 
         // `git sparse-checkout init` enables `extensions.worktreeConfig` itself
         // when it must keep the cone per worktree: GitPulse writes no repository
@@ -10004,21 +9958,20 @@ fn add_sparse_worktree_zero_copy_optional_branch(
         .is_ok_and(|run| run.success && String::from_utf8_lossy(&run.stdout).trim() == "true");
         let setup = (|| -> Result<String, CommandError> {
             if !worktree_config_already_enabled || cone_dirs.is_empty() {
-                let init: &[&str] = &["sparse-checkout", "init", "--cone"];
-                gate(init)?;
-                git_text(target, init)?;
+                let init = HostCommand::git(["sparse-checkout", "init", "--cone"]);
+                gate(&init.args())?;
+                git_text(target, &init.args())?;
             }
             if !cone_dirs.is_empty() {
-                let mut set_args: Vec<&str> = Vec::with_capacity(4 + cone_dirs.len());
-                set_args.extend_from_slice(&["sparse-checkout", "set", "--cone", "--"]);
-                for dir in &cone_dirs {
-                    set_args.push(dir.as_str());
-                }
-                gate(&set_args)?;
-                git_text(target, &set_args)?;
+                let set = cone_dirs.iter().fold(
+                    HostCommand::git(["sparse-checkout", "set", "--cone", "--"]),
+                    |set, dir| set.path(dir),
+                );
+                gate(&set.args())?;
+                git_text(target, &set.args())?;
             }
             let checkout: &[&str] = &["checkout", "-q", "HEAD"];
-            gate(checkout)?;
+            gate(&GateArgv::plain_args(checkout))?;
             git_text(target, checkout)?;
             git_text(target, &["rev-parse", "--verify", "HEAD"]).map(|s| s.trim().to_string())
         })();
@@ -10032,15 +9985,18 @@ fn add_sparse_worktree_zero_copy_optional_branch(
                 // Roll back, judging each undo like any other write, and say
                 // what is still there when an undo is refused or fails.
                 let mut left_behind = Vec::new();
-                let remove: Vec<&str> = vec!["worktree", "remove", "--force", &target_plain];
-                if let Err(e) = gate(&remove).and_then(|()| git_text(&repo, &remove).map(drop)) {
+                let remove = remove_worktree_argv(&target_plain, true);
+                if let Err(e) =
+                    gate(&remove.args()).and_then(|()| git_text(&repo, &remove.args()).map(drop))
+                {
                     left_behind.push(format!(
                         "worktree {target_plain} was not removed: {}",
                         e.message()
                     ));
                 } else if let Some(branch) = new_branch {
                     let delete: Vec<&str> = vec!["branch", "-D", branch];
-                    if let Err(e) = gate(&delete).and_then(|()| git_text(&repo, &delete).map(drop))
+                    if let Err(e) = gate(&GateArgv::plain_args(&delete))
+                        .and_then(|()| git_text(&repo, &delete).map(drop))
                     {
                         left_behind
                             .push(format!("branch {branch} was not deleted: {}", e.message()));
@@ -10607,7 +10563,7 @@ mod tests {
             false,
             None,
             true,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 if argv.first() == Some(&"read-tree") {
                     read_trees += 1;
                     if read_trees == 2 {
@@ -12572,7 +12528,7 @@ some-future-field whatever
         (dir, wt)
     }
 
-    fn allow_all(_: &[&str]) -> Result<(), CommandError> {
+    fn allow_all(_: &GateArgv<'_>) -> Result<(), CommandError> {
         Ok(())
     }
 
@@ -12702,7 +12658,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |args: &[&str]| {
+            &mut |args: &GateArgv<'_>| {
                 asked.push(args.join(" "));
                 Ok(())
             },
@@ -12795,7 +12751,7 @@ some-future-field whatever
             Some("main"),
             true,
             None,
-            &mut |args: &[&str]| {
+            &mut |args: &GateArgv<'_>| {
                 asked.push(args.join(" "));
                 Ok(())
             },
@@ -12834,7 +12790,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |args: &[&str]| {
+            &mut |args: &GateArgv<'_>| {
                 if args.first() == Some(&"worktree") {
                     Err("policy: worktree removal denied".into())
                 } else {
@@ -12986,7 +12942,7 @@ some-future-field whatever
     ) {
         let (dir, wt) = teardown_fixture(None);
         let wt_path = wt.path().to_path_buf();
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             if argv.first() == Some(&"worktree") && argv.get(1) == Some(&"remove") {
                 outside_write(&wt_path);
             }
@@ -13342,7 +13298,7 @@ some-future-field whatever
             Some("main"),
             true,
             None,
-            &mut |args: &[&str]| {
+            &mut |args: &GateArgv<'_>| {
                 asked.push(args.join(" "));
                 Ok(())
             },
@@ -13750,7 +13706,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |args: &[&str]| {
+            &mut |args: &GateArgv<'_>| {
                 asked.push(args.join(" "));
                 Ok(())
             },
@@ -14023,7 +13979,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 if argv.first() == Some(&"update-ref") {
                     crate::test_support::git_in(
                         &repo,
@@ -14071,7 +14027,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 gated.push(argv.join(" "));
                 Ok(())
             },
@@ -14112,7 +14068,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 gated.push(argv.join(" "));
                 Ok(())
             },
@@ -14153,7 +14109,7 @@ some-future-field whatever
             None,
             object_config(true, false),
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 asked.push(argv.join(" "));
                 Ok(())
             },
@@ -14187,7 +14143,7 @@ some-future-field whatever
             None,
             object_config(false, false),
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 asked.push(argv.join(" "));
                 Ok(())
             },
@@ -15895,7 +15851,7 @@ some-future-field whatever
     #[test]
     fn adv_gate_refusing_removal_and_branch_delete_is_ok_with_reasons() {
         let (dir, wt) = teardown_fixture(None);
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             if argv.first() == Some(&"worktree") || argv.first() == Some(&"branch") {
                 Err("policy: denied".into())
             } else {
@@ -15920,7 +15876,7 @@ some-future-field whatever
     #[test]
     fn adv_branch_delete_refused_after_removal() {
         let (dir, wt) = teardown_fixture(None);
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             if argv.first() == Some(&"branch") {
                 Err("policy: no branch delete".into())
             } else {
@@ -16029,7 +15985,7 @@ some-future-field whatever
         crate::test_support::git_in(repo, &["worktree", "lock", &lane]);
         let wt_dir = wt.path().to_path_buf();
         let mut asked: Vec<String> = Vec::new();
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             asked.push(argv.join(" "));
             Ok(())
         };
@@ -16085,7 +16041,7 @@ some-future-field whatever
             Some("main"),
             false,
             None,
-            &mut |argv: &[&str]| {
+            &mut |argv: &GateArgv<'_>| {
                 asked.push(argv.join(" "));
                 Ok(())
             },
@@ -16131,7 +16087,7 @@ some-future-field whatever
                     write_tree: crate::engine::merge_tree::WriteTreeMode::ForceUnsupported,
                 },
                 None,
-                &mut |argv: &[&str]| {
+                &mut |argv: &GateArgv<'_>| {
                     asked.push(argv.join(" "));
                     if argv.contains(&"--abort") || argv.contains(&"reset") {
                         Err("policy: no aborts".into())
@@ -16194,7 +16150,7 @@ some-future-field whatever
             .current_dir(repo)
             .output_locked();
         std::fs::write(repo.join("README.md"), "hand resolved\n").unwrap();
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             if argv.first() == Some(&"reset") {
                 Err("policy: reset denied".into())
             } else {
@@ -16224,7 +16180,7 @@ some-future-field whatever
     fn adv_a_file_added_to_the_lane_by_the_gate_is_not_destroyed() {
         let (dir, wt) = teardown_fixture(None);
         let lane = wt.path().to_path_buf();
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             if argv.first() == Some(&"worktree") {
                 std::fs::write(lane.join("late.txt"), "written after the check\n").unwrap();
             }
@@ -16350,7 +16306,7 @@ some-future-field whatever
                 Some("main"),
                 false,
                 None,
-                &mut |argv: &[&str]| {
+                &mut |argv: &GateArgv<'_>| {
                     if argv.first() == Some(&"worktree") {
                         entered_tx.send(()).unwrap();
                         let _ = release_rx.recv_timeout(Duration::from_secs(30));
@@ -18414,7 +18370,7 @@ some-future-field whatever
             ],
         );
         let mut moved = false;
-        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+        let mut gate = |argv: &GateArgv<'_>| -> Result<(), CommandError> {
             if !moved && matches!(argv.first(), Some(&"merge" | &"merge-tree" | &"update-ref")) {
                 moved = true;
                 git_in(

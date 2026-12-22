@@ -12,6 +12,7 @@
 //!    GitPulse's durable WAL ledger after it runs, with its outcome.
 //! 4. Restoration from those backups only, verified against the backed-up commits.
 
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1077,7 +1078,7 @@ pub fn create_backup(
 pub fn clean_mutation_argv(
     branch: &StaleBranchInfo,
     force: bool,
-) -> Result<Vec<String>, CommandError> {
+) -> Result<HostCommand, CommandError> {
     if branch.is_remote {
         let Some(remote) = branch.remote_name.as_deref().filter(|r| !r.is_empty()) else {
             return Err(format!(
@@ -1088,13 +1089,10 @@ pub fn clean_mutation_argv(
         };
         validate_ref_name(remote)?;
         validate_ref_name(&branch.short_name)?;
-        return Ok(vec![
-            "git".to_string(),
-            "push".to_string(),
-            remote.to_string(),
-            "--delete".to_string(),
-            branch.short_name.clone(),
-        ]);
+        return Ok(HostCommand::git(["push"])
+            .reference(remote)
+            .word("--delete")
+            .reference(&branch.short_name));
     }
     validate_ref_name(&branch.short_name)?;
     let flag = if force || branch.merged_by_tree {
@@ -1102,12 +1100,9 @@ pub fn clean_mutation_argv(
     } else {
         "-d"
     };
-    Ok(vec![
-        "git".to_string(),
-        "branch".to_string(),
-        flag.to_string(),
-        branch.short_name.clone(),
-    ])
+    Ok(HostCommand::git(["branch"])
+        .word(flag)
+        .reference(&branch.short_name))
 }
 
 const LOCAL_REFS: &str = "refs/heads/";
@@ -1161,7 +1156,7 @@ pub fn clean_branches_with_gate<F>(
     mut authorize: F,
 ) -> Result<DeadbranchCleanResult, CommandError>
 where
-    F: FnMut(&[&str]) -> Result<(), CommandError>,
+    F: FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
@@ -1322,15 +1317,14 @@ where
     // Judge every line before the first delete, so a refusal cannot land
     // halfway through the batch.
     for (_, argv) in &planned {
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        authorize(&refs)?;
+        authorize(&argv.line())?;
     }
 
     let journal = (!planned.is_empty()).then(|| BranchDeleteJournal::resolve(repo_path));
     for (b, argv) in planned {
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let result = git_text(&repo, &refs[1..]);
+        let result = git_text(&repo, &argv.args());
         if let Some(journal) = &journal {
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let object = if b.is_remote { &b.name } else { &b.short_name };
             let outcome = if result.is_ok() {
                 Outcome::Ok
@@ -1474,7 +1468,7 @@ pub fn restore_backup_with_gate<F>(
     mut authorize: F,
 ) -> Result<DeadbranchRestoreResult, CommandError>
 where
-    F: FnMut(&[&str]) -> Result<(), CommandError>,
+    F: FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
@@ -1551,7 +1545,7 @@ where
 
     for plan in &planned {
         let refs: Vec<&str> = plan.argv.iter().map(String::as_str).collect();
-        authorize(&refs)?;
+        authorize(&GateArgv::plain_line(&refs))?;
     }
 
     let mut ran = Vec::with_capacity(planned.len());
