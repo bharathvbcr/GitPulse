@@ -588,6 +588,36 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
         )
 }
 
+/// Whether starting `installed` starts the program at `source`.
+///
+/// On Unix [`apply_link`] leaves a symbolic link, which resolves to the source. On
+/// Windows it leaves a hard link or a copy, which resolves to itself, so there the
+/// file is compared: the same file under another name, or the same bytes.
+fn same_program(installed: &Path, source: &Path) -> bool {
+    #[cfg(windows)]
+    if same_installed_file(installed, source).unwrap_or(false) {
+        return true;
+    }
+    same_file(installed, source)
+}
+
+#[cfg(windows)]
+fn same_installed_file(installed: &Path, source: &Path) -> std::io::Result<bool> {
+    use crate::fs_entry::windows_file_identity;
+    if !std::fs::symlink_metadata(installed)?.is_file() {
+        return Ok(false);
+    }
+    let (left, right) = (
+        std::fs::File::open(installed)?,
+        std::fs::File::open(source)?,
+    );
+    if windows_file_identity(&left)? == windows_file_identity(&right)? {
+        return Ok(true);
+    }
+    Ok(left.metadata()?.len() == right.metadata()?.len()
+        && std::fs::read(installed)? == std::fs::read(source)?)
+}
+
 /// What a link at `dest` to `source` is now, without touching anything, plus
 /// the line that would repoint a link Connect leaves alone.
 pub(crate) fn inspect_link(
@@ -681,14 +711,9 @@ fn inspect_link_state(dest: &Path, source: &Path) -> (ConnectActionState, String
                 format!("could not read the link {}: {e}", dest.display()),
             ),
         },
-        Ok(_meta) => {
+        Ok(_) => {
             #[cfg(windows)]
-            if _meta.is_file()
-                && std::fs::read(dest)
-                    .ok()
-                    .zip(std::fs::read(source).ok())
-                    .is_some_and(|(a, b)| a == b)
-            {
+            if same_program(dest, source) {
                 return (
                     ConnectActionState::Done,
                     format!("Already installed for this app. {PATH_NOTE}"),
@@ -730,7 +755,7 @@ fn classify_registered_command(
     scope: Option<&'static str>,
 ) -> Registration {
     if is_bare_waylode_mcp(found) {
-        if same_file(local_bin_mcp, mcp_source) {
+        if same_program(local_bin_mcp, mcp_source) {
             return Registration::Current { scope };
         }
         return Registration::Different {
@@ -738,7 +763,7 @@ fn classify_registered_command(
             scope,
         };
     }
-    if same_file(Path::new(found), mcp_source) {
+    if same_program(Path::new(found), mcp_source) {
         return match mode {
             CommandMode::Absolute => Registration::Current { scope },
             CommandMode::Portable => Registration::LegacyAbsolute {
@@ -3496,7 +3521,7 @@ fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String
     let local_bin_mcp = link_path(&env.home, "waylode-mcp");
     let command = match env.command_mode {
         CommandMode::Portable => {
-            if !same_file(&local_bin_mcp, mcp) {
+            if !same_program(&local_bin_mcp, mcp) {
                 return Err(format!(
                     "Portable mode requires {} to resolve to {}; link failed or points elsewhere.",
                     local_bin_mcp.display(),
@@ -4767,7 +4792,11 @@ mod unified_plugin_and_prompt_tests {
         // 1b. Shadowed PATH fails closed with Blocked actions and remediation commands.
         let shadow_bin = dir.path().join("shadow-bin");
         std::fs::create_dir_all(&shadow_bin).unwrap();
-        std::fs::write(shadow_bin.join("waylode-mcp"), b"#!/bin/sh\n# stale").unwrap();
+        std::fs::write(
+            shadow_bin.join(link_dest_name("waylode-mcp")),
+            b"#!/bin/sh\n# stale",
+        )
+        .unwrap();
         let shadowed_path = std::env::join_paths([&shadow_bin, &local_bin]).unwrap();
         let shadowed_env = ConnectEnv {
             path_env: Some(shadowed_path),
