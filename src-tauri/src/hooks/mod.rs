@@ -17423,7 +17423,8 @@ done
 
         let facts = collision_facts(&risk, repo.path(), "cross.rs", &no_sessions);
 
-        // 1. Off -> advisory only.
+        // 1. Off -> the guard adds nothing. The lane declared this file, and a
+        //    declared claim asks in every mode (Settings says so).
         let (off_w, off_e) = claim_guard_decision(
             &facts,
             &notices,
@@ -17436,7 +17437,12 @@ done
                 .hook_specific_output
                 .as_ref()
                 .and_then(|s| s.permission_decision),
-            None
+            Some(PermissionDecision::Ask)
+        );
+        assert!(
+            !said(&off_w).contains("is actively claimed in another worktree"),
+            "{}",
+            said(&off_w)
         );
 
         // 2. Ask -> PermissionDecision::Ask naming lane, branch, and age (waived by bypassPermissions).

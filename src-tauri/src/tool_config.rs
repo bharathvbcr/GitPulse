@@ -2680,8 +2680,9 @@ pub struct ToolConfig {
     pub shared_checkout_guard: SharedCheckoutGuardMode,
     /// What `collision-guard` does when another live session holds a fresh
     /// (< 5 min) claim on the same path in a different worktree (`off`, `ask`,
-    /// `enforce`; default `ask`). Stored as its own top-level key so older
-    /// builds keep it in `unknown`.
+    /// `enforce`; default `ask`). A claim that session's lane declared asks in
+    /// every mode. Stored as its own top-level key so older builds keep it in
+    /// `unknown`.
     #[serde(
         default,
         deserialize_with = "lenient_cross_worktree_claim_guard",

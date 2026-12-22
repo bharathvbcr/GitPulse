@@ -23,7 +23,7 @@
     {
       value: "off",
       label: "Off",
-      title: "Advisory notice only — allow the edit without prompting",
+      title: "Do not prompt because a live session holds a claim",
     },
     {
       value: "ask",
@@ -111,7 +111,8 @@
     <p class="text-textMuted text-micro leading-snug">
       When a live agent session in a sibling worktree holds a fresh claim on the same path:
       <strong>Ask</strong> (default) prompts before editing, <strong>Enforce</strong> blocks
-      divergent parallel edits, and <strong>Off</strong> leaves it advisory.
+      divergent parallel edits, and <strong>Off</strong> does neither. Whatever is chosen, Waylode
+      still asks before an edit to a file that an agent in another worktree has declared as its own.
     </p>
   </div>
 
