@@ -25,9 +25,9 @@ use crate::engine::git_cli::{git_text, git_text_network, validate_repo};
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::process::run_command_in;
 use crate::engine::worktree::{
-    add_worktree_argv_configured, add_worktree_configured, prune_worktree_argv,
-    read_worktree_entries, remove_worktree_argv, resolve_worktree_path_for_branch,
-    worktree_list_porcelain_argv, DevmapMode, ParsedWorktree, WorktreeCreated,
+    add_worktree_argv_configured, add_worktree_configured, read_worktree_entries,
+    remove_worktree_argv, resolve_worktree_path_for_branch, worktree_list_porcelain_argv,
+    DevmapMode, ParsedWorktree, WorktreeCreated,
 };
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
@@ -343,6 +343,12 @@ fn create_worktree(
     if let Err(error) = judge(&repo_key, &argv, gate) {
         return Err(rollback(attempt, error, gate));
     }
+    // `git worktree add` accepts an empty directory somebody else made, and a
+    // rollback would then remove it. Making the directory here, in one step
+    // that fails if anything is at the path, is what makes it this call's.
+    if let Err(error) = claim_target(Path::new(&target)) {
+        return Err(rollback(attempt, error, gate));
+    }
     let mut refuse_sparse = |args: &[&str]| -> Result<(), CommandError> {
         Err(CommandError::plain(format!(
             "pull-request worktrees are full checkouts; refused git {}",
@@ -364,14 +370,16 @@ fn create_worktree(
         &mut refuse_sparse,
     ) {
         // Only an add that returned is this call's worktree. A failed add
-        // removes nothing: git cleans up its own failed add, and a directory
-        // found at the target (planted after the check, or made by another
-        // process) is never this call's to delete.
+        // removes at most the empty directory made above: git cleans up its
+        // own failed add, and `remove_dir` leaves anything that holds a file.
         Ok(created) => {
             attempt.owns_worktree = true;
             created
         }
-        Err(error) => return Err(rollback(attempt, PrWorktreeError::Command(error), gate)),
+        Err(error) => {
+            let _ = std::fs::remove_dir(&target);
+            return Err(rollback(attempt, PrWorktreeError::Command(error), gate));
+        }
     };
 
     let mut update_error = None;
@@ -388,6 +396,28 @@ fn create_worktree(
     let mut opened = opened_from(target, branch, false, head_oid, view, Some(created));
     opened.update_error = update_error;
     Ok(opened)
+}
+
+/// Makes the empty directory the worktree goes into. Fails if anything is
+/// already there, so a directory this call did not make is never its worktree.
+fn claim_target(target: &Path) -> Result<(), PrWorktreeError> {
+    let made = target
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::create_dir(target));
+    made.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            refused(
+                PrWorktreeRefusalCode::TargetExists,
+                format!("Worktree path already exists: {}", target.display()),
+            )
+        } else {
+            PrWorktreeError::Command(CommandError::plain(format!(
+                "Cannot create the worktree directory {}: {error}",
+                target.display()
+            )))
+        }
+    })
 }
 
 /// Creates `refs/heads/pr/N` at this call's staging commit, only if the branch
@@ -756,11 +786,6 @@ fn judge(repo_key: &str, argv: &[String], gate: Gate<'_>) -> Result<(), PrWorktr
     gate(repo_key, &refs).map_err(|message| PrWorktreeError::Command(CommandError::plain(message)))
 }
 
-fn run_git(cwd: &Path, argv: &[String]) {
-    let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
-    let _ = git_text(cwd, &args);
-}
-
 /// Deletes `spec` when it is present. A refused gate returns the refusal and
 /// does not spawn the deleting git. A git failure after an allowed gate is
 /// ignored: the caller decides whether that refusal fails the open.
@@ -807,18 +832,29 @@ fn rollback_staging(attempt: &Attempt, gate: Gate<'_>) -> Result<(), PrWorktreeE
 /// returned (never a directory it merely found), the branch it created while
 /// that branch still points at its own staging commit and no worktree holds
 /// it, and its own staging ref.
+///
+/// The worktree has been on disk, and in every other process's listing, for as
+/// long as the fetch took. So it is removed without `--force`: git refuses when
+/// it holds a modified or untracked file, the worktree stays, and the error
+/// says so. No `git worktree prune` follows: the removal deletes this
+/// worktree's record itself, and a prune would delete the record of every
+/// other worktree whose directory is away, such as one on an unmounted disk.
 fn rollback(attempt: &Attempt, origin: PrWorktreeError, gate: Gate<'_>) -> PrWorktreeError {
+    let mut origin = origin;
     if attempt.owns_worktree {
-        let remove = remove_worktree_argv(&attempt.target, true);
+        let remove = remove_worktree_argv(&attempt.target, false);
         if let Err(error) = judge(&attempt.repo_key, &remove, gate) {
             return cleanup_refused(origin, error_text(&error));
         }
-        run_git(&attempt.repo, &remove);
-        let prune = prune_worktree_argv();
-        if let Err(error) = judge(&attempt.repo_key, &prune, gate) {
-            return cleanup_refused(origin, error_text(&error));
+        let args: Vec<&str> = remove.iter().skip(1).map(String::as_str).collect();
+        if let Err(error) = git_text(&attempt.repo, &args) {
+            origin = PrWorktreeError::Command(CommandError::plain(format!(
+                "{}; the new worktree at {} was kept: {}",
+                error_text(&origin),
+                attempt.target,
+                bounded_error(error.into_message())
+            )));
         }
-        run_git(&attempt.repo, &prune);
     }
     if attempt.created_branch && attempt.fetched_staging {
         let branch_ref = format!("refs/heads/{}", attempt.branch);
@@ -903,6 +939,8 @@ fn same_path(left: &Path, right: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn refusal(error: &PrWorktreeError) -> &PrWorktreeRefusal {
@@ -1002,6 +1040,11 @@ mod tests {
     #[cfg(unix)]
     fn real_gate(repo: &str, argv: &[&str]) -> Result<(), String> {
         crate::harness::guard_command(repo, argv).map(|_| ())
+    }
+
+    #[cfg(unix)]
+    fn is_worktree_add(argv: &[&str]) -> bool {
+        argv.first() == Some(&"git") && argv.get(1) == Some(&"worktree") && argv.contains(&"add")
     }
 
     #[cfg(unix)]
@@ -1868,26 +1911,135 @@ exec "$real" "$@"
             false,
             |case| {
                 let target = resolve_worktree_path_for_branch(&case.repo_s, "pr/7", None).unwrap();
-                let planted = target.clone();
-                let gate = move |repo: &str, argv: &[&str]| {
-                    let adding = argv.first() == Some(&"git")
-                        && argv.get(1) == Some(&"worktree")
-                        && argv.contains(&"add");
-                    if adding && !planted.exists() {
-                        std::fs::create_dir_all(&planted).unwrap();
-                        std::fs::write(planted.join("keep-me"), "user work").unwrap();
+                // Planting happens at the add's gate. An open that stops sooner
+                // never planted anything, and must not read as a deletion.
+                let planted = AtomicBool::new(false);
+                let gate = |repo: &str, argv: &[&str]| {
+                    if is_worktree_add(argv) && !planted.swap(true, Ordering::SeqCst) {
+                        std::fs::create_dir_all(&target).unwrap();
+                        std::fs::write(target.join("keep-me"), "user work").unwrap();
                     }
                     real_gate(repo, argv)
                 };
-                let result = open_pull_request_worktree(&case.repo_s, 7, false, false, &gate);
-                assert!(result.is_err(), "git cannot add into a populated directory");
+                let error = open_pull_request_worktree(&case.repo_s, 7, false, false, &gate)
+                    .expect_err("a directory was already at the target");
+                assert!(
+                    planted.load(Ordering::SeqCst),
+                    "the open stopped before `git worktree add`, so this test checked nothing: {}",
+                    error_text(&error)
+                );
                 assert!(
                     target.join("keep-me").is_file(),
-                    "rollback deleted {} which this call did not create",
-                    target.display()
+                    "rollback deleted {} which this call did not create (the open said: {})",
+                    target.display(),
+                    error_text(&error)
                 );
                 assert!(ref_absent(&case.repo, "refs/heads/pr/7"));
                 assert!(staging_refs(&case.repo).is_empty());
+            },
+        );
+    }
+
+    /// Refuses the fast-forward, after `before_merge` has run. The new worktree
+    /// is on disk by then, and has been for as long as the fetch took.
+    #[cfg(unix)]
+    fn refused_fast_forward(case: &Case, before_merge: impl Fn()) -> PrWorktreeError {
+        let _ahead = publish_fast_forward(case);
+        let gate = |_: &str, argv: &[&str]| -> Result<(), String> {
+            if argv.first() == Some(&"git") && argv.get(1) == Some(&"merge") {
+                before_merge();
+                return Err("fast-forward refused".into());
+            }
+            Ok(())
+        };
+        let error = open_pull_request_worktree(&case.repo_s, 7, false, false, &gate)
+            .expect_err("the fast-forward gate must refuse");
+        refuses_message(&error, "fast-forward refused");
+        error
+    }
+
+    /// The new worktree is visible while the fetch runs, and another process
+    /// can start working in it. Rollback must not delete that work, and must
+    /// say the worktree is still there.
+    #[cfg(unix)]
+    #[test]
+    fn rollback_keeps_a_new_worktree_somebody_has_worked_in() {
+        with_pr_repo(
+            "https://github.com/acme/gitpulse.git",
+            false,
+            false,
+            |case| {
+                let target = resolve_worktree_path_for_branch(&case.repo_s, "pr/7", None).unwrap();
+                let error = refused_fast_forward(case, || {
+                    std::fs::write(target.join("keep-me"), "user work").unwrap()
+                });
+                assert!(
+                    target.join("keep-me").is_file(),
+                    "rollback deleted work in {}",
+                    target.display()
+                );
+                refuses_message(&error, "was kept");
+                assert_eq!(worktree_count(&case.repo), 2);
+            },
+        );
+    }
+
+    /// `git worktree add` accepts an empty directory it did not make. That
+    /// directory is somebody else's: the open refuses it and leaves it.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_directory_found_at_the_target_is_refused_and_kept() {
+        with_pr_repo(
+            "https://github.com/acme/gitpulse.git",
+            false,
+            false,
+            |case| {
+                let _ahead = publish_fast_forward(case);
+                let target = resolve_worktree_path_for_branch(&case.repo_s, "pr/7", None).unwrap();
+                let gate = |_: &str, argv: &[&str]| -> Result<(), String> {
+                    if is_worktree_add(argv) {
+                        std::fs::create_dir_all(&target).unwrap();
+                    }
+                    if argv.first() == Some(&"git") && argv.get(1) == Some(&"merge") {
+                        return Err("fast-forward refused".into());
+                    }
+                    Ok(())
+                };
+                let error = open_pull_request_worktree(&case.repo_s, 7, false, false, &gate)
+                    .expect_err("the open must not succeed");
+                assert!(
+                    target.is_dir(),
+                    "rollback deleted {} which this call did not create",
+                    target.display()
+                );
+                assert_eq!(refusal(&error).code, PrWorktreeRefusalCode::TargetExists);
+                assert_eq!(worktree_count(&case.repo), 1);
+            },
+        );
+    }
+
+    /// Another worktree whose directory is missing right now (an unmounted
+    /// disk) keeps its record: a rollback removes only its own.
+    #[cfg(unix)]
+    #[test]
+    fn rollback_keeps_the_record_of_another_worktree_that_is_away() {
+        with_pr_repo(
+            "https://github.com/acme/gitpulse.git",
+            false,
+            false,
+            |case| {
+                let other = case.repo.with_file_name("other");
+                let away = case.repo.with_file_name("away");
+                let other_s = other.to_str().unwrap();
+                git_text(&case.repo, &["worktree", "add", "-b", "other", other_s]).unwrap();
+                refused_fast_forward(case, || std::fs::rename(&other, &away).unwrap());
+                let target = resolve_worktree_path_for_branch(&case.repo_s, "pr/7", None).unwrap();
+                assert!(!target.exists(), "its own worktree is removed");
+                assert_eq!(
+                    worktree_count(&case.repo),
+                    2,
+                    "the other worktree's record was pruned"
+                );
             },
         );
     }
@@ -1899,7 +2051,6 @@ exec "$real" "$@"
     #[cfg(unix)]
     #[test]
     fn a_concurrent_open_of_the_same_pull_request_keeps_one_worktree() {
-        use std::sync::atomic::AtomicBool;
         use std::sync::mpsc::channel;
         use std::sync::Mutex;
         with_pr_repo(
