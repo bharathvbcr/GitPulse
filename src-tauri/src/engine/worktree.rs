@@ -16754,57 +16754,77 @@ some-future-field whatever
     /// still applies: nothing is moved and the deleter is not called.
     #[test]
     fn a_file_whose_ignore_rule_is_gone_keeps_its_worktree() {
-        let (_tmp, repo, lane) = lane_with_an_included_ignore_rule();
-        let lane_text = lane.to_str().unwrap();
+        let (dir, wt, included) = lane_with_an_included_ignore_rule();
+        let lane = wt.path().to_str().unwrap();
         // Whatever an earlier look at the worktree keeps is kept now.
-        assert_eq!(changed_paths(lane_text).unwrap().0, Vec::<String>::new());
-        std::fs::write(repo.join("../included"), "").unwrap();
+        assert_eq!(changed_paths(lane).unwrap().0, Vec::<String>::new());
+        std::fs::write(included.path(), "").unwrap();
 
         assert_eq!(
-            changed_paths_before_removal(lane_text).unwrap().0,
+            changed_paths_before_removal(lane).unwrap().0,
             ["hidden.txt"]
         );
         assert_eq!(
-            user_changed_paths_before_removal(lane_text).unwrap().0,
+            user_changed_paths_before_removal(lane).unwrap().0,
             ["hidden.txt"]
         );
-        remove_worktree(repo.to_str().unwrap(), lane_text, false)
+        remove_worktree(dir.path().to_str().unwrap(), lane, false)
             .expect_err("the file would be gone");
         assert_eq!(
-            std::fs::read_to_string(lane.join("hidden.txt")).unwrap(),
+            std::fs::read_to_string(wt.path().join("hidden.txt")).unwrap(),
             "work\n"
         );
     }
 
-    /// A linked worktree with `hidden.txt`, ignored only through a rule in a file that the
-    /// repository's configuration includes.
-    fn lane_with_an_included_ignore_rule() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let repo = root.join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        for args in [
-            &["init", "-q", "-b", "main"][..],
-            &["config", "user.name", "T"],
-            &["config", "user.email", "t@example.com"],
-            &["commit", "-q", "--allow-empty", "-m", "base"],
-            &["worktree", "add", "-q", "-b", "lane", "../lane"],
-        ] {
-            crate::test_support::git_in(&repo, args);
-        }
-        let rules = root.join("rules");
-        std::fs::write(&rules, "hidden.txt\n").unwrap();
-        let excludes = format!("[core]\n\texcludesFile = {:?}\n", rules);
-        std::fs::write(root.join("included"), excludes).unwrap();
-        let included = root.join("included");
-        crate::test_support::git_in(
-            &repo,
-            &["config", "include.path", included.to_str().unwrap()],
+    /// The same for the removal after a merge, which is forced: Git would not refuse it.
+    #[test]
+    fn a_forced_removal_after_a_merge_keeps_a_file_whose_ignore_rule_is_gone() {
+        let (dir, wt, included) = lane_with_an_included_ignore_rule();
+        let lane = wt.path().to_str().unwrap();
+        assert_eq!(changed_paths(lane).unwrap().0, Vec::<String>::new());
+        std::fs::write(included.path(), "").unwrap();
+        let merged = merge_and_teardown_with(
+            dir.path().to_str().unwrap(),
+            lane,
+            Some("main"),
+            false,
+            None,
+            &mut allow_all,
+            &mut |_| {},
         );
-        let lane = root.join("lane");
-        std::fs::write(lane.join("hidden.txt"), "work\n").unwrap();
-        crate::test_support::trust_repo(&repo);
-        (tmp, repo, lane)
+        if let Ok(result) = &merged {
+            assert!(!result.worktree_removed, "{result:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(wt.path().join("hidden.txt")).unwrap(),
+            "work\n"
+        );
+        assert!(branch_exists(dir.path(), "feature-x"));
+    }
+
+    /// [`teardown_fixture`] whose worktree holds `hidden.txt`, ignored only by a rule that
+    /// a configuration file outside the repository names. Returns that file as well.
+    fn lane_with_an_included_ignore_rule() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        tempfile::NamedTempFile,
+    ) {
+        let (dir, wt) = teardown_fixture(None);
+        let rules = dir.path().join(".git/ignore-rules");
+        std::fs::write(&rules, "hidden.txt\n").unwrap();
+        let included = tempfile::NamedTempFile::new().unwrap();
+        let excludes = rules.to_str().unwrap().replace('\\', "/");
+        std::fs::write(
+            included.path(),
+            format!("[core]\n\texcludesFile = \"{excludes}\"\n"),
+        )
+        .unwrap();
+        let include = included.path().to_str().unwrap();
+        crate::test_support::git_in(dir.path(), &["config", "include.path", include]);
+        crate::test_support::trust_repo(dir.path());
+        crate::test_support::trust_repo(wt.path());
+        std::fs::write(wt.path().join("hidden.txt"), "work\n").unwrap();
+        (dir, wt, included)
     }
 
     #[test]
