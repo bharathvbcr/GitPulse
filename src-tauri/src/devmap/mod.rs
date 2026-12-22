@@ -1,14 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Shell out to the installed `devmap` CLI for operations Waylode cannot do
-//! in-process, and read the consumer `repo_map.json` navigator artifact.
+//! Shell out to the installed `devmap` CLI for operations Waylode delegates
+//! out-of-process (full repository indexing and CLI `preview`), and read the
+//! consumer `repo_map.json` navigator artifact.
 //!
-//! Waylode links `devmap-query` / `devmap-store` with `default-features =
-//! false`, so it can *read* a map but cannot build one or run `preview` (both
-//! need the parse frontend). The installed CLI always matches the schema on
-//! disk; this module is the seam that keeps that true without pulling
-//! tree-sitter into the app binary.
+//! Waylode links `devmap-query` with the `parse` feature enabled so in-process
+//! merge-queue planning (`plan_merge_queue`) has full AST delta extraction,
+//! semantic filtering, and declaration-change verification with no external
+//! daemon. Full map builds (`build` / `refresh`) and CLI `preview` remain
+//! delegated to the installed `devmap` CLI through this module so repository
+//! indexing stays out of the desktop/headless app lifecycle.
 
 pub mod cli;
 pub mod diagnostics;
