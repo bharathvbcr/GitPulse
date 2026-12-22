@@ -80,6 +80,10 @@ pub struct TerminalResume {
     pub session_id: String,
     #[serde(default)]
     pub fork: bool,
+    /// The person was told that an older terminal host could not be asked whether
+    /// it still runs this conversation, and reopens it regardless.
+    #[serde(default)]
+    pub acknowledge_uncertain: bool,
 }
 
 /// Recovery row projected to the frontend "Reopen N agents" banner and Health.
@@ -322,6 +326,8 @@ pub struct SpawnHints {
     pub native_id: Option<String>,
     pub mode: Option<String>,
     pub reopen_row_id: Option<String>,
+    /// The earlier conversation it continues, unless as a fork.
+    pub resumes: Option<Resumes>,
     /// The logical launcher, named by the caller that chose it. It is never
     /// read back from the spawned program, whose name says nothing about what
     /// the caller meant it to be (an ssh tab for a remote agent is a Claude
@@ -330,6 +336,15 @@ pub struct SpawnHints {
     pub launcher: Option<super::session_identity::Launcher>,
     /// Where the session runs. Absent means this Mac.
     pub placement: Option<super::session_identity::Placement>,
+}
+
+/// A conversation a new session continues, by its id and the row it was found in.
+#[derive(Debug, Clone, Default)]
+pub struct Resumes {
+    pub conversation: String,
+    pub row_id: Option<String>,
+    /// See [`TerminalResume::acknowledge_uncertain`]. Never set for an agent.
+    pub acknowledged: bool,
 }
 
 struct LedgerState {
@@ -1234,19 +1249,28 @@ impl SessionLedger {
             .copied()
     }
 
-    /// Why no agent may resume the conversation `native_id`: another host runs
-    /// it, or may. Only a person can decide to reopen it regardless.
-    pub fn conversation_elsewhere(&self, native_id: &str) -> Option<&'static str> {
+    /// The terminals of the conversation `resumes` that the last reconcile left to
+    /// another host.
+    pub(crate) fn left_elsewhere(&self, resumes: &Resumes) -> HashSet<String> {
+        let named = |row: &StoredRow| {
+            resumes.row_id.as_deref() == Some(row.row_id.as_str())
+                || conversation_key(row)
+                    .is_some_and(|(_, id)| id.eq_ignore_ascii_case(&resumes.conversation))
+        };
         let guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.entries.iter().find_map(|entry| match entry {
-            Entry::Valid(row) if row.native_id.as_deref() == Some(native_id) => {
-                self.elsewhere_reason(row)
-            }
-            _ => None,
-        })
+        guard
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Valid(row) if named(row) && self.elsewhere_reason(row).is_some() => {
+                    row.terminal_id.clone()
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// [`Self::reconcile_startup_with`] for the sessions in `only`, when given:
@@ -1427,7 +1451,7 @@ impl SessionLedger {
                     }
                     let offer = project_valid_row_with_status(row, check);
                     found = Some(match self.elsewhere_reason(row) {
-                        Some(reason) => left_elsewhere(offer, reason),
+                        Some(reason) => offer_elsewhere(offer, reason),
                         None => offer,
                     });
                     break;
@@ -1532,7 +1556,7 @@ impl SessionLedger {
                     // Alive on a host this one is not, or perhaps: shown.
                     if let Some(reason) = self.elsewhere_reason(row) {
                         if !reopening.contains(row.row_id.as_str()) {
-                            offers.push(left_elsewhere(offer_of(row), reason));
+                            offers.push(offer_elsewhere(offer_of(row), reason));
                         }
                         continue;
                     }
@@ -1978,7 +2002,7 @@ fn project_valid_row_with_status(
 
 /// The offer of a session left to another host for `reason`: a second copy would
 /// resume the same conversation twice.
-fn left_elsewhere(offer: SessionLedgerOffer, reason: &str) -> SessionLedgerOffer {
+fn offer_elsewhere(offer: SessionLedgerOffer, reason: &str) -> SessionLedgerOffer {
     SessionLedgerOffer {
         unverified: offer.resumable && reason == UNVERIFIED_HOST_REASON,
         resumable: false,

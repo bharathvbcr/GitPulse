@@ -1205,9 +1205,12 @@ mod earlier_hosts {
 
         /// A run in `root` that an app which is gone launched.
         fn left(&self, id: &str, child: Option<(u32, String)>) {
+            self.left_by(reaped().0, id, child);
+        }
+
+        fn left_by(&self, app: u32, id: &str, child: Option<(u32, String)>) {
             prepare(&self.state, &self.root, id).unwrap();
-            let (gone, _) = reaped();
-            strand(&self.state, id, &format!("native-{gone}-1-1"), child);
+            strand(&self.state, id, &format!("native-{app}-1-1"), child);
         }
 
         fn release(&self, id: &str, acknowledged: bool) -> Value {
@@ -1286,7 +1289,12 @@ mod earlier_hosts {
         assert_eq!(answer["released"], true, "{answer}");
         assert_eq!(answer["item"]["outcome_uncertain"], true);
 
+        // The app that left it had the process id that this one has now.
         let me = std::process::id();
+        board.left_by(me, "same-pid", None);
+        assert_eq!(board.release("same-pid", false)["uncertain"], true);
+        assert_eq!(board.release("same-pid", true)["released"], true);
+
         let birth = process_birth::read(me).unwrap();
         board.left("alive", Some((me, birth)));
         let answer = board.release("alive", true);

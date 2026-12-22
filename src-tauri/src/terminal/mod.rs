@@ -4779,30 +4779,72 @@ pub(crate) struct EarlierRuns {
     pub(crate) unknown: bool,
 }
 
-/// Asks the hosts of earlier versions now, within some seconds: what they listed
-/// before may have ended since.
+/// The longest that asking the hosts of earlier versions again may take, all of
+/// them together. A window gives up on a start after 15 s and on a request to
+/// the task board after 30 s.
+const ASK_EARLIER_AGAIN: Duration = Duration::from_secs(6);
+
+/// Asks the hosts of earlier versions now: what they listed before may have ended
+/// since. All that is not known within `within` is unknown.
+#[cfg(unix)]
+fn earlier_hosts_now(state: &TerminalSessions, within: Duration) -> (Vec<LegacyHostReport>, bool) {
+    let (hosts, unknown) = state
+        .host
+        .earlier_hosts_now(within)
+        .unwrap_or((Vec::new(), true));
+    let unverified = foreign_holds(&hosts).unverified;
+    (hosts, unknown || unverified)
+}
+
+#[cfg(not(unix))]
+fn earlier_hosts_now(_: &TerminalSessions, _: Duration) -> (Vec<LegacyHostReport>, bool) {
+    (Vec::new(), false)
+}
+
 pub(crate) fn earlier_runs(state: &TerminalSessions) -> EarlierRuns {
+    earlier_runs_within(state, ASK_EARLIER_AGAIN)
+}
+
+fn earlier_runs_within(state: &TerminalSessions, within: Duration) -> EarlierRuns {
+    let (hosts, unknown) = earlier_hosts_now(state, within);
     #[cfg(unix)]
-    {
-        let (hosts, unknown) = state.host.earlier_hosts_now();
-        EarlierRuns {
-            unknown: unknown || foreign_holds(&hosts).unverified,
-            listed: hosts
-                .into_iter()
-                .filter_map(|host| match host.status {
-                    host::legacy::LegacyStatus::Listed { sessions, .. } => Some(sessions),
-                    _ => None,
-                })
-                .flatten()
-                .filter_map(|session| session.run_id)
-                .collect(),
-        }
-    }
+    let listed = hosts
+        .into_iter()
+        .filter_map(|host| match host.status {
+            host::legacy::LegacyStatus::Listed { sessions, .. } => Some(sessions),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|session| session.run_id)
+        .collect();
     #[cfg(not(unix))]
-    {
-        let _ = state;
-        EarlierRuns::default()
+    let listed = {
+        drop(hosts);
+        std::collections::HashSet::new()
+    };
+    EarlierRuns { listed, unknown }
+}
+
+/// Refuses to start a second agent on a conversation whose session the ledger left
+/// to the host of an earlier version. That host is asked now: the ledger's answer
+/// may be old. One that lists the session is not overruled; one that cannot be
+/// asked is, when the person confirmed it.
+fn refuse_running_elsewhere(
+    state: &TerminalSessions,
+    resumes: &session_ledger::Resumes,
+) -> Result<(), &'static str> {
+    let left = state.session_ledger.left_elsewhere(resumes);
+    if left.is_empty() {
+        return Ok(());
     }
+    let (hosts, unknown) = earlier_hosts_now(state, ASK_EARLIER_AGAIN);
+    if !foreign_holds(&hosts).held.is_disjoint(&left) {
+        return Err(session_ledger::OLDER_HOST_REASON);
+    }
+    if unknown && !resumes.acknowledged {
+        return Err(session_ledger::UNVERIFIED_HOST_REASON);
+    }
+    Ok(())
 }
 
 /// Whether the terminal host still holds the PTY session of `run_id`, dead or not.
@@ -5841,6 +5883,9 @@ pub(crate) fn spawn_at_with_isolation(
 
     validate_pty_options(program.as_deref(), args.as_deref(), env.as_ref())?;
     let (repo, start) = place.resolve()?;
+    if let Some(resumes) = &hints.resumes {
+        refuse_running_elsewhere(state, resumes).map_err(CommandError::plain)?;
+    }
     // An agent CLI or any orchestrated child is a launch the load governor may
     // refuse under severe memory pressure; the user's own interactive shell
     // (no program and not orchestrated) is never gated.

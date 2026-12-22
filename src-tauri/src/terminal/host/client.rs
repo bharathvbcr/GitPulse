@@ -761,13 +761,29 @@ impl HostClient {
         self.inner.rescan()
     }
 
-    /// [`Self::legacy_rescan`], and whether an earlier host may hold more than
-    /// is listed: a folder could not be looked in, or none was asked yet.
-    pub(crate) fn earlier_hosts_now(&self) -> (Vec<super::legacy::LegacyHostReport>, bool) {
-        let asked = self.inner.earlier.wait(earlier::WAIT);
-        self.inner.rescan();
-        let (hosts, unknown) = self.inner.earlier.hosts_and_unknown();
-        (hosts, unknown || !asked)
+    /// [`Self::legacy_rescan`], and whether an earlier host may hold more than is
+    /// listed because a folder could not be looked in. `None` when all of it took
+    /// longer than `within`; what it finds later is recorded all the same.
+    pub(crate) fn earlier_hosts_now(
+        &self,
+        within: Duration,
+    ) -> Option<(Vec<super::legacy::LegacyHostReport>, bool)> {
+        let inner = Arc::clone(&self.inner);
+        let (tell, told) = mpsc::channel();
+        let spawned = crate::supervisor::spawn_one_of_many(
+            "terminal-earlier-ask",
+            "earlier terminal hosts",
+            move || {
+                if inner.earlier.wait(earlier::WAIT) {
+                    inner.rescan();
+                    let _ = tell.send(inner.earlier.hosts_and_unknown());
+                }
+            },
+        );
+        if let Err(error) = spawned {
+            log::warn!(target: "terminal", "earlier terminal hosts could not be asked: {error}");
+        }
+        told.recv_timeout(within).ok()
     }
 
     fn legacy_dirs_for(&self, protocol: u32) -> Vec<PathBuf> {

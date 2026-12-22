@@ -2107,6 +2107,10 @@
             cfg.args = decided.args;
             hostedId = decided.sessionId;
             spawnResume = decided.resume;
+            // Only for the reopen the person confirmed, not a later restart.
+            if (spawnResume && reopenRowId && resume?.acknowledgeUncertain) {
+              spawnResume = { ...spawnResume, acknowledge_uncertain: true };
+            }
           }
           if (attachTo) {
             return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId: attachTo, rows, cols, onOutput }));

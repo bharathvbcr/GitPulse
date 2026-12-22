@@ -150,6 +150,15 @@ pub async fn cmd_terminal_spawn(
             args,
         )
         .map_err(CommandError::plain)?;
+        let resumes =
+            resume
+                .as_ref()
+                .filter(|r| !r.fork)
+                .map(|r| crate::terminal::session_ledger::Resumes {
+                    conversation: r.session_id.clone(),
+                    row_id: reopen_row_id.clone(),
+                    acknowledged: r.acknowledge_uncertain,
+                });
         let native_id = if is_fork {
             session_id
         } else {
@@ -172,6 +181,7 @@ pub async fn cmd_terminal_spawn(
                 native_id,
                 mode: permission_mode,
                 reopen_row_id: reopen_row_id.clone(),
+                resumes,
                 // The launcher the tab strip asked for, by name. A program that
                 // is not one of those names is a shell, whatever it is called.
                 launcher: program

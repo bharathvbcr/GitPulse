@@ -37,6 +37,8 @@ export type SessionEndState =
 export interface TerminalResume {
   session_id: string;
   fork: boolean;
+  /** See `ResumeLaunch.acknowledgeUncertain`. The backend asks the host again and may still refuse. */
+  acknowledge_uncertain?: true;
 }
 
 /** One recovery row projected from the durable backend ledger. */
@@ -366,14 +368,14 @@ export async function reopenSessionLedgerOffer(
   }
 
   const latest = checked.offer;
-  const mayReopen = latest.resumable || (latest.unverified === true && await (deps.confirm ?? askConfirm)({
+  const confirmed = !latest.resumable && latest.unverified === true && await (deps.confirm ?? askConfirm)({
     title: "Reopen this session anyway?",
     message: `${latest.reason ?? ""} If it is, two agents would continue the same conversation.`,
     confirmLabel: "Reopen",
     cancelLabel: "Keep waiting",
     destructive: true,
-  }));
-  if (!mayReopen || !latest.native_id) {
+  });
+  if (!(latest.resumable || confirmed) || !latest.native_id) {
     const error = latest.last_error ?? latest.reason ?? "Session cannot be reopened.";
     return { reopened: false, offer: latest, error };
   }
@@ -416,6 +418,7 @@ export async function reopenSessionLedgerOffer(
         sessionId: latest.native_id,
         mode,
         ledgerRowId: latest.row_id,
+        ...(confirmed ? { acknowledgeUncertain: true as const } : {}),
       },
       ...(latest.start_dir ? { startDir: latest.start_dir } : {}),
     });
