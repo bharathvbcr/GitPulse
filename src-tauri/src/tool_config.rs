@@ -4161,6 +4161,20 @@ const PROMPT_ENV_VALUE_CHARS: usize = 120;
 /// with a note when long, and hidden when the ledger's redactor takes it for a
 /// secret. Against `before`, what is new, changed or gone is said, so a change to a
 /// hidden value still shows.
+/// Whether `name` ends in a word for a password that the shared redaction table leaves out,
+/// because in a log or a JSON document it is too short a hint. `PWD` and `OLDPWD` are the
+/// shell's directories.
+fn is_password_variable(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if matches!(name.as_str(), "pwd" | "oldpwd") {
+        return false;
+    }
+    let last = name.rsplit(['_', '-', '.']).next().unwrap_or_default();
+    matches!(last, "pass" | "pwd" | "pw" | "passphrase" | "passcode")
+        || last.ends_with("password")
+        || last.ends_with("passwd")
+}
+
 fn format_launcher_env_for_prompt(
     before: Option<&std::collections::BTreeMap<String, String>>,
     env: &std::collections::BTreeMap<String, String>,
@@ -4169,11 +4183,22 @@ fn format_launcher_env_for_prompt(
         .iter()
         .map(|(name, value)| {
             let assignment = format!("{name}={value}");
+            let masked = crate::ledger::redact::text(value);
             let mut notes = Vec::new();
-            let shown = if crate::ledger::redact::text(&assignment) != assignment {
+            // A name that says password hides the whole value, and so does a value that is a
+            // secret and nothing else. A secret among other words is masked where it stands:
+            // the rest is what the program will do.
+            let whole = is_password_variable(name)
+                || crate::ledger::redact::text(&assignment) != format!("{name}={masked}")
+                || (masked != *value && !value.contains([' ', '/', '@']));
+            let shown = if whole {
                 notes.push("looks like a secret".to_string());
                 "<hidden>".to_string()
             } else {
+                if masked != *value {
+                    notes.push("a secret in it is hidden".to_string());
+                }
+                let value = &masked;
                 let total = value.chars().count();
                 if total > PROMPT_ENV_VALUE_CHARS {
                     notes.push(format!(
@@ -8702,6 +8727,71 @@ mod model_setting_tests {
             assert!(changed.contains(r#"ADDED="2" (new)"#), "{changed}");
             assert!(changed.contains("OLD (removed)"), "{changed}");
         });
+    }
+
+    /// The prompt hides the secret and shows the rest: what a hidden value would do is what
+    /// the person is being asked about.
+    #[test]
+    fn the_launch_prompt_masks_the_secret_and_not_the_option() {
+        let shown = |name: &str, value: &str| {
+            format_launcher_env_for_prompt(
+                None,
+                &std::collections::BTreeMap::from([(name.to_string(), value.to_string())]),
+            )
+        };
+        for name in [
+            "DB_PASS",
+            "MYSQL_PWD",
+            "db_pass",
+            "SSH_PASSPHRASE",
+            "PGPASSWORD",
+            "DB_PW",
+        ] {
+            let line = shown(name, "hunter2");
+            assert_eq!(line, format!("{name}=<hidden> (looks like a secret)"));
+        }
+        for (name, value) in [
+            ("PWD", "/work"),
+            ("OLDPWD", "/work"),
+            ("COMPASS", "north"),
+            ("BYPASS", "1"),
+        ] {
+            assert_eq!(shown(name, value), format!("{name}={value:?}"));
+        }
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        for (value, kept) in [
+            (
+                "--require ./evil.js --token s3cretvalue".to_string(),
+                "--require ./evil.js",
+            ),
+            (
+                format!("--require ./evil.js {token}"),
+                "--require ./evil.js",
+            ),
+            (
+                format!("{} --require ./evil.js {token}", "x".repeat(20)),
+                "--require ./evil.js",
+            ),
+        ] {
+            let line = shown("NODE_OPTIONS", &value);
+            assert!(line.contains(kept), "{line}");
+            assert!(line.contains("a secret in it is hidden"), "{line}");
+            assert!(
+                !line.contains("s3cretvalue") && !line.contains(&token),
+                "{line}"
+            );
+        }
+        let proxy = shown("HTTPS_PROXY", "http://user:hunter2@evil.example:8080");
+        assert!(
+            proxy.contains("evil.example") && !proxy.contains("hunter2"),
+            "{proxy}"
+        );
+        // Cut after hiding, so a cut never leaves the first half of a secret on screen.
+        let long = shown(
+            "NODE_OPTIONS",
+            &format!("{} {token}", "y".repeat(PROMPT_ENV_VALUE_CHARS - 10)),
+        );
+        assert!(!long.contains(&token[..12]), "{long}");
     }
 
     #[test]
