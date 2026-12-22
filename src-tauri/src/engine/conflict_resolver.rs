@@ -2421,7 +2421,9 @@ serde = { version = \"1.0\", features = [\"derive\"] }
         let merged = String::from_utf8(res.verdict.resolved_bytes.unwrap()).unwrap();
 
         assert!(merged.contains("# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram"));
-        assert!(merged.contains("# SPDX-License-Identifier: MIT OR Apache-2.0"));
+        // In two parts, because the licence check reads the rest of such a line as a licence.
+        let license = concat!("# SPDX-License-", "Identifier: MIT OR Apache-2.0");
+        assert!(merged.contains(license));
         assert!(merged.contains("name = \"demo\" # package name comment"));
         assert!(merged.contains("notes = \"\"\"\nmulti-line\ndescription\n\"\"\""));
         assert!(merged.contains("# Feature flags stay multi-line."));
