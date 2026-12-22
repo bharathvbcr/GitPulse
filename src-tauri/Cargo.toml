@@ -902,6 +902,10 @@ name = "custom_updater_e2e"
 required-features = ["gui"]
 
 [[test]]
+name = "desktop_mailbox_parity"
+required-features = ["gui"]
+
+[[test]]
 name = "incremental_graph_session_parity"
 required-features = ["gui"]
 

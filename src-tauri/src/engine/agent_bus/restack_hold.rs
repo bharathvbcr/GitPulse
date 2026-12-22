@@ -205,6 +205,7 @@ mod tests {
             target_branch: Some(branch.to_string()),
             candidate_files: vec!["src/b.rs".into()],
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: std::collections::BTreeMap::new(),
             scope_source: PreflightScopeSource::default(),
             exclude_agent_id: None,
             exclude_session_id: None,

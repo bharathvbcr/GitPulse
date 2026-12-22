@@ -1648,7 +1648,7 @@ mod tests {
             ),
             (
                 "alternates",
-                cli::git_captured_with_alternate_objects(&repo, &args, Some(&objects)).is_err(),
+                cli::git_captured_with_alternate_objects(&repo, &args, Some(objects.as_os_str())).is_err(),
             ),
             (
                 "quarantined",

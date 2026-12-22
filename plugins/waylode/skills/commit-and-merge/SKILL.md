@@ -22,7 +22,7 @@ Commit what is finished, verify it, and merge it into the default branch. Locked
 
 The `waylode:wrap-up` skill runs this procedure as one of its steps. The `waylode:merge-prs` skill covers pull requests on the remote. The `waylode:worktrees` skill covers standalone branch, checkpoint, and stack operations.
 
-Pass the absolute `repo_path` on every `waylode_*` and `devmap_*` call.
+Pass the absolute `repo_path` on every MCP call.
 
 ## Repository settings
 
@@ -37,7 +37,7 @@ Settings live in the repository's local git config (under the `gitpulse.*` compa
 
 - Read them with `git config --get-all gitpulse.lockedBranch` and `git config --get gitpulse.gate`.
 - This skill never writes them. When a setting is missing and you had to ask for it, show the owner the `git config --local …` line that would save it.
-- **Before using the default integration worktree,** run `git check-ignore -q .worktrees/`. If `.worktrees/` is not ignored, add `/.worktrees/` to the clone's own exclude file, `$(git rev-parse --git-path info/exclude)`, which is never committed, and say that you did. Never put it under `.gitpulse/worktrees/`: that directory belongs to Waylode's lanes.
+- **Before using the default integration worktree,** run `git check-ignore -q .worktrees/`. If `.worktrees/` is not ignored, add `/.worktrees/` to the clone's own exclude file, `$(git rev-parse --git-path info/exclude)` (never committed), and say so. Never put it under `.gitpulse/worktrees/`: that directory belongs to Waylode's lanes.
 
 **The default branch.** Take the first of these that exists:
 1. `git symbolic-ref --quiet --short refs/remotes/origin/HEAD`, without the `origin/` prefix;

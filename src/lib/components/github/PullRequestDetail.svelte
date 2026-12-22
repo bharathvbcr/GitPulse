@@ -432,11 +432,7 @@
         ? failure("merge", `#${number}`, error)
         : failure("submit", "the review", error);
       if (submittedInline) {
-        const raw = error instanceof Error ? error.message : String(error);
-        const isStaleOrUnprocessable = /422|unprocessable|commit_id|line|position|not part of the pull request/i.test(raw);
-        actionError = isStaleOrUnprocessable
-          ? `${baseError} Local inline comments were kept — refresh the pull request diff and try again.`
-          : `${baseError} Local inline comments were kept.`;
+        actionError = `${baseError} Local inline comments were kept. If the pull request has changed, refresh its diff and try again.`;
       } else {
         actionError = baseError;
       }

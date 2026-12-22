@@ -58,7 +58,7 @@ function readUtf8(filePath) {
  *   host_contract_version: number,
  *   dc_verify_schema: number,
  * }} StackSchemas
- * @typedef {{ train: unknown, schemaVersions: unknown, schemas: StackSchemas, repos: StackRepos }} StackManifest
+ * @typedef {{ train: unknown, schemaVersions: unknown, schemas: StackSchemas, repos: StackRepos, resolvedSchemas: unknown }} StackManifest
  */
 
 /**

@@ -1501,7 +1501,7 @@ impl TrustedRepoRoot {
     /// Verifies repository trust via [`require`] and returns a canonicalized
     /// admission token for `repo`.
     pub fn require(repo: &Path) -> Result<Self, CommandError> {
-        let verified = require_identified(repo, false)?;
+        let (verified, _scope) = require_identified(repo, false)?;
         Ok(Self {
             root: verified.checkout.path,
             common_dir: verified.common_dir.path,
