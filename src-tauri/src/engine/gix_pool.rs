@@ -315,6 +315,20 @@ pub(crate) fn trim_idle() -> usize {
     evict_all()
 }
 
+/// [`open_repo`] for a caller that walks history or reads objects by name:
+/// `Ok(None)` as well when the repository has replace refs, grafts or a shallow
+/// boundary, where git and this process would read different things.
+pub(crate) fn open_unaltered_repo(
+    dir: &Path,
+    admission_label: &str,
+) -> Result<Option<gix::Repository>, CommandError> {
+    let mut repo = open_repo(dir, admission_label)?.filter(|repo| !has_history_alterations(repo));
+    if let Some(repo) = &mut repo {
+        repo.object_cache_size_if_unset(32 << 20);
+    }
+    Ok(repo)
+}
+
 fn has_history_alterations(repo: &gix::Repository) -> bool {
     let common = repo.common_dir();
     if common.join("shallow").exists() || common.join("info").join("grafts").exists() {

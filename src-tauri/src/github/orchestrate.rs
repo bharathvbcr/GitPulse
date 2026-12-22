@@ -1657,15 +1657,24 @@ fn refused_result(
 pub(crate) fn discover_local_pr_refs(
     repo: &Path,
 ) -> Result<BTreeMap<u64, (String, String)>, CommandError> {
-    let raw = git_text(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname) %(objectname)",
-            PR_REF_PREFIX,
-            LEGACY_PR_REF_PREFIX,
-        ],
-    )?;
+    discover_unmerged_pr_refs(repo, &[])
+}
+
+/// [`discover_local_pr_refs`] without the PRs whose head one of `bases` (commits
+/// or refs that resolve) already contains. A squash-merged PR is not contained
+/// in anything, so it is still listed.
+pub(crate) fn discover_unmerged_pr_refs(
+    repo: &Path,
+    bases: &[&str],
+) -> Result<BTreeMap<u64, (String, String)>, CommandError> {
+    let unmerged: Vec<String> = bases
+        .iter()
+        .map(|base| format!("--no-merged={base}"))
+        .collect();
+    let mut args = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
+    args.extend(unmerged.iter().map(String::as_str));
+    args.extend([PR_REF_PREFIX, LEGACY_PR_REF_PREFIX]);
+    let raw = git_text(repo, &args)?;
 
     let mut refs: BTreeMap<u64, (String, String)> = BTreeMap::new();
     for line in raw.lines() {

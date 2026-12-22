@@ -529,3 +529,204 @@ fn bench_fleet_10_50_100_caps_and_priority_sampling() {
         );
     }
 }
+
+/// CPU used by this process and by every child it has waited for, in seconds.
+#[cfg(unix)]
+fn cpu_seconds() -> f64 {
+    [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN]
+        .into_iter()
+        .map(|who| {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+            // SAFETY: `rusage` is plain data that getrusage only writes.
+            let usage = unsafe {
+                assert_eq!(libc::getrusage(who, usage.as_mut_ptr()), 0);
+                usage.assume_init()
+            };
+            [usage.ru_utime, usage.ru_stime]
+                .iter()
+                .map(|time| time.tv_sec as f64 + time.tv_usec as f64 / 1e6)
+                .sum::<f64>()
+        })
+        .sum()
+}
+
+/// Every pair of forty lanes, answered by `merge_matrix` as a first call and by
+/// git merging each pair whole, four streams at a time (`merge_whole_pairs`,
+/// which is what a pair the matrix cannot answer still costs). Both must agree.
+/// The lanes fork from four points of `main`, so no filter on a shared base
+/// applies, and each edits files the others edit, moves one and adds one.
+///
+/// `cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored --exact
+/// insights::merge_conflicts_bench_tests::bench_matrix_against_a_merge_per_pair
+/// --nocapture`
+#[cfg(unix)]
+#[test]
+#[ignore = "benchmark: run explicitly"]
+fn bench_matrix_against_a_merge_per_pair() {
+    use crate::insights::{merge_conflicts::merge_whole_pairs, merge_matrix};
+    const LANES: usize = 40;
+    const REPEATS: usize = 5;
+
+    let dir = tempfile::tempdir().expect("repo");
+    let root = dir.path().canonicalize().expect("canonical");
+    git_in(&root, &["init", "-q", "-b", "main"]);
+    trust_repo(&root);
+    let path = |n: usize| format!("d{:02}/s{:02}/f{n:04}.rs", n % 40, n % 7);
+    let text = |n: usize, edits: &[(usize, String)]| -> String {
+        (0..200)
+            .map(|line| match edits.iter().find(|(at, _)| *at == line) {
+                Some((_, edit)) => format!("{edit}\n"),
+                None => format!("file {n} line {line}\n"),
+            })
+            .collect()
+    };
+    for n in 0..4_000 {
+        crate::test_support::write(&root, &path(n), &text(n, &[]));
+    }
+    git_in(&root, &["add", "-A"]);
+    git_in(&root, &["commit", "-q", "-m", "base"]);
+    let mut lanes = Vec::new();
+    for at in 0..LANES {
+        if at % (LANES / 4) == 0 {
+            crate::test_support::write(&root, &format!("main-{at}.txt"), "main moved on\n");
+            git_in(&root, &["add", "-A"]);
+            git_in(&root, &["commit", "-q", "-m", "main moves on"]);
+        }
+        git_in(
+            &root,
+            &["checkout", "-q", "-b", &format!("lane-{at}"), "main"],
+        );
+        for edit in 0..12 {
+            // Files are shared by several lanes; some lines are too.
+            let file = (at * 7 + edit * 13) % 60;
+            let line = (at % 5) * 40 + edit;
+            let change = [(line, format!("lane {at} was here"))];
+            crate::test_support::write(&root, &path(file), &text(file, &change));
+        }
+        let moved = 100 + at;
+        let to = format!("moved/{}/f{moved}.rs", at % 6);
+        std::fs::create_dir_all(root.join(&to).parent().expect("parent")).expect("mkdir");
+        std::fs::rename(root.join(path(moved)), root.join(&to)).expect("move");
+        crate::test_support::write(&root, &format!("new/{at}.rs"), "new\n");
+        git_in(&root, &["add", "-A"]);
+        git_in(&root, &["commit", "-q", "-m", &format!("lane {at}")]);
+        lanes.push(head(&root));
+        git_in(&root, &["checkout", "-q", "main"]);
+    }
+    let pairs: Vec<(&str, &str)> = lanes
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| lanes[i + 1..].iter().map(move |b| (&a[..], &b[..])))
+        .collect();
+    let all: Vec<usize> = (0..pairs.len()).collect();
+
+    println!("load before: {}", load());
+    let mut times: [Vec<f64>; 4] = Default::default();
+    for round in 0..=REPEATS {
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let mut whole = Vec::new();
+        let mut matrix = Vec::new();
+        for turn in 0..2 {
+            let (cpu, started) = (cpu_seconds(), Instant::now());
+            let of = usize::from((turn + round) % 2 == 0);
+            if of == 0 {
+                whole = merge_whole_pairs(&root, &pairs, &all, deadline);
+            } else {
+                merge_matrix::forget();
+                matrix = merge_matrix::answer(&root, &pairs, deadline).expect("answers");
+            }
+            // The first round only warms the page cache.
+            if round > 0 {
+                times[of].push(started.elapsed().as_secs_f64() * 1000.0);
+                times[2 + of].push((cpu_seconds() - cpu) * 1000.0);
+            }
+        }
+        for ((pair, whole), matrix) in pairs.iter().zip(&whole).zip(&matrix) {
+            let matrix = matrix.as_ref().expect("nothing here needs a whole merge");
+            match (whole, matrix) {
+                (MergeCandidate::Clean { .. }, MergeCandidate::Clean { .. }) => {}
+                _ => assert_eq!(whole, matrix, "{pair:?}"),
+            }
+        }
+        let conflicts = whole
+            .iter()
+            .filter(|v| matches!(v, MergeCandidate::Conflict { .. }))
+            .count();
+        assert!(
+            conflicts > 100 && conflicts < pairs.len() - 100,
+            "{conflicts}"
+        );
+        if round == 0 {
+            println!("{} pairs, {conflicts} of them conflict", pairs.len());
+        }
+    }
+    let [whole_wall, matrix_wall, whole_cpu, matrix_cpu] = times;
+    row("whole merges, wall", whole_wall);
+    row("matrix first call, wall", matrix_wall);
+    row("whole merges, cpu", whole_cpu);
+    row("matrix first call, cpu", matrix_cpu);
+    println!("load after: {}", load());
+}
+
+/// The read itself on a repository of your own, four calls in a row under its
+/// real time limit: the first knows nothing. Then every fortieth verdict is
+/// checked against git merging that pair whole.
+///
+/// `MERGE_CONFLICTS_REPO=/path cargo test --manifest-path src-tauri/Cargo.toml
+/// --lib -- --ignored --exact
+/// insights::merge_conflicts_bench_tests::calls_on_a_repository_of_your_own
+/// --nocapture`
+#[test]
+#[ignore = "benchmark: run explicitly, on a repository named in MERGE_CONFLICTS_REPO"]
+fn calls_on_a_repository_of_your_own() {
+    use crate::insights::merge_conflicts::{merge_conflicts, merge_whole_pairs};
+    let Ok(repo) = std::env::var("MERGE_CONFLICTS_REPO") else {
+        panic!("name a repository in MERGE_CONFLICTS_REPO");
+    };
+    trust_repo(std::path::Path::new(&repo));
+    let mut last = None;
+    for call in 1..=4 {
+        let started = Instant::now();
+        // As the MCP server asks: in the class that gets a quarter of the slots.
+        let read = crate::engine::process::with_admission(
+            crate::engine::process::Admission::Background,
+            || merge_conflicts(&repo),
+        );
+        println!(
+            "call {call}: {:.1} s, {} lanes, {} pairs, {} skipped, {} checked: {} clean, {} \
+             conflict, {} unknown, {} of them not tried; load {}",
+            started.elapsed().as_secs_f64(),
+            read.worktrees,
+            read.pairs_total,
+            read.disjoint_skipped,
+            read.pairs_checked,
+            read.clean,
+            read.conflict,
+            read.unknown,
+            read.not_tried,
+            load(),
+        );
+        last = Some(read);
+    }
+    let read = last.expect("four calls");
+    let sample: Vec<_> = read
+        .items
+        .iter()
+        .filter(|item| !matches!(item.verdict, MergeCandidate::Unknown { .. }))
+        .step_by(40)
+        .collect();
+    let pairs: Vec<(&str, &str)> = sample
+        .iter()
+        .map(|item| (&item.a_head[..], &item.b_head[..]))
+        .collect();
+    let all: Vec<usize> = (0..pairs.len()).collect();
+    let deadline = Instant::now() + Duration::from_secs(900);
+    let whole = merge_whole_pairs(std::path::Path::new(&repo), &pairs, &all, deadline);
+    for (item, git) in sample.iter().zip(&whole) {
+        match (&item.verdict, git) {
+            (MergeCandidate::Clean { .. }, MergeCandidate::Clean { .. }) => {}
+            (mine, git) => assert_eq!(mine, git, "{} {}", item.a_head, item.b_head),
+        }
+    }
+    println!("{} verdicts are the ones git gives", sample.len());
+}

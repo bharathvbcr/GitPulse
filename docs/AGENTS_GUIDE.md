@@ -190,7 +190,7 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
    file an agent is about to write, unless DevMap shows the edits touch different symbols or the index is stale (then it only informs), and refuses writes outside the bound task scope.
 5. **Message.** The agent that finds the overlap messages the other through the peer inbox instead of
    proceeding.
-6. **Predict the merge.** `waylode_merge_conflicts` runs `git merge-tree` for each pair of worktrees on different commits (up to 64; needs git 2.38+) and reports
+6. **Predict the merge.** `waylode_merge_conflicts` runs `git merge-tree` for each pair of worktrees on different commits (up to every pair of 128; needs git 2.38+) and reports
    whether their committed work would merge, in an object quarantine that is deleted afterwards. After the
    fact, `waylode_landed` reports whether and how a commit reached base (merge, fast-forward, squash, rebase or tree, meaning the content is already present).
 

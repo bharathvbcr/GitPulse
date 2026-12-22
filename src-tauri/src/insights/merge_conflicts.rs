@@ -27,13 +27,19 @@ use crate::lru_map::LruMap;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Maximum number of `(oid_a, oid_b)` pairwise merge verdicts held in memory.
-const MERGE_VERDICT_CACHE_CAP: usize = 4096;
+/// Maximum number of `(oid_a, oid_b)` pairwise merge verdicts held in memory:
+/// two calls' worth, so a second repository does not push out the first.
+const MERGE_VERDICT_CACHE_CAP: usize = 2 * DEFAULT_FLEET_MERGE_PAIRS;
 
-/// Bounded, thread-safe LRU cache keyed by canonical `(min(oid_a, oid_b), max(oid_a, oid_b))`.
+/// Most conflicted paths a remembered verdict carries. A longer one is worked out
+/// again, so that the cache stays within some tens of megabytes.
+const MAX_CACHED_PATHS: usize = 50;
+
+/// Bounded, thread-safe LRU cache keyed by canonical `(min(oid_a, oid_b), max(oid_a, oid_b))`,
+/// the first prefixed with the digest of [`merge_settings`].
 /// Stores only deterministic `Clean` and `Conflict` outcomes; `Unknown` is never cached.
 static MERGE_VERDICT_CACHE: OnceLock<Mutex<LruMap<(String, String), MergeCandidate>>> =
     OnceLock::new();
@@ -41,6 +47,12 @@ static MERGE_VERDICT_CACHE: OnceLock<Mutex<LruMap<(String, String), MergeCandida
 #[cfg(test)]
 static MERGE_TREE_EXECUTIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts one git process or stream step that merged something.
+#[cfg(test)]
+pub(super) fn note_merge_tree_execution() {
+    MERGE_TREE_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn merge_verdict_cache() -> &'static Mutex<LruMap<(String, String), MergeCandidate>> {
     MERGE_VERDICT_CACHE.get_or_init(|| Mutex::new(LruMap::new(MERGE_VERDICT_CACHE_CAP)))
@@ -60,29 +72,42 @@ fn cached_verdict(key: &(String, String)) -> Option<MergeCandidate> {
 }
 
 fn store_cached_verdict(key: (String, String), verdict: &MergeCandidate) {
-    if matches!(
-        verdict,
-        MergeCandidate::Clean { .. } | MergeCandidate::Conflict { .. }
-    ) {
+    let keep = match verdict {
+        MergeCandidate::Clean { .. } => true,
+        MergeCandidate::Conflict { paths, .. } => paths.len() <= MAX_CACHED_PATHS,
+        MergeCandidate::Unknown { .. } => false,
+    };
+    if keep {
         if let Ok(mut guard) = merge_verdict_cache().lock() {
             guard.insert(key, verdict.clone());
         }
     }
 }
 
-/// Most candidate pairs one call merges by default (configurable via
-/// `fleet_limits.max_merge_pairs`). After the changed-file inverted-index
-/// pre-filter removes provably path-disjoint pairs relative to a verified common
-/// base, only overlapping or unfilterable pairs consume this budget; past this
-/// the call says so (`ok: false`, `truncated: true`) and reports the totals.
+/// Most pairs one call merges whole, for the reads that merge every pair they
+/// look at. Past this they say so and report the totals.
 pub const MAX_MERGE_PAIRS: usize = 1024;
+
+/// Default of `fleet_limits.max_merge_pairs`, the cap of this read: every pair
+/// of [`MAX_MERGE_WORKTREES`] checkouts. [`super::merge_matrix`] answers most of
+/// them without a merge each, so it is above what [`MAX_MERGE_PAIRS`] allows the
+/// reads that merge every pair.
+pub(crate) const DEFAULT_FLEET_MERGE_PAIRS: usize =
+    MAX_MERGE_WORKTREES * (MAX_MERGE_WORKTREES - 1) / 2;
+
+/// The reason given for a pair the clock left no time to begin.
+const NOT_TRIED: &str = "the deadline passed before a merge of this pair was begun";
+
+/// Most git streams one call merges whole pairs with at a time.
+const MERGE_STREAMS: usize = 4;
 
 /// Most worktrees one call considers by default (configurable via
 /// `fleet_limits.max_merge_worktrees`), aligned with the snapshot cap.
 pub(crate) const MAX_MERGE_WORKTREES: usize = 128;
 
-/// Wall-clock for the whole call, and for one pair's merge inside it.
+/// Wall-clock for the whole call.
 const TOTAL_BUDGET: Duration = Duration::from_secs(25);
+/// Wall-clock for one pair in the reads of committed divergence.
 const PAIR_BUDGET: Duration = Duration::from_secs(5);
 
 /// Cap per lane for `diff-tree --name-only` path sets used to pre-filter and
@@ -125,8 +150,10 @@ pub struct MergeConflicts {
     /// Pairs of those whose HEADs differ: the pairs a merge can say anything
     /// about.
     pub pairs_total: u32,
-    /// How many of those were merged via ODB `git merge-tree` (and are in `items`).
+    /// How many of those are in `items`: each has a verdict, `unknown` included.
     pub pairs_checked: u32,
+    /// How many of `unknown` no merge was begun for: time ran out first.
+    pub not_tried: u32,
     /// Distinct-HEAD pairs proven path-disjoint relative to a verified common
     /// base commit and therefore skipped before ODB `git merge-tree`.
     pub disjoint_skipped: u32,
@@ -150,6 +177,7 @@ impl MergeConflicts {
             worktrees: 0,
             pairs_total: 0,
             pairs_checked: 0,
+            not_tried: 0,
             disjoint_skipped: 0,
             same_head_pairs: 0,
             clean: 0,
@@ -192,13 +220,25 @@ pub(crate) fn merge_conflicts_within(
 }
 
 /// Discovers locally fetched PR refs (`refs/waylode/pr/*/head` and
-/// `refs/remotes/pr/*`) as optional read-only lanes for conflict radar scans.
+/// `refs/remotes/pr/*`) as optional read-only lanes for conflict radar scans:
+/// newest first, since a call considers only so many lanes, and without those
+/// the default branch already contains, here or as last fetched.
 fn discover_pr_ref_lanes(repo: &Path) -> Vec<WorktreeInfo> {
-    let Ok(pr_refs) = crate::github::orchestrate::discover_local_pr_refs(repo) else {
+    let default = default_base(repo);
+    let base = default.base.as_ref().map(|(_, oid)| oid.as_str());
+    let bases: Vec<&str> = base
+        .into_iter()
+        .chain(default.remote_head.as_deref())
+        .collect();
+    let found = crate::github::orchestrate::discover_unmerged_pr_refs(repo, &bases)
+        // A base that no longer resolves must not hide every PR.
+        .or_else(|_| crate::github::orchestrate::discover_local_pr_refs(repo));
+    let Ok(pr_refs) = found else {
         return Vec::new();
     };
     pr_refs
         .into_iter()
+        .rev()
         .map(|(pr_num, (ref_name, oid))| WorktreeInfo {
             path: ref_name.clone(),
             name: format!("pr-{pr_num}"),
@@ -219,8 +259,8 @@ fn discover_pr_ref_lanes(repo: &Path) -> Vec<WorktreeInfo> {
         .collect()
 }
 
-/// Computes pairwise committed merge conflicts across `lanes` inside `repo`
-/// using one [`ObjectQuarantine::open_stream`].
+/// Computes pairwise committed merge conflicts across `lanes` inside `repo`.
+/// The pairs left after the filter below go to [`verdicts`].
 ///
 /// Builds a changed-file inverted index from one batched `git diff-tree`
 /// relative to a verified common base commit (`git rev-list --parents`),
@@ -230,8 +270,7 @@ fn discover_pr_ref_lanes(repo: &Path) -> Vec<WorktreeInfo> {
 /// `(i, j)` tie-breaking, so likely-conflicting pairs consume `max_pairs` first.
 /// Lanes that exceed `MAX_DIFF_PATHS_PER_LANE`, do not share the verified
 /// common base (for example, stacked or rebased branches), or whose `diff-tree`
-/// fails/times out are conservatively marked unfilterable and checked via ODB
-/// `git merge-tree`. Skipped-due-to-cap pairs are never marked `Clean`;
+/// fails/times out are conservatively marked unfilterable and checked. Skipped-due-to-cap pairs are never marked `Clean`;
 /// `truncated` is set when `pairs_checked + disjoint_skipped < pairs_total` or
 /// `lanes.len() > max_merge_worktrees`.
 pub fn merge_conflicts_from_lanes(
@@ -299,40 +338,12 @@ pub fn merge_conflicts_from_lanes(
     }
 
     let selected: Vec<(usize, usize)> = pairs.into_iter().take(max_pairs).collect();
-    if !selected.is_empty() {
-        let mut stream: Option<Result<MergeTreeStream, String>> = None;
-        for (ai, bi) in selected {
-            let a = valid_lanes[ai];
-            let b = valid_lanes[bi];
-            let key = canonical_pair_key(&a.head, &b.head);
-            if Instant::now() < overall {
-                if let Some(cached) = cached_verdict(&key) {
-                    record_verdict(&mut out, a, b, cached);
-                    continue;
-                }
-            }
-            let stream_res = stream.get_or_insert_with(|| {
-                ObjectQuarantine::open_stream(repo, overall).map_err(|err| err.to_string())
-            });
-            let verdict = match stream_res {
-                Ok(active_stream) => {
-                    let pair_deadline = Instant::now()
-                        .checked_add(PAIR_BUDGET)
-                        .unwrap_or(overall)
-                        .min(overall);
-                    #[cfg(test)]
-                    MERGE_TREE_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let computed =
-                        active_stream.merge_candidate_until(&a.head, &b.head, pair_deadline);
-                    store_cached_verdict(key, &computed);
-                    computed
-                }
-                Err(reason) => MergeCandidate::Unknown {
-                    reason: reason.clone(),
-                },
-            };
-            record_verdict(&mut out, a, b, verdict);
-        }
+    let heads: Vec<(&str, &str)> = selected
+        .iter()
+        .map(|&(a, b)| (valid_lanes[a].head.as_str(), valid_lanes[b].head.as_str()))
+        .collect();
+    for (&(a, b), verdict) in selected.iter().zip(verdicts(repo, &heads, overall)) {
+        record_verdict(&mut out, valid_lanes[a], valid_lanes[b], verdict);
     }
     out.pairs_checked = out.items.len() as u32;
     let capped = (out.pairs_checked as usize) < candidate_total;
@@ -377,14 +388,226 @@ pub fn merge_conflicts_from_lanes(
                 .join("; ")
         } else {
             format!(
-                "{} of {} pairs could not be merged (unknown): {}",
+                "{} of {} pairs could not be merged (unknown), {} of them never tried: {}",
                 out.unknown,
                 out.pairs_checked,
+                out.not_tried,
                 reasons.first().copied().unwrap_or_default()
             )
         };
     }
     out
+}
+
+/// The verdict of each pair of commit names, in order: from memory, then from
+/// [`super::merge_matrix`] when there are enough of them, then from git merging
+/// the pair whole.
+fn verdicts(repo: &Path, pairs: &[(&str, &str)], overall: Instant) -> Vec<MergeCandidate> {
+    // With nothing to vouch for what was remembered, nothing is recalled.
+    let settings = merge_settings(repo, overall);
+    let key = |(a, b): (&str, &str)| {
+        let (first, second) = canonical_pair_key(a, b);
+        let settings = settings.as_ref()?;
+        Some((format!("{settings} {first}"), second))
+    };
+    let mut found: Vec<Option<MergeCandidate>> = pairs
+        .iter()
+        .map(|&pair| {
+            (Instant::now() < overall)
+                .then(|| cached_verdict(&key(pair)?))
+                .flatten()
+        })
+        .collect();
+    let missing = |found: &[Option<MergeCandidate>]| -> Vec<usize> {
+        (0..found.len()).filter(|&at| found[at].is_none()).collect()
+    };
+
+    let mut deferred = None;
+    let open = missing(&found);
+    if open.len() >= super::merge_matrix::MIN_PAIRS && Instant::now() < overall {
+        let asked: Vec<(&str, &str)> = open.iter().map(|&at| pairs[at]).collect();
+        match super::merge_matrix::answer(repo, &asked, overall) {
+            Ok(answers) => {
+                for (at, verdict) in open.into_iter().zip(answers) {
+                    found[at] = verdict;
+                }
+            }
+            // Git is asked about every pair instead, and its own failure is what
+            // the caller hears, unless there is no time left to ask.
+            Err(reason) => {
+                deferred = Some(reason)
+                    .filter(|reason| crate::engine::process::is_deferred_under_load(reason));
+            }
+        }
+    }
+
+    let open = missing(&found);
+    let merged = merge_whole_pairs(repo, pairs, &open, overall);
+    for (at, mut verdict) in open.into_iter().zip(merged) {
+        if let (MergeCandidate::Unknown { reason }, Some(deferral)) = (&mut verdict, &deferred) {
+            if reason == NOT_TRIED {
+                reason.clone_from(deferral);
+            }
+        }
+        found[at] = Some(verdict);
+    }
+    pairs
+        .iter()
+        .zip(found)
+        .map(|(&pair, verdict)| {
+            let verdict = verdict.unwrap_or_else(|| MergeCandidate::Unknown {
+                reason: NOT_TRIED.to_string(),
+            });
+            if let Some(key) = key(pair) {
+                store_cached_verdict(key, &verdict);
+            }
+            verdict
+        })
+        .collect()
+}
+
+/// A digest of what besides two commits decides their merge: the `merge.*` and
+/// `diff.*` settings, and every attributes file git reads for one (those tracked
+/// in the working tree, the repository's own, and the user's). `None` when git
+/// could not be asked.
+fn merge_settings(repo: &Path, overall: Instant) -> Option<String> {
+    let ask = |args: &[&str]| {
+        let left = overall.saturating_duration_since(Instant::now());
+        let run = git_captured_with_stdin_timeout(repo, args, b"", left).ok()?;
+        run.require_complete("git").ok()
+    };
+    let wanted = r"^(merge|diff)\.|^core\.attributesfile$";
+    let config = ask(&["config", "-z", "--get-regexp", wanted])?;
+    // Exit 1 is "none of these is set".
+    if !matches!(config.status_code, 0 | 1) {
+        return None;
+    }
+    let listing = ask(&[
+        "ls-files",
+        "-z",
+        "--",
+        ".gitattributes",
+        "**/.gitattributes",
+    ])?;
+    if !listing.success {
+        return None;
+    }
+    let common = crate::engine::git_cli::resolve_git_common_dir(repo).ok()?;
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let user = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".config")));
+
+    let mut files = vec![common.join("info").join("attributes")];
+    files.extend(user.map(|dir| dir.join("git").join("attributes")));
+    let config_text = String::from_utf8_lossy(&config.stdout);
+    for entry in config_text.split('\0') {
+        if let Some(path) = entry.strip_prefix("core.attributesfile\n") {
+            files.push(match (path.strip_prefix("~/"), &home) {
+                (Some(rest), Some(home)) => home.join(rest),
+                _ => repo.join(path),
+            });
+        }
+    }
+    let tracked = String::from_utf8_lossy(&listing.stdout);
+    files.extend(tracked.split_terminator('\0').map(|path| repo.join(path)));
+
+    let mut bytes = config.stdout.clone();
+    for file in files {
+        bytes.push(0);
+        bytes.extend_from_slice(file.as_os_str().as_encoded_bytes());
+        bytes.push(0);
+        match std::fs::read(&file) {
+            Ok(content) => bytes.extend_from_slice(&content),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    let digest = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes);
+    digest.ok().map(|digest| digest.to_string())
+}
+
+/// Has git merge each of `pairs[open]` whole, a few at a time. One pair may use
+/// all the time there is: stopping it early loses the work and the pair, and the
+/// other streams go on beside it.
+pub(super) fn merge_whole_pairs(
+    repo: &Path,
+    pairs: &[(&str, &str)],
+    open: &[usize],
+    overall: Instant,
+) -> Vec<MergeCandidate> {
+    merge_with_streams(pairs, open, overall, &|| {
+        ObjectQuarantine::open_stream(repo, overall).map_err(|err| err.to_string())
+    })
+}
+
+/// [`merge_whole_pairs`] over streams from `open_stream`. A worker takes a pair
+/// only once it holds a stream, so one that is refused leaves the pairs to the
+/// others; what is left when none remains has the reason of the first refusal.
+fn merge_with_streams(
+    pairs: &[(&str, &str)],
+    open: &[usize],
+    overall: Instant,
+    open_stream: &(dyn Fn() -> Result<MergeTreeStream, String> + Sync),
+) -> Vec<MergeCandidate> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let refusal: Mutex<Option<String>> = Mutex::new(None);
+    let merged: Mutex<Vec<Option<MergeCandidate>>> = Mutex::new(vec![None; open.len()]);
+    let work = || {
+        let mut held: Option<MergeTreeStream> = None;
+        while next.load(Ordering::Relaxed) < open.len() && Instant::now() < overall {
+            let mut stream = match held.take().map_or_else(open_stream, Ok) {
+                Ok(stream) => stream,
+                Err(reason) => {
+                    let mut refusal = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+                    refusal.get_or_insert(reason);
+                    return;
+                }
+            };
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&pair) = open.get(at) else { return };
+            #[cfg(test)]
+            note_merge_tree_execution();
+            let verdict = stream.merge_candidate_until(pairs[pair].0, pairs[pair].1, overall);
+            merged.lock().unwrap_or_else(PoisonError::into_inner)[at] = Some(verdict);
+            held = (!stream.is_spent()).then_some(stream);
+        }
+    };
+    // One slot of this class stays free for whatever else is being asked.
+    let streams = crate::engine::process::class_slots()
+        .saturating_sub(1)
+        .clamp(1, MERGE_STREAMS)
+        .min(open.len());
+    if streams < 2 {
+        work();
+    } else {
+        let caller = crate::engine::process::read_cancel::CallerScope::capture();
+        std::thread::scope(|scope| {
+            for _ in 0..streams {
+                scope.spawn(|| caller.run(work));
+            }
+        });
+    }
+    // Out of time is the reason, unless the host was what took the time.
+    let left = refusal
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .filter(|reason| {
+            Instant::now() < overall || crate::engine::process::is_deferred_under_load(reason)
+        })
+        .unwrap_or_else(|| NOT_TRIED.to_string());
+    merged
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .into_iter()
+        .map(|verdict| {
+            verdict.unwrap_or_else(|| MergeCandidate::Unknown {
+                reason: left.clone(),
+            })
+        })
+        .collect()
 }
 
 fn record_verdict(
@@ -396,7 +619,10 @@ fn record_verdict(
     match &verdict {
         MergeCandidate::Clean { .. } => out.clean += 1,
         MergeCandidate::Conflict { .. } => out.conflict += 1,
-        MergeCandidate::Unknown { .. } => out.unknown += 1,
+        MergeCandidate::Unknown { reason } => {
+            out.unknown += 1;
+            out.not_tried += u32::from(reason == NOT_TRIED);
+        }
     }
     out.items.push(PairVerdict {
         a_path: a.path.clone(),

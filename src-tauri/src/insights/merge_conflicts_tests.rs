@@ -130,6 +130,7 @@ fn a_deadline_that_has_passed_is_unknown_for_every_pair_never_clean() {
     assert!(read.pairs_total > 0);
     assert_eq!((read.clean, read.conflict), (0, 0), "{read:?}");
     assert_eq!(read.unknown, read.pairs_total);
+    assert_eq!(read.not_tried, read.unknown, "no merge was begun");
     for pair in &read.items {
         assert!(
             matches!(&pair.verdict, MergeCandidate::Unknown { reason } if reason.contains("deadline")),
@@ -187,4 +188,164 @@ fn a_path_that_is_not_a_repository_is_a_failed_read() {
     assert!(!read.ok);
     assert!(!read.error.is_empty());
     assert_eq!(read.pairs_checked, 0);
+}
+
+#[test]
+fn lanes_that_move_on_keep_the_merges_already_worked_out() {
+    let (main, _parent, linked) = lanes(7);
+    let root = main.path().canonicalize().unwrap();
+    for (n, lane) in linked.iter().enumerate() {
+        commit_file(lane, "seed.txt", &format!("moved on, from lane {n}"));
+    }
+    let first = merge_conflicts(root.to_str().unwrap());
+    assert!(first.ok, "{first:?}");
+    assert_eq!((first.conflict, first.pairs_checked), (21, 21), "{first:?}");
+
+    // Every HEAD is new, so no pair was asked about before; every collision is
+    // the same as it was.
+    for (n, lane) in linked.iter().enumerate() {
+        commit_file(lane, &format!("own-{n}.txt"), "work of its own");
+    }
+    let path = root.to_str().unwrap();
+    let second = crate::engine::process::with_forced_spawn_failure_of("merge-tree", || {
+        merge_conflicts(path)
+    });
+    assert!(second.ok, "{second:?}");
+    assert_eq!((second.conflict, second.pairs_checked), (21, 21));
+    let paths = |read: &MergeConflicts| -> Vec<MergeCandidate> {
+        read.items.iter().map(|item| item.verdict.clone()).collect()
+    };
+    assert_eq!(paths(&first), paths(&second));
+}
+
+#[test]
+fn many_pairs_get_the_verdicts_one_merge_each_gives() {
+    let (main, _parent, linked) = lanes(8);
+    let root = main.path().canonicalize().unwrap();
+    let text = |change: usize| -> String {
+        (0..40)
+            .map(|line| match line == change {
+                true => format!("changed for {change}\n"),
+                false => format!("line {line}\n"),
+            })
+            .collect()
+    };
+    commit_file(&root, "shared.txt", &text(99));
+    for (n, lane) in linked.iter().enumerate() {
+        git_in(lane, &["merge", "-q", "--ff-only", "main"]);
+        // Four places, two lanes at each: the same edit twice merges, and
+        // `seed.txt` is changed by three lanes in three ways.
+        commit_file(lane, "shared.txt", &text((n / 2) * 9));
+        if n < 3 {
+            commit_file(lane, "seed.txt", &format!("many pairs, lane {n}"));
+        }
+    }
+    let before = object_store(&root);
+    let read = merge_conflicts(root.to_str().unwrap());
+    assert!(object_store(&root) == before, "the object store changed");
+    assert!(read.ok, "{read:?}");
+    assert_eq!(read.pairs_checked, 28, "{read:?}");
+    assert_eq!((read.clean, read.conflict), (25, 3), "{read:?}");
+    for item in &read.items {
+        let git = crate::engine::object_quarantine::merge_tree_candidate(
+            &root,
+            &item.a_head,
+            &item.b_head,
+            Instant::now() + Duration::from_secs(60),
+        );
+        match (&git, &item.verdict) {
+            (MergeCandidate::Clean { .. }, MergeCandidate::Clean { .. }) => {}
+            _ => assert_eq!(git, item.verdict, "{item:?}"),
+        }
+    }
+}
+
+#[test]
+fn merged_pull_requests_take_no_lane_and_the_newest_come_first() {
+    let (main, _parent, _linked) = lanes(0);
+    let root = main.path().canonicalize().unwrap();
+    git_in(&root, &["update-ref", "refs/waylode/pr/9/head", "HEAD"]);
+    for n in [1, 2] {
+        git_in(&root, &["switch", "-q", "-c", &format!("pr-{n}"), "main"]);
+        commit_file(&root, "seed.txt", &format!("pull request {n}"));
+        let name = format!("refs/waylode/pr/{n}/head");
+        git_in(&root, &["update-ref", &name, "HEAD"]);
+    }
+    git_in(&root, &["switch", "-q", "main"]);
+    commit_file(&root, "main.txt", "main moves on");
+
+    let read = merge_conflicts(root.to_str().unwrap());
+
+    assert!(read.ok, "{read:?}");
+    // `main`, 1 and 2. Number 9 is in `main` already.
+    assert_eq!(read.worktrees, 3, "{read:?}");
+    let [pair] = &read.items[..] else {
+        panic!("one pair overlaps: {read:?}");
+    };
+    assert_eq!(pair.a_path, "refs/waylode/pr/2/head");
+    assert_eq!(pair.b_path, "refs/waylode/pr/1/head");
+}
+
+#[test]
+fn a_stream_that_is_refused_leaves_the_pairs_to_the_others() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (main, _parent, linked) = lanes(4);
+    let root = main.path().canonicalize().unwrap();
+    for (n, lane) in linked.iter().enumerate() {
+        commit_file(lane, "seed.txt", &format!("refused stream, lane {n}"));
+    }
+    let heads: Vec<String> = linked
+        .iter()
+        .map(|lane| crate::test_support::git_stdout(lane, &["rev-parse", "HEAD"]))
+        .map(|head| head.trim().to_string())
+        .collect();
+    let pairs: Vec<(&str, &str)> = heads
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| heads[i + 1..].iter().map(move |b| (&a[..], &b[..])))
+        .collect();
+    let all: Vec<usize> = (0..pairs.len()).collect();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let asked = AtomicUsize::new(0);
+    // All but one of the streams are refused, at once.
+    let merged = merge_with_streams(&pairs, &all, deadline, &|| {
+        if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            ObjectQuarantine::open_stream(&root, deadline).map_err(|e| e.to_string())
+        } else {
+            Err("no slot".to_string())
+        }
+    });
+    assert_eq!(merged.len(), 6);
+    for verdict in &merged {
+        assert!(
+            matches!(verdict, MergeCandidate::Conflict { .. }),
+            "{merged:?}"
+        );
+    }
+
+    let none = merge_with_streams(&pairs, &all, deadline, &|| Err("no slot".to_string()));
+    let refused = MergeCandidate::Unknown {
+        reason: "no slot".to_string(),
+    };
+    assert_eq!(none, vec![refused; 6]);
+}
+
+#[test]
+fn a_changed_merge_attribute_is_not_answered_from_memory() {
+    let (main, _parent, linked) = lanes(2);
+    let root = main.path().canonicalize().unwrap();
+    commit_file(&linked[0], "seed.txt", "attributes, lane 0\n");
+    commit_file(&linked[1], "seed.txt", "attributes, lane 1\n");
+    let path = root.to_str().unwrap();
+    let before = merge_conflicts(path);
+    assert_eq!((before.conflict, before.clean), (1, 0), "{before:?}");
+
+    let info = root.join(".git").join("info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("attributes"), "seed.txt merge=union\n").unwrap();
+    let after = merge_conflicts(path);
+    assert_eq!((after.conflict, after.clean), (0, 1), "{after:?}");
+
+    std::fs::remove_file(info.join("attributes")).unwrap();
+    assert_eq!(merge_conflicts(path).conflict, 1);
 }
