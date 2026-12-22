@@ -5125,7 +5125,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_claim_transfer",
             "Atomically transfer file and symbol claims between peers",
-            "Move file and symbol claims from from_peer to to_peer across lanes/claims.json and file-claims.jsonl in a single atomic transition, returning dirty_files_warning when transferred paths hold uncommitted edits",
+            "Move file and symbol claims from from_peer to to_peer across lanes/claims.json and file-claims.jsonl in a single atomic transition, returning dirty_files_warning when transferred paths hold uncommitted edits, or with one line saying that they could not be checked",
             ClaimTransferArgs::properties(),
             &ClaimTransferArgs::required(),
             json!({
