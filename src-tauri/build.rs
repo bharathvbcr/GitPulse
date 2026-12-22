@@ -106,6 +106,7 @@ fn emit_build_id() {
             format!("{commit}{} {target}", if dirty { "-dirty" } else { "" })
         });
     println!("cargo:rustc-env=WAYLODE_BUILD_ID={}", id.trim());
+    println!("cargo:rustc-env=WAYLODE_TARGET_TRIPLE={target}");
 }
 
 /// Derives `leak_scan::ENGINE` from the vendored tree, so the label cannot be
@@ -305,6 +306,23 @@ fn build_tauri() {
         .map(|name| &*Box::leak(name.into_boxed_str()))
         .collect();
     let commands: &'static [&'static str] = Box::leak(commands.into_boxed_slice());
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let profile = std::env::var("PROFILE").unwrap_or_default();
+    let sidecar_ext = if target.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    let sidecar_rel = format!("binaries/waylode-rustc-{target}{sidecar_ext}");
+    println!("cargo:rerun-if-changed={sidecar_rel}");
+    if profile != "release"
+        && std::env::var_os("TAURI_CONFIG").is_none()
+        && !std::path::Path::new(&sidecar_rel).is_file()
+    {
+        // Debug/test/clippy builds may run before `waylode-rustc` has been staged
+        // into `src-tauri/binaries/`; release builds still fail closed if missing.
+        std::env::set_var("TAURI_CONFIG", r#"{"bundle":{"externalBin":[]}}"#);
+    }
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .app_manifest(tauri_build::AppManifest::new().commands(commands))

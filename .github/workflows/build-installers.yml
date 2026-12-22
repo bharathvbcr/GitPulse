@@ -129,6 +129,22 @@ jobs:
           echo "Extra tauri build args for $PLATFORM: ${args:-(none)}"
           echo "args=$args" >> "$GITHUB_OUTPUT"
 
+      - name: Build and Stage waylode-rustc Sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+          EXE=""
+          if [[ "$TRIPLE" == *-windows-* ]]; then
+            EXE=".exe"
+          fi
+          cargo build --manifest-path crates/waylode-worktree/Cargo.toml --release --locked --no-default-features --bin waylode-rustc
+          mkdir -p src-tauri/binaries
+          cp "crates/waylode-worktree/target/release/waylode-rustc${EXE}" "src-tauri/binaries/waylode-rustc-${TRIPLE}${EXE}"
+          if [ -z "$EXE" ]; then
+            chmod +x "src-tauri/binaries/waylode-rustc-${TRIPLE}"
+          fi
+
       # Compile/bundle matrix runs read-only with no GitHub release token or
       # releaseId; installers are staged as workflow artifacts and uploaded
       # solely by the downstream publish job.
@@ -178,6 +194,8 @@ jobs:
           cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features \
             --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd \
             --target-dir src-tauri/target-headless
+          cargo build --manifest-path crates/waylode-worktree/Cargo.toml --release --locked --no-default-features \
+            --bin waylode-rustc --target-dir src-tauri/target-headless
           node --input-type=module - <<'NODE'
           import { execFileSync } from "node:child_process";
           import { mkdirSync, readFileSync } from "node:fs";
@@ -384,6 +402,16 @@ jobs:
           find dist -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 > "$RUNNER_TEMP/dist.before"
           echo "dist: $(wc -l < "$RUNNER_TEMP/dist.before" | tr -d " ") files"
 
+      - name: Build and Stage waylode-rustc Sidecar
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path crates/waylode-worktree/Cargo.toml --release --locked --no-default-features --target "$TRIPLE" --bin waylode-rustc
+          mkdir -p src-tauri/binaries
+          cp "crates/waylode-worktree/target/${TRIPLE}/release/waylode-rustc" "src-tauri/binaries/waylode-rustc-${TRIPLE}"
+          chmod +x "src-tauri/binaries/waylode-rustc-${TRIPLE}"
+
       # `bun tauri` is the package.json tauri script (scripts/tauri.mjs), as in
       # the build matrix. `--no-bundle` stops after the binaries. The --config
       # patch turns off beforeBuildCommand (`bun run build`), so the frontend
@@ -414,15 +442,21 @@ jobs:
         run: |
           node --input-type=module - <<'NODE'
           import { execFileSync } from "node:child_process";
-          import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+          import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
           import path from "node:path";
-          import { declaredBinaryNames } from "./scripts/check-release-assets.mjs";
+          import { declaredBinaryNames, declaredExternalBinNames } from "./scripts/check-release-assets.mjs";
 
           const triple = process.env.TRIPLE;
           const expected = { "aarch64-apple-darwin": "arm64", "x86_64-apple-darwin": "x86_64" }[triple];
           if (!expected) throw new Error(`Unknown macOS target: ${triple}`);
           const dir = path.join("src-tauri", "target", triple, "release");
-          const names = declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8"));
+          const externalNames = declaredExternalBinNames(readFileSync("src-tauri/tauri.conf.json", "utf8"));
+          for (const extName of externalNames) {
+            const staged = path.join("src-tauri", "binaries", `${extName}-${triple}`);
+            if (!existsSync(staged)) throw new Error(`${staged} was not staged`);
+            copyFileSync(staged, path.join(dir, extName));
+          }
+          const names = [...declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8")), ...externalNames];
           if (names.length === 0) throw new Error("Cargo.toml declares no binaries");
           for (const name of names) {
             const file = path.join(dir, name);
@@ -501,7 +535,12 @@ jobs:
           out=src-tauri/target/universal-apple-darwin/release
           mkdir -p "$out"
           scripts/bin/lipo -create -output "$out/$main" "src-tauri/target/aarch64-apple-darwin/release/$main" "src-tauri/target/x86_64-apple-darwin/release/$main"
-          for file in "$out"/*; do
+          mkdir -p src-tauri/binaries
+          lipo -create -output "src-tauri/binaries/waylode-rustc-universal-apple-darwin" \
+            "src-tauri/target/aarch64-apple-darwin/release/waylode-rustc" \
+            "src-tauri/target/x86_64-apple-darwin/release/waylode-rustc"
+          chmod +x "src-tauri/binaries/waylode-rustc-universal-apple-darwin"
+          for file in "$out"/* src-tauri/binaries/waylode-rustc-universal-apple-darwin; do
             [ -f "$file" ] || continue
             archs=$(lipo -archs "$file")
             echo "$(basename "$file"): $archs"
