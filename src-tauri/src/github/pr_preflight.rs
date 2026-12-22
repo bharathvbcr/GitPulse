@@ -1016,10 +1016,11 @@ mod tests {
         }
         conn.execute(
             "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
-             VALUES (1, 0.0, ?1, '{\"resolver_epoch\":\"36\",\"total_files\":2,\"total_symbols\":2,\"total_edges\":1,\"dead_symbols\":[],\"communities\":[],\"status\":\"Ok\",\"unresolved_calls\":0}', ?2)",
+             VALUES (1, 0.0, ?1, '{\"total_files\":2,\"total_symbols\":2,\"total_edges\":1,\"dead_symbols\":[],\"communities\":[],\"status\":\"Ok\",\"unresolved_calls\":0}', ?2)",
             (&head_sha, canon_root.to_string_lossy().as_ref()),
         )
         .unwrap();
+        crate::test_support::stamp_current_resolver_epoch(&conn);
         for (id, path) in (1i64..).zip(files) {
             let hash = hashes.get(path).copied().unwrap_or(id as u64) as i64;
             conn.execute(
