@@ -33,6 +33,7 @@ import { MergeTeardownFailure, readMergeTeardownError } from "../branches/mergeT
 import { MERGE_MODES } from "../branches/mergeSelection";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
+import { submoduleLossNote } from "../repos/submodules";
 import { formatError } from "../ui/formatError";
 import { plural } from "../format";
 import { isAttemptWorktree } from "./taskSessions";
@@ -778,15 +779,16 @@ export async function discardAttemptWorktree(run: AttemptRef): Promise<WorktreeA
   const known = await repoStore.targetForPath(root, { open: false });
   const { own } = await listingFor(root, run.cwd);
   const dirty = own.dirty_files;
+  const force = dirty !== null && dirty > 0;
+  const submodules = force ? await submoduleLossNote(run.cwd) : null;
   const approved = await askConfirm({
     title: "Discard this worktree?",
-    message: `Removes the worktree at ${run.cwd}. ${changesClause(dirty)}${own.branch ? ` Its branch ${own.branch} is deleted only if it has no unmerged commits.` : ""}`,
-    confirmLabel: dirty !== null && dirty > 0 ? `Discard ${plural(dirty, "file")}` : "Discard worktree",
+    message: `Removes the worktree at ${run.cwd}. ${changesClause(dirty)}${submodules ? ` ${submodules}` : ""}${own.branch ? ` Its branch ${own.branch} is deleted only if it has no unmerged commits.` : ""}`,
+    confirmLabel: force ? `Discard ${plural(dirty, "file")}` : "Discard worktree",
     destructive: true,
   });
   if (!approved) return null;
   if (!(await repoStore.trustRepo(run.cwd))) return null;
-  const force = dirty !== null && dirty > 0;
   const mutationTarget = await mainCheckoutTarget(root, known);
   const removed = await repoStore.removeWorktree(run.cwd, force, mutationTarget, true);
   if (!removed.ok) throw failureOf(removed);

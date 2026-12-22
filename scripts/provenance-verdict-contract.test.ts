@@ -38,15 +38,22 @@ function rustFiles(dir: string): string[] {
 }
 
 /**
- * Production source only: everything from the first `#[cfg(test)]` onwards is
- * dropped. Test fixtures deliberately construct unrecognised verdicts — that
+ * Production source only: every top-level item gated on `test` is dropped, and
+ * only that item. A small test helper near the top of a file must not hide the
+ * writers below it. Test fixtures deliberately construct unrecognised verdicts — that
  * is what `badge.test.ts` asserts about — and holding them to this contract
  * would make it impossible to test the failing case.
  */
 function productionSource(path: string): string {
-  const text = readFileSync(path, "utf8");
-  const testMod = text.indexOf("#[cfg(test)]");
-  return testMod === -1 ? text : text.slice(0, testMod);
+  const kept: string[] = [];
+  let inTestItem = false;
+  for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
+    if (/^#\[cfg\((?:all\()?test\b/.test(line)) inTestItem = true;
+    if (!inTestItem) kept.push(line);
+    // rustfmt ends a top-level item in column 0, or on its own line with `;`.
+    else if (/^[})\]].*$/.test(line) || /^(?!#|\/\/)\S.*(?:;|\})$/.test(line)) inTestItem = false;
+  }
+  return kept.join("\n");
 }
 
 interface Writer {
@@ -103,6 +110,7 @@ describe("every verdict GitPulse writes is one the badge understands", () => {
     // A rename that made this scan match nothing would turn every assertion
     // below into a vacuous pass.
     expect(writers.length).toBeGreaterThan(0);
+    // Its first `#[cfg(test)]` item sits far above the writer.
     expect(writers.map((w) => w.file)).toContain("ci_local.rs");
   });
 

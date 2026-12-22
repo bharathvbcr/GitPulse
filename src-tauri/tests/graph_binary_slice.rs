@@ -38,6 +38,7 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 
 #[test]
 fn round_trips_scrolled_viewport_slice_with_crossing_edges_and_boundary_lanes() {
+    common::unmetered_spawns();
     let commits = vec![
         commit(sha(10), vec![sha(8), sha(9)], "Merge feat into main", "Ada"),
         commit(sha(9), vec![sha(7)], "feat: second commit", "Grace"),
@@ -148,6 +149,7 @@ fn round_trips_scrolled_viewport_slice_with_crossing_edges_and_boundary_lanes() 
 
 #[test]
 fn sparse_incremental_prefix_matches_full_solve_and_slices() {
+    common::unmetered_spawns();
     use std::collections::HashMap;
     use std::sync::Arc;
     use waylode_lib::graph::{LaneHint, SessionMetadata};

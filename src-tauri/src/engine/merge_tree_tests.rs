@@ -479,6 +479,51 @@ fn a_hook_that_refuses_the_panels_squash_keeps_the_lane() {
     assert_eq!(git(repo, &["diff", "--cached", "--name-only"]), "README.md");
 }
 
+/// Making the pooled checkout clears its own stale record. The record of a
+/// worktree whose directory is away (an unmounted disk) is not its to clear.
+#[test]
+fn making_the_pooled_checkout_keeps_the_record_of_a_worktree_that_is_away() {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    let repo = dir.path();
+    let holder = tempfile::tempdir().unwrap();
+    let other = holder.path().join("other");
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            other.to_str().unwrap(),
+        ],
+    );
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let verify = |repo: &Path| {
+        let mut pooled = None;
+        crate::engine::merge_tree::verify_in_scratch(
+            repo,
+            &head,
+            &mut |scratch, _| {
+                pooled = Some(scratch.to_path_buf());
+                Ok(())
+            },
+            &mut allow_all,
+        )
+        .unwrap();
+        pooled.unwrap()
+    };
+    std::fs::rename(&other, holder.path().join("away")).unwrap();
+    let pooled = verify(repo);
+    let listed = || git(repo, &["worktree", "list", "--porcelain"]);
+    assert!(listed().contains("refs/heads/other"), "{}", listed());
+    // Its own directory gone, its own record stale: made again, in the pool.
+    std::fs::remove_dir_all(&pooled).unwrap();
+    assert_eq!(verify(repo), pooled);
+    assert!(listed().contains("refs/heads/other"), "{}", listed());
+}
+
 #[test]
 fn verify_in_scratch_reuses_pooled_cow_worktree_and_preserves_target_and_node_modules() {
     let dir = tempfile::tempdir().unwrap();
@@ -799,7 +844,9 @@ fn a_busy_pool_falls_back_loudly_and_the_report_names_the_reason() {
     assert!(ScratchFallback::PoolBusy.note().contains("pool busy"));
     assert!(report.verified, "the verifier ran and passed");
     assert!(
-        !seen.unwrap().starts_with(&pool_root),
+        !seen
+            .unwrap()
+            .starts_with(crate::test_support::plain_git_path(&pool_root)),
         "a busy pool must not be used"
     );
     lock_file.unlock().unwrap();
@@ -883,7 +930,9 @@ fn bounded_scratch_pool_allows_two_concurrent_verifiers_and_falls_back_on_low_di
         "concurrent pooled verifiers must use distinct scratch worktrees"
     );
     assert!(
-        paths.iter().all(|p| p.starts_with(&pool_root)),
+        paths
+            .iter()
+            .all(|p| p.starts_with(crate::test_support::plain_git_path(&pool_root))),
         "both scratch paths must live under pool root: {paths:?}"
     );
 

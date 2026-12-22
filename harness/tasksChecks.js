@@ -11,6 +11,7 @@ import { applyPlatformClass } from "../src/lib/platform";
 import { shortcutTextLabel } from "../src/lib/ui/platformCopy";
 import { hostPlatform } from "../src/lib/stores/platformStore";
 import { reportProgress } from "./progress";
+import { launchPreflightFixture } from "./launchPreflightFixture";
 import TasksHost from "./TasksHost.svelte";
 import { requestTaskOpen, taskOpenRequest } from "../src/lib/workbench/taskOpen";
 import { themeStore } from "../src/lib/stores/themeStore";
@@ -192,6 +193,9 @@ mockIPC(async (cmd, args) => {
     return result;
   }
   if (fixtureRepoCommands[cmd]) { repoCommandCalls.push(cmd); return fixtureRepoCommands[cmd](args); }
+  // The launch sheet's conflict check: nothing in the way, and no plan naming the task's files.
+  if (cmd === "cmd_launch_preflight") return launchPreflightFixture();
+  if (cmd === "cmd_task_scopes") return [];
   // The Agent Inbox's snapshot (commands/worktrees.rs `InboxSnapshot`): no threads, no claimed lanes.
   if (cmd === "cmd_inbox_read") return { ok: true, repo_path: args.repoPath, threads: [], lanes: [], total: 0 };
   if (cmd === "cmd_ai_status") {

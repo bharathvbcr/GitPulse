@@ -23,7 +23,7 @@ env:
   # re-vendor moves this with it: `bun run check:vendor-schema` below fails the
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
-  DEVMAP_REV: 2be542037f2aa3629d2cced1b972247fe07fd477
+  DEVMAP_REV: 05d4cfc0f8ce83acfd1f00a99ff8f9ce971c974c
   # The Manvi commit the MANVI gate tests run against (see the manvi steps),
   # kept in lockstep with sidecar-pins.json. Its own scripts/module-pins.txt
   # pins the DevCouncil and gusset it builds with, and manvi/go.mod must have
@@ -368,7 +368,8 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: third_party/DevCouncil/tools/mcp-conformance/go.mod
+          # Go builds the tool inside this workspace, whose go line is the newer one.
+          go-version-file: third_party/DevCouncil/go.work
           cache: false
 
       - name: MCP Negotiation Conformance
@@ -709,6 +710,24 @@ jobs:
         run: |
           set -euo pipefail
           out="$(xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --ignored --exact procguard::tests::concurrent_spawns_never_inherit_a_siblings_descriptors --test-threads=1 2>&1 | tee /dev/stderr)"
+          grep -q "test result: ok. 1 passed" <<<"$out"
+
+      - name: Real bubblewrap sandbox
+        # The shards have no bwrap, so there the test only says NOT CHECKED. Here
+        # it must run: Ubuntu's AppArmor otherwise refuses the user namespace
+        # bwrap needs. This runner is thrown away after the job.
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          WAYLODE_TEST_REQUIRE_LIVE_BWRAP: '1'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y bubblewrap
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --version
+          out="$(cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --exact isolation::os_sandbox::tests::a_real_bwrap_session_cannot_plant_what_git_reads_next --test-threads=1 2>&1 | tee /dev/stderr)"
           grep -q "test result: ok. 1 passed" <<<"$out"
 
       - name: List the whole Rust suite

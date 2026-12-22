@@ -28,13 +28,44 @@ export const DEFAULT_ROOT = path.resolve(__dirname, "..");
 
 const VALID_REPOS = ["DevCouncil", "Manvi", "GitPulse", "Jarvis"];
 
+/** @param {string} filePath */
 function readUtf8(filePath) {
   return fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
 }
 
 /**
+ * @typedef {{
+ *   repo: string,
+ *   published_tag: string | null,
+ *   target_tag: string,
+ *   published_installers_available: boolean,
+ *   published_assets_complete: boolean,
+ * }} RepoEntry
+ * @typedef {{ has_replace_directives: boolean, note: string }} GoModFacts
+ * @typedef {{
+ *   DevCouncil: RepoEntry & { go_mod: GoModFacts },
+ *   Manvi: RepoEntry & { go_mod: GoModFacts },
+ *   GitPulse: RepoEntry & { published_platforms: string[], target_platforms: string[] },
+ *   Jarvis: RepoEntry,
+ * }} StackRepos
+ * @typedef {{
+ *   devmap_store_current: number,
+ *   min_reader_schema_version: number,
+ *   extraction_schema_version: string,
+ *   dc_store_schema: number,
+ *   workbench_schema: number,
+ *   host_contract_version: number,
+ *   dc_verify_schema: number,
+ * }} StackSchemas
+ * @typedef {{ train: unknown, schemaVersions: unknown, schemas: StackSchemas, repos: StackRepos }} StackManifest
+ */
+
+/**
  * Load and cross-validate `protocols/release-train/v1.json` and
  * `protocols/schema-versions/v1.json` from `manifestRoot`.
+ *
+ * @param {string} [manifestRoot]
+ * @returns {StackManifest}
  */
 export function loadStackManifest(manifestRoot = DEFAULT_ROOT) {
   const trainPath = path.join(manifestRoot, "protocols/release-train/v1.json");
@@ -105,6 +136,10 @@ export function detectRepoName(root = DEFAULT_ROOT) {
   throw new Error(`Could not auto-detect stack repository at ${root}; pass --repo`);
 }
 
+/**
+ * @param {string} id
+ * @param {string} [style]
+ */
 function markerDelimiters(id, style = "html") {
   if (style === "shell") {
     return {
@@ -124,6 +159,12 @@ function markerDelimiters(id, style = "html") {
   };
 }
 
+/**
+ * @param {string} doc
+ * @param {string} id
+ * @param {string} body
+ * @param {string} [style]
+ */
 export function replaceGeneratedBlock(doc, id, body, style = "html") {
   const { begin, end } = markerDelimiters(id, style);
   const startIdx = doc.indexOf(begin);
@@ -152,6 +193,7 @@ export function replaceGeneratedBlock(doc, id, body, style = "html") {
 // Section renderers driven by release-train/v1.json + schema-versions/v1.json
 // ---------------------------------------------------------------------------
 
+/** @param {StackManifest} manifest */
 function renderDevcouncilPrebuiltInstall(manifest) {
   const dc = manifest.repos.DevCouncil;
   if (dc.published_installers_available && dc.published_tag) {
@@ -188,6 +230,7 @@ function renderDevcouncilPrebuiltInstall(manifest) {
   ].join("\n");
 }
 
+/** @param {StackManifest} manifest */
 function renderDevcouncilQuickstartInstall(manifest) {
   const dc = manifest.repos.DevCouncil;
   if (dc.published_installers_available && dc.published_tag) {
@@ -218,6 +261,7 @@ function renderDevcouncilQuickstartInstall(manifest) {
   ].join("\n");
 }
 
+/** @param {StackManifest} manifest */
 function renderLeaseWorkbenchSchema(manifest) {
   const s = manifest.schemas;
   return [
@@ -227,6 +271,7 @@ function renderLeaseWorkbenchSchema(manifest) {
   ].join("\n");
 }
 
+/** @param {StackManifest} manifest */
 function renderDevcouncilV025Schemas(manifest) {
   const s = manifest.schemas;
   return [
@@ -239,11 +284,13 @@ function renderDevcouncilV025Schemas(manifest) {
   ].join("\n");
 }
 
+/** @param {StackManifest} manifest */
 function renderManviWireContract(manifest) {
   const s = manifest.schemas;
   return `> **Wire contract requirement:** MANVI requires **DevCouncil** analysis binaries (\`devmap\` host contract v${s.host_contract_version}, \`MIN_READER_SCHEMA_VERSION\` ${s.min_reader_schema_version}, \`dc-store\` schema ${s.dc_store_schema}, workbench schema ${s.workbench_schema}, and \`dcverify\` schema v${s.dc_verify_schema}) built from the DevCouncil commit pinned in \`scripts/module-pins.txt\` (or a newer compatible release). Older binaries are rejected fail-closed by \`manvi doctor\`, rigor checks, and code-graph queries.`;
 }
 
+/** @param {StackManifest} manifest */
 function renderManviWorkbenchVersion(manifest) {
   const s = manifest.schemas;
   return [
@@ -253,6 +300,7 @@ function renderManviWorkbenchVersion(manifest) {
   ].join("\n");
 }
 
+/** @param {StackManifest} manifest */
 function renderManviInstallRecoveryPrebuilt(manifest) {
   const dc = manifest.repos.DevCouncil;
   if (dc.published_installers_available && dc.published_tag) {
@@ -266,6 +314,7 @@ function renderManviInstallRecoveryPrebuilt(manifest) {
   ].join("\n");
 }
 
+/** @param {StackManifest} manifest */
 function renderManviV010StackCompat(manifest) {
   const s = manifest.schemas;
   const manvi = manifest.repos.Manvi;
@@ -278,6 +327,7 @@ function renderManviV010StackCompat(manifest) {
   ].join("\n");
 }
 
+/** @param {StackManifest} manifest */
 function renderGitpulseReadmeDownloadLink(manifest) {
   const gp = manifest.repos.GitPulse;
   if (gp.published_tag) {
@@ -286,6 +336,7 @@ function renderGitpulseReadmeDownloadLink(manifest) {
   return `[Releases](https://github.com/${gp.repo}/releases) ·`;
 }
 
+/** @param {StackManifest} manifest */
 function renderGitpulseReadmeReleaseStatus(manifest) {
   const gp = manifest.repos.GitPulse;
   if (gp.published_tag === gp.target_tag && gp.published_assets_complete) {
@@ -294,6 +345,7 @@ function renderGitpulseReadmeReleaseStatus(manifest) {
   return `The latest published GitHub pre-release is [\`${gp.published_tag}\`](https://github.com/${gp.repo}/releases/tag/${gp.published_tag}) (${gp.published_platforms.join(", ")} only). \`${gp.target_tag}\` (adding ${gp.target_platforms.join(", ")} installers) is not yet published on GitHub Releases; see [Releases](https://github.com/${gp.repo}/releases) for current downloads.`;
 }
 
+/** @param {StackManifest} manifest */
 function renderGitpulseReadmeManviInstall(manifest) {
   const manvi = manifest.repos.Manvi;
   return [
@@ -305,11 +357,13 @@ function renderGitpulseReadmeManviInstall(manifest) {
   ].join("\n");
 }
 
+/** @param {StackManifest} manifest */
 function renderGitpulseInstallSchemaCompat(manifest) {
   const s = manifest.schemas;
   return `(The \`dc-store\` vendored in this tree is store schema ${s.dc_store_schema} with workbench schema ${s.workbench_schema}; DevMap requires \`MIN_READER_SCHEMA_VERSION\` ${s.min_reader_schema_version} and host contract ${s.host_contract_version}.)`;
 }
 
+/** @param {StackManifest} manifest */
 function renderGitpulseV020StackStatus(manifest) {
   const s = manifest.schemas;
   const gp = manifest.repos.GitPulse;
@@ -327,6 +381,7 @@ function renderGitpulseV020StackStatus(manifest) {
   ].join("\n");
 }
 
+/** @param {StackManifest} manifest */
 function renderGitpulseReleaseRsCompat(manifest) {
   const s = manifest.schemas;
   const dc = manifest.repos.DevCouncil;
@@ -344,6 +399,7 @@ function renderGitpulseReleaseRsCompat(manifest) {
   ].join("\n");
 }
 
+/** @param {StackManifest} manifest */
 function renderJarvisReadmeReleaseCommands(manifest) {
   const jarvis = manifest.repos.Jarvis;
   const tag = jarvis.published_tag || jarvis.target_tag;
@@ -362,6 +418,7 @@ function renderJarvisReadmeReleaseCommands(manifest) {
   ].join("\n");
 }
 
+/** @param {StackManifest} manifest */
 function renderJarvisReadmeGomodFacts(manifest) {
   const s = manifest.schemas;
   const dc = manifest.repos.DevCouncil;
@@ -373,6 +430,10 @@ function renderJarvisReadmeGomodFacts(manifest) {
 // Target definitions per repository
 // ---------------------------------------------------------------------------
 
+/**
+ * @param {string} repoName
+ * @param {StackManifest} manifest
+ */
 export function getTargetsForRepo(repoName, manifest) {
   switch (repoName) {
     case "DevCouncil":
@@ -478,6 +539,11 @@ export function getTargetsForRepo(repoName, manifest) {
 // Stale-claim parity checks (detects drift even before markers exist)
 // ---------------------------------------------------------------------------
 
+/**
+ * @param {string} repoName
+ * @param {string} root
+ * @param {StackManifest} manifest
+ */
 export function checkStaleClaims(repoName, root, manifest) {
   const issues = [];
   const s = manifest.schemas;
@@ -486,7 +552,7 @@ export function checkStaleClaims(repoName, root, manifest) {
   const gp = manifest.repos.GitPulse;
   const jarvis = manifest.repos.Jarvis;
 
-  const readIfExists = (relPath) => {
+  const readIfExists = (/** @type {string} */ relPath) => {
     const abs = path.join(root, relPath);
     if (!fs.existsSync(abs)) {
       issues.push(`${relPath}: expected tracked file is missing`);
@@ -666,6 +732,9 @@ export function checkStaleClaims(repoName, root, manifest) {
   return issues;
 }
 
+/**
+ * @param {{ root?: string, manifestRoot?: string, repoName?: string }} [options]
+ */
 export function renderStackDocsForRoot({
   root = DEFAULT_ROOT,
   manifestRoot = root,
@@ -704,6 +773,7 @@ export function renderStackDocsForRoot({
   return { repoName, manifest, results, missingMarkers, claimIssues };
 }
 
+/** @param {string[]} argv */
 export function runStackDocsCli(argv) {
   let check = false;
   let root = DEFAULT_ROOT;

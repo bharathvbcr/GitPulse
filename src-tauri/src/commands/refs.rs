@@ -387,8 +387,7 @@ pub async fn cmd_restore_turn_checkpoint(
             std::path::Path::new(wt_str),
             &checkpoint_ref,
             force.unwrap_or(false),
-        )
-        .map_err(CommandError::from)?;
+        )?;
         crate::ledger::record_turn_checkpoint_restore_event(
             wt_str,
             &restored.checkpoint_ref,

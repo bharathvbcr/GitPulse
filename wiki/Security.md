@@ -30,7 +30,7 @@ flowchart TD
 
 **Terminal sessions.** Local AI suggestions and the policy sidecar do not read/write ordinary shells. Explicit agent launchers and task handoffs start dedicated PTY sessions under the provider's permissions. Worktrees are not OS sandboxes. Remediation actions (`cmd_manvi_run_action`) use a command allowlist and require confirmation. See [Tasks and workspaces](https://github.com/bharathvbcr/GitPulse/blob/main/docs/TASKS_AND_WORKSPACES.md).
 
-**Opt-in release checks.** Off by default. When enabled: `git ls-remote` against public tags, at most once a day. No tokens, repo paths, or hardware telemetry. Never downloads an installer.
+**Opt-in release checks.** Off by default. When enabled: one HTTPS request for the signed channel manifest on GitHub, at most once a day. No tokens, repo paths, or hardware telemetry; the address names the channel (stable or beta). The check never downloads an installer: that happens only when an update is applied, over HTTPS and without a token. The one exception is a Labs channel: with both `WAYLODE_UPDATER_BROKER_URL` and `WAYLODE_ACCOUNT_SESSION_TOKEN` set in the environment, the updater sends that session token to that broker and no other host. An enterprise policy that disables updates stops all of it. Details: [SECURITY.md](https://github.com/bharathvbcr/GitPulse/blob/main/docs/SECURITY.md).
 
 **CSP** (from `src-tauri/tauri.conf.json`): `default-src 'self'`; `connect-src 'self' ipc: http://ipc.localhost`. Remote scripts and `eval` are disallowed.
 

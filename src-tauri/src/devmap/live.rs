@@ -4262,7 +4262,14 @@ exit 2
 
         let lease_path = devmap_query::paths::stack_lease_path(repo.path());
         std::fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
-        std::fs::write(&lease_path, r#"{"format_version":1}"#).unwrap();
+        std::fs::write(
+            &lease_path,
+            format!(
+                r#"{{"format_version":{}}}"#,
+                devmap_query::stacked::STACK_FORMAT_VERSION
+            ),
+        )
+        .unwrap();
 
         assert!(
             missing_artifacts(repo.path()).is_empty(),

@@ -185,6 +185,8 @@ export interface ResumeLaunch {
   mode: PermissionMode | null;
   /** Durable backend session ledger row id when reopened after quit/crash. */
   ledgerRowId?: string;
+  /** The person confirmed the reopen though no host could say whether the session still runs. */
+  acknowledgeUncertain?: true;
   /** True when resuming as a distinct forked Claude session (`--fork-session`). */
   fork?: boolean;
   /**

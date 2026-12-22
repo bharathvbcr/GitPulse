@@ -948,6 +948,32 @@ fn git_command(repo: Option<&Path>, args: &[&str]) -> Command {
     git_command_with_env(repo, args, path_var.as_deref(), home.as_deref())
 }
 
+/// What every Git command in a repository passes before it starts: the repository's trust,
+/// and, for a command that moves the working tree, what the tree it goes to would bring in.
+pub(crate) fn admit(
+    repo: &Path,
+    args: &[&str],
+) -> Result<crate::repository_trust::TrustScope, CommandError> {
+    let scope = crate::repository_trust::require_git_safe_scope(repo)?;
+    crate::repository_trust::contained::before_git(repo, args)?;
+    Ok(scope)
+}
+
+fn git_command_for_scope(
+    repo: Option<&Path>,
+    args: &[&str],
+    scope: Option<crate::repository_trust::TrustScope>,
+) -> Command {
+    let mut cmd = git_command(repo, args);
+    if scope == Some(crate::repository_trust::TrustScope::Inert) {
+        // Defense in depth: an inert-admitted repository has no explicit user
+        // approval, so never allow Git to initiate lazy network fetches even if
+        // a promisor configuration were missed by static inspection.
+        cmd.env("GIT_NO_LAZY_FETCH", "1");
+    }
+    cmd
+}
+
 fn git_command_with_env(
     repo: Option<&Path>,
     args: &[&str],
@@ -1055,7 +1081,8 @@ pub fn git_text(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
 /// Spawns `git` in `repo` non-blocking with null stdio using the resolved `git`
 /// binary and extended `PATH`, returning the child PID immediately.
 pub fn git_spawn_detached(repo: &Path, args: &[&str]) -> Result<u32, CommandError> {
-    let mut cmd = git_command(Some(repo), args);
+    let scope = admit(repo, args)?;
+    let mut cmd = git_command_for_scope(Some(repo), args, Some(scope));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1137,10 +1164,10 @@ pub(crate) fn git_captured_with_stdin_timeout(
     stdin_bytes: &[u8],
     timeout: Duration,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    let scope = admit(repo, args)?;
     let label = format!("git {}", subcommand(args));
     run_bounded_capped(
-        git_command(Some(repo), args),
+        git_command_for_scope(Some(repo), args, Some(scope)),
         &label,
         timeout,
         Some(stdin_bytes),
@@ -1374,16 +1401,16 @@ pub(crate) fn read_batch_answers<T>(
     }
 }
 
-fn git_captured_inner(
+pub(crate) fn git_captured_inner(
     repo: &Path,
     args: &[&str],
     stdin_bytes: Option<&[u8]>,
     stdout_cap: usize,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    let scope = admit(repo, args)?;
     let label = format!("git {}", subcommand(args));
     run_bounded_capped(
-        git_command(Some(repo), args),
+        git_command_for_scope(Some(repo), args, Some(scope)),
         &label,
         DEFAULT_TIMEOUT,
         stdin_bytes,
@@ -1404,9 +1431,9 @@ pub(crate) fn git_observed(
     stdout_cap: usize,
     observer: &mut dyn ProcessObserver,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    let scope = admit(repo, args)?;
     let label = format!("git {}", subcommand(args));
-    let mut cmd = git_command(Some(repo), args);
+    let mut cmd = git_command_for_scope(Some(repo), args, Some(scope));
     let _keep_deadline_prefix = KeepDeadlinePrefix::enter();
     run_observed(&mut cmd, &label, timeout, None, stdout_cap, observer)
 }
@@ -1445,6 +1472,7 @@ pub(crate) fn git_captured_with_env(
     env: &[(&str, &str)],
 ) -> Result<BoundedRun, CommandError> {
     crate::repository_trust::require(repo)?;
+    admit(repo, args)?;
     let label = format!("git {}", subcommand(args));
     let mut cmd = git_command(Some(repo), args);
     for (name, value) in env {
@@ -1478,8 +1506,8 @@ pub(crate) fn git_with_index(
     args: &[&str],
     stdin_bytes: &[u8],
 ) -> Result<Vec<u8>, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
-    let mut command = git_command(Some(repo), args);
+    let scope = admit(repo, args)?;
+    let mut command = git_command_for_scope(Some(repo), args, Some(scope));
     // Canonical paths carry the Windows verbatim prefix, which Git rejects
     // in GIT_INDEX_FILE. The transaction may create this file, so do not
     // canonicalize it again or require it to exist before read-tree.
@@ -1530,9 +1558,9 @@ pub(crate) fn git_captured_quarantined(
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    let scope = admit(repo, args)?;
     let label = format!("git {}", subcommand(args));
-    let mut command = git_command(Some(repo), args);
+    let mut command = git_command_for_scope(Some(repo), args, Some(scope));
     command.env("GIT_OBJECT_DIRECTORY", object_dir);
     command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
     if let Some(index) = index_file {
@@ -1555,9 +1583,9 @@ pub(crate) fn git_spawn_quarantined_streaming(
     alternates: &std::ffi::OsStr,
     timeout: Duration,
 ) -> Result<super::process::StreamingChild, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    let scope = admit(repo, args)?;
     let label = format!("git {}", subcommand(args));
-    let mut command = git_command(Some(repo), args);
+    let mut command = git_command_for_scope(Some(repo), args, Some(scope));
     command.env("GIT_OBJECT_DIRECTORY", object_dir);
     command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
     super::process::spawn_streaming(&mut command, &label, timeout)
@@ -1597,7 +1625,7 @@ pub(crate) fn git_captured_with_alternate_objects(
     let Some(alt_dir) = alternate_objects else {
         return git_captured(repo, args);
     };
-    crate::repository_trust::require_git_safe(repo)?;
+    admit(repo, args)?;
     let alternates = join_alternate_object_dirs(
         std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").as_deref(),
         alt_dir,
@@ -1684,7 +1712,7 @@ pub(crate) fn subcommand<'a>(args: &[&'a str]) -> &'a str {
 }
 
 /// Where in `args` the subcommand is, past git's global options.
-fn subcommand_index(args: &[&str]) -> Option<usize> {
+pub(crate) fn subcommand_index(args: &[&str]) -> Option<usize> {
     /// Global options whose value is the next argument.
     const TAKES_VALUE: [&str; 6] = [
         "-c",
@@ -2010,9 +2038,7 @@ fn git_run_inner(
     stdout_cap: usize,
     shared: bool,
 ) -> Result<(Vec<u8>, Option<Incomplete>), CommandError> {
-    if let Some(repo) = repo {
-        crate::repository_trust::require_git_safe(repo)?;
-    }
+    let scope = repo.map(|repo| admit(repo, args)).transpose()?;
     let sub = subcommand(args);
     let label = format!("git {}", sub);
     let started = Instant::now();
@@ -2042,7 +2068,7 @@ fn git_run_inner(
         {
             return Err(read_cancel::cancelled());
         }
-        let cmd = git_command(repo, args);
+        let cmd = git_command_for_scope(repo, args, scope);
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(format!("{label}{TIMEOUT_MARKER}{}s", timeout.as_secs_f64()).into());
@@ -3636,6 +3662,32 @@ mod tests {
     }
 
     #[test]
+    fn inert_scope_pins_git_no_lazy_fetch() {
+        let inert = git_environment_of(&git_command_for_scope(
+            Some(Path::new("/tmp")),
+            &["status"],
+            Some(crate::repository_trust::TrustScope::Inert),
+        ));
+        assert_eq!(
+            inert.get("GIT_NO_LAZY_FETCH").and_then(Option::as_deref),
+            Some("1")
+        );
+
+        let trusted = git_environment_of(&git_command_for_scope(
+            Some(Path::new("/tmp")),
+            &["status"],
+            Some(crate::repository_trust::TrustScope::Repository),
+        ));
+        assert!(
+            trusted
+                .get("GIT_NO_LAZY_FETCH")
+                .and_then(Option::as_deref)
+                .is_none(),
+            "explicitly approved repositories keep normal lazy-fetch behavior unless fenced"
+        );
+    }
+
+    #[test]
     fn both_builders_pin_the_same_git_environment() {
         let git = git_environment_of(&git_command(Some(Path::new("/tmp")), &["status"]));
         let capture = git_environment_of(&build_capture_command_in(
@@ -4887,6 +4939,9 @@ mod tests {
             .iter()
             .map(|dir| spawn_log::spawns_in(dir).len())
             .collect();
+        use crate::engine::worktree::read_log;
+        let listings = || read_log::in_process(read_log::Kind::Listing, &farm.dirs[0]).len();
+        let listings_before = listings();
         let output = crate::hooks::run_collision_guard(&crate::hooks::HookInput {
             hook_event_name: "PreToolUse".to_string(),
             tool_name: "Edit".to_string(),
@@ -4917,9 +4972,11 @@ mod tests {
         }
         assert!(!output.is_silent() || total > 0, "the guard did not run");
         assert_eq!(
-            total, 4,
+            total, 3,
             "the hook's spend changed: {table:?}; if this is the hooks-half cut, lower the pin"
         );
+        // The fourth was the worktree listing, now read in-process: still once.
+        assert_eq!(listings() - listings_before, 1, "worktree listings");
     }
 
     /// Through the real runner: the cancelled read is an error, so no caller

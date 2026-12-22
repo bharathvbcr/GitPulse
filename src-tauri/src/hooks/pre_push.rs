@@ -1051,13 +1051,13 @@ pub fn uninstall_pre_push_hook(repo_root: &Path) -> Result<Option<String>, Strin
     Ok(prev)
 }
 
-#[cfg(test)]
+// Unix only, so Windows has no test coverage of this module.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::procguard::LockedSpawn;
     use crate::test_support::{git_in, git_repo};
 
-    #[cfg(unix)]
     #[test]
     fn clean_repo_passes_pre_push_collision_check() {
         let repo = git_repo();
@@ -1067,7 +1067,6 @@ mod tests {
         assert_eq!(report.exit_code(), 0);
     }
 
-    #[cfg(unix)]
     #[test]
     fn committed_divergence_and_declared_symbol_claims_fail_pre_push_check() {
         let repo = git_repo();
@@ -1151,7 +1150,6 @@ mod tests {
         assert!(text.contains("alpha"), "{text}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn install_pre_push_hook_is_idempotent_and_preserves_existing_user_hook() {
         let repo = git_repo();
@@ -1190,7 +1188,6 @@ mod tests {
         assert_eq!(first, second);
     }
 
-    #[cfg(unix)]
     #[test]
     fn tracked_githooks_stay_clean_and_shim_chains_gate_stdin_args_and_other_hooks() {
         use std::io::Write as _;
@@ -1352,7 +1349,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn resolve_hooks_dir_honors_worktree_and_prevents_self_chaining() {
         let repo = git_repo();
@@ -1401,7 +1397,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn disjoint_file_push_passes_and_conflicting_file_push_blocks_with_sibling_declared_claim() {
         let repo = git_repo();
@@ -1542,7 +1537,6 @@ mod tests {
         assert!(!report_bad.incomplete_reasons.is_empty(), "{report_bad:?}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn install_pre_push_activates_hooks_path_preserves_chaining_across_rematerialize_and_uninstall_restores(
     ) {

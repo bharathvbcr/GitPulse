@@ -134,7 +134,7 @@ describe("the trust refusal names a real control", () => {
     const sidebarSource = read(SIDEBAR);
     const banner = sidebarSource.indexOf("<TrustExtensionBanner />");
     expect(banner, "Sidebar must mount the banner").toBeGreaterThan(-1);
-    for (const below of ["<BranchList />", "<WorktreesPanel />"]) {
+    for (const below of ["<LazyMount load={loadBranchList} ", "<LazyMount load={loadWorktreesPanel} "]) {
       const index = sidebarSource.indexOf(below);
       expect(index, `Sidebar must still mount ${below}`).toBeGreaterThan(-1);
       expect(banner, `the banner must precede ${below} to be "at the top"`).toBeLessThan(index);

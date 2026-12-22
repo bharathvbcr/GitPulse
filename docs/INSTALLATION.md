@@ -195,6 +195,15 @@ renamed app as a new app, so it asks again for notifications and for access to
 Desktop, Documents and Downloads, and a Full Disk Access grant has to be given
 again.
 
+The profile comes over once, by copying; the `GitPulse` folder is never changed.
+Where that folder holds links, for example to your dotfiles, Waylode gets copies of
+the content and tells you which, so link them again if you want to keep them there.
+Approvals of repositories and hooks come only on that first run, into a profile
+Waylode has not used. When the profile was not brought over, or Waylode's own
+was already in use, Waylode asks for them again. The build cleaner's settings are
+the exception: whenever Waylode has none, it takes those in `GitPulse/hygiene`.
+Where nobody can be asked, `WAYLODE_GITPULSE_PROFILE=bring` or `keep` answers.
+
 #### Quitting
 
 Cmd-Q, Dock → Quit, the status menu's Quit item, and a Quit Apple event
@@ -329,6 +338,15 @@ Install the `.deb` with your distribution's package tools, or mark the
 AppImage executable and run it. Then open Waylode and choose a repository. See
 [Troubleshooting](../wiki/Troubleshooting.md) for missing Git or native libraries.
 
+## Git version
+
+Waylode needs Git 2.36 or newer. With Git 2.48 or newer, creating a worktree sets
+`extensions.relativeWorktrees` on the repository. That stays after the worktree is
+removed, and Git older than 2.48 then refuses to open the repository. If you also
+use an older Git on the same repository, read
+[Relative worktree links and older Git](ZERO_COPY_AGENTIC_WORKTREES.md#relative-worktree-links-and-older-git),
+which has the steps to undo it.
+
 ## Optional tools
 
 | Tool | Adds |
@@ -417,9 +435,9 @@ Updates are manual downloads. **Settings → Updates** provides:
 - **Check now**, which makes one check on demand.
 - A link to the release page when an update is found.
 
-The check reads public tags using `git ls-remote`, at most once a day for the
-periodic path. The channel only filters the tags after they arrive; it is not
-sent anywhere. It does not download or install a binary. A failed check reports
+The check fetches the signed manifest of the update channel from GitHub over
+HTTPS, at most once a day for the periodic path. The address names the channel
+(stable or beta); no token is sent. It does not download or install a binary. A failed check reports
 that it could not check, rather than claiming the app is up to date.
 
 **Upgrading a profile that has opened a newer task store.** The DevCouncil task

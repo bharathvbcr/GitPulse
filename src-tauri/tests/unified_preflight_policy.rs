@@ -2,6 +2,8 @@
 //! and deterministic local scope inference across PR merge, LaunchCoordinator,
 //! workbench preparation, and MCP callers.
 
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -110,6 +112,7 @@ fn sample_clean_pr_report() -> PrPreflightReport {
 
 #[test]
 fn pr_coordinator_fails_closed_on_empty_head_oid_unknown_mergeability_and_unknown_verdict() {
+    common::unmetered_spawns();
     let policy = PrGatePolicy::default();
     let merge_action = PrGateAction::Merge {
         number: 42,
@@ -189,6 +192,7 @@ fn pr_coordinator_fails_closed_on_empty_head_oid_unknown_mergeability_and_unknow
 
 #[test]
 fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_when_unscoped() {
+    common::unmetered_spawns();
     let (_dir, repo) = init_temp_repo();
     let repo_str = repo.to_str().unwrap();
 
@@ -372,6 +376,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
 
 #[test]
 fn launch_gate_policy_refuses_degraded_radar_and_errors_consistently() {
+    common::unmetered_spawns();
     let policy = LaunchGatePolicy::default();
     let scope = InferredLaunchScope {
         source: PreflightScopeSource::Explicit,
@@ -437,6 +442,10 @@ fn launch_gate_policy_refuses_degraded_radar_and_errors_consistently() {
 fn call_mcp_stdio(requests: &[Value]) -> Vec<Value> {
     let bin = env!("CARGO_BIN_EXE_waylode-mcp");
     let mut child = Command::new(bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            common::env::hermetic::root().join("logs"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -466,6 +475,7 @@ fn call_mcp_stdio(requests: &[Value]) -> Vec<Value> {
 
 #[test]
 fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_refusals() {
+    common::unmetered_spawns();
     let (_dir, repo) = init_temp_repo();
     let repo_str = repo.to_str().unwrap();
 
@@ -576,7 +586,7 @@ fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_re
         .find(|r| r.get("id") == Some(&json!(2)))
         .expect("kickoff inferred response");
     let text2 = r2["result"]["content"][0]["text"].as_str().unwrap();
-    let payload2: Value = serde_json::from_str(text2).unwrap();
+    let payload2: Value = serde_json::from_str(text2).unwrap_or_else(|_| panic!("{text2}"));
     assert_eq!(payload2["refused"], json!(true), "{payload2}");
     assert_eq!(payload2["code"], json!("preflight_conflict"), "{payload2}");
     assert_eq!(
@@ -595,7 +605,7 @@ fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_re
         .find(|r| r.get("id") == Some(&json!(3)))
         .expect("kickoff unscoped response");
     let text3 = r3["result"]["content"][0]["text"].as_str().unwrap();
-    let payload3: Value = serde_json::from_str(text3).unwrap();
+    let payload3: Value = serde_json::from_str(text3).unwrap_or_else(|_| panic!("{text3}"));
     assert_eq!(payload3["refused"], json!(true), "{payload3}");
     assert_eq!(payload3["code"], json!("preflight_conflict"), "{payload3}");
     assert_eq!(
@@ -614,7 +624,7 @@ fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_re
         .find(|r| r.get("id") == Some(&json!(4)))
         .expect("terminal_spawn inferred response");
     let text4 = r4["result"]["content"][0]["text"].as_str().unwrap();
-    let payload4: Value = serde_json::from_str(text4).unwrap();
+    let payload4: Value = serde_json::from_str(text4).unwrap_or_else(|_| panic!("{text4}"));
     assert_eq!(payload4["refused"], json!(true), "{payload4}");
     assert_eq!(payload4["code"], json!("preflight_conflict"), "{payload4}");
     assert_eq!(
@@ -633,7 +643,7 @@ fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_re
         .find(|r| r.get("id") == Some(&json!(5)))
         .expect("terminal_spawn unscoped response");
     let text5 = r5["result"]["content"][0]["text"].as_str().unwrap();
-    let payload5: Value = serde_json::from_str(text5).unwrap();
+    let payload5: Value = serde_json::from_str(text5).unwrap_or_else(|_| panic!("{text5}"));
     assert_eq!(payload5["refused"], json!(true), "{payload5}");
     assert_eq!(payload5["code"], json!("preflight_conflict"), "{payload5}");
     assert_eq!(

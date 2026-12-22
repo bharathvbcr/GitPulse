@@ -97,12 +97,19 @@ pub enum IpcErrorKind {
     /// strict unscoped isolated block, or preflight scan error). The frontend
     /// offers an explicit override path to launch anyway.
     PreflightBlocked,
+    /// A graph slice named a session handle the backend no longer holds. The
+    /// frontend opens the session again and asks once more.
+    GraphSessionEvicted,
+    /// Restoring a turn checkpoint was refused because the working tree has
+    /// changes it would overwrite. Nothing was written; the frontend asks a
+    /// person before it sends the restore again with `force`.
+    RestoreWouldOverwrite,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -115,6 +122,8 @@ impl IpcErrorKind {
         Self::SecretScanBlocked,
         Self::EditorNotFound,
         Self::PreflightBlocked,
+        Self::GraphSessionEvicted,
+        Self::RestoreWouldOverwrite,
     ];
 }
 

@@ -4311,7 +4311,12 @@ fn build_tools() -> Vec<Value> {
                     "refused": { "type": "boolean" },
                     "code": { "type": "string" },
                     "reason": { "type": "string" },
-                    "preflight": { "type": "object" }
+                    "preflight": {
+                        "type": "object",
+                        "properties": {
+                            "claim_hits": { "type": "array", "items": { "type": "object" } }
+                        }
+                    }
                 },
                 "required": ["ok"]
             }),
@@ -7467,8 +7472,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .map_err(CommandError::into_message)?;
             }
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            let session = a2a::require_claims_owner(&a.repo_path, &a.agent_id)?;
             let (claim, claim_conflicts) =
-                crate::engine::agent_bus::register_or_update_lane_with_conflicts(
+                crate::engine::agent_bus::register_or_update_lane_with_owner(
                     &a.repo_path,
                     &a.agent_id,
                     &a.branch,
@@ -7476,6 +7482,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     a.sparse_cone.as_deref().unwrap_or(&[]),
                     a.claimed_files.as_deref().unwrap_or(&[]),
                     a.claimed_symbols.as_deref().unwrap_or(&[]),
+                    None,
+                    None,
+                    session.as_deref(),
                 )
                 .map_err(CommandError::into_message)?;
             #[cfg(feature = "research-watchdog")]
@@ -7491,6 +7500,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_claims_owner(&a.repo_path, &a.agent_id)?;
             let released = crate::engine::agent_bus::release_lane(&a.repo_path, &a.agent_id)
                 .map_err(CommandError::into_message)?;
             Ok(json!({
@@ -7504,6 +7514,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             let kind = a.kind.as_deref().unwrap_or("note");
             let message = crate::engine::agent_bus::post_thread_message(
                 &a.repo_path,
@@ -7789,6 +7800,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     );
                 }
                 let op = if a.force_busy.unwrap_or(false) {
+                    a2a::refuse_forced_close(&repo_path, Some(a.child_session_id.trim()))?;
                     "teardown:terminal:force"
                 } else {
                     "teardown:terminal"
@@ -7850,6 +7862,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             let kind = a.kind.as_deref().unwrap_or("ask");
             let effective_body =
                 if let Some(title) = a.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -7940,6 +7953,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             let message = crate::engine::agent_bus::withdraw_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
@@ -7959,6 +7973,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             let message = crate::engine::agent_bus::answer_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
@@ -7997,10 +8012,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             }))
         }
         "waylode_kickoff_agent" => {
-            let a: KickoffAgentArgs = parse(name, arguments)?;
+            let mut a: KickoffAgentArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             // Refuse before the lane claim, worktree creation, and task update below:
             // a kickoff that is refused at the post must not leave them behind.
             crate::engine::agent_bus::require_agent_sender(&a.from_agent)
@@ -8015,6 +8031,30 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 slug.truncate(64);
             }
             let thread_key = format!("handoff-{slug}");
+            let names_none = |list: &Option<Vec<String>>| list.as_ref().is_none_or(Vec::is_empty);
+            if names_none(&a.claimed_files) && names_none(&a.claimed_symbols) {
+                let (files, symbols) = a2a::claims_held_by(&a.repo_path, &a.to_agent)?;
+                a.claimed_files = Some(files);
+                a.claimed_symbols = Some(symbols);
+            }
+            let repeated = a2a::is_repeated_kickoff(
+                &a.repo_path,
+                &thread_key,
+                &a.from_agent,
+                &a.to_agent,
+                &branch,
+                (
+                    a.claimed_files.as_deref().unwrap_or(&[]),
+                    a.claimed_symbols.as_deref().unwrap_or(&[]),
+                ),
+            )?;
+            if !repeated {
+                a2a::refuse_replacing_claims(&a.repo_path, &a.to_agent)?;
+            }
+            // No session of the target runs with the claims it holds, so they are for this
+            // launch, unless another kickoff already launched it with them.
+            let own_claims = (repeated || !a2a::claims_are_launched(&a.repo_path, &a.to_agent)?)
+                .then(|| a.to_agent.clone());
             let instructions = a
                 .instructions
                 .as_deref()
@@ -8048,9 +8088,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     candidate_files: a.claimed_files.clone().unwrap_or_default(),
                     candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
                     scope_source: crate::preflight_policy::PreflightScopeSource::default(),
-                    exclude_agent_id: Some(a.to_agent.clone()),
+                    exclude_agent_id: own_claims.clone(),
                     exclude_session_id: None,
-                    exclude_run_id: None,
+                    // A transferred claim is also recorded under the target's name as a
+                    // run, `run:<to_agent>`.
+                    exclude_run_id: own_claims,
                     isolate_worktree: a.isolate_worktree.unwrap_or(true),
                 },
                 task_id: Some(a.task_id.clone()),
@@ -9280,6 +9322,33 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         );
     }
 
+    if force_busy && !dry_run {
+        let target = a
+            .terminal_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if mode == "idle_repo_sessions" {
+            a2a::refuse_forced_close(&a.repo_path, None)?;
+        } else if target.is_some() {
+            a2a::refuse_forced_close(&a.repo_path, target)?;
+        }
+    }
+    if !dry_run {
+        if let Some(pid) = a
+            .peer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if a.release_lane.unwrap_or(true) {
+                a2a::require_claims_owner(&a.repo_path, pid)?;
+            } else {
+                a2a::require_caller_is(&a.repo_path, pid)?;
+            }
+        }
+    }
+
     let repo_root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| a.repo_path.clone());
@@ -10363,7 +10432,8 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
         std::path::Path::new(wt_path),
         &full_ref,
         a.force.unwrap_or(false),
-    )?;
+    )
+    .map_err(crate::ipc_error::CommandError::into_message)?;
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
@@ -10372,6 +10442,20 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
         "op_snapshots": Value::Null,
         "op_undo": Value::Null,
     }))
+}
+
+/// The text of a failed commit. A secret-scan refusal leaves the index as it was
+/// staged, so it also says how to get out: a retry without the file meets the same
+/// refusal. Only fixed text is added, never anything from the scanned content.
+fn commit_refusal_message(error: CommandError) -> String {
+    let blocked = error.kind() == crate::ipc_error::IpcErrorKind::SecretScanBlocked;
+    let mut message = error.into_message();
+    if blocked {
+        message.push_str(
+            "\nEverything staged for this commit is still staged. Any path named above must be unstaged before retrying, for example with `git restore --staged -- <path>`; leaving it out of `paths` is not enough.",
+        );
+    }
+    message
 }
 
 fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
@@ -10427,7 +10511,7 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             false,
             session_ctx.as_ref(),
         )
-        .map_err(CommandError::into_message)?
+        .map_err(commit_refusal_message)?
     } else {
         if stage_all {
             crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
@@ -10435,8 +10519,10 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
                 .map_err(CommandError::into_message)?;
         } else if let Some(ref paths) = a.paths {
             if !paths.is_empty() {
-                crate::harness::guard_command(wt_str, &["git", "add", "--"])?;
-                let outcomes = crate::engine::GitWriter::stage_files_attributed(wt_str, paths);
+                let outcomes =
+                    crate::engine::GitWriter::stage_files_attributed_with(wt_str, paths, |argv| {
+                        crate::harness::guard_command(wt_str, argv).map_err(CommandError::from)
+                    });
                 for (path, outcome) in paths.iter().zip(outcomes) {
                     if let Err(err) = outcome {
                         return Err(format!("failed to stage {path:?}: {}", err.into_message()));
@@ -10457,7 +10543,7 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             false,
             session_ctx.as_ref(),
         )
-        .map_err(CommandError::into_message)?
+        .map_err(commit_refusal_message)?
     };
 
     let commit_sha = crate::engine::git_cli::git_text(&family.worktree, &["rev-parse", "HEAD"])
@@ -12388,10 +12474,6 @@ mod tests {
         ("waylode_delete_task", "one deletion receipt, no list"),
         ("waylode_browser_open", "one request receipt, no list"),
         (
-            "waylode_terminal_spawn",
-            "one child session spawn receipt, no list",
-        ),
-        (
             "waylode_terminal_exec",
             "one shell command execution outcome, no list",
         ),
@@ -12447,6 +12529,7 @@ mod tests {
         ),
         ("waylode_provenance", "one provenance record, no list"),
         ("waylode_landed", "one landing record, no list"),
+        ("waylode_pr_review", "one review receipt, no list"),
         ("devmap_status", "one status envelope, no list"),
         ("devmap_preview", "one preview verdict, no list"),
     ];
@@ -12463,6 +12546,10 @@ mod tests {
         (
             "waylode_terminal_adopt_pool",
             "terminal orchestration is macOS only for now, so off macOS there is no adopted_session_ids list",
+        ),
+        (
+            "waylode_terminal_spawn",
+            "terminal orchestration is macOS only for now, so off macOS no launch is held and there is no claim_hits list",
         ),
     ];
 
@@ -12548,6 +12635,14 @@ mod tests {
         (
             "waylode_import_tasks",
             "no briefs to import, so no imported list",
+        ),
+        (
+            "waylode_merge_queue_plan",
+            "no fixture repository has both a DevMap store and the branches to plan, so the plan is degraded and empty",
+        ),
+        (
+            "waylode_pr_execute_plan",
+            "asked without the plan it needs, so it refuses before any merge or close; what an approved plan runs is held by the orchestrate tests",
         ),
         (
             "waylode_list_tasks",
@@ -13083,22 +13178,30 @@ mod tests {
                     crate::terminal::orchestrate::execute(&term_state, &*term_ui, call)
                 }));
             }
-            let spawned_child = call_writer(
-                "waylode_terminal_spawn",
-                json!({
-                    "repo_path": wt_repo,
-                    "launcher": "shell",
-                    "title": "mcp-schema-child",
-                    "split": true,
-                    "caller_session_id": parent_id,
-                    "caller_token": parent_token,
-                }),
-                &mut validated,
-            )
-            .expect("waylode_terminal_spawn succeeds");
+            let mut spawn = json!({
+                "repo_path": wt_repo,
+                "launcher": "shell",
+                "title": "mcp-schema-child",
+                "split": true,
+                "caller_session_id": parent_id,
+                "caller_token": parent_token,
+            });
+            // The lanes claimed above hold an unscoped launch in the same
+            // checkout. That refusal is an answer too and has to fit the schema.
+            let held = call_writer("waylode_terminal_spawn", spawn.clone(), &mut validated)
+                .expect("a held launch is answered");
+            assert_eq!(held["refused"], true, "{held}");
+            assert_eq!(held["code"], "preflight_conflict", "{held}");
+            assert!(
+                held["reason"].as_str().is_some_and(|r| !r.is_empty()),
+                "{held}"
+            );
+            spawn["force"] = json!(true);
+            let spawned_child = call_writer("waylode_terminal_spawn", spawn, &mut validated)
+                .expect("waylode_terminal_spawn succeeds");
             let child_id = spawned_child["child_session_id"]
                 .as_str()
-                .expect("child_session_id")
+                .unwrap_or_else(|| panic!("no child was started: {spawned_child}"))
                 .to_string();
 
             call_writer(
@@ -13186,6 +13289,7 @@ mod tests {
                     "repo_path": wt_repo,
                     "launcher": "shell",
                     "title": "mcp-schema-pool-child",
+                    "force": true,
                     "split": false,
                     "outlive_parent": true,
                     "pool_id": "mcp-schema-pool",
@@ -13620,6 +13724,121 @@ mod tests {
             &mut validated,
         );
 
+        // The pull request tools ask `gh`, so they get one that answers for a
+        // repository with one pull request and nobody's sign-in.
+        {
+            let gh = tempfile::tempdir().expect("tempdir");
+            let pull_request = json!({
+                "number": 7, "title": "T", "body": "B", "state": "OPEN", "isDraft": false,
+                "url": "https://github.com/acme/r/pull/7", "author": { "login": "ada" },
+                "headRefName": "feat/schema-stack", "baseRefName": "main",
+                "headRefOid": "b".repeat(40), "additions": 3, "deletions": 1, "changedFiles": 2,
+                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": null,
+                "statusCheckRollup": [
+                    { "name": "test", "conclusion": "SUCCESS", "status": "COMPLETED" }
+                ],
+            });
+            let view = gh.path().join("view.json");
+            let list = gh.path().join("list.json");
+            std::fs::write(&view, pull_request.to_string()).expect("view answer");
+            std::fs::write(&list, json!([pull_request]).to_string()).expect("list answer");
+            let quoted = crate::test_support::sh_quote;
+            let bin = gh.path().join("bin");
+            crate::test_support::write_path_stub(
+                &bin,
+                "gh",
+                &format!(
+                    "#!/bin/sh\n\
+                     case \"$1 $2\" in\n\
+                     --version*) echo 'gh version 2.102.0';;\n\
+                     'pr view') cat {};;\n\
+                     'pr list') cat {};;\n\
+                     *) echo https://github.com/acme/r/pull/7;;\n\
+                     esac\n",
+                    quoted(&view),
+                    quoted(&list)
+                ),
+                &format!(
+                    "@echo off\r\n\
+                     if \"%~1\"==\"--version\" (echo gh version 2.102.0& exit /b 0)\r\n\
+                     if \"%~2\"==\"view\" (type \"{}\"& exit /b 0)\r\n\
+                     if \"%~2\"==\"list\" (type \"{}\"& exit /b 0)\r\n\
+                     echo https://github.com/acme/r/pull/7\r\n",
+                    view.display(),
+                    list.display()
+                ),
+            );
+            let serial = crate::test_support::env::env_serial();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("PATH", crate::test_support::prepend_path_dir(&bin));
+            git(&[
+                "-C",
+                &wt_repo,
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/r.git",
+            ]);
+            // The pull request as a sync would have fetched it.
+            git(&[
+                "-C",
+                &wt_repo,
+                "update-ref",
+                "refs/waylode/pr/7/head",
+                "feat/schema-stack",
+            ]);
+            for (name, arguments) in [
+                ("waylode_pr_list", json!({ "repo_path": wt_repo })),
+                (
+                    "waylode_pr_view",
+                    json!({ "repo_path": wt_repo, "number": 7 }),
+                ),
+                (
+                    "waylode_pr_checks",
+                    json!({ "repo_path": wt_repo, "number": 7 }),
+                ),
+                (
+                    "waylode_pr_create",
+                    json!({
+                        "repo_path": wt_repo,
+                        "title": "T",
+                        "base": "release",
+                        "override_preflight": true,
+                        "override_reason": "schema fixture",
+                    }),
+                ),
+                (
+                    "waylode_pr_review",
+                    json!({
+                        "repo_path": wt_repo,
+                        "number": 7,
+                        "verdict": "comment",
+                        "body": "B",
+                    }),
+                ),
+                (
+                    "waylode_pr_merge",
+                    json!({
+                        "repo_path": wt_repo,
+                        "number": 7,
+                        "head_oid": "b".repeat(40),
+                        "override_preflight": true,
+                        "override_reason": "schema fixture",
+                    }),
+                ),
+                (
+                    "waylode_pr_sync",
+                    json!({ "repo_path": wt_repo, "offline": true }),
+                ),
+                ("waylode_pr_list_refs", json!({ "repo_path": wt_repo })),
+                ("waylode_pr_cluster", json!({ "repo_path": wt_repo })),
+                ("waylode_pr_execute_plan", json!({ "repo_path": wt_repo })),
+            ] {
+                call_writer(name, arguments, &mut validated);
+            }
+            git(&["-C", &wt_repo, "remote", "remove", "origin"]);
+        }
+
         // And the readers that depend on those tasks or agent lanes existing.
         for name in ["waylode_list_tasks", "waylode_get_task"] {
             let tool = tools()
@@ -13734,8 +13953,10 @@ mod tests {
                     && (!in_list(PROBED_ON_MACOS_ONLY) || has_array);
                 (probed.contains(name) == listed || !reason_holds).then(|| {
                     format!(
-                        "{name} (probed={}, listed={listed}, schema declares an array={has_array})",
-                        probed.contains(name)
+                        "{name} (probed={}, listed={listed}, schema declares an array={has_array}, validated={}, last error: {:?})",
+                        probed.contains(name),
+                        validated.contains(name),
+                        errors.get(name).and_then(|all| all.last())
                     )
                 })
             })
@@ -16343,6 +16564,30 @@ mod tests {
                 "waylode_worktree_commit",
                 json!({ "repo_path": repo, "message": "probe" }),
             ),
+            (
+                "waylode_set_task_symbols",
+                json!({ "repo_path": repo, "task_id": "gp-x", "planned_symbols": ["a::b"] }),
+            ),
+            (
+                "waylode_pr_create",
+                json!({ "repo_path": repo, "title": "probe", "base": "main" }),
+            ),
+            (
+                "waylode_pr_review",
+                json!({ "repo_path": repo, "number": 1, "verdict": "comment", "body": "probe" }),
+            ),
+            (
+                "waylode_pr_merge",
+                json!({ "repo_path": repo, "number": 1, "head_oid": "a".repeat(40) }),
+            ),
+            (
+                "waylode_pr_sync",
+                json!({ "repo_path": repo, "offline": true }),
+            ),
+            (
+                "waylode_pr_execute_plan",
+                json!({ "repo_path": repo, "plan_hash": "probe", "approval_receipt": "probe" }),
+            ),
         ];
         // Every tool that is not read-only must be probed here on the inert
         // fixture (or by `task_writes_are_refused_for_an_untrusted_repository`
@@ -16975,24 +17220,38 @@ mod tests {
     fn no_handler_reads_raw_arguments() {
         let mod_rs = include_str!("mod.rs");
         let parity = include_str!("devmap_parity.rs");
+        // The handlers that follow the dispatcher belong to what is scanned.
+        let scanned = between(mod_rs, "fn handle_tool_call(", "\nfn missing_meta(");
+        for handler in ["fn turn_checkpoints(", "fn handle_worktree_commit("] {
+            assert!(scanned.contains(handler), "{handler}");
+        }
         for (what, body) in [
             (
                 "handle_tool_call",
-                between(mod_rs, "fn handle_tool_call(", "\nfn meta_object("),
+                between(mod_rs, "fn handle_tool_call(", "\nfn missing_meta("),
             ),
             (
                 "devmap_parity::handle",
                 between(parity, "pub fn handle(", "#[cfg(test)]"),
             ),
         ] {
-            for needle in ["arguments[", ".as_i64()", ".as_u64()", " as u32"] {
-                assert_eq!(
-                    body.matches(needle).count(),
-                    0,
-                    "{what} still reads the raw arguments with `{needle}`"
-                );
-            }
+            assert_eq!(raw_reads(body), [""; 0], "{what} reads the raw arguments");
         }
+        // Both slices hold the dispatch itself, not a fragment before it.
+        assert!(between(mod_rs, "fn handle_tool_call(", "\n}\n").contains("Unknown tool"));
+        // And a handler that did read them would be caught.
+        assert_eq!(
+            raw_reads(r#"let limit = arguments["limit"].as_u64().unwrap_or(5) as u32;"#),
+            ["arguments[", ".as_u64()", " as u32"]
+        );
+    }
+
+    /// The ways a handler could read an argument around its typed struct.
+    fn raw_reads(body: &str) -> Vec<&'static str> {
+        ["arguments[", ".as_i64()", ".as_u64()", " as u32"]
+            .into_iter()
+            .filter(|needle| body.contains(needle))
+            .collect()
     }
 
     // -- bounded strings --
@@ -17007,6 +17266,7 @@ mod tests {
         tool: String,
         path: Vec<Seg>,
         name: String,
+        min: u64,
         max: u64,
         description: String,
         in_array: bool,
@@ -17021,6 +17281,7 @@ mod tests {
                         tool: tool.to_string(),
                         path: path.clone(),
                         name: name.clone(),
+                        min: prop["minLength"].as_u64().unwrap_or(0),
                         max: prop["maxLength"].as_u64().expect("maxLength"),
                         description: prop["description"].as_str().unwrap_or_default().into(),
                         in_array: false,
@@ -17032,6 +17293,7 @@ mod tests {
                                 tool: tool.to_string(),
                                 path: path.clone(),
                                 name: name.clone(),
+                                min: prop["items"]["minLength"].as_u64().unwrap_or(0),
                                 max: prop["items"]["maxLength"].as_u64().expect("maxLength"),
                                 description: prop["description"]
                                     .as_str()
@@ -17090,9 +17352,16 @@ mod tests {
         }
     }
 
-    fn set_at(root: &mut Value, path: &[Seg], value: Value) {
+    /// Sets `path`, filling in what `schema` requires of an object it has to
+    /// create on the way.
+    fn set_at(root: &mut Value, schema: &Value, path: &[Seg], value: Value) {
         let mut at = root;
+        let mut schema = schema;
         for seg in path {
+            schema = match seg {
+                Seg::Key(key) => &schema["properties"][key.as_str()],
+                Seg::First => &schema["items"],
+            };
             at = match seg {
                 Seg::Key(key) => &mut at[key.as_str()],
                 Seg::First => {
@@ -17101,7 +17370,7 @@ mod tests {
                     }
                     let items = at.as_array_mut().expect("an array");
                     if items.is_empty() {
-                        items.push(Value::Null);
+                        items.push(sample(schema));
                     }
                     &mut items[0]
                 }
@@ -17152,21 +17421,22 @@ mod tests {
                 let attempt = |text: String| {
                     let mut arguments = sample(&schema);
                     arguments["repo_path"] = json!("/no/such/repo");
-                    set_at(&mut arguments, &field.path, json!(text));
+                    set_at(&mut arguments, &schema, &field.path, json!(text));
                     handle_tool_call(&field.tool, &arguments)
                 };
                 let max = field.max as usize;
-                let (euro_fit, euro_over) = if unit == "bytes" {
-                    (max / 3, max / 3 + 1)
+                // As many 3-byte characters as fit, topped up with ASCII to the
+                // limit where the field also has a minimum length.
+                let euro_fit = if unit == "bytes" {
+                    let euros = (max / 3).min((max - field.min as usize) / 2);
+                    "\u{20ac}".repeat(euros) + &"a".repeat(max - 3 * euros)
                 } else {
-                    (max, max + 1)
+                    "\u{20ac}".repeat(max)
                 };
+                let euro_over = format!("{euro_fit}\u{20ac}");
                 for (what, text) in [
                     ("ASCII at the limit", "a".repeat(max)),
-                    (
-                        "3-byte characters at the limit",
-                        "\u{20ac}".repeat(euro_fit),
-                    ),
+                    ("3-byte characters at the limit", euro_fit),
                 ] {
                     let result = attempt(text);
                     assert!(
@@ -17178,10 +17448,7 @@ mod tests {
                 }
                 for (what, text) in [
                     ("ASCII over the limit", "a".repeat(max + 1)),
-                    (
-                        "3-byte characters over the limit",
-                        "\u{20ac}".repeat(euro_over),
-                    ),
+                    ("3-byte characters over the limit", euro_over),
                 ] {
                     let result = attempt(text);
                     assert!(
@@ -20783,6 +21050,128 @@ mod deferral_retry_tests {
         );
     }
 
+    /// Kicks `to_agent` off on src/main.rs after that file's claim was moved
+    /// from `claude:lead` to `claimant` by the real transfer.
+    fn kickoff_after_transfer(to_agent: &str, claimant: &str) -> Value {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        crate::engine::agent_bus::register_or_update_lane(
+            repo_path,
+            "claude:lead",
+            "feat/lead",
+            None,
+            &[],
+            &["src/main.rs".to_string()],
+            &[],
+        )
+        .unwrap();
+        let moved = handle_tool_call(
+            "waylode_claim_transfer",
+            &json!({
+                "repo_path": repo_path,
+                "from_peer": "claude:lead",
+                "to_peer": claimant,
+                "files": ["src/main.rs"],
+            }),
+        )
+        .expect("the claim transfer succeeds");
+        assert_eq!(moved["file_claims_updated"], 1, "{moved}");
+        handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo_path,
+                "from_agent": "claude:lead",
+                "to_agent": to_agent,
+                "task_id": "task-1",
+                "branch": "feat/new",
+                "claimed_files": ["src/main.rs"],
+            }),
+        )
+        .expect("the kickoff answers")
+    }
+
+    /// The claim moved to the target is for this launch, not against it, with or
+    /// without a session id in the target's name.
+    #[test]
+    fn a_claim_transferred_to_the_kickoff_target_does_not_hold_its_launch() {
+        for target in [
+            "claude:other",
+            "claude:3f2b8c1e-5a4d-4c6b-9e7f-0a1b2c3d4e5f",
+        ] {
+            let answer = kickoff_after_transfer(target, target);
+            assert!(answer.get("refused").is_none(), "{target}: {answer}");
+        }
+    }
+
+    /// A kickoff that names no files keeps the claims handed to its target, and is still held
+    /// by another agent's claim on a file its instructions name.
+    #[test]
+    fn a_kickoff_that_keeps_claims_is_held_by_a_file_its_instructions_name() {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        for file in ["src/mine.rs", "src/shared.rs"] {
+            std::fs::write(repo.path().join(file), "").unwrap();
+            crate::test_support::git_in(repo.path(), &["add", file]);
+        }
+        crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "seed"]);
+        for (agent, file) in [
+            ("claude:other", "src/mine.rs"),
+            ("claude:sibling", "src/shared.rs"),
+        ] {
+            crate::engine::agent_bus::register_or_update_lane(
+                repo_path,
+                agent,
+                "main",
+                None,
+                &[],
+                &[file.to_string()],
+                &[],
+            )
+            .unwrap();
+        }
+        let kickoff = |instructions: &str| {
+            handle_tool_call(
+                "waylode_kickoff_agent",
+                &json!({
+                    "repo_path": repo_path,
+                    "from_agent": "claude:lead",
+                    "to_agent": "claude:other",
+                    "task_id": "task-1",
+                    "branch": "feat/new",
+                    "instructions": instructions,
+                    "isolate_worktree": false,
+                }),
+            )
+            .expect("the kickoff answers")
+        };
+        let held = kickoff("Update `src/shared.rs` to handle timeouts");
+        assert_eq!(held["code"], "preflight_conflict", "{held}");
+        let launched = kickoff("Finish what you were given");
+        assert_eq!(launched["ok"], true, "{launched}");
+        assert_eq!(
+            launched["claim"]["claimed_files"],
+            json!(["src/mine.rs"]),
+            "{launched}"
+        );
+    }
+
+    /// Another agent's claim still holds the launch, however alike the names.
+    #[test]
+    fn a_claim_transferred_to_another_agent_still_holds_the_launch() {
+        for claimant in [
+            "codex:worker",
+            "claude:other-2",
+            "claude:othe",
+            "codex:other",
+            "lane:claude:other",
+        ] {
+            let answer = kickoff_after_transfer("claude:other", claimant);
+            assert_eq!(answer["refused"], true, "{claimant}: {answer}");
+            assert_eq!(answer["code"], "preflight_conflict", "{claimant}: {answer}");
+        }
+    }
+
     #[test]
     fn mcp_preflight_infers_scope_from_prompt_and_blocks_unscoped_isolated_kickoff() {
         let repo = crate::test_support::git_repo();
@@ -20885,7 +21274,8 @@ mod deferral_retry_tests {
 
     /// Single mode reads an unapproved inert repository; batch discovery walks
     /// every local PR ref and still demands a person's approval. Once the
-    /// repository names a program, both modes refuse it.
+    /// repository names a program, both modes refuse it. Only Unix can tell that a
+    /// repository is inert (`repository_trust::inert`), so elsewhere single mode asks too.
     #[test]
     fn waylode_pr_triage_batch_discovery_requires_approval() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -20896,9 +21286,17 @@ mod deferral_retry_tests {
         let single = json!({ "repo_path": repo_path, "paths": ["src/main.rs"] });
         let batch = json!({ "repo_path": repo_path, "batch": true });
 
-        let read = handle_tool_call("waylode_pr_triage", &single)
-            .expect("single mode reads an inert repository");
-        assert_eq!(read["mode"], "single", "{read}");
+        let read = handle_tool_call("waylode_pr_triage", &single);
+        if cfg!(unix) {
+            let read = read.expect("single mode reads an inert repository");
+            assert_eq!(read["mode"], "single", "{read}");
+        } else {
+            let refused = read.expect_err("no repository is inert on this platform");
+            assert!(
+                refused.contains("REPOSITORY_TRUST_REQUIRED"),
+                "single: {refused}"
+            );
+        }
         let refused = handle_tool_call("waylode_pr_triage", &batch)
             .expect_err("batch discovery refuses an unapproved repository");
         assert!(
@@ -20986,6 +21384,250 @@ mod deferral_retry_tests {
         assert_eq!(
             declared,
             vec!["auth::verify", "session::refresh", "worker::keep"]
+        );
+    }
+
+    /// The policy allows adding a file that holds a credential, so the scan of the
+    /// staged content is what stops the commit, whichever judged chunk staged it.
+    ///
+    /// The refused files stay staged, so the test unstages the one with the credential
+    /// before it retries. That is current behaviour, not a goal.
+    #[cfg(unix)]
+    #[test]
+    fn worktree_commit_refuses_a_secret_staged_by_a_later_chunk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::harness::sidecar::test_serial();
+        let gate_dir = tempfile::tempdir().expect("gate tempdir");
+        let log_path = gate_dir.path().join("requests.log");
+        let script_path = gate_dir.path().join("fake-manvi");
+        let script = format!(
+            r#"#!/bin/sh
+reply() {{
+  id=$(printf '%s' "$1" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
+  printf '{{"id":"%s","ok":true,"result":%s}}\n' "$id" "$2"
+}}
+IFS= read -r line || exit 1
+reply "$line" '{{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  reply "$line" '{{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"","demoted":"","degraded":[]}}'
+done
+"#,
+            log_path.display()
+        );
+        std::fs::write(&script_path, script).expect("write fake manvi");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake manvi");
+        let _binding = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            script_path.to_string_lossy().into_owned(),
+        );
+
+        let repo = crate::test_support::git_repo();
+        let git = |args: &[&str]| crate::engine::git_cli::git_text(repo.path(), args).expect("git");
+        std::fs::write(repo.path().join("seed.txt"), "seed\n").unwrap();
+        git(&["add", "seed.txt"]);
+        git(&["commit", "-q", "-m", "seed"]);
+        let head_before = git(&["rev-parse", "HEAD"]);
+
+        let secret = format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5");
+        let clean: Vec<String> = (0..199).map(|i| format!("f{i:03}.txt")).collect();
+        for name in &clean {
+            std::fs::write(repo.path().join(name), "plain\n").unwrap();
+        }
+        std::fs::write(
+            repo.path().join("zz-config.txt"),
+            format!("token = {secret}\n"),
+        )
+        .unwrap();
+        let mut paths = clean.clone();
+        paths.push("zz-config.txt".into());
+        let commit = |paths: &[String]| {
+            handle_tool_call(
+                "waylode_worktree_commit",
+                &json!({
+                    "repo_path": repo.path().to_str().unwrap(),
+                    "paths": paths,
+                    "message": "many files",
+                }),
+            )
+        };
+
+        let err = commit(&paths).expect_err("the staged credential must stop the commit");
+        let log = std::fs::read_to_string(&log_path)
+            .unwrap_or_else(|e| panic!("no command was judged ({e}): {err}"));
+        let adds: Vec<&str> = log.lines().filter(|l| l.contains(":(literal)")).collect();
+        assert!(adds.len() > 1, "one judged chunk: {}", adds.len());
+        assert!(!adds[0].contains("zz-config.txt"), "in the first chunk");
+        assert!(adds[1..].iter().any(|l| l.contains("zz-config.txt")));
+        assert!(err.contains("zz-config.txt"), "{err}");
+        assert!(!err.contains(&secret), "the refusal repeats the secret");
+        assert_eq!(git(&["rev-parse", "HEAD"]), head_before);
+
+        assert!(
+            err.contains("still staged") && err.contains("git restore --staged -- <path>"),
+            "the refusal must say how to get out: {err}"
+        );
+
+        // Leaving the file out is not enough while it is staged.
+        let again = commit(&clean).expect_err("the credential is still staged");
+        assert!(again.contains("zz-config.txt"), "{again}");
+        assert!(!again.contains(&secret), "the refusal repeats the secret");
+        assert_eq!(git(&["rev-parse", "HEAD"]), head_before);
+
+        git(&["restore", "--staged", "--", "zz-config.txt"]);
+        let ok = commit(&clean).expect("without that file it commits");
+        assert_eq!(ok["ok"], true, "{ok}");
+        let committed = git(&["show", "--name-only", "--format=", "HEAD"]);
+        assert_eq!(committed.lines().count(), clean.len());
+        assert!(!committed.contains("zz-config.txt"), "{committed}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_commit_passes_explicit_paths_through_harness_command_gate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::harness::sidecar::test_serial();
+        let gate_dir = tempfile::tempdir().expect("gate tempdir");
+        let log_path = gate_dir.path().join("requests.log");
+        let script_path = gate_dir.path().join("fake-manvi");
+        let script = format!(
+            r#"#!/bin/sh
+reply() {{
+  id=$(printf '%s' "$1" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
+  printf '{{"id":"%s","ok":true,"result":%s}}\n' "$id" "$2"
+}}
+IFS= read -r line || exit 1
+reply "$line" '{{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *restricted.txt*)
+      reply "$line" '{{"action":"deny","rule":"path.restricted","severity":"hard","reason":"restricted.txt is blocked by policy","target":"","task_id":"","demoted":"","degraded":[]}}'
+      ;;
+    *)
+      reply "$line" '{{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"","demoted":"","degraded":[]}}'
+      ;;
+  esac
+done
+"#,
+            log_path.display()
+        );
+        std::fs::write(&script_path, script).expect("write fake manvi");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake manvi");
+        let _binding = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            script_path.to_string_lossy().into_owned(),
+        );
+
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        std::fs::write(repo.path().join("seed.txt"), "seed\n").unwrap();
+        crate::engine::git_cli::git_text(repo.path(), &["add", "seed.txt"]).expect("add seed");
+        crate::engine::git_cli::git_text(repo.path(), &["commit", "-m", "initial seed"])
+            .expect("commit seed");
+        std::fs::write(repo.path().join("restricted.txt"), "blocked\n").unwrap();
+        std::fs::write(repo.path().join("allowed.txt"), "permitted\n").unwrap();
+
+        let head_before = crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+            .expect("rev-parse HEAD before")
+            .trim()
+            .to_string();
+
+        // 1. Single restricted path must be denied before staging or committing.
+        let err = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["restricted.txt"],
+                "message": "commit restricted marker",
+            }),
+        )
+        .expect_err("policy gate must deny staging restricted.txt");
+        assert!(
+            err.contains("restricted.txt is blocked by policy"),
+            "expected policy denial reason, got: {err}"
+        );
+
+        let log = std::fs::read_to_string(&log_path).expect("read sidecar request log");
+        assert!(
+            log.lines().any(|line| {
+                line.contains("policy.check.command") && line.contains("restricted.txt")
+            }),
+            "expected policy.check.command containing restricted.txt in log:\n{log}"
+        );
+
+        let staged_after_single =
+            crate::engine::git_cli::git_text(repo.path(), &["diff", "--cached", "--name-only"])
+                .expect("diff cached");
+        assert!(
+            staged_after_single.trim().is_empty(),
+            "nothing should be staged after denial: {staged_after_single:?}"
+        );
+        let head_after_single =
+            crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+                .expect("rev-parse HEAD after single")
+                .trim()
+                .to_string();
+        assert_eq!(head_after_single, head_before, "HEAD must not advance");
+
+        // 2. Mixed batch must fail closed without staging or committing allowed.txt.
+        let mixed_err = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["allowed.txt", "restricted.txt"],
+                "message": "commit mixed batch",
+            }),
+        )
+        .expect_err("mixed batch containing restricted.txt must fail closed");
+        assert!(
+            mixed_err.contains("restricted.txt is blocked by policy"),
+            "expected policy denial reason for mixed batch, got: {mixed_err}"
+        );
+
+        let staged_after_mixed =
+            crate::engine::git_cli::git_text(repo.path(), &["diff", "--cached", "--name-only"])
+                .expect("diff cached after mixed");
+        assert!(
+            staged_after_mixed.trim().is_empty(),
+            "mixed batch denial must not stage allowed.txt: {staged_after_mixed:?}"
+        );
+        let head_after_mixed =
+            crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+                .expect("rev-parse HEAD after mixed")
+                .trim()
+                .to_string();
+        assert_eq!(head_after_mixed, head_before, "HEAD must not advance");
+
+        // 3. Allowed path alone still stages and commits cleanly.
+        let ok = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["allowed.txt"],
+                "message": "commit allowed marker",
+            }),
+        )
+        .expect("allowed path should commit");
+        assert_eq!(ok["ok"], true, "{ok}");
+        let committed_files = crate::engine::git_cli::git_text(
+            repo.path(),
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+        )
+        .expect("diff-tree HEAD");
+        assert!(
+            committed_files.lines().any(|l| l.trim() == "allowed.txt"),
+            "expected allowed.txt in HEAD: {committed_files:?}"
+        );
+        assert!(
+            !committed_files
+                .lines()
+                .any(|l| l.trim() == "restricted.txt"),
+            "restricted.txt must not be in HEAD: {committed_files:?}"
         );
     }
 }

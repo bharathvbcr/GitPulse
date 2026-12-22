@@ -1010,6 +1010,64 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
     expect(state.trustRequired).toBe(true);
   });
 
+  it("reads a restored background tab's branches on first activation, though it was fully loaded just before the restore", async () => {
+    const { get, writable } = await import("svelte/store");
+    const { createRepoStore } = await import("../stores/repoStore");
+    const { memoryStorage } = await import("./persist");
+    const invoke = async (cmd: string, args?: Record<string, unknown>) => {
+      const repoPath = String(args?.repoPath ?? "");
+      switch (cmd) {
+        case "cmd_resolve_repo":
+          return { path: repoPath, name: repoPath.split("/").pop() ?? "repo", is_bare: false, common_dir: `${repoPath}/.git` };
+        case "cmd_resolve_repo_paths_batch":
+          return (args?.repoPaths as string[]).map((path) => ({
+            inputPath: path,
+            ok: true,
+            resolved: { path, name: path.split("/").pop() ?? "repo", is_bare: false, common_dir: `${path}/.git` },
+            error: null,
+            errorKind: null,
+          }));
+        case "cmd_watch_repo":
+          return repoPath;
+        case "cmd_get_status":
+          return [];
+        case "cmd_list_branches":
+          return [{ name: `${repoPath}-branch`, is_current: true, is_default: true, is_remote: false, tip_commit_id: "a1" }];
+        case "cmd_list_tags":
+          return { tags: [], truncated: false };
+        case "cmd_stash_list":
+          return { entries: [], truncated: false };
+        case "cmd_branch_stats":
+          return { compared_to: null, updates: [], computed: 0, cached: 0, capped: false, compute_failures: 0 };
+        default:
+          return null;
+      }
+    };
+    const store = createRepoStore({
+      invoke: invoke as never,
+      storage: memoryStorage(),
+      caseInsensitive: false,
+      graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
+    });
+
+    // A folder opened from the shell while the app starts, then the saved workspace comes back over it.
+    await store.openRepo("/workspace/alpha", { activate: true });
+    await store.openRepo("/workspace/beta", { activate: false });
+    await store.restoreWorkspace({ deferBackground: true });
+    await store.hydrateBackgroundTabs();
+
+    const beta = get(store).openTabs.find((tab) => tab.path === "/workspace/beta")!;
+    await store.activateTab(beta.id);
+    expect(get(store).currentPath).toBe("/workspace/beta");
+    expect(get(store).branches.map((branch) => branch.name)).toEqual(["/workspace/beta-branch"]);
+  });
+
   it("batch-resolves deferred background tabs, restores worktree grouping, and skips untrusted or closed tabs", async () => {
     const { get, writable } = await import("svelte/store");
     const { createRepoStore } = await import("../stores/repoStore");

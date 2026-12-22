@@ -41,6 +41,7 @@
   import { describeCheckout } from "../terminal/checkoutLabel";
   import { asksForReader, attemptStage, checkoutChanges, monitorAttempt, orderMonitored, readPendingRequests, releasedNote, requestsLine, waitingLabel, type MonitorContext, type MonitoredAttempt, type PendingRequests } from "../workbench/taskSessions";
   import { sessionActivity } from "../terminal/sessionActivity";
+  import { askConfirm } from "../stores/modalStore";
   import { repoStore } from "../stores/repoStore";
   import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
   import { formatRelativeTime } from "../format";
@@ -498,11 +499,22 @@
   /**
    * Ask the host to free a checkout this attempt still holds. It decides on
    * process evidence, so the answer is either a release or the reason there
-   * was none — never a silent no-op.
+   * was none — never a silent no-op. When it could not find out, the reader
+   * decides.
    */
   function release(run: TaskRun) {
     return act(run, { label: "Releasing", mutates: true }, async () => {
-      const result = await releaseTaskRun(run.id);
+      let result = await releaseTaskRun(run.id);
+      if (disposed) return;
+      if (result.uncertain && await askConfirm({
+        title: "Release this checkout anyway?",
+        message: `${result.reason} If it is still running, it and the next run would change the same files.`,
+        confirmLabel: "Release",
+        cancelLabel: "Keep waiting",
+        destructive: true,
+      })) {
+        result = await releaseTaskRun(run.id, true);
+      }
       if (disposed) return;
       replaceRun(result.run);
       say(run.id, "note", result.released ? releasedNote(result.run) : result.reason);
@@ -698,7 +710,7 @@
         <button class="gp-btn" data-size="sm" type="button" onclick={() => merge(run)} disabled={!mayMutate} data-testid="agent-merge" title="Merges this run's branch into the main worktree's branch and removes its worktree. You are asked first.">{target ? `Merge into ${target}` : "Merge into main worktree"}</button>
         <button class="gp-btn" data-size="sm" type="button" onclick={() => discard(run)} disabled={!mayMutate} data-testid="agent-discard" title="Removes this run's worktree. You are told how many uncommitted files are lost, and asked first.">Discard worktree</button>
       {/if}
-      {#if canRelease(run)}<button class="gp-btn" data-size="sm" type="button" onclick={() => release(run)} disabled={!mayMutate} title="Frees the checkout if the agent and the Waylode that launched it have both stopped. A running agent is never released. The worktree and its changes stay on disk.">Release checkout</button>{/if}
+      {#if canRelease(run)}<button class="gp-btn" data-size="sm" type="button" onclick={() => release(run)} disabled={!mayMutate} title="Frees the checkout if the agent and the Waylode that launched it have both stopped. An agent known to be running is never released. The worktree and its changes stay on disk.">Release checkout</button>{/if}
       {#if run.session_id && run.kind === "managed"}<button class="gp-btn" data-size="sm" type="button" onclick={() => { reviewingRunID = reviewingRunID === run.id ? null : run.id; }}>{reviewingRunID === run.id ? "Hide requests" : "Review requests"}</button>{/if}
     </div>
 

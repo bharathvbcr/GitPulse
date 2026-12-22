@@ -1817,6 +1817,17 @@ mod tests {
             crate::harness::guard_argv(repo, argv)
         };
 
+        // The gate judges the command line that runs, which asks a git that
+        // knows how (2.48) for relative worktree links.
+        let add_argv = |rest: &[&str]| -> Vec<String> {
+            let mut argv = vec!["git", "worktree", "add"];
+            if crate::engine::worktree::worktree_relative_paths_supported() {
+                argv.push("--relative-paths");
+            }
+            argv.extend(rest);
+            argv.into_iter().map(str::to_string).collect()
+        };
+
         // 1. Refuses `.gitpulse/worktrees/...` before invoking the gate.
         let illegal_target = repo_dir.join(".gitpulse/worktrees/illegal");
         let refused = add_worktree_guarded(
@@ -1851,14 +1862,7 @@ mod tests {
         .expect("zc add_worktree_guarded");
         assert_eq!(
             judged.borrow()[0],
-            vec![
-                "git",
-                "worktree",
-                "add",
-                "-b",
-                "feat/zc",
-                zc_target.to_str().expect("zc"),
-            ]
+            add_argv(&["-b", "feat/zc", zc_target.to_str().expect("zc")])
         );
         let zc_wt = std::path::Path::new(&zc_created.output.path);
         crate::test_support::trust_repo(zc_wt);
@@ -1883,15 +1887,12 @@ mod tests {
         .expect("sparse add_worktree_guarded");
         assert_eq!(
             judged.borrow()[1],
-            vec![
-                "git",
-                "worktree",
-                "add",
+            add_argv(&[
                 "--no-checkout",
                 "-b",
                 "feat/sparse",
                 sparse_target.to_str().expect("sparse"),
-            ]
+            ])
         );
         let sp_wt = std::path::Path::new(&sparse_created.output.path);
         crate::test_support::trust_repo(sp_wt);

@@ -1251,7 +1251,7 @@ fn trim_with_releases(
 /// Unix says "not a directory" for a store under a regular file; Windows says
 /// "not found", which would read as a store never written. A path whose
 /// nearest existing ancestor is a directory is simply missing.
-fn file_in_the_way(path: &Path) -> Option<&Path> {
+pub(crate) fn file_in_the_way(path: &Path) -> Option<&Path> {
     path.ancestors()
         .skip(1)
         .find_map(|ancestor| match fs::metadata(ancestor) {

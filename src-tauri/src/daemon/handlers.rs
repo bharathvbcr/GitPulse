@@ -279,7 +279,7 @@ fn handle_ptyd_list_sessions(config: &DaemonConfig, timeout: Duration) -> Result
     use crate::daemon::ptyd_handoff::connect_and_hello_once;
     use crate::terminal::host::legacy::{discover_with_legacy, LegacyStatus};
     use crate::terminal::host::proto::{self, Envelope, HostFrame, Request, PROTOCOL};
-    use crate::terminal::host::{default_dir, legacy_dir, socket_name};
+    use crate::terminal::host::{default_dir, earlier_dirs, socket_name};
     use crate::terminal::TerminalListing;
     use std::io::BufReader;
     use std::net::Shutdown;
@@ -296,24 +296,28 @@ fn handle_ptyd_list_sessions(config: &DaemonConfig, timeout: Duration) -> Result
         return serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()));
     };
 
-    let legacy_hosts: Vec<LegacyPtydSummary> =
-        discover_with_legacy(&host_dir, legacy_dir().as_deref(), PROTOCOL)
-            .hosts
-            .into_iter()
-            .map(|h| LegacyPtydSummary {
-                protocol: h.protocol,
-                socket: h.socket.to_string_lossy().into_owned(),
-                status: match h.status {
-                    LegacyStatus::Listed { sessions, .. } => {
-                        format!("{} session(s)", sessions.len())
-                    }
-                    LegacyStatus::Refused { reason } => format!("refused: {reason}"),
-                    LegacyStatus::Unreachable { reason } => format!("unreachable: {reason}"),
-                    LegacyStatus::NoCompat => "unsupported protocol".to_string(),
-                    LegacyStatus::Failed { reason } => format!("failed: {reason}"),
-                },
-            })
-            .collect();
+    let earlier = earlier_dirs().dirs;
+    let legacy_hosts: Vec<LegacyPtydSummary> = discover_with_legacy(
+        &host_dir,
+        earlier.iter().map(std::path::PathBuf::as_path),
+        PROTOCOL,
+    )
+    .hosts
+    .into_iter()
+    .map(|h| LegacyPtydSummary {
+        protocol: h.protocol,
+        socket: h.socket.to_string_lossy().into_owned(),
+        status: match h.status {
+            LegacyStatus::Listed { sessions, .. } => {
+                format!("{} session(s)", sessions.len())
+            }
+            LegacyStatus::Refused { reason } => format!("refused: {reason}"),
+            LegacyStatus::Unreachable { reason } => format!("unreachable: {reason}"),
+            LegacyStatus::NoCompat => "unsupported protocol".to_string(),
+            LegacyStatus::Failed { reason } => format!("failed: {reason}"),
+        },
+    })
+    .collect();
 
     let sock_path = host_dir.join(socket_name(PROTOCOL));
     if !sock_path.exists() {

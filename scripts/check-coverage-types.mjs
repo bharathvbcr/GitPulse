@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 184 contracts over
- * 489 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 206 contracts over
+ * 543 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -244,7 +244,6 @@ export const CONTRACTS = Object.freeze([
   { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PullRequestDetail", "PullRequestDiff"] },
   { label: "github-pr-preflight", rustPath: rust("github", "pr_preflight.rs"), tsPath: ts("github", "types.ts"), structs: ["PrPreflightCiNote", "PrPreflightMergeability", "PrPreflightReport"] },
   { label: "github-pr-order", rustPath: rust("github", "pr_order.rs"), tsPath: ts("github", "types.ts"), structs: ["PrConflictPair", "PrDependencyEdge", "PrOrderEntry", "PrOrderReport"] },
-  { label: "github-forge-ref", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["ForgeRepoRef"] },
   { label: "github-pr-orchestrate", rustPath: rust("github", "orchestrate.rs"), tsPath: ts("github", "types.ts"), structs: ["PrExecutionRefusal", "PrSyncResult", "PrRefEntry", "PrListResult", "PrAdvisoryCluster", "PrPatchCluster", "PrClusterResult", "PrPlanAction", "PrDryRunPlan", "PrExecutedAction", "PrExecuteResult"] },
   { label: "github-pr-coordinator", rustPath: rust("github", "pr_coordinator.rs"), tsPath: ts("github", "types.ts"), structs: ["FailedCheckStep", "CheckRunLogsReport"] },
   // Firebase deployment state. `RolloutCommit.hash` is the join key to local
@@ -454,6 +453,23 @@ export const CONTRACTS = Object.freeze([
   { label: "runner-bring-back", rustPath: rust("runner", "bundle.rs"), tsPath: ts("runners", "client.ts"), structs: ["SnapshotReview"] },
   // Campaign DAGs and best-of-N races: the matrix panel renders node and
   // candidate state from these.
+  // The channel updater's status, staged payload and swap results. An install
+  // kind or a refusal reason read under a stale name would show "unknown"
+  // instead of why an update cannot be applied.
+  { label: "updater", rustPath: rust("desktop", "updater.rs"), tsPath: ts("updates", "updaterClient.ts"), structs: ["UpdaterChannelStatus", "StagedUpdate", "UpdateReadiness", "WindowsInstallerMetadata", "ApplySwapOutcome", "RollbackOutcome"] },
+  { label: "auto-resolve", rustPath: rust("commands", "conflict.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["AutoResolveFilePreview", "AutoResolveAllOutcome"] },
+  { label: "proposal-list", rustPath: rust("engine", "land_proposals.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalListReport"] },
+  { label: "proposal-land", rustPath: rust("engine", "land_queue.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ResolvedProposalLandOutcome"] },
+  { label: "best-of-n-promote", rustPath: rust("engine", "best_of_n.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["BestOfNPromoteResponse"] },
+  { label: "checkpoint-settings", rustPath: rust("commands", "app.rs"), tsPath: ts("diff", "turnCheckpoints.ts"), structs: ["TurnCheckpointSettingsView", "ClaimGuardSettingsView"] },
+  { label: "repo-config", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("repos", "repoConfig.ts"), structs: ["ConfigEntry"] },
+  { label: "host-resign-push", rustPath: rust("isolation", "git_boundary.rs"), tsPath: ts("isolation", "types.ts"), structs: ["HostResignPushResult"] },
+  { label: "keybindings-validation", rustPath: rust("keybindings", "mod.rs"), tsPath: ts("keyboard", "keybindingsBridge.ts"), structs: ["KeybindingsValidationResult"] },
+  { label: "keybindings-snapshot", rustPath: rust("keybindings", "mod.rs"), tsPath: ts("stores", "keymapStore.ts"), structs: ["UserConfigSnapshot"] },
+  { label: "pr-triage-batch", rustPath: rust("lappi", "pr_triage.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["PrTriageBatchReport"] },
+  { label: "planned-symbols", rustPath: rust("tasks", "mod.rs"), tsPath: ts("tasks", "scopes.ts"), structs: ["SetPlannedSymbolsResult"] },
+  { label: "wave-batch-plan", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("insights", "preflightTypes.ts"), structs: ["WaveBatchPlanResult"] },
+  { label: "work-snapshot", rustPath: rust("work_snapshot.rs"), tsPath: ts("work", "load.ts"), structs: ["WorkSnapshot"] },
   { label: "campaigns", rustPath: rust("campaigns", "commands.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["CampaignDagView", "ReplayBundleExport"] },
   { label: "best-of-n", rustPath: rust("engine", "best_of_n.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["BestOfNRaceView", "ComparisonMatrix", "ComparisonRow"] },
   // The policy dry-run and scoped capability grants: a renamed `status` or

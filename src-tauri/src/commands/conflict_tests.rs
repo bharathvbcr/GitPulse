@@ -733,18 +733,17 @@ fn cmd_get_mergetool_config_and_unconfigured_launch_error() {
     assert!(!cfg.configured);
     assert!(cfg.tool.is_none());
 
-    let err =
-        tauri::async_runtime::block_on(cmd_launch_mergetool(repo_str, "file_0.txt".to_string()))
-            .expect_err("launch without merge.tool must fail");
+    let err = GitWriter::launch_mergetool(&repo_str, "file_0.txt")
+        .expect_err("launch without merge.tool must fail");
     assert!(
-        err.message.contains("git config merge.tool"),
+        err.contains("git config merge.tool"),
         "expected setup hint, got: {}",
-        err.message
+        err.message()
     );
 }
 
 #[test]
-fn cmd_launch_mergetool_rejects_path_traversal_and_spawns_non_blocking() {
+fn launch_mergetool_rejects_path_traversal_and_spawns_non_blocking() {
     let dir = init_conflicted_repo(1);
     let repo = dir.path();
     let repo_str = repo.to_str().unwrap().to_string();
@@ -759,23 +758,37 @@ fn cmd_launch_mergetool_rejects_path_traversal_and_spawns_non_blocking() {
     assert!(cfg.configured);
     assert_eq!(cfg.tool.as_deref(), Some("noop"));
 
-    let traversal_err = tauri::async_runtime::block_on(cmd_launch_mergetool(
-        repo_str.clone(),
-        "../outside.txt".to_string(),
-    ))
-    .expect_err("path traversal must be rejected");
-    assert!(!traversal_err.message.is_empty());
+    let traversal_err = GitWriter::launch_mergetool(&repo_str, "../outside.txt")
+        .expect_err("path traversal must be rejected");
+    assert!(!traversal_err.message().is_empty());
 
     let started = std::time::Instant::now();
-    let res =
-        tauri::async_runtime::block_on(cmd_launch_mergetool(repo_str, "file_0.txt".to_string()))
-            .expect("configured mergetool launch should succeed");
-    assert_eq!(res.output, "noop");
+    let tool = GitWriter::launch_mergetool(&repo_str, "file_0.txt")
+        .expect("configured mergetool launch should succeed");
+    assert_eq!(tool, "noop");
     assert!(
         started.elapsed()
             < crate::test_support::coverage_relaxed(std::time::Duration::from_secs(5)),
         "launch should return non-blocking"
     );
+}
+
+/// The button's own route, gate included: Manvi has to accept the marked
+/// `git mergetool` line the app runs, or the external tool cannot be opened.
+#[test]
+fn cmd_launch_mergetool_opens_the_configured_tool_through_the_gate() {
+    let dir = init_conflicted_repo(1);
+    let repo = dir.path();
+    crate::test_support::trust_repo(repo);
+    crate::test_support::git_in(repo, &["config", "merge.tool", "noop"]);
+    crate::test_support::git_in(repo, &["config", "mergetool.noop.cmd", "true"]);
+    crate::test_support::git_in(repo, &["config", "mergetool.noop.trustExitCode", "true"]);
+    let launched = tauri::async_runtime::block_on(cmd_launch_mergetool(
+        repo.to_str().unwrap().to_string(),
+        "file_0.txt".to_string(),
+    ))
+    .expect("the app may open the configured merge tool");
+    assert_eq!(launched.output, "noop");
 }
 
 #[test]
@@ -879,6 +892,121 @@ fn cmd_bulk_resolve_conflicts_handles_delete_modify_conflict() {
     assert!(unmerged.trim().is_empty());
 }
 
+/// The side that deleted a path resolves it with `git rm -f`. That line used to
+/// run behind a verdict given for `git checkout`; it is judged as itself, and a
+/// refusal of it leaves every file, the index and the op log untouched.
+#[test]
+fn bulk_resolve_judges_the_removal_it_runs_and_a_refusal_writes_nothing() {
+    use crate::engine::git_writer::{BulkResolveSide, OP_REF_PREFIX};
+    let dir = init_conflicted_repo(1);
+    let repo = dir.path();
+    // Give a second path a delete/modify conflict: stages 1 and 2, no stage 3.
+    let blob = crate::engine::git_cli::git_text(repo, &["rev-parse", ":2:file_0.txt"]).unwrap();
+    let blob = blob.trim();
+    crate::engine::git_cli::git_with_stdin(
+        repo,
+        &["update-index", "--index-info"],
+        format!("100644 {blob} 1\tgone.txt\n100644 {blob} 2\tgone.txt\n").as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(repo.join("gone.txt"), "still here\n").unwrap();
+
+    let repo_str = repo.to_str().unwrap();
+    let paths = ["file_0.txt".to_string(), "gone.txt".to_string()];
+    let state = || {
+        (
+            crate::engine::git_cli::git_text(repo, &["ls-files", "-s"]).unwrap(),
+            std::fs::read_to_string(repo.join("file_0.txt")).unwrap(),
+            std::fs::read_to_string(repo.join("gone.txt")).ok(),
+            crate::engine::git_cli::git_text(repo, &["for-each-ref", OP_REF_PREFIX]).unwrap(),
+        )
+    };
+    let before = state();
+    let mut judged: Vec<String> = Vec::new();
+    let refused = GitWriter::bulk_resolve_conflicts_with_gate(
+        repo_str,
+        &paths,
+        BulkResolveSide::Theirs,
+        &mut |argv| {
+            judged.push(argv.join(" "));
+            if argv[1] == "rm" {
+                return Err("refused by the fixture".into());
+            }
+            Ok(())
+        },
+    )
+    .expect_err("a refused removal refuses the batch");
+    assert_eq!(refused.message(), "refused by the fixture");
+    assert_eq!(judged, ["git add -- file_0.txt", "git rm -f -- gone.txt",]);
+    assert_eq!(state(), before, "a refusal must write nothing");
+
+    let outcome = GitWriter::bulk_resolve_conflicts_with_gate(
+        repo_str,
+        &paths,
+        BulkResolveSide::Theirs,
+        &mut |_| Ok(()),
+    )
+    .expect("allowed");
+    assert_eq!(outcome.resolved, paths);
+    assert!(!repo.join("gone.txt").exists());
+}
+
+/// Manvi refuses a `git checkout` or `git rm` line of more than 64 paths whole,
+/// so a bigger selection has to reach it in several lines. With Manvi installed
+/// the first half goes through the real gate.
+#[test]
+fn bulk_resolve_takes_more_paths_than_one_judged_line_holds() {
+    use crate::engine::git_writer::{BulkResolveSide, MAX_GATED_DISCARD_PATHS};
+    let count = MAX_GATED_DISCARD_PATHS + 1;
+    let names: Vec<String> = (0..count).map(|i| format!("file_{i}.txt")).collect();
+
+    let dir = init_conflicted_repo(count);
+    crate::test_support::trust_repo(dir.path());
+    let res = tauri::async_runtime::block_on(cmd_bulk_resolve_conflicts(
+        dir.path().to_str().unwrap().to_string(),
+        names.clone(),
+        BulkResolveSide::Ours,
+    ))
+    .expect("keep one side of 65 files");
+    assert_eq!(res.output.resolved, names);
+
+    // Every path deleted on their side: stages 1 and 2, no stage 3.
+    let dir = init_conflicted_repo(1);
+    let repo = dir.path();
+    let blob = crate::engine::git_cli::git_text(repo, &["rev-parse", ":2:file_0.txt"]).unwrap();
+    let blob = blob.trim();
+    let gone: Vec<String> = (0..count).map(|i| format!("gone_{i}.txt")).collect();
+    let mut index = String::new();
+    for name in &gone {
+        index.push_str(&format!(
+            "100644 {blob} 1\t{name}\n100644 {blob} 2\t{name}\n"
+        ));
+        std::fs::write(repo.join(name), "still here\n").unwrap();
+    }
+    crate::engine::git_cli::git_with_stdin(
+        repo,
+        &["update-index", "--index-info"],
+        index.as_bytes(),
+    )
+    .unwrap();
+    let mut judged: Vec<Vec<String>> = Vec::new();
+    let outcome = GitWriter::bulk_resolve_conflicts_with_gate(
+        repo.to_str().unwrap(),
+        &gone,
+        BulkResolveSide::Theirs,
+        &mut |argv| {
+            judged.push(argv.iter().map(|arg| arg.to_string()).collect());
+            Ok(())
+        },
+    )
+    .expect("remove 65 files");
+    assert_eq!(outcome.resolved, gone);
+    let operands: Vec<usize> = judged.iter().map(|line| line.len() - 4).collect();
+    assert_eq!(operands, [MAX_GATED_DISCARD_PATHS, 1]);
+    let judged_paths: Vec<String> = judged.into_iter().flat_map(|l| l[4..].to_vec()).collect();
+    assert_eq!(judged_paths, gone, "every removed path is judged, once");
+}
+
 #[test]
 fn benchmark_bulk_resolve_20_files_and_mergetool_launch_5x() {
     let mut bulk_ms = Vec::with_capacity(5);
@@ -914,13 +1042,10 @@ fn benchmark_bulk_resolve_20_files_and_mergetool_launch_5x() {
     let mut launch_ms = Vec::with_capacity(5);
     for _ in 0..5 {
         let t0 = std::time::Instant::now();
-        let res = tauri::async_runtime::block_on(cmd_launch_mergetool(
-            repo_str.clone(),
-            "file_0.txt".to_string(),
-        ))
-        .expect("launch noop mergetool");
+        let tool =
+            GitWriter::launch_mergetool(&repo_str, "file_0.txt").expect("launch noop mergetool");
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(res.output, "noop");
+        assert_eq!(tool, "noop");
         launch_ms.push(elapsed_ms);
     }
     launch_ms.sort_by(|a, b| a.total_cmp(b));

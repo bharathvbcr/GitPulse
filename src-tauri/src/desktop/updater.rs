@@ -685,6 +685,23 @@ pub fn resolve_oss_labs_entitlement(explicit_token: Option<&str>) -> LabsEntitle
     load_labs_entitlement_from_dir(&dir, &keys, now)
 }
 
+/// Why enterprise `policy.json` forbids updates, or `None` when it does not. A
+/// policy that failed validation forbids them. Read before any network request.
+pub fn updates_disabled_by_policy(outcome: &PolicyLoadOutcome) -> Option<UpdaterError> {
+    match outcome {
+        PolicyLoadOutcome::Rejected { reason, .. } => {
+            Some(UpdaterError::UpdatesDisabledByPolicy(reason.clone()))
+        }
+        PolicyLoadOutcome::Loaded { policy, path } if policy.updates_disabled == Some(true) => {
+            Some(UpdaterError::UpdatesDisabledByPolicy(format!(
+                "updates_disabled is true in '{}'",
+                path.display()
+            )))
+        }
+        PolicyLoadOutcome::Loaded { .. } | PolicyLoadOutcome::Absent => None,
+    }
+}
+
 /// Enforces Labs entitlement gating before fetching, subscribing to, or staging
 /// a Labs channel (`labs-stable` or `labs-beta`).
 pub fn enforce_channel_entitlement(
@@ -1440,7 +1457,10 @@ pub fn load_channel_from(path: &Path) -> Result<ReleaseChannel, UpdaterError> {
         return Ok(ReleaseChannel::OssStable);
     }
     let raw = read_regular_file_string(path)?;
-    let trimmed = raw.trim();
+    // `install.ps1` writes this file, and Windows PowerShell 5.1 puts a byte-order
+    // mark in front of UTF-8. It is not whitespace, so `trim` leaves it, and a
+    // refused file reads as the stable channel to someone who chose the beta.
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
     if trimmed.is_empty() {
         return Ok(ReleaseChannel::OssStable);
     }
@@ -1525,16 +1545,6 @@ pub fn set_channel_with_policy_and_entitlement(
 ) -> Result<(), UpdaterError> {
     enforce_channel_entitlement(channel, entitlement, now_unix_secs())?;
     save_channel_with_policy(path, channel, outcome)
-}
-
-/// Persists `channel` to the default config directory after enforcing
-/// enterprise policy and verified Labs entitlement gating.
-pub fn set_channel_with_entitlement(
-    channel: ReleaseChannel,
-    entitlement: &LabsEntitlementState,
-) -> Result<(), UpdaterError> {
-    let path = default_channel_path()?;
-    set_channel_with_policy_and_entitlement(&path, channel, &load_enterprise_policy(), entitlement)
 }
 
 /// Loads the active channel from the default config directory, checking
@@ -2580,31 +2590,37 @@ pub async fn check_channel_manifest_with_broker_async(
     downgrade_policy: DowngradePolicy,
     broker: Option<&UpdaterBrokerConfig>,
 ) -> UpdateCheck {
-    let policy_outcome = load_enterprise_policy();
-    let custom_base = match &policy_outcome {
-        PolicyLoadOutcome::Rejected { reason, .. } => {
-            return UpdateCheck::failed_on(
-                requested_channel,
-                UpdaterError::UpdatesDisabledByPolicy(reason.clone()).to_string(),
-            );
-        }
-        PolicyLoadOutcome::Loaded { policy, path } => {
-            if policy.updates_disabled == Some(true) {
-                return UpdateCheck::failed_on(
-                    requested_channel,
-                    UpdaterError::UpdatesDisabledByPolicy(format!(
-                        "updates_disabled is true in '{}'",
-                        path.display()
-                    ))
-                    .to_string(),
-                );
-            }
-            policy.custom_update_base_url.as_deref()
-        }
-        PolicyLoadOutcome::Absent => None,
-    };
+    check_channel_manifest_under_policy_async(
+        &load_enterprise_policy(),
+        current_channel,
+        requested_channel,
+        manual,
+        entitlement,
+        downgrade_policy,
+        broker,
+    )
+    .await
+}
 
-    let effective_channel = match &policy_outcome {
+/// [`check_channel_manifest_with_broker_async`] under a policy the caller has
+/// already read, so one check never acts on two readings of it.
+pub async fn check_channel_manifest_under_policy_async(
+    policy_outcome: &PolicyLoadOutcome,
+    current_channel: ReleaseChannel,
+    requested_channel: ReleaseChannel,
+    manual: bool,
+    entitlement: &LabsEntitlementState,
+    downgrade_policy: DowngradePolicy,
+    broker: Option<&UpdaterBrokerConfig>,
+) -> UpdateCheck {
+    if let Some(err) = updates_disabled_by_policy(policy_outcome) {
+        return UpdateCheck::failed_on(requested_channel, err.to_string());
+    }
+    let custom_base = policy_outcome
+        .loaded()
+        .and_then(|policy| policy.custom_update_base_url.as_deref());
+
+    let effective_channel = match policy_outcome {
         PolicyLoadOutcome::Loaded { policy, .. } => policy
             .pinned_channel
             .as_deref()
@@ -2729,7 +2745,7 @@ pub async fn check_channel_manifest_with_broker_async(
         &keyring,
         &install_id,
         mode,
-        &policy_outcome,
+        policy_outcome,
         entitlement,
         downgrade_policy,
         broker_origin,
@@ -5098,6 +5114,13 @@ mod tests {
         let loaded_beta = load_channel_from(&path).expect("load oss-beta channel.json");
         assert_eq!(loaded_beta, ReleaseChannel::OssBeta);
         assert!(!loaded_beta.requires_labs_entitlement());
+
+        // Windows PowerShell 5.1 writes UTF-8 with a byte-order mark.
+        std::fs::write(&path, "\u{feff}{\"channel\":\"oss-beta\"}\r\n").unwrap();
+        assert_eq!(
+            load_channel_from(&path).expect("load a channel.json with a byte-order mark"),
+            ReleaseChannel::OssBeta
+        );
     }
 
     #[test]
@@ -5984,6 +6007,8 @@ mod tests {
     #[test]
     fn parse_and_validate_suite_lockfile_enforces_https_and_schema_parity() {
         let good_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0";
+        // The schema numbers are fixed on purpose: the parser compares the
+        // components with each other, not with the vendored crates.
         let valid_json = serde_json::json!({
             "schema_version": 1,
             "suite_version": "v0.3.0",

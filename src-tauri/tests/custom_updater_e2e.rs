@@ -9,6 +9,8 @@
 //! - Enterprise `policy.json` fail-closed + `waylode-ptyd` busy-gated restart readiness
 //! - `rustls` HTTPS client initialization
 
+mod common;
+
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
@@ -144,6 +146,7 @@ fn build_signed_manifest(
 
 #[test]
 fn production_pubkey_and_rustls_client_initialize_cleanly() {
+    common::unmetered_spawns();
     let pubkey = compiled_updater_pubkey().expect("production pubkey must load");
     assert_eq!(pubkey, EMBEDDED_UPDATER_PUBKEY);
     assert!(assert_not_placeholder_pubkey(&pubkey).is_ok());
@@ -157,6 +160,7 @@ fn production_pubkey_and_rustls_client_initialize_cleanly() {
 
 #[test]
 fn four_channel_entitlement_and_track_aware_downgrade_matrix() {
+    common::unmetered_spawns();
     let (signing, key_id, pubkey) = test_minisign_keypair();
     let base_url = "https://github.com/bharathvbcr/GitPulse";
     let payload = b"verified-appimage-payload";
@@ -346,6 +350,7 @@ fn four_channel_entitlement_and_track_aware_downgrade_matrix() {
 
 #[test]
 fn private_staging_verification_atomic_swap_and_automatic_rollback() {
+    common::unmetered_spawns();
     let (signing, key_id, pubkey) = test_minisign_keypair();
     let base_url = "https://github.com/bharathvbcr/GitPulse";
     let new_bytes = b"#!/bin/sh\necho waylode-0.3.0\n";
@@ -621,6 +626,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
 
 #[test]
 fn keyring_rotation_and_compiled_endpoints_contract() {
+    common::unmetered_spawns();
     let keyring = compiled_updater_keyring().expect("production keyring must load");
     assert_eq!(keyring.active, EMBEDDED_UPDATER_PUBKEY);
 
@@ -888,6 +894,7 @@ fn next_decision_target(
 
 #[test]
 fn oss_with_valid_signed_labs_entitlement_token_upgrades_to_labs_stable() {
+    common::unmetered_spawns();
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use waylode_lib::desktop::labs_entitlement::verify_labs_entitlement_token_with_key;
 

@@ -157,6 +157,12 @@ rustc-hash = "2.1.3"
 # Hashes a transcript row's identity into its ulid (ledger::ids::identity_ulid).
 # Already in the lock through other crates, so it adds no package.
 sha2 = "0.10"
+# Saved terminal transcripts, encrypted (terminal::host::transcripts::seal).
+# hkdf 0.13 takes its hash from sha2 0.11. All three are already in the lock
+# through waylode-protocol, so they add no package.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+hkdf = "0.13"
+sha2_011 = { package = "sha2", version = "0.11" }
 # Pure-Rust gzip decompression for headless Linux suite `.tar.gz` self-updates
 # without external shell dependencies (`tar`/`gzip`). Already in Cargo.lock via
 # `syntect` with `rust_backend` enabled, so this adds zero packages.
@@ -181,6 +187,9 @@ rustls-native-certs = "0.8"
 futures-util = "0.3"
 http = "1"
 url = "2"
+# How many columns a character takes, to follow a line across the edge of the
+# terminal (`terminal/host/transcripts/stream_redact.rs`). Already in the tree.
+unicode-width = "0.2.3"
 # rustls with no bundled provider: forge_http_request hands it the shared ring-based config
 # from `crate::tls::client_config` (spec 004 T-26: no native-tls / OpenSSL in the graph).
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider"] }
@@ -440,6 +449,22 @@ required-features = ["research-watchdog"]
 
 [[test]]
 name = "unix_agent_deliver"
+required-features = ["gui"]
+
+[[test]]
+name = "graph_placement"
+required-features = ["gui"]
+
+[[test]]
+name = "lane_solver_continuity"
+required-features = ["gui"]
+
+[[test]]
+name = "pr_preflight_order_mcp"
+required-features = ["gui"]
+
+[[test]]
+name = "rebase_range"
 required-features = ["gui"]
 
 [[example]]
@@ -716,11 +741,6 @@ tauri-runtime-wry = { path = "framework/tauri-runtime-wry" }
 
 [[bench]]
 name = "worktree_create"
-harness = false
-test = false
-
-[[bench]]
-name = "worktree_cache_budget"
 harness = false
 test = false
 

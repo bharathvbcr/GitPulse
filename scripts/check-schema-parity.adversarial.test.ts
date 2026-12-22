@@ -138,6 +138,7 @@ describe.skipIf(process.platform === "win32")("readCliSchema with a misbehaving 
     await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   });
 
+  // The doctor numbers are only what the fake prints; the tests vary --version.
   async function withDevmap(versionBody: string) {
     const dir = await mkdtemp(path.join(tmpdir(), "adv-devmap-"));
     dirs.push(dir);

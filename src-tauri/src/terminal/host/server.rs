@@ -795,6 +795,8 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: host.session_count(),
+                    // With no key nothing is saved at all.
+                    encrypts_saved_output: true,
                 }),
             );
             if protocol != PROTOCOL {
@@ -875,8 +877,8 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         eprintln!("waylode-ptyd: {error}");
         return exit_code::FAILED;
     }
-    let _lock = match crate::daemon_lock::acquire_named(
-        &config.dir,
+    let _lock = match crate::daemon_lock::acquire_in(
+        &super::lock_dirs(&config.dir),
         &super::lock_name(PROTOCOL),
         crate::updates::CURRENT_VERSION,
     ) {

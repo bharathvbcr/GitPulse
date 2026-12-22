@@ -436,7 +436,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 524 with cmd_resolve_repo_paths_batch (the boot coordinator's one-call path resolution).
     // 525 with cmd_research_runtime_status (unified research runtime status snapshot).
     // 525 with cmd_set_task_planned_symbols (structured dc-store planned_symbols write endpoint).
-    // 533 on main when the post-land restack branched off, though this line still said 526.
+    // 533 with branch force-move and orphan creation (cmd_force_move_branch,
+    // cmd_create_orphan_branch) and the repository config panel (cmd_list_repo_config,
+    // cmd_set_repo_config, cmd_unset_repo_config, cmd_read_git_exclude, cmd_write_git_exclude).
     // 538 with cmd_land_queue_status, cmd_post_land_restacks, cmd_undo_post_land_restack,
     // cmd_acknowledge_post_land_restack and cmd_set_post_land_restack.
     // This is the annotated-command count `bun run check:ipc` reports.

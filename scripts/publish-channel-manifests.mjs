@@ -423,7 +423,7 @@ export function listReleases(gh, repo, sleep) {
  *   readAnnotation: (tag: string) => { rollout: number | null },
  * }} Context
  * @typedef {{
- *   tag: string, version: string, kind: "stable" | "beta" | "nightly", publishedAt: string, notes: string,
+ *   tag: string, version: string, kind: "stable" | "beta" | "labs" | "nightly", publishedAt: string, notes: string,
  *   metaText: string, metaSig: string, channels: string[], signatures: Record<string, string>, defaultPercent: number,
  * }} LoadedRelease
  */
@@ -516,6 +516,17 @@ function manifestFor(release, channel, state, repo = RELEASE_REPO) {
   });
 }
 
+/** @param {string} tag */
+function isReleaseTag(tag) {
+  return parseTag(tag).ok || parseLabsTag(tag).ok || parseNightlyTag(tag).ok;
+}
+
+/** @param {string} tag */
+function versionFromVersionedTag(tag) {
+  if (tag.startsWith("labs-")) return tag.slice("labs-".length);
+  return tag.slice(1);
+}
+
 /**
  * The tags eligible to be a channel's head: published, of this repository's
  * tag grammar, not the rolling release, not withdrawn.
@@ -523,15 +534,6 @@ function manifestFor(release, channel, state, repo = RELEASE_REPO) {
  * @param {Release[]} releases
  * @param {Set<string>} withdrawn
  */
-function isReleaseTag(tag) {
-  return parseTag(tag).ok || parseLabsTag(tag).ok || parseNightlyTag(tag).ok;
-}
-
-function versionFromVersionedTag(tag) {
-  if (tag.startsWith("labs-")) return tag.slice("labs-".length);
-  return tag.slice(1);
-}
-
 function candidateTags(releases, withdrawn) {
   return releases
     .filter((release) => release.draft === false && release.tag_name !== ROLLING_TAG && !withdrawn.has(release.tag_name))

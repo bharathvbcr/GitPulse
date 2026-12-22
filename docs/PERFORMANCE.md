@@ -1674,7 +1674,10 @@ the repository's other mutations while it does.
 Question: is there a case for a Health hint that tells a user how to turn these
 two git features on? **Owner decision, unchanged by this spike:** Waylode never
 writes repo config and never passes `-c core.untrackedCache` or
-`-c core.fsmonitor`. Two reasons stand independent of the numbers:
+`-c core.fsmonitor`. (The later exceptions, the tuning apply, the two extensions
+git sets itself when it makes a worktree, and `core.hooksPath` when someone runs
+`waylode-hook install-pre-push`, are listed at the top of
+`tests/git_config_posture.rs`.) Two reasons stand independent of the numbers:
 
 * every git child runs with `GIT_OPTIONAL_LOCKS=0` (`engine/process/env.rs` and `engine/git_cli.rs`), which
   stops `git status` from refreshing the index, and the untracked cache is a
@@ -2729,7 +2732,7 @@ What is left after the change is whole-row quantization: a trackpad flick still 
 - selection, link hover, cursor, search decorations and the IME helper position all assume integer rows; each needs the same offset or they drift by up to a row during a scroll;
 - it has to be carried as a patch to `@xterm/xterm` and `@xterm/addon-webgl` (neither exposes it), re-applied on every bump of the beta pins, or replace xterm: the 2026-10-28 ghostty-web spike above measured 2.3x the CPU and 2-4x slower floods and is not an option as it stands.
 
-This bench would be the gate for it: the same `stalls` and `maxStep` columns, plus a sub-row measure it does not have yet. Not started.
+This bench would be the gate for it: the same `stalls` and `maxStep` columns, plus a sub-row measure it does not have yet. Not started. (Built since, without patching xterm and without the extra row at each edge: 2026-12-22, at the end of this file.)
 
 ### Reproduce
 
@@ -3110,9 +3113,9 @@ The recursive watch costs about 3.2 callback invocations per created file (creat
 
 An active build in an ignored directory therefore makes every poll read, exactly as before; an idle worktree skips.
 
-The skip exists only on macOS, where the root watch is recursive (`ROOT_WATCH_MODE`); on Linux and Windows `PollSkip::begin` answers `Unavailable` every time and the poll reads as it always did. The unit tests that arm a watch need a root inode and are gated to `unix`; the cases that need none (non-recursive, no root) run everywhere, and where the platform has no root identity (Windows) a recursive watch is still unavailable, which `non_unix_tests` pins and Windows CI runs. The real-stream tests are gated to `target_os = "macos"`, and `without_a_recursive_root_watch_every_poll_reads` covers Linux and Windows against a real session.
+The skip needs one kernel-recursive stream over the worktree. macOS has it, and so does Windows for a tab, whose watch goes through the multiplexer (`watcher/multiplexer.rs`). On Linux a tab's inotify watch also reports each file opened, so a poll's own read is an event and the next poll reads again. A watch registered without recursion (`ROOT_WATCH_MODE` on Linux and Windows) answers `Unavailable` every time and the poll reads as it always did. The unit tests that arm a watch need a root identity (device and inode, or on Windows the volume serial and file index) and run on Unix and Windows; the cases that need none (non-recursive, no root) run everywhere. Most real-stream tests are gated to `target_os = "macos"`. Against a real session, `without_a_recursive_root_watch_every_poll_reads` covers Linux and `an_idle_poll_is_skipped_until_a_nested_edit_is_seen` covers Windows.
 
-Unknown is never clean: the poll reads, and keeps nothing, when the root watch is not recursive (Linux, Windows: `ROOT_WATCH_MODE`), the watch has ended or was never registered (failed registration, parked, evicted), the worktree root is no longer the directory that was registered (checked by device and inode, since a moved root sends no event), or the watch is convicted. A kept read older than 60 s is not served, and an answer of more than 4096 rows is not kept (it is logged once; such a worktree reads every poll).
+Unknown is never clean: the poll reads, and keeps nothing, when the root watch is not recursive (see above), the watch has ended or was never registered (failed registration, parked, evicted), the worktree root is no longer the directory that was registered (checked by its identity, since a moved root sends no event), or the watch is convicted. A kept read older than 60 s is not served, and an answer of more than 4096 rows is not kept (it is logged once; such a worktree reads every poll).
 
 #### Does Waylode's own read move the epoch?
 
@@ -3534,3 +3537,44 @@ The first figures (10.5 us CPU per answered ack, 3.8 us one-way, p50 9.7 us) cam
 Reading it: the answered arm is steady except for set 0, the first after the null sets (15.5 and 25.6 us per block); the other four sets are 11.9 to 13.4 us. The one-way blocks are bimodal in time, not in arm order: the ten values sorted are 4.44 to 5.27 us for sets 0 to 2 and 6.15 to 7.08 us for sets 3 and 4, and the one-way null gap (3.0% to 3.4%) is larger than the answered one, so read one-way as "4.4 to 7.1 us, about half the answered cost", not a point value; its wall time is 1 to 2 us because the call returns before the host has finished. Per-block summaries (n = 10 each) are in the data file.
 
 What it supports (inferred products, not measured at those rates): 12.8 us answered at about 60 acks/s is 0.077% of a core. The 2026-10-28 flood (58 to 60 MiB/s) implies about 540 acks/s by the coalescer's bound: 0.69% of a core at the median, **1.45x under the 1% that would justify a wire change, and 1.1% at the slowest set (20.5 us), over it**; that flood rate comes from a Chrome benchmark (60.4 to 58.5 MiB/s), not WKWebView. The conclusion for frame-paced output is unchanged: the wire stays answered. For the flood the margin is thinner than the first run suggested (1.45x, not 1.7x) and one set crossed the line, so that case is undecided, not passed. **Not measured:** the Tauri invoke, the tokio await and the `control_async` pool hop; a WKWebView delivery rate; repeated process runs (the 5 sets share one process and one session, so this is n = 1 process run); a quiet host.
+
+## 2026-12-22: terminal rows scroll by pixels, not whole rows
+
+xterm keeps a fractional scroll position and draws the nearest whole row at the top, so every movement was a multiple of a row (17 to 18 px here). `src/lib/terminal/scrollFeel.ts` now shifts `.xterm-screen` by the rest, half a row at most, with a CSS transform. xterm is not patched; the private names it reads are pinned in `scrollFeel.internals.test.ts`, and without them the terminal scrolls by whole rows as before.
+
+- **Trackpad:** the shift waits for the draw xterm already has queued, so rows and shift appear in the same frame and no draw is added.
+- **Glide:** its steps already run inside an animation frame, where xterm's own draw would come a frame late. The rows are drawn at once and the queued draw is dropped.
+- **Rest:** 140 ms after the last movement the view eases to the next whole row in the direction of travel, and xterm's position goes there too. A nudge at the very bottom goes back to the bottom, so that it does not stop following output.
+- **Not shifted:** the alternate screen, programs that read the mouse, reduced motion, the setting off.
+
+**Method.** `scripts/terminal-scroll-bench.mjs`, arms `subrows=off,css` alternated within each page; 6 rounds per engine with WebGL, 3 with the DOM renderer. "Light" is 2 rows of output every 16 ms, "heavy" 40. Apple M5 Pro, 60 Hz, one-minute load 8.0 to 21.8. "Before" is the same build with the shift off. The bench's scripted events, not a real device, and the engines on their own, not the installed app. Every median, range, sign count and load: `docs/perf-data/terminal-subrow-2026-12-22.txt`.
+
+Median change of speed between two frames, px (lower is steadier); median of the rounds [lowest-highest]:
+
+| WebGL | WebKit before | WebKit after | Chrome before | Chrome after |
+|---|---|---|---|---|
+| wheel, no output | 18.0 | 3.5 [3.4-3.8] | 17.0 | 3.2 [2.9-3.6] |
+| wheel, light output | 18.0 | 4.1 [3.6-4.4] | 17.0 | 3.4 [3.1-3.8] |
+| wheel, heavy output | 18.0 | 3.9 [3.7-4.3] | 17.0 | 3.3 [3.1-3.3] |
+| trackpad, no output | 18.0 | 1.5 [1.0-6.0] | 17.0 | 2.0 [1.0-4.0] |
+| trackpad, light output | 18.0 | 3.5 [2.0-5.0] | 17.0 | 3.0 [2.0-9.0] |
+| trackpad, heavy output | 18.0 | 2.0 [2.0-9.0] | 17.0 | 3.0 [2.0-7.0] |
+
+- The table is from the version before review. Three more rounds with WebGL after its fixes: 1.0 to 5.0 after, better in all 36 pairs, load 6.6 to 12.7.
+- Better in every round of every row; the DOM renderer's rows are alike (1.0 to 4.0 after).
+- Frame times are close but not all equal: p50 16 to 17 ms and p95 16.7 to 19 ms in both arms, but in 7 of the 72 WebGL pairs of the first run the shifted arm had one frame over 33 ms and the other none, and in no pair the reverse. In the 36 pairs of the second run it was 1 and 1.
+- Time inside a wheel event stays at 1 ms or less at p95 in both arms.
+- Output speed against the release branch, 11 pairs each: medians within 2.3% at the bottom, while scrolling back and with the history growing, and the new version the faster one in 3 to 7 of the 11. The release branch was not run against itself, so how much of that is the bench is not known.
+- **The cost:** a strip at the top or bottom edge, in the terminal's background colour, is uncovered while a shift is on: up to 9 px while scrolling, and up to 16 px (nearly a whole row) in the 90 ms it eases to rest. xterm draws no spare row to put there.
+
+**One skip is left.** Scrolling on with a trackpad while the view eases to rest goes on from where the rows are. A wheel glide started in those 90 ms does not: moving the position would end it, so what is left of the easing, up to a row, is skipped.
+
+**A bug in xterm, fixed on the way.** After a font size change xterm's scroll position still counts the old rows' pixels. In plain xterm 6.1.0-beta.340, scrolled back to row 250, a 3 px scroll after 13 px to 17 px text went to row 187. The position and range are now measured again at the first draw with the new height.
+
+**Scrolling was dead once the history was full.** With a full history each new line drops the oldest, and xterm answers each one by setting its position to a whole row, which ends the glide under way and discards any part of a row. While a program printed 2 lines a frame, a wheel notch (51 px with room in the history) and a slow trackpad scroll both moved the text 0 px, in WebKit and Chrome. `scrollFeel.ts` now carries the part of a row, and the rest of the glide, across that. The page below checks both inputs against the same scroll in a history with room, and that text being read stays put while lines are dropped, at rest and between two rows. The position carried is not rounded: near the middle between two rows a whole pixel is another row, and on a display of ratio 2 the rows of 8 of the 15 text sizes (10, 11, 15, 16 and 20 to 23 px) are half pixels high.
+
+Every new line also raises xterm's scroll event, for the longer range or for following the bottom. Neither is a scroll: taken for one, a shift never came to rest while a program printed.
+
+**Checks.** `harness/terminal-shift.html` runs a real xterm in both engines and with both renderers, resting between two rows: selection, links, search highlight, cursor (DOM renderer only), the last row, following output, the alternate screen, mouse reporting, font size, resize, reduced motion, and that nothing is drawn or restyled at rest.
+
+**Not measured:** the installed app, a real wheel or trackpad, displays over 60 Hz, a second display with another scale, processor use, and time from input to screen. No other terminal was compared.

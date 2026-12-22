@@ -138,6 +138,10 @@ describe.skipIf(process.platform === "win32")("a git that hangs inside findSibli
     for (const file of readdirSync(SCRIPTS)) {
       if (file.endsWith(".mjs")) cpSync(path.join(SCRIPTS, file), path.join(root, "scripts", file));
     }
+    // check-schema-parity.mjs reads the ownership list and imports the contracts
+    // package from beside scripts/.
+    cpSync(path.join(SCRIPTS, "contract-ownership.json"), path.join(root, "scripts", "contract-ownership.json"));
+    cpSync(path.join(SCRIPTS, "..", "packages", "shared-contracts"), path.join(root, "packages", "shared-contracts"), { recursive: true });
     const { bin, marker } = fakeGit(dir);
     const env: NodeJS.ProcessEnv = {
       ...process.env,

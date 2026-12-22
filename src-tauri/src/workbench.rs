@@ -20,6 +20,7 @@ pub(crate) mod agent_models;
 #[doc(hidden)]
 pub mod agent_worktree;
 pub(crate) mod agy_plugin;
+pub(crate) mod board_adoption;
 #[doc(hidden)]
 pub(crate) mod ci_watch;
 pub mod claude_hook;
@@ -402,6 +403,9 @@ impl WorkbenchState {
     /// a read first, and reads never create task storage.
     pub(crate) fn reconcile_stale_runs(&self) -> Result<usize, WorkbenchError> {
         reconcile::sweep_briefs();
+        if self.0.path.is_none() {
+            intake::wait_for_owned_profile()?;
+        }
         if !self.profile_path()?.exists() {
             return Ok(0);
         }
@@ -429,13 +433,13 @@ impl WorkbenchState {
         self.0
             .path
             .clone()
-            .or_else(|| intake::default_profile_path().ok())
+            .or_else(|| intake::board_path().ok())
             .unwrap_or_default()
     }
     fn profile_path(&self) -> Result<PathBuf, WorkbenchError> {
         let path = match &self.0.path {
             Some(path) => path.clone(),
-            None => intake::default_profile_path()?,
+            None => intake::owned_profile_path()?,
         };
         if !path.is_absolute() {
             return Err(WorkbenchError::new(
@@ -446,9 +450,10 @@ impl WorkbenchState {
         let parent = path
             .parent()
             .ok_or_else(|| WorkbenchError::new("store_error", "Invalid profile database path."))?;
-        // The default profile lives in the Waylode config root: that directory
-        // is made (and kept) private, so the database and its -wal/-shm files
-        // are unreachable to other users whatever the umask. An explicit
+        // The default profile lives in this edition's folder of the Waylode
+        // profile: that directory is made (and kept) private, so the database
+        // and its -wal/-shm files are unreachable to other users whatever the
+        // umask. An explicit
         // override names a directory the caller owns, which is only created.
         if self.0.path.is_none() {
             crate::fs_entry::ensure_private_dir(parent)
@@ -685,6 +690,13 @@ impl WorkbenchState {
             // after that succeeds, so a failure is reported by every request
             // until it is fixed rather than leaving reads against an old schema.
             upgrade_owned_profile(&store, &path)?;
+            if self.0.path.is_none() {
+                for (title, notice) in
+                    board_adoption::notices(&path, board_adoption::Edition::active())
+                {
+                    crate::supervisor::note_degraded(title, &notice);
+                }
+            }
             *guard = Some(store);
             self.0.profile_upgraded.store(true, Ordering::Release);
         }
@@ -836,6 +848,10 @@ impl WorkbenchState {
                 "invalid_input",
                 "Task request exceeds the size limit.",
             ));
+        }
+        if method == "board.retry" {
+            intake::retry_adoption();
+            return Ok(Value::Null);
         }
         if method.starts_with("notifications.native.") {
             return notifications::native_request(self, method, input);
@@ -2028,9 +2044,10 @@ mod profile_owner_tests;
 mod tests {
     use super::{generation_input, worker_error, Inner, WorkbenchState, MAX_IN_FLIGHT, MAX_QUEUED};
 
-    /// The default profile's directory is the Waylode config root; resolving
-    /// the path makes it `0700` even when it already exists with the umask's
-    /// mode, so the database inside is unreachable to other users.
+    /// The default profile's directory is this edition's folder of the Waylode
+    /// profile; resolving the path makes it `0700` even when it already exists
+    /// with the umask's mode, so the database inside is unreachable to other
+    /// users.
     #[cfg(unix)]
     #[test]
     fn the_default_profile_directory_is_private() {
@@ -2042,14 +2059,16 @@ mod tests {
             .set("HOME", home.path())
             .remove("XDG_CONFIG_HOME")
             .remove("XDG_CACHE_HOME");
-        let config = crate::path_layout::config_dir().expect("config dir");
-        std::fs::create_dir_all(&config).unwrap();
-        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let own = crate::path_layout::channel_state_dir(crate::path_layout::ACTIVE_CHANNEL)
+            .expect("profile dir");
+        assert!(own.starts_with(home.path()));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
         let state = WorkbenchState(std::sync::Arc::new(Inner::default()));
         let path = state.profile_path().expect("profile path");
-        assert_eq!(path.parent(), Some(config.as_path()));
+        assert_eq!(path.parent(), Some(own.as_path()));
         assert_eq!(
-            std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&own).unwrap().permissions().mode() & 0o777,
             0o700
         );
     }

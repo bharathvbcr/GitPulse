@@ -534,6 +534,46 @@ pub(crate) fn index_shape_supported(git_dir: &Path, common_dir: &Path) -> bool {
     matches!(walked, Ok(shape) if !shape.split && !shape.sparse)
 }
 
+/// The paths `git_dir/index` lists as repositories. An index whose entries are not all in
+/// the file (split, or with whole folders left out) is an error: a repository could be among
+/// the missing ones. Paths outside a sparse checkout are in the file and are read.
+pub(crate) fn gitlinks(git_dir: &Path, common_dir: &Path) -> Result<Vec<String>, String> {
+    const FOLDER_MODE: u32 = 0o040000;
+    let hash_len =
+        repo_hash_len(common_dir).ok_or("the repository's settings are not understood")?;
+    let (mut file, meta) = match open_regular_file_no_follow(&git_dir.join("index")) {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("the index cannot be read: {err}")),
+    };
+    let mut head = [0u8; INDEX_HEADER_LEN];
+    file.read_exact(&mut head)
+        .and_then(|()| file.rewind())
+        .map_err(|err| format!("the index cannot be read: {err}"))?;
+    let header = super::parse_index_header(&head)
+        .map_err(|_| "the index is not in a form Waylode reads".to_string())?;
+    let mut links = Vec::new();
+    let shape = walk_entries(file, meta.len(), header, hash_len, |mode, raw| {
+        match mode & GITLINK_MODE_MASK {
+            GITLINK_MODE => links.push(
+                std::str::from_utf8(raw)
+                    .map_err(|_| "a nested repository's path is not UTF-8".to_string())?
+                    .to_string(),
+            ),
+            FOLDER_MODE => return Err(
+                "the index leaves out folders; run `git sparse-checkout reapply --no-sparse-index`"
+                    .into(),
+            ),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    if shape.split {
+        return Err("the index is split; run `git update-index --no-split-index`".into());
+    }
+    Ok(links)
+}
+
 /// Reads unique tracked UTF-8 paths from `git_dir/index` when config and index
 /// shape are standard; otherwise returns `Unsupported` (caller falls back to
 /// `git ls-files`) or `OverLimit` if unique tracked paths exceed `max_unique`.

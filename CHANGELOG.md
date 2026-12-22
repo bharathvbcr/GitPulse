@@ -46,6 +46,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   branches that would move, the ones that would stay and why; the person runs it with
   the Restack button. Name and input are the same. It is now marked read-only, so
   `waylode-mcp call` no longer asks for `--write`; the repository must still be approved.
+- **Worktrees use relative links on Git 2.48 or newer.** They keep working when the
+  folder that holds the repository is moved. Git records this in the repository as
+  `extensions.relativeWorktrees`; it stays after the worktree is removed, and Git
+  older than 2.48 then refuses to open the repository. The undo steps are in
+  `docs/ZERO_COPY_AGENTIC_WORKTREES.md`.
 
 - **The release workflow compiles the two macOS architectures side by side.** The
   macOS build was one job that compiled arm64 and then x86_64: 189m05s in the
@@ -85,6 +90,67 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   shows.
 
 ### Fixed
+
+- **A resolved conflict no longer lands past the repository's commit hooks.** The
+  landing queue already refuses to write a merge commit where a commit hook is set
+  up, because it would not run. A conflict resolved from a proposal skipped that
+  check. It is refused in the same way now, and the proposal stays.
+
+- **The work of lanes that lose a best-of-N race is kept.** Promoting a winner or
+  cancelling a race removed the other lanes with their commits and uncommitted files.
+  Waylode now saves both first, under
+  `refs/waylode/retired/<race>/<candidate>/<n>-<kind>` in the same repository, and shows
+  the `git branch` command that brings them back. A staged version that differs from the
+  file on disk is saved beside it. Waylode waits up to 10 seconds for the lane's agent,
+  the programs it finds below it when it stops the agent and its own check of what the
+  agent changed, looks once more right
+  before it removes anything, and saves what was added in between. A program that
+  detached itself earlier is only noticed while its working directory is in the lane. A
+  lane that cannot be saved stays, with the reason: a program that is still running, a
+  file that looks like a secret, more than 2,048 changed files, more than 256 MiB of them, a
+  repository or submodule inside the lane, a merge, rebase or bisect under way, or a Git
+  hook or policy that refuses the ref. Commits made in the winner's lane after it landed
+  are saved the same way. Cancelling asks first and names how many
+  lanes have uncommitted files. Files that Git ignores and commits an agent threw
+  away itself are not saved. The refs are never pushed or cleaned up by Waylode.
+
+- **A best-of-N lane that could not be checked no longer looks clean.** When Git could not
+  read a lane's status, the comparison table showed no uncommitted files. It now says that
+  they could not be checked, and promoting such a lane stops before anything is merged.
+
+- **A merge no longer deletes commits that only a submodule holds.** After a merge the
+  worktree was removed by force, and with it the repositories of its submodules. A commit
+  made in one of them and not pushed was lost, while the target branch pointed at it. Such
+  a worktree and its branch now stay, and Waylode says what to do. A removal that is not
+  forced also refuses when a repository inside the worktree was committed without being set
+  up as a submodule, and discarding a task run or a worktree with changed files says that commits in submodules
+  go with it.
+
+- **Removing a worktree sees changes that `git status` hides.** Changed files marked
+  assume-unchanged or skip-worktree, and submodule changes that a setting hides, now keep a
+  worktree unless its removal is forced. A file that a program writes while it is stopped
+  after a merge keeps the worktree too. Sparse checkouts are removed as before.
+
+- **A removal that is cut short no longer costs a worktree's files.** Waylode moves a
+  worktree aside before it deletes it. If the app ended in between, a later cleanup could
+  delete those files although the worktree was still in Git's list, and pruning stale
+  worktrees could delete what Git knew about it. It is now put back when the repository
+  is next opened, or kept, with the reason in the log and at the next removal or prune.
+  Nothing is pruned until it is back.
+
+- **Removing a worktree asks Git first.** Whether a worktree has uncommitted files was
+  answered from a faster check inside Waylode, which could miss an untracked file after
+  an ignore rule in an included Git configuration file had changed, and the file was
+  then deleted with the worktree. Git itself is asked now, right before the removal.
+
+- **A handoff no longer blocks its own launch.** After a claim was transferred to the
+  agent being kicked off, `waylode_kickoff_agent` refused the launch because of that
+  same claim, held as `run:<agent>`. The target's own claim no longer counts; any
+  other agent's claim still holds the launch.
+
+- **`waylode_merge_queue_plan` obeys the insights switch.** It belonged to no MCP tool
+  family, so nothing in `tools.json` could turn it off. Turning `insights` off now
+  turns it off too.
 
 - **The land queue no longer leaves out tests of code that is new on the target.** The
   tests for a landing were picked from the code map of the checkout, which may not be
@@ -133,6 +199,37 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
+- **Contained sessions of Grok and raw shells protect more of `.git`.** Git's settings,
+  the files they include, the hooks folder they name and the folders above them are
+  read-only. On macOS making repositories and worktrees inside the checkout is refused; on
+  Linux making worktrees is. To hold missing names on Linux, Waylode adds a few small files
+  to `.git`, which stay. `docs/SECURITY.md` lists what is protected on each platform and
+  what is not, including your own terminal.
+- **Waylode notices nested repositories that a contained session left.** If the index,
+  or the branch you go to, lists a new or changed one, Waylode does not run Git in that
+  checkout until you trust the repository again. The prompt says how many there are and
+  where all of them are named. Nothing is deleted. A trusted folder does not cover them.
+  Checking out a pull request with `gh`, pulling, and ending or continuing an operation
+  are refused while the checkout holds a repository that Waylode does not know.
+- **Linux needs bubblewrap for a contained session in a repository.** Where only Landlock
+  is available the session is refused, and the message says how to allow bwrap.
+- **Waylode does not continue a rebase, pick or revert that would run a command.** It
+  shows the command. You can continue in a terminal, and Abort still works.
+- **Agents keep their own records and claims.** An agent that cannot show it is a running
+  peer can only refresh that peer. Agents that share a role do not share its claims, and a
+  kickoff does not replace the claims of a running agent. An agent that registers with its
+  ids is known from then on. Two limits: an agent that reaches a remote or shared MCP
+  server cannot show who it is and can only refresh its record, and sessions that share
+  one app process cannot be told apart, so one of them can change another's record.
+- **Folder grants match less.** A grant for `src/**` covers `git add` and a short list of
+  programs that write only to the paths they are given, when every path is inside the
+  folder. Shells, builds and archive tools ask, also when they run inside it, and so do
+  unquoted braces or globs, `~name`, and a variable set in front of the program.
+- **The launch prompt masks secrets more exactly.** Values of `DB_PASS`, `MYSQL_PWD` and
+  most `*_KEY` variables are hidden, and a token inside `NODE_OPTIONS` no longer hides the
+  rest of it.
+- **Unpacking a workspace checks both ends of a `.git` file** and refuses a checkout that
+  its repository does not know.
 - **The mobile OSV exception is removed.** `apps/mobile/osv-scanner.toml` and the
   bun patch for `decode-uri-component` are gone: Expo SDK 58's `expo-router`
   dropped `query-string`, so `decode-uri-component` no longer resolves in

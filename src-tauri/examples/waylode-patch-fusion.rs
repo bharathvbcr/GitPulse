@@ -694,6 +694,7 @@ fn make_metrics(
             deletions,
         },
         dirty_files: 0,
+        dirty_unknown: false,
         duration_ms,
         cost_usd,
     }

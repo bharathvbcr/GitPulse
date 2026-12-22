@@ -52,7 +52,10 @@ describe("Windows installer upgrade continuity", () => {
     expect(tauriConf.mainBinaryName).toBe("waylode");
     expect(tauriConf.identifier).toBe("dev.vbcr.waylode");
     expect(tauriConf.bundle.longDescription).toMatch(/^Waylode is\b/);
-    expect(tauriConf.bundle.resources).toEqual({ "../plugins/waylode/": "plugin/" });
+    expect(tauriConf.bundle.resources).toEqual({
+      "../plugins/waylode/": "plugin/",
+      "../packages/shared-contracts/manifest.json": "contracts/manifest.json",
+    });
 
     const hookRel = tauriConf.bundle.windows?.nsis?.installerHooks;
     expect(hookRel).toBe("windows/nsis-hooks.nsh");

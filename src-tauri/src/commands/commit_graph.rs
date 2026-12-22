@@ -11,7 +11,7 @@ use crate::graph::{
     SessionKey, SessionMetadata, SolvedCommitRow, SolvedGraph, SolvedGraphSession,
 };
 pub use crate::graph::{window_key_from_session, window_key_with_digest};
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::stack::StackedBranchNode;
 use std::path::Path;
 use std::sync::Arc;
@@ -66,9 +66,10 @@ pub fn commit_graph_slice(
         cache.get_by_handle(handle)
     };
     let Some(session) = session else {
-        return Err(CommandError::from(format!(
-            "graph session evicted: handle {handle} not found"
-        )));
+        return Err(CommandError::typed(
+            IpcErrorKind::GraphSessionEvicted,
+            format!("graph session evicted: handle {handle} not found"),
+        ));
     };
     Ok(session.slice(start_row, count))
 }

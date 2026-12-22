@@ -190,7 +190,7 @@ export async function resetKeepTo(commitId: string, label?: string): Promise<boo
  * parent commit when `parent` is true, to recover a file deleted in `commitId`).
  *
  * Captures the active repository target before any confirmation dialog so a
- * tab switch cannot redirect the write. Checks `$repoStore.status` for
+ * tab switch cannot redirect the write. Checks `$repoStore.statuses` for
  * uncommitted edits on `filePath` and asks for confirmation before overwriting.
  * Resolves true when the file was restored.
  */
@@ -201,7 +201,7 @@ export async function restoreFileFromCommitAction(
 ): Promise<boolean> {
   if (!commitId || !filePath) return false;
   const target = repoStore.captureTarget();
-  const isDirty = get(repoStore).status.some((entry) => entry.path === filePath);
+  const isDirty = get(repoStore).statuses.some((entry) => entry.path === filePath);
   if (isDirty) {
     const label = shortHash(commitId, 8);
     const confirmed = await askConfirm({
