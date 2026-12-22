@@ -13,6 +13,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import {
   BudgetExhausted,
   HEADLESS_BINARIES,
+  HEADLESS_CLI_BINARIES,
   PLATFORM_HEADLESS_BUNDLES,
   PLATFORM_INSTALLERS,
   PLATFORM_SUITE_ARCHIVES,
@@ -23,6 +24,7 @@ import {
   createBudget,
   credentialFreeEnv,
   declaredBinaryNames,
+  declaredExternalBinNames,
   extractWithSevenZip,
   expectedAssetNames,
   expectedGpgSignatureNames,
@@ -450,13 +452,14 @@ describe("declared binaries", () => {
 });
 
 describe("headless suite archives", () => {
-  it("pins all 14 suite binaries and 6 cross-platform suite archive targets", () => {
+  it("pins all 15 suite binaries (including waylode-rustc) and 6 cross-platform suite archive targets", () => {
     expect(SUITE_BINARIES).toEqual([
       "wl",
       "wayloded",
       "waylode-mcp",
       "waylode-hook",
       "waylode-ptyd",
+      "waylode-rustc",
       "devcouncil",
       "devmap",
       "dcstore",
@@ -493,7 +496,7 @@ describe("headless suite archives", () => {
 
 /** Builders for the installer layouts the bundle check opens. */
 const VERSION = "1.2.3";
-const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"];
+const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl", "waylode-rustc"];
 const ARM64 = 0x0100000c;
 const X86_64 = 0x01000007;
 
@@ -1486,10 +1489,17 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
     ]);
   });
 
-  it("drives --app through the CLI with exit codes 0 (clean), 1 (sourcemap leak), and 2 (bad path or invalid flag combinations)", async () => {
+  it("drives --app through the CLI with exit codes 0 (clean), 1 (sourcemap leak or missing sidecar), and 2 (bad path or invalid flag combinations)", async () => {
     const cleanApp = makeApp();
     const ok = await execFileAsync(process.execPath, [scriptPath, "--app", cleanApp]);
     expect(ok.stdout).toContain("OK: Waylode.app holds every declared binary and no source maps");
+
+    const noSidecarApp = makeApp((appDir) => {
+      rmSync(path.join(appDir, "Contents", "MacOS", "waylode-rustc"));
+    });
+    const sidecarErr = await execFileAsync(process.execPath, [scriptPath, "--app", noSidecarApp]).catch((error) => error);
+    expect(sidecarErr.code).toBe(1);
+    expect(String(sidecarErr.stderr)).toContain("FAIL: app bundle missing: waylode-rustc");
 
     const leakyApp = makeApp((appDir) => {
       writeFileSync(path.join(appDir, "Contents", "Resources", "leak.js.map"), "{}");
@@ -1750,6 +1760,11 @@ describe("headless Linux bundle manifest and inspection", () => {
     const missingResult = inspectHeadlessBundle({ archivePath: missingOne, platform: "ubuntu-22.04" });
     expect(missingResult.ok).toBe(false);
     expect(missingResult.violations).toContain("missing: waylode-ptyd");
+
+    expect(HEADLESS_BINARIES).toContain("waylode-rustc");
+    expect(HEADLESS_CLI_BINARIES).toContain("waylode-rustc");
+    const tauriConf = readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8");
+    expect(declaredExternalBinNames(tauriConf)).toContain("waylode-rustc");
 
     expect(() => inspectHeadlessBundle({ archivePath: wrongArch, platform: "macos-latest" })).toThrow(/unknown headless Linux platform/);
   });

@@ -430,6 +430,7 @@ pub struct CleanerCandidate {
 const SCOPE_REPOSITORY: &str = "repository";
 const SCOPE_WORKTREE_CACHE: &str = "worktree-cache";
 const SCOPE_PRUNE_WORKTREE: &str = "prune-worktree";
+const SCOPE_BUILD_CACHE: &str = "build-cache";
 fn repository_scope() -> String {
     SCOPE_REPOSITORY.into()
 }
@@ -789,6 +790,10 @@ impl Cleaner {
             // fresh judgement the delete step makes (live session, process
             // use, producer evidence, age), which has no state to read here.
             super::agent::SCOPE_SESSION => Ok(()),
+            // Shared content-addressed build cache under `<git-common-dir>/gitpulse/build-cache`:
+            // `waylode-rustc --prune` acquires `.stats.lock` and only evicts oldest
+            // cached blobs above the configured cap without touching working trees.
+            SCOPE_BUILD_CACHE => Ok(()),
             // Scratch output is ignored by git, so a dirty tree elsewhere is
             // no reason to keep it; an active task lease is.
             super::agent::SCOPE_REPOSITORY | super::agent::SCOPE_CLAUDE => {
@@ -1763,6 +1768,33 @@ impl Cleaner {
                 }
             }
         }
+        if !over_budget(result) {
+            if let Some(build_cache_dir) =
+                super::resolve_existing_repo_build_cache_dir(Path::new(repo_path))
+            {
+                let cache_path_str = build_cache_dir.to_string_lossy().into_owned();
+                let already_recorded = result
+                    .candidates
+                    .iter()
+                    .any(|c| c.scope == SCOPE_BUILD_CACHE && c.path == cache_path_str);
+                if !already_recorded && !excludes.iter().any(|e| build_cache_dir.starts_with(e)) {
+                    if let Ok(measured) = tree::snapshot(&build_cache_dir, false, &self.cancel) {
+                        if measured.bytes > 0 {
+                            result.candidates.push(CleanerCandidate {
+                                repo_path: repo_path.into(),
+                                path: cache_path_str,
+                                provider: "Waylode Rust build cache".into(),
+                                bytes: measured.bytes,
+                                scope: SCOPE_BUILD_CACHE.into(),
+                                private_bytes: None,
+                                branch: None,
+                                evidence: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         if scopes.prune_worktrees && over_budget(result) {
             result.scopes_complete = false;
         } else if scopes.prune_worktrees {
@@ -2129,6 +2161,52 @@ impl Cleaner {
                         refused_repos.insert(veto_key.clone(), error.message().to_string());
                     }
                     return Err(error);
+                }
+                if candidate.scope == SCOPE_BUILD_CACHE {
+                    let Some(wrapper) = crate::terminal::resolve_waylode_rustc_bin() else {
+                        return Err(
+                            "waylode-rustc binary unavailable; build-cache pruning skipped".into(),
+                        );
+                    };
+                    let max_bytes = super::DEFAULT_BUILD_CACHE_MAX_BYTES;
+                    let argv = [
+                        wrapper.to_string_lossy().into_owned(),
+                        "--prune".to_string(),
+                        "--cache-dir".to_string(),
+                        candidate.path.clone(),
+                        "--max-bytes".to_string(),
+                        max_bytes.to_string(),
+                    ];
+                    attempted_targets += 1;
+                    row.status = "running".into();
+                    run.items.push(row.clone());
+                    if let Err(error) = self.record(run) {
+                        journal_failed = true;
+                        return Err(error);
+                    }
+                    let _mutation_lock = self.lock("mutation.lock")?;
+                    self.still_authorized(config, &run.id)?;
+                    if discovery::roots(&config.exclusions, true)?
+                        .iter()
+                        .any(|p| Path::new(&candidate.path).starts_with(p))
+                    {
+                        return Err("Target is excluded".into());
+                    }
+                    gate(&candidate.repo_path, Some(&argv[..]), &candidate.path)?;
+                    self.still_authorized(config, &run.id)?;
+                    let report = super::invoke_waylode_rustc_prune(
+                        &wrapper,
+                        Path::new(&candidate.path),
+                        Some(max_bytes),
+                        super::BUILD_CACHE_CLI_TIMEOUT,
+                    )?;
+                    row.status = "completed".into();
+                    row.message = format!(
+                        "Pruned {} blob(s) and {} manifest(s) ({} bytes freed) via waylode-rustc.",
+                        report.pruned_blobs, report.pruned_manifests, report.pruned_bytes
+                    );
+                    row.bytes_after = Some(report.total_blob_bytes);
+                    return Ok(());
                 }
                 if candidate.scope == SCOPE_PRUNE_WORKTREE {
                     let missing = !Path::new(&candidate.path).is_dir();
@@ -2750,6 +2828,7 @@ pub(crate) fn quiet_worktree(worktree: &str, branch: Option<&str>) -> Result<(),
 fn veto_key(candidate: &CleanerCandidate, scopes: ReclaimScopes) -> String {
     match candidate.scope.as_str() {
         SCOPE_PRUNE_WORKTREE => candidate.path.clone(),
+        SCOPE_BUILD_CACHE => candidate.path.clone(),
         super::agent::SCOPE_SESSION => candidate.path.clone(),
         super::agent::SCOPE_REPOSITORY | super::agent::SCOPE_CLAUDE => candidate.repo_path.clone(),
         SCOPE_REPOSITORY if scopes.per_tree_vetoes => format!(
@@ -2761,6 +2840,13 @@ fn veto_key(candidate: &CleanerCandidate, scopes: ReclaimScopes) -> String {
                 .unwrap_or_default()
         ),
         _ => candidate.repo_path.clone(),
+    }
+}
+
+pub(crate) fn registered_roots() -> Vec<PathBuf> {
+    match service().and_then(|cleaner| cleaner.read()) {
+        Ok(saved) => saved.config.roots.into_iter().map(PathBuf::from).collect(),
+        Err(_) => Vec::new(),
     }
 }
 

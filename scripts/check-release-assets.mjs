@@ -93,10 +93,11 @@ export const PLATFORM_INSTALLERS = Object.freeze({
 });
 
 /**
- * The four headless CLI/daemon binaries shipped in each Linux headless `.tar.gz`
- * bundle (`cargo build --release --locked --no-default-features`). The desktop
- * GUI binary (`waylode`) is intentionally excluded so cloud/headless Linux hosts
- * do not need WebKitGTK or desktop libraries.
+ * The five headless CLI/daemon/compiler-cache binaries shipped in each Linux
+ * headless `.tar.gz` bundle (`cargo build --release --locked --no-default-features`
+ * plus `waylode-rustc` from `crates/waylode-worktree`). The desktop GUI binary
+ * (`waylode`) is intentionally excluded so cloud/headless Linux hosts do not
+ * need WebKitGTK or desktop libraries.
  *
  * @type {readonly string[]}
  */
@@ -105,6 +106,7 @@ export const HEADLESS_BINARIES = Object.freeze([
   "waylode-mcp",
   "wayloded",
   "waylode-ptyd",
+  "waylode-rustc",
 ]);
 
 /**
@@ -120,9 +122,23 @@ export const PLATFORM_HEADLESS_BUNDLES = Object.freeze({
 });
 
 /**
+ * Headless CLI binaries shipped in each `headless-cli` archive in release.yml.
+ *
+ * @type {readonly string[]}
+ */
+export const HEADLESS_CLI_BINARIES = Object.freeze([
+  "wl",
+  "wayloded",
+  "waylode-mcp",
+  "waylode-hook",
+  "waylode-ptyd",
+  "waylode-rustc",
+]);
+
+/**
  * Headless CLI archives emitted by the `headless-cli` job in release.yml
- * (`wl`, `wayloded`, `waylode-mcp`, `waylode-hook`, `waylode-ptyd`), keyed by
- * Rust target triple.
+ * (`wl`, `wayloded`, `waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `waylode-rustc`),
+ * keyed by Rust target triple.
  *
  * @type {Readonly<Record<string, (version: string) => string>>}
  */
@@ -160,8 +176,8 @@ export function bundleArgs(platform, version) {
 }
 
 /**
- * The 14 binaries shipped in each unified headless suite archive:
- * 5 Waylode headless binaries + 6 DevCouncil binaries + 3 Manvi binaries.
+ * The 15 binaries shipped in each unified headless suite archive:
+ * 6 Waylode headless binaries (including `waylode-rustc`) + 6 DevCouncil binaries + 3 Manvi binaries.
  *
  * @type {readonly string[]}
  */
@@ -171,6 +187,7 @@ export const SUITE_BINARIES = Object.freeze([
   "waylode-mcp",
   "waylode-hook",
   "waylode-ptyd",
+  "waylode-rustc",
   "devcouncil",
   "devmap",
   "dcstore",
@@ -624,6 +641,33 @@ export function declaredBinaryNames(cargoToml) {
   }
   closeBlock();
   if (names.length === 0) throw new Error("Cargo.toml declares no [[bin]] tables");
+  return names;
+}
+
+/**
+ * Reads `bundle.externalBin` sidecar binary names from `tauri.conf.json`,
+ * returning the unsuffixed basename Tauri installs into desktop bundles.
+ *
+ * @param {string} tauriConfJson
+ * @returns {string[]}
+ */
+export function declaredExternalBinNames(tauriConfJson) {
+  const parsed = JSON.parse(tauriConfJson);
+  const raw = parsed?.bundle?.externalBin;
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new Error("tauri.conf.json bundle.externalBin must be an array");
+  /** @type {string[]} */
+  const names = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string" || entry.trim() === "") {
+      throw new Error("tauri.conf.json bundle.externalBin entries must be non-empty strings");
+    }
+    const base = path.posix.basename(entry.replace(/\\/g, "/"));
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(base)) {
+      throw new Error(`tauri.conf.json bundle.externalBin entry has invalid binary name: ${entry}`);
+    }
+    if (!names.includes(base)) names.push(base);
+  }
   return names;
 }
 
@@ -2025,10 +2069,11 @@ export function main(argv = process.argv.slice(2)) {
     }
     if (options.app) {
       const cargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
+      const tauriConf = readFileSync(path.join(REPO_ROOT, "src-tauri", "tauri.conf.json"), "utf8");
       const { version: expectedVersion, identifier: expectedIdentifier } = tauriConfMeta();
       const result = inspectAppBundle({
         appPath: options.app,
-        binaries: declaredBinaryNames(cargo),
+        binaries: [...declaredBinaryNames(cargo), ...declaredExternalBinNames(tauriConf)],
         universal: options.universal,
         expectedVersion,
         expectedIdentifier,
@@ -2043,11 +2088,16 @@ export function main(argv = process.argv.slice(2)) {
       const parsedTag = parseTag(options.tag ?? "");
       if (!parsedTag.ok) throw new Error(parsedTag.reason);
       const cargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
+      const tauriConf = readFileSync(path.join(REPO_ROOT, "src-tauri", "tauri.conf.json"), "utf8");
       /** @type {Record<string, string>} */
       const files = {};
       for (const spec of bundleSpecs(parsedTag.version)) files[spec.asset] = path.join(options.contents, spec.asset);
       const present = Object.fromEntries(Object.entries(files).filter(([, file]) => existsSync(file)));
-      const result = inspectBundleContents({ version: parsedTag.version, binaries: declaredBinaryNames(cargo), files: present });
+      const result = inspectBundleContents({
+        version: parsedTag.version,
+        binaries: [...declaredBinaryNames(cargo), ...declaredExternalBinNames(tauriConf)],
+        files: present,
+      });
       for (const violation of result.violations) console.error(`FAIL: bundle contents ${violation}`);
       console.log(result.coverage);
       if (result.invalid) return 2;
