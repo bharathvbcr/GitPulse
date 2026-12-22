@@ -1088,10 +1088,13 @@ fn fun_text(
     let mut sy = vec![];
     for f in fs {
         let a = l.len();
-        l.push(f.sig.clone());
-        l.extend(f.body.iter().cloned());
-        if !py {
-            l.push("}".into());
+        match f.body.as_slice() {
+            [only] if !py => l.push(format!("{} {} }}", f.sig, only.trim())),
+            body => {
+                l.push(f.sig.clone());
+                l.extend(body.iter().cloned());
+                l.extend((!py).then(|| "}".to_string()));
+            }
         }
         sy.push((f.name.clone(), a, l.len() - 1));
         l.push(String::new());
@@ -1137,7 +1140,7 @@ fn gen_funs(r: &mut Rng, py: bool) -> FunCase {
         .map(|n| Fun {
             name: n.to_string(),
             sig: sig(n, "a"),
-            body: (0..2 + r.n(4)).map(|_| line(r, 12)).collect(),
+            body: (0..1 + r.n(5)).map(|_| line(r, 12)).collect(),
         })
         .collect();
     let imps: Vec<String> = (if py {
@@ -1648,7 +1651,8 @@ fn lock_shape([base, ours, theirs]: [&Pkgs; 3], root: &str) -> Option<&'static s
         let same = side.iter().filter(|(key, _)| name(key) == of);
         same.map(|(_, package)| package.0.clone()).collect()
     };
-    let changed = |side: &Pkgs, of: &str| versions(side, of) != versions(base, of);
+    // A second version beside the one that was there is an addition.
+    let changed = |side: &Pkgs, of: &str| !versions(side, of).is_superset(&versions(base, of));
     let needed_by_new = |side: &Pkgs, of: &str| {
         let new = side.iter().filter(|(key, _)| !base.contains_key(*key));
         new.flat_map(|(_, package)| &package.2)
@@ -2218,7 +2222,7 @@ fn narrow_reason(
         return if ver(o) != ver(b) || ver(t) != ver(b) {
             "lockfile format changed"
         } else {
-            "only one side changed `packages`, by editing or removing an entry"
+            "a side edited or removed an entry, or both did it the same way"
         };
     }
     if path.ends_with("Cargo.lock") {
@@ -2259,6 +2263,16 @@ fn narrow_reason(
             || unsorted(&t.replace("\r\n", "\n"))
         {
             return "dependency list not as Cargo writes it";
+        }
+        let entries = |s: &str| -> BTreeSet<String> {
+            let s = s.replace("\r\n", "\n");
+            s.trim_end().split("\n\n").map(String::from).collect()
+        };
+        let (b, o, t) = (entries(b), entries(o), entries(t));
+        if b.iter()
+            .any(|entry| !o.contains(entry) && !t.contains(entry))
+        {
+            return "both sides changed one entry the same way";
         }
         return "UNEXPLAINED";
     }

@@ -1560,9 +1560,11 @@ fn try_resolve_package_lock(base: &str, ours: &str, theirs: &str) -> Option<Stri
     // the project asks for, and may gain dependencies.
     let root_project = |b: &OrderedJson, o: &OrderedJson, t: &OrderedJson| {
         merge_members(b, o, t, |key, b, o, t| match (b, o, t) {
-            (Some(_), Some(ov), Some(tv)) if ov == tv => Some(ov.clone()),
+            (Some(_), Some(ov), Some(tv)) if ov == tv && !is_dependency_map(key) => {
+                Some(ov.clone())
+            }
             _ if !is_dependency_map(key) => None,
-            (b, Some(ov), Some(tv)) if ov != tv => {
+            (b, Some(ov), Some(tv)) => {
                 let none = OrderedJson::Object(Vec::new());
                 merge_members(b.unwrap_or(&none), ov, tv, gain_all)
             }
@@ -1572,17 +1574,17 @@ fn try_resolve_package_lock(base: &str, ours: &str, theirs: &str) -> Option<Stri
     let packages = |b: &OrderedJson, o: &OrderedJson, t: &OrderedJson| {
         merge_members(b, o, t, |key, b, o, t| match (b, o, t) {
             (Some(bv), Some(ov), Some(tv)) if key.is_empty() => root_project(bv, ov, tv),
-            (b, o, t) => gained(b, o, t),
+            (b, o, t) => gain_all(key, b, o, t),
         })
     };
     merge_json_text([base, ours, theirs], |b, o, t| {
         merge_members(b, o, t, |key, b, o, t| match (b, o, t) {
             // Two lockfile formats never mix.
             (b, o, t) if key == "lockfileVersion" => (b == o && b == t).then(|| b.cloned())?,
-            (_, Some(ov), Some(tv)) if ov == tv => Some(ov.clone()),
             (Some(bv), Some(ov), Some(tv)) => match key {
                 "packages" => packages(bv, ov, tv),
                 "dependencies" => merge_members(bv, ov, tv, gain_all),
+                _ if ov == tv => Some(ov.clone()),
                 _ if ov == bv => Some(tv.clone()),
                 _ if tv == bv => Some(ov.clone()),
                 _ => None,
@@ -1636,7 +1638,7 @@ impl<'a> StanzaLock<'a> {
     }
 
     /// Merges entry by entry; `both` handles one that both files still have and
-    /// at least one side changed.
+    /// at least one side changed, even when both changed it the same way.
     fn merge(
         base: &Self,
         ours: &Self,
@@ -1655,7 +1657,7 @@ impl<'a> StanzaLock<'a> {
         merged_order(&base.keys(), &ours.keys(), &theirs.keys(), false)?
             .into_iter()
             .map(|key| match (b.get(key), o.get(key), t.get(key)) {
-                (Some(bs), Some(os), Some(ts)) if os != ts => both(bs, os, ts),
+                (Some(bs), Some(os), Some(ts)) if os != bs || ts != bs => both(bs, os, ts),
                 (b, o, t) => gained(b, o, t).map(str::to_string),
             })
             .collect()
@@ -3409,6 +3411,30 @@ mod tests {
                 "Cargo.lock",
                 [&base, &source(&gains("b")), &source(&gains("c"))]
             ),
+            None
+        );
+
+        // Both stop needing `c`, and each adds a crate.
+        let base = cargo_lock(&[("app", "0.1.0", &["c"]), ("c", "1.0.0", &[])]);
+        let adds = |name, needs: &[&str]| {
+            cargo_lock(&[
+                ("app", "0.1.0", needs),
+                ("c", "1.0.0", &[]),
+                (name, "1.0.0", &[]),
+            ])
+        };
+        let merge_crates =
+            |needs| merge("Cargo.lock", [&base, &adds("d", needs), &adds("e", needs)]);
+        assert!(merge_crates(&["c"]).is_some());
+        assert_eq!(merge_crates(&[]), None);
+
+        // The same upgrade in `packages`.
+        let base = package_lock(3, &[("x", "1.0.0", None)]);
+        let gains = |name, version| package_lock(3, &[(name, "1.0.0", None), ("x", version, None)]);
+        let merge_lock = |sides| merge("package-lock.json", sides);
+        assert!(merge_lock([&base, &gains("a", "1.0.0"), &gains("b", "1.0.0")]).is_some());
+        assert_eq!(
+            merge_lock([&base, &gains("a", "2.0.0"), &gains("b", "2.0.0")]),
             None
         );
 
