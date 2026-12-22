@@ -257,7 +257,8 @@ impl PasteState {
         let from_old = keep - delivered.len().min(keep);
         let old_start = self.tail_len - from_old;
         self.tail.copy_within(old_start..self.tail_len, 0);
-        let new = &delivered[delivered.len() - (keep - from_old)..];
+        let new_start = delivered.len() - (keep - from_old);
+        let new = &delivered[new_start..];
         self.tail[from_old..keep].copy_from_slice(new);
         self.tail_len = keep;
     }
