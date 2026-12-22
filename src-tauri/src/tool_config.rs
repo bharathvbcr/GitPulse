@@ -2980,6 +2980,52 @@ pub enum MigrationAnswer {
     Quit,
 }
 
+/// What a person is asked about a [`MigrationProblem`].
+#[derive(Debug)]
+pub struct MigrationQuestion {
+    pub title: &'static str,
+    pub message: String,
+    /// The buttons, in the order in which they are shown.
+    pub choices: [(&'static str, MigrationAnswer); 3],
+}
+
+impl MigrationProblem {
+    pub fn question(&self) -> MigrationQuestion {
+        const WITHOUT: &str = "\n\nOr continue without it: Waylode then starts with new settings, leaves your tasks behind too, does not offer this again, and does not change the GitPulse folder. You'll be asked to approve your repositories again.";
+        let retry = [
+            ("Try Again", MigrationAnswer::Retry),
+            ("Continue Without It", MigrationAnswer::Keep),
+            ("Quit", MigrationAnswer::Quit),
+        ];
+        let (title, message, choices) = match self {
+        Self::Blocked(reason) => (
+            "Waylode — Finish Closing GitPulse",
+            format!("Waylode cannot bring over your GitPulse settings and history while GitPulse is still running ({reason}).\n\nClose GitPulse, with its terminals and background processes, then try again.{WITHOUT}"),
+            retry,
+        ),
+        Self::Failed(reason) => (
+            "Waylode — Your GitPulse Data Was Not Brought Over",
+            format!("Waylode could not bring over your GitPulse settings, history and tasks: {reason}.\n\nThe GitPulse folder was not changed. Fix the cause and try again.{WITHOUT}"),
+            retry,
+        ),
+        Self::Unclear(profile) => (
+            "Waylode — Use Your GitPulse Settings?",
+            format!("Waylode found your GitPulse settings and sessions, but its own folder already holds some data:\n\n{}\n\nBringing them over adds only what is missing there and replaces nothing. The GitPulse folder is not changed, and Waylode asks this only once.\n\nYou'll be asked to approve your repositories again.\n\nYour tasks come over either way, unless Waylode already has some.", profile.display()),
+            [
+                ("Bring Over", MigrationAnswer::BringOver),
+                ("Keep What's Here", MigrationAnswer::Keep),
+                ("Quit", MigrationAnswer::Quit),
+            ],
+        ),
+        };
+        MigrationQuestion {
+            title,
+            message,
+            choices,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProfileMigrationOutcome {
     Copied {

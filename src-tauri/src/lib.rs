@@ -269,45 +269,24 @@ fn ask_about_profile_migration(
     problem: &tool_config::MigrationProblem,
 ) -> tool_config::MigrationAnswer {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
-    use tool_config::{MigrationAnswer, MigrationProblem};
-    const WITHOUT: &str = "\n\nOr continue without it: Waylode then starts with new settings, leaves your tasks behind too, does not offer this again, and does not change the GitPulse folder. You'll be asked to approve your repositories again.";
-    let again = ("Try Again", MigrationAnswer::Retry);
-    let (title, message, yes, keep) = match problem {
-        MigrationProblem::Blocked(reason) => (
-            "Waylode — Finish Closing GitPulse",
-            format!("Waylode cannot bring over your GitPulse settings and history while GitPulse is still running ({reason}).\n\nClose GitPulse, with its terminals and background processes, then try again.{WITHOUT}"),
-            again,
-            "Continue Without It",
-        ),
-        MigrationProblem::Failed(reason) => (
-            "Waylode — Your GitPulse Data Was Not Brought Over",
-            format!("Waylode could not bring over your GitPulse settings, history and tasks: {reason}.\n\nThe GitPulse folder was not changed. Fix the cause and try again.{WITHOUT}"),
-            again,
-            "Continue Without It",
-        ),
-        MigrationProblem::Unclear(profile) => (
-            "Waylode — Use Your GitPulse Settings?",
-            format!("Waylode found your GitPulse settings and sessions, but its own folder already holds some data:\n\n{}\n\nBringing them over adds only what is missing there and replaces nothing. The GitPulse folder is not changed, and Waylode asks this only once.\n\nYou'll be asked to approve your repositories again.\n\nYour tasks come over either way, unless Waylode already has some.", profile.display()),
-            ("Bring Over", MigrationAnswer::BringOver),
-            "Keep What's Here",
-        ),
-    };
+    let question = problem.question();
+    let [yes, no, quit] = question.choices;
     let result = MessageDialog::new()
         .set_level(MessageLevel::Warning)
-        .set_title(title)
-        .set_description(&message)
+        .set_title(question.title)
+        .set_description(&question.message)
         .set_buttons(MessageButtons::YesNoCancelCustom(
             yes.0.into(),
-            keep.into(),
-            "Quit".into(),
+            no.0.into(),
+            quit.0.into(),
         ))
         .show();
     match result {
         MessageDialogResult::Yes => yes.1,
-        MessageDialogResult::No => MigrationAnswer::Keep,
+        MessageDialogResult::No => no.1,
         MessageDialogResult::Custom(label) if label == yes.0 => yes.1,
-        MessageDialogResult::Custom(label) if label == keep => MigrationAnswer::Keep,
-        _ => MigrationAnswer::Quit,
+        MessageDialogResult::Custom(label) if label == no.0 => no.1,
+        _ => quit.1,
     }
 }
 

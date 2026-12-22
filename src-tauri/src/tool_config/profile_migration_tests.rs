@@ -535,3 +535,45 @@ fn going_on_without_the_old_profile_declines_the_board_first() {
     settle_profile(dirs, Some("keep"), &|| Ok(()), never).unwrap();
     assert_eq!(machine.state(), Some(MigrationState::Skipped));
 }
+
+#[test]
+fn each_dialog_says_what_it_costs_and_names_the_choices() {
+    use MigrationAnswer::{BringOver, Keep, Quit, Retry};
+    let retry = [
+        ("Try Again", Retry),
+        ("Continue Without It", Keep),
+        ("Quit", Quit),
+    ];
+    let unclear = [
+        ("Bring Over", BringOver),
+        ("Keep What's Here", Keep),
+        ("Quit", Quit),
+    ];
+    for (problem, detail, choices) in [
+        (
+            MigrationProblem::Blocked("pid 4711".into()),
+            "pid 4711",
+            retry,
+        ),
+        (
+            MigrationProblem::Failed("disk full".into()),
+            "disk full",
+            retry,
+        ),
+        (
+            MigrationProblem::Unclear("/new/Waylode".into()),
+            "/new/Waylode",
+            unclear,
+        ),
+    ] {
+        let question = problem.question();
+        assert_eq!(question.choices, choices, "{problem:?}");
+        assert!(question.title.starts_with("Waylode — "));
+        for said in [
+            "You'll be asked to approve your repositories again.",
+            detail,
+        ] {
+            assert!(question.message.contains(said), "{}", question.message);
+        }
+    }
+}
