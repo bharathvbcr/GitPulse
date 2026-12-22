@@ -44,6 +44,14 @@ impl Machine {
     fn read(&self, name: &str) -> Option<String> {
         fs::read_to_string(self.new_profile().join(name)).ok()
     }
+    /// The records in force, by folder.
+    fn approvals(&self) -> [Vec<String>; 2] {
+        ["repository-trust-v1", "worktree-hook-approvals-v1"].map(|folder| {
+            let mut names = entry_names(&self.new_profile().join(folder)).unwrap();
+            names.sort();
+            names
+        })
+    }
     fn migrate(&self) -> Result<ProfileMigrationOutcome, String> {
         self.migrate_answering(None, &|_| Ok(()))
     }
@@ -318,45 +326,120 @@ fn a_copy_that_fails_halfway_changes_nothing_and_a_retry_finishes_it() {
     assert_eq!(machine.state(), Some(MigrationState::Skipped));
 }
 
-/// Stopped at every point between the copy and the last record, with a hook
-/// writing in between, the next start brings the same profile over.
+/// Stopped at every point between the copy and the last approval, with a hook
+/// writing in between, the next start brings the same profile over. Until the
+/// record says that the move is done, no approval it brings is in force.
 #[test]
-fn a_crash_before_the_last_record_is_finished_by_the_next_start() {
-    let clean = Machine::with_beta_1();
-    let steps = RefCell::new(Vec::new());
-    clean
-        .migrate_answering(None, &|step| {
-            steps.borrow_mut().push(step.to_string());
-            Ok(())
-        })
+fn a_crash_at_any_step_is_finished_by_the_next_start() {
+    for approve in [false, true] {
+        for (at, machine) in crashed_everywhere().into_iter().enumerate() {
+            let done = machine.state() == Some(MigrationState::Done);
+            if !done {
+                assert_eq!(machine.state(), Some(MigrationState::Moving));
+                assert_eq!(machine.approvals(), NONE, "{at}");
+            }
+            put(&machine.new_profile(), "agy-workspaces/s.json", "{}");
+            let had = machine.approvals();
+            if approve && had[0].is_empty() {
+                put(&machine.new_profile(), MINE, "given in Waylode");
+            }
+            machine.settle(None, never).unwrap();
+            assert_eq!(machine.state(), Some(MigrationState::Done));
+            for name in ["tools.json", "terminal-sessions.v1.jsonl"] {
+                assert_eq!(
+                    machine.read(name),
+                    fs::read_to_string(machine.old().join(name)).ok()
+                );
+            }
+            if approve && had[0].is_empty() {
+                assert_eq!(machine.approvals(), [vec!["mine.json"], vec!["a.json"]]);
+                assert_eq!(machine.read(MINE).unwrap(), "given in Waylode");
+                assert!(machine.notice().unwrap().contains("repository-trust-v1"));
+            } else {
+                let brought = [vec!["a.repository.json"], vec!["a.json"]];
+                assert_eq!(machine.approvals(), brought, "{at}");
+                assert_eq!(machine.notice(), None, "{at}");
+            }
+            assert!(!machine.new_profile().join(APPROVALS_WAITING).exists());
+        }
+    }
+}
+
+/// The next start does not work either, and the person goes on without the old
+/// profile: what the interrupted move brought of its approvals is not in force,
+/// and what was given in Waylode is.
+#[cfg(unix)]
+#[test]
+fn going_on_without_it_after_a_crash_leaves_no_approval_of_the_old_profile() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for approve in [false, true] {
+        for machine in crashed_everywhere() {
+            if machine.state() == Some(MigrationState::Done) {
+                continue;
+            }
+            if approve {
+                put(&machine.new_profile(), MINE, "given in Waylode");
+            }
+            put(&machine.old(), "zz.json", "{}");
+            let unreadable = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(machine.old().join("zz.json"), unreadable).unwrap();
+            let asked = RefCell::new(0);
+            machine
+                .settle(None, |problem| {
+                    assert!(
+                        matches!(problem, MigrationProblem::Failed(_)),
+                        "{problem:?}"
+                    );
+                    *asked.borrow_mut() += 1;
+                    MigrationAnswer::Keep
+                })
+                .unwrap();
+            assert_eq!(asked.into_inner(), 1);
+            assert_eq!(machine.state(), Some(MigrationState::Skipped));
+            assert!(!machine.new_profile().join(APPROVALS_WAITING).exists());
+            machine.settle(None, never).unwrap();
+            if approve {
+                assert_eq!(machine.approvals(), [vec!["mine.json"], vec![]]);
+                assert_eq!(machine.read(MINE).unwrap(), "given in Waylode");
+            } else {
+                assert_eq!(machine.approvals(), NONE);
+            }
+        }
+    }
+}
+
+const MINE: &str = "repository-trust-v1/mine.json";
+const NONE: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+
+/// One machine for each step a first move can be stopped at.
+fn crashed_everywhere() -> Vec<Machine> {
+    let steps = RefCell::new(0);
+    let count = |_: &str| {
+        *steps.borrow_mut() += 1;
+        Ok(())
+    };
+    Machine::with_beta_1()
+        .migrate_answering(None, &count)
         .unwrap();
     let steps = steps.into_inner();
-    assert!(steps.len() >= 5, "{steps:?}");
-    for at in 0..steps.len() {
-        let machine = Machine::with_beta_1();
-        let count = RefCell::new(0);
-        machine
-            .migrate_answering(None, &|_| {
-                *count.borrow_mut() += 1;
-                if *count.borrow() == at + 1 {
-                    Err("crash".into())
-                } else {
-                    Ok(())
+    assert!(steps >= 8, "{steps}");
+    let machines: Vec<Machine> = (0..steps)
+        .map(|at| {
+            let machine = Machine::with_beta_1();
+            let left = RefCell::new(at);
+            let _ = machine.migrate_answering(None, &|_| {
+                if *left.borrow() == 0 {
+                    return Err("crash".into());
                 }
-            })
-            .unwrap_err();
-        assert_eq!(machine.state(), Some(MigrationState::Moving));
-        put(&machine.new_profile(), "agy-workspaces/s.json", "{}");
-        machine.settle(None, never).unwrap();
-        assert_eq!(machine.state(), Some(MigrationState::Done));
-        assert_eq!(machine.notice(), None, "{at}");
-        for name in ["tools.json", "terminal-sessions.v1.jsonl"] {
-            assert_eq!(machine.read(name), clean.read(name), "{at}");
-        }
-        assert!(machine
-            .read("repository-trust-v1/a.repository.json")
-            .is_some());
-    }
+                *left.borrow_mut() -= 1;
+                Ok(())
+            });
+            machine
+        })
+        .collect();
+    let done = |machine: &&Machine| machine.state() == Some(MigrationState::Done);
+    assert_eq!(machines.iter().filter(done).count(), APPROVALS.len());
+    machines
 }
 
 #[test]
@@ -626,4 +709,23 @@ fn every_finished_move_takes_back_a_decline_and_going_without_makes_one() {
     migrate_profile_with(&machine.old(), &new, &new, None, &refuse, &|_| Ok(())).unwrap_err();
     assert_eq!(machine.state(), Some(MigrationState::Moving));
     assert_eq!(settle(&machine, None, None), [true]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_whose_target_cannot_be_copied_is_named() {
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    let locked = fs::Permissions::from_mode(0o000);
+    for (link, target) in [("mods", "mods"), ("keys.json", "keys.json")] {
+        let machine = Machine::with_beta_1();
+        let dotfiles = machine.root.path().join("dotfiles");
+        fs::create_dir_all(dotfiles.join("mods")).unwrap();
+        put(&dotfiles, "keys.json", "{}");
+        symlink(dotfiles.join(target), machine.old().join(link)).unwrap();
+        fs::set_permissions(dotfiles.join(target), locked.clone()).unwrap();
+        let error = machine.migrate().unwrap_err();
+        fs::set_permissions(dotfiles.join(target), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(error.contains(&format!("{link}, a link to ")), "{error}");
+        assert_eq!(machine.state(), None);
+    }
 }

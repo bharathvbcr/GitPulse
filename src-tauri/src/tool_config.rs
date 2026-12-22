@@ -3361,7 +3361,8 @@ impl CopyPlan {
                 (path, meta) = (real, there);
             }
             if meta.is_dir() {
-                self.add_folder(&path, &place, wanted, above)?;
+                self.add_folder(&path, &place, wanted, above)
+                    .map_err(|e| self.about(&place, &path, e))?;
             } else if meta.is_file() {
                 self.files.push((path, place, meta.len()));
             } else {
@@ -3374,6 +3375,16 @@ impl CopyPlan {
         }
         above.pop();
         Ok(())
+    }
+
+    /// Names the link when what it points to, at `path`, is the trouble.
+    fn about(&self, place: &Path, path: &Path, error: std::io::Error) -> std::io::Error {
+        let shown = place.to_string_lossy();
+        if !self.links.iter().any(|link| *link == shown) {
+            return error;
+        }
+        let path = path.display();
+        std::io::Error::new(error.kind(), format!("{shown}, a link to {path}: {error}"))
     }
 
     /// The bytes [`Self::copy_to`] writes. SQLite writes a database anew, from a
@@ -3401,12 +3412,13 @@ impl CopyPlan {
         }
         for (path, place, _) in &self.files {
             let target = to.join(place);
-            if is_database(place) {
+            let copied = if is_database(place) {
                 let name = place.file_name().unwrap_or_default().to_string_lossy();
-                copy_sqlite_file(path, &target, is_sqlite_backup_name(&name))?;
+                copy_sqlite_file(path, &target, is_sqlite_backup_name(&name))
             } else {
-                fs::copy(path, &target)?;
-            }
+                fs::copy(path, &target).map(drop)
+            };
+            copied.map_err(|e| self.about(place, path, e))?;
         }
         Ok(())
     }
@@ -3558,6 +3570,51 @@ fn carry(name: &str) -> Carry {
 
 const APPROVALS: &[&str] = &["repository-trust-v1", "worktree-hook-approvals-v1"];
 
+/// Where the approvals a move brings wait in the new profile until it is done.
+/// Nothing reads them there, so going on without the old profile after an
+/// interrupted move leaves none of them in force.
+const APPROVALS_WAITING: &str = "profile-migration.approvals";
+
+/// Puts the approvals of a move that is done in their place. Those Waylode has
+/// got in the meantime stay, and the old ones are named as left behind. The
+/// caller holds the migration lock.
+fn place_approvals(
+    target: &Path,
+    state: &Path,
+    reached: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let waiting = target.join(APPROVALS_WAITING);
+    for name in entry_names(&waiting)? {
+        reached(&name)?;
+        if [target, state]
+            .iter()
+            .any(|dir| fs::symlink_metadata(dir.join(&name)).is_ok())
+        {
+            if let Some(mut record) = MigrationRecord::read(target)? {
+                if !record.left.contains(&name) {
+                    record.left.push(name);
+                }
+                record.told = false;
+                record.write(target)?;
+            }
+            continue;
+        }
+        fs::rename(waiting.join(&name), target.join(&name))
+            .map_err(|e| format!("cannot move {name} to {}: {e}", target.display()))?;
+    }
+    remove_waiting_approvals(target)
+}
+
+fn remove_waiting_approvals(target: &Path) -> Result<(), String> {
+    let waiting = target.join(APPROVALS_WAITING);
+    match fs::remove_dir_all(&waiting) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("cannot remove {}: {e}", waiting.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Files only the desktop app writes.
 const WRITTEN_BY_THE_APP: &[&str] = &[
     "agent-session-state.json",
@@ -3691,8 +3748,15 @@ fn check_profile_room(
     for (dir, needed) in needs {
         if let Some(free) = crate::sysload::free_bytes(dir).value() {
             if free < needed {
+                let links = match plan.links.as_slice() {
+                    [] => String::new(),
+                    links => format!(
+                        " (it copies what these links point to: {})",
+                        links.join(", ")
+                    ),
+                };
                 return Err(format!(
-                    "it needs {} MB of free disk space for {} and {} MB are free",
+                    "it needs {} MB of free disk space for {} and {} MB are free{links}",
                     needed.div_ceil(1_000_000),
                     dir.display(),
                     free / 1_000_000
@@ -3775,14 +3839,23 @@ fn migrate_profile_with(
     if legacy_dir == target_dir || !legacy_dir.is_dir() {
         return Ok(ProfileMigrationOutcome::NothingToMigrate);
     }
-    if MigrationRecord::settled(target_dir)? {
+    let waiting = target_dir.join(APPROVALS_WAITING);
+    if MigrationRecord::settled(target_dir)? && !waiting.exists() {
         return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
     }
     let (Some(parent), Some(name)) = (target_dir.parent(), target_dir.file_name()) else {
         return Err(format!("{} is not a profile folder", target_dir.display()));
     };
     let _migration_lock = MigrationLock::for_profile(target_dir, MIGRATION_LOCK_WAIT)?;
+    // The move is done whatever becomes of its approvals: without them Waylode
+    // asks again, and the next start tries once more.
+    let finish = || {
+        if let Err(error) = place_approvals(target_dir, state_dir, reached) {
+            log::warn!(target: "setup", "approvals of the old profile are not in place: {error}");
+        }
+    };
     if MigrationRecord::settled(target_dir)? {
+        finish();
         return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
     }
 
@@ -3839,6 +3912,12 @@ fn migrate_profile_with(
             told: false,
         }
     });
+    // Approvals there before the move is done are Waylode's own.
+    let own = |name: &&String| {
+        APPROVALS.contains(&name.as_str()) && has(name) && !record.left.contains(name)
+    };
+    let own: Vec<String> = entries.iter().filter(own).cloned().collect();
+    record.left.extend(own);
     if !bring {
         take_back_decline()?;
         record.state = MigrationState::Done;
@@ -3874,9 +3953,17 @@ fn migrate_profile_with(
             record.left.extend(plan.left);
             record.links.extend(plan.links);
             record.write(target_dir)?;
+            remove_waiting_approvals(target_dir)?;
             for entry in entry_names(&staging)? {
                 reached(&entry)?;
-                let dest = target_dir.join(&entry);
+                let approvals = APPROVALS.contains(&entry.as_str());
+                let dest = if approvals {
+                    fs::create_dir_all(&waiting)
+                        .map_err(|e| format!("cannot make {}: {e}", waiting.display()))?;
+                    waiting.join(&entry)
+                } else {
+                    target_dir.join(&entry)
+                };
                 if fs::symlink_metadata(&dest).is_ok() {
                     // A helper process made it meanwhile: it stays.
                     record.left.push(entry);
@@ -3893,6 +3980,7 @@ fn migrate_profile_with(
                 names.dedup();
             }
             record.write(target_dir)?;
+            finish();
             Ok(plan.files.len())
         });
     let _ = fs::remove_dir_all(&staging);
@@ -3911,6 +3999,7 @@ fn migrate_profile_with(
 /// is, and is not asked about again.
 fn skip_profile_migration(legacy_dir: &Path, target_dir: &Path) -> Result<(), String> {
     let _lock = MigrationLock::for_profile(target_dir, MIGRATION_LOCK_WAIT)?;
+    remove_waiting_approvals(target_dir)?;
     MigrationRecord {
         state: MigrationState::Skipped,
         from: legacy_dir.to_path_buf(),
