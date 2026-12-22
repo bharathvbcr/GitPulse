@@ -42,7 +42,8 @@ fn write(root: &Path, relative: &str, text: &str) {
 }
 
 fn sync(anchor: &Path, worktree: &Path) -> CacheReport {
-    clone_ignored_caches(anchor, worktree, &CacheSelection::default()).expect("sync ran")
+    clone_ignored_caches(anchor, worktree, &CacheSelection::unbounded_for_tests())
+        .expect("sync ran")
 }
 
 #[test]

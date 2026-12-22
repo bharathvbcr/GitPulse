@@ -5411,7 +5411,7 @@ pub fn add_worktree_with_devmap(
         let report = crate::engine::cow_clone::copy_worktree_include(
             &repo,
             target,
-            &crate::engine::cow_clone::CacheSelection::default(),
+            &crate::engine::cow_clone::CacheSelection::for_new_worktree(),
         );
         created.cache_error = report.error();
         created.low_disk = report.low_disk;
@@ -7384,7 +7384,7 @@ fn lane_identity(path: &Path) -> PathBuf {
 }
 
 /// Whether git still lists `worktree_text` as a worktree of `repo`.
-fn still_listed(repo: &Path, worktree_text: &str) -> Result<bool, CommandError> {
+pub(crate) fn still_listed(repo: &Path, worktree_text: &str) -> Result<bool, CommandError> {
     let wanted = lane_identity(Path::new(worktree_text));
     Ok(read_worktree_entries(repo)?
         .iter()
@@ -9223,17 +9223,33 @@ pub fn merge_worktree_pipeline(
     )
 }
 
-/// Checks whether `branch` is protected by `gitpulse.lockedBranch` or `archive/`.
+/// Checks whether `branch` is protected by `waylode.lockedBranch`, legacy
+/// `gitpulse.lockedBranch`, or `archive/`.
 /// Returns `Ok(Some(reason))` if locked-in (never delete/remove), `Ok(None)` if
 /// unlocked, or `Err` when locked-in configuration could not be read (fail closed).
 pub fn check_branch_locked_in(repo: &Path, branch: &str) -> Result<Option<String>, CommandError> {
-    let locked = crate::engine::deadbranch::locked_in_refs(repo, &[])?;
-    let full_ref = format!("refs/heads/{branch}");
-    if locked.contains(&full_ref) {
-        return Ok(Some(format!(
+    let locked_reason = || {
+        format!(
             "branch {branch} is locked-in ({} or archive/), so its worktree and branch were kept",
             crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
-        )));
+        )
+    };
+    if branch == "archive" || branch.starts_with("archive/") {
+        return Ok(Some(locked_reason()));
+    }
+    let configured = crate::engine::deadbranch::locked_branch_config_values(repo)?;
+    if configured.is_empty() {
+        return Ok(None);
+    }
+    let patterns: Vec<String> = configured
+        .into_iter()
+        .map(|value| format!("refs/heads/{value}"))
+        .collect();
+    let mut args = vec!["for-each-ref", "--format=%(refname)"];
+    args.extend(patterns.iter().map(String::as_str));
+    let full_ref = format!("refs/heads/{branch}");
+    if git_text(repo, &args)?.lines().any(|line| line == full_ref) {
+        return Ok(Some(locked_reason()));
     }
     Ok(None)
 }

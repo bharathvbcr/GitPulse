@@ -76,18 +76,6 @@ impl ExternalTool {
         }
     }
 
-    fn env_bin_override(self) -> Option<(&'static str, String)> {
-        if let Ok(explicit) = std::env::var(self.env_bin()) {
-            if !explicit.is_empty() {
-                return Some((self.env_bin(), explicit));
-            }
-        }
-        if let Ok(explicit) = std::env::var(self.legacy_env_bin()) {
-            return Some((self.legacy_env_bin(), explicit));
-        }
-        None
-    }
-
     fn env_root(self) -> &'static str {
         match self {
             Self::Devmap => "WAYLODE_DEVCOUNCIL_ROOT",
@@ -721,9 +709,10 @@ pub(crate) fn version_line(text: &str, needle: &str) -> Option<String> {
 
 /// Whether the prebuilt rung may hit the network for a release HEAD probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReleaseProbe {
-    /// Platform + URL only. Used on the app-mount status path.
-    UrlsOnly,
+enum ReleaseProbe<'m> {
+    /// Platform + URL only, resolved against this dist manifest. Used on the
+    /// app-mount status path.
+    UrlsOnly(&'m release::DistManifest),
     /// `curl -I` against the release asset. Wizard / install only.
     Network,
 }
@@ -743,10 +732,13 @@ pub fn assess_ladder(tool: ExternalTool) -> LadderAssessment {
 
 /// Ladder for `cmd_external_tools_status`: no release HEAD, no network.
 pub fn assess_ladder_for_status(tool: ExternalTool) -> LadderAssessment {
-    assess_ladder_with(tool, ReleaseProbe::UrlsOnly)
+    assess_ladder_with(
+        tool,
+        ReleaseProbe::UrlsOnly(release::embedded_dist_manifest()),
+    )
 }
 
-fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessment {
+fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe<'_>) -> LadderAssessment {
     let on_path = match tool {
         ExternalTool::Devmap => crate::devmap::cli::resolve_binary().ok().map(|r| r.path),
         ExternalTool::Manvi => crate::harness::sidecar::resolve_binary(),
@@ -778,7 +770,7 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
 
     // Rung 2 — prebuilt. Status uses URLs only; wizard/install HEAD-probes.
     let release = match probe {
-        ReleaseProbe::UrlsOnly => release::release_urls(tool),
+        ReleaseProbe::UrlsOnly(manifest) => release::release_urls_in(manifest, tool),
         ReleaseProbe::Network => release::probe_release(tool),
     };
     rungs.push(match release {
@@ -905,7 +897,13 @@ fn assess_analysis_readiness(
 }
 
 pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
-    let ladder = assess_ladder_for_status(tool);
+    resolve_status_in(tool, release::embedded_dist_manifest())
+}
+
+/// [`resolve_status`] against an explicit dist manifest, so tests can pin a
+/// prebuilt release without changing the shipped `waylode-dist-manifest.json`.
+fn resolve_status_in(tool: ExternalTool, manifest: &release::DistManifest) -> ToolStatus {
+    let ladder = assess_ladder_with(tool, ReleaseProbe::UrlsOnly(manifest));
     let source_result = resolve_source_root(tool);
     let source = source_result.as_ref().ok().cloned();
     let target = source
@@ -3795,7 +3793,7 @@ mod tests {
 
     #[test]
     fn status_ladder_does_not_surface_release_network_errors() {
-        // App-mount status uses release_urls, never curl HEAD. A network
+        // App-mount status uses release_urls_in, never curl HEAD. A network
         // failure reason would mean the status path regressed onto probe_release.
         for tool in [ExternalTool::Devmap, ExternalTool::Manvi] {
             let ladder = assess_ladder_for_status(tool);
@@ -4512,7 +4510,41 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
             .remove("GITPULSE_DEVMAP_BIN")
             .invalidating(crate::tool_config::invalidate_cache);
 
-        let status = resolve_status(ExternalTool::Devmap);
+        // The shipped manifest pins no prebuilt devmap yet, so inject a fixture
+        // that pins one for this platform; the readiness split under test is
+        // independent of which release is pinned.
+        let mut sidecars = std::collections::BTreeMap::new();
+        sidecars.insert(
+            "devmap".to_string(),
+            release::SidecarReleasePin {
+                version: "v0.3.0".to_string(),
+                devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+                dc_store_schema: Some(dc_store::SCHEMA_VERSION),
+                workbench_schema: Some(dc_store::workbench::WORKBENCH_SCHEMA),
+                assets: vec![release::SidecarAssetPin {
+                    target: release::platform_target().to_string(),
+                    asset_name: format!("devmap-cli-{}.tar.xz", release::platform_target()),
+                    asset_url: format!(
+                        "https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-{}.tar.xz",
+                        release::platform_target()
+                    ),
+                    format: release::AssetFormat::TarXz,
+                    sha256: "0123456789abcdef".repeat(4),
+                }],
+            },
+        );
+        let manifest = release::DistManifest {
+            schema_version: 1,
+            expected_schemas: Some(release::ExpectedSchemas {
+                devmap_store_schema: devmap_store::schema::CURRENT_SCHEMA_VERSION,
+                dc_store_schema: dc_store::SCHEMA_VERSION,
+                workbench_schema: dc_store::workbench::WORKBENCH_SCHEMA,
+            }),
+            sidecars,
+        };
+        release::validate_dist_manifest(&manifest).expect("fixture manifest must validate");
+
+        let status = resolve_status_in(ExternalTool::Devmap, &manifest);
         let prebuilt_available = status
             .ladder
             .iter()
@@ -4543,7 +4575,7 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
             "expected checkout block, got: {block}"
         );
 
-        let manvi_status = resolve_status(ExternalTool::Manvi);
+        let manvi_status = resolve_status_in(ExternalTool::Manvi, &manifest);
         assert!(!manvi_status.analysis_install_ready);
         assert!(manvi_status.analysis_install_block.is_none());
     }

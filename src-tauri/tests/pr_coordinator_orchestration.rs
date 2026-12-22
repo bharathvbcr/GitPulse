@@ -10,6 +10,7 @@ use tempfile::TempDir;
 use waylode_lib::github::orchestrate::{plan_dry_run, PrPlanRequest, PR_REF_PREFIX};
 use waylode_lib::github::pr_coordinator::PrCoordinator;
 use waylode_lib::github::pr_order::{PrSnapshotEntry, PrSnapshotOptions};
+use waylode_lib::procguard::LockedSpawn;
 
 fn git(repo: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -19,7 +20,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
         .env("GIT_AUTHOR_EMAIL", "test@waylode.local")
         .env("GIT_COMMITTER_NAME", "Waylode Test")
         .env("GIT_COMMITTER_EMAIL", "test@waylode.local")
-        .output()
+        .output_locked()
         .expect("git command should spawn");
     assert!(
         out.status.success(),
@@ -209,8 +210,10 @@ fn snapshot_respects_configurable_max_prs_and_warns_on_truncation() {
 
     let repo_str = repo.to_string_lossy().to_string();
     let coordinator = PrCoordinator::for_repo(&repo_str);
-    let mut opts = PrSnapshotOptions::default();
-    opts.max_prs = 2;
+    let opts = PrSnapshotOptions {
+        max_prs: 2,
+        ..PrSnapshotOptions::default()
+    };
     let report = coordinator
         .order_snapshot_from_local_refs(&repo_str, Some("HEAD"), None, opts)
         .expect("truncated snapshot should succeed");

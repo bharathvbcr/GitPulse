@@ -3275,6 +3275,22 @@ Unset the local override with `git config --local --unset-all user.name` and \
             )
             .into());
         }
+        match crate::engine::land_queue::ci_toml_protected_branch_reason(&repo, branch_name) {
+            Ok(Some(reason)) => {
+                return Err(format!(
+                    "Cannot force-move '{branch_name}': it is {reason}. Use Reset Branch Here on a checkout of it instead."
+                )
+                .into());
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(format!(
+                    "Cannot force-move '{branch_name}': failing closed because .waylode/ci.toml is untrusted or invalid ({})",
+                    err.message()
+                )
+                .into());
+            }
+        }
         if crate::engine::worktree::check_branch_locked_in(&repo, branch_name)?.is_some() {
             return Err(format!(
                 "Cannot force-move '{branch_name}': it is locked-in ({} or archive/)",
@@ -15927,6 +15943,132 @@ mod move_path_leftovers {
     }
 
     #[test]
+    fn force_move_branch_refuses_ci_toml_land_queue_protected_branches_and_fails_closed() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        crate::test_support::trust_repo(repo);
+
+        let first_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("second.txt"), "two\n").unwrap();
+        git_text(repo, &["add", "second.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "second"]).unwrap();
+        let second_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_text(repo, &["switch", "-c", "work"]).unwrap();
+
+        for name in ["release/2.0", "qa", "feat/free"] {
+            GitWriter::create_branch(repo_str, name, Some(&second_sha)).unwrap();
+        }
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            r#"
+[land_queue]
+protected_branches = ["release/*"]
+
+[land_queue.branches]
+qa = "require_full_suite"
+"#,
+        )
+        .unwrap();
+
+        let ops = || {
+            git_text(
+                repo,
+                &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops"],
+            )
+            .unwrap()
+            .lines()
+            .count()
+        };
+        let before_ops = ops();
+
+        // 1. Branches matching [land_queue].protected_branches or [land_queue.branches]
+        //    are refused before snapshotting.
+        for branch in ["release/2.0", "qa"] {
+            let err = GitWriter::force_move_branch(repo_str, branch, &first_sha)
+                .expect_err("ci.toml [land_queue] protected branch must be refused");
+            assert!(
+                err.message().contains("Cannot force-move")
+                    && err.message().contains(".waylode/ci.toml"),
+                "{branch}: {err:?}"
+            );
+            let tip = git_text(repo, &["rev-parse", &format!("refs/heads/{branch}")])
+                .unwrap()
+                .trim()
+                .to_string();
+            assert_eq!(tip, second_sha, "{branch} was moved");
+        }
+        assert_eq!(
+            ops(),
+            before_ops,
+            "refused ci.toml protected move must not record an undo entry"
+        );
+
+        // 2. Malformed .waylode/ci.toml fails closed even for an ordinary branch.
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nunknown_key = \"bad\"\n",
+        )
+        .unwrap();
+        let err = GitWriter::force_move_branch(repo_str, "feat/free", &first_sha)
+            .expect_err("malformed .waylode/ci.toml must fail closed");
+        assert!(
+            err.message().contains("failing closed"),
+            "expected fail-closed error, got {err:?}"
+        );
+        assert_eq!(
+            git_text(repo, &["rev-parse", "refs/heads/feat/free"])
+                .unwrap()
+                .trim(),
+            second_sha
+        );
+        assert_eq!(ops(), before_ops);
+
+        // 3. Untrusted repo with .waylode/ci.toml also fails closed before snapshotting.
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nprotected_branches = [\"release/*\"]\n",
+        )
+        .unwrap();
+        crate::repository_trust::revoke(repo_str).expect("revoke trust");
+        assert!(
+            crate::engine::land_queue::ci_toml_protected_branch_reason(repo, "feat/free").is_err(),
+            "ci_toml_protected_branch_reason must fail closed on untrusted repo"
+        );
+        let err = GitWriter::force_move_branch(repo_str, "feat/free", &first_sha)
+            .expect_err("untrusted repo with .waylode/ci.toml must be refused");
+        assert!(
+            err.message().contains("REPOSITORY_TRUST_REQUIRED")
+                || err.message().contains("failing closed"),
+            "expected trust or fail-closed error, got {err:?}"
+        );
+        crate::test_support::trust_repo(repo);
+        assert_eq!(
+            git_text(repo, &["rev-parse", "refs/heads/feat/free"])
+                .unwrap()
+                .trim(),
+            second_sha
+        );
+        assert_eq!(ops(), before_ops);
+
+        // 4. Once trusted again, an unprotected branch moves normally.
+        GitWriter::force_move_branch(repo_str, "feat/free", &first_sha).unwrap();
+        assert_eq!(
+            git_text(repo, &["rev-parse", "refs/heads/feat/free"])
+                .unwrap()
+                .trim(),
+            first_sha
+        );
+    }
+
+    #[test]
     fn force_move_branch_refuses_branch_checked_out_in_main_or_linked_worktree() {
         let dir = init_branch_test_repo();
         let repo = dir.path();
@@ -16019,6 +16161,7 @@ mod move_path_leftovers {
     }
 
     #[test]
+    #[ignore = "bounds real git spawns on a wall clock; host load decides it; run with --ignored --nocapture"]
     fn force_move_and_orphan_branch_median_latency_under_150ms() {
         let dir = init_branch_test_repo();
         let repo = dir.path();
