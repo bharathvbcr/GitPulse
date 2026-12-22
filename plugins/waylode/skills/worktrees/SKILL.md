@@ -70,7 +70,7 @@ When working on stacked feature branches (e.g., `feat/part-2` built on `feat/par
 1. Inspect the hierarchy with `waylode_stack_info` (`repo_path`, optional `branch`). Check `truncated` before assuming the full graph is shown.
 2. When a lower branch is squashed, amended, or landed onto the default branch, ask `waylode_stack_restack` what restacking the upper branch would do:
    - Pass `repo_path`, `branch`, `onto` (the new base branch/OID), and optional `fork_point` (the old tip of the lower branch before it was squashed — equivalent to `git rebase --onto`).
-   - It changes nothing. Show the owner `would_move` and `left_out`; the owner runs it with the Restack button in the Stack view. Do not rebase the stack yourself instead. Re-run tests after restacking.
+   - It changes nothing. Show the owner `would_move`, `left_out` and `warnings` (commits that would not be copied, signatures that would be lost); an error is the reason it would be refused, such as a branch that is already pushed or a Git older than 2.53. The owner runs it with the Restack button in the Stack view. Do not rebase the stack yourself instead. Re-run tests after restacking.
 
 ## 5. Pre-merge diagnostics, proposals, and campaign audits
 

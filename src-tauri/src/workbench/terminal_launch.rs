@@ -962,7 +962,7 @@ pub(super) fn revalidate(saved: &Value) -> Result<(), WorkbenchError> {
     let (_, root, _) = crate::terminal::checkout_root(&recorded.cwd).map_err(unavailable)?;
     let root = native_path(&root)?;
     let branch = recorded.head_ref.as_deref();
-    let held = crate::engine::agent_bus::restack_hold::refuse_launch(
+    let held = crate::engine::agent_bus::restack_hold::launch_held(
         &root,
         branch.map(|name| name.strip_prefix("refs/heads/").unwrap_or(name)),
         Some(&root),
@@ -970,7 +970,15 @@ pub(super) fn revalidate(saved: &Value) -> Result<(), WorkbenchError> {
     if saved["item"].get("head_ref").is_none() || checkout(&recorded.cwd)? != recorded {
         return Err(WorkbenchError::new("checkout_changed", "The checkout, Git directories, branch or commit changed after preparation. Prepare a new attempt."));
     }
-    held.map_err(|error| WorkbenchError::new("branch_held", error.into_message()))
+    match held {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => Err(WorkbenchError::new("branch_held", why)),
+        Err(error) => {
+            // Preparing it was refused for this, unless a person overrode it.
+            log::warn!(target: "workbench", "starting without knowing of a restack: {}", error.message());
+            Ok(())
+        }
+    }
 }
 
 #[derive(Deserialize)]

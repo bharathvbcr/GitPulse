@@ -199,38 +199,72 @@ fn the_fork_point_is_where_the_child_was_cut_not_the_parents_tip() {
     assert_eq!(repo.files("feat/child")["parent.txt"], "p2");
 }
 
+/// The parent was amended, or reset to before what the child was built on. Both
+/// look the same, and both would drop a commit that is in the child alone. This
+/// used to be rewritten from the recorded base without a word.
 #[test]
-fn the_recorded_base_survives_a_rewritten_parent_and_yields_to_a_newer_one() {
+fn a_commit_that_only_the_child_still_has_is_named_and_never_dropped() {
+    type Change = fn(&Repo);
+    let changes: [Change; 2] = [
+        |repo| {
+            repo.git(&["checkout", "-q", "feat/parent"]);
+            repo.git(&["commit", "-q", "--amend", "-m", "said better"]);
+            repo.git(&["checkout", "-q", "main"]);
+        },
+        |repo| {
+            repo.git(&["update-ref", "refs/heads/feat/parent", "feat/parent~1"]);
+        },
+    ];
+    for change in changes {
+        let repo = Repo::new();
+        let a2 = repo.commit("feat/parent", "handed-over.txt", "work of a2\n");
+        repo.child("feat/child", "feat/parent");
+        repo.child("feat/grandchild", "feat/child");
+        GitWriter::set_stack_parent(repo.path(), "feat/child", "feat/parent", Some(&a2)).unwrap();
+        change(&repo);
+        let tips = [repo.tip("feat/child"), repo.tip("feat/grandchild")];
+
+        let after = repo.after(PostLandRestackMode::Auto, &FREE);
+        let (got, note) = status(&after, "feat/child");
+        assert_eq!(got, RestackStatus::Suggested, "{note}");
+        assert!(note.contains("feat/parent: handed-over.txt"), "{note}");
+        assert_eq!(status(&after, "feat/grandchild").0, RestackStatus::Skipped);
+        assert_eq!([repo.tip("feat/child"), repo.tip("feat/grandchild")], tips);
+
+        // By hand it is named as well, before anything moves.
+        let request = crate::engine::stack_restack::RestackRequest {
+            branch: "feat/child".to_string(),
+            onto: "main".to_string(),
+            fork_point: Some(a2),
+        };
+        let plans = crate::engine::stack_restack::plan_each(repo.path(), &[request]).unwrap();
+        let warned = plans[0].warnings.join(" ");
+        assert!(warned.contains("feat/parent: handed-over.txt"), "{warned}");
+    }
+}
+
+#[test]
+fn the_recorded_base_yields_to_what_the_child_has_taken_in_since() {
     let repo = Repo::new();
     let p1 = repo.tip("feat/parent");
     repo.child("feat/child", "feat/parent");
-    GitWriter::set_stack_parent(repo.path(), "feat/child", "feat/parent", Some(&p1)).unwrap();
-    let node = |branch: &str, tip: &str| StackedBranchNode {
+    let base = repo.tip("main");
+    let node = |branch: &str| StackedBranchNode {
         branch_name: branch.to_string(),
-        tip_commit_id: tip.to_string(),
+        tip_commit_id: repo.tip(branch),
         parent_branch_name: None,
         child_branch_names: Vec::new(),
         commit_count_ahead_of_parent: 0,
     };
-    let base = repo.tip("main");
-    let found = |parent: &str, recorded: &str| {
-        let child = node("feat/child", &repo.tip("feat/child"));
-        fork_point(
-            repo.path(),
-            &node("feat/parent", parent),
-            &child,
-            Some(recorded),
-        )
-        .unwrap()
+    let found = |recorded: &str| {
+        let (parent, child) = (node("feat/parent"), node("feat/child"));
+        fork_point(repo.path(), &parent, &child, Some(recorded), "main").unwrap()
     };
-    // The parent was amended: git alone would answer with main's commit, and the
-    // child's restack would bring the old p1 back.
-    assert_eq!(found(&base, &p1), p1);
     // The recorded base is older than what the child has taken in since.
-    assert_eq!(found(&p1, &base), p1);
+    assert_eq!(found(&base), (p1.clone(), None));
     // The recorded commit is not in the child: git's answer.
     let other = repo.child("feat/other", "main");
-    assert_eq!(found(&p1, &other), p1);
+    assert_eq!(found(&other), (p1, None));
 }
 
 #[test]
@@ -242,9 +276,73 @@ fn branches_that_are_not_children_are_left_out() {
     repo.child("kept/topic", "feat/parent");
     repo.child("develop", "feat/parent");
     repo.git(&["config", "--add", "waylode.lockedBranch", "kept/*"]);
-    let planned: Vec<String> = repo.plan().into_iter().map(|s| s.branch).collect();
-    assert_eq!(planned, ["feat/child"]);
-    assert_eq!(repo.plan()[0].onto, "main");
+    let planned = repo.plan();
+    let movable: Vec<&str> = planned
+        .iter()
+        .filter(|step| step.held.is_none())
+        .map(|step| step.branch.as_str())
+        .collect();
+    assert_eq!(movable, ["feat/child"]);
+    assert!(planned.iter().all(|step| step.onto == "main"));
+    assert!(!planned
+        .iter()
+        .any(|step| step.branch == "feat/parent-backup"));
+}
+
+/// They used to be missing from the answer, as if they were not stacked at all.
+/// Nothing is recorded for them: no restack is ever offered.
+#[test]
+fn protected_locked_and_archived_children_are_shown_with_the_reason() {
+    let kept = [
+        ("archive/old", "under archive/"),
+        ("develop", "a protected branch"),
+        ("kept/topic", "locked"),
+    ];
+    for mode in [PostLandRestackMode::Suggest, PostLandRestackMode::Auto] {
+        let repo = Repo::new();
+        for (branch, _) in kept {
+            repo.child(branch, "feat/parent");
+        }
+        repo.git(&["config", "--add", "waylode.lockedBranch", "kept/*"]);
+        let tips = kept.map(|(branch, _)| repo.tip(branch));
+        let after = repo.after(mode, &FREE);
+        for (branch, why) in kept {
+            let (got, note) = status(&after, branch);
+            assert_eq!(got, RestackStatus::Kept, "{mode:?} {branch}: {note}");
+            assert!(note.contains(why), "{mode:?} {branch}: {note}");
+        }
+        assert_eq!(kept.map(|(branch, _)| repo.tip(branch)), tips, "{mode:?}");
+        let recorded = GitWriter::read_stack_metadata(repo.path()).unwrap();
+        assert!(recorded.is_empty(), "{mode:?}: {recorded:?}");
+        assert!(after.keep_landed.is_none(), "{mode:?}: {after:?}");
+    }
+}
+
+/// `inner` sits inside the commits of `feat/child`, whose stack does not record
+/// it. Restacked one by one, `feat/child` would no longer contain it.
+#[test]
+fn a_chain_with_an_unrecorded_branch_inside_is_only_suggested() {
+    let repo = Repo::new();
+    let base = repo.tip("feat/parent");
+    repo.child("feat/child", "feat/parent");
+    repo.cut("inner", "feat/child");
+    repo.commit("feat/child", "second.txt", "second\n");
+    GitWriter::set_stack_parent(repo.path(), "feat/child", "feat/parent", Some(&base)).unwrap();
+    repo.child("feat/apart", "feat/parent");
+    let tips = [repo.tip("feat/child"), repo.tip("inner")];
+
+    let after = repo.after(PostLandRestackMode::Auto, &FREE);
+    let (got, note) = status(&after, "feat/child");
+    assert_eq!(got, RestackStatus::Suggested, "{note}");
+    assert!(note.contains("'inner'"), "{note}");
+    assert_eq!([repo.tip("feat/child"), repo.tip("inner")], tips);
+    assert_eq!(status(&after, "feat/apart").0, RestackStatus::Restacked);
+    assert!(is_ancestor(repo.path(), "inner", "feat/child").unwrap());
+
+    // By hand they move together.
+    let plan = crate::engine::stack_restack::plan(repo.path(), "feat/child", "main", &base);
+    let moves: Vec<String> = plan.unwrap().moves.into_iter().map(|m| m.branch).collect();
+    assert_eq!(moves, ["inner", "feat/child"]);
 }
 
 /// The landed branch is the only trace of where the child was cut, so it stays
@@ -270,53 +368,237 @@ fn the_landed_branch_is_kept_when_the_fork_point_cannot_be_saved() {
     assert!(kept.contains("the commit walk stopped"), "{kept}");
 }
 
+/// Lands `feat/parent` as a new commit on `main`, with `feat/child` and
+/// `feat/grandchild` stacked on it. `before` runs before the grandchild is cut,
+/// `during` between reading the stack and the landing. No checkout moves.
+fn landed_with_two_on_top(
+    before: impl Fn(&Repo),
+    during: impl Fn(&Repo),
+) -> (Repo, Vec<StackedBranchNode>) {
+    let repo = Repo::new();
+    repo.child("feat/child", "feat/parent");
+    before(&repo);
+    repo.child("feat/grandchild", "feat/child");
+    let stack = repo.stack();
+    during(&repo);
+    let landed = repo.git(&[
+        "commit-tree",
+        "feat/parent^{tree}",
+        "-p",
+        "main",
+        "-m",
+        "landed",
+    ]);
+    repo.git(&["update-ref", "refs/heads/main", &landed]);
+    (repo, stack)
+}
+
 /// Each reason to leave a branch alone, and that it really is: same tip, same
-/// files, no rebase under way, and its restack still on offer.
+/// files, no rebase under way, and its restack still on offer. It is for
+/// exactly `why`, and the grandchild waits for the child.
+fn left_alone((repo, stack): (Repo, Vec<StackedBranchNode>), expected: RestackStatus, why: &str) {
+    let before = (repo.tip("feat/child"), repo.files("feat/child"));
+    let grandchild = repo.tip("feat/grandchild");
+
+    let after = repo.after_with(PostLandRestackMode::Auto, Ok(stack), &FREE);
+    let (got, note) = status(&after, "feat/child");
+    assert_eq!(got, expected, "{note}");
+    assert!(note.contains(why), "another reason: {note}");
+    if why != MOVED {
+        assert_eq!((repo.tip("feat/child"), repo.files("feat/child")), before);
+    }
+    let (got, note) = status(&after, "feat/grandchild");
+    assert_eq!(got, RestackStatus::Skipped, "{note}");
+    assert!(note.contains("feat/child"), "{note}");
+    assert_eq!(repo.tip("feat/grandchild"), grandchild);
+    let meta = GitWriter::read_stack_metadata(repo.path()).unwrap();
+    assert_eq!(meta["feat/child"].parent_branch, "main");
+    assert!(after.keep_landed.is_none(), "the landing stands");
+}
+
+const MOVED: &str = "it moved after the restack was planned";
+
+/// The control: without anything in the way, both are rewritten.
 #[test]
-fn a_branch_that_may_not_be_rewritten_is_untouched() {
-    type Arrange = fn(&Repo);
-    let cases: [(&str, RestackStatus, &str, Arrange); 6] = [
-        (
-            "merge commit",
-            RestackStatus::Suggested,
-            "merge commit",
+fn with_nothing_in_the_way_both_branches_are_restacked() {
+    let (repo, stack) = landed_with_two_on_top(|_| {}, |_| {});
+    let tips = [repo.tip("feat/child"), repo.tip("feat/grandchild")];
+    let after = repo.after_with(PostLandRestackMode::Auto, Ok(stack), &FREE);
+    for (branch, tip) in ["feat/child", "feat/grandchild"].iter().zip(tips) {
+        let (got, note) = status(&after, branch);
+        assert_eq!(got, RestackStatus::Restacked, "{branch}: {note}");
+        assert_ne!(repo.tip(branch), tip, "{branch}");
+    }
+}
+
+#[test]
+fn a_branch_with_a_merge_commit_is_left_alone() {
+    let stack = landed_with_two_on_top(
+        |repo| {
+            repo.child("side", "main");
+            let at = repo.worktree("feat/child");
+            git_text(&at, &["merge", "-q", "--no-ff", "--no-commit", "side"]).unwrap();
+            std::fs::write(at.join("only-in-merge.txt"), "by hand").unwrap();
+            git_text(&at, &["add", "-A"]).unwrap();
+            git_text(&at, &["commit", "-q", "-m", "merge side"]).unwrap();
+        },
+        |_| {},
+    );
+    left_alone(stack, RestackStatus::Suggested, "merge commit");
+}
+
+/// Pushed to a real remote from a clone that follows `main` only, which leaves
+/// nothing but the upstream, and pushed and then amended, which leaves nothing
+/// of the branch's commits on the remote.
+#[test]
+fn a_pushed_branch_is_left_alone() {
+    for amended in [false, true] {
+        let remote = tempfile::tempdir().unwrap();
+        let at = remote.path().to_str().unwrap().to_string();
+        crate::engine::git_cli::git_global(&["init", "-q", "--bare", &at]).unwrap();
+        let (repo, stack) = landed_with_two_on_top(
             |repo| {
-                repo.child("side", "main");
-                let at = repo.worktree("feat/child");
-                git_text(&at, &["merge", "-q", "--no-ff", "--no-commit", "side"]).unwrap();
-                std::fs::write(at.join("only-in-merge.txt"), "by hand").unwrap();
-                git_text(&at, &["add", "-A"]).unwrap();
-                git_text(&at, &["commit", "-q", "-m", "merge side"]).unwrap();
+                repo.git(&["remote", "add", "origin", &at]);
+                if amended {
+                    repo.git(&["push", "-q", "origin", "feat/child"]);
+                    let held = repo.worktree("feat/child");
+                    git_text(&held, &["commit", "-q", "--amend", "-m", "said better"]).unwrap();
+                    repo.git(&["worktree", "remove", held.to_str().unwrap()]);
+                } else {
+                    let only_main = "+refs/heads/main:refs/remotes/origin/main";
+                    repo.git(&["config", "remote.origin.fetch", only_main]);
+                    repo.git(&["push", "-q", "-u", "origin", "feat/child"]);
+                }
             },
-        ),
-        (
-            "pushed",
-            RestackStatus::Suggested,
-            "already on a remote",
-            |repo| {
-                let tip = repo.tip("feat/child");
-                repo.git(&["update-ref", "refs/remotes/origin/feat/child", &tip]);
-            },
-        ),
-        (
-            "main checkout",
-            RestackStatus::Skipped,
-            "main checkout",
-            |repo| {
-                // Landing into a branch that is not checked out.
-                repo.git(&["checkout", "-q", "feat/child"]);
-            },
-        ),
-        (
-            "uncommitted",
-            RestackStatus::Skipped,
-            "uncommitted changes",
-            |repo| {
-                let at = repo.worktree("feat/child");
-                std::fs::write(at.join("notes.txt"), "mine").unwrap();
-            },
-        ),
-        ("claimed", RestackStatus::Skipped, "claude:busy", |repo| {
+            |_| {},
+        );
+        let own = "feat/parent..feat/child";
+        let not_there = repo.git(&["rev-list", "--count", own, "--not", "--remotes"]);
+        assert_eq!(
+            not_there, "1",
+            "amended: {amended}: no commit shows the push"
+        );
+        left_alone((repo, stack), RestackStatus::Suggested, "already pushed");
+    }
+}
+
+/// `git replay` copies commits without their signature.
+#[test]
+fn a_branch_with_a_signed_commit_is_left_alone() {
+    let stack = landed_with_two_on_top(
+        |repo| {
+            restack_facts::tests::sign(repo, "feat/child");
+        },
+        |_| {},
+    );
+    left_alone(stack, RestackStatus::Suggested, "drops signatures");
+}
+
+/// Git lists a worktree in the middle of a rebase or bisect as detached. The
+/// branch was rewritten then, and `rebase --abort` put its old tip back on top.
+#[test]
+fn a_branch_in_the_middle_of_a_rebase_or_bisect_is_left_alone() {
+    type Start = fn(&Path);
+    let ways: [(&str, Start); 3] = [
+        ("a rebase in", |at| {
+            restack_facts::tests::stop_rebase(at, &["--merge"])
+        }),
+        ("a rebase in", |at| {
+            restack_facts::tests::stop_rebase(at, &["--apply"])
+        }),
+        ("a bisect in", |at| {
+            git_text(at, &["bisect", "start", "HEAD", "HEAD~2"]).unwrap();
+        }),
+    ];
+    for (why, start) in ways {
+        for linked in [false, true] {
+            let at = std::cell::RefCell::new(PathBuf::new());
+            let (repo, stack) = landed_with_two_on_top(
+                |repo| {
+                    repo.commit("feat/child", "base.txt", "theirs\n");
+                },
+                |repo| {
+                    repo.commit("main", "base.txt", "ours\n");
+                    if linked {
+                        *at.borrow_mut() = repo.worktree("feat/child");
+                    } else {
+                        repo.git(&["checkout", "-q", "feat/child"]);
+                        *at.borrow_mut() = repo.path().to_path_buf();
+                    }
+                    start(&at.borrow());
+                },
+            );
+            let tip = repo.tip("feat/child");
+            let at = at.into_inner();
+            let under_way = git_text(&at, &["status"]).unwrap();
+            left_alone((repo, stack), RestackStatus::Skipped, why);
+            assert_eq!(git_text(&at, &["status"]).unwrap(), under_way);
+            // Whoever started it can still end it, and has the branch as it was.
+            let end = if why.contains("bisect") {
+                ["bisect", "reset"]
+            } else {
+                ["rebase", "--abort"]
+            };
+            git_text(&at, &end).unwrap();
+            assert_eq!(
+                git_text(&at, &["rev-parse", "feat/child"]).unwrap().trim(),
+                tip
+            );
+        }
+    }
+}
+
+/// A child that has no commits of its own yet moves along to the new base.
+/// `git replay` answers nothing for it, which used to count as done.
+#[test]
+fn a_child_without_commits_moves_to_the_new_base() {
+    let repo = Repo::new();
+    let base = repo.tip("feat/parent");
+    repo.cut("feat/fresh", "feat/parent");
+    GitWriter::set_stack_parent(repo.path(), "feat/fresh", "feat/parent", Some(&base)).unwrap();
+    repo.commit("feat/parent", "more.txt", "more\n");
+    let after = repo.after(PostLandRestackMode::Auto, &FREE);
+    let (got, note) = status(&after, "feat/fresh");
+    assert_eq!(got, RestackStatus::Restacked, "{note}");
+    assert_eq!(repo.tip("feat/fresh"), repo.tip("main"));
+    let recorded = GitWriter::read_stack_metadata(repo.path()).unwrap();
+    assert_eq!(recorded["feat/fresh"].base_oid, Some(repo.tip("main")));
+
+    // Any other replay that copies nothing is a failure, not a restack.
+    let nothing = GitWriter::replay_branch_argv(&base, &repo.tip("main"), "feat/fresh");
+    let tip = repo.tip("feat/fresh");
+    let refused = GitWriter::replay_branch(repo.path(), &nothing, "feat/fresh", &tip);
+    assert!(refused.unwrap_err().message().contains("no commits"));
+}
+
+#[test]
+fn a_branch_in_the_main_checkout_is_left_alone() {
+    let stack = landed_with_two_on_top(
+        |_| {},
+        |repo| {
+            repo.git(&["checkout", "-q", "feat/child"]);
+        },
+    );
+    left_alone(stack, RestackStatus::Skipped, "main checkout");
+}
+
+#[test]
+fn a_branch_with_uncommitted_changes_is_left_alone() {
+    let stack = landed_with_two_on_top(
+        |_| {},
+        |repo| {
+            let at = repo.worktree("feat/child");
+            std::fs::write(at.join("notes.txt"), "mine").unwrap();
+        },
+    );
+    left_alone(stack, RestackStatus::Skipped, "uncommitted changes");
+}
+
+#[test]
+fn a_branch_an_agent_has_claimed_is_left_alone() {
+    let stack = landed_with_two_on_top(
+        |_| {},
+        |repo| {
             crate::engine::agent_bus::register_or_update_lane(
                 repo.arg(),
                 "claude:busy",
@@ -327,43 +609,25 @@ fn a_branch_that_may_not_be_rewritten_is_untouched() {
                 &[],
             )
             .unwrap();
-        }),
-        ("moved", RestackStatus::Skipped, "moved after", |repo| {
+        },
+    );
+    left_alone(stack, RestackStatus::Skipped, "claude:busy");
+}
+
+#[test]
+fn a_branch_that_moved_since_it_was_planned_is_left_alone() {
+    let stack = landed_with_two_on_top(
+        |_| {},
+        |repo| {
             let (path, tip) = (repo.path().to_path_buf(), repo.tip("main"));
             between(move |branch| {
                 let name = format!("refs/heads/{branch}");
                 git_text(&path, &["update-ref", &name, &tip]).unwrap();
             });
-        }),
-    ];
-    for (what, expected, why, arrange) in cases {
-        let repo = Repo::new();
-        repo.child("feat/child", "feat/parent");
-        repo.child("feat/grandchild", "feat/child");
-        let stack = repo.stack();
-        arrange(&repo);
-        let stack = match what {
-            "merge commit" => repo.stack(),
-            _ => stack,
-        };
-        // The target moves without a checkout, so any branch can be checked out.
-        repo.git(&["update-ref", "refs/heads/main", "feat/parent"]);
-        let before = (what != "moved").then(|| (repo.tip("feat/child"), repo.files("feat/child")));
-        let after = repo.after_with(PostLandRestackMode::Auto, Ok(stack), &FREE);
-        BETWEEN.with(|slot| slot.borrow_mut().take());
-        let (got, note) = status(&after, "feat/child");
-        assert_eq!(got, expected, "{what}: {note}");
-        assert!(note.contains(why), "{what}: {note}");
-        if let Some((tip, files)) = before {
-            assert_eq!(repo.tip("feat/child"), tip, "{what}");
-            assert_eq!(repo.files("feat/child"), files, "{what}");
-        }
-        let (grandchild, note) = status(&after, "feat/grandchild");
-        assert_eq!(grandchild, RestackStatus::Skipped, "{what}: {note}");
-        let meta = GitWriter::read_stack_metadata(repo.path()).unwrap();
-        assert_eq!(meta["feat/child"].parent_branch, "main", "{what}");
-        assert!(after.keep_landed.is_none(), "{what}: the landing stands");
-    }
+        },
+    );
+    left_alone(stack, RestackStatus::Skipped, MOVED);
+    BETWEEN.with(|slot| slot.borrow_mut().take());
 }
 
 /// An agent that starts after the check cannot get in: Waylode refuses its claim
@@ -532,13 +796,20 @@ fn a_git_without_replay_is_named_and_leaves_the_branches_alone() {
         let repo = Repo::new();
         let tip = repo.child("feat/child", "feat/parent");
         let stack = repo.land_parent();
-        let (_dir, path) = wrapped_git(script);
+        let (dir, path) = wrapped_git(script);
         let after = crate::engine::git_cli::with_test_git_path(&path, || {
             repo.after_with(PostLandRestackMode::Auto, Ok(stack), &FREE)
         });
         let note = after.note.as_deref().expect("the person is told");
-        assert!(note.contains("git replay --ref-action"), "{note}");
-        assert!(note.contains("git version"), "{note}");
+        let program = dir.path().join("git").display().to_string();
+        for told in [
+            "git replay --ref-action",
+            "Git 2.53",
+            "git version",
+            program.as_str(),
+        ] {
+            assert!(note.contains(told), "{told}: {note}");
+        }
         assert_eq!(status(&after, "feat/child").0, RestackStatus::Suggested);
         assert_eq!(repo.tip("feat/child"), tip);
     }
@@ -577,6 +848,7 @@ case " $* " in *" read-tree "*) if [ ! -e "$here/failed" ]; then : > "$here/fail
     let (got, note) = status(&after, "feat/child");
     assert_eq!(got, RestackStatus::Failed, "{note}");
     assert!(note.contains("rolled back"), "{note}");
+    assert!(!note.contains("still in"), "nothing was written: {note}");
     assert_eq!(state(&repo, "feat/child", &at), before);
     let ran = std::fs::read_to_string(dir.path().join("ran")).unwrap();
     let judged = judged.into_inner();
@@ -593,6 +865,32 @@ case " $* " in *" read-tree "*) if [ ! -e "$here/failed" ]; then : > "$here/fail
             "not judged: {line}"
         );
     }
+}
+
+/// The checkout stops half-way, with one file of the new version written. It is
+/// named, because "everything was rolled back" would not be true.
+#[cfg(unix)]
+#[test]
+fn a_file_that_a_failed_move_leaves_behind_is_named() {
+    let repo = Repo::new();
+    repo.child("feat/child", "feat/parent");
+    let at = repo.worktree("feat/child");
+    let stack = repo.land_parent();
+    repo.commit("main", "written.txt", "of main\n");
+    let (_dir, path) = wrapped_git(&format!(
+        r#"case " $* " in *" read-tree "*) echo "of main" > '{}/written.txt'; exit 128;; esac"#,
+        at.display()
+    ));
+    let after = crate::engine::git_cli::with_test_git_path(&path, || {
+        repo.after_with(PostLandRestackMode::Auto, Ok(stack), &FREE)
+    });
+    let (got, note) = status(&after, "feat/child");
+    assert_eq!(got, RestackStatus::Failed, "{note}");
+    assert!(
+        note.contains("still in") && note.contains("written.txt"),
+        "{note}"
+    );
+    assert!(note.contains("rollback was incomplete"), "{note}");
 }
 
 /// A repository may turn restacking down and never up, and a person's "off"
@@ -643,8 +941,8 @@ fn the_mode_is_the_persons_and_a_repository_can_only_lower_it() {
     }
 }
 
-/// Only the app's own command lands with a restack. MCP tools, the command line
-/// and hooks have no way to it, nor to the setting.
+/// Only the app's own commands restack, undo a restack, or save the setting. MCP
+/// tools, the command line and hooks have no way to any of it.
 #[test]
 fn nothing_but_the_app_reaches_the_restack_or_its_setting() {
     fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -681,6 +979,18 @@ fn nothing_but_the_app_reaches_the_restack_or_its_setting() {
             "cmd_worktree_merge_batch",
             &["commands/worktrees.rs", "lib.rs"][..],
         ),
+        ("stack_restack::apply(", &["commands/history.rs"][..]),
+        ("post_land_restack::undo(", &["commands/restack.rs"][..]),
+        ("post_land_restack::run(", &[][..]),
+        ("land_queue.post_land_restack = ", &["tool_config.rs"][..]),
+        // Every way to write the settings: the app's own save, which asks, the mod
+        // list, which edits nothing else, and tests in two of the files.
+        (
+            "save_confirmed(",
+            &["tool_config.rs", "commands/app.rs", "engine/land_queue.rs"][..],
+        ),
+        ("tool_config::update(", &["commands/mods.rs"][..]),
+        ("tool_config::save(", &["tool_install/mod.rs"][..]),
     ] {
         let mut users: Vec<String> = files
             .iter()
@@ -1189,6 +1499,139 @@ fn undo_puts_the_chain_back_except_a_branch_that_moved_since() {
     assert!(at.join("feat-two.txt").exists());
 }
 
+/// A crash after the branch moved and before its worktree did, once between those
+/// two steps of a real restack. All of the landed work is staged for deletion then.
+/// An undo used to refuse because of that.
+#[test]
+fn undo_after_a_crash_between_the_branch_and_its_worktree_moves_only_the_branch() {
+    let repo = Repo::new();
+    repo.child("feat/child", "feat/parent");
+    let at = repo.worktree("feat/child");
+    repo.commit("main", "later.txt", "later\n");
+    let before = state(&repo, "feat/child", &at);
+    crate::engine::git_writer::CRASH_AFTER_REFS.set(true);
+    let after = repo.after(PostLandRestackMode::Auto, &FREE);
+    assert!(after.note.is_some(), "{after:?}");
+    assert_ne!(repo.tip("feat/child"), before.0, "the branch had moved");
+    let staged = git_text(&at, &["diff", "--cached", "--name-status"]).unwrap();
+    assert!(staged.contains("D\tlater.txt"), "{staged}");
+
+    let found = records(repo.path()).unwrap().remove(0);
+    assert!(found.interrupted, "{found:?}");
+    // Work done in there since stays too.
+    std::fs::write(at.join("notes.txt"), "since then\n").unwrap();
+    let asked = RefCell::new(Vec::new());
+    let checks = Checks {
+        gate: &|command| {
+            asked.borrow_mut().push(form(command));
+            Ok(())
+        },
+        worktree_free: &|_| Ok(()),
+    };
+    let undone = undo(repo.arg(), repo.path(), &found.id, &checks).unwrap();
+    assert!(undone.undone, "{undone:?}");
+    assert_eq!(asked.into_inner(), ["git update-ref --stdin"]);
+    std::fs::remove_file(at.join("notes.txt")).expect("still there");
+    assert_eq!(state(&repo, "feat/child", &at), before);
+}
+
+/// The same state without a crash: the checkout did not follow, and putting the
+/// branch back failed too. The undo can still do it later.
+#[cfg(unix)]
+#[test]
+fn undo_after_a_rollback_that_failed_moves_only_the_branch() {
+    let repo = Repo::new();
+    repo.child("feat/child", "feat/parent");
+    let at = repo.worktree("feat/child");
+    let before = state(&repo, "feat/child", &at);
+    let stack = repo.land_parent();
+    repo.commit("main", "later.txt", "later\n");
+    let (_dir, path) = wrapped_git(
+        r#"case " $* " in
+*" read-tree "*) exit 128;;
+*" update-ref --stdin"*) if [ -e "$here/moved" ]; then exit 1; fi; : > "$here/moved";;
+esac"#,
+    );
+    let after = crate::engine::git_cli::with_test_git_path(&path, || {
+        repo.after_with(PostLandRestackMode::Auto, Ok(stack), &FREE)
+    });
+    let (got, note) = status(&after, "feat/child");
+    assert_eq!(got, RestackStatus::Failed, "{note}");
+    assert!(note.contains("rollback was incomplete"), "{note}");
+    assert_ne!(repo.tip("feat/child"), before.0, "the branch stayed moved");
+
+    let id = after.record_id.expect("it can be undone");
+    let undone = undo(repo.arg(), repo.path(), &id, &FREE).unwrap();
+    assert!(undone.undone, "{undone:?}");
+    assert_eq!(state(&repo, "feat/child", &at), before);
+}
+
+/// The person has pushed the restacked branch. Putting it back would take the two
+/// apart as much as the restack would have before.
+#[test]
+fn undo_leaves_a_branch_that_was_pushed_since() {
+    let repo = Repo::new();
+    repo.child("feat/child", "feat/parent");
+    let after = repo.after(PostLandRestackMode::Auto, &FREE);
+    let restacked = repo.tip("feat/child");
+    repo.git(&["update-ref", "refs/remotes/origin/feat/child", &restacked]);
+    let id = after.record_id.unwrap();
+    let undone = undo(repo.arg(), repo.path(), &id, &FREE).unwrap();
+    assert!(!undone.undone);
+    let note = undone.steps[0].note.as_deref().unwrap();
+    assert!(
+        note.contains("pushed since, to origin/feat/child"),
+        "{note}"
+    );
+    assert_eq!(repo.tip("feat/child"), restacked);
+}
+
+/// The branch gets a worktree while the gate is asked about moving it. That one
+/// would be left behind with the old files.
+#[test]
+fn a_worktree_that_is_added_while_the_gate_is_asked_stops_the_move() {
+    let repo = Repo::new();
+    let tip = repo.child("feat/child", "feat/parent");
+    let after = repo.after(
+        PostLandRestackMode::Auto,
+        &Checks {
+            gate: &|command| {
+                if command[1] == "update-ref" {
+                    repo.worktree("feat/child");
+                }
+                Ok(())
+            },
+            worktree_free: &|_| Ok(()),
+        },
+    );
+    let (got, note) = status(&after, "feat/child");
+    assert_eq!(got, RestackStatus::Failed, "{note}");
+    assert!(note.contains("checked out or released"), "{note}");
+    assert_eq!(repo.tip("feat/child"), tip);
+}
+
+/// A branch that could not be placed may be one that is stacked on the landed one,
+/// which then must not go.
+#[test]
+fn a_stack_that_was_not_read_to_the_end_keeps_the_landed_branch() {
+    let repo = Repo::new();
+    repo.child("feat/child", "feat/parent");
+    let whole = crate::commands::stack_hierarchy_for_repo(repo.arg()).unwrap();
+    assert_eq!(complete_stack(whole.clone()).unwrap(), whole.nodes);
+    for (unresolved_branches, walk_incomplete) in [(2, false), (0, true)] {
+        let partial = crate::stack::StackHierarchyPayload {
+            unresolved_branches,
+            walk_incomplete,
+            ..whole.clone()
+        };
+        for mode in [PostLandRestackMode::Suggest, PostLandRestackMode::Auto] {
+            let after = repo.after_with(mode, complete_stack(partial.clone()), &FREE);
+            assert!(after.keep_landed.is_some(), "{mode:?}: {after:?}");
+            assert!(after.note.unwrap().contains("could not be found out"));
+        }
+    }
+}
+
 /// What the next start finds after a crash. It reports and changes nothing.
 #[test]
 fn an_interrupted_restack_is_reported_and_never_continued() {
@@ -1209,11 +1652,16 @@ fn an_interrupted_restack_is_reported_and_never_continued() {
     record.steps[1].new_tip = Some(elsewhere);
     let store = Store::open(repo.path()).unwrap();
     store.write(&record).unwrap();
-    assert!(
-        !records(repo.path()).unwrap()[0].interrupted,
-        "this process still runs"
-    );
-    undo(repo.arg(), repo.path(), &record.id, &FREE).expect_err("still running");
+    {
+        let _running = Running::start(&record.id);
+        assert!(
+            !records(repo.path()).unwrap()[0].interrupted,
+            "it is being worked on"
+        );
+        undo(repo.arg(), repo.path(), &record.id, &FREE).expect_err("still running");
+    }
+    // The process goes on after a panic, and nobody works on the restack any more.
+    assert!(records(repo.path()).unwrap()[0].interrupted);
 
     let mut gone = std::process::Command::new("true").spawn().unwrap();
     let pid = gone.id();

@@ -974,6 +974,14 @@ fn git_command_for_scope(
     cmd
 }
 
+/// The `git` that [`git_command`] starts now, to name it to a person.
+pub(crate) fn git_program() -> String {
+    git_command(None, &[])
+        .get_program()
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn git_command_with_env(
     repo: Option<&Path>,
     args: &[&str],

@@ -5686,7 +5686,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_stack_restack",
             "Propose restacking a stacked branch onto its updated parent",
-            "Proposal only: changes nothing. Computes the fork point (or uses explicit fork_point) and answers with the branches a restack onto `onto` would move, the ones it would leave where they are, and why. The person can run it with the Restack button in Waylode's Stack view; an agent cannot. An error is the reason the restack would be refused, such as a merge commit or a locked branch",
+            "Proposal only: changes nothing. Computes the fork point (or uses explicit fork_point) and answers with the branches a restack onto `onto` would move, the ones it would leave where they are, and why. `warnings` names commits that would not be copied and signatures that would be lost: show them to the person. The person can run it with the Restack button in Waylode's Stack view; an agent cannot. An error is the reason the restack would be refused, such as a merge commit, a locked branch, a branch that is already pushed, or a Git older than 2.53",
             StackRestackArgs::properties(),
             &StackRestackArgs::required(),
             json!({
@@ -5720,9 +5720,10 @@ fn build_tools() -> Vec<Value> {
                             "required": ["branch", "why"]
                         }
                     },
+                    "warnings": { "type": "array", "items": { "type": "string" } },
                     "output": { "type": "string" }
                 },
-                "required": ["ok", "repo_path", "branch", "onto", "upstream", "changed", "would_move", "left_out", "output"]
+                "required": ["ok", "repo_path", "branch", "onto", "upstream", "changed", "would_move", "left_out", "warnings", "output"]
             }),
         ),
         destructive_tool(
@@ -10668,6 +10669,7 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
         "changed": false,
         "would_move": plan.moves,
         "left_out": plan.left_out,
+        "warnings": plan.warnings,
         "output": output,
     }))
 }

@@ -449,6 +449,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 533 with branch force-move and orphan creation (cmd_force_move_branch,
     // cmd_create_orphan_branch) and the repository config panel (cmd_list_repo_config,
     // cmd_set_repo_config, cmd_unset_repo_config, cmd_read_git_exclude, cmd_write_git_exclude).
+    // 533 with branch force-move and orphan creation (cmd_force_move_branch,
+    // cmd_create_orphan_branch) and the repository config panel (cmd_list_repo_config,
+    // cmd_set_repo_config, cmd_unset_repo_config, cmd_read_git_exclude, cmd_write_git_exclude).
     // 538 with cmd_land_queue_status, cmd_post_land_restacks, cmd_undo_post_land_restack,
     // cmd_acknowledge_post_land_restack and cmd_set_post_land_restack.
     // 531 after pruning 7 commands nothing in the UI reached (cmd_research_runtime_status,
@@ -456,8 +459,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_isolation_resign_and_push_lane, cmd_best_of_n_record_run, cmd_ledger_status).
     // 535 with the in-process campaign runner (cmd_campaign_start, cmd_campaign_cancel,
     // cmd_campaign_land); the count is the checker's own.
+    // 537 with cmd_plan_restack and cmd_restack_unavailable, asked before a restack by hand.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(535);
+    expect(found.size).toBe(537);
     expect(found.has("cmd_campaign_start")).toBe(true);
     expect(found.has("cmd_campaign_cancel")).toBe(true);
     expect(found.has("cmd_campaign_land")).toBe(true);

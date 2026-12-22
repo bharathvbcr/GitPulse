@@ -322,10 +322,9 @@ pub struct LaunchGateRefusal {
 
 /// A refusal no override lifts: the launch may be tried again, not forced.
 fn refuse_unconditionally(
-    why: CommandError,
+    reason: String,
     inferred_scope: InferredLaunchScope,
 ) -> Box<LaunchGateRefusal> {
-    let reason = why.message().to_string();
     Box::new(LaunchGateRefusal {
         code: "branch_held".to_string(),
         reason: reason.clone(),
@@ -342,7 +341,7 @@ fn refuse_unconditionally(
         },
         inferred_scope,
         verdict: None,
-        error: Some(why),
+        error: None,
     })
 }
 
@@ -612,16 +611,16 @@ impl LaunchCoordinator {
         req.preflight.candidate_files = scope.files.clone();
         req.preflight.candidate_symbols = scope.symbols.clone();
 
-        // Not a conflict to override: the branch is being rewritten right now.
-        if let Err(held) = crate::engine::agent_bus::restack_hold::refuse_launch(
+        let verdict_result = match crate::engine::agent_bus::restack_hold::launch_held(
             &req.preflight.repo_path,
             req.preflight.target_branch.as_deref(),
             req.preflight.checkout_path.as_deref(),
         ) {
-            return Err(refuse_unconditionally(held, scope));
-        }
-
-        let verdict_result = evaluate_launch_preflight(&req.preflight);
+            // Not a conflict to override: the branch is being rewritten right now.
+            Ok(Some(held)) => return Err(refuse_unconditionally(held, scope)),
+            Ok(None) => evaluate_launch_preflight(&req.preflight),
+            Err(unknown) => Err(unknown),
+        };
         let policy = self.gate_policy();
         let res = evaluate_launch_gate_policy(
             verdict_result,

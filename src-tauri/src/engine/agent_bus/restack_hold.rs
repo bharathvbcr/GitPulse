@@ -54,7 +54,15 @@ impl Hold {
 }
 
 fn read_live(lanes_dir: &Path) -> Result<HoldsState, CommandError> {
-    let mut state: HoldsState = read_json_bounded(&lanes_dir.join(HOLDS_FILE), HOLDS_CAP_BYTES)?;
+    let mut state: HoldsState = read_json_bounded(&lanes_dir.join(HOLDS_FILE), HOLDS_CAP_BYTES)
+        .map_err(|error| {
+            CommandError::from(format!(
+                "{}. It says which branches Waylode is restacking right now, so nothing can be \
+                 claimed or restacked until it can be read. When no restack is running, move that \
+                 file away; the next restack writes a new one",
+                error.message()
+            ))
+        })?;
     state.holds.retain(Hold::is_live);
     Ok(state)
 }
@@ -139,36 +147,47 @@ pub(crate) fn take(
     })
 }
 
+/// Why nothing may start on `branch` or in `worktree`, if one is held.
+fn held(
+    lanes_dir: &Path,
+    branch: Option<&str>,
+    worktree: Option<&str>,
+) -> Result<Option<String>, CommandError> {
+    let state = read_live(lanes_dir)?;
+    let hold = state
+        .holds
+        .iter()
+        .find(|hold| hold.covers(branch, worktree));
+    Ok(hold.map(|hold| {
+        format!(
+            "Waylode is restacking '{}' after its parent landed; try again in a moment",
+            hold.branch
+        )
+    }))
+}
+
 /// Refuses while `branch` or `worktree` is held. Call it with the bus lock taken.
 pub(super) fn refuse_held(
     lanes_dir: &Path,
     branch: Option<&str>,
     worktree: Option<&str>,
 ) -> Result<(), CommandError> {
-    match read_live(lanes_dir)?
-        .holds
-        .iter()
-        .find(|hold| hold.covers(branch, worktree))
-    {
-        Some(hold) => Err(format!(
-            "Waylode is restacking '{}' after its parent landed; try again in a moment",
-            hold.branch
-        )
-        .into()),
+    match held(lanes_dir, branch, worktree)? {
+        Some(why) => Err(why.into()),
         None => Ok(()),
     }
 }
 
-/// [`refuse_held`] for a launch, which writes no claim of its own.
-pub(crate) fn refuse_launch(
+/// Why a launch must wait, if a hold covers it. An error means that it could not
+/// be told, which is not a hold: nothing can take one on a store that cannot be
+/// read, so a person may still override that.
+pub(crate) fn launch_held(
     repo_path: &str,
     branch: Option<&str>,
     worktree: Option<&str>,
-) -> Result<(), CommandError> {
+) -> Result<Option<String>, CommandError> {
     let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
-    with_bus_lock(&lanes_dir, false, || {
-        refuse_held(&lanes_dir, branch, worktree)
-    })
+    with_bus_lock(&lanes_dir, false, || held(&lanes_dir, branch, worktree))
 }
 
 #[cfg(test)]
@@ -263,7 +282,17 @@ mod tests {
         drop(take(repo, "feat/child", None).unwrap());
         let (_, lanes_dir) = lanes_dir_for_repo(repo).unwrap();
         std::fs::write(lanes_dir.join(HOLDS_FILE), b"not json").unwrap();
-        take(repo, "feat/child", None).expect_err("unreadable is not free");
-        claim(repo, "claude:one", "feat/child").expect_err("unreadable is not free");
+        let store = lanes_dir.join(HOLDS_FILE);
+        for refused in [
+            take(repo, "feat/child", None).expect_err("unreadable is not free"),
+            claim(repo, "claude:one", "feat/child").expect_err("unreadable is not free"),
+        ] {
+            for told in [store.to_str().unwrap(), "move that file away"] {
+                assert!(refused.message().contains(told), "{told}: {refused:?}");
+            }
+        }
+        // What it says to do works.
+        std::fs::remove_file(&store).unwrap();
+        claim(repo, "claude:one", "feat/child").unwrap();
     }
 }

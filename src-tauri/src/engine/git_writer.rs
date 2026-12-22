@@ -5065,19 +5065,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_canon: &Path,
         updates: &[ReplayRefUpdate],
     ) -> Result<Result<BranchMoves, String>, CommandError> {
-        let entries = crate::engine::worktree::read_worktree_entries(repo_canon)?;
-        let mut plans: Vec<RestackBranchPlan> = Vec::with_capacity(updates.len());
-        for update in updates {
+        let names = updates.iter().map(|update| update.short_name.as_str());
+        let holders = match restack_holders(repo_canon, names)? {
+            Ok(holders) => holders,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let mut plans: Vec<BranchMovePlan> = Vec::with_capacity(updates.len());
+        for (update, holders) in updates.iter().zip(holders) {
             let old_tree = restack_tree_of(repo_canon, &update.old_oid)?;
             let new_tree = restack_tree_of(repo_canon, &update.new_oid)?;
-            let holders: Vec<RestackHolder> = entries
-                .iter()
-                .filter(|entry| entry.branch.as_deref() == Some(update.short_name.as_str()))
-                .map(|entry| RestackHolder {
-                    path: PathBuf::from(&entry.path),
-                    is_prunable: entry.is_prunable,
-                })
-                .collect();
             if let Err(reason) = refuse_unsafe_restack_holders(
                 repo_canon,
                 &update.short_name,
@@ -5097,7 +5093,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                     .oid(from)
                     .oid(to)
             };
-            plans.push(RestackBranchPlan {
+            plans.push(BranchMovePlan {
                 update: update.clone(),
                 advance: switch(&old_tree, &new_tree),
                 put_back: switch(&new_tree, &old_tree),
@@ -5111,6 +5107,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             update_refs: HostCommand::git(["update-ref", "--stdin"]),
             refresh_index: HostCommand::git(["update-index", "-q", "--refresh"]),
             plans,
+            refs_only: false,
         }))
     }
 
@@ -5136,8 +5133,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         let version = git_text(repo_canon, &["version"])?;
         Err(format!(
-            "it needs a Git with `git replay --ref-action`, and this one is {}",
-            version.trim()
+            "it needs `git replay --ref-action`, which came with Git 2.53, and Waylode uses {} \
+             from {}. Install a newer Git, or restack by hand with `git rebase --onto`",
+            version.trim(),
+            crate::engine::git_cli::git_program(),
         )
         .into())
     }
@@ -5169,8 +5168,34 @@ Unset the local override with `git config --local --unset-all user.name` and \
             [only] if only.short_name == branch && only.old_oid == old_tip => {
                 Ok(BranchReplay::NewTip(only.new_oid.clone()))
             }
-            [] => Ok(BranchReplay::NewTip(old_tip.to_string())),
+            // It copied nothing. That is never a branch that has been restacked.
+            [] => Err(format!("git replay found no commits of '{branch}' to copy").into()),
             _ => Err(format!("git replay did not answer for '{branch}' at {old_tip} alone").into()),
+        }
+    }
+
+    /// Puts `branch` back from `from` to `to` after its ref moved and its checkout
+    /// did not follow. The checkout already shows `to`, so nothing in it changes.
+    pub(crate) fn plan_ref_put_back(branch: &str, from: &str, to: &str) -> BranchMoves {
+        let switch = || HostCommand::git(["read-tree", "-m", "-u"]);
+        BranchMoves {
+            update_refs: HostCommand::git(["update-ref", "--stdin"]),
+            refresh_index: HostCommand::git(["update-index", "-q", "--refresh"]),
+            plans: vec![BranchMovePlan {
+                update: ReplayRefUpdate {
+                    refname: format!("refs/heads/{branch}"),
+                    short_name: branch.to_string(),
+                    new_oid: to.to_string(),
+                    old_oid: from.to_string(),
+                },
+                old_tree: String::new(),
+                new_tree: String::new(),
+                holders: Vec::new(),
+                pre_digests: Vec::new(),
+                advance: switch(),
+                put_back: switch(),
+            }],
+            refs_only: true,
         }
     }
 
@@ -7253,12 +7278,46 @@ pub(crate) enum BranchReplay {
     Conflict,
 }
 
+#[derive(PartialEq, Eq)]
 struct RestackHolder {
     path: PathBuf,
     is_prunable: bool,
 }
 
-struct RestackBranchPlan {
+/// The checkouts that have each of `branches`, in that order. The inner `Err`
+/// says which one a rebase or bisect has taken over, wherever that runs: Git
+/// lists its worktree as detached.
+fn restack_holders<'a>(
+    repo: &Path,
+    branches: impl Iterator<Item = &'a str>,
+) -> Result<Result<Vec<Vec<RestackHolder>>, String>, CommandError> {
+    let busy = crate::engine::restack_facts::branches_in_an_operation(repo)?;
+    let entries = crate::engine::worktree::read_worktree_entries(repo)?;
+    let mut holders = Vec::new();
+    for branch in branches {
+        if let Some(why) = busy.get(branch) {
+            return Ok(Err(format!("'{branch}': {why}")));
+        }
+        let of_branch = entries
+            .iter()
+            .filter(|entry| entry.branch.as_deref() == Some(branch))
+            .map(|entry| RestackHolder {
+                path: PathBuf::from(&entry.path),
+                is_prunable: entry.is_prunable,
+            });
+        holders.push(of_branch.collect());
+    }
+    Ok(Ok(holders))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stops the next [`BranchMoves::run`] of this thread as a crash would, after
+    /// the refs moved and before a checkout follows.
+    pub(crate) static CRASH_AFTER_REFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct BranchMovePlan {
     update: ReplayRefUpdate,
     old_tree: String,
     new_tree: String,
@@ -7274,7 +7333,9 @@ struct RestackBranchPlan {
 pub(crate) struct BranchMoves {
     update_refs: HostCommand,
     refresh_index: HostCommand,
-    plans: Vec<RestackBranchPlan>,
+    plans: Vec<BranchMovePlan>,
+    /// No checkout follows, because it already shows what the ref goes back to.
+    refs_only: bool,
 }
 
 impl BranchMoves {
@@ -7294,7 +7355,25 @@ impl BranchMoves {
     pub(crate) fn run(&self, repo_canon: &Path) -> Result<(), CommandError> {
         // Asked when the move was planned, and again now: a gate was asked in
         // between, which takes time, and `read-tree -u` overwrites an ignored file
-        // that has appeared in the place of an incoming one.
+        // that has appeared in the place of an incoming one. The list of checkouts
+        // is read again too: one that was added since would be left behind.
+        let names = self
+            .plans
+            .iter()
+            .map(|plan| plan.update.short_name.as_str());
+        let now = restack_holders(repo_canon, names)??;
+        let moved = self
+            .plans
+            .iter()
+            .zip(&now)
+            .find(|(plan, now)| !self.refs_only && plan.holders != **now);
+        if let Some((plan, _)) = moved {
+            return Err(format!(
+                "'{}' was checked out or released somewhere meanwhile. Try again",
+                plan.update.short_name
+            )
+            .into());
+        }
         for plan in &self.plans {
             refuse_unsafe_restack_holders(
                 repo_canon,
@@ -7328,7 +7407,12 @@ impl BranchMoves {
             .into());
         }
 
-        let mut advanced: Vec<(&RestackBranchPlan, &Path, [u8; 32])> = Vec::new();
+        #[cfg(test)]
+        if CRASH_AFTER_REFS.take() {
+            panic!("a crash between the refs and the checkout");
+        }
+
+        let mut advanced: Vec<(&BranchMovePlan, &Path, [u8; 32])> = Vec::new();
         for plan in &self.plans {
             for (holder, &pre_digest) in plan.holders.iter().zip(plan.pre_digests.iter()) {
                 if let Err(err) = self.switch_checkout(&holder.path, &plan.advance) {
@@ -7356,8 +7440,8 @@ impl BranchMoves {
     fn put_everything_back(
         &self,
         repo: &Path,
-        (failed_plan, failed_path, failed_pre_digest): (&RestackBranchPlan, &Path, [u8; 32]),
-        advanced: &[(&RestackBranchPlan, &Path, [u8; 32])],
+        (failed_plan, failed_path, failed_pre_digest): (&BranchMovePlan, &Path, [u8; 32]),
+        advanced: &[(&BranchMovePlan, &Path, [u8; 32])],
         why: &CommandError,
     ) -> String {
         let mut unresolved = Vec::new();
@@ -7417,6 +7501,8 @@ impl BranchMoves {
             )),
         }
 
+        unresolved.extend(files_left_behind(repo, failed_plan, failed_path));
+
         if unresolved.is_empty() {
             format!(
             "Checkout {} could not be advanced after restack ({}), so all refs were rolled back.",
@@ -7432,6 +7518,51 @@ impl BranchMoves {
         )
         }
     }
+}
+
+/// `git read-tree` writes files before it writes the index, so one that failed
+/// half-way leaves some of the new version behind. They are named, not removed:
+/// that is only known to be safe for whoever knows the files.
+fn files_left_behind(repo: &Path, plan: &BranchMovePlan, checkout: &Path) -> Option<String> {
+    const NAMED: usize = 10;
+    let unknown = |why: &str| {
+        Some(format!(
+            "whether files of the new version are left in {} could not be checked ({why})",
+            checkout.display()
+        ))
+    };
+    let incoming = match restack_incoming_changes(repo, &plan.old_tree, &plan.new_tree) {
+        Ok((incoming, _)) => incoming,
+        Err(why) => return unknown(&why),
+    };
+    let changed = match crate::engine::worktree::user_changed_paths(&checkout.to_string_lossy()) {
+        Ok((changed, false)) => changed,
+        Ok((_, true)) => return unknown("too many files changed"),
+        Err(error) => return unknown(error.message()),
+    };
+    // One that is ignored is not among the changed ones.
+    let left: Vec<&str> = incoming
+        .iter()
+        .filter(|entry| {
+            changed.contains(&entry.path)
+                || (entry.old_mode == "000000"
+                    && std::fs::symlink_metadata(checkout.join(&entry.path)).is_ok())
+        })
+        .map(|entry| entry.path.as_str())
+        .collect();
+    if left.is_empty() {
+        return None;
+    }
+    let named = left.iter().take(NAMED).copied().collect::<Vec<_>>();
+    let more = match left.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Some(format!(
+        "files of the new version are still in {}: {}{more}",
+        checkout.display(),
+        named.join(", ")
+    ))
 }
 
 struct RestackIncomingEntry {

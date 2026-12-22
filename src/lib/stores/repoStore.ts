@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { RestackRecord, StackRestack } from "../workbench/postLandRestack";
+import type { PlannedMove, RestackRecord, RestackRequest, StackRestack } from "../workbench/postLandRestack";
 import type { RebaseRangeCommit, RebaseStep } from "../rebase/planner";
 import type { CommitSignatureCheck } from "../pulse/types";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
@@ -1290,7 +1290,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { target, expected: handled ? () => true : undefined },
       ),
     restackBranch: async (
-      request: { branch: string; onto: string; forkPoint: string | null },
+      request: RestackRequest,
+      agreed: PlannedMove[],
       target?: MutationTarget | null,
       handled: boolean = false,
     ) =>
@@ -1302,7 +1303,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             repoPath: path,
             branch: request.branch,
             onto: request.onto,
-            forkPoint: request.forkPoint,
+            forkPoint: request.fork_point,
+            agreed,
           }),
         { target, expected: handled ? () => true : undefined },
       ),
