@@ -4787,11 +4787,8 @@ pub fn list_sessions(state: &TerminalSessions) -> Result<Vec<TerminalListing>, S
             engine_list_sessions(&state.engine)?
         }
     };
+    state.session_ledger().resolve_listing_metadata(&mut listed);
     for item in &mut listed {
-        item.title = state
-            .session_ledger()
-            .resolved_title_for_terminal(&item.id, item.title.as_deref());
-        item.protected = state.session_ledger().is_protected(&item.id);
         if let Some((parent, name, _labels)) = state.orchestration().listing_meta(&item.id) {
             if item.parent_session_id.is_none() {
                 item.parent_session_id = parent;
