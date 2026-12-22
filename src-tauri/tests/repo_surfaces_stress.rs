@@ -17,6 +17,7 @@ use tempfile::TempDir;
 use waylode_lib::engine::stash::{self, StashAction};
 use waylode_lib::engine::submodules::{self, SubmoduleChange};
 use waylode_lib::engine::{remotes, RemoteChange};
+use waylode_lib::harness::GateArgv;
 use waylode_lib::ipc_error::CommandError;
 use waylode_lib::procguard::LockedSpawn;
 
@@ -59,7 +60,7 @@ fn push_stash(dir: &Path, message: &str, content: &str) {
     run_git(dir, &["stash", "push", "-u", "-m", message]);
 }
 
-fn allow(argv: &[&str]) -> Result<Vec<String>, CommandError> {
+fn allow(argv: &GateArgv<'_>) -> Result<Vec<String>, CommandError> {
     Ok(argv.iter().map(|a| a.to_string()).collect())
 }
 

@@ -22,6 +22,7 @@
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::git_writer::repo_mutation_lock;
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -247,41 +248,27 @@ pub enum SubmoduleChange {
 }
 
 impl SubmoduleChange {
-    pub fn argv(&self) -> Vec<&str> {
+    pub fn argv(&self) -> HostCommand {
+        // `--` ends option parsing so a path can never be read as a flag,
+        // matching the reader side's pathspec discipline.
+        let at = |command: HostCommand, path: Option<&str>| match path {
+            Some(path) => command.word("--").path(path),
+            None => command,
+        };
         match self {
-            SubmoduleChange::Update { path, recursive } => {
-                let mut argv = vec!["git", "submodule", "update", "--init"];
-                if *recursive {
-                    argv.push("--recursive");
-                }
-                if let Some(path) = path {
-                    // `--` ends option parsing so a path can never be read as
-                    // a flag, matching the reader side's pathspec discipline.
-                    argv.push("--");
-                    argv.push(path);
-                }
-                argv
-            }
-            SubmoduleChange::Sync { path, recursive } => {
-                let mut argv = vec!["git", "submodule", "sync"];
-                if *recursive {
-                    argv.push("--recursive");
-                }
-                if let Some(path) = path {
-                    argv.push("--");
-                    argv.push(path);
-                }
-                argv
-            }
-            SubmoduleChange::Deinit { path, force } => {
-                let mut argv = vec!["git", "submodule", "deinit"];
-                if *force {
-                    argv.push("--force");
-                }
-                argv.push("--");
-                argv.push(path);
-                argv
-            }
+            SubmoduleChange::Update { path, recursive } => at(
+                HostCommand::git(["submodule", "update", "--init"])
+                    .word_if(*recursive, "--recursive"),
+                path.as_deref(),
+            ),
+            SubmoduleChange::Sync { path, recursive } => at(
+                HostCommand::git(["submodule", "sync"]).word_if(*recursive, "--recursive"),
+                path.as_deref(),
+            ),
+            SubmoduleChange::Deinit { path, force } => at(
+                HostCommand::git(["submodule", "deinit"]).word_if(*force, "--force"),
+                Some(path),
+            ),
         }
     }
 
@@ -353,7 +340,7 @@ pub fn apply_with<J, V>(
     judge: J,
 ) -> Result<(V, String), CommandError>
 where
-    J: FnOnce(&[&str]) -> Result<V, CommandError>,
+    J: FnOnce(&GateArgv<'_>) -> Result<V, CommandError>,
 {
     let repo = validate_repo(repo_path)?;
     if let Some(path) = change.target_path() {
@@ -378,11 +365,11 @@ where
         crate::engine::git_cli::require_git_for_clone(true)?;
     }
     let argv = change.argv();
-    let verdict = judge(&argv)?;
+    let verdict = judge(&argv.line())?;
     let output = if change.is_network() {
-        crate::engine::git_cli::git_text_network(repo.as_path(), &argv[1..])?
+        crate::engine::git_cli::git_text_network(repo.as_path(), &argv.args())?
     } else {
-        git_text(repo.as_path(), &argv[1..])?
+        git_text(repo.as_path(), &argv.args())?
     };
     Ok((verdict, output))
 }

@@ -11,6 +11,7 @@ use crate::engine::worktree::merge_and_teardown_requiring;
 use crate::engine::worktree::{
     add_worktree_extended, merge_and_teardown_worktree, MergeTeardownError, MergeTeardownResult,
 };
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use std::path::{Path, PathBuf};
 
@@ -21,7 +22,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
         .to_string()
 }
 
-fn allow_all(_: &[&str]) -> Result<(), CommandError> {
+fn allow_all(_: &GateArgv<'_>) -> Result<(), CommandError> {
     Ok(())
 }
 
@@ -62,7 +63,7 @@ fn merge(
     lane: &Path,
     target: &str,
     squash: bool,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<MergeTeardownResult, MergeTeardownError> {
     merge_and_teardown_worktree(
         repo.to_str().unwrap(),
@@ -100,7 +101,9 @@ fn a_stat_dirty_but_clean_checkout_follows_the_ref() {
     for touch_at in ["merge-tree", "update-ref"] {
         let (dir, lane) = lane_fixture();
         let repo = dir.path();
-        let result = merge(repo, lane.path(), "main", false, &mut |argv: &[&str]| {
+        let result = merge(repo, lane.path(), "main", false, &mut |argv: &GateArgv<
+            '_,
+        >| {
             if argv.first() == Some(&touch_at) {
                 let file = std::fs::File::options()
                     .write(true)
@@ -132,7 +135,9 @@ fn a_checkout_that_cannot_follow_puts_the_ref_back() {
     let repo = dir.path();
     let before = git(repo, &["rev-parse", "refs/heads/main"]);
     let lock = repo.join(".git/index.lock");
-    let refused = merge(repo, lane.path(), "main", false, &mut |argv: &[&str]| {
+    let refused = merge(repo, lane.path(), "main", false, &mut |argv: &GateArgv<
+        '_,
+    >| {
         if argv.first() == Some(&"read-tree") {
             std::fs::write(&lock, "").unwrap();
         }
@@ -336,7 +341,7 @@ fn the_wave_refuses_a_commit_that_would_skip_an_active_hook() {
         true,
         None,
         true,
-        &mut |argv: &[&str]| {
+        &mut |argv: &GateArgv<'_>| {
             asked.push(argv.join(" "));
             Ok(())
         },

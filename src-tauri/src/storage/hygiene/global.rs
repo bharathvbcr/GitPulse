@@ -2158,7 +2158,7 @@ impl Cleaner {
                     } else {
                         &candidate.path
                     };
-                    gate(&candidate.repo_path, Some(argv.as_slice()), gate_target)?;
+                    gate(&candidate.repo_path, Some(&argv[..]), gate_target)?;
                     self.still_authorized(config, &run.id)?;
                     if missing {
                         crate::engine::worktree::prune_worktree(&candidate.repo_path)?;

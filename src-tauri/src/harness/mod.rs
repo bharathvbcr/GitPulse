@@ -15,6 +15,7 @@
 pub(crate) mod anthropic_account;
 pub(crate) mod claude_key;
 pub use claude_key::declare_headless_key_owner;
+pub mod host_command;
 pub mod hosted;
 // Only the macOS Keychain drivers ask it; its tests run on any Unix.
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -35,6 +36,7 @@ mod concurrent_tests;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub use host_command::{GateArgv, HostCommand};
 pub use policy::{
     check_command, check_command_allowing, check_file, render_command, HostScope, PolicyStatus,
     PolicyVerdict,
@@ -108,6 +110,12 @@ impl HarnessStatus {
 /// one both now share.
 pub fn guard_command(repo_path: &str, argv: &[&str]) -> Result<PolicyVerdict, String> {
     guard_command_allowing(repo_path, argv, &[])
+}
+
+/// [`guard_command`] for a gate closure: judges the whole line `argv` stands
+/// for, whether or not its words name the program.
+pub fn guard_argv(repo_path: &str, argv: &GateArgv<'_>) -> Result<PolicyVerdict, String> {
+    guard_command(repo_path, &argv.full())
 }
 
 /// Guards a command while declaring an allowlist for it.
@@ -2484,6 +2492,66 @@ mod ledger_seam_tests {
         assert_eq!(row.outcome == "blocked", verdict.blocks(), "{row:?}");
         // And `guard_command` is still this plus `gated`.
         assert_eq!(guard_command(repo, &argv).is_ok(), gated(verdict).is_ok());
+    }
+
+    /// What a gate closure is handed changes nothing about the judgement: a
+    /// typed command, in either shape and vouched for or not, gets the verdict
+    /// and the row its plain line gets.
+    #[test]
+    fn a_typed_command_is_judged_and_recorded_exactly_as_its_plain_line() {
+        let _serial = sidecar::test_serial();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_buf = dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| dir.path().to_path_buf());
+        let repo = repo_buf.to_str().expect("utf8 path");
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        // What a judgement leaves behind, less the fields that differ between
+        // any two rows (cursor, id, time).
+        let judged = |judge: &dyn Fn() -> Result<PolicyVerdict, String>| {
+            let before = crate::ledger::latest_cursor(repo).expect("cursor");
+            let answer = judge().map(|verdict| serde_json::to_value(verdict).unwrap());
+            let events = crate::ledger::tail(repo, before, 10).expect("tail");
+            assert_eq!(events.len(), 1, "exactly one row per judgement");
+            let row = &events[0];
+            (
+                answer,
+                row.action.clone(),
+                row.object.clone(),
+                row.argv_json.clone(),
+                row.outcome.clone(),
+                row.verdict_json.clone(),
+                row.detail_json.clone(),
+            )
+        };
+
+        let commands = [
+            HostCommand::git(["update-ref"])
+                .reference("refs/heads/main")
+                .oid(oid)
+                .oid(oid),
+            HostCommand::git(["worktree", "remove"])
+                .word_if(true, "--force")
+                .path("/tmp/a lane"),
+            HostCommand::git(["commit-tree"])
+                .oid(oid)
+                .text_for("-m", "it's a $(message)"),
+            HostCommand::git(["push"])
+                .reference("origin")
+                .reference("--force"),
+        ];
+        assert!(!commands[3].vouched(), "the unvouched case is covered too");
+        for command in &commands {
+            let words: Vec<&str> = command.iter().map(String::as_str).collect();
+            let plain = judged(&|| guard_command(repo, &words));
+            assert_eq!(judged(&|| guard_argv(repo, &command.line())), plain);
+            assert_eq!(judged(&|| guard_argv(repo, &command.args())), plain);
+            assert_eq!(
+                judged(&|| guard_argv(repo, &GateArgv::plain_args(&words[1..]))),
+                plain
+            );
+        }
     }
 
     /// A file write is recorded under its own operation, not a git verb.

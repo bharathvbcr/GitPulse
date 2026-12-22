@@ -4,6 +4,7 @@
 //! Merge conflict sessions: snapshot, save, preview.
 
 use super::*;
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
@@ -24,7 +25,7 @@ pub async fn cmd_save_conflict(
             &repo_path,
             &request,
             |file, op| guard_file(&repo_path, file, op),
-            |argv| guard(&repo_path, argv),
+            |argv| guard_argv(&repo_path, argv),
         )
     })
     .await
@@ -38,7 +39,7 @@ pub(super) fn save_conflict_folded(
     repo_path: &str,
     request: &ConflictSaveRequest,
     judge_file: impl Fn(&str, &str) -> Result<crate::harness::PolicyVerdict, String>,
-    judge_command: impl Fn(&[&str]) -> Result<crate::harness::PolicyVerdict, String>,
+    judge_command: impl Fn(&GateArgv<'_>) -> Result<crate::harness::PolicyVerdict, String>,
 ) -> Result<Guarded<ConflictSaveOutcome>, CommandError> {
     let fold = VerdictFold::default();
     let output = conflict_session::save_with_gate(
@@ -244,7 +245,7 @@ pub async fn cmd_auto_resolve_all_conflicts(
             &repo_path,
             &request,
             |file, op| guard_file(&repo_path, file, op),
-            |argv| guard(&repo_path, argv),
+            |argv| guard_argv(&repo_path, argv),
         )
     })
     .await
@@ -254,7 +255,7 @@ pub(super) fn auto_resolve_all_conflicts_with_gate(
     repo_path: &str,
     request: &AutoResolveAllRequest,
     judge_file: impl Fn(&str, &str) -> Result<crate::harness::PolicyVerdict, String>,
-    judge_command: impl Fn(&[&str]) -> Result<crate::harness::PolicyVerdict, String>,
+    judge_command: impl Fn(&GateArgv<'_>) -> Result<crate::harness::PolicyVerdict, String>,
 ) -> Result<AutoResolveAllOutcome, CommandError> {
     use std::collections::HashMap;
 

@@ -26,6 +26,7 @@ use waylode_lib::engine::provenance::{
     freshness_batch, read_session_note, read_verification_note, write_verification_note,
     VerificationNote,
 };
+use waylode_lib::harness::GateArgv;
 use waylode_lib::mcp::{process_request, Era, JsonRpcRequest};
 use waylode_lib::procguard::LockedSpawn;
 
@@ -595,7 +596,7 @@ fn best_of_n_promote_winner_records_winner_lane_and_provider_session_note() {
             .record_candidate_verification(&race.id, "cand-2", &ci_ok, None)
             .expect("record verification");
 
-        let mut gate = |_argv: &[&str]| Ok(());
+        let mut gate = |_argv: &GateArgv<'_>| Ok(());
         let report = coordinator
             .promote_winner(&race.id, "cand-2", None, squash, true, &mut gate)
             .expect("promote winner");

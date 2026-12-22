@@ -1524,10 +1524,8 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             {
                 // Every git write the sparse path runs after `worktree add`
                 // passes the same policy gate as the add itself.
-                let mut gate = |args: &[&str]| -> Result<(), CommandError> {
-                    let argv: Vec<&str> =
-                        std::iter::once("git").chain(args.iter().copied()).collect();
-                    waylode_lib::harness::guard_command(&repo, &argv)
+                let mut gate = |args: &waylode_lib::harness::GateArgv<'_>| {
+                    waylode_lib::harness::guard_argv(&repo, args)
                         .map(|_| ())
                         .map_err(CommandError::plain)
                 };
