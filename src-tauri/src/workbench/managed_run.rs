@@ -1311,6 +1311,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_managed_launch_does_not_start_on_a_branch_that_is_being_restacked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, root) = prepared_attempt(dir.path(), "claude");
+        let root = root.to_str().unwrap();
+        let _hold =
+            crate::engine::agent_bus::restack_hold::take(root, "elsewhere", Some(root)).unwrap();
+        let refusal = launch_with(
+            &state,
+            r#"{"id":"run"}"#,
+            |_, _| panic!("a held checkout reached Manvi"),
+            |_| panic!("a held checkout observed a process"),
+        )
+        .expect_err("an agent started on a branch that is being rewritten");
+        assert_eq!(refusal.code, "branch_held", "{}", refusal.message);
+    }
+
     /// Only an *unclaimed* attempt is released.
     ///
     /// Once the harness sets `owner_id` there is a live Manvi session holding

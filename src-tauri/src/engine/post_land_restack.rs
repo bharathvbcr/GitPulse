@@ -285,6 +285,100 @@ pub(super) fn history_kept_because(
     )
 }
 
+/// What became of the branches stacked on the ones that landed.
+#[derive(Debug, Default)]
+pub(crate) struct AfterLanding {
+    pub steps: Vec<PostLandRestackStep>,
+    /// The [`RestackRecord`] to undo, when branches were rewritten.
+    pub record_id: Option<String>,
+    /// Why nothing, or less than was asked for, was done.
+    pub note: Option<String>,
+    /// Why the landed branches must not be deleted: they are the only trace of
+    /// where a branch on top of them was cut.
+    pub keep_landed: Option<String>,
+}
+
+/// Handles the branches stacked on `landed`, as `mode` says. Never fails: the
+/// landing is done, and nothing that goes wrong here may look like it was not.
+///
+/// `stack` was read before the landing.
+pub(crate) fn after_landing(
+    repo_path: &str,
+    repo: &Path,
+    target: &str,
+    mode: PostLandRestackMode,
+    stack: Result<Vec<StackedBranchNode>, CommandError>,
+    landed: &HashSet<String>,
+    checks: &Checks<'_>,
+) -> AfterLanding {
+    if mode == PostLandRestackMode::Off || landed.is_empty() {
+        return AfterLanding::default();
+    }
+    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let steps = match stack.and_then(|nodes| plan(repo, &nodes, landed, target)) {
+            Ok(steps) => steps,
+            Err(error) => {
+                return AfterLanding::unknown(format!(
+                    "the stack could not be read: {}",
+                    error.message()
+                ))
+            }
+        };
+        let unsaved = suggest(repo, &steps);
+        let mut after = AfterLanding {
+            steps: steps
+                .iter()
+                .map(|step| PostLandRestackStep {
+                    status: RestackStatus::Suggested,
+                    note: unsaved
+                        .get(&step.branch)
+                        .map(|why| format!("where it was cut could not be saved: {why}")),
+                    ..PostLandRestackStep::planned(step)
+                })
+                .collect(),
+            ..AfterLanding::default()
+        };
+        if let Some((branch, why)) = unsaved.first_key_value() {
+            after.keep_landed = Some(format!(
+                "kept, because where '{branch}' was cut from it could not be saved: {why}"
+            ));
+            return after;
+        }
+        if mode == PostLandRestackMode::Auto && !steps.is_empty() {
+            match run(repo_path, repo, target, &steps, checks) {
+                Ok(record) => {
+                    after.record_id = record
+                        .steps
+                        .iter()
+                        .any(|step| step.new_tip.is_some())
+                        .then(|| record.id.clone());
+                    after.steps = record.steps;
+                }
+                Err(error) => {
+                    after.note = Some(format!(
+                        "nothing was restacked automatically: {}",
+                        error.message()
+                    ));
+                }
+            }
+        }
+        after
+    }));
+    handled.unwrap_or_else(|_| {
+        AfterLanding::unknown("restacking stopped on an internal error".to_string())
+    })
+}
+
+impl AfterLanding {
+    fn unknown(why: String) -> Self {
+        Self {
+            keep_landed: Some(format!("kept, because {why}")),
+            note: Some(why),
+            ..Self::default()
+        }
+    }
+}
+
 /// Records where each branch was cut, so its restack can be done later.
 /// Returns the branches that could not be recorded, with the reason.
 pub(crate) fn suggest(repo: &Path, steps: &[Step]) -> BTreeMap<String, String> {

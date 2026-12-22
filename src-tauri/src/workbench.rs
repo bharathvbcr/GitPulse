@@ -344,6 +344,42 @@ impl WorkbenchState {
         }
     }
 
+    /// Refuses to rewrite the branch checked out in `worktree_path` while a task
+    /// run works there or is prepared to start there. Preparations are read
+    /// first, so a run that starts meanwhile is seen as working.
+    pub(crate) fn refuse_if_run_uses(&self, worktree_path: &str) -> Result<(), String> {
+        let unknown = |error: WorkbenchError| {
+            format!(
+                "could not check for task runs in its worktree: {}",
+                error.message
+            )
+        };
+        if !self.profile_path().map_err(unknown)?.exists() {
+            return Ok(());
+        }
+        let target = std::path::Path::new(worktree_path);
+        let target = target
+            .canonicalize()
+            .unwrap_or_else(|_| target.to_path_buf());
+        let run = match reconcile::prepared_in(self, &target).map_err(unknown)? {
+            Some(run) => Some((run, "is prepared to start".to_string())),
+            None => reconcile::working_in(self, &target)
+                .map_err(unknown)?
+                .map(|(run, why)| {
+                    let why = why.trim_end_matches('.');
+                    (run, format!("is still working ({why})"))
+                }),
+        };
+        match run {
+            None => Ok(()),
+            Some((run, what)) => Err(format!(
+                "task run {} for \"{}\" {what} in its worktree",
+                run["id"].as_str().unwrap_or("?"),
+                run["task_title"].as_str().unwrap_or("an untitled task"),
+            )),
+        }
+    }
+
     /// The limit the next preparation passes to the store.
     ///
     /// A state with a test-supplied profile and no test-supplied limit uses

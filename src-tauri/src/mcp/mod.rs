@@ -5617,7 +5617,6 @@ fn build_tools() -> Vec<Value> {
                 },
                 "required": ["ok", "repo_path", "branch", "onto", "upstream", "changed", "would_move", "left_out", "output"]
             }),
-            false,
         ),
         destructive_tool(
             "waylode_checkpoint_restore",

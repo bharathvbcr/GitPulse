@@ -17,7 +17,7 @@ pub(super) fn worktree_free(
     repo_path: &str,
     path: &str,
 ) -> Result<(), String> {
-    workbench.refuse_if_run_working_in(path)?;
+    workbench.refuse_if_run_uses(path)?;
     let in_use = crate::engine::worktree::live_process_refusal(std::path::Path::new(path))
         .or_else(|| crate::engine::worktree::agent_hold(repo_path, path, None, false));
     match in_use {
