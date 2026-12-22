@@ -38,7 +38,7 @@ export interface TerminalResume {
   session_id: string;
   fork: boolean;
   /** See `ResumeLaunch.acknowledgeUncertain`. The backend asks the host again and may still refuse. */
-  acknowledge_uncertain?: true;
+  acknowledge_uncertain?: boolean;
 }
 
 /** One recovery row projected from the durable backend ledger. */

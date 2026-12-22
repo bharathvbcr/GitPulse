@@ -864,8 +864,8 @@ pub(super) fn working_in(
     let views = HostedViews::default();
     Ok(inside
         .into_iter()
-        .find_map(|run| match observe(state, &run, &views) {
-            Verdict::Keep(why) => Some((run, why)),
+        .find_map(|run| match observe(state, &run, &views, false) {
+            Verdict::Keep(why) | Verdict::Unknown(why) => Some((run, why)),
             Verdict::Release(_) => None,
         }))
 }

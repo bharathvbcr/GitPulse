@@ -432,6 +432,9 @@ describe("CampaignsMatrixPanel", () => {
     expect(source).toContain("formatPromotionOutcome");
     expect(source).toContain("const { race: updated, report } = await promoteBestOfNWinner");
     expect(source).toContain("candidate-dirty-badge");
+    // A lane that could not be checked must not look like a clean one.
+    expect(source).toContain("{@const uncommitted = uncommittedLabel(c)}");
+    expect(source).toContain("dirty_unknown: c.dirty_unknown ?? false");
     expect(source).toContain("promotion-removal-warning");
 
     const outcome = formatPromotionOutcome("Parallel fix", {

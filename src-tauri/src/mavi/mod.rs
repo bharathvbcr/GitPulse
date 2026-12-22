@@ -144,6 +144,11 @@ impl MaviState {
         }
     }
 
+    /// What tells when everything session `id` started has ended.
+    pub(crate) fn end_watch(&self, id: &str) -> Result<session::EndWatch, CommandError> {
+        Ok(self.get(id)?.end_watch())
+    }
+
     /// Starts a Mavi session programmatically (used by Best-of-N candidate
     /// execution and tests) with optional binary and isolation policy overrides.
     pub(crate) fn start_with_options(

@@ -19,7 +19,7 @@ import {
   savedLaneNotes,
 } from "./retiredLanes";
 
-const REF = "refs/waylode/retired/race-1/cand-2/1";
+const REF = "refs/waylode/retired/race-1/cand-2/1-files";
 
 function lane(id: string, over: Partial<BestOfNCandidateResult> = {}): BestOfNCandidateResult {
   return {
@@ -91,7 +91,18 @@ describe("cancelling a race", () => {
     expect(message([0, 4, 0])).toContain("1 of 3 lanes has uncommitted files.");
     expect(message([0, 0, 0])).toContain("No lane has uncommitted files.");
     expect(message([0, 4, 0])).toContain("saves each lane's commits and uncommitted files");
-    expect(message([0, 4, 0])).toContain("Files that Git ignores are not saved.");
+  });
+
+  it("says that ignored files and commits an agent threw away are not saved", () => {
+    const message = cancelRaceMessage(three, []);
+    expect(message).toContain("Not saved: files that Git ignores");
+    expect(message).toContain("commits an agent threw away itself");
+  });
+
+  it("says that a lane may stay", () => {
+    expect(cancelRaceMessage(three, [])).toContain(
+      "A lane that cannot be saved, or that a program is still running in, stays, and Waylode says why.",
+    );
   });
 
   it("never says a lane is clean when it could not be checked", () => {
@@ -152,7 +163,12 @@ describe("saved lanes", () => {
     );
     expect(rest).toEqual([]);
     expect(note?.text).toContain("Lane cand-2: commits and 3 uncommitted files are saved.");
-    expect(note?.commands).toEqual([`git branch restored/race-1/cand-2/1 ${REF}`]);
+    expect(note?.states).toEqual([
+      {
+        label: "Commits, and files as they were on disk",
+        command: `git branch restored/race-1/cand-2/1-files ${REF}`,
+      },
+    ]);
   });
 
   it("has wording for one file, no files and several states", () => {
@@ -160,9 +176,31 @@ describe("saved lanes", () => {
       savedLaneNotes(race([lane("cand-2", { saved_refs: refs, saved_files: files })]))[0];
     expect(text([REF], 1)?.text).toContain("1 uncommitted file are saved");
     expect(text([REF], 0)?.text).toContain("commits are saved.");
-    const two = text([REF, REF.replace(/1$/, "2")], 2);
+    const two = text([REF, REF.replace(/1-files$/, "2-files")], 2);
     expect(two?.text).toContain("2 saved states, oldest first");
-    expect(two?.commands).toHaveLength(2);
+    expect(two?.states).toHaveLength(2);
+  });
+
+  it("says which saved state is which", () => {
+    const refs = ["1-files", "2-staged", "3-commits"].map((end) => REF.replace("1-files", end));
+    const [note] = savedLaneNotes(race([lane("cand-2", { saved_refs: refs, saved_files: 1 })]));
+    expect(note?.text).toContain("commits, 1 uncommitted file and a separate staged version are saved");
+    expect(note?.states.map((s) => s.label)).toEqual([
+      "Commits, and files as they were on disk",
+      "Staged version, where it differs from the files on disk",
+      "Commits",
+    ]);
+  });
+
+  it("knows every kind of ref the Rust side makes", () => {
+    const rust = readFileSync("src-tauri/src/engine/retired_lane.rs", "utf8");
+    const kinds = [...rust.matchAll(/Self::\w+ => "(\w+)",/g)].map((m) => m[1]);
+    expect(kinds).toEqual(["files", "staged", "commits"]);
+    for (const kind of kinds) {
+      const refs = [REF.replace("files", kind ?? "")];
+      const [note] = savedLaneNotes(race([lane("cand-2", { saved_refs: refs })]));
+      expect(note?.states[0]?.label).not.toBe("Saved work");
+    }
   });
 
   it("uses the same ref prefix as the Rust side", () => {

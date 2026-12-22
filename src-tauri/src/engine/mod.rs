@@ -21,6 +21,7 @@ pub(crate) mod gix_pool;
 pub(crate) mod gix_refs;
 pub mod gix_status;
 pub mod handoff;
+pub(crate) mod index_notes;
 pub mod land_proposals;
 pub mod land_queue;
 pub mod lfs;

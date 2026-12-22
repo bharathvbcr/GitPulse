@@ -67,13 +67,45 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **The work of lanes that lose a best-of-N race is kept.** Promoting a winner or
   cancelling a race removed the other lanes with their commits and uncommitted files.
-  Waylode now saves both first, under `refs/waylode/retired/<race>/<candidate>/<n>` in
-  the same repository, and shows the `git branch` command that brings them back. A lane
-  that cannot be saved stays, with the reason: a file that looks like a secret, more
-  than 2,048 changed files, more than 256 MiB of them, a repository inside the lane, or
-  a Git hook or policy that refuses the ref. Cancelling asks first and names how many
-  lanes have uncommitted files. Files that Git ignores are not saved. The refs are never
-  pushed or cleaned up by Waylode.
+  Waylode now saves both first, under
+  `refs/waylode/retired/<race>/<candidate>/<n>-<kind>` in the same repository, and shows
+  the `git branch` command that brings them back. A staged version that differs from the
+  file on disk is saved beside it. Waylode waits up to 10 seconds for the lane's agent,
+  the programs it finds below it when it stops the agent and its own check of what the
+  agent changed, looks once more right
+  before it removes anything, and saves what was added in between. A program that
+  detached itself earlier is only noticed while its working directory is in the lane. A
+  lane that cannot be saved stays, with the reason: a program that is still running, a
+  file that looks like a secret, more than 2,048 changed files, more than 256 MiB of them, a
+  repository or submodule inside the lane, a merge, rebase or bisect under way, or a Git
+  hook or policy that refuses the ref. Commits made in the winner's lane after it landed
+  are saved the same way. Cancelling asks first and names how many
+  lanes have uncommitted files. Files that Git ignores and commits an agent threw
+  away itself are not saved. The refs are never pushed or cleaned up by Waylode.
+
+- **A best-of-N lane that could not be checked no longer looks clean.** When Git could not
+  read a lane's status, the comparison table showed no uncommitted files. It now says that
+  they could not be checked, and promoting such a lane stops before anything is merged.
+
+- **A merge no longer deletes commits that only a submodule holds.** After a merge the
+  worktree was removed by force, and with it the repositories of its submodules. A commit
+  made in one of them and not pushed was lost, while the target branch pointed at it. Such
+  a worktree and its branch now stay, and Waylode says what to do. A removal that is not
+  forced also refuses when a repository inside the worktree was committed without being set
+  up as a submodule, and discarding a task run or a worktree with changed files says that commits in submodules
+  go with it.
+
+- **Removing a worktree sees changes that `git status` hides.** Changed files marked
+  assume-unchanged or skip-worktree, and submodule changes that a setting hides, now keep a
+  worktree unless its removal is forced. A file that a program writes while it is stopped
+  after a merge keeps the worktree too. Sparse checkouts are removed as before.
+
+- **A removal that is cut short no longer costs a worktree's files.** Waylode moves a
+  worktree aside before it deletes it. If the app ended in between, a later cleanup could
+  delete those files although the worktree was still in Git's list, and pruning stale
+  worktrees could delete what Git knew about it. It is now put back when the repository
+  is next opened, or kept, with the reason in the log and at the next removal or prune.
+  Nothing is pruned until it is back.
 
 - **Removing a worktree asks Git first.** Whether a worktree has uncommitted files was
   answered from a faster check inside Waylode, which could miss an untracked file after

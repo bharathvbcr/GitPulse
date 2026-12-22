@@ -64,6 +64,7 @@
   import LazyView from "./LazyView.svelte";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
+  import { submoduleLossNote } from "../repos/submodules";
   import { trustExtended } from "../repos/trustExtension";
   import { listAllLiveRuns, type TaskRun } from "../workbench/client";
   import { liveRunIn } from "../workbench/liveRun";
@@ -99,6 +100,10 @@
   let error = $state<string | null>(null);
   let isCreating = $state(false);
   let removingPath = $state<string | null>(null);
+  /** What the armed removal deletes besides the counted files. */
+  let removeNote = $state<string | null>(null);
+  /** The row whose first click is still being answered; a second click waits for it. */
+  let checkingRemoval = $state<string | null>(null);
   let showAddForm = $state(false);
   let newPath = $state("");
   let newBranch = $state("");
@@ -165,6 +170,8 @@
    * whichever repository is in front by then.
    */
   let removeTarget: MutationTarget | null = null;
+  /** Whether that click named changed files to discard: only then may the second one force. */
+  let removeNamedCost = false;
   let mergeTarget: MutationTarget | null = null;
   let forkConfirmPath = $state<string | null>(null);
   let forkingPath = $state<string | null>(null);
@@ -225,6 +232,8 @@
       if (confirmTimer !== null) clearTimeout(confirmTimer);
       confirmTimer = null;
       removingPath = null;
+      removeNote = null;
+      checkingRemoval = null;
       removeTarget = null;
       mergeTarget = null;
       if (mergeTimer !== null) clearTimeout(mergeTimer);
@@ -535,12 +544,13 @@
 
   /** Armed-confirm label; names the discard cost when changes would be lost. */
   function removeArmTitle(wt: WorktreeInfo): string {
+    if (checkingRemoval === wt.path) return "Checking its submodules…";
     if (removingPath !== wt.path) return "Remove this worktree";
     if (wt.dirty_files === null || wt.dirty_files === undefined) {
       return "Not scanned for changes — click again to try a clean remove";
     }
     return wt.dirty_files > 0
-      ? `Discard ${wt.dirty_files} changed files? Click again to remove`
+      ? `Discard ${wt.dirty_files} changed files? ${removeNote ? `${removeNote} ` : ""}Click again to remove`
       : "Click again to remove";
   }
 
@@ -550,15 +560,30 @@
     // dialog, so the flow stays keyboard-reachable and testable. The arming
     // timer is tracked so destroy (effect cleanup above) can clear it.
     if (removingPath !== wt.path) {
+      if (checkingRemoval === wt.path) return;
       const armed = repoStore.captureTarget();
       if (!armed) return;
+      const namesCost = (wt.dirty_files ?? 0) > 0;
+      let note: string | null = null;
+      removingPath = null;
+      checkingRemoval = targetPath;
+      // Only a forced removal deletes them; the host refuses the other one.
+      if (namesCost) {
+        note = await submoduleLossNote(targetPath);
+        // The repository changed, or another row was clicked since.
+        if (checkingRemoval !== targetPath) return;
+      }
+      checkingRemoval = null;
+      if (!repoStore.targetIsActive(armed)) return;
+      removeNote = note;
+      removeNamedCost = namesCost;
       removeTarget = armed;
       removingPath = wt.path;
       if (confirmTimer !== null) clearTimeout(confirmTimer);
       confirmTimer = setTimeout(() => {
         confirmTimer = null;
         if (removingPath === wt.path) removingPath = null;
-      }, 4000);
+      }, note ? 8000 : 4000);
       return;
     }
     removingPath = null;
@@ -569,7 +594,7 @@
     // --force destroys uncommitted work. An unscanned worktree (null) is
     // not a verified-clean one: never force-remove it. A scanned dirty
     // tree is force-removed only after the armed confirm named the cost.
-    const force = typeof wt.dirty_files === "number" && wt.dirty_files > 0;
+    const force = removeNamedCost && typeof wt.dirty_files === "number" && wt.dirty_files > 0;
     // The trust check can itself fail (the path is no longer a repository): said, not thrown away.
     let trusted: string | null;
     try {
@@ -1567,6 +1592,9 @@
               onclick={() => void repoStore.previewUncommitted(wt.path)}>{wt.dirty_files} changed</button>
           {/if}
          </div>
+         {#if removingPath === wt.path && removeNote}
+           <p class="text-micro text-danger" role="status" data-testid="worktree-remove-note">{removeNote}</p>
+         {/if}
 
           <!-- Portless / Localhost routes badge -->
           {#if wt.active_routes && wt.active_routes.length > 0}
