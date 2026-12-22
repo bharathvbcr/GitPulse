@@ -529,18 +529,17 @@ fn cmd_get_mergetool_config_and_unconfigured_launch_error() {
     assert!(!cfg.configured);
     assert!(cfg.tool.is_none());
 
-    let err =
-        tauri::async_runtime::block_on(cmd_launch_mergetool(repo_str, "file_0.txt".to_string()))
-            .expect_err("launch without merge.tool must fail");
+    let err = GitWriter::launch_mergetool(&repo_str, "file_0.txt")
+        .expect_err("launch without merge.tool must fail");
     assert!(
-        err.message.contains("git config merge.tool"),
+        err.contains("git config merge.tool"),
         "expected setup hint, got: {}",
-        err.message
+        err.message()
     );
 }
 
 #[test]
-fn cmd_launch_mergetool_rejects_path_traversal_and_spawns_non_blocking() {
+fn launch_mergetool_rejects_path_traversal_and_spawns_non_blocking() {
     let dir = init_conflicted_repo(1);
     let repo = dir.path();
     let repo_str = repo.to_str().unwrap().to_string();
@@ -555,23 +554,37 @@ fn cmd_launch_mergetool_rejects_path_traversal_and_spawns_non_blocking() {
     assert!(cfg.configured);
     assert_eq!(cfg.tool.as_deref(), Some("noop"));
 
-    let traversal_err = tauri::async_runtime::block_on(cmd_launch_mergetool(
-        repo_str.clone(),
-        "../outside.txt".to_string(),
-    ))
-    .expect_err("path traversal must be rejected");
-    assert!(!traversal_err.message.is_empty());
+    let traversal_err = GitWriter::launch_mergetool(&repo_str, "../outside.txt")
+        .expect_err("path traversal must be rejected");
+    assert!(!traversal_err.message().is_empty());
 
     let started = std::time::Instant::now();
-    let res =
-        tauri::async_runtime::block_on(cmd_launch_mergetool(repo_str, "file_0.txt".to_string()))
-            .expect("configured mergetool launch should succeed");
-    assert_eq!(res.output, "noop");
+    let tool = GitWriter::launch_mergetool(&repo_str, "file_0.txt")
+        .expect("configured mergetool launch should succeed");
+    assert_eq!(tool, "noop");
     assert!(
         started.elapsed()
             < crate::test_support::coverage_relaxed(std::time::Duration::from_secs(5)),
         "launch should return non-blocking"
     );
+}
+
+/// The button's own route, gate included: Manvi has to accept the marked
+/// `git mergetool` line the app runs, or the external tool cannot be opened.
+#[test]
+fn cmd_launch_mergetool_opens_the_configured_tool_through_the_gate() {
+    let dir = init_conflicted_repo(1);
+    let repo = dir.path();
+    crate::test_support::trust_repo(repo);
+    crate::test_support::git_in(repo, &["config", "merge.tool", "noop"]);
+    crate::test_support::git_in(repo, &["config", "mergetool.noop.cmd", "true"]);
+    crate::test_support::git_in(repo, &["config", "mergetool.noop.trustExitCode", "true"]);
+    let launched = tauri::async_runtime::block_on(cmd_launch_mergetool(
+        repo.to_str().unwrap().to_string(),
+        "file_0.txt".to_string(),
+    ))
+    .expect("the app may open the configured merge tool");
+    assert_eq!(launched.output, "noop");
 }
 
 #[test]
@@ -825,13 +838,10 @@ fn benchmark_bulk_resolve_20_files_and_mergetool_launch_5x() {
     let mut launch_ms = Vec::with_capacity(5);
     for _ in 0..5 {
         let t0 = std::time::Instant::now();
-        let res = tauri::async_runtime::block_on(cmd_launch_mergetool(
-            repo_str.clone(),
-            "file_0.txt".to_string(),
-        ))
-        .expect("launch noop mergetool");
+        let tool =
+            GitWriter::launch_mergetool(&repo_str, "file_0.txt").expect("launch noop mergetool");
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(res.output, "noop");
+        assert_eq!(tool, "noop");
         launch_ms.push(elapsed_ms);
     }
     launch_ms.sort_by(|a, b| a.total_cmp(b));

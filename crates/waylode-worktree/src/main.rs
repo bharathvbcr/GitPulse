@@ -3915,21 +3915,14 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    struct SessionTrustGuard(String);
-
-    impl SessionTrustGuard {
-        fn grant(repo_str: &str) -> Self {
-            let view = waylode_lib::repository_trust::inspect(repo_str).expect("inspect trust");
-            waylode_lib::repository_trust::grant(repo_str, &view.identity, false)
-                .expect("grant session trust");
-            Self(repo_str.to_string())
-        }
-    }
-
-    impl Drop for SessionTrustGuard {
-        fn drop(&mut self) {
-            let _ = waylode_lib::repository_trust::revoke(&self.0);
-        }
+    /// Trusts a fixture for this process only. Nothing takes it back: it ends
+    /// with the process, and `revoke` would save an "always ask" record in the
+    /// real profile of whoever runs the tests, because this crate links the
+    /// library without its test-only store.
+    fn trust_for_this_process(repo_str: &str) {
+        let view = waylode_lib::repository_trust::inspect(repo_str).expect("inspect trust");
+        waylode_lib::repository_trust::grant(repo_str, &view.identity, false)
+            .expect("grant session trust");
     }
 
     fn init_cli_repo() -> tempfile::TempDir {
@@ -4096,7 +4089,7 @@ mod tests {
         .is_err());
 
         // Grant in-memory session trust (never persisted to disk) and clean up on drop.
-        let _trust = SessionTrustGuard::grant(&repo_str);
+        trust_for_this_process(&repo_str);
 
         // 1. ref-inventory
         run_git(repo, &["update-ref", "refs/backup/manual-1", &base_oid]);
@@ -4522,7 +4515,7 @@ mod tests {
         run_git(&wt_clean, &["add", "independent.txt"]);
         run_git(&wt_clean, &["commit", "-q", "-m", "feat clean"]);
 
-        let _trust = SessionTrustGuard::grant(&repo_str);
+        trust_for_this_process(&repo_str);
 
         // 1. Default radar (no --fail-on) stays backward-compatible: ok: true, exit 0.
         let advisory = execute_subcommand(Subcommand::Radar {
@@ -4824,7 +4817,7 @@ mod tests {
         run_git(&repo, &["commit", "-q", "-m", "init"]);
 
         let repo_str = repo.to_string_lossy().into_owned();
-        let _trust = SessionTrustGuard::grant(&repo_str);
+        trust_for_this_process(&repo_str);
         let wt_target = dir.path().join("wt-exec");
 
         let out = execute_subcommand(Subcommand::Create {
@@ -4879,7 +4872,7 @@ mod tests {
         run_git(&repo, &["update-ref", "refs/waylode/pr/102/head", "HEAD"]);
 
         // Check out our PR branch in detached HEAD (matching GitHub Actions checkout),
-        // with ONLY ONE local worktree and NO SessionTrustGuard approval.
+        // with ONLY ONE local worktree and NO session trust approval.
         run_git(&repo, &["checkout", "-q", "main"]);
         run_git(&repo, &["checkout", "-q", "-b", "feat/current-pr"]);
         std::fs::write(repo.join("shared.txt"), "line1\ncurrent-pr\nline3\n").unwrap();
