@@ -3573,9 +3573,6 @@ mod tests {
         ours: &str,
         theirs: &str,
     ) -> Option<String> {
-        let dir = tempfile::tempdir().unwrap();
-        crate::test_support::git_in(dir.path(), &["init", "-b", "main", "."]);
-        let repo = dir.path().canonicalize().unwrap();
         let spans: Vec<(&str, usize, usize)> = functions
             .iter()
             .map(|name| {
@@ -3590,6 +3587,21 @@ mod tests {
                 (*name, start, end)
             })
             .collect();
+        merge_symbols(path, src, &spans, ours, theirs)
+    }
+
+    /// Merges two versions of `src` in a repository whose DevMap store lists
+    /// `symbols`, given as in [`seed_devmap_generation`].
+    fn merge_symbols(
+        path: &str,
+        src: &str,
+        symbols: &[(&str, usize, usize)],
+        ours: &str,
+        theirs: &str,
+    ) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(dir.path(), &["init", "-b", "main", "."]);
+        let repo = dir.path().canonicalize().unwrap();
         seed_devmap_generation(
             &devmap_extract::paths::store_path(&repo),
             &repo,
@@ -3598,9 +3610,385 @@ mod tests {
             &"1".repeat(40),
             path,
             src,
-            &spans,
+            symbols,
         );
         merge_in(&repo, path, [src, ours, theirs])
+    }
+
+    /// One file per language: an import, then `read_a` and `read_b`.
+    struct ImportCase {
+        paths: &'static [&'static str],
+        import: &'static str,
+        function: fn(&str, &str) -> String,
+    }
+
+    impl ImportCase {
+        fn file(&self, path: &str, import: &str, a: &str, b: &str) -> String {
+            let import = if import.is_empty() {
+                String::new()
+            } else {
+                format!("{import}\n")
+            };
+            let package = if path.ends_with(".go") {
+                "package app\n\n"
+            } else {
+                ""
+            };
+            format!(
+                "{package}{}\n{import}\n{}\n{}",
+                self.import,
+                (self.function)("read_a", a),
+                (self.function)("read_b", b)
+            )
+        }
+
+        /// Ours adds `ours` and uses its name in `read_a`; theirs adds `theirs`
+        /// and has `read_b` run `call`. Resolved both ways round, or neither.
+        fn merge(
+            &self,
+            path: &str,
+            [ours, a]: [&str; 2],
+            [theirs, b]: [&str; 2],
+        ) -> Option<String> {
+            let base = self.file(path, "", "1", "2");
+            let ours = self.file(path, ours, a, "2");
+            let theirs = self.file(path, theirs, "1", b);
+            let functions = ["read_a", "read_b"];
+            let merged = merge_functions(path, &base, &functions, &ours, &theirs);
+            let swapped = merge_functions(path, &base, &functions, &theirs, &ours);
+            assert_eq!(
+                merged.is_some(),
+                swapped.is_some(),
+                "{path}\n{ours}\n{theirs}"
+            );
+            merged
+        }
+    }
+
+    const PYTHON: ImportCase = ImportCase {
+        paths: &["app.py"],
+        import: "import os",
+        function: |name, body| format!("def {name}(p):\n    return {body}\n"),
+    };
+    const JS_TS: ImportCase = ImportCase {
+        paths: &["a.ts", "a.tsx", "a.js", "a.jsx", "a.mjs", "a.cjs"],
+        import: "import os from 'os';",
+        function: |name, body| format!("export function {name}(p) {{\n  return {body};\n}}\n"),
+    };
+    const RUST: ImportCase = ImportCase {
+        paths: &["a.rs"],
+        import: "use std::fs;",
+        function: |name, body| format!("pub fn {name}(p: u8) -> u8 {{\n    {body}\n}}\n"),
+    };
+    const GO: ImportCase = ImportCase {
+        paths: &["a.go"],
+        import: "import \"os\"",
+        function: |name, body| format!("func {name}(p int) int {{\n\treturn {body}\n}}\n"),
+    };
+
+    /// Two imports that bind one name in different ways, for each form a
+    /// language has.
+    const SAME_NAME: &[(ImportCase, &str, &[[&str; 2]])] = &[
+        (
+            PYTHON,
+            "dumps(p)",
+            &[
+                ["from marshal import dumps", "from json import dumps"],
+                [
+                    "from marshal import dump as dumps",
+                    "from json import dumps",
+                ],
+                ["from marshal import load, dumps", "from json import dumps"],
+                ["import marshal as dumps", "from json import dumps"],
+                ["import marshal as dumps", "import dumps.fast"],
+                ["from . import dumps", "from .json import dumps"],
+            ],
+        ),
+        (
+            JS_TS,
+            "parse(p)",
+            &[
+                ["import { parse } from 'a';", "import { parse } from 'b';"],
+                ["import parse from 'a';", "import { parse } from 'b';"],
+                [
+                    "import { x as parse } from 'a';",
+                    "import { parse } from 'b';",
+                ],
+                [
+                    "import * as parse from 'a';",
+                    "import b, { parse } from 'b';",
+                ],
+                [
+                    "import parse, { x } from 'a';",
+                    "import b, * as parse from 'b';",
+                ],
+                [
+                    "import type { parse } from 'a';",
+                    "import { parse } from 'b';",
+                ],
+                [
+                    "import { type parse } from 'a';",
+                    "import { default as parse } from 'b'",
+                ],
+                ["import $ from 'jquery';", "import { $ } from 'zx';"],
+            ],
+        ),
+        (
+            RUST,
+            "parse(p)",
+            &[
+                ["use a::parse;", "use b::parse;"],
+                ["use a::x as parse;", "use b::parse;"],
+                ["use a::{x, parse};", "use b::parse;"],
+                ["use a::{x::{self as parse}, y};", "use b::{c::{parse}};"],
+                ["use a::parse::{self, x};", "use b::parse;"],
+                // The second path starts at what the first brings in.
+                ["use a::json;", "use json::parse;"],
+            ],
+        ),
+        (
+            GO,
+            "rand.Int(p)",
+            &[
+                ["import \"crypto/rand\"", "import \"math/rand\""],
+                ["import rand \"example.com/dice\"", "import \"math/rand\""],
+                ["import \"crypto/rand\"", "import \"math/rand/v2\""],
+                ["import \"crypto/rand\"", "import rand \"math/rand\""],
+            ],
+        ),
+    ];
+
+    #[test]
+    fn two_new_imports_of_one_name_go_to_a_person() {
+        let mut wrong = Vec::new();
+        for (case, call, pairs) in SAME_NAME {
+            for path in case.paths {
+                for [ours, theirs] in *pairs {
+                    // Each side uses its own, and neither sees the other's.
+                    if case.merge(path, [ours, call], [theirs, call]).is_some() {
+                        wrong.push(format!("{path}, functions: {ours} / {theirs}"));
+                    }
+                    // Nothing but the imports, as in a file of re-exports.
+                    if case.merge(path, [ours, "1"], [theirs, "2"]).is_some() {
+                        wrong.push(format!("{path}, imports: {ours} / {theirs}"));
+                    }
+                }
+            }
+        }
+        // A Go block, where a line is only the path.
+        let block =
+            |line: &str| format!("package app\n\nimport (\n\t\"os\"\n{line})\n\nfunc a() {{}}\n");
+        let sides = ["", "\t\"crypto/rand\"\n", "\t\"math/rand\"\n"].map(block);
+        if merge("a.go", sides.each_ref().map(String::as_str)).is_some() {
+            wrong.push("a.go, in a block".into());
+        }
+        // Two re-exports: the package has one `dumps`.
+        let init = |line: &str| format!("from .core import run\n{line}\n__all__ = []\n");
+        let sides = ["", "from .fast import dumps\n", "from .slow import dumps\n"].map(init);
+        if merge("pkg/__init__.py", sides.each_ref().map(String::as_str)).is_some() {
+            wrong.push("pkg/__init__.py".into());
+        }
+        assert_eq!(wrong, [""; 0], "merged all the same");
+    }
+
+    #[test]
+    fn a_new_import_of_a_name_the_other_side_uses_goes_to_a_person() {
+        let mut wrong = Vec::new();
+        for (case, name, imports) in [
+            (
+                PYTHON,
+                "open",
+                &[
+                    "from gzip import open",
+                    "from gzip import x, y as open",
+                    "import gzip as open",
+                    "import open.x",
+                    // Nothing says which names these bring in.
+                    "from gzip import *",
+                ][..],
+            ),
+            (
+                JS_TS,
+                "fetch",
+                &[
+                    "import fetch from 'node-fetch';",
+                    "import { fetch } from 'undici';",
+                    "import { request as fetch } from 'undici';",
+                    "import * as fetch from 'undici';",
+                    "import undici, { fetch } from 'undici'",
+                    "import type { fetch } from 'undici';",
+                ],
+            ),
+            (
+                RUST,
+                "drop",
+                &[
+                    "use a::drop;",
+                    "use a::x as drop;",
+                    "use a::{b, c::{drop}};",
+                    "use a::drop::{self};",
+                    "use a::*;",
+                    "use a::{b, c::*};",
+                    "use a::Trait as _;",
+                ],
+            ),
+            (
+                GO,
+                "copy",
+                &[
+                    "import \"example.com/copy\"",
+                    "import copy \"example.com/x\"",
+                    "import \"example.com/copy/v3\"",
+                    "import . \"example.com/x\"",
+                    "import _ \"example.com/x\"",
+                    // Nothing says what this package calls itself.
+                    "import \"example.com/go-copy\"",
+                    "import \"gopkg.in/copy.v3\"",
+                ],
+            ),
+        ] {
+            let call = format!("{name}(p)");
+            for path in case.paths {
+                for import in imports {
+                    if case.merge(path, [import, "1"], ["", &call]).is_some() {
+                        wrong.push(format!("{path}: {import}"));
+                    }
+                }
+            }
+        }
+        assert_eq!(wrong, [""; 0], "merged all the same");
+    }
+
+    #[test]
+    fn a_new_import_changes_the_functions_that_already_used_its_name() {
+        // `helper` read with the builtin; ours makes it `gzip.open`, and theirs
+        // starts to call it.
+        let file = |import: &str, a: &str, b: &str| {
+            let functions = [("helper", "open(p)"), ("read_a", a), ("read_b", b)];
+            let functions = functions.map(|(name, body)| (PYTHON.function)(name, body));
+            format!("import os\n{import}\n{}", functions.join("\n"))
+        };
+        let merged = |import: &str| {
+            merge_functions(
+                "app.py",
+                &file("", "1", "2"),
+                &["helper", "read_a", "read_b"],
+                &file(import, "3", "2"),
+                &file("", "1", "helper(p)"),
+            )
+        };
+        assert!(merged("from gzip import compress\n").is_some());
+        assert_eq!(merged("from gzip import open\n"), None);
+    }
+
+    #[test]
+    fn new_imports_of_different_names_still_merge() {
+        for (case, ours, theirs) in [
+            (
+                PYTHON,
+                ["from marshal import dumps", "dumps(p)"],
+                ["from json import loads", "loads(p)"],
+            ),
+            (
+                PYTHON,
+                ["import json", "json.loads(p)"],
+                ["from json import dumps", "dumps(p)"],
+            ),
+            (
+                PYTHON,
+                ["from .models import A", "A(p)"],
+                ["from .models import B as C", "C(p)"],
+            ),
+            (
+                JS_TS,
+                ["import a, { b as c } from 'x';", "a(c, p)"],
+                ["import * as x from 'x';", "x.b(p)"],
+            ),
+            (
+                RUST,
+                ["use a::{b, c as d};", "b(d, p)"],
+                ["use a::c;", "c(p)"],
+            ),
+            (
+                GO,
+                ["import \"net\"", "net.Dial(p)"],
+                ["import \"net/http\"", "http.Get(p)"],
+            ),
+            (
+                GO,
+                ["import \"math/rand/v2\"", "rand.Int(p)"],
+                ["import v2 \"example.com/x\"", "v2.Int(p)"],
+            ),
+        ] {
+            for path in case.paths {
+                let merged = case.merge(path, ours, theirs).unwrap_or_else(|| {
+                    panic!("{path}: {ours:?} / {theirs:?} goes to a person");
+                });
+                for text in ours.iter().chain(&theirs) {
+                    assert!(merged.contains(text), "{path}: {text}\n{merged}");
+                }
+            }
+        }
+        // Both sides add the same line: they saw the same name.
+        let same = "from json import dumps";
+        assert!(PYTHON
+            .merge("app.py", [same, "dumps(p)"], [same, "dumps(p, 1)"])
+            .is_some());
+    }
+
+    #[test]
+    fn a_change_inside_a_nested_function_changes_the_outer_one() {
+        const SRC: &str = "def outer(p):\n    def inner(q):\n        return 1\n    def other(q):\n        return 2\n    return inner(p)\n\nclass Job:\n    def run(self):\n        return 3\n    def stop(self):\n        return 4\n\ndef free(p):\n    return 5\n";
+        let span = |name: &'static str, from: &str, to: &str| {
+            (
+                name,
+                SRC.find(from).unwrap(),
+                SRC.find(to).unwrap() + to.len(),
+            )
+        };
+        let symbols = [
+            span("outer", "def outer", "return inner(p)"),
+            span("inner", "def inner", "return 1"),
+            span("other", "def other", "return 2"),
+            span("Class Job", "class Job", "return 4"),
+            span("run", "def run", "return 3"),
+            span("stop", "def stop", "return 4"),
+            span("free", "def free", "return 5"),
+        ];
+        let edit = |from: &str, to: &str| SRC.replace(from, to);
+        let merged = |ours: &str, theirs: &str| {
+            let merge = |ours, theirs| merge_symbols("app.py", SRC, &symbols, ours, theirs);
+            let merged = merge(ours, theirs);
+            assert_eq!(merged, merge(theirs, ours));
+            merged
+        };
+        let inner = edit("return 1", "return 10");
+        for (what, ours, theirs) in [
+            ("a new call to the outer one", &inner, "outer(p)"),
+            (
+                "a new call to a method's class",
+                &edit("return 3", "return 30"),
+                "Job().stop()",
+            ),
+        ] {
+            assert_eq!(
+                merged(ours, &edit("return 5", &format!("return {theirs}"))),
+                None,
+                "{what}"
+            );
+        }
+        assert_eq!(
+            merged(&inner, &edit("return 2", "return 20")),
+            None,
+            "two parts of one function"
+        );
+        // Unrelated: another function, or two methods of one class.
+        assert!(merged(&inner, &edit("return 5", "return 50")).is_some());
+        assert!(merged(
+            &edit("return 3", "return 30"),
+            &edit("return 4", "return 40")
+        )
+        .is_some());
     }
 
     const APP_PY: &str = "import sys\n\ndef load(a):\n    b = a\n    return b\n\ndef save(a):\n    b = a\n    return b\n\n\nif __name__ == \"__main__\":\n    sys.exit(load(1))\n";
@@ -3927,6 +4315,11 @@ mod tests {
         source: &str,
         symbols: &[(&str, usize, usize)],
     ) {
+        // A name alone is a function; another kind goes in front of its name.
+        let kind_and_name = |symbol: &'_ str| match symbol.split_once(' ') {
+            Some((kind, name)) => (kind.to_string(), name.to_string()),
+            None => ("Function".to_string(), symbol.to_string()),
+        };
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
@@ -3966,11 +4359,12 @@ mod tests {
         .unwrap();
         let sym_json: Vec<serde_json::Value> = symbols
             .iter()
-            .map(|(name, start, end)| {
+            .map(|(symbol, start, end)| {
+                let (kind, name) = kind_and_name(symbol);
                 serde_json::json!({
                     "name": name,
                     "qualified_name": format!("{rel_path}::{name}"),
-                    "kind": "Function",
+                    "kind": kind,
                     "span": { "start_byte": start, "end_byte": end },
                     "is_exported": true
                 })
@@ -4013,18 +4407,20 @@ mod tests {
             (payload_id, gen_id),
         )
         .unwrap();
-        for (ord, (name, start, end)) in symbols.iter().enumerate() {
+        for (ord, (symbol, start, end)) in symbols.iter().enumerate() {
+            let (kind, name) = kind_and_name(symbol);
             let qname = format!("{rel_path}::{name}");
             conn.execute(
                 "INSERT INTO payload_nodes
                    (payload_id, ord_in_file, name, qualified_name, kind,
                     span_start, span_end, is_exported)
-                 VALUES (?1, ?2, ?3, ?4, 'Function', ?5, ?6, 1)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
                 (
                     payload_id,
                     ord as i64,
-                    *name,
+                    &name,
                     &qname,
+                    &kind,
                     *start as i64,
                     *end as i64,
                 ),
@@ -4412,7 +4808,7 @@ impl Service {
             "src/service.rs",
             base_src,
             &[
-                ("Service", impl_s, impl_e),
+                ("Struct Service", impl_s, impl_e),
                 ("Service::alpha", a_s, a_e),
                 ("Service::beta", b_s, b_e),
             ],
@@ -4470,7 +4866,7 @@ export class Calculator {
             "src/calc.ts",
             base_src,
             &[
-                ("Calculator", cls_s, cls_e),
+                ("Class Calculator", cls_s, cls_e),
                 ("Calculator::add", a_s, a_e),
                 ("Calculator::sub", b_s, b_e),
             ],
@@ -4531,7 +4927,7 @@ mod tests {
             "src/tests.rs",
             base_src,
             &[
-                ("tests", mod_s, mod_e),
+                ("Module tests", mod_s, mod_e),
                 ("tests::test_alpha", a_s, a_e),
                 ("tests::test_beta", b_s, b_e),
             ],
@@ -4590,7 +4986,7 @@ impl Service {
             "src/service.rs",
             base_src,
             &[
-                ("Service", impl_s, impl_e),
+                ("Struct Service", impl_s, impl_e),
                 ("Service::alpha", a_s, a_e),
                 ("Service::beta", b_s, b_e),
             ],

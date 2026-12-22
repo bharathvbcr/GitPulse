@@ -2788,6 +2788,15 @@ mod tests {
         ours: &[u8],
         theirs: &[u8],
     ) -> (tempfile::TempDir, PathBuf, String, String) {
+        whole_file_conflict_from(attributes, b"base\n", ours, theirs)
+    }
+
+    fn whole_file_conflict_from(
+        attributes: &str,
+        base: &[u8],
+        ours: &[u8],
+        theirs: &[u8],
+    ) -> (tempfile::TempDir, PathBuf, String, String) {
         let temp = tempfile::TempDir::new().unwrap();
         let repo = temp.path().canonicalize().unwrap();
         crate::test_support::git_in(&repo, &["init", "-b", "main"]);
@@ -2802,7 +2811,7 @@ mod tests {
                 .to_string()
         };
         fs::write(repo.join(".gitattributes"), format!("f.txt {attributes}\n")).unwrap();
-        commit(b"base\n");
+        commit(base);
         crate::test_support::git_in(&repo, &["checkout", "-b", "feat"]);
         let feat = commit(theirs);
         crate::test_support::git_in(&repo, &["checkout", "main"]);
@@ -2993,6 +3002,114 @@ mod tests {
             assert_marker_check(&format!("{name}, ours"), refused, ours);
             let theirs = save(b"ours\n", &bytes, ConflictFileChoice::Theirs);
             assert_marker_check(&format!("{name}, theirs"), refused, theirs);
+        }
+    }
+
+    /// This repository has such a file: a test that writes conflicts out in full.
+    #[test]
+    fn a_side_may_keep_the_marker_lines_its_base_version_had() {
+        let source = include_str!("../../tests/stress_test.rs");
+        assert!(ConflictResolver::validate_marker_free(source, 7).is_err());
+        let edited = |by: &str| source.replacen("use ", &format!("// {by}\nuse "), 1);
+        let (ours, theirs) = (edited("ours"), edited("theirs"));
+        // One leftover marker more than the file is meant to have.
+        let leftover = format!("{theirs}>>>>>>> feature-calc\n");
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        for (what, base, ours, theirs, takes) in [
+            (
+                "both sides keep them",
+                source.as_bytes().to_vec(),
+                ours.as_bytes().to_vec(),
+                theirs.as_bytes().to_vec(),
+                [true, true],
+            ),
+            (
+                "in UTF-16",
+                utf16(source),
+                utf16(&ours),
+                utf16(&theirs),
+                [true, true],
+            ),
+            (
+                // `git diff --check` compares with the checkout, where theirs adds them.
+                "ours removed them",
+                source.as_bytes().to_vec(),
+                b"nothing\n".to_vec(),
+                theirs.as_bytes().to_vec(),
+                [true, true],
+            ),
+            (
+                "theirs has one more",
+                source.as_bytes().to_vec(),
+                ours.as_bytes().to_vec(),
+                leftover.into_bytes(),
+                [true, false],
+            ),
+            (
+                "the base had none",
+                b"base\n".to_vec(),
+                b"ours\n".to_vec(),
+                theirs.as_bytes().to_vec(),
+                [true, false],
+            ),
+        ] {
+            for (choice, bytes, takes) in [
+                (ConflictFileChoice::Ours, &ours, takes[0]),
+                (ConflictFileChoice::Theirs, &theirs, takes[1]),
+            ] {
+                let what = format!("{what}, {choice:?}");
+                // `-diff` would silence the check Git makes of the staged file.
+                let attributes = if base.contains(&0) { "-diff" } else { "diff" };
+                let (_temp, repo, tip, feat) =
+                    whole_file_conflict_from(attributes, &base, &ours, &theirs);
+                let path = repo.to_str().unwrap();
+                let summary = park(&repo, &tip, &feat, &[("f.txt", b"done\n")]);
+                let built = build_resolved_proposal_tree(
+                    path,
+                    &BuildProposalTreeRequest {
+                        proposal_ref: summary.ref_name,
+                        expected_proposal_commit_oid: None,
+                        target_tip_oid: None,
+                        resolutions: vec![ProposalFileResolution {
+                            file_path: "f.txt".into(),
+                            revision: None,
+                            choice: ProposalResolutionChoice::SessionChoice(choice.clone()),
+                        }],
+                    },
+                );
+                assert!(crate::test_support::git_merge_in(&repo, &["merge", "feat"]));
+                let saved = save(
+                    path,
+                    &ConflictSaveRequest {
+                        file_path: "f.txt".into(),
+                        revision: snapshot(path, "f.txt").unwrap().revision,
+                        choice,
+                    },
+                );
+                if !takes {
+                    for error in [built.unwrap_err(), saved.unwrap_err()] {
+                        let error = error.into_message();
+                        assert!(
+                            error.contains("conflict markers")
+                                && error.contains("conflict-marker-size"),
+                            "{what}: {error}"
+                        );
+                    }
+                    continue;
+                }
+                let tree = built
+                    .unwrap_or_else(|error| panic!("{what}, proposal: {}", error.into_message()))
+                    .tree_oid;
+                let saved = saved.unwrap_or_else(|error| {
+                    panic!("{what}, working tree: {}", error.into_message())
+                });
+                assert!(saved.staged, "{what}: {}", saved.message);
+                for object in [format!("{tree}:f.txt"), ":f.txt".into()] {
+                    let landed = git(&repo, &["cat-file", "blob", &object]).unwrap();
+                    assert!(landed == *bytes, "{what}: {object}");
+                }
+            }
         }
     }
 
