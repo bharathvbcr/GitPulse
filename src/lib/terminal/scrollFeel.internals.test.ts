@@ -38,7 +38,6 @@ describe("the xterm internals scrollFeel reads", () => {
       // Read while a full history drops lines.
       /this\._isSyncing=!0/,
       /this\._smoothScrolling=null/,
-      /setSmoothScrollDuration\(\w+\)\{this\._smoothScrollDuration=/,
       /getScrollDimensions\(\)\{/,
       /getScrollPosition\(\)\{/,
       /this\.to=\w+,this\.duration=\w+,this\.startTime=/,

@@ -15,19 +15,46 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 import "../src/lib/styles/terminal.css";
-import { createScrollFeel } from "../src/lib/terminal/scrollFeel";
+import { SUBROW_SETTLE_MS, createScrollFeel } from "../src/lib/terminal/scrollFeel";
 import { wheelEvent } from "./scrollBench";
 
 type Check = (name: string, assertion: () => unknown, detail?: () => unknown) => void;
 type Renderer = "webgl" | "dom";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * The timer that brings a shift to rest, held until a check lets it go: on a
+ * slow machine two frames can take longer than its 140 ms, and a check that
+ * looks at a shift would find it gone. `live` leaves it to the clock.
+ */
+const rest = (() => {
+  const set = globalThis.setTimeout;
+  const clear = globalThis.clearTimeout;
+  const waiting = new Map<number, () => void>();
+  let ids = -1;
+  let live = false;
+  return {
+    install() {
+      globalThis.setTimeout = ((run: () => void, ms?: number, ...more: unknown[]) => {
+        if (live || ms !== SUBROW_SETTLE_MS) return set(run, ms, ...more);
+        waiting.set(ids, run);
+        ids -= 1;
+        return ids + 1;
+      }) as typeof setTimeout;
+      globalThis.clearTimeout = ((id?: number) => { if (id === undefined || !waiting.delete(id)) clear(id); }) as typeof clearTimeout;
+    },
+    remove() { globalThis.setTimeout = set; globalThis.clearTimeout = clear; },
+    release() { const due = [...waiting.values()]; waiting.clear(); for (const run of due) run(); },
+    async whileLive<T>(work: () => Promise<T>): Promise<T> { live = true; try { return await work(); } finally { live = false; } },
+  };
+})();
 const frames = async (n: number) => { for (let i = 0; i < n; i += 1) await new Promise(requestAnimationFrame); };
 const label = (n: number) => `row-${String(n).padStart(4, "0")}`;
 
-async function open(host: HTMLElement, renderer: Renderer, scrollback = 2_000) {
+async function open(host: HTMLElement, renderer: Renderer, { scrollback = 2_000, fontSize = 13, enabled = true } = {}) {
   const term = new Terminal({
-    cols: 60, rows: 20, scrollback, fontFamily: "Menlo, monospace", fontSize: 13, lineHeight: 1.15,
+    cols: 60, rows: 20, scrollback, fontFamily: "Menlo, monospace", fontSize, lineHeight: 1.15,
     allowProposedApi: true, smoothScrollDuration: 150,
   });
   const search = new SearchAddon();
@@ -41,7 +68,7 @@ async function open(host: HTMLElement, renderer: Renderer, scrollback = 2_000) {
     const { active } = term.buffer;
     for (let i = start; i <= end; i += 1) drawnText[i] = active.getLine(active.viewportY + i)?.translateToString(true) ?? "";
   });
-  const feel = createScrollFeel(term);
+  const feel = createScrollFeel(term, { enabled: () => enabled });
   const write = (text: string) => new Promise<void>((resolve) => term.write(text, resolve));
   await write(Array.from({ length: 300 }, (_, i) => `${label(i)} text https://example.test/${i}`).join("\r\n"));
   await frames(3);
@@ -59,7 +86,11 @@ async function open(host: HTMLElement, renderer: Renderer, scrollback = 2_000) {
     return { text: drawnText[index] ?? "", top, height: cell() };
   };
   /** xterm's own scroll position, px. It moves about 1.25 px for each of a wheel event's. */
-  const position = () => (Reflect.get(term, "_core") as { _viewport: { _scrollableElement: { getScrollPosition(): { scrollTop: number } } } })._viewport._scrollableElement.getScrollPosition().scrollTop;
+  const scrollable = (Reflect.get(term, "_core") as { _viewport: { _scrollableElement: { getScrollPosition(): { scrollTop: number }; setScrollPosition(to: { scrollTop: number }): void } } })._viewport._scrollableElement;
+  const position = () => scrollable.getScrollPosition().scrollTop;
+  const moveTo = (scrollTop: number) => { scrollable.setScrollPosition({ scrollTop }); };
+  /** How far down the page the text itself is, whatever its rows are numbered now. */
+  const place = () => { const row = seen(); return row.top - Number(row.text.slice(4, 8)) * cell(); };
   const trackpad = (deltaY: number) => { screen.dispatchEvent(wheelEvent(deltaY, 3)); };
   /** Scrolls back until the rows on screen rest on no row boundary; the shift eases away 140 ms later. */
   const between = async () => {
@@ -72,7 +103,9 @@ async function open(host: HTMLElement, renderer: Renderer, scrollback = 2_000) {
   };
   /** The shift is over, its easing included; a check after this fails if it never is. */
   const settled = async () => {
-    await sleep(250);
+    await frames(1);
+    rest.release();
+    await frames(2);
     const end = performance.now() + 2_000;
     while (shift() !== 0 && performance.now() < end) await frames(1);
     await frames(2);
@@ -82,7 +115,7 @@ async function open(host: HTMLElement, renderer: Renderer, scrollback = 2_000) {
     (document.elementFromPoint(x, y) ?? screen).dispatchEvent(new event(type, { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, ...more }));
   };
   const cellWidth = () => screen.getBoundingClientRect().width / term.cols;
-  return { term, search, feel, write, screen, cell, cellWidth, shift, seen, position, trackpad, between, settled, point, close() { feel.detach(); term.dispose(); host.replaceChildren(); } };
+  return { term, search, feel, write, screen, cell, cellWidth, shift, seen, place, position, moveTo, trackpad, between, settled, point, close() { feel.detach(); term.dispose(); host.replaceChildren(); } };
 }
 
 export async function shiftChecks(host: HTMLElement, check: Check) {
@@ -92,6 +125,7 @@ export async function shiftChecks(host: HTMLElement, check: Check) {
     globalThis.matchMedia = (query) => Object.defineProperty(systemMatchMedia.call(globalThis, query), "matches", { value: query.includes("prefers-reduced-motion") && matches });
   };
   preferReducedMotion(false);
+  rest.install();
   const webgl = document.createElement("canvas").getContext("webgl2");
   check("this browser can create a WebGL2 context (half of the checks below need one)", () => !!webgl);
   for (const renderer of webgl ? ["dom", "webgl"] as const : ["dom"] as const) {
@@ -124,8 +158,28 @@ export async function shiftChecks(host: HTMLElement, check: Check) {
       named("the next scroll starts from where the rows rest, with no jump", () => step > 0 && Math.abs(step - (from - t.position())) < 0.6, () => ({ step, asked: from - t.position() }));
     }
 
-    for (const [way, delta] of [["up", -1], ["down", 1]] as const) {
-      const place = () => { const row = t.seen(); return row.top - Number(row.text.slice(4, 8)) * t.cell(); };
+    {
+      // On again before the easing ended: from where the rows are, not from where they were going.
+      let worst = 0;
+      let caught = 0;
+      for (let i = 0; i < 5; i += 1) {
+        t.trackpad(-3);
+        await frames(2);
+        rest.release();
+        await frames(3);
+        const under = t.shift() !== 0;
+        const at = t.place();
+        const from = t.position();
+        t.trackpad(-2);
+        const rests = Math.round(from / t.cell()) * t.cell() === from;
+        await frames(2);
+        if (under && rests) { caught += 1; worst = Math.max(worst, Math.abs(t.place() - at - 2.5)); }
+        await t.settled();
+      }
+      named("scrolling on while the rows ease to rest skips nothing", () => worst < 0.7, () => ({ worst, caught }));
+    }
+    for (const [way, delta] of [["up", -1], ["down", 1]] as const) await rest.whileLive(async () => {
+      const { place } = t;
       let back = 0;
       for (let i = 0; i < 6; i += 1) {
         for (let k = 0; k < 4; k += 1) { t.trackpad(delta * (2.7 + i * 0.9)); await frames(1); }
@@ -139,7 +193,23 @@ export async function shiftChecks(host: HTMLElement, check: Check) {
         }
       }
       named(`a scroll ${way} comes to rest without drifting back`, () => back < 0.6 && t.shift() === 0, () => ({ back, shift: t.shift() }));
-    }
+    });
+    for (const [where, up] of [["at the bottom", 0], ["further up", -60]] as const) await rest.whileLive(async () => {
+      term.scrollLines(up === 0 ? 10_000 : up);
+      await t.settled();
+      const lines = term.buffer.active.baseY;
+      t.trackpad(-3);
+      await t.write("\r\nprinting");
+      // One line a frame, never 140 ms apart: the shift has to end by itself.
+      const end = performance.now() + 900;
+      let printed = 0;
+      while (performance.now() < end) { void t.write(`\r\nprinting ${printed++}`); await frames(1); }
+      const shift = t.shift();
+      const { viewportY, baseY } = term.buffer.active;
+      named(`${where}, a nudge comes to rest while a program keeps printing`, () => baseY > lines + 10 && shift === 0 && (up !== 0 || viewportY === baseY), () => ({ shift, printed, viewportY, baseY }));
+    });
+    term.scrollToLine(240);
+    await t.settled();
 
     // ---- Selecting, clicking
     for (const [where, fraction] of [["upper", 0.12], ["lower", 0.88]] as const) {
@@ -291,15 +361,15 @@ export async function shiftChecks(host: HTMLElement, check: Check) {
 
   // A full history drops a line for every new one, and xterm answers each with
   // a whole-row position: a slow scroll and a glide were lost to it.
-  const travelled = async (scrollback: number, input: "trackpad" | "wheel") => {
-    const t = await open(host, "dom", scrollback);
-    // The row's own number and its place: how far the text itself has moved.
-    const place = () => { const row = t.seen(); return row.top - Number(row.text.slice(4, 8)) * t.cell(); };
+  const travelled = async (scrollback: number, input: "trackpad" | "wheel", enabled = true) => {
+    const t = await open(host, "dom", { scrollback, enabled });
+    const { place } = t;
     t.term.scrollLines(-60);
     await t.settled();
     const start = place();
     let last = start;
     let largest = 0;
+    let shifted = 0;
     for (let i = 0; i < 40; i += 1) {
       void t.write(`\r\n${label(300 + i * 2)}\r\n${label(301 + i * 2)}`);
       if (input === "trackpad") t.trackpad(-4);
@@ -307,9 +377,10 @@ export async function shiftChecks(host: HTMLElement, check: Check) {
       await frames(1);
       largest = Math.max(largest, Math.abs(place() - last));
       last = place();
+      shifted = Math.max(shifted, Math.abs(t.shift()));
     }
     await t.settled();
-    const result = { moved: place() - start, largest, cell: t.cell() };
+    const result = { moved: place() - start, largest, shifted, cell: t.cell() };
     t.close();
     return result;
   };
@@ -317,13 +388,19 @@ export async function shiftChecks(host: HTMLElement, check: Check) {
     const roomy = await travelled(2_000, input);
     const full = await travelled(200, input);
     check(`${input}: scrolls as far while output streams into a full history as into one with room`, () => roomy.moved > 2 * roomy.cell && Math.abs(full.moved - roomy.moved) <= roomy.cell + 0.6, () => JSON.stringify({ roomy, full }));
-    if (input === "trackpad") check("trackpad: and in steps smaller than a row", () => full.largest < full.cell * 0.8, () => JSON.stringify(full));
+    if (input === "trackpad") check("trackpad: and in even steps, not whole rows, in both", () => full.largest < full.cell * 0.5 && roomy.largest < roomy.cell * 0.5, () => JSON.stringify({ roomy, full }));
   }
+  {
+    const off = await travelled(200, "trackpad", false);
+    check("with the setting off nothing is shifted, and a full history still scrolls", () => off.shifted === 0 && off.moved > 5 * off.cell, () => JSON.stringify(off));
+  }
+
   // Reading further up while old lines are dropped: the text under the eye stays
   // where it is, at rest on a row and after a scroll came to rest again.
-  for (const renderer of webgl ? ["dom", "webgl"] as const : ["dom"] as const) {
-    const t = await open(host, renderer, 200);
-    const place = () => { const row = t.seen(); return row.top - Number(row.text.slice(4, 8)) * t.cell(); };
+  // 15 px text has rows of half a pixel's height on a display of ratio 2.
+  for (const renderer of webgl ? ["dom", "webgl"] as const : ["dom"] as const) for (const fontSize of [13, 15]) {
+    const t = await open(host, renderer, { scrollback: 200, fontSize });
+    const { place } = t;
     t.term.scrollLines(-40);
     await t.settled();
     let next = 300;
@@ -341,15 +418,25 @@ export async function shiftChecks(host: HTMLElement, check: Check) {
       return { most, left: Math.abs(place() - began), dropped: from - t.term.buffer.active.viewportY };
     };
     const resting = await strays(60);
-    check(`${renderer}: text being read stays put while a full history drops lines`, () => resting.dropped === 60 && resting.most < 0.6 && resting.left < 0.6, () => JSON.stringify(resting));
-    t.trackpad(-7);
-    await t.settled();
-    const after = await strays(60);
-    check(`${renderer}: and still does after a scroll came to rest`, () => after.dropped === 60 && after.most < 0.6 && after.left < 0.6, () => JSON.stringify(after));
+    check(`${renderer}, ${fontSize} px: text being read stays put while a full history drops lines`, () => resting.dropped === 60 && resting.most < 0.6 && resting.left < 0.6, () => JSON.stringify(resting));
+    // At places between two rows, held there; just off the middle is where a
+    // rounding error turns into another row.
+    const worst = { most: 0, left: 0, dropped: 0, places: 0 };
+    for (const part of [-0.49, -0.3, -0.1, 0.1, 0.3, 0.49]) {
+      t.moveTo((t.term.buffer.active.viewportY + part) * t.cell());
+      await frames(2);
+      if (t.shift() === 0) continue;
+      const here = await strays(6);
+      worst.most = Math.max(worst.most, here.most);
+      worst.left = Math.max(worst.left, here.left);
+      worst.dropped += here.dropped;
+      worst.places += 1;
+    }
+    check(`${renderer}, ${fontSize} px: and between two rows`, () => worst.places === 6 && worst.dropped === worst.places * 6 && worst.most < 0.6 && worst.left < 0.6, () => JSON.stringify(worst));
     t.close();
   }
   {
-    const t = await open(host, "dom", 200);
+    const t = await open(host, "dom", { scrollback: 200 });
     t.trackpad(-3);
     await t.settled();
     const { viewportY, baseY } = t.term.buffer.active;
@@ -367,5 +454,5 @@ export async function shiftChecks(host: HTMLElement, check: Check) {
     for (let i = 0; i < 12; i += 1) { t.trackpad(-7.3); await frames(1); if (t.shift() !== 0) shifts += 1; }
     check("reduced motion: the view scrolls by whole rows and is never shifted", () => shifts === 0 && t.term.buffer.active.viewportY < t.term.buffer.active.baseY, () => ({ shifts }));
     t.close();
-  } finally { globalThis.matchMedia = systemMatchMedia; }
+  } finally { globalThis.matchMedia = systemMatchMedia; rest.remove(); }
 }

@@ -267,19 +267,15 @@ describe("sub-row pixel scrolling", () => {
       if (row !== active.viewportY) { active.viewportY = row; queue._rowStart = 0; queue._rowEnd = 9; }
       scrolled?.({ scrollTop, inSmoothScrolling });
     };
-    const calls: Array<{ scrollTop: number; reuseAnimation?: boolean; ms?: number }> = [];
-    const model = {
-      _smoothScrolling: null as { to: { scrollTop: number }; startTime: number; duration: number } | null,
-      _smoothScrollDuration: 150,
-      setSmoothScrollDuration(ms: number) { this._smoothScrollDuration = ms; },
-    };
+    const model = { _smoothScrolling: null as { to: { scrollTop: number }; startTime: number; duration: number } | null };
     const scrollable = {
       _scrollable: model,
       onScroll: (run: typeof scrolled) => { scrolled = run; return { dispose: () => { scrolled = null; } }; },
       getScrollPosition: () => at,
       getScrollDimensions: () => ({ height: 10 * cell.height, scrollHeight: furthest + 10 * cell.height }),
       setScrollPosition(update: { scrollTop: number; reuseAnimation?: boolean }) {
-        if (update.reuseAnimation) { calls.push({ ...update, ms: model._smoothScrollDuration }); return; }
+        // As `SmoothScrollingOperation.start` does: 10 ms are taken to have passed.
+        if (update.reuseAnimation) { model._smoothScrolling = { to: { scrollTop: update.scrollTop }, startTime: Date.now() - 10, duration: 160 }; return; }
         model._smoothScrolling = null;
         scroll(update.scrollTop);
       },
@@ -309,8 +305,19 @@ describe("sub-row pixel scrolling", () => {
       scrollLines: () => {},
     });
     return {
-      feel, log, style, active, modes, listeners, scroll, at, cell, draw, calls, model,
+      feel, log, style, active, modes, listeners, scroll, at, cell, draw, model, scrollable,
       patched: () => scrollable.setScrollPosition !== plain,
+      /** A new line while there is room: the range grows, and at the bottom xterm follows. */
+      addLine() {
+        const follows = active.viewportY === active.baseY;
+        active.baseY += 1;
+        furthest += cell.height;
+        viewport._isSyncing = true;
+        try {
+          scrolled?.({ scrollTop: at.scrollTop });
+          if (follows) { active.viewportY += 1; queue._rowStart = 0; queue._rowEnd = 9; scrollable.setScrollPosition({ scrollTop: active.viewportY * cell.height }); }
+        } finally { viewport._isSyncing = false; }
+      },
       /** A new line drops the oldest: the same text is a row lower in number, and xterm asks for that whole row. */
       dropLine() {
         active.viewportY -= 1;
@@ -325,7 +332,7 @@ describe("sub-row pixel scrolling", () => {
 
   it("holds a trackpad's shift until xterm drew the rows it belongs to, and asks for no draw of its own", () => {
     // Shifting first left the old rows at the new offset for a frame: a jump back of almost a row.
-    // Drawing inside the event cost 6-7 ms of every event, 15-17 at the 95th percentile.
+    // A draw of its own would be made inside the wheel event, on top of xterm's.
     const r = rig();
     r.scroll(596);
     expect(r.log).toEqual(["shift 4.00"]);
@@ -348,9 +355,43 @@ describe("sub-row pixel scrolling", () => {
 
   it("costs nothing while output carries the view along at the tail", () => {
     const r = rig();
-    for (const px of [615, 630, 645]) { r.scroll(px); r.frame(); }
-    expect(r.log).toEqual(["draw 41", "draw 42", "draw 43"]);
+    r.scroll(750);
+    for (let i = 0; i < 3; i += 1) { r.addLine(); r.frame(); }
+    expect(r.log).toEqual(["draw 51", "draw 52", "draw 53"]);
     r.feel.detach();
+  });
+
+  it("holds the shift through new lines until it is time to rest", () => {
+    for (const from of [750, 600]) {
+      const r = rig();
+      r.scroll(from);
+      r.frame();
+      r.scroll(from - 4);
+      for (let i = 0; i < 5; i += 1) { r.addLine(); r.draw(); }
+      expect(r.style.transform, String(from)).toBe("translate3d(0, 4.00px, 0)");
+      r.feel.detach();
+    }
+  });
+
+  it("comes to rest while lines keep coming, at the bottom and further up", () => {
+    vi.useFakeTimers();
+    try {
+      for (const [from, by] of [[750, -4], [600, 4]]) {
+        const r = rig();
+        r.scroll(from);
+        r.frame();
+        r.scroll(from + by);
+        expect(r.style.transform).not.toBe("");
+        // Each line raises the event of a scroll; taken for one, the shift stayed for as long as a build printed.
+        for (let i = 0; i < 30; i += 1) { r.addLine(); r.frame(); vi.advanceTimersByTime(16); }
+        expect(r.style.transform, String(from)).toBe("");
+        expect(r.active.viewportY, String(from)).toBe(from === 750 ? 80 : 41);
+        expect(vi.getTimerCount()).toBe(0);
+        r.feel.detach();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("comes to rest on the next row the way it was going, never back", () => {
@@ -412,35 +453,61 @@ describe("sub-row pixel scrolling", () => {
     expect(r.patched()).toBe(false);
   });
 
-  it("loses no part of it to rounding when rows are not whole pixels high", () => {
-    const r = rig();
-    r.cell.height = 17.3;
-    r.draw();
-    r.scroll(Math.round(40 * 17.3) - 4);
-    const part = r.at.scrollTop - 40 * 17.3;
-    for (let i = 0; i < 35; i += 1) r.dropLine();
-    expect(Math.abs(r.at.scrollTop - 5 * 17.3 - part)).toBeLessThanOrEqual(0.5);
-    r.feel.detach();
+  it("keeps the text on its row from every place between two, at the row heights text sizes give", () => {
+    // Rounded to whole pixels, a place near the middle became the next row.
+    for (const height of [12, 12.5, 14.5, 17, 20.5, 21.5, 27.5]) {
+      for (let part = -0.49; part < 0.5; part += 0.02) {
+        const r = rig();
+        r.cell.height = height;
+        r.draw();
+        r.scroll((40 + part) * height);
+        for (let i = 0; i < 30; i += 1) r.dropLine();
+        const where = `${height} px, ${part.toFixed(2)} of a row`;
+        expect(r.active.viewportY, where).toBe(10);
+        expect(r.at.scrollTop, where).toBeCloseTo((10 + part) * height, 6);
+        r.feel.detach();
+      }
+    }
   });
 
   it("lets a glide run on when a full history drops lines: the rest of the way in the rest of the time", () => {
     vi.useFakeTimers();
     try {
       const r = rig();
+      const began = Date.now() - 60;
       r.scroll(590, true);
-      r.model._smoothScrolling = { to: { scrollTop: 540 }, startTime: Date.now() - 60, duration: 160 };
-      r.dropLine();
-      expect(r.at.scrollTop).toBe(575);
-      expect(r.calls).toEqual([{ reuseAnimation: true, scrollTop: 525, ms: 100 }]);
-      expect(r.model._smoothScrollDuration).toBe(150);
+      const moved = Date.now();
+      r.model._smoothScrolling = { to: { scrollTop: 540 }, startTime: began, duration: 160 };
+      vi.advanceTimersByTime(7);
+      // However many lines there are between two frames, it is the same glide: from
+      // where it last moved, ending when it would have.
+      for (let i = 1; i <= 3; i += 1) {
+        r.dropLine();
+        expect(r.at.scrollTop).toBe(590 - i * 15);
+        expect(r.model._smoothScrolling).toEqual({ to: { scrollTop: 540 - i * 15 }, startTime: moved, duration: 100 });
+      }
       // On its way to the bottom it still ends at the bottom.
       r.model._smoothScrolling = { to: { scrollTop: 750 }, startTime: Date.now(), duration: 160 };
       r.dropLine();
-      expect(r.calls[1].scrollTop).toBe(750);
+      expect(r.model._smoothScrolling.to.scrollTop).toBe(750);
       r.feel.detach();
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("lets xterm follow its buffer even if carrying fails", () => {
+    // An exception there would leave xterm's own flag set, and it would never follow again.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const r = rig();
+    r.scroll(596);
+    r.scrollable.getScrollDimensions = () => { throw new Error("another xterm"); };
+    r.dropLine();
+    expect(r.at.scrollTop).toBe(39 * 15);
+    expect(warn).toHaveBeenCalledOnce();
+    expect(r.patched()).toBe(false);
+    warn.mockRestore();
+    r.feel.detach();
   });
 
   it("returns to the bottom from a nudge there: a row up would stop following output", () => {

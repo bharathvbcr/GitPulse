@@ -3560,14 +3560,18 @@ Median change of speed between two frames, px (lower is steadier); median of the
 | trackpad, light output | 18.0 | 3.5 [2.0-5.0] | 17.0 | 3.0 [2.0-9.0] |
 | trackpad, heavy output | 18.0 | 2.0 [2.0-9.0] | 17.0 | 3.0 [2.0-7.0] |
 
+- The table is from the version before review. Three more rounds with WebGL after its fixes: 1.0 to 5.0 after, better in all 36 pairs, load 6.6 to 12.7.
 - Better in every round of every row; the DOM renderer's rows are alike (1.0 to 4.0 after).
-- Frame times did not move: p50 16 to 17 ms and p95 16.7 to 19 ms in both arms. Frames over 33 ms: none before; after, median 0% and at most 0.9% (one frame) in any round.
-- Time inside a wheel event stays at 1 ms or less at p95 in both arms. An earlier version that drew inside the event took 6 to 7 ms at p50 and 15 to 17 ms at p95.
-- **The cost:** a strip at the top or bottom edge, in the terminal's background colour, is uncovered while a shift is on: up to 9 px while scrolling, and up to 13 px (it can come near a whole row) in the 90 ms it eases to rest. xterm draws no spare row to put there.
+- Frame times are close but not all equal: p50 16 to 17 ms and p95 16.7 to 19 ms in both arms, but in 7 of the 72 WebGL pairs of the first run the shifted arm had one frame over 33 ms and the other none, and in no pair the reverse. In the 36 pairs of the second run it was 1 and 1.
+- Time inside a wheel event stays at 1 ms or less at p95 in both arms.
+- Output speed is within the noise of the release branch at the bottom, while scrolling back and with the history growing (11 pairs each; medians within 2.3%).
+- **The cost:** a strip at the top or bottom edge, in the terminal's background colour, is uncovered while a shift is on: up to 9 px while scrolling, and up to 16 px (nearly a whole row) in the 90 ms it eases to rest. xterm draws no spare row to put there.
 
 **A bug in xterm, fixed on the way.** After a font size change xterm's scroll position still counts the old rows' pixels. In plain xterm 6.1.0-beta.340, scrolled back to row 250, a 3 px scroll after 13 px to 17 px text went to row 187. The position and range are now measured again at the first draw with the new height.
 
-**Scrolling was dead once the history was full.** With a full history each new line drops the oldest, and xterm answers each one by setting its position to a whole row, which ends the glide under way and discards any part of a row. While a program printed 2 lines a frame, a wheel notch (51 px with room in the history) and a slow trackpad scroll both moved the text 0 px, in WebKit and Chrome. `scrollFeel.ts` now carries the part of a row, and the rest of the glide, across that. The page below checks both inputs against the same scroll in a history with room, and that text being read stays put while lines are dropped.
+**Scrolling was dead once the history was full.** With a full history each new line drops the oldest, and xterm answers each one by setting its position to a whole row, which ends the glide under way and discards any part of a row. While a program printed 2 lines a frame, a wheel notch (51 px with room in the history) and a slow trackpad scroll both moved the text 0 px, in WebKit and Chrome. `scrollFeel.ts` now carries the part of a row, and the rest of the glide, across that. The page below checks both inputs against the same scroll in a history with room, and that text being read stays put while lines are dropped, at rest and between two rows. The position carried is not rounded: near the middle between two rows a whole pixel is another row, and on a display of ratio 2 the rows of 8 of the 15 text sizes (10, 11, 15, 16 and 20 to 23 px) are half pixels high.
+
+Every new line also raises xterm's scroll event, for the longer range or for following the bottom. Neither is a scroll: taken for one, a shift never came to rest while a program printed.
 
 **Checks.** `harness/terminal-shift.html` runs a real xterm in both engines and with both renderers, resting between two rows: selection, links, search highlight, cursor (DOM renderer only), the last row, following output, the alternate screen, mouse reporting, font size, resize, reduced motion, and that nothing is drawn or restyled at rest.
 

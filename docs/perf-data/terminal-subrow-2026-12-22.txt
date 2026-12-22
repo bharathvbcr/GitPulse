@@ -237,3 +237,161 @@ webkit webgl 40 wheel True n 6
    ev95     before    0.0 [0.0-1.0]  after    0.5 [0.0-1.0]  worse 2/6 better 1/6
    evmax    before    1.0 [1.0-1.0]  after    1.0 [0.0-1.0]  worse 0/6 better 1/6
    gap      before    0.0 [0.0-0.0]  after    8.9 [8.7-9.0]  worse 6/6 better 0/6
+
+============================================================
+Second run, 3 rounds, WebGL only, on the version after review (shift comes to rest while output streams; no rounding while lines are dropped).
+
+engine renderer lines-per-16ms round, 1-minute load when the page ended
+webkit webgl 2 0 load 12.71
+webkit webgl 40 0 load 10.23
+chrome webgl 2 0 load 8.28
+chrome webgl 40 0 load 7.75
+webkit webgl 2 1 load 8.01
+webkit webgl 40 1 load 8.35
+chrome webgl 2 1 load 7.38
+chrome webgl 40 1 load 9.77
+webkit webgl 2 2 load 8.83
+webkit webgl 40 2 load 8.23
+chrome webgl 2 2 load 6.62
+chrome webgl 40 2 load 6.78
+
+chrome webgl 2 pixel False n 3
+   jerk     before   17.0 [17.0-17.0]  after    1.0 [1.0-6.0]  worse 0/3 better 3/3
+   back     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   frame50  before   16.7 [16.7-16.7]  after   16.7 [16.7-16.7]  worse 2/3 better 0/3
+   frame95  before   16.8 [16.7-16.8]  after   16.7 [16.7-16.7]  worse 0/3 better 2/3
+   over33   before    0.0 [0.0-0.9]  after    0.0 [0.0-0.0]  worse 0/3 better 1/3
+   ev50     before    0.1 [0.1-0.1]  after    0.1 [0.1-0.1]  worse 0/3 better 0/3
+   ev95     before    0.2 [0.2-0.2]  after    0.2 [0.1-0.2]  worse 1/3 better 1/3
+   evmax    before    0.2 [0.2-0.3]  after    0.2 [0.2-0.2]  worse 0/3 better 1/3
+   gap      before    0.0 [0.0-0.0]  after   11.0 [11.0-13.0]  worse 3/3 better 0/3
+chrome webgl 2 pixel True n 3
+   jerk     before   17.0 [17.0-17.0]  after    3.0 [3.0-4.0]  worse 0/3 better 3/3
+   back     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   frame50  before   16.7 [16.7-16.7]  after   16.7 [16.7-16.7]  worse 1/3 better 1/3
+   frame95  before   16.7 [16.7-16.7]  after   16.7 [16.7-16.8]  worse 1/3 better 1/3
+   over33   before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev50     before    0.1 [0.1-0.1]  after    0.1 [0.1-0.1]  worse 0/3 better 0/3
+   ev95     before    0.2 [0.1-0.2]  after    0.2 [0.2-0.2]  worse 1/3 better 1/3
+   evmax    before    0.2 [0.2-0.5]  after    0.3 [0.2-0.7]  worse 1/3 better 1/3
+   gap      before    0.0 [0.0-0.0]  after   10.0 [9.0-14.0]  worse 3/3 better 0/3
+chrome webgl 2 wheel False n 3
+   jerk     before   17.0 [17.0-17.0]  after    2.9 [2.9-3.1]  worse 0/3 better 3/3
+   back     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   frame50  before   16.7 [16.7-16.7]  after   16.7 [16.7-16.7]  worse 0/3 better 1/3
+   frame95  before   16.7 [16.7-16.8]  after   16.7 [16.7-16.8]  worse 1/3 better 0/3
+   over33   before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev50     before    0.1 [0.0-0.1]  after    0.0 [0.0-0.1]  worse 0/3 better 1/3
+   ev95     before    0.2 [0.1-0.2]  after    0.1 [0.1-0.2]  worse 0/3 better 2/3
+   evmax    before    0.4 [0.4-0.6]  after    0.2 [0.2-0.3]  worse 0/3 better 3/3
+   gap      before    0.0 [0.0-0.0]  after    8.4 [8.4-8.5]  worse 3/3 better 0/3
+chrome webgl 2 wheel True n 3
+   jerk     before   17.0 [17.0-17.0]  after    2.9 [2.9-3.1]  worse 0/3 better 3/3
+   back     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   frame50  before   16.7 [16.7-16.7]  after   16.7 [16.7-16.7]  worse 0/3 better 1/3
+   frame95  before   16.7 [16.7-16.7]  after   16.8 [16.7-16.8]  worse 2/3 better 0/3
+   over33   before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev50     before    0.0 [0.0-0.1]  after    0.0 [0.0-0.1]  worse 1/3 better 1/3
+   ev95     before    0.1 [0.1-0.1]  after    0.2 [0.1-0.2]  worse 2/3 better 0/3
+   evmax    before    0.2 [0.1-0.2]  after    0.2 [0.2-0.2]  worse 2/3 better 0/3
+   gap      before    0.0 [0.0-0.0]  after    8.4 [8.2-8.4]  worse 3/3 better 0/3
+chrome webgl 40 pixel True n 3
+   jerk     before   17.0 [17.0-17.0]  after    5.0 [4.0-5.0]  worse 0/3 better 3/3
+   back     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   frame50  before   16.7 [16.7-16.7]  after   16.7 [16.7-16.7]  worse 1/3 better 1/3
+   frame95  before   16.8 [16.8-16.8]  after   16.8 [16.7-16.8]  worse 1/3 better 1/3
+   over33   before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev50     before    0.1 [0.1-0.1]  after    0.1 [0.1-0.1]  worse 0/3 better 0/3
+   ev95     before    0.2 [0.2-0.2]  after    0.2 [0.2-0.2]  worse 1/3 better 0/3
+   evmax    before    0.2 [0.2-0.5]  after    0.3 [0.2-0.5]  worse 1/3 better 1/3
+   gap      before    0.0 [0.0-0.0]  after   11.0 [9.0-11.0]  worse 3/3 better 0/3
+chrome webgl 40 wheel True n 3
+   jerk     before   17.0 [17.0-17.0]  after    2.9 [2.9-3.0]  worse 0/3 better 3/3
+   back     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   frame50  before   16.7 [16.7-16.7]  after   16.7 [16.7-16.7]  worse 0/3 better 1/3
+   frame95  before   16.8 [16.7-16.8]  after   16.7 [16.7-16.8]  worse 0/3 better 1/3
+   over33   before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev50     before    0.0 [0.0-0.1]  after    0.0 [0.0-0.0]  worse 0/3 better 1/3
+   ev95     before    0.1 [0.1-0.2]  after    0.1 [0.1-0.2]  worse 2/3 better 1/3
+   evmax    before    0.3 [0.2-0.3]  after    0.2 [0.1-0.2]  worse 0/3 better 3/3
+   gap      before    0.0 [0.0-0.0]  after    8.4 [8.4-8.5]  worse 3/3 better 0/3
+webkit webgl 2 pixel False n 3
+   jerk     before   18.0 [18.0-18.0]  after    1.0 [1.0-2.0]  worse 0/3 better 3/3
+   back     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   frame50  before   17.0 [16.0-17.0]  after   16.0 [16.0-17.0]  worse 0/3 better 1/3
+   frame95  before   19.0 [19.0-19.0]  after   19.0 [19.0-19.0]  worse 0/3 better 0/3
+   over33   before    0.0 [0.0-0.0]  after    0.0 [0.0-0.9]  worse 1/3 better 0/3
+   ev50     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev95     before    1.0 [0.0-1.0]  after    1.0 [1.0-1.0]  worse 1/3 better 0/3
+   evmax    before    1.0 [1.0-1.0]  after    1.0 [1.0-1.0]  worse 0/3 better 0/3
+   gap      before    0.0 [0.0-0.0]  after   12.0 [10.0-16.0]  worse 3/3 better 0/3
+webkit webgl 2 pixel True n 3
+   jerk     before   18.0 [18.0-18.0]  after    1.0 [1.0-1.0]  worse 0/3 better 3/3
+   back     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   frame50  before   17.0 [17.0-17.0]  after   17.0 [17.0-17.0]  worse 0/3 better 0/3
+   frame95  before   19.0 [18.0-19.0]  after   19.0 [19.0-19.0]  worse 1/3 better 0/3
+   over33   before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev50     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev95     before    1.0 [0.0-1.0]  after    1.0 [1.0-1.0]  worse 1/3 better 0/3
+   evmax    before    1.0 [1.0-1.0]  after    1.0 [1.0-1.0]  worse 0/3 better 0/3
+   gap      before    0.0 [0.0-0.0]  after   12.0 [11.0-13.0]  worse 3/3 better 0/3
+webkit webgl 2 wheel False n 3
+   jerk     before   18.0 [18.0-18.0]  after    3.6 [3.4-3.9]  worse 0/3 better 3/3
+   back     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   frame50  before   16.0 [16.0-17.0]  after   16.0 [16.0-16.0]  worse 0/3 better 1/3
+   frame95  before   19.0 [19.0-19.0]  after   19.0 [19.0-19.0]  worse 0/3 better 0/3
+   over33   before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev50     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev95     before    0.0 [0.0-1.0]  after    1.0 [0.0-1.0]  worse 2/3 better 1/3
+   evmax    before    1.0 [1.0-1.0]  after    1.0 [1.0-1.0]  worse 0/3 better 0/3
+   gap      before    0.0 [0.0-0.0]  after    8.9 [8.9-8.9]  worse 3/3 better 0/3
+webkit webgl 2 wheel True n 3
+   jerk     before   18.0 [18.0-18.0]  after    3.4 [2.9-3.5]  worse 0/3 better 3/3
+   back     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   frame50  before   17.0 [17.0-17.0]  after   17.0 [17.0-17.0]  worse 0/3 better 0/3
+   frame95  before   19.0 [19.0-19.0]  after   19.0 [19.0-19.0]  worse 0/3 better 0/3
+   over33   before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev50     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev95     before    0.0 [0.0-1.0]  after    1.0 [1.0-1.0]  worse 2/3 better 0/3
+   evmax    before    1.0 [1.0-1.0]  after    1.0 [1.0-1.0]  worse 0/3 better 0/3
+   gap      before    0.0 [0.0-0.0]  after    8.9 [8.9-8.9]  worse 3/3 better 0/3
+webkit webgl 40 pixel True n 3
+   jerk     before   18.0 [18.0-18.0]  after    3.0 [1.0-3.6]  worse 0/3 better 3/3
+   back     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   frame50  before   17.0 [17.0-17.0]  after   17.0 [17.0-17.0]  worse 0/3 better 0/3
+   frame95  before   19.0 [19.0-19.0]  after   19.0 [18.0-19.0]  worse 0/3 better 1/3
+   over33   before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev50     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev95     before    1.0 [1.0-1.0]  after    1.0 [0.0-1.0]  worse 0/3 better 1/3
+   evmax    before    1.0 [1.0-1.0]  after    1.0 [1.0-1.0]  worse 0/3 better 0/3
+   gap      before    0.0 [0.0-0.0]  after   11.0 [9.0-11.0]  worse 3/3 better 0/3
+webkit webgl 40 wheel True n 3
+   jerk     before   18.0 [18.0-18.0]  after    3.3 [3.0-3.4]  worse 0/3 better 3/3
+   back     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   frame50  before   17.0 [17.0-17.0]  after   17.0 [17.0-17.0]  worse 0/3 better 0/3
+   frame95  before   19.0 [19.0-19.0]  after   19.0 [18.0-19.0]  worse 0/3 better 1/3
+   over33   before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev50     before    0.0 [0.0-0.0]  after    0.0 [0.0-0.0]  worse 0/3 better 0/3
+   ev95     before    1.0 [1.0-1.0]  after    1.0 [0.0-1.0]  worse 0/3 better 1/3
+   evmax    before    1.0 [1.0-1.0]  after    1.0 [1.0-1.0]  worse 0/3 better 0/3
+   gap      before    0.0 [0.0-0.0]  after    8.9 [8.8-9.0]  worse 3/3 better 0/3
+
+============================================================
+Output speed, one-off comparison on the version after review; its page is not kept in the repository.
+xterm with WebGL, 120 columns, coloured log lines written as fast as it takes them (19 MiB; 5.7 MiB with the history growing), scrollFeel.ts of f83680cf62 against this version, 11 alternated pairs. Median [lowest-highest].
+
+webkit flood, at the bottom: f83680cf62 159.1 [146.6-168.6], after 162.5 [148.5-166.2] MiB/s, after faster in 4/11
+webkit flood, scrolling back: f83680cf62 143.8 [126.0-159.1], after 142.0 [94.6-148.5] MiB/s, after faster in 3/11
+webkit flood, history growing: f83680cf62 39.4 [36.6-46.1], after 40.3 [36.8-43.1] MiB/s, after faster in 5/11
+chrome flood, at the bottom: f83680cf62 99.8 [92.0-102.0], after 98.2 [94.0-101.5] MiB/s, after faster in 4/11
+chrome flood, scrolling back: f83680cf62 93.7 [38.8-98.4], after 93.0 [87.4-99.0] MiB/s, after faster in 4/11
+chrome flood, history growing: f83680cf62 31.6 [30.0-32.8], after 31.8 [29.6-33.2] MiB/s, after faster in 7/11
+
+============================================================
+Single observations, one-off pages not kept in the repository, the same in WebKit and Chrome.
+
+xterm 6.1.0-beta.340 without scrollFeel.ts, 300 lines, 13 px text, scrolled back to row 250, then 17 px text, then one 3 px wheel event:
+plain xterm rows: before 250, after font 250, after a 3 px scroll 187
+
+A wheel notch of 100 px while 2 lines a frame are printed, `harness/terminal-shift.html`, with the part that carries a glide taken out (the page prints this when the check fails):
+{"roomy":{"moved":51,"cell":17},"full":{"moved":0,"cell":17}}

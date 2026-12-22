@@ -202,11 +202,9 @@ interface SubRowScrollableInternal {
   setScrollPosition?(update: { scrollTop: number; reuseAnimation?: boolean }): void;
   getScrollPosition?(): { readonly scrollTop: number };
   getScrollDimensions?(): { readonly height: number; readonly scrollHeight: number };
-  /** The model below it: the glide under way, if any, and how long the next one takes. */
+  /** The model below it: the glide under way, if any. Times are `Date.now()`, ms. */
   readonly _scrollable?: {
-    readonly _smoothScrolling?: { readonly to: { readonly scrollTop: number }; readonly startTime: number; readonly duration: number } | null;
-    readonly _smoothScrollDuration?: number;
-    setSmoothScrollDuration?(ms: number): void;
+    readonly _smoothScrolling?: { readonly to: { readonly scrollTop: number }; startTime: number; duration: number } | null;
   };
   setScrollDimensions?(update: { height: number; scrollHeight: number }): void;
 }
@@ -365,47 +363,60 @@ export function createScrollFeel(terminal: ScrollGuardTerminal, config: ScrollFe
   // ends the glide under way, once per line: while a program printed, a wheel
   // notch or a slow trackpad scroll moved nothing at all. Keep both.
   let carrying = false;
-  /** The part of a row being carried: kept, as xterm's position is whole pixels and would lose some each line. */
-  let carriedPart: number | null = null;
+  /** When the glide under way last moved the position. */
+  let glidedAt = 0;
   const plainSetPosition = scrollable?.setScrollPosition;
   const setPosition = (update: { scrollTop: number; reuseAnimation?: boolean }) => plainSetPosition?.call(scrollable, update);
   const viewport = core?._viewport;
   const model = scrollable?._scrollable;
-  /** Runs once per line of output: the first test is all that a view at the bottom may cost. */
-  const carry = (update: { scrollTop: number; reuseAnimation?: boolean }) => {
+  /** Whether it took the update over. Runs once per line of output: the first test is all that a view at the bottom may cost. */
+  const carried = (update: { scrollTop: number }): boolean => {
     const glide = model?._smoothScrolling;
     const at = scrollable?.getScrollPosition?.().scrollTop;
-    if (at === undefined || (at === update.scrollTop && !glide) || viewport?._isSyncing !== true) { setPosition(update); return; }
+    if (at === undefined || (at === update.scrollTop && !glide) || viewport?._isSyncing !== true) return false;
     const height = core?._renderService?.dimensions?.css?.cell?.height ?? cellHeight();
-    if (!(height > 0) || height !== drawnHeight || terminal.buffer.active.type === "alternate") { setPosition(update); return; }
+    if (!(height > 0) || height !== drawnHeight || terminal.buffer.active.type === "alternate") return false;
     const row = Math.round(at / height) * height;
-    const part = carriedPart ?? at - row;
     // The rows on screen are the same text under lower numbers, and are not drawn again.
     const dropped = Math.round((update.scrollTop - row) / height);
     if (dropped < 0) drawnRow += dropped;
-    if (part === 0 && !glide) { setPosition(update); return; }
+    if (at === row && !glide) return false;
+    const size = scrollable?.getScrollDimensions?.();
     carrying = true;
     try {
-      const size = scrollable?.getScrollDimensions?.();
-      setPosition({ scrollTop: Math.round(update.scrollTop + part) });
-      carriedPart = part;
-      if (glide && model?.setSmoothScrollDuration) {
-        // The rest of the way in the rest of the time: an ease-out cut short and
-        // started again like this runs along the same curve.
+      // Not rounded: near the middle between two rows that would be another row.
+      setPosition({ scrollTop: update.scrollTop + at - row });
+      if (glide) {
         const toBottom = size !== undefined && glide.to.scrollTop >= size.scrollHeight - size.height;
-        const usual = model._smoothScrollDuration ?? 0;
-        model.setSmoothScrollDuration(Math.max(1, glide.startTime + glide.duration - Date.now()));
         setPosition({ reuseAnimation: true, scrollTop: toBottom ? glide.to.scrollTop : glide.to.scrollTop + update.scrollTop - row });
-        model.setSmoothScrollDuration(usual);
+        const rest = model?._smoothScrolling;
+        if (rest) {
+          // From where it last moved, for the time that was left then. An
+          // ease-out cut short and started again like this is the same curve.
+          rest.startTime = Math.max(glide.startTime, glidedAt);
+          rest.duration = Math.max(1, glide.startTime + glide.duration - rest.startTime);
+        }
       }
     } finally { carrying = false; }
+    return true;
+  };
+  const carry = (update: { scrollTop: number; reuseAnimation?: boolean }) => {
+    let taken = false;
+    try {
+      taken = carried(update);
+    } catch (error) {
+      // xterm calls this in the middle of following its buffer, and would never
+      // follow it again after an exception.
+      if (plainSetPosition) scrollable!.setScrollPosition = plainSetPosition;
+      console.warn("[gitpulse-terminal] scrolling falls back to whole rows while output streams", error);
+    }
+    if (!taken) setPosition(update);
   };
   if (canShift && plainSetPosition) scrollable!.setScrollPosition = carry;
 
   const restAt = (row: number) => {
-    position = row * cellHeight();
     resting = true;
-    try { scrollable?.setScrollPosition?.({ scrollTop: position }); } finally { resting = false; }
+    try { scrollable?.setScrollPosition?.({ scrollTop: row * cellHeight() }); } finally { resting = false; }
   };
   const measureRange = () => {
     resting = true;
@@ -438,17 +449,32 @@ export function createScrollFeel(terminal: ScrollGuardTerminal, config: ScrollFe
     show(0, ease && shift !== 0);
     if (shift !== 0 && !gliding) restAt(viewportY);
   };
+  /** How far the easing to a whole row still has to go, px. */
+  const easingLeft = (): number =>
+    easing && screenEl && typeof getComputedStyle === "function" ? new DOMMatrixReadOnly(getComputedStyle(screenEl).transform).m42 : 0;
   const onScroll = ({ scrollTop, inSmoothScrolling }: SubRowScrollEvent) => {
-    if (carrying) { position = scrollTop; return; }
-    carriedPart = null;
+    // Every new line also raises this event, for the longer range. Nothing has
+    // moved then: taken for a scroll, it kept a shift from ever coming to rest.
+    if (scrollTop === position) return;
+    const moved = scrollTop - position;
+    position = scrollTop;
+    if (carrying) return;
     if (resting) return;
+    // xterm following its buffer, onto a whole row: not a scroll either.
+    if (viewport?._isSyncing === true) { wantedShift = 0; return; }
     gliding = inSmoothScrolling === true;
-    if (scrollTop !== position) { travel = Math.sign(scrollTop - position) || 0; position = scrollTop; }
+    if (gliding) glidedAt = Date.now();
+    travel = Math.sign(moved);
+    // Scrolled on before the easing ended: go on from where the rows are, not
+    // from where they were going. A glide is left alone, as this would end it.
+    const left = gliding ? 0 : easingLeft();
+    if (left !== 0) {
+      resting = true;
+      try { scrollable?.setScrollPosition?.({ scrollTop: scrollTop - left }); } finally { resting = false; }
+    }
     coastFrom = 0;
-    // The position first: output following the bottom comes by here once per line, on whole rows.
-    const offset = subRowOffsetPx(scrollTop, core?._renderService?.dimensions?.css?.cell?.height ?? cellHeight());
+    const offset = subRowOffsetPx(position, core?._renderService?.dimensions?.css?.cell?.height ?? cellHeight());
     wantedShift = offset !== 0 && shiftable() ? offset : 0;
-    // Output carrying a view at the tail lands on whole rows: nothing is shifted, nothing to do.
     if (wantedShift === 0 && shownShift === 0) return;
     if (gliding && terminal.buffer.active.viewportY !== drawnRow) {
       // Already in an animation frame: xterm's own draw would come one frame
