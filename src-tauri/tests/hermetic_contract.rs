@@ -232,6 +232,14 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
         "cargo's own build-output location: the lease wrapper reads it only to decide whether the build is in a scratch directory and to record its owner, and tests that spawn cargo must see the caller's value to find their artifacts",
     ),
     (
+        "CARGO_PKG_NAME",
+        "set by cargo for every test process, never by a developer: a sandbox test checks that its child does not get it",
+    ),
+    (
+        "UPDATE_BINARY_PARITY_FIXTURE",
+        "opt-in: rewrites the committed binary-graph fixture instead of comparing with it, on request",
+    ),
+    (
         "CARGO_SLOT_HELD",
         "set by the machine-wide cargo slot gate; read-only marker",
     ),
@@ -673,12 +681,15 @@ fn an_exported_opt_in_driver_reaches_the_test_process_and_a_session_variable_doe
         "GITPULSE_MANVI_BIN",
         "GITPULSE_DEVMAP_BIN",
         "GITPULSE_HOST_LOAD_ONCE",
+        "WAYLODE_REQUIRE_PRIVATE_GROUP_TEST",
+        "WAYLODE_LIVE_REQUIRE_BINARIES",
     ];
     let gone = [
         "GITPULSE_SESSION_ID",
         "GITPULSE_RUSTC_BIN",
         "MANVI_STATE_DIR",
         "LAPPI_SOCKET",
+        "DC_COMPAT_BINARY",
     ];
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command

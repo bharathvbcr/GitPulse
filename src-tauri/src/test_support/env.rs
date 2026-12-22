@@ -471,6 +471,9 @@ pub(crate) mod hermetic {
         // prefers: a test would otherwise resolve to whatever their shell names.
         "VISUAL",
         "EDITOR",
+        // Names an external verifier whose verdict is added to every companion
+        // check, so a developer's own build could fail or stall those tests.
+        "DC_COMPAT_BINARY",
     ];
 
     /// The desktop-session variables in `SCRUBBED`. Removing them keeps a test's
@@ -527,6 +530,50 @@ pub(crate) mod hermetic {
         (
             "WAYLODE_DEVMAP_BIN",
             "the devmap build under test (`cli_e2e` zero-copy tests); read by the test itself",
+        ),
+        (
+            "WAYLODE_REQUIRE_PRIVATE_GROUP_TEST",
+            "`linux-podman.mjs` sets it so the private-group check fails instead of skipping",
+        ),
+        (
+            "WAYLODE_REQUIRE_LIVE_DCGREP",
+            "makes the live dcgrep check fail instead of skipping",
+        ),
+        (
+            "WAYLODE_LIVE_REQUIRE_BINARIES",
+            "makes the live companion check fail instead of skipping",
+        ),
+        (
+            "WAYLODE_LIVE_DC_COMPAT_BIN",
+            "the dc-compat build the live companion check runs",
+        ),
+        (
+            "WAYLODE_LIVE_DEVMAP_BIN",
+            "the devmap build the live companion checks run",
+        ),
+        (
+            "WAYLODE_LIVE_DCSTORE_BIN",
+            "the dcstore build the live companion checks run",
+        ),
+        (
+            "WAYLODE_LIVE_MANVI_BIN",
+            "the manvi build the live companion check runs",
+        ),
+        (
+            "WAYLODE_BENCH_100K_REPO",
+            "the repository `real_repo_commit_graph` measures",
+        ),
+        (
+            "WAYLODE_BENCH_FETCH_100K",
+            "lets `real_repo_commit_graph` fetch that repository, or stops it",
+        ),
+        (
+            "WAYLODE_SOAK_WINDOW_MS",
+            "how long `idle_trim_soak` runs; `bench-idle-soak.mjs` sets it",
+        ),
+        (
+            "WAYLODE_SOAK_EMIT_MARKERS",
+            "makes `idle_trim_soak` print the markers `bench-idle-soak.mjs` reads",
         ),
         (
             "GITPULSE_TEST_",
