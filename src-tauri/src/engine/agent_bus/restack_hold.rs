@@ -192,13 +192,18 @@ mod tests {
             exclude_run_id: None,
             isolate_worktree: false,
         };
+        let trusted = crate::repository_trust::TrustedRepoRoot::require(std::path::Path::new(repo))
+            .map_err(CommandError::into_message)?;
         crate::preflight_policy::LaunchCoordinator::for_repo(repo)
-            .enforce_launch_gate(crate::preflight_policy::LaunchGateRequest {
-                preflight,
-                // Not even a forced launch may start in a branch being rewritten.
-                override_conflicts: true,
-                ..Default::default()
-            })
+            .enforce_launch_gate(
+                &trusted,
+                crate::preflight_policy::LaunchGateRequest {
+                    preflight,
+                    // Not even a forced launch may start in a branch being rewritten.
+                    override_conflicts: true,
+                    ..Default::default()
+                },
+            )
             .map(|_| ())
             .map_err(|refusal| refusal.reason)
     }

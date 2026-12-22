@@ -27,7 +27,8 @@ use crate::engine::retired_lane::{
     LaneToSave, RetiredLane,
 };
 use crate::engine::worktree::{
-    add_worktree_extended, user_changed_paths_before_removal, MergeTeardownResult, WorktreeRemoval,
+    add_worktree_extended, user_changed_paths, user_changed_paths_before_removal,
+    MergeTeardownResult, WorktreeRemoval,
 };
 use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
