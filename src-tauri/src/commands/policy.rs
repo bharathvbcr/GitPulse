@@ -82,7 +82,7 @@ pub(super) fn guard_background(
 /// A guarded action that selected no git command. The gate did not run
 /// because there was nothing to judge; `checked` stays false so that is
 /// not reported as an allow.
-pub(super) fn no_git_verdict() -> crate::harness::PolicyVerdict {
+pub(crate) fn no_git_verdict() -> crate::harness::PolicyVerdict {
     crate::harness::PolicyVerdict {
         status: crate::harness::PolicyStatus::Unchecked,
         checked: false,

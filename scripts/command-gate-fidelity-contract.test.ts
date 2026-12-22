@@ -84,6 +84,8 @@ const DERIVED_ARGV = Object.freeze({
   cmd_worktree_merge_teardown: "worktree merge-teardown argv is built in engine::worktree, not git_writer",
   cmd_deadbranch_clean: "clean_mutation_argv in engine::deadbranch builds each git branch -d/-D and git push --delete; clean_branches_with_gate authorizes every line before the first delete",
   cmd_deadbranch_restore: "restore_backup_with_gate authorizes each git branch <name> <sha> from the backup file before the first restore",
+  cmd_restack: "engine::stack_restack::apply hands the gate each HostCommand value before it runs that same value; stack_restack_tests pins their forms and compares shown with run",
+  cmd_undo_post_land_restack: "GitWriter::plan_moves builds every argv of the move, the ones that put it back included; the gate judges those HostCommand values and BranchMoves::run runs the same ones",
   cmd_undo_op_snapshot: "GitWriter::undo_op_snapshot_with_gate authorizes the CAS git update-ref --stdin (and working-tree reset if HEAD moved) argv before writing any ref",
   cmd_write_file_content: "writes through the sandbox, gated by path not command",
   cmd_create_file: "creates through the sandbox, gated by path not command",
@@ -196,8 +198,10 @@ describe("the command gate judges the command that actually runs", () => {
     // 14 since cmd_checkout_branch moved to a writer-built argv (DERIVED_ARGV),
     // 8 since the branch, tag and release commands moved to shared builders
     // whose judged == spawned equality commands/parity_tests.rs asserts, and
-    // 7 since cmd_stash_pop (the last hand-copied literal) was removed.
-    expect(compared.length, "no guarded commands were parsed for comparison").toBeGreaterThanOrEqual(7);
+    // 7 since cmd_stash_pop (the last hand-copied literal) was removed, and
+    // 6 since cmd_restack stopped showing a rebase line in place of the replay it
+    // ran; stack_restack_tests compares what it shows with what it runs.
+    expect(compared.length, "no guarded commands were parsed for comparison").toBeGreaterThanOrEqual(6);
     for (const anchor of ["cmd_push", "cmd_quick_commit", "cmd_fetch", "cmd_merge_branch"]) {
       expect(compared.map((c) => c.name), `${anchor} must be compared`).toContain(anchor);
     }

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { RestackRecord, StackRestack } from "../workbench/postLandRestack";
 import type { RebaseRangeCommit, RebaseStep } from "../rebase/planner";
 import type { CommitSignatureCheck } from "../pulse/types";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
@@ -1285,6 +1286,34 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             ...(request.sparsePaths !== undefined ? { sparsePaths: request.sparsePaths } : {}),
             ...(request.forkFrom !== undefined ? { forkFrom: request.forkFrom } : {}),
           }),
+        { target, expected: handled ? () => true : undefined },
+      ),
+    restackBranch: async (
+      request: { branch: string; onto: string; forkPoint: string | null },
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating<StackRestack>(
+        "restack",
+        `${request.branch} onto ${request.onto}`,
+        (path) =>
+          invokeFn("cmd_restack", {
+            repoPath: path,
+            branch: request.branch,
+            onto: request.onto,
+            forkPoint: request.forkPoint,
+          }),
+        { target, expected: handled ? () => true : undefined },
+      ),
+    undoPostLandRestack: async (
+      id: string,
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating<RestackRecord>(
+        "restack-undo",
+        `restack ${id}`,
+        (path) => invokeFn("cmd_undo_post_land_restack", { repoPath: path, id }),
         { target, expected: handled ? () => true : undefined },
       ),
     removeWorktree: async (
