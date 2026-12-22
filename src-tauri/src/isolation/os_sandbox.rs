@@ -609,6 +609,7 @@ fn host_broker_mask_args(root: &Path, uid: u32) -> Vec<String> {
 
 /// Resolves the `waylode-ptyd` executable used to run the in-sandbox
 /// `egress-bridge` inside Linux `bwrap --unshare-net`.
+#[cfg(unix)]
 fn resolve_egress_bridge_binary() -> Result<PathBuf, String> {
     if let Ok(path) = crate::insights::bundled_binary_compat(
         crate::terminal::host::BINARY_ENV,
@@ -631,6 +632,13 @@ fn resolve_egress_bridge_binary() -> Result<PathBuf, String> {
         "Fail-closed: required egress bridge binary '{}' could not be located",
         crate::terminal::host::BINARY
     ))
+}
+
+/// Windows has no bwrap and no `waylode-ptyd`, so there is no bridge to find. An error, not
+/// a guessed path: a launch that asks for the bridge is refused, never run without it.
+#[cfg(not(unix))]
+fn resolve_egress_bridge_binary() -> Result<PathBuf, String> {
+    Err("Fail-closed: the sandbox egress bridge is unavailable on this platform".into())
 }
 
 /// Validates that `spec.egress_proxy_bridge_socket` names an existing Unix
@@ -693,8 +701,9 @@ pub fn build_linux_bwrap_args_with_fds(
     build_linux_bwrap_args_inner(program, args, spec, true, info_fd, block_fd)
 }
 
-#[cfg(test)]
-pub(crate) fn build_linux_bwrap_args_with_bridge<F>(
+// Its only users are the unix and Linux tests below.
+#[cfg(all(test, unix))]
+fn build_linux_bwrap_args_with_bridge<F>(
     program: &str,
     args: &[String],
     spec: &IsolationSpawnSpec,
@@ -2621,6 +2630,13 @@ mod tests {
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", file_canon.as_str()]));
         assert!(!args.iter().any(|a| a.contains("missing-dotfile")));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn the_egress_bridge_is_refused_where_it_cannot_exist() {
+        let err = resolve_egress_bridge_binary().unwrap_err();
+        assert!(err.contains("Fail-closed"), "{err}");
     }
 
     #[cfg(unix)]
