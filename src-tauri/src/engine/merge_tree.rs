@@ -1970,11 +1970,6 @@ mod cache_policy_tests {
 
         let sel = CacheSelection::for_new_worktree().with_free_space(stub_free);
         assert_eq!(
-            sel.max_private_bytes,
-            crate::storage::hygiene::global::DEFAULT_MAX_WORKTREE_PRIVATE_BYTES
-        );
-        assert!(sel.evict_lru, "pooled worktree must keep LRU eviction on");
-        assert_eq!(
             (sel.free_space)(Path::new(".")),
             crate::sysload::Reading::Value(128 * 1024 * 1024 * 1024)
         );

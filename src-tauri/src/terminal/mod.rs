@@ -2601,69 +2601,6 @@ impl Drop for SessionSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.id);
-        unregister_active_session_cwd(&self.id);
-    }
-}
-
-/// Process-wide map of active PTY session IDs to their canonicalized working
-/// repository roots. Checked by `cow_clone` LRU eviction so an active agent
-/// session's worktree `target/` directory is never evicted mid-flight.
-static ACTIVE_SESSION_CWDS: std::sync::OnceLock<Mutex<HashMap<String, std::path::PathBuf>>> =
-    std::sync::OnceLock::new();
-
-fn active_session_cwds() -> &'static Mutex<HashMap<String, std::path::PathBuf>> {
-    ACTIVE_SESSION_CWDS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn register_active_session_cwd(session_id: &str, root: &std::path::Path) {
-    let canonical =
-        crate::engine::process::canonicalize_plain(root).unwrap_or_else(|_| root.to_path_buf());
-    active_session_cwds()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(session_id.to_owned(), canonical);
-}
-
-fn unregister_active_session_cwd(session_id: &str) {
-    active_session_cwds()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(session_id);
-}
-
-/// Returns `true` if any active PTY session in this process is rooted at or
-/// inside `worktree`.
-pub(crate) fn has_active_session_in(worktree: &std::path::Path) -> bool {
-    let canonical = crate::engine::process::canonicalize_plain(worktree)
-        .unwrap_or_else(|_| worktree.to_path_buf());
-    active_session_cwds()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .values()
-        .any(|cwd| cwd == &canonical || cwd.starts_with(&canonical) || canonical.starts_with(cwd))
-}
-
-#[cfg(test)]
-pub(crate) struct ActiveSessionCwdGuard {
-    id: String,
-}
-
-#[cfg(test)]
-impl ActiveSessionCwdGuard {
-    pub(crate) fn new(worktree: &std::path::Path) -> Self {
-        let id = format!(
-            "test-active-session-{}",
-            SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        register_active_session_cwd(&id, worktree);
-        Self { id }
-    }
-}
-
-#[cfg(test)]
-impl Drop for ActiveSessionCwdGuard {
-    fn drop(&mut self) {
-        unregister_active_session_cwd(&self.id);
     }
 }
 
@@ -6812,7 +6749,6 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             return Err(format!("Terminal session '{session_id}' already exists").into());
         }
         guard.insert(session_id.clone(), entry);
-        register_active_session_cwd(&session_id, &repo);
     }
 
     // Reader thread: streams output to the session's view through its output sink.
