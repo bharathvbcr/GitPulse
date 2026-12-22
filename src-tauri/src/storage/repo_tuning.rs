@@ -380,7 +380,7 @@ fn read_index(
 
 /// A worktree's checkout path as recorded in `<private>/gitdir` (which names
 /// its `.git` file). `None` when it cannot be read.
-fn checkout_of(private: &Path) -> Option<String> {
+pub(super) fn checkout_of(private: &Path) -> Option<String> {
     let text = fs::read_to_string(private.join("gitdir")).ok()?;
     let recorded = Path::new(text.trim());
     if recorded.is_absolute() {

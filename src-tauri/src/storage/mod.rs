@@ -4584,6 +4584,19 @@ mod tests {
     }
 
     #[test]
+    fn the_index_audit_names_a_relative_worktree_by_its_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(tmp.path()).unwrap();
+        let live = root.join("live-checkout");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join(".git"), "gitdir: unused").unwrap();
+        let private = root.join("repo/.git/worktrees/live");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("gitdir"), "../../../../live-checkout/.git\n").unwrap();
+        assert_eq!(repo_tuning::checkout_of(&private).as_deref(), live.to_str());
+    }
+
+    #[test]
     fn scan_stats_from_an_older_payload_reads_zero_skips() {
         let stats: ScanStats = serde_json::from_str(
             r#"{"elapsed_ms":1,"files_visited":2,"permission_denied":0,"truncated":false}"#,
