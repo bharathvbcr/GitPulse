@@ -163,9 +163,19 @@ pub struct ModelChoice {
 }
 
 impl ModelChoice {
-    /// Whether nothing is chosen, which is stored as no entry at all.
+    /// Whether there is nothing to store, which is stored as no entry at all.
+    /// A newer build's key counts: dropping the entry would lose it.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether this build has something to apply at a launch. An entry holding
+    /// only a newer build's keys is kept on disk and chooses nothing here.
+    fn chooses_something(&self) -> bool {
+        self.model.is_some()
+            || self.effort.is_some()
+            || self.fallback.is_some()
+            || self.advisor.is_some()
     }
 }
 
@@ -295,14 +305,14 @@ impl AgentDefaults {
     pub fn model_for(&self, launcher: &str) -> Option<&ModelChoice> {
         self.models
             .get(launcher.trim())
-            .filter(|choice| !choice.is_empty())
+            .filter(|choice| choice.chooses_something())
     }
 
     /// The model choice for a commit launch of `launcher`, if one is stored.
     pub fn commit_model_for(&self, launcher: &str) -> Option<&ModelChoice> {
         self.commit_models
             .get(launcher.trim())
-            .filter(|choice| !choice.is_empty())
+            .filter(|choice| choice.chooses_something())
     }
 
     /// The model choice one launch applies. A commit launch takes the commit
@@ -387,8 +397,8 @@ pub struct StoredAgentLaunch {
 /// A model map (`agent_launch.models` or `agent_launch.commit_models`, named
 /// by `label`), read launcher by launcher: an entry this build
 /// cannot read costs that launcher's model setting and nothing else, and a
-/// key inside an entry that a newer build added is skipped rather than
-/// costing the fields this build does know.
+/// key inside an entry that a newer build added is kept unapplied
+/// ([`ModelChoice::extra`]) rather than costing the fields this build knows.
 fn lenient_models(
     label: &str,
     value: Option<&serde_json::Value>,
@@ -406,18 +416,12 @@ fn lenient_models(
             log::warn!(target: "tool_config", "ignoring agent_launch.{label}.{launcher}: not an object");
             continue;
         };
-        let known: serde_json::Map<String, serde_json::Value> = fields
-            .iter()
-            .filter(|(key, _)| {
-                let known = crate::workbench::terminal_command::MODEL_FIELDS.contains(&key.as_str());
-                if !known {
-                    log::warn!(target: "tool_config", "ignoring agent_launch.{label}.{launcher}.{key}: not a field this build knows");
-                }
-                known
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        match serde_json::from_value::<ModelChoice>(serde_json::Value::Object(known)) {
+        for key in fields.keys() {
+            if !crate::workbench::terminal_command::MODEL_FIELDS.contains(&key.as_str()) {
+                log::warn!(target: "tool_config", "keeping agent_launch.{label}.{launcher}.{key} without applying it: not a field this build knows");
+            }
+        }
+        match serde_json::from_value::<ModelChoice>(entry.clone()) {
             Ok(choice) => {
                 models.insert(launcher.clone(), choice);
             }
@@ -7698,8 +7702,9 @@ mod model_setting_tests {
         });
     }
 
-    /// A key a newer build added inside an entry is skipped; the fields this
-    /// build knows in that same entry are kept.
+    /// A key a newer build added inside an entry is not applied and survives a
+    /// save here; the fields this build knows in that same entry are kept, and
+    /// an entry holding nothing else does not stand in for a real choice.
     #[test]
     fn a_field_from_a_newer_build_costs_only_that_field() {
         with_temp_config(|path| {
@@ -7713,6 +7718,26 @@ mod model_setting_tests {
                 .expect("the whole entry was dropped");
             assert_eq!(claude.model.as_deref(), Some("opus"));
             assert_eq!(claude.effort.as_deref(), Some("high"));
+
+            set_agent_defaults(read).unwrap();
+            let written: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(
+                written["agent_launch"]["models"]["claude"]["thinking"], "on",
+                "{written}"
+            );
+
+            write_raw(
+                path,
+                r#"{"version":1,"agent_launch":{"models":{"claude":{"model":"opus"}},"commit_models":{"claude":{"thinking":"on"}}}}"#,
+            );
+            let read = agent_defaults();
+            assert!(read.commit_model_for("claude").is_none());
+            assert_eq!(
+                read.model_for_launch("claude", Some(LaunchPurpose::Commit))
+                    .and_then(|choice| choice.model.as_deref()),
+                Some("opus")
+            );
         });
     }
 

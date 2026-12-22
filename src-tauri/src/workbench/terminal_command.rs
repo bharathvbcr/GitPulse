@@ -444,13 +444,21 @@ pub(crate) fn validate_model_choice(provider: &str, choice: &ModelChoice) -> Res
 /// names replaces the default's; one it leaves out keeps it. Validated as a
 /// whole, so an override cannot combine with a default into something the
 /// CLI would not take. `None` when neither chooses anything.
+///
+/// A field this build does not know is refused in the override, which someone
+/// asked for now and would otherwise see silently ignored. In the stored
+/// default it is a newer build's key, which is kept on disk and not applied.
 pub(crate) fn launch_model_choice(
     provider: &str,
     default: Option<&ModelChoice>,
     launch: Option<&ModelChoice>,
 ) -> Result<Option<ModelChoice>, String> {
     let mut choice = default.cloned().unwrap_or_default();
+    choice.extra.clear();
     if let Some(launch) = launch {
+        if let Some(field) = launch.extra.keys().next() {
+            return Err(format!("{field:?} is not a model setting."));
+        }
         let launch = launch.clone();
         choice.model = launch.model.or(choice.model);
         choice.effort = launch.effort.or(choice.effort);
@@ -3990,6 +3998,17 @@ mod launch_choice_tests {
         assert_eq!(effective.fallback, Some(vec!["sonnet".into()]));
         // Neither side choosing anything is no choice, recorded as null.
         assert_eq!(launch_model_choice("claude", None, None).unwrap(), None);
+        // An unknown field is a newer build's key in the default, and a
+        // request this build cannot honour in the override.
+        let unknown: ModelChoice =
+            serde_json::from_value(serde_json::json!({"thinking": "on"})).unwrap();
+        assert_eq!(
+            launch_model_choice("claude", Some(&unknown), None).unwrap(),
+            None
+        );
+        assert!(launch_model_choice("claude", None, Some(&unknown))
+            .unwrap_err()
+            .contains("thinking"));
         assert_eq!(
             launch_model_choice("codex", None, Some(&choice(Some("gpt-5"), None)))
                 .unwrap()
