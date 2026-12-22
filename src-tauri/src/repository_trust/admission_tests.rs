@@ -1215,11 +1215,13 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     // owner decided on 2026-11-30 that it answers for an inert repository,
     // because it is Git reads plus one bounded plain file read (see
     // `stack_info_answers_for_an_inert_repository_and_runs_nothing_a_hostile_one_names`).
-    // Only it moved; its write sibling `waylode_stack_restack` stays refused.
+    // Only it moved. `waylode_stack_restack` became a read when it was changed to
+    // answer with a proposal; it keeps the approval it needed as a write tool.
     const NEEDS_APPROVAL: &[&str] = &[
         "waylode_agent_peek",
         "waylode_agent_peers",
         "waylode_agent_status",
+        "waylode_stack_restack",
     ];
 
     let inert = repo();
@@ -1296,7 +1298,8 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
 /// 2026-11-30): everything it does is a Git read or the bounded plain read of
 /// `<common>/gitpulse/stacks.json`. For a repository that names a program,
 /// whether through a planted hook or `core.fsmonitor`, it refuses and the
-/// program never runs. `waylode_stack_restack` writes, so it stays refused.
+/// program never runs. `waylode_stack_restack` was not part of the decision:
+/// it stays refused.
 #[test]
 fn stack_info_answers_for_an_inert_repository_and_runs_nothing_a_hostile_one_names() {
     let stack_info = |repo: &Path| {

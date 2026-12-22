@@ -44,7 +44,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   left behind, and Manvi is shown each command that really runs.
 - **`waylode_stack_restack` proposes a restack and changes nothing.** An agent gets the
   branches that would move, the ones that would stay and why; the person runs it with
-  the Restack button. Name and input are the same.
+  the Restack button. Name and input are the same. It is now marked read-only, so
+  `waylode-mcp call` no longer asks for `--write`; the repository must still be approved.
 
 - **The release workflow compiles the two macOS architectures side by side.** The
   macOS build was one job that compiled arm64 and then x86_64: 189m05s in the
