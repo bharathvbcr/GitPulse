@@ -363,11 +363,18 @@ fn resolve_pack_repo(repo: Option<&str>) -> Result<PathBuf, String> {
     }
 }
 
+/// The profile's state folder: the one that holds the task board and the
+/// terminal history, which on Linux is not the settings folder.
 fn resolve_profile_dir(explicit: Option<&str>) -> Result<PathBuf, String> {
     match explicit {
         Some(path) => Ok(PathBuf::from(path)),
-        None => crate::tool_config::default_config_dir()
-            .ok_or_else(|| "cannot resolve Waylode profile directory".to_owned()),
+        None => {
+            // An earlier build's board that still waits for the app is an
+            // error here, not an archive without a board.
+            crate::workbench::intake::default_profile_path().map_err(|error| error.message)?;
+            crate::path_layout::state_dir()
+                .ok_or_else(|| "cannot resolve Waylode profile directory".to_owned())
+        }
     }
 }
 
@@ -379,16 +386,6 @@ fn resolve_repo_root(repo: Option<&str>) -> Result<PathBuf, String> {
             .map_err(|e| format!("failed to read current directory: {e}"))?;
         crate::engine::find_git_root(&cwd).ok_or_else(|| {
             "not inside a Git repository; pass `--repo <path>` explicitly".to_string()
-        })
-    }
-}
-
-fn resolve_config_dir(override_dir: Option<&str>) -> Result<PathBuf, String> {
-    if let Some(raw) = override_dir {
-        Ok(PathBuf::from(raw))
-    } else {
-        crate::tool_config::default_config_dir().ok_or_else(|| {
-            "cannot resolve Waylode profile directory; pass `--config-dir <dir>`".to_string()
         })
     }
 }
@@ -509,7 +506,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                 Ok(p) => p,
                 Err(e) => return emit_error(json, &e),
             };
-            let config_dir = match resolve_config_dir(config_dir.as_deref()) {
+            let config_dir = match resolve_profile_dir(config_dir.as_deref()) {
                 Ok(p) => p,
                 Err(e) => return emit_error(json, &e),
             };
@@ -546,7 +543,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                 Ok(p) => p,
                 Err(e) => return emit_error(json, &e),
             };
-            let config_dir = match resolve_config_dir(config_dir.as_deref()) {
+            let config_dir = match resolve_profile_dir(config_dir.as_deref()) {
                 Ok(p) => p,
                 Err(e) => return emit_error(json, &e),
             };
@@ -579,7 +576,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
             config_dir,
             json,
         } => {
-            let config_dir = match resolve_config_dir(config_dir.as_deref()) {
+            let config_dir = match resolve_profile_dir(config_dir.as_deref()) {
                 Ok(p) => p,
                 Err(e) => return emit_error(json, &e),
             };

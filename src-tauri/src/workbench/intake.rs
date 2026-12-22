@@ -33,14 +33,16 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// The store refuses a deleted id with exactly this message; `place` turns it
 /// into an outcome. Pinned by a test so a wording change upstream fails loudly.
 const DELETED_ID_REFUSAL: &str = "deleted task IDs cannot be reused";
 const ITEM_PREFIX: &str = "ft-";
 
-/// Where the profile database lives when no test overrides it.
-pub(crate) fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
+/// Where the profile database lives when no test overrides it. For naming it;
+/// to open it, ask [`default_profile_path`].
+pub(crate) fn board_path() -> Result<PathBuf, WorkbenchError> {
     crate::path_layout::resolve_channel_state_entry(
         crate::path_layout::ACTIVE_CHANNEL,
         "workbench.sqlite",
@@ -51,6 +53,52 @@ pub(crate) fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
             "Cannot resolve the Waylode profile directory.",
         )
     })
+}
+
+/// [`board_path`] for a process that does not own the profile. While the board
+/// of an earlier build waits for the app to bring it over, this is an error:
+/// opening the board before that would show, or create, an empty one.
+pub(crate) fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
+    static SETTLED: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let path = board_path()?;
+    let mut settled = crate::supervisor::lock_or_recover(&SETTLED);
+    if settled.as_ref() != Some(&path) {
+        super::board_adoption::pending(&path, &super::board_adoption::earlier_boards())
+            .map_err(|error| WorkbenchError::new("store_error", error))?;
+        *settled = Some(path.clone());
+    }
+    Ok(path)
+}
+
+/// [`board_path`] for the host that owns the profile, with the board of an
+/// earlier build brought there first ([`super::board_adoption`]).
+///
+/// Asked once per process and path. A failure is kept too: a caller that polls
+/// would otherwise copy a whole board every time.
+pub(crate) fn owned_profile_path() -> Result<PathBuf, WorkbenchError> {
+    static ASKED: Mutex<Option<(PathBuf, Result<(), String>)>> = Mutex::new(None);
+    let path = board_path()?;
+    let mut asked = crate::supervisor::lock_or_recover(&ASKED);
+    let known = asked
+        .as_ref()
+        .filter(|(of, _)| *of == path)
+        .map(|(_, adopted)| adopted.clone());
+    let adopted = match known {
+        Some(adopted) => adopted,
+        None => {
+            let adopted =
+                super::board_adoption::adopt(&path, &super::board_adoption::earlier_boards());
+            if let Err(error) = &adopted {
+                log::error!(target: "workbench", "{error}");
+                crate::supervisor::note_degraded("Task board of an earlier version", error);
+            }
+            *asked = Some((path.clone(), adopted.clone()));
+            adopted
+        }
+    };
+    adopted
+        .map(|()| path)
+        .map_err(|error| WorkbenchError::new("store_error", error))
 }
 
 // ---------------------------------------------------------------------------

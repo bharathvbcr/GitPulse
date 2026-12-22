@@ -3341,10 +3341,27 @@ fn target_has_profile_state(dir: &Path) -> Result<bool, String> {
 
 /// Exclusive cross-process lock serializing first-run profile migration before
 /// single-instance locks exist in `target_dir`.
-struct MigrationLock(File);
+pub(crate) struct MigrationLock(File);
 
 impl MigrationLock {
+    /// The lock of the profile folder `profile`, for work inside it that must
+    /// not run while the folder itself is being migrated.
+    pub(crate) fn for_profile(profile: &Path, wait: std::time::Duration) -> Result<Self, String> {
+        let (Some(parent), Some(name)) = (profile.parent(), profile.file_name()) else {
+            return Err(format!("{} is not a profile folder", profile.display()));
+        };
+        Self::acquire_within(parent, &name.to_string_lossy(), wait)
+    }
+
     fn acquire(parent: &Path, target_name: &str) -> Result<Self, String> {
+        Self::acquire_within(parent, target_name, WRITE_LOCK_WAIT)
+    }
+
+    fn acquire_within(
+        parent: &Path,
+        target_name: &str,
+        wait: std::time::Duration,
+    ) -> Result<Self, String> {
         let lock_path = parent.join(format!(".{target_name}.migrate.lock"));
         let file = fs::OpenOptions::new()
             .create(true)
@@ -3353,7 +3370,7 @@ impl MigrationLock {
             .write(true)
             .open(&lock_path)
             .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
-        let deadline = std::time::Instant::now() + WRITE_LOCK_WAIT;
+        let deadline = std::time::Instant::now() + wait;
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(Self(file)),

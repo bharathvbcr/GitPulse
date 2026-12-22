@@ -239,7 +239,7 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
     let mut included_stores: Vec<String> = Vec::new();
 
     // 1. workbench.sqlite
-    let workbench_src = opts.config_dir.join("workbench.sqlite");
+    let workbench_src = crate::workbench::board_adoption::settled_board_in(&opts.config_dir)?;
     if workbench_src.is_file() {
         let staged = staging.path().join("workbench.sqlite");
         snapshot_sqlite(&workbench_src, &staged)?;
@@ -561,7 +561,7 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
                         "unsupported workbench.sqlite schema version {ver} (supported 1..={MAX_SUPPORTED_WORKBENCH_VERSION})"
                     ));
                 }
-                let dst = opts.config_dir.join("workbench.sqlite");
+                let dst = crate::workbench::board_adoption::board_in(&opts.config_dir);
                 install_plan.push((staged_path.clone(), dst, Some(0o600), true));
                 restored_stores.push("workbench.sqlite".to_string());
             }
@@ -723,7 +723,7 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
     let mut staged_swaps: Vec<(PathBuf, PathBuf, Option<u32>, bool)> = Vec::new();
 
     // 1. workbench.sqlite
-    let workbench_live = opts.config_dir.join("workbench.sqlite");
+    let workbench_live = crate::workbench::board_adoption::settled_board_in(&opts.config_dir)?;
     if workbench_live.exists() {
         let staged = staging.path().join("workbench.sqlite");
         snapshot_sqlite(&workbench_live, &staged)?;
@@ -2145,7 +2145,9 @@ fn compute_file_record(file: &File, sha256: String) -> Result<FileRecord, String
 // SQLite & path helpers
 // ---------------------------------------------------------------------------
 
-fn snapshot_sqlite(src: &Path, dst: &Path) -> Result<(), String> {
+/// A consistent single-file copy of a live database (`VACUUM INTO`), what its
+/// write-ahead log holds included. `src` is opened read-only.
+pub(crate) fn snapshot_sqlite(src: &Path, dst: &Path) -> Result<(), String> {
     let src_conn = Connection::open_with_flags(
         src,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -2169,7 +2171,7 @@ fn snapshot_sqlite(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_sqlite_integrity(path: &Path) -> Result<(), String> {
+pub(crate) fn verify_sqlite_integrity(path: &Path) -> Result<(), String> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

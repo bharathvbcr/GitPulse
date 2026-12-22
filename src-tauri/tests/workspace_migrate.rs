@@ -119,8 +119,15 @@ fn seed_trust_records(config_dir: &Path, repo_root: &Path, trusted_folder: Optio
     }
 }
 
+/// Where this build keeps the board of a profile folder.
+fn board_in(config_dir: &Path) -> PathBuf {
+    let channel = config_dir.join(waylode_lib::path_layout::ACTIVE_CHANNEL);
+    fs::create_dir_all(&channel).unwrap();
+    channel.join("workbench.sqlite")
+}
+
 fn seed_workbench_db(config_dir: &Path, repo_root: &Path) {
-    let db_path = config_dir.join("workbench.sqlite");
+    let db_path = board_in(config_dir);
     let store = dc_store::Store::open(&db_path).unwrap();
     let canon_git = repo_root.canonicalize().unwrap().join(".git");
     let identity_key = format!("local:{}", canon_git.display());
@@ -638,7 +645,7 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
     );
 
     // 2. Verify workbench.sqlite work_repositories.identity_key
-    let wb_store = dc_store::Store::open(vm_b_cfg.join("workbench.sqlite")).unwrap();
+    let wb_store = dc_store::Store::open(board_in(&vm_b_cfg)).unwrap();
     let expected_ident = format!("local:{}", canon_b.join(".git").display());
     let raw = wb_store
         .workbench_request(
@@ -886,7 +893,7 @@ fn truncated_or_corrupt_archive_aborts_without_modifying_destination() {
     fs::create_dir_all(&repo_b).unwrap();
     fs::create_dir_all(&cfg_b).unwrap();
     create_minimal_git_repo(&repo_b);
-    let sentinel = cfg_b.join("workbench.sqlite");
+    let sentinel = board_in(&cfg_b);
     fs::write(&sentinel, b"original-sentinel-bytes").unwrap();
 
     let err = import_workspace(&ImportOptions {
@@ -910,7 +917,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
 
     seed_workbench_db(&cfg, &repo);
     seed_terminal_sessions(&cfg, &repo);
-    let wb_before = fs::read(cfg.join("workbench.sqlite")).unwrap();
+    let wb_before = fs::read(board_in(&cfg)).unwrap();
     let term_before =
         fs::read(cfg.join(waylode_lib::terminal::session_ledger::SESSION_LEDGER_FILE)).unwrap();
 
@@ -929,7 +936,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         err.contains("SQLite") || err.contains("not a database") || err.contains("integrity"),
         "{err}"
     );
-    assert_eq!(fs::read(cfg.join("workbench.sqlite")).unwrap(), wb_before);
+    assert_eq!(fs::read(board_in(&cfg)).unwrap(), wb_before);
     assert_eq!(
         fs::read(cfg.join(waylode_lib::terminal::session_ledger::SESSION_LEDGER_FILE)).unwrap(),
         term_before
@@ -952,17 +959,17 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         err.contains("unsupported ledger.sqlite writer version 99"),
         "{err}"
     );
-    assert_eq!(fs::read(cfg.join("workbench.sqlite")).unwrap(), wb_before);
+    assert_eq!(fs::read(board_in(&cfg)).unwrap(), wb_before);
 
     // Replace ledger back to valid and bump workbench.sqlite work_meta.version to 99 -> must fail closed
     fs::remove_file(&ledger_path).unwrap();
     seed_ledger_db(&repo);
     {
-        let conn = Connection::open(cfg.join("workbench.sqlite")).unwrap();
+        let conn = Connection::open(board_in(&cfg)).unwrap();
         conn.execute("UPDATE work_meta SET version = 99", [])
             .unwrap();
     }
-    let wb_future = fs::read(cfg.join("workbench.sqlite")).unwrap();
+    let wb_future = fs::read(board_in(&cfg)).unwrap();
     let err = rebind_workspace(&RebindOptions {
         old_root: PathBuf::from("/old/repo"),
         new_root: repo.canonicalize().unwrap(),
@@ -973,7 +980,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         err.contains("unsupported workbench.sqlite schema version 99"),
         "{err}"
     );
-    assert_eq!(fs::read(cfg.join("workbench.sqlite")).unwrap(), wb_future);
+    assert_eq!(fs::read(board_in(&cfg)).unwrap(), wb_future);
     assert_eq!(
         fs::read(cfg.join(waylode_lib::terminal::session_ledger::SESSION_LEDGER_FILE)).unwrap(),
         term_before
