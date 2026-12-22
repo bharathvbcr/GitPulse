@@ -108,6 +108,49 @@ fn marker(line: &str, minimum: usize) -> Option<(u8, usize)> {
     (tail.is_empty() || tail.starts_with(' ') || tail.starts_with('\t')).then_some((first, width))
 }
 
+/// Whether a line of `content`, read as characters of `width` bytes, is a marker.
+fn has_marker_line(content: &[u8], marker_size: usize, width: usize, big_endian: bool) -> bool {
+    let end = content.len() / width;
+    let ascii = |at: usize| -> Option<u8> {
+        let unit = content.get(at * width..(at + 1) * width)?;
+        let low = if big_endian { width - 1 } else { 0 };
+        let zero = |(i, byte): (usize, &u8)| i == low || *byte == 0;
+        unit.iter().enumerate().all(zero).then_some(unit[low])
+    };
+    let byte_order_mark: &[u8] = match (width, big_endian) {
+        (1, _) => b"\xEF\xBB\xBF",
+        (2, false) => b"\xFF\xFE",
+        (2, true) => b"\xFE\xFF",
+        (_, false) => b"\xFF\xFE\0\0",
+        (_, true) => b"\0\0\xFE\xFF",
+    };
+    let mut line = if content.starts_with(byte_order_mark) {
+        byte_order_mark.len() / width
+    } else {
+        0
+    };
+    while line < end {
+        if let Some(kind @ (b'<' | b'>' | b'|')) = ascii(line) {
+            let after = (line..end)
+                .find(|&at| ascii(at) != Some(kind))
+                .unwrap_or(end);
+            let ends = match ascii(after) {
+                Some(b' ' | b'\t' | b'\n') => true,
+                Some(b'\r') => ascii(after + 1) == Some(b'\n'),
+                _ => after == end,
+            };
+            if ends && after - line >= marker_size {
+                return true;
+            }
+        }
+        line = match (line..end).find(|&at| ascii(at) == Some(b'\n')) {
+            Some(newline) => newline + 1,
+            None => end,
+        };
+    }
+    false
+}
+
 fn marker_diagnostics(content: &str, minimum: usize) -> Vec<String> {
     let mut state: Option<(usize, u8, usize)> = None;
     let mut errors = Vec::new();
@@ -381,17 +424,30 @@ impl ConflictResolver {
     /// A bounded caller can validate a complete external resolution without
     /// allocating the interactive editor's segment/line representation.
     pub fn validate_marker_free(content: &str, marker_size: usize) -> Result<(), &'static str> {
+        Self::validate_bytes_marker_free(content.as_bytes(), marker_size)
+    }
+
+    /// Refuses content with a whole marker line, whatever its encoding.
+    ///
+    /// Inspects the result itself, including unchanged regions and pasted custom
+    /// text, so neither a forged wire document nor a `-diff` attribute, which
+    /// silences `git diff --check`, can suppress it. A marker is a run of at
+    /// least `marker_size` at the start of a line, then a space, a tab or the end
+    /// of the line; binary data that merely contains the characters is not one.
+    pub fn validate_bytes_marker_free(
+        content: &[u8],
+        marker_size: usize,
+    ) -> Result<(), &'static str> {
         if !(1..=256).contains(&marker_size) {
             return Err("Invalid conflict marker width");
         }
-        // Inspect the result, including unchanged regions and pasted custom
-        // text. A forged wire document cannot suppress this check.
-        if content.split_inclusive('\n').any(|line| {
-            matches!(
-                marker(split_line_eol(line).0, marker_size),
-                Some((b'<' | b'>' | b'|', _))
-            )
-        }) {
+        // One byte per character covers UTF-8, Latin-1 and the like, and the
+        // markers Git itself writes into any file. An editor saves UTF-16 and
+        // UTF-32 ones two or four bytes wide, with or without a byte order mark.
+        if [(1, false), (2, false), (2, true), (4, false), (4, true)]
+            .into_iter()
+            .any(|(width, big_endian)| has_marker_line(content, marker_size, width, big_endian))
+        {
             return Err("Resolution still contains conflict markers; repair them before saving");
         }
         Ok(())

@@ -20,6 +20,12 @@ export interface ConflictFileKey {
   theirs_mode: string;
 }
 
+/**
+ * What a proposal holds for one file. Mirrors Rust `ProposedFileState`: only
+ * `Resolved` text was both resolved by someone and sent here to be read.
+ */
+export type ProposedFileState = "Resolved" | "HasMarkers" | "LeftByGit" | "NotShown" | "Absent";
+
 export interface ProposalSessionFile {
   file_path: string;
   key: ConflictFileKey;
@@ -27,7 +33,9 @@ export interface ProposalSessionFile {
   proposed_mode: string | null;
   proposed_oid: string | null;
   proposed_text: string | null;
+  /** Text that was checked and holds no markers; false for content that could not be checked as text. */
   proposed_marker_free: boolean;
+  proposed_state: ProposedFileState;
 }
 
 export interface ProposalSessionSnapshot {

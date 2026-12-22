@@ -2437,7 +2437,7 @@ tool_args! {
             64,
         ),
         tree_oid: Option<String> = Spec::bytes(
-            "Pre-built resolved Git tree OID (40/64-char lowercase hex) for action 'land'",
+            "Optional tree OID (40/64-char lowercase hex) that 'resolutions' are expected to build for action 'land'; the tree is always rebuilt and a mismatch is refused",
             1,
             64,
         ),
@@ -2452,7 +2452,7 @@ tool_args! {
             64,
         ),
         resolutions: Option<Vec<LandProposalResolutionArg>> = Spec::ObjArray {
-            desc: "Optional per-file resolution choices for action 'land' when building the resolved tree",
+            desc: "Per-file resolution choices the landed tree is built from; required for action 'land', one per conflicted file",
             min_items: 1,
             max_items: 512,
             item: LandProposalResolutionArg::object_schema,
@@ -9951,7 +9951,7 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
         }
         "land" => {
             use crate::diff::conflict_session::{
-                build_resolved_proposal_tree, BuildProposalTreeRequest, ConflictFileChoice,
+                build_proposal_tree_for_landing, BuildProposalTreeRequest, ConflictFileChoice,
                 ProposalFileResolution, ProposalResolutionChoice,
             };
             use crate::engine::land_queue::{
@@ -9995,9 +9995,9 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 .ok_or_else(|| format!("proposal ref {exact_ref} does not exist"))?;
 
             let resolution_args = a.resolutions.unwrap_or_default();
-            if a.tree_oid.is_none() && resolution_args.is_empty() {
+            if resolution_args.is_empty() {
                 return Err(
-                    "action 'land' requires either tree_oid or per-file resolutions".to_string(),
+                    "action 'land' requires per-file resolutions; tree_oid only checks the tree they build".to_string(),
                 );
             }
 
@@ -10024,31 +10024,21 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 });
             }
 
-            let (tree_oid, expected_target_tip_oid, keys) = if let Some(tree_oid) = a.tree_oid {
-                let target_tip = a
-                    .expected_target_tip_oid
-                    .clone()
-                    .unwrap_or_else(|| pkg.summary.tip_oid.clone());
-                let keys =
-                    lp::extract_conflict_keys(&repo, &target_tip, &pkg.summary.source_commit_oid)
-                        .map_err(CommandError::into_message)?;
-                (tree_oid, target_tip, keys)
-            } else {
-                let built = build_resolved_proposal_tree(
-                    &a.repo_path,
-                    &BuildProposalTreeRequest {
-                        proposal_ref: exact_ref.clone(),
-                        expected_proposal_commit_oid: a.expected_proposal_commit_oid.clone(),
-                        target_tip_oid: a.expected_target_tip_oid.clone(),
-                        resolutions: parsed_resolutions,
-                    },
-                )
-                .map_err(CommandError::into_message)?;
-                (built.tree_oid, built.target_tip_oid, built.keys)
-            };
+            let built = build_proposal_tree_for_landing(
+                &a.repo_path,
+                &BuildProposalTreeRequest {
+                    proposal_ref: exact_ref.clone(),
+                    expected_proposal_commit_oid: a.expected_proposal_commit_oid.clone(),
+                    target_tip_oid: a.expected_target_tip_oid.clone(),
+                    resolutions: parsed_resolutions,
+                },
+                a.tree_oid.as_deref(),
+            )
+            .map_err(CommandError::into_message)?;
 
             let global_held = a.held.unwrap_or(false);
-            let mut verdicts: Vec<lp::FileResolutionVerdict> = keys
+            let mut verdicts: Vec<lp::FileResolutionVerdict> = built
+                .keys
                 .into_iter()
                 .map(|key| {
                     let entry = choice_by_path.get(&key.path);
@@ -10118,8 +10108,8 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 proposal_ref: exact_ref,
                 target_branch,
                 expected_proposal_commit_oid: a.expected_proposal_commit_oid,
-                expected_target_tip_oid,
-                tree_oid,
+                expected_target_tip_oid: built.target_tip_oid,
+                tree_oid: built.tree_oid,
                 answer: lp::LandAnswer { files: verdicts },
                 resolver,
                 requested_by,
@@ -20407,6 +20397,46 @@ mod deferral_retry_tests {
             .to_string();
         crate::test_support::trust_repo(repo);
 
+        // Markers in a file nobody can decode, where `git diff --check` is silent.
+        std::fs::write(repo.join(".git/info/attributes"), "shared.txt -diff\n").unwrap();
+        let unresolved = create_proposal(
+            repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: main_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "marker-model".to_string(),
+                requested_by: "mcp-agent".to_string(),
+                files: vec![ProposedFileInput {
+                    path: "shared.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: b"caf\xe9\n<<<<<<< ours\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create_proposal");
+        let refused = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo.to_str().unwrap(),
+                "action": "land",
+                "ref_name": unresolved.ref_name,
+                "target_branch": "main",
+                "resolutions": [{ "file_path": "shared.txt", "choice": "accept_proposal" }],
+            }),
+        );
+        assert!(
+            format!("{refused:?}").contains("conflict markers"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            main_oid
+        );
+
         let summary = create_proposal(
             repo,
             &CreateProposalRequest {
@@ -20465,6 +20495,36 @@ mod deferral_retry_tests {
                 .is_ok(),
             "proposal ref must stay intact when blocked"
         );
+
+        // A tree is only a claim about what the resolutions build: main's own
+        // tree is refused with a mismatching choice, and without any choice.
+        let main_tree = crate::engine::git_cli::git_text(repo, &["rev-parse", "main^{tree}"])
+            .unwrap()
+            .trim()
+            .to_string();
+        for resolutions in [
+            json!([{ "file_path": "shared.txt", "choice": "accept_proposal" }]),
+            Value::Null,
+        ] {
+            let mut args = json!({
+                "repo_path": repo_path,
+                "action": "land",
+                "ref_name": summary.ref_name,
+                "target_branch": "main",
+                "tree_oid": main_tree,
+            });
+            if !resolutions.is_null() {
+                args["resolutions"] = resolutions;
+            }
+            let refused = handle_tool_call("waylode_land_proposals", &args);
+            assert!(refused.is_err(), "{refused:?}");
+            assert_eq!(
+                crate::engine::git_cli::git_text(repo, &["rev-parse", "refs/heads/main"])
+                    .unwrap()
+                    .trim(),
+                main_oid
+            );
+        }
 
         // 2. Passing case: verifies in scratch, passes decide_land, lands via CAS, drops proposal.
         let landed = handle_tool_call(
