@@ -88,7 +88,9 @@ pub const DEFAULT_TRAIN_EVENT_THROTTLE: Duration = Duration::from_millis(75);
 ///
 /// Defaults to [`Self::Suggest`] so existing repositories never undergo
 /// unexpected automatic history rewrites without opting into [`Self::Auto`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Ordered by how much it does, so the lower of two modes is the careful one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostLandRestackMode {
     /// Do not restack or generate post-land restack suggestions.
@@ -1445,40 +1447,33 @@ impl LandQueueRegistry {
         self
     }
 
-    /// Resolves the effective [`PostLandRestackMode`] for `repo`.
+    /// The person's own [`PostLandRestackMode`], lowered by the repository's.
     ///
-    /// Uses live `tool_config::land_queue()` on the global registry (or
-    /// `self.config.post_land_restack` on test registries), overlays trusted
-    /// `.waylode/ci.toml` `[land_queue].post_land_restack`, and fails closed to
-    /// [`PostLandRestackMode::Suggest`] when `.waylode/ci.toml` is untrusted or
-    /// malformed so automatic history rewrites never activate unexpectedly.
+    /// `.waylode/ci.toml` can turn restacking down, never up: it is written by
+    /// whoever can push. One that cannot be read or is not trusted leaves at most
+    /// [`PostLandRestackMode::Suggest`], and a personal "off" stays off.
     pub fn resolve_post_land_restack_mode(&self, repo: &Path) -> PostLandRestackMode {
-        let mut mode = if self.use_runtime_config {
-            crate::tool_config::land_queue().post_land_restack
+        let personal = if self.use_runtime_config {
+            crate::tool_config::personal_post_land_restack()
         } else {
             self.config.post_land_restack
         };
-
-        match crate::ci_local::load_declarative_ci_config(repo) {
-            Ok(Some(ci_cfg)) => {
-                if let Some(lq) = ci_cfg.land_queue {
-                    if let Some(override_mode) = lq.post_land_restack {
-                        mode = override_mode;
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(err) => {
+        let allowed = match crate::ci_local::load_declarative_ci_config(repo) {
+            Ok(config) => config
+                .and_then(|config| config.land_queue)
+                .and_then(|queue| queue.post_land_restack)
+                .unwrap_or(personal),
+            Err(error) => {
                 log::warn!(
                     target: "land_queue",
-                    "failing closed post_land_restack to suggest for {}: {}",
+                    "no automatic restack in {}: {}",
                     repo.display(),
-                    err.message()
+                    error.message()
                 );
-                mode = PostLandRestackMode::Suggest;
+                PostLandRestackMode::Suggest
             }
-        }
-        mode
+        };
+        personal.min(allowed)
     }
 
     /// Returns a read-only snapshot of the current (or most recent) merge-train

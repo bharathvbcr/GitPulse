@@ -32,6 +32,7 @@ mod merge_tree_adversarial_tests;
 mod merge_tree_tests;
 pub mod object_quarantine;
 pub mod portless;
+pub mod post_land_restack;
 pub mod process;
 pub mod provenance;
 pub mod ref_cache;

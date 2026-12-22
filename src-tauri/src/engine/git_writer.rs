@@ -4898,9 +4898,33 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
         };
 
+        match Self::plan_branch_moves(repo_canon, &updates)? {
+            Ok(moves) => moves.run(repo_canon)?,
+            Err(reason) => return Ok(OdbRestackOutcome::Fallback { reason }),
+        }
+
+        Self::update_restacked_base_oids(repo_canon, &updates, top_branch, onto, &onto_oid)?;
+        let branch_list: Vec<&str> = updates.iter().map(|u| u.short_name.as_str()).collect();
+        Ok(OdbRestackOutcome::Applied {
+            message: format!(
+                "Restacked [{}] onto '{onto}' via object database",
+                branch_list.join(", ")
+            ),
+        })
+    }
+
+    /// Prepares moving every branch in `updates` from its old to its new commit,
+    /// and each checkout that has one along with it. Changes nothing yet.
+    ///
+    /// The inner `Err` says why it must not be done: a checkout is missing,
+    /// locked, busy, or holds changes the move would run over.
+    fn plan_branch_moves(
+        repo_canon: &Path,
+        updates: &[ReplayRefUpdate],
+    ) -> Result<Result<BranchMoves, String>, CommandError> {
         let entries = crate::engine::worktree::read_worktree_entries(repo_canon)?;
         let mut plans: Vec<RestackBranchPlan> = Vec::with_capacity(updates.len());
-        for update in &updates {
+        for update in updates {
             let old_tree = restack_tree_of(repo_canon, &update.old_oid)?;
             let new_tree = restack_tree_of(repo_canon, &update.new_oid)?;
             let holders: Vec<RestackHolder> = entries
@@ -4918,70 +4942,122 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 &new_tree,
                 &holders,
             ) {
-                return Ok(OdbRestackOutcome::Fallback { reason });
+                return Ok(Err(reason));
             }
             let mut pre_digests = Vec::with_capacity(holders.len());
             for holder in &holders {
                 let digest = restack_cached_index_digest(&holder.path, &old_tree)?;
                 pre_digests.push(digest);
             }
+            let switch = |from: &str, to: &str| {
+                HostCommand::git(["read-tree", "-m", "-u"])
+                    .oid(from)
+                    .oid(to)
+            };
             plans.push(RestackBranchPlan {
                 update: update.clone(),
+                advance: switch(&old_tree, &new_tree),
+                put_back: switch(&new_tree, &old_tree),
                 old_tree,
-                new_tree,
                 holders,
                 pre_digests,
             });
         }
+        Ok(Ok(BranchMoves {
+            update_refs: HostCommand::git(["update-ref", "--stdin"]),
+            refresh_index: HostCommand::git(["update-index", "-q", "--refresh"]),
+            plans,
+        }))
+    }
 
-        let mut stdin = String::new();
-        for plan in &plans {
-            stdin.push_str(&format!(
-                "update {} {} {}\n",
-                plan.update.refname, plan.update.new_oid, plan.update.old_oid
-            ));
-        }
-        let ref_tx =
-            git_captured_with_stdin(repo_canon, &["update-ref", "--stdin"], stdin.as_bytes())?
-                .require_complete("git update-ref --stdin")?;
-        if !ref_tx.success {
-            let stderr = String::from_utf8_lossy(&ref_tx.stderr).trim().to_string();
-            return Err(format!(
-                "Atomic ref update failed during restack of '{top_branch}' onto '{onto}': {}",
-                summarize_git_failure(&stderr)
-            )
-            .into());
-        }
+    /// `git replay` for one branch. Without `--contained`, so a branch that
+    /// points into the same commits is not moved along.
+    pub(crate) fn replay_branch_argv(onto_oid: &str, base_oid: &str, branch: &str) -> HostCommand {
+        HostCommand::git(["replay", "--ref-action=print", "--onto"])
+            .oid(onto_oid)
+            .range(base_oid, &format!("refs/heads/{branch}"))
+    }
 
-        let mut advanced: Vec<(&PathBuf, &str, &str, [u8; 32])> = Vec::new();
-        for plan in &plans {
-            for (holder, &pre_digest) in plan.holders.iter().zip(plan.pre_digests.iter()) {
-                if let Err(err) =
-                    advance_restack_checkout(&holder.path, &plan.old_tree, &plan.new_tree)
-                {
-                    let rollback_msg = restore_after_failed_restack_advance(
-                        repo_canon,
-                        &plans,
-                        &holder.path,
-                        &plan.old_tree,
-                        pre_digest,
-                        &advanced,
-                        &err,
-                    );
-                    return Err(rollback_msg.into());
+    /// Refuses when the installed Git cannot run [`Self::replay_branch_argv`].
+    ///
+    /// Asked beforehand, because a missing command exits with 1, which is also
+    /// how `git replay` reports a conflict.
+    pub(crate) fn require_replay(repo_canon: &Path) -> Result<(), CommandError> {
+        let help = git_captured(repo_canon, &["replay", "-h"])?;
+        let offered = [&help.stdout, &help.stderr]
+            .iter()
+            .any(|text| String::from_utf8_lossy(text).contains("--ref-action"));
+        if offered {
+            return Ok(());
+        }
+        let version = git_text(repo_canon, &["version"])?;
+        Err(format!(
+            "it needs a Git with `git replay --ref-action`, and this one is {}",
+            version.trim()
+        )
+        .into())
+    }
+
+    /// Runs `replay`, a [`Self::replay_branch_argv`] for `branch`, and answers with
+    /// the commit `branch` would point at. Writes objects only: no ref, index or
+    /// file changes.
+    pub(crate) fn replay_branch(
+        repo_canon: &Path,
+        replay: &HostCommand,
+        branch: &str,
+        old_tip: &str,
+    ) -> Result<BranchReplay, CommandError> {
+        Self::refuse_fixture_identity(repo_canon, false)?;
+        let run = git_captured(repo_canon, &replay.args())?.require_complete("git replay")?;
+        let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+        match run.status_code {
+            0 => {}
+            1 => return Ok(BranchReplay::Conflict),
+            code => {
+                return Err(match stderr.is_empty() {
+                    true => format!("git replay exited {code}"),
+                    false => summarize_git_failure(&stderr),
                 }
-                advanced.push((&holder.path, &plan.old_tree, &plan.new_tree, pre_digest));
+                .into())
             }
         }
+        match parse_replay_updates(&run.stdout)?.as_slice() {
+            [only] if only.short_name == branch && only.old_oid == old_tip => {
+                Ok(BranchReplay::NewTip(only.new_oid.clone()))
+            }
+            [] => Ok(BranchReplay::NewTip(old_tip.to_string())),
+            _ => Err(format!("git replay did not answer for '{branch}' at {old_tip} alone").into()),
+        }
+    }
 
-        Self::update_restacked_base_oids(repo_canon, &updates, top_branch, onto, &onto_oid)?;
-        let branch_list: Vec<&str> = updates.iter().map(|u| u.short_name.as_str()).collect();
-        Ok(OdbRestackOutcome::Applied {
-            message: format!(
-                "Restacked [{}] onto '{onto}' via object database",
-                branch_list.join(", ")
-            ),
-        })
+    /// [`Self::plan_branch_moves`] for one branch.
+    pub(crate) fn plan_branch_move(
+        repo_canon: &Path,
+        branch: &str,
+        old_tip: &str,
+        new_tip: &str,
+    ) -> Result<Result<BranchMoves, String>, CommandError> {
+        validate_short_ref_name(branch)?;
+        Self::plan_branch_moves(
+            repo_canon,
+            &[ReplayRefUpdate {
+                refname: format!("refs/heads/{branch}"),
+                short_name: branch.to_string(),
+                new_oid: new_tip.to_string(),
+                old_oid: old_tip.to_string(),
+            }],
+        )
+    }
+
+    /// The merge commits among the commits of `tip` since `base`, newest first.
+    pub(crate) fn merge_commits_since(
+        repo_canon: &Path,
+        base: &str,
+        tip: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        let range = format!("{base}..{tip}");
+        let listed = git_text(repo_canon, &["rev-list", "--merges", &range, "--"])?;
+        Ok(listed.lines().map(str::to_string).collect())
     }
 
     fn update_restacked_base_oids(
@@ -5030,8 +5106,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ///
     /// Attempts the linear ODB fast path (`execute_restack_odb` with
     /// `git replay --ref-action=print`) first; falls back cleanly to working-tree
-    /// `git rebase --onto` on conflict (`rc=1`), merge commits (`rc=128`), or
-    /// unsafe/dirty holders without mutating any checkout on failure.
+    /// `git rebase --onto` on conflict (`rc=1`) or unsafe/dirty holders without
+    /// mutating any checkout on failure. Refuses a branch with a merge commit:
+    /// either way would flatten it.
     pub fn execute_restack(
         repo_canon: &Path,
         branch: &str,
@@ -5062,6 +5139,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         // A restack re-commits every replayed commit as the configured committer.
         Self::refuse_fixture_identity(repo_canon, false)?;
+        let tip = format!("refs/heads/{branch}");
+        if let Some(merge) = Self::merge_commits_since(repo_canon, upstream, &tip)?.first() {
+            return Err(format!(
+                "'{branch}' was not restacked: it contains the merge commit {}. A restack copies \
+                 commits one by one, so it would drop the merge and anything resolved or added in \
+                 it. Run `git rebase --rebase-merges --onto {onto} {upstream} {branch}` yourself \
+                 to keep the merge, or merge '{onto}' into '{branch}' instead.",
+                &merge[..merge.len().min(12)]
+            )
+            .into());
+        }
 
         // symbolic-ref fails on detached HEAD; then there is no branch to restore.
         // A refused read is an error, never "detached": the restore below
@@ -7112,6 +7200,13 @@ struct ReplayRefUpdate {
     old_oid: String,
 }
 
+/// What replaying one branch came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BranchReplay {
+    NewTip(String),
+    Conflict,
+}
+
 struct RestackHolder {
     path: PathBuf,
     is_prunable: bool,
@@ -7120,9 +7215,164 @@ struct RestackHolder {
 struct RestackBranchPlan {
     update: ReplayRefUpdate,
     old_tree: String,
-    new_tree: String,
     holders: Vec<RestackHolder>,
     pre_digests: Vec<[u8; 32]>,
+    /// Brings a checkout from the old tree to the new one, and back.
+    advance: HostCommand,
+    put_back: HostCommand,
+}
+
+/// Branches about to move, with every command that will be used for it. A gate
+/// is asked about [`Self::commands`], and [`Self::run`] runs those same values.
+pub(crate) struct BranchMoves {
+    update_refs: HostCommand,
+    refresh_index: HostCommand,
+    plans: Vec<RestackBranchPlan>,
+}
+
+impl BranchMoves {
+    /// Every command [`Self::run`] may run, the ones that put things back after
+    /// a failure included.
+    pub(crate) fn commands(&self) -> Vec<&HostCommand> {
+        let mut commands = vec![&self.update_refs];
+        for plan in self.plans.iter().filter(|plan| !plan.holders.is_empty()) {
+            commands.extend([&self.refresh_index, &plan.advance, &plan.put_back]);
+        }
+        commands
+    }
+
+    /// Moves the branches, all or none. An error is a ref that moved meanwhile, or
+    /// a checkout that could not follow, after which everything was put back as
+    /// far as the message says.
+    pub(crate) fn run(&self, repo_canon: &Path) -> Result<(), CommandError> {
+        let mut stdin = String::new();
+        for plan in &self.plans {
+            stdin.push_str(&format!(
+                "update {} {} {}\n",
+                plan.update.refname, plan.update.new_oid, plan.update.old_oid
+            ));
+        }
+        let ref_tx =
+            git_captured_with_stdin(repo_canon, &self.update_refs.args(), stdin.as_bytes())?
+                .require_complete("git update-ref --stdin")?;
+        if !ref_tx.success {
+            let stderr = String::from_utf8_lossy(&ref_tx.stderr).trim().to_string();
+            return Err(format!(
+                "Atomic ref update failed for [{}]: {}",
+                self.plans
+                    .iter()
+                    .map(|plan| plan.update.short_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                summarize_git_failure(&stderr)
+            )
+            .into());
+        }
+
+        let mut advanced: Vec<(&RestackBranchPlan, &Path, [u8; 32])> = Vec::new();
+        for plan in &self.plans {
+            for (holder, &pre_digest) in plan.holders.iter().zip(plan.pre_digests.iter()) {
+                if let Err(err) = self.switch_checkout(&holder.path, &plan.advance) {
+                    return Err(self
+                        .put_everything_back(
+                            repo_canon,
+                            (plan, &holder.path, pre_digest),
+                            &advanced,
+                            &err,
+                        )
+                        .into());
+                }
+                advanced.push((plan, &holder.path, pre_digest));
+            }
+        }
+        Ok(())
+    }
+
+    fn switch_checkout(&self, path: &Path, read_tree: &HostCommand) -> Result<(), CommandError> {
+        git_text(path, &self.refresh_index.args())?;
+        git_text(path, &read_tree.args()).map(|_| ())
+    }
+
+    /// Undoes a half-done [`Self::run`] and says what came of it.
+    fn put_everything_back(
+        &self,
+        repo: &Path,
+        (failed_plan, failed_path, failed_pre_digest): (&RestackBranchPlan, &Path, [u8; 32]),
+        advanced: &[(&RestackBranchPlan, &Path, [u8; 32])],
+        why: &CommandError,
+    ) -> String {
+        let mut unresolved = Vec::new();
+        for (plan, holder_path, pre_digest) in advanced.iter().rev() {
+            match self.switch_checkout(holder_path, &plan.put_back) {
+                Err(error) => {
+                    unresolved.push(format!(
+                        "{} could not be moved back ({})",
+                        holder_path.display(),
+                        error.message()
+                    ));
+                }
+                Ok(()) => match restack_cached_index_digest(holder_path, &plan.old_tree) {
+                    Ok(digest) if digest == *pre_digest => {}
+                    Ok(_) => unresolved.push(format!(
+                        "the staged index of {} changed during rollback",
+                        holder_path.display()
+                    )),
+                    Err(error) => unresolved.push(format!(
+                        "the staged index of {} could not be verified ({})",
+                        holder_path.display(),
+                        error.message()
+                    )),
+                },
+            }
+        }
+
+        let mut revert_stdin = String::new();
+        for plan in &self.plans {
+            revert_stdin.push_str(&format!(
+                "update {} {} {}\n",
+                plan.update.refname, plan.update.old_oid, plan.update.new_oid
+            ));
+        }
+        match git_captured_with_stdin(repo, &self.update_refs.args(), revert_stdin.as_bytes()) {
+            Ok(run) if run.success => {}
+            Ok(run) => unresolved.push(format!(
+                "refs could not be rolled back ({})",
+                String::from_utf8_lossy(&run.stderr).trim()
+            )),
+            Err(error) => unresolved.push(format!(
+                "refs could not be rolled back ({})",
+                error.message()
+            )),
+        }
+
+        match restack_cached_index_digest(failed_path, &failed_plan.old_tree) {
+            Ok(digest) if digest == failed_pre_digest => {}
+            Ok(_) => unresolved.push(format!(
+                "the staged index of {} no longer matches its pre-restack state",
+                failed_path.display()
+            )),
+            Err(error) => unresolved.push(format!(
+                "the staged index of {} could not be verified ({})",
+                failed_path.display(),
+                error.message()
+            )),
+        }
+
+        if unresolved.is_empty() {
+            format!(
+            "Checkout {} could not be advanced after restack ({}), so all refs were rolled back.",
+            failed_path.display(),
+            why.message()
+        )
+        } else {
+            format!(
+            "Checkout {} could not be advanced after restack ({}), and rollback was incomplete: {}.",
+            failed_path.display(),
+            why.message(),
+            unresolved.join("; ")
+        )
+        }
+    }
 }
 
 struct RestackIncomingEntry {
@@ -7469,97 +7719,6 @@ fn restack_cached_index_digest(path: &Path, old_tree: &str) -> Result<[u8; 32], 
         )));
     }
     Ok(Sha256::digest(&run.stdout).into())
-}
-
-fn advance_restack_checkout(
-    path: &Path,
-    from_tree: &str,
-    to_tree: &str,
-) -> Result<(), CommandError> {
-    git_text(path, &["update-index", "-q", "--refresh"])?;
-    git_text(path, &["read-tree", "-m", "-u", from_tree, to_tree]).map(|_| ())
-}
-
-fn restore_after_failed_restack_advance(
-    repo: &Path,
-    plans: &[RestackBranchPlan],
-    failed_path: &Path,
-    failed_old_tree: &str,
-    failed_pre_digest: [u8; 32],
-    advanced: &[(&PathBuf, &str, &str, [u8; 32])],
-    why: &CommandError,
-) -> String {
-    let mut unresolved = Vec::new();
-    for (holder_path, old_tree, new_tree, pre_digest) in advanced.iter().rev() {
-        match advance_restack_checkout(holder_path, new_tree, old_tree) {
-            Err(error) => {
-                unresolved.push(format!(
-                    "{} could not be moved back ({})",
-                    holder_path.display(),
-                    error.message()
-                ));
-            }
-            Ok(()) => match restack_cached_index_digest(holder_path, old_tree) {
-                Ok(digest) if digest == *pre_digest => {}
-                Ok(_) => unresolved.push(format!(
-                    "the staged index of {} changed during rollback",
-                    holder_path.display()
-                )),
-                Err(error) => unresolved.push(format!(
-                    "the staged index of {} could not be verified ({})",
-                    holder_path.display(),
-                    error.message()
-                )),
-            },
-        }
-    }
-
-    let mut revert_stdin = String::new();
-    for plan in plans {
-        revert_stdin.push_str(&format!(
-            "update {} {} {}\n",
-            plan.update.refname, plan.update.old_oid, plan.update.new_oid
-        ));
-    }
-    match git_captured_with_stdin(repo, &["update-ref", "--stdin"], revert_stdin.as_bytes()) {
-        Ok(run) if run.success => {}
-        Ok(run) => unresolved.push(format!(
-            "refs could not be rolled back ({})",
-            String::from_utf8_lossy(&run.stderr).trim()
-        )),
-        Err(error) => unresolved.push(format!(
-            "refs could not be rolled back ({})",
-            error.message()
-        )),
-    }
-
-    match restack_cached_index_digest(failed_path, failed_old_tree) {
-        Ok(digest) if digest == failed_pre_digest => {}
-        Ok(_) => unresolved.push(format!(
-            "the staged index of {} no longer matches its pre-restack state",
-            failed_path.display()
-        )),
-        Err(error) => unresolved.push(format!(
-            "the staged index of {} could not be verified ({})",
-            failed_path.display(),
-            error.message()
-        )),
-    }
-
-    if unresolved.is_empty() {
-        format!(
-            "Checkout {} could not be advanced after restack ({}), so all refs were rolled back.",
-            failed_path.display(),
-            why.message()
-        )
-    } else {
-        format!(
-            "Checkout {} could not be advanced after restack ({}), and rollback was incomplete: {}.",
-            failed_path.display(),
-            why.message(),
-            unresolved.join("; ")
-        )
-    }
 }
 
 #[cfg(test)]
@@ -15033,10 +15192,35 @@ mod bound_to_checked_state {
         assert_ne!(b3_tip, c0);
     }
 
+    /// `only-in-merge.txt` was added while merging and is in no other commit.
+    #[test]
+    fn a_restack_never_drops_what_only_a_merge_commit_holds() {
+        let dir = repo_on("main");
+        let canon = dir.path().canonicalize().unwrap();
+        let c0 = commit_file(&canon, "base.txt");
+        git_in(&canon, &["checkout", "-q", "-b", "side"]);
+        commit_file(&canon, "side.txt");
+        git_in(&canon, &["checkout", "-q", "-b", "feat", &c0]);
+        commit_file(&canon, "feat.txt");
+        git_in(&canon, &["merge", "--no-ff", "--no-commit", "-q", "side"]);
+        std::fs::write(canon.join("only-in-merge.txt"), "resolved by hand\n").unwrap();
+        git_in(&canon, &["add", "only-in-merge.txt"]);
+        git_in(&canon, &["commit", "-q", "-m", "merge side"]);
+        let before = rev(&canon, "refs/heads/feat");
+        git_in(&canon, &["checkout", "-q", "main"]);
+        commit_file(&canon, "main_new.txt");
+
+        let refused = GitWriter::execute_restack(&canon, "feat", "main", &c0)
+            .expect_err("the merge holds a file of its own");
+        assert!(refused.message().contains("merge commit"), "{refused:?}");
+        assert_eq!(rev(&canon, "refs/heads/feat"), before);
+    }
+
     #[test]
     fn restack_odb_falls_back_cleanly_on_merge_commit_and_conflict() {
-        // Case A: merge commit in range -> git replay exits 128 -> Fallback, then
-        // execute_restack falls back cleanly to working-tree `git rebase --onto`.
+        // Case A: merge commit in range -> git replay exits 128 -> Fallback, and
+        // execute_restack refuses. It used to go on to `git rebase --onto`, which
+        // flattened the merge without saying so.
         let dir = repo_on("main");
         let p = dir.path();
         let canon = p.canonicalize().unwrap();
@@ -15055,7 +15239,7 @@ mod bound_to_checked_state {
         let pre_merge_tip = rev(&canon, "refs/heads/feat-merge");
 
         git_in(&canon, &["checkout", "-q", "main"]);
-        let new_main = commit_file(&canon, "main_new.txt");
+        commit_file(&canon, "main_new.txt");
 
         let odb_merge = GitWriter::execute_restack_odb(&canon, "feat-merge", "main", &c0)
             .expect("merge commit returns Fallback");
@@ -15068,15 +15252,12 @@ mod bound_to_checked_state {
             pre_merge_tip,
             "fallback must leave branch untouched"
         );
-        GitWriter::execute_restack(&canon, "feat-merge", "main", &c0)
-            .expect("working-tree fallback must rebase merge branch cleanly");
-        assert!(canon.join("base.txt").exists());
-        assert_eq!(
-            git_text(&canon, &["merge-base", "main", "feat-merge"])
-                .unwrap()
-                .trim(),
-            new_main
-        );
+        let refused = GitWriter::execute_restack(&canon, "feat-merge", "main", &c0)
+            .expect_err("a merge commit is never flattened");
+        for told in ["feat-merge", "merge commit", "--rebase-merges"] {
+            assert!(refused.message().contains(told), "{told}: {refused:?}");
+        }
+        assert_eq!(rev(&canon, "refs/heads/feat-merge"), pre_merge_tip);
 
         // Case B: conflict -> git replay exits 1 -> Fallback, and execute_restack
         // aborts and rolls back cleanly without corrupting worktrees.

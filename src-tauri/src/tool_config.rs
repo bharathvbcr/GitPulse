@@ -4182,7 +4182,48 @@ pub fn save_confirmed(
             return Err("Tool locations were not changed: the change was not confirmed".into());
         }
     }
+    if !confirm_automatic_restack(
+        current.land_queue.post_land_restack,
+        config.land_queue.post_land_restack,
+        confirm,
+    ) {
+        return Err("Automatic restacking was not turned on: the change was not confirmed".into());
+    }
     save(config)
+}
+
+/// Asks before automatic restacking is turned on. It rewrites branches, so the
+/// person has to choose it, whichever way the setting is saved.
+fn confirm_automatic_restack(
+    current: crate::engine::land_queue::PostLandRestackMode,
+    next: crate::engine::land_queue::PostLandRestackMode,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> bool {
+    use crate::engine::land_queue::PostLandRestackMode::Auto;
+    next != Auto
+        || current == Auto
+        || confirm(
+            "Restack branches automatically?",
+            "After a branch lands, Waylode will rewrite the branches stacked on it, without asking \
+             each time. Branches that are in use, have uncommitted changes or merge commits, or are \
+             already pushed are left alone, and each restack can be undone.\n\n\
+             Only continue if you chose this.",
+        )
+}
+
+/// Saves the person's [`LandQueueSettings::post_land_restack`] and nothing else.
+pub fn save_post_land_restack(
+    mode: crate::engine::land_queue::PostLandRestackMode,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<crate::engine::land_queue::PostLandRestackMode, String> {
+    let current = load().unwrap_or_default().land_queue.post_land_restack;
+    if !confirm_automatic_restack(current, mode, confirm) {
+        return Err("Automatic restacking was not turned on: the change was not confirmed".into());
+    }
+    update(|config| {
+        config.land_queue.post_land_restack = mode;
+        Ok(mode)
+    })
 }
 
 /// Atomically publishes `config` (`devmap_query::write_atomic`: unique
@@ -4398,6 +4439,23 @@ pub fn session_alerts() -> SessionAlertSettings {
 /// Host-level LandQueue speculative merge-train and lookahead settings,
 /// failing closed to safe defaults (`speculative_train_enabled = false`) when
 /// `tools.json` cannot be read.
+/// What the person chose to happen to stacked branches after a landing.
+///
+/// Automatic rewriting has to be the person's own choice. A `tools.json` that an
+/// environment variable points at may be anyone's, so from there it counts as
+/// "suggest".
+pub(crate) fn personal_post_land_restack() -> crate::engine::land_queue::PostLandRestackMode {
+    use crate::engine::land_queue::PostLandRestackMode;
+    let chosen = land_queue().post_land_restack;
+    let redirected = explicit_config_path(TOOL_CONFIG_ENV).is_some()
+        || explicit_config_path(LEGACY_TOOL_CONFIG_ENV).is_some();
+    if redirected {
+        chosen.min(PostLandRestackMode::Suggest)
+    } else {
+        chosen
+    }
+}
+
 pub fn land_queue() -> LandQueueSettings {
     load()
         .ok()
