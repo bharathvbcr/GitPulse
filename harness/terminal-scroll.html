@@ -19,6 +19,7 @@
         smooths: list("smooths", "0,150").map(Number),
         sens: list("sens", "1").map(Number),
         guards: list("guards", "false").map((value) => value === "true"),
+        subrows: list("subrows", "css"),
       });
       const errors = [];
       addEventListener("error", (event) => errors.push(event.message));
@@ -39,7 +40,7 @@
         };
         try {
           if (arms.some((arm) => arm.renderer === "webgl")) check("this browser can create a WebGL2 context", () => !!document.createElement("canvas").getContext("webgl2"));
-          rows = await run(document.querySelector("#host"), arms, rounds);
+          rows = await run(document.querySelector("#host"), arms, rounds, Number(params.get("lines") ?? 2), Number(params.get("from") ?? 0));
           const trials = rows.filter((row) => row.kind === "trial");
           check("every arm ran in every round", () => trials.length === arms.length * rounds);
           check("every WebGL trial drew through WebGL for the whole gesture", () => trials.filter((row) => row.renderer === "webgl").every((row) => row.state === "webgl"));
