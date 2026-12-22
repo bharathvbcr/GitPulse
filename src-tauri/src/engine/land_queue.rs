@@ -7017,7 +7017,13 @@ impl QuarantineGix {
             Some(None) => false,
             None => true,
         };
-        let ident = if !gpgsign_active && encoding_ok {
+        // `user.useConfigOnly` makes git refuse an identity it would otherwise
+        // take from `EMAIL` or the account; rather than model which, any value
+        // but false leaves commits to git.
+        let config_only = child_config
+            .boolean("user.useconfigonly")
+            .is_some_and(|value| value != Some(false));
+        let ident = if !gpgsign_active && encoding_ok && !config_only {
             resolve_commit_ident_in_process(child_config)
         } else {
             None
@@ -16671,20 +16677,66 @@ qa = "require_full_suite"
     }
 
     /// A commit written in process is the commit `git commit-tree` writes for
-    /// the same input, byte for byte (so the same object id): for every form of
-    /// `GIT_AUTHOR_DATE`/`GIT_COMMITTER_DATE` git accepts, including a bare
-    /// number and a date without a zone (both take the local zone), and for
-    /// messages with and without trailing newlines.
+    /// the same input, byte for byte (so the same object id), with git run the
+    /// way the session's git children are. Covered: every form of
+    /// `GIT_AUTHOR_DATE`/`GIT_COMMITTER_DATE` git accepts (a bare number and a
+    /// date without a zone take the local zone); messages with and without a
+    /// final newline, trailing blank lines, CRLF, comment lines and none at all;
+    /// merge commits with their parents in either order; the `GIT_AUTHOR_*`,
+    /// `GIT_COMMITTER_*` and `EMAIL` variables alone and together; a `.mailmap`
+    /// (which neither applies). Handed to git, and checked to be: a non-UTF-8
+    /// `i18n.commitEncoding`, and `user.useConfigOnly` with no identity
+    /// configured, which git refuses and so must the session. (A message that
+    /// is not UTF-8 cannot reach `commit_tree`, which takes `&str`.)
     #[test]
-    fn in_process_commit_is_the_commit_git_writes_for_every_date_form_and_message() {
+    fn in_process_commit_is_the_commit_git_commit_tree_writes() {
         let serial = crate::test_support::env::env_serial();
         let dir = init_repo();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let tree = git(repo, &["rev-parse", "refs/heads/main^{tree}"]);
-        let mut session =
-            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
-        assert!(session.uses_gix_commit_write());
+        let other = make_branch_commit(repo, "parity-other", "o.txt", "o\n", &base);
+        const IDENT_ENV: [&str; 7] = [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_AUTHOR_DATE",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "GIT_COMMITTER_DATE",
+            "EMAIL",
+        ];
+        // The environment of one scenario: every identity variable cleared,
+        // then `set` applied, with a fixed date for each date it does not set.
+        let serial = &serial;
+        let scenario_env = move |set: &[(&str, &str)]| {
+            let mut env = crate::test_support::env::bind_env(serial);
+            for name in IDENT_ENV {
+                env = env.remove(name);
+            }
+            for date in ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"] {
+                if !set.iter().any(|(name, _)| *name == date) {
+                    env = env.set(date, "1700000000 +0000");
+                }
+            }
+            for (name, value) in set {
+                env = env.set(name, value);
+            }
+            env
+        };
+        let open =
+            || QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        // Writes one commit both ways; `None` when git refuses it.
+        let both = |session: &mut QuarantineSession, second: Option<&str>, message: &str| {
+            let mut args = vec!["commit-tree", tree.as_str(), "-p", base.as_str()];
+            if let Some(second) = second {
+                args.extend(["-p", second]);
+            }
+            args.extend(["-m", message]);
+            let expected = git_text(repo, &args).ok().map(|oid| oid.trim().to_string());
+            let written = session.commit_tree(&tree, &base, second, message).ok();
+            (written, expected)
+        };
+        let mut differ = Vec::new();
 
         let dates = [
             "1700000000 +0000",
@@ -16699,23 +16751,158 @@ qa = "require_full_suite"
         let messages = [
             "subject",
             "subject\n\nbody\n",
-            "trailing blank lines\n\n",
+            "trailing blank lines\n\n\n",
+            "crlf\r\nline two\r\n",
+            "# a comment line\nsubject\n",
             "",
             "tab\tand unicode \u{e9}",
         ];
-        let mut differ = Vec::new();
-        for date in dates {
-            let _env = crate::test_support::env::bind_env(&serial)
-                .set("GIT_AUTHOR_DATE", date)
-                .set("GIT_COMMITTER_DATE", date);
-            for message in messages {
-                let expected = git(repo, &["commit-tree", &tree, "-p", &base, "-m", message]);
-                let written = session.commit_tree(&tree, &base, None, message).unwrap();
-                if written != expected {
-                    differ.push(format!("{date:?} / {message:?}"));
+        {
+            let mut session = open();
+            assert!(session.uses_gix_commit_write());
+            for date in dates {
+                let _env = scenario_env(&[("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)]);
+                for message in messages {
+                    let (written, expected) = both(&mut session, None, message);
+                    if expected.is_none() || written != expected {
+                        differ.push(format!("date {date:?} / {message:?}"));
+                    }
                 }
             }
+            let _env = scenario_env(&[]);
+            for second in [Some(other.as_str()), None] {
+                let (written, expected) = both(&mut session, second, "merge");
+                if expected.is_none() || written != expected {
+                    differ.push(format!("parents {base} {second:?}"));
+                }
+            }
+            // The same two parents the other way round.
+            let expected = git(
+                repo,
+                &["commit-tree", &tree, "-p", &other, "-p", &base, "-m", "m"],
+            );
+            let written = session
+                .commit_tree(&tree, &other, Some(&base), "m")
+                .unwrap();
+            if written != expected {
+                differ.push("parents in reverse order".to_string());
+            }
         }
+
+        let idents: [&[(&str, &str)]; 6] = [
+            &[("GIT_AUTHOR_NAME", "Env Author")],
+            &[("GIT_AUTHOR_EMAIL", "author@env.test")],
+            &[("GIT_COMMITTER_NAME", "Env Committer")],
+            &[("GIT_COMMITTER_EMAIL", "committer@env.test")],
+            &[("GIT_AUTHOR_DATE", "1600000000 +0200")],
+            &[
+                ("GIT_AUTHOR_NAME", "Env Author"),
+                ("GIT_AUTHOR_EMAIL", "author@env.test"),
+                ("GIT_AUTHOR_DATE", "1600000000 +0200"),
+                ("GIT_COMMITTER_NAME", "Env Committer"),
+                ("GIT_COMMITTER_EMAIL", "committer@env.test"),
+                ("GIT_COMMITTER_DATE", "1650000000 -0300"),
+                ("EMAIL", "ignored@env.test"),
+            ],
+        ];
+        for set in idents {
+            let _env = scenario_env(set);
+            let mut session = open();
+            let (written, expected) = both(&mut session, None, "env identity");
+            if expected.is_none() || written != expected {
+                differ.push(format!("environment {set:?}"));
+            }
+        }
+
+        // `EMAIL` stands in for a missing `user.email`, for git and here.
+        git(repo, &["config", "--local", "--unset", "user.email"]);
+        let root = tempfile::tempdir().unwrap();
+        let no_identity = root.path().join("gitconfig");
+        std::fs::write(&no_identity, crate::test_support::env::GIT_MAINTENANCE_PIN).unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            crate::test_support::env::GIT_MAINTENANCE_PIN,
+        )
+        .unwrap();
+        {
+            let _env = scenario_env(&[("EMAIL", "fallback@env.test")])
+                .set("HOME", &home)
+                .set("XDG_CONFIG_HOME", root.path())
+                .set("GIT_CONFIG_GLOBAL", &no_identity);
+            let mut session = open();
+            let (written, expected) = both(&mut session, None, "email from EMAIL");
+            if expected.is_none() || written != expected {
+                differ.push("EMAIL for a missing user.email".to_string());
+            }
+        }
+
+        // `user.useConfigOnly` with no email configured: git refuses rather than
+        // take `EMAIL`, and the session must not make one up.
+        git(repo, &["config", "--local", "user.useConfigOnly", "true"]);
+        {
+            let _env = scenario_env(&[("EMAIL", "fallback@env.test")])
+                .set("HOME", &home)
+                .set("XDG_CONFIG_HOME", root.path())
+                .set("GIT_CONFIG_GLOBAL", &no_identity);
+            let mut session = open();
+            if session.uses_gix_commit_write() {
+                differ.push("user.useConfigOnly left commits in process".to_string());
+            }
+            let (written, expected) = both(&mut session, None, "config only");
+            if expected.is_some() || written.is_some() {
+                differ.push(format!(
+                    "user.useConfigOnly without an email: git {expected:?}, session {written:?}"
+                ));
+            }
+        }
+        git(
+            repo,
+            &["config", "--local", "--unset", "user.useConfigOnly"],
+        );
+        git(
+            repo,
+            &["config", "--local", "user.email", "test@gitpulse.local"],
+        );
+
+        // A non-UTF-8 commit encoding is handed to git, which writes its header.
+        git(
+            repo,
+            &["config", "--local", "i18n.commitEncoding", "ISO-8859-1"],
+        );
+        {
+            let _env = scenario_env(&[]);
+            let mut session = open();
+            if session.uses_gix_commit_write() {
+                differ.push("ISO-8859-1 left commits in process".to_string());
+            }
+            let (written, expected) = both(&mut session, None, "latin");
+            if expected.is_none() || written != expected {
+                differ.push("i18n.commitEncoding ISO-8859-1".to_string());
+            }
+        }
+        git(
+            repo,
+            &["config", "--local", "--unset", "i18n.commitEncoding"],
+        );
+
+        // A mailmap changes how history is shown, never what is written.
+        std::fs::write(
+            repo.join(".mailmap"),
+            "Mapped Name <mapped@mailmap.test> GitPulse Tester <test@gitpulse.local>\n",
+        )
+        .unwrap();
+        {
+            let _env = scenario_env(&[]);
+            let mut session = open();
+            assert!(session.uses_gix_commit_write());
+            let (written, expected) = both(&mut session, None, "mailmap");
+            if expected.is_none() || written != expected {
+                differ.push(".mailmap".to_string());
+            }
+        }
+
         assert!(
             differ.is_empty(),
             "differs from git commit-tree: {differ:?}"
