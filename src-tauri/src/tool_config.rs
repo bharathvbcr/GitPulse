@@ -4161,7 +4161,7 @@ const PROMPT_ENV_VALUE_CHARS: usize = 120;
 /// with a note when long, and hidden when the ledger's redactor takes it for a
 /// secret. Against `before`, what is new, changed or gone is said, so a change to a
 /// hidden value still shows.
-/// Whether `name` ends in a word for a password that the shared redaction table leaves out,
+/// Whether `name` ends in a word for a password or a key that the shared redaction table leaves out,
 /// because in a log or a JSON document it is too short a hint. `PWD` and `OLDPWD` are the
 /// shell's directories.
 fn is_password_variable(name: &str) -> bool {
@@ -4169,7 +4169,28 @@ fn is_password_variable(name: &str) -> bool {
     if matches!(name.as_str(), "pwd" | "oldpwd") {
         return false;
     }
-    let last = name.rsplit(['_', '-', '.']).next().unwrap_or_default();
+    let mut words = name.rsplit(['_', '-', '.']);
+    let last = words.next().unwrap_or_default();
+    // `SIGNING_KEY` is a secret; the key a list is sorted by is not, nor a public one.
+    if last == "key" {
+        return words.next().is_some_and(|kind| {
+            !matches!(
+                kind,
+                "sort"
+                    | "primary"
+                    | "foreign"
+                    | "partition"
+                    | "cache"
+                    | "group"
+                    | "order"
+                    | "row"
+                    | "shard"
+                    | "index"
+                    | "map"
+                    | "public"
+            )
+        });
+    }
     matches!(last, "pass" | "pwd" | "pw" | "passphrase" | "passcode")
         || last.ends_with("password")
         || last.ends_with("passwd")
@@ -8746,6 +8767,8 @@ mod model_setting_tests {
             "SSH_PASSPHRASE",
             "PGPASSWORD",
             "DB_PW",
+            "SIGNING_KEY",
+            "STRIPE_KEY",
         ] {
             let line = shown(name, "hunter2");
             assert_eq!(line, format!("{name}=<hidden> (looks like a secret)"));
@@ -8755,6 +8778,9 @@ mod model_setting_tests {
             ("OLDPWD", "/work"),
             ("COMPASS", "north"),
             ("BYPASS", "1"),
+            ("SORT_KEY", "created_at"),
+            ("CACHE_KEY", "v3"),
+            ("KEYMAP", "vim"),
         ] {
             assert_eq!(shown(name, value), format!("{name}={value:?}"));
         }
