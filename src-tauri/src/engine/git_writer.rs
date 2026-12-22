@@ -4913,7 +4913,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         updates: &[ReplayRefUpdate],
     ) -> Result<Result<BranchMoves, String>, CommandError> {
         let entries = crate::engine::worktree::read_worktree_entries(repo_canon)?;
-        let mut plans: Vec<RestackBranchPlan> = Vec::with_capacity(updates.len());
+        let mut plans: Vec<BranchMovePlan> = Vec::with_capacity(updates.len());
         for update in updates {
             let old_tree = restack_tree_of(repo_canon, &update.old_oid)?;
             let new_tree = restack_tree_of(repo_canon, &update.new_oid)?;
@@ -4944,7 +4944,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                     .oid(from)
                     .oid(to)
             };
-            plans.push(RestackBranchPlan {
+            plans.push(BranchMovePlan {
                 update: update.clone(),
                 advance: switch(&old_tree, &new_tree),
                 put_back: switch(&new_tree, &old_tree),
@@ -7083,7 +7083,7 @@ struct RestackHolder {
     is_prunable: bool,
 }
 
-struct RestackBranchPlan {
+struct BranchMovePlan {
     update: ReplayRefUpdate,
     old_tree: String,
     new_tree: String,
@@ -7099,7 +7099,7 @@ struct RestackBranchPlan {
 pub(crate) struct BranchMoves {
     update_refs: HostCommand,
     refresh_index: HostCommand,
-    plans: Vec<RestackBranchPlan>,
+    plans: Vec<BranchMovePlan>,
 }
 
 impl BranchMoves {
@@ -7153,7 +7153,7 @@ impl BranchMoves {
             .into());
         }
 
-        let mut advanced: Vec<(&RestackBranchPlan, &Path, [u8; 32])> = Vec::new();
+        let mut advanced: Vec<(&BranchMovePlan, &Path, [u8; 32])> = Vec::new();
         for plan in &self.plans {
             for (holder, &pre_digest) in plan.holders.iter().zip(plan.pre_digests.iter()) {
                 if let Err(err) = self.switch_checkout(&holder.path, &plan.advance) {
@@ -7181,8 +7181,8 @@ impl BranchMoves {
     fn put_everything_back(
         &self,
         repo: &Path,
-        (failed_plan, failed_path, failed_pre_digest): (&RestackBranchPlan, &Path, [u8; 32]),
-        advanced: &[(&RestackBranchPlan, &Path, [u8; 32])],
+        (failed_plan, failed_path, failed_pre_digest): (&BranchMovePlan, &Path, [u8; 32]),
+        advanced: &[(&BranchMovePlan, &Path, [u8; 32])],
         why: &CommandError,
     ) -> String {
         let mut unresolved = Vec::new();
