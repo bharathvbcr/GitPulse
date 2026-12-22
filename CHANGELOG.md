@@ -59,17 +59,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
-- **The land queue keeps submission order when a batch fails.** A failed batch is
-  split and both halves are checked at once. Whichever half passed first was
-  published first, so a later lane could land ahead of an earlier one that it is
-  incompatible with, and the earlier one was rejected. The later half is now
-  published only when every lane of the earlier half has its result, and is checked
-  again if the branch moved. With one bad lane this can take up to 3 checks per
-  halving instead of 2.
+- **A split batch lands its halves in order.** A failed batch is split and both
+  halves are checked at once. Whichever half passed first was published first, so a
+  later lane could land ahead of an earlier one that it is incompatible with, and the
+  earlier one was rejected. The later half is now published only when every lane of
+  the earlier half has its result, and is checked again if the branch moved. With one
+  bad lane this can take up to 3 checks per halving instead of 2. The order is that
+  of the batch, which the code map may already have rearranged, and a lane that
+  conflicts with another one in its batch is still retried after both halves.
 
-- **A crash while landing no longer leaves submitters waiting forever.** A check that
-  panics counts as a failed check. Any other panic in the landing worker gives each
-  lane in the batch an error, and the branch keeps accepting landings.
+- **A crash while landing a batch no longer leaves submitters waiting forever.** A
+  check that panics counts as a failed check. If the landing worker panics, lanes
+  whose result was already known get that result, the others get an error, and the
+  branch keeps accepting landings.
 
 - **The release workflow can attach its checksums and SBOMs.** The step that adds
   `SHA256SUMS.txt` and the two SBOMs to the draft sent each file to GitHub's upload
