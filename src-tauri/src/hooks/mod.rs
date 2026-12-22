@@ -2665,7 +2665,7 @@ fn collision_guard_evaluated(
         let root_arg = root_arg.clone();
         move || scan_collisions(&root_arg, &target, &deadline, !classified_here)
     });
-    let Some(risk) = scanned else {
+    let Some((risk, from_app)) = scanned else {
         return (
             with_note(merge_outputs(
                 scoped,
@@ -2710,17 +2710,27 @@ fn collision_guard_evaluated(
     // Bounded committed-divergence check: catches sibling worktrees that
     // already committed edits to `target` (which `git status` no longer sees).
     if facts.ok && facts.others.is_empty() {
-        let committed_budget = budget
-            .saturating_sub(started.elapsed())
-            .min(Duration::from_millis(1_500));
-        let committed =
+        let committed_against = |listed: Option<&[crate::engine::worktree::WorktreeInfo]>| {
             crate::insights::merge_conflicts::committed_divergence_for_path_with_worktrees(
                 &root_arg,
                 &here,
                 &target,
-                committed_budget,
-                (!risk.worktrees.is_empty()).then_some(risk.worktrees.as_slice()),
-            );
+                budget
+                    .saturating_sub(started.elapsed())
+                    .min(Duration::from_millis(1_500)),
+                listed,
+            )
+        };
+        let mut committed =
+            committed_against((!risk.worktrees.is_empty()).then_some(risk.worktrees.as_slice()));
+        // The app's listing may be a few seconds old. As with its scan, only a clean answer is
+        // taken from memory: a finding is made again on the worktrees as they are now.
+        if from_app
+            && !risk.worktrees.is_empty()
+            && !(committed.ok && committed.diverged.is_empty())
+        {
+            committed = committed_against(None);
+        }
         if !committed.ok && !committed.incomplete_reason.is_empty() {
             if facts.partial.is_empty() {
                 facts.partial = committed.incomplete_reason;
@@ -3510,7 +3520,29 @@ pub fn serve_collision(repo: &str, path: &str) -> Result<Value, String> {
         shared.files.retain(|f| f == path);
         true
     });
-    serde_json::to_value(answer).map_err(|error| error.to_string())
+    let mut worktrees = std::mem::take(&mut answer.risk.worktrees);
+    let bytes = serde_json::to_vec(&worktrees).map_or(usize::MAX, |listing| listing.len());
+    if bytes > MAX_REPLY_LISTING_BYTES {
+        worktrees.clear();
+    }
+    serde_json::to_value(CollisionReply { answer, worktrees }).map_err(|error| error.to_string())
+}
+
+/// The largest worktree listing a collision reply carries, about 150 worktrees. A longer one
+/// is left out, and the hook lists for itself, rather than pushing the reply past the size of
+/// a mailbox frame, which would cost it the whole scan.
+const MAX_REPLY_LISTING_BYTES: usize = 56 * 1024;
+
+/// The app's answer to a hook's collision scan, with the worktree listing the scan read. The
+/// hook compares committed work over the same listing; without it every edit listed the
+/// worktrees again.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CollisionReply {
+    #[serde(flatten)]
+    answer: insights::MemoizedCollision,
+    /// Empty when it was too long to send, or from an app that does not send one.
+    #[serde(default)]
+    worktrees: Vec<crate::engine::worktree::WorktreeInfo>,
 }
 
 /// The app's half of the MCP's `gitpulse_insights`: the git facets of `repo`
@@ -3810,7 +3842,8 @@ fn usable(
 /// memory, when it answers in time; otherwise this process reads every worktree
 /// itself, as it always did. Either way the result is a full scan with its
 /// partial-coverage fields filled in — never an empty list standing in for one
-/// that could not run — and the one that was not the app's says why.
+/// that could not run — and the one that was not the app's says why. The flag
+/// is true for the app's.
 ///
 /// `classify` is false when the caller places the edit in its symbols itself
 /// ([`classify_incoming_edit`]): the symbol verdict of the edits already dirty
@@ -3821,16 +3854,17 @@ fn scan_collisions(
     target: &str,
     deadline: &insights::ScanDeadline,
     classify: bool,
-) -> CollisionRisk {
+) -> (CollisionRisk, bool) {
     match scanned_by_app(root, target) {
-        Ok(risk) => risk,
+        Ok(risk) => (risk, true),
         Err(why) => {
             log::debug!(target: "hooks", "collision guard: scanning here, the app did not: {why}");
-            if classify {
+            let risk = if classify {
                 insights::collision_for_path(root, target, Some(deadline))
             } else {
                 insights::scan_holders_of_path(root, target, Some(deadline))
-            }
+            };
+            (risk, false)
         }
     }
 }
@@ -3921,7 +3955,10 @@ fn scanned_by_app_in(
             .collisions(&request, deadline)
     })
     .ok_or("the app missed its deadline")??;
-    let answer: insights::MemoizedCollision = serde_json::from_value(answer)
+    let CollisionReply {
+        mut answer,
+        worktrees,
+    } = serde_json::from_value(answer)
         .map_err(|error| format!("the answer is malformed: {error}"))?;
     if answer.age_ms > COLLISION_MAX_AGE_MS {
         return Err(format!(
@@ -3942,6 +3979,7 @@ fn scanned_by_app_in(
         answer.risk.unscanned_worktrees,
         answer.risk.failed_worktrees,
     );
+    answer.risk.worktrees = worktrees;
     Ok(answer.risk)
 }
 
@@ -11068,6 +11106,47 @@ done
             "a memoized positive blocked an edit: {:?}",
             after.render()
         );
+    }
+
+    /// Work another worktree committed is reported over the listing the app sends, and a
+    /// finding is made on the worktrees as they are now: once the session has taken that
+    /// commit, the listing the app still remembers does not hold the edit.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn committed_work_is_found_through_the_app_and_never_on_a_remembered_head() {
+        let farm = farm(false);
+        let sibling = &farm.sibling_dirs[0];
+        std::fs::write(sibling.join("seed.txt"), "theirs").unwrap();
+        crate::test_support::git_in(sibling, &["commit", "-qam", "theirs"]);
+        let head = crate::engine::git_cli::git_text(sibling, &["rev-parse", "HEAD"]).unwrap();
+        let _app = app_for(&farm.repo, true);
+        let edit = || guard_here(&edit_call(&farm.repo, &format!("{}/seed.txt", farm.repo)));
+        let before = edit();
+        assert!(!before.is_silent(), "the committed work went unreported");
+        crate::test_support::git_in(
+            std::path::Path::new(&farm.repo),
+            &["merge", "-q", "--ff-only", head.trim()],
+        );
+        let after = edit();
+        assert!(after.is_silent(), "{:?}", after.render());
+    }
+
+    /// A listing too long for the reply is left out, and an app may not send one: the hook
+    /// then lists for itself and finds the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_collision_reply_is_read_with_or_without_its_listing() {
+        let farm = farm(false);
+        let mut reply = serve_collision(&farm.repo, "seed.txt").unwrap();
+        assert_eq!(
+            reply["worktrees"].as_array().map(Vec::len),
+            Some(SIBLINGS + 1),
+            "{reply}"
+        );
+        assert!(reply["risk"].get("worktrees").is_none(), "{reply}");
+        reply.as_object_mut().unwrap().remove("worktrees");
+        let read: CollisionReply = serde_json::from_value(reply).unwrap();
+        assert!(read.worktrees.is_empty());
     }
 
     /// An app that is there but will not answer scans — it predates them, is
