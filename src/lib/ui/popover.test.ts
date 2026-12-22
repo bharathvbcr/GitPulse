@@ -939,7 +939,7 @@ describe("popover menuKeyboard mode", () => {
     expect(escWhileExiting.preventDefault).not.toHaveBeenCalled();
     expect(onDismiss).not.toHaveBeenCalled();
 
-    // If Svelte aborts the outro and re-opens the same node, introstart re-enables keyboard handling.
+    // A two-way transition that reverses its outro says so with introstart.
     for (const h of nodeListeners.get("introstart") ?? []) h({} as Event);
     const downAfterReopen = keyEvent("ArrowDown");
     win.dispatch("keydown", downAfterReopen.event, true);
@@ -954,6 +954,32 @@ describe("popover menuKeyboard mode", () => {
     expect(downAfterOutroEvent.preventDefault).not.toHaveBeenCalled();
     expect(a.focus).not.toHaveBeenCalled();
 
+    handle.destroy();
+  });
+
+  it("listens again when the panel is reopened during its exit, which Svelte reports only by lifting inert", () => {
+    const win = fakeWindow();
+    const menu = fakeMenuNode(() => []);
+    const onDismiss = vi.fn();
+    const handle = popover(menu.node, { dismiss: { escape: "capture", pointer: "pointerdown" }, onDismiss });
+
+    // transitions.js `out()`: inert first, then the transition function.
+    menu.node.inert = true;
+    popoverExit(menu.node);
+    win.dispatch("keydown", keyEvent("Escape").event, true);
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    // `in()` on an `out:`-only transition: inert is restored and no event is dispatched.
+    menu.node.inert = false;
+    win.dispatch("keydown", keyEvent("Escape").event, true);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(onDismiss).toHaveBeenLastCalledWith("escape");
+
+    // And the exit that follows silences it again.
+    menu.node.inert = true;
+    popoverExit(menu.node);
+    win.dispatch("keydown", keyEvent("Escape").event, true);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
     handle.destroy();
   });
 });

@@ -157,7 +157,9 @@
 
   function openGroupPage() {
     menuPage = "group";
-    focusMenuRow("[data-group-choice], [data-group-parent], [data-group-new]");
+    // The picker is a deferred chunk: until its rows land, the menu itself holds
+    // focus, so Escape and ArrowLeft still back out. The picker takes it on mount.
+    menuEl?.focus();
   }
 
   function closeGroupPage() {
@@ -364,6 +366,7 @@
             onback: closeGroupPage,
             onpick: (group: string | null) => { repoStore.setTabGroup(tab.id, group); closeMenu(); },
             onnew: () => { const id = tab.id; closeMenu(); void promptNewGroup(id); },
+            onready: () => focusMenuRow("[data-group-choice], [data-group-parent], [data-group-new]"),
           }}
         />
       {:else}
