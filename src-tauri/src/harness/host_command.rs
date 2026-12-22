@@ -233,6 +233,15 @@ impl<'a> GateArgv<'a> {
             .collect()
     }
 
+    /// The same command as a whole line, for a gate that is shown the program.
+    pub fn as_line(&self) -> Self {
+        Self {
+            words: self.full(),
+            names_program: true,
+            host: self.host,
+        }
+    }
+
     /// The command Waylode composed, when every word of it is vouched for.
     pub fn host(&self) -> Option<&'a HostCommand> {
         self.host.filter(|command| command.vouched())
@@ -273,6 +282,9 @@ mod tests {
         assert_eq!(command, ["git", "update-ref", "refs/heads/main", OID, OID]);
         assert_eq!(command.args().to_vec(), command.line()[1..].to_vec());
         assert_eq!(command.args().full(), command.line().full());
+        assert_eq!(command.args().as_line().to_vec(), command.line().to_vec());
+        assert_eq!(command.line().as_line().to_vec(), command.line().to_vec());
+        assert!(command.args().as_line().host().is_some());
         assert!(command.args().host().is_some());
     }
 

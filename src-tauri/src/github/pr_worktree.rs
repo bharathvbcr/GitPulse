@@ -760,7 +760,7 @@ fn judged(
     gate: Gate<'_>,
     run: fn(&Path, &[&str]) -> Result<String, CommandError>,
 ) -> Result<String, StepError> {
-    gate(repo_key, args).map_err(StepError::Gate)?;
+    gate(repo_key, &args.as_line()).map_err(StepError::Gate)?;
     run(cwd, args).map_err(StepError::Git)
 }
 
