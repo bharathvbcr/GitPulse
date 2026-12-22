@@ -89,6 +89,7 @@ use crate::engine::git_writer::{
     GitWriter, MAX_OPS, MAX_REFERENCE_NAME_LENGTH, OP_EXPIRY_SECS, SNAPSHOT_IDENTITY_ARGS,
 };
 use crate::engine::process::BoundedRun;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 
 /// Ref prefix under which turn checkpoints are stored.
 pub const TURN_REF_PREFIX: &str = "refs/gitpulse/turns/";
@@ -1597,7 +1598,7 @@ pub fn restore_turn_checkpoint(
     worktree_path: &Path,
     checkpoint_ref: &str,
     force: bool,
-) -> Result<TurnCheckpointRestore, String> {
+) -> Result<TurnCheckpointRestore, CommandError> {
     validate_turn_checkpoint_ref(checkpoint_ref)?;
 
     let repo_str = repo
@@ -1622,9 +1623,10 @@ pub fn restore_turn_checkpoint(
     let _ = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
     ensure_no_parked_op(&wt_canon)?;
     if !force && working_tree_has_user_changes(&wt_canon)? {
-        return Err(
-            "working tree has uncommitted changes; pass force=true to overwrite them".into(),
-        );
+        return Err(CommandError::typed(
+            IpcErrorKind::RestoreWouldOverwrite,
+            "working tree has uncommitted changes; pass force=true to overwrite them",
+        ));
     }
 
     // `record_op_snapshot_with_limits` acquires `repo_mutation_lock` itself, so
@@ -1651,9 +1653,10 @@ pub fn restore_turn_checkpoint(
 
     ensure_no_parked_op(&wt_canon)?;
     if !force && working_tree_has_user_changes(&wt_canon)? {
-        return Err(
-            "working tree became dirty before restore; pass force=true to overwrite".into(),
-        );
+        return Err(CommandError::typed(
+            IpcErrorKind::RestoreWouldOverwrite,
+            "working tree became dirty before restore; pass force=true to overwrite",
+        ));
     }
     let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
     let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
@@ -1669,7 +1672,8 @@ pub fn restore_turn_checkpoint(
     if branch_after != branch_before {
         return Err(format!(
             "HEAD branch attachment changed unexpectedly during restore ({branch_before:?} -> {branch_after:?})"
-        ));
+        )
+        .into());
     }
 
     Ok(TurnCheckpointRestore {

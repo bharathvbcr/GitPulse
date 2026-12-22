@@ -850,11 +850,39 @@ flowchart TD
 ### Opt-In Release Checks
 - Automatic application release checks are off by default; Waylode does not
   automatically install application updates.
-- When explicitly enabled under **Settings → Updates**, Waylode compares public release tags once a day via `git ls-remote` against the upstream repository.
-- No user tokens, repository paths, or hardware telemetry are ever sent. The
-  **Include beta releases** choice filters the tag list locally and is not sent either.
-- Release checks only notify with a link to GitHub releases. Optional-tool setup
-  is a separate, explicitly requested install/update workflow.
+- When explicitly enabled under **Settings → Updates**, and on **Check now**, Waylode
+  makes one HTTPS `GET` for the signed manifest of its update channel:
+  `https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/<channel>.json`,
+  at most once a day for the automatic check. Its signature is verified against
+  the public keys built into the app. An enterprise `policy.json` can move this to
+  its own HTTPS address (`custom_update_base_url`) or turn it off (`updates_disabled`).
+- On the open-source channels (`oss-stable`, `oss-beta`) the request carries no
+  token, account, repository path, install ID or hardware telemetry. GitHub sees
+  what any download shows it: your IP address, the time, and the file asked for.
+  **Include beta releases** chooses between the stable and beta manifest, so that
+  choice is visible in the address.
+- The app's release check only notifies, with a link to GitHub releases. A payload is
+  downloaded only when an update is applied (`wl update apply`, or the app's updater
+  commands), over HTTPS from this project's GitHub releases, the enterprise address
+  or, on a Labs channel, the entitlement broker. That request carries no token
+  either. The payload's SHA-256 and signature are verified before it is staged.
+- **The one case where a token is sent: a Labs channel.** It needs both
+  `WAYLODE_UPDATER_BROKER_URL` (an HTTPS address) and `WAYLODE_ACCOUNT_SESSION_TOKEN`
+  set in the app's environment; with either missing, no token is sent. The account
+  session token then goes, as a bearer token, to that broker address and nowhere
+  else: a redirect to another host does not carry it. It is sent
+  - to `/v1/entitlement`, when you choose a Labs channel, when an updater check asks
+    for a Labs channel or runs while the install is on one (including a check for
+    an open-source channel, because a revoked entitlement is what lets the install
+    go back), and before a Labs payload is downloaded;
+  - to `/v1/updates/channels/<labs channel>.json`, for the Labs manifest, unless an
+    enterprise update address is set.
+
+  Choosing an open-source channel, checking while on one, and downloading an
+  open-source payload send the broker nothing. When policy disables updates, or the
+  policy file fails validation, nothing is sent on any channel. The daily check
+  above and `wl update` never send the token.
+- Optional-tool setup is a separate, explicitly requested install/update workflow.
 
 ### Stored Keys, Archives, Opened Files and Temporary Directories
 - **Claude API key.** The key is an app-owned login-Keychain item

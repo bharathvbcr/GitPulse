@@ -103,8 +103,18 @@ pub async fn cmd_bulk_resolve_conflicts(
         for path in &paths {
             argv.push(path.as_str());
         }
-        let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::bulk_resolve_conflicts(&repo_path, &paths, side)?;
+        let fold = VerdictFold::default();
+        fold.record(guard(&repo_path, &argv)?);
+        // Which paths are staged and which are removed is known only from the
+        // index, so the writer hands those lines over before its first write.
+        let output =
+            GitWriter::bulk_resolve_conflicts_with_gate(&repo_path, &paths, side, &mut |argv| {
+                fold.record(guard(&repo_path, argv)?);
+                Ok(())
+            })?;
+        let policy = fold
+            .finish()
+            .ok_or("Bulk conflict resolution did not produce a verdict")?;
         Ok(Guarded { policy, output })
     })
     .await

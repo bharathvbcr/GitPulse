@@ -7,8 +7,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use waylode_lib::agent_connect::{CliRun, CliRunner, ConnectActionState};
 use waylode_lib::plugin_bundle::{
-    execute, probe_path_status, read_only_plan_options, PathProbeStatus, PluginEnv,
-    PluginOperation, PluginOptions, PluginTarget,
+    execute, probe_path_status, read_only_plan_options, PluginEnv, PluginOperation, PluginOptions,
+    PluginPathProbeStatus, PluginTarget,
 };
 
 struct PanicRunner;
@@ -118,7 +118,7 @@ fn read_only_plan_enforcement_and_fail_closed_blocked_states() {
     assert!(!blocked_path.all_ok());
     assert!(matches!(
         probe_path_status(&local_bin, Some(OsStr::new("/usr/bin"))),
-        PathProbeStatus::MissingFromPath { .. }
+        PluginPathProbeStatus::MissingFromPath { .. }
     ));
     assert!(blocked_path
         .plan

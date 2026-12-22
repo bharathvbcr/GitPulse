@@ -1,10 +1,10 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../ipc/invoke";
 import type { UpdateCheck } from "./updateCheck";
 
 export type ReleaseChannel = "oss-stable" | "oss-beta" | "labs-stable" | "labs-beta";
 export type ReleaseTrack = "oss" | "labs";
 export type InstallKind =
-  | "macos_app_bundle"
+  | "mac_os_app_bundle"
   | "windows_nsis"
   | "windows_msi"
   | "linux_app_image"
@@ -22,7 +22,7 @@ export interface UpdaterChannelStatus {
   ptyd_preserves_terminals: boolean;
   install_kind: InstallKind;
   self_swap_supported: boolean;
-  staged_version?: string | null;
+  staged_version?: string;
 }
 
 export interface VerifiedUpdaterTarget {
@@ -67,6 +67,14 @@ export interface UpdateReadiness {
   ptyd_note: string;
 }
 
+/** Mirrors `WindowsInstallerMetadata` in src-tauri/src/desktop/updater.rs. */
+export interface WindowsInstallerMetadata {
+  installer_type: string;
+  elevation_required: boolean;
+  authenticode_expected_subject: string;
+  silent_args: string[];
+}
+
 export interface ApplySwapOutcome {
   applied: boolean;
   rolled_back: boolean;
@@ -77,6 +85,7 @@ export interface ApplySwapOutcome {
   install_target: string;
   backup_path: string;
   gatekeeper_preserved: boolean;
+  windows_metadata?: WindowsInstallerMetadata;
   ptyd_preserves_terminals: boolean;
 }
 

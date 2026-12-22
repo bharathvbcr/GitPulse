@@ -675,6 +675,65 @@ fn cmd_bulk_resolve_conflicts_handles_delete_modify_conflict() {
     assert!(unmerged.trim().is_empty());
 }
 
+/// The side that deleted a path resolves it with `git rm -f`. That line used to
+/// run behind a verdict given for `git checkout`; it is judged as itself, and a
+/// refusal of it leaves every file, the index and the op log untouched.
+#[test]
+fn bulk_resolve_judges_the_removal_it_runs_and_a_refusal_writes_nothing() {
+    use crate::engine::git_writer::{BulkResolveSide, OP_REF_PREFIX};
+    let dir = init_conflicted_repo(1);
+    let repo = dir.path();
+    // Give a second path a delete/modify conflict: stages 1 and 2, no stage 3.
+    let blob = crate::engine::git_cli::git_text(repo, &["rev-parse", ":2:file_0.txt"]).unwrap();
+    let blob = blob.trim();
+    crate::engine::git_cli::git_with_stdin(
+        repo,
+        &["update-index", "--index-info"],
+        format!("100644 {blob} 1\tgone.txt\n100644 {blob} 2\tgone.txt\n").as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(repo.join("gone.txt"), "still here\n").unwrap();
+
+    let repo_str = repo.to_str().unwrap();
+    let paths = ["file_0.txt".to_string(), "gone.txt".to_string()];
+    let state = || {
+        (
+            crate::engine::git_cli::git_text(repo, &["ls-files", "-s"]).unwrap(),
+            std::fs::read_to_string(repo.join("file_0.txt")).unwrap(),
+            std::fs::read_to_string(repo.join("gone.txt")).ok(),
+            crate::engine::git_cli::git_text(repo, &["for-each-ref", OP_REF_PREFIX]).unwrap(),
+        )
+    };
+    let before = state();
+    let mut judged: Vec<String> = Vec::new();
+    let refused = GitWriter::bulk_resolve_conflicts_with_gate(
+        repo_str,
+        &paths,
+        BulkResolveSide::Theirs,
+        &mut |argv| {
+            judged.push(argv.join(" "));
+            if argv[1] == "rm" {
+                return Err("refused by the fixture".into());
+            }
+            Ok(())
+        },
+    )
+    .expect_err("a refused removal refuses the batch");
+    assert_eq!(refused.message(), "refused by the fixture");
+    assert_eq!(judged, ["git add -- file_0.txt", "git rm -f -- gone.txt",]);
+    assert_eq!(state(), before, "a refusal must write nothing");
+
+    let outcome = GitWriter::bulk_resolve_conflicts_with_gate(
+        repo_str,
+        &paths,
+        BulkResolveSide::Theirs,
+        &mut |_| Ok(()),
+    )
+    .expect("allowed");
+    assert_eq!(outcome.resolved, paths);
+    assert!(!repo.join("gone.txt").exists());
+}
+
 #[test]
 fn benchmark_bulk_resolve_20_files_and_mergetool_launch_5x() {
     let mut bulk_ms = Vec::with_capacity(5);

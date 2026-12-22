@@ -74,6 +74,17 @@ fn dispatch(args: &[OsString]) -> i32 {
 fn main() {
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let command = args.first().and_then(|arg| arg.to_str());
+    // Printing a usage or version line needs no log file.
+    if !matches!(command, None | Some("--help" | "-h" | "--version" | "-V")) {
+        waylode_lib::logging::init();
+        if command != Some("daemon") {
+            // A one-shot caller reads stderr beside the answer. Warnings and
+            // errors still reach both the log file and stderr.
+            log::set_max_level(log::LevelFilter::Warn);
+        }
+        waylode_lib::logging::install_panic_hook();
+    }
     let code = dispatch(&args);
     waylode_lib::procguard::exit(code);
 }
