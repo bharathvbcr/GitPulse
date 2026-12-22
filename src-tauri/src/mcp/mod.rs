@@ -20376,6 +20376,46 @@ mod deferral_retry_tests {
             .to_string();
         crate::test_support::trust_repo(repo);
 
+        // Markers in a file nobody can decode, where `git diff --check` is silent.
+        std::fs::write(repo.join(".git/info/attributes"), "shared.txt -diff\n").unwrap();
+        let unresolved = create_proposal(
+            repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: main_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "marker-model".to_string(),
+                requested_by: "mcp-agent".to_string(),
+                files: vec![ProposedFileInput {
+                    path: "shared.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: b"caf\xe9\n<<<<<<< ours\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create_proposal");
+        let refused = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo.to_str().unwrap(),
+                "action": "land",
+                "ref_name": unresolved.ref_name,
+                "target_branch": "main",
+                "resolutions": [{ "file_path": "shared.txt", "choice": "accept_proposal" }],
+            }),
+        );
+        assert!(
+            format!("{refused:?}").contains("conflict markers"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            main_oid
+        );
+
         let summary = create_proposal(
             repo,
             &CreateProposalRequest {

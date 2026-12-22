@@ -27,8 +27,7 @@
 //!   held resolutions (e.g. dual-model disagreement) NEVER auto-land even when
 //!   verified.
 
-use crate::diff::conflict::ConflictResolver;
-use crate::diff::conflict_session::conflict_marker_size;
+use crate::diff::conflict_session::refuse_conflict_markers;
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_spawn_quarantined_streaming, git_text,
     resolve_git_common_dir, without_lazy_fetch,
@@ -2036,6 +2035,9 @@ pub(crate) fn materialize_resolved_tree_in_quarantine(
     if resolved_files.is_empty() {
         return Ok(base_merged_tree_oid.to_string());
     }
+    for file in resolved_files {
+        refuse_conflict_markers(repo, &file.path, &file.mode, &file.bytes)?;
+    }
 
     #[derive(Default)]
     struct TreePatch {
@@ -2272,10 +2274,8 @@ pub(crate) fn validate_resolved_bytes(repo: &Path, path: &str, bytes: &[u8]) -> 
     if bytes.len() > MAX_PROPOSAL_FILE_BYTES || bytes.contains(&0) {
         return None;
     }
-    let text = std::str::from_utf8(bytes).ok()?;
-    let marker_size = conflict_marker_size(repo, path).unwrap_or(7);
-    ConflictResolver::validate_marker_free(text, marker_size).ok()?;
-    Some(())
+    std::str::from_utf8(bytes).ok()?;
+    refuse_conflict_markers(repo, path, "100644", bytes).ok()
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -3009,6 +3009,32 @@ mod tests {
             b"import { a } from './a';\nimport { b } from './b';\n"
         )
         .is_some());
+    }
+
+    #[test]
+    fn materialize_resolved_tree_in_quarantine_refuses_a_conflict_marker() {
+        let (_dir, repo) = init_test_repo();
+        commit_file(&repo, "a.txt", "a\n", "base");
+        let tree = git_text(&repo, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        let quarantine = ObjectQuarantine::new(&repo).unwrap();
+        let alternates = quarantine_alternates(&repo).unwrap();
+        let land = |bytes: &[u8]| {
+            let file = ProposedFileInput {
+                path: "a.txt".into(),
+                mode: "100644".into(),
+                bytes: bytes.to_vec(),
+            };
+            materialize_resolved_tree_in_quarantine(
+                &repo,
+                &quarantine,
+                &alternates,
+                tree.trim(),
+                &[file],
+            )
+        };
+        assert!(land(b"caf\xe9\n").is_ok());
+        let error = land(b"caf\xe9\n<<<<<<< ours\n").unwrap_err().into_message();
+        assert!(error.contains("conflict markers"), "{error}");
     }
 
     #[test]

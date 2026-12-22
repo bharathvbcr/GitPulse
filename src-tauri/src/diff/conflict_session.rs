@@ -12,6 +12,7 @@ use crate::engine::git_cli::{
 };
 use crate::engine::git_writer::{absent_oid_for_len, worktree_mutation_lock};
 use crate::engine::land_proposals::{self, ConflictFileKey};
+use crate::engine::process::MAX_OUTPUT_BYTES;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -429,6 +430,21 @@ fn snapshot_inner(repo: &Path, file: &str) -> Result<(ConflictSnapshot, Worktree
     ))
 }
 
+/// Refuses content for `file` that still has a conflict marker line of the width
+/// this repository uses there. A link's content is a path, not lines.
+pub(crate) fn refuse_conflict_markers(
+    repo: &Path,
+    file: &str,
+    mode: &str,
+    bytes: &[u8],
+) -> Result<(), CommandError> {
+    if mode != "120000" {
+        ConflictResolver::validate_bytes_marker_free(bytes, conflict_marker_size(repo, file)?)
+            .map_err(|error| format!("{file}: {error}"))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn conflict_marker_size(repo: &Path, file: &str) -> Result<usize, CommandError> {
     let raw = git(
         repo,
@@ -826,6 +842,7 @@ fn desired(
             if bytes.len() > MAX_BYTES {
                 return Err("Filtered content exceeds the 16 MiB resolution limit".into());
             }
+            refuse_conflict_markers(repo, &snap.file_path, &stage.mode, &bytes)?;
             Ok((
                 Worktree {
                     bytes: Some(bytes),
@@ -885,11 +902,8 @@ fn desired(
             if source.mode == "120000" {
                 return Err("Symbolic links cannot be resolved with text content".into());
             }
-            ConflictResolver::validate_marker_free(
-                text,
-                conflict_marker_size(repo, &snap.file_path)?,
-            )?;
             let bytes = text.as_bytes().to_vec();
+            refuse_conflict_markers(repo, &snap.file_path, &source.mode, &bytes)?;
             let oid = String::from_utf8(mutation(
                 repo,
                 None,
@@ -929,14 +943,7 @@ fn desired(
                 return Err("Choose a complete side for a submodule conflict".into());
             }
             let bytes = source.bytes.as_ref().ok_or("Missing working content")?;
-            if source.mode != "120000" && !bytes.contains(&0) {
-                if let Ok(text) = std::str::from_utf8(bytes) {
-                    ConflictResolver::validate_marker_free(
-                        text,
-                        conflict_marker_size(repo, &snap.file_path)?,
-                    )?;
-                }
-            }
+            refuse_conflict_markers(repo, &snap.file_path, &source.mode, bytes)?;
             let filter = if source.mode == "120000" {
                 "--no-filters".into()
             } else {
@@ -1218,13 +1225,14 @@ fn classify_proposed_file(
     let Some(file) = proposed else {
         return (ProposedFileState::Absent, false, None);
     };
-    let text = (matches!(file.mode.as_str(), "100644" | "100755") && !file.bytes.contains(&0))
+    let regular = matches!(file.mode.as_str(), "100644" | "100755");
+    let text = (regular && !file.bytes.contains(&0))
         .then(|| std::str::from_utf8(&file.bytes).ok())
         .flatten();
     let shown = text
         .filter(|text| text.len() <= MAX_SHOWN_TEXT_BYTES)
         .map(str::to_string);
-    if text.is_some_and(|text| ConflictResolver::validate_marker_free(text, marker_size).is_err()) {
+    if regular && ConflictResolver::validate_bytes_marker_free(&file.bytes, marker_size).is_err() {
         return (ProposedFileState::HasMarkers, false, shown);
     }
     let left_by_git = conflict.conflict_blob_bytes.as_deref() == Some(file.bytes.as_slice())
@@ -1379,6 +1387,25 @@ fn hydrate_conflict_stages(
         stages.push(stage);
     }
     Ok(stages)
+}
+
+/// [`refuse_conflict_markers`] for a complete side, which lands as the blob it is.
+fn refuse_side_with_markers(
+    repo: &Path,
+    path: &str,
+    stage: &ConflictStage,
+) -> Result<(), CommandError> {
+    if !matches!(stage.mode.as_str(), "100644" | "100755") {
+        return Ok(());
+    }
+    if stage.size > MAX_OUTPUT_BYTES as u64 {
+        return Err(format!(
+            "{path} is larger than 64 MiB, so this side cannot be checked for conflict markers; resolve it in a checkout"
+        )
+        .into());
+    }
+    let bytes = git(repo, &["cat-file", "blob", &stage.oid])?;
+    refuse_conflict_markers(repo, path, &stage.mode, &bytes)
 }
 
 fn proposal_file_revision(
@@ -1645,7 +1672,6 @@ pub fn build_resolved_proposal_tree(
         }
 
         let stages = hydrate_conflict_stages(&repo, &conflict.stages)?;
-        let marker_size = conflict_marker_size(&repo, path)?;
 
         let item = match &res.choice {
             ProposalResolutionChoice::AcceptProposal => {
@@ -1663,11 +1689,7 @@ pub fn build_resolved_proposal_tree(
                         request.proposal_ref
                     )
                 })?;
-                if entry.mode != "120000" && !entry.bytes.contains(&0) {
-                    if let Ok(text) = std::str::from_utf8(&entry.bytes) {
-                        ConflictResolver::validate_marker_free(text, marker_size)?;
-                    }
-                }
+                refuse_conflict_markers(&repo, path, &entry.mode, &entry.bytes)?;
                 PreparedResolution {
                     path: path.clone(),
                     mode: entry.mode.clone(),
@@ -1692,11 +1714,14 @@ pub fn build_resolved_proposal_tree(
                     3
                 };
                 match stages.iter().find(|s| s.stage == side) {
-                    Some(stage) => PreparedResolution {
-                        path: path.clone(),
-                        mode: stage.mode.clone(),
-                        oid_or_bytes: Some(Ok(stage.oid.clone())),
-                    },
+                    Some(stage) => {
+                        refuse_side_with_markers(&repo, path, stage)?;
+                        PreparedResolution {
+                            path: path.clone(),
+                            mode: stage.mode.clone(),
+                            oid_or_bytes: Some(Ok(stage.oid.clone())),
+                        }
+                    }
                     None => PreparedResolution {
                         path: path.clone(),
                         mode: String::new(),
@@ -1740,7 +1765,7 @@ pub fn build_resolved_proposal_tree(
                 }
                 let mode =
                     text_resolution_mode(path, &stages, conflict.conflict_blob_mode.as_deref())?;
-                ConflictResolver::validate_marker_free(text, conflict_marker_size(&repo, path)?)?;
+                refuse_conflict_markers(&repo, path, &mode, text.as_bytes())?;
                 PreparedResolution {
                     path: path.clone(),
                     mode: mode.clone(),
@@ -2763,6 +2788,220 @@ mod tests {
             file("kept.txt").proposed_text.as_deref(),
             Some("changed by theirs\n")
         );
+    }
+
+    /// A conflict in `f.txt` between two complete versions of it.
+    fn whole_file_conflict(
+        attributes: &str,
+        ours: &[u8],
+        theirs: &[u8],
+    ) -> (tempfile::TempDir, PathBuf, String, String) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::trust_repo(&repo);
+        let commit = |bytes: &[u8]| {
+            fs::write(repo.join("f.txt"), bytes).unwrap();
+            crate::test_support::git_in(&repo, &["add", "."]);
+            crate::test_support::git_in(&repo, &["commit", "-m", "change"]);
+            git_text(&repo, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        fs::write(repo.join(".gitattributes"), format!("f.txt {attributes}\n")).unwrap();
+        commit(b"base\n");
+        crate::test_support::git_in(&repo, &["checkout", "-b", "feat"]);
+        let feat = commit(theirs);
+        crate::test_support::git_in(&repo, &["checkout", "main"]);
+        let tip = commit(ours);
+        (temp, repo, tip, feat)
+    }
+
+    /// `(name, attributes, content, whether it has a marker line)`. `-diff` is
+    /// what silences `git diff --check`.
+    fn marker_contents() -> Vec<(&'static str, &'static str, Vec<u8>, bool)> {
+        let text = "caf\u{e9}\n<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n";
+        let latin1 = |text: &str| -> Vec<u8> { text.chars().map(|c| c as u8).collect() };
+        let utf16 = |text: &str, to_bytes: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            text.encode_utf16().flat_map(to_bytes).collect()
+        };
+        let wide = text
+            .replace("<<<<<<<", "<<<<<<<<<<<<")
+            .replace(">>>>>>>", ">>>>>>>>>>>>");
+        vec![
+            ("Latin-1", "-diff", latin1(text), true),
+            (
+                "Latin-1 CRLF",
+                "-diff",
+                latin1(&text.replace('\n', "\r\n")),
+                true,
+            ),
+            (
+                "UTF-16LE with a BOM",
+                "-diff",
+                utf16(&format!("\u{feff}{text}"), u16::to_le_bytes),
+                true,
+            ),
+            (
+                "UTF-16BE with a BOM, on the first line",
+                "-diff",
+                utf16("\u{feff}<<<<<<< ours\r\n", u16::to_be_bytes),
+                true,
+            ),
+            (
+                "UTF-16LE without a BOM",
+                "-diff",
+                utf16(text, u16::to_le_bytes),
+                true,
+            ),
+            (
+                "UTF-16BE without a BOM",
+                "-diff",
+                utf16(text, u16::to_be_bytes),
+                true,
+            ),
+            (
+                "binary with a marker Git wrote",
+                "-diff",
+                b"\0\x01\n>>>>>>> theirs\n\0".to_vec(),
+                true,
+            ),
+            (
+                "a wider marker",
+                "-diff conflict-marker-size=12",
+                latin1(&wide),
+                true,
+            ),
+            (
+                "a marker narrower than the file uses",
+                "-diff conflict-marker-size=12",
+                latin1(text),
+                false,
+            ),
+            (
+                "binary with near misses",
+                "-diff",
+                b"\0<<<<<<< a\n\0\n<<<<<< b\n<<<<<<<\x01\n x>>>>>>> c\n|||||||\0\n>>>>>>>\r\0"
+                    .to_vec(),
+                false,
+            ),
+            (
+                "UTF-16 near misses",
+                "-diff",
+                utf16("a <<<<<<< b\n<<<<<<<c\n", u16::to_le_bytes),
+                false,
+            ),
+        ]
+    }
+
+    fn assert_marker_check<T: std::fmt::Debug>(
+        what: &str,
+        refused: bool,
+        result: Result<T, CommandError>,
+    ) {
+        match result {
+            Err(error) if refused => {
+                let error = error.into_message();
+                assert!(error.contains("conflict markers"), "{what}: {error}");
+            }
+            result => assert_eq!(result.is_err(), refused, "{what}: {result:?}"),
+        }
+    }
+
+    #[test]
+    fn a_proposal_with_a_marker_line_never_builds_in_any_encoding() {
+        for (name, attributes, bytes, refused) in marker_contents() {
+            let build = |ours: &[u8], theirs: &[u8], proposed: &[u8], choice| {
+                let (_temp, repo, tip, feat) = whole_file_conflict(attributes, ours, theirs);
+                let summary = park(&repo, &tip, &feat, &[("f.txt", proposed)]);
+                build_resolved_proposal_tree(
+                    repo.to_str().unwrap(),
+                    &BuildProposalTreeRequest {
+                        proposal_ref: summary.ref_name,
+                        expected_proposal_commit_oid: None,
+                        target_tip_oid: None,
+                        resolutions: vec![ProposalFileResolution {
+                            file_path: "f.txt".into(),
+                            revision: None,
+                            choice,
+                        }],
+                    },
+                )
+            };
+            let side = ProposalResolutionChoice::SessionChoice;
+            let accept = build(
+                b"ours\n",
+                b"theirs\n",
+                &bytes,
+                ProposalResolutionChoice::AcceptProposal,
+            );
+            assert_marker_check(&format!("{name}, accept"), refused, accept);
+            let ours = build(
+                &bytes,
+                b"theirs\n",
+                b"done\n",
+                side(ConflictFileChoice::Ours),
+            );
+            assert_marker_check(&format!("{name}, ours"), refused, ours);
+            let theirs = build(
+                b"ours\n",
+                &bytes,
+                b"done\n",
+                side(ConflictFileChoice::Theirs),
+            );
+            assert_marker_check(&format!("{name}, theirs"), refused, theirs);
+            if let Ok(text) = String::from_utf8(bytes.clone()) {
+                let typed = side(ConflictFileChoice::Content(text));
+                let typed = build(b"ours\n", b"theirs\n", b"done\n", typed);
+                assert_marker_check(&format!("{name}, typed"), refused, typed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_proposed_file_with_a_marker_line_is_reported_in_any_encoding() {
+        for (name, attributes, bytes, refused) in marker_contents() {
+            let (_temp, repo, tip, feat) = whole_file_conflict(attributes, b"ours\n", b"theirs\n");
+            let summary = park(&repo, &tip, &feat, &[("f.txt", &bytes)]);
+            let session =
+                load_proposal_for_session(repo.to_str().unwrap(), &summary.ref_name).unwrap();
+            let state = session.files[0].proposed_state;
+            assert_eq!(
+                state == ProposedFileState::HasMarkers,
+                refused,
+                "{name}: {state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn saving_a_file_with_a_marker_line_is_refused_in_any_encoding() {
+        for (name, attributes, bytes, refused) in marker_contents() {
+            let save = |ours: &[u8], theirs: &[u8], choice| {
+                let (_temp, repo, _tip, _feat) = whole_file_conflict(attributes, ours, theirs);
+                assert!(crate::test_support::git_merge_in(&repo, &["merge", "feat"]));
+                if matches!(choice, ConflictFileChoice::WorkingTree) {
+                    fs::write(repo.join("f.txt"), &bytes).unwrap();
+                }
+                let path = repo.to_str().unwrap();
+                let revision = snapshot(path, "f.txt")?.revision;
+                save(
+                    path,
+                    &ConflictSaveRequest {
+                        file_path: "f.txt".into(),
+                        revision,
+                        choice,
+                    },
+                )
+            };
+            let working = save(b"ours\n", b"theirs\n", ConflictFileChoice::WorkingTree);
+            assert_marker_check(&format!("{name}, working file"), refused, working);
+            let ours = save(&bytes, b"theirs\n", ConflictFileChoice::Ours);
+            assert_marker_check(&format!("{name}, ours"), refused, ours);
+            let theirs = save(b"ours\n", &bytes, ConflictFileChoice::Theirs);
+            assert_marker_check(&format!("{name}, theirs"), refused, theirs);
+        }
     }
 
     #[test]
