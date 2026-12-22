@@ -17040,7 +17040,7 @@ mod tests {
         for (what, body) in [
             (
                 "handle_tool_call",
-                between(mod_rs, "fn handle_tool_call(", "\nfn meta_object("),
+                between(mod_rs, "fn handle_tool_call(", "\n}\n"),
             ),
             (
                 "devmap_parity::handle",
