@@ -1353,6 +1353,9 @@ fn the_rest_of_a_secret_after_a_gap_is_redacted() {
     let (got, read) = tail(store.read("term-1-1", 4096, false, None));
     let got = String::from_utf8(got).unwrap();
     assert_eq!(read.gap_markers, 1);
+    // As the session printed it, the 3 lost bytes too.
+    let printed = "pushing with ".len() + SECRET.len() + 3 + " now\r\n".len();
+    assert_eq!(read.total_bytes, printed as u64);
     assert!(
         !got.contains(&rest[..8]) && got.ends_with(" now\r\n"),
         "{got}"

@@ -321,8 +321,8 @@ it does not make one safe to share.
 * **Titles, links and the clipboard.** The text of a title or link sequence is
   redacted on its own. What a program puts on the clipboard (OSC 52) is taken out
   whole.
-* **`total_bytes` counts what was printed**, not what was saved, so readers can
-  line it up with the live stream. A saved tail with a mask in it is not the last
+* **`total_bytes` counts what was printed**, not what was saved, and what a gap
+  marker stands for too, so readers can line it up with the live stream. A saved tail with a mask in it is not the last
   bytes printed; the app rebuilds a screen from such a tail instead of adding to it.
 
 What it can miss, because it does not know the screen the bytes draw:

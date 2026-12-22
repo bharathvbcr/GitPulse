@@ -304,9 +304,9 @@ struct Inner {
     /// Why a session's recording stopped, for the sessions it has. The same
     /// reason is written to the session's `.log.err` for a later host.
     failures: Mutex<HashMap<String, String>>,
-    /// Bytes of output recorded per session stem during this host's life, as the
-    /// session printed them: redaction changes what is saved, not this count,
-    /// which readers line up with the live stream.
+    /// Bytes of output per session stem during this host's life, as the session
+    /// printed them, those a gap marker stands for included: what is saved can be
+    /// more or less, and this is what readers line up with the live stream.
     written: Mutex<HashMap<String, u64>>,
     /// Each recording session's redactor, with what it holds back.
     redactors: Mutex<HashMap<String, StreamRedactor>>,
@@ -705,7 +705,7 @@ impl Inner {
                     .or_default()
                     .push(&bytes);
                 self.append(&session, &safe);
-                self.count_written(&session, bytes.len());
+                self.count_written(&session, bytes.len() as u64);
             }
             Op::Gap(session, dropped) => {
                 // Released only after the append: a read between the two
@@ -721,7 +721,9 @@ impl Inner {
                 self.append(&session, &held.unwrap_or_default());
                 let marker = gap_marker(dropped);
                 self.append(&session, marker.as_bytes());
-                self.count_written(&session, marker.len());
+                // Printed, though not saved: a reader that saw them all counts
+                // them, and would take a count without them for an old one.
+                self.count_written(&session, dropped);
             }
             Op::Close(session) => {
                 self.write_held(&session);
@@ -986,11 +988,11 @@ impl Inner {
         }
     }
 
-    fn count_written(&self, session: &str, bytes: usize) {
+    fn count_written(&self, session: &str, bytes: u64) {
         if !self.failed(session) {
             let mut written = lock(&self.written);
             let count = written.entry(session.to_owned()).or_insert(0);
-            *count = count.saturating_add(bytes as u64);
+            *count = count.saturating_add(bytes);
         }
     }
 

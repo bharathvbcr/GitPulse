@@ -3405,8 +3405,8 @@ fn settle_screen(state: &TerminalSessions, session_id: &str, budget: Duration) -
 /// `None` when they are not its last `printed` bytes, or may not be.
 ///
 /// The host counts what was printed and saves it with the secrets taken out, so
-/// the two are the same length only where nothing was. Its gap markers are in the
-/// saved output and its count, and what they stand for is in neither.
+/// the two are the same length only where nothing was. A gap marker is in the
+/// saved output, and what it stands for only in the count.
 #[cfg(unix)]
 fn as_printed<'a>(
     tail: &crate::terminal::TranscriptTail,
@@ -9469,6 +9469,12 @@ pub(crate) mod tests {
                 "\u{fffd} two\r\n".into(),
                 "\u{fffd} two\r\n".into(),
             ),
+            (
+                "output that was dropped",
+                "one\r\n",
+                format!("{}\r\nfour\r\n", "x".repeat(700)),
+                "\r\n[gitpulse: 702 bytes of output were not recorded]\r\nfour\r\n".into(),
+            ),
         ] {
             let state = TerminalSessions::default();
             let dir = tempfile::tempdir().unwrap();
@@ -9488,7 +9494,7 @@ pub(crate) mod tests {
                 truncated: false,
                 rotated: false,
                 clipped: false,
-                gap_markers: 0,
+                gap_markers: saved.matches("were not recorded]").count() as u32,
                 unrecorded_bytes: 0,
                 redacted: false,
                 live: true,
