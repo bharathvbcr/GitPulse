@@ -1644,9 +1644,9 @@
                 Landed; the worktree was kept: {out.removal_error}
               </div>
             {/if}
-            {#if out.ok && !out.branch_deleted && out.branch_error}
+            {#if out.ok && out.branch_error}
               <div class="text-micro text-textMuted" data-testid="worktrees-outcome-branch-kept">
-                Landed; the branch was kept: {out.branch_error}
+                Landed; {out.branch_deleted ? "the branch was deleted" : "the branch was kept"}: {out.branch_error}
               </div>
             {/if}
             {#if out.plan_degraded_reason && out.plan_degraded_reason !== batchResult.plan_degraded_reason}
