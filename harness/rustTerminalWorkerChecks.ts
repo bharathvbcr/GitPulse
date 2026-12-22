@@ -1,0 +1,377 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/**
+ * A Rust terminal end to end: the real worker, module and GPU context, fed the
+ * same bytes as an xterm beside it. What a session reads back must be equal.
+ */
+import { Terminal } from "@xterm/xterm";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { CORPORA, messages } from "./engineCorpora";
+import { terminalPort } from "../src/lib/terminal/rust/connection";
+import { RustTerminal } from "../src/lib/terminal/rust/rustTerminal";
+import { wheelEvent } from "./scrollBench";
+
+type Check = (name: string, assertion: () => unknown, detail?: () => unknown) => void;
+const [COLS, ROWS, HISTORY] = [100, 24, 500];
+
+const written = (term: Pick<RustTerminal, "write"> | Terminal, data: string | Uint8Array) =>
+  new Promise<void>((resolve) => term.write(typeof data === "string" ? data : data.slice(), resolve));
+const frames = async (n: number) => { for (let i = 0; i < n; i += 1) await new Promise(requestAnimationFrame); };
+/** Waits for the worker's side to agree, two seconds at most. */
+async function until(ready: () => boolean) {
+  const end = performance.now() + 2_000;
+  while (!ready() && performance.now() < end) await frames(1);
+}
+
+function open(host: HTMLElement, cols = COLS, rows = ROWS) {
+  const term = new RustTerminal(terminalPort, {
+    fontFamily: "Menlo, monospace", fontSize: 13, lineHeight: 1.15, scrollback: HISTORY, theme: { background: "#141a29", foreground: "#e9edf8" },
+    macOptionIsMeta: false, smooth: true, mac: true, openLink: () => {},
+  }, { cols, rows });
+  const failures: string[] = [];
+  const sent: string[] = [];
+  term.onFailure((reason) => failures.push(reason));
+  term.onData((text) => sent.push(text));
+  term.open(host);
+  return { term, failures, sent };
+}
+
+function xterm(cols = COLS, rows = ROWS) {
+  const term = new Terminal({ cols, rows, scrollback: HISTORY, allowProposedApi: true });
+  term.loadAddon(new Unicode11Addon());
+  term.unicode.activeVersion = "11";
+  return term;
+}
+
+interface Reads { buffer: { active: { length: number; cursorX: number; cursorY: number; getLine(n: number): { isWrapped: boolean; translateToString(trim: boolean): string } | undefined } } }
+const picture = ({ buffer: { active } }: Reads) => [
+  `cursor ${active.cursorX},${active.cursorY} of ${active.length} rows`,
+  ...Array.from({ length: active.length }, (_, i) => { const row = active.getLine(i); return `${row?.isWrapped ? "+" : " "}${row?.translateToString(true)}`; }),
+];
+const firstDifference = (a: string[], b: string[]) => {
+  const at = a.findIndex((row, i) => row !== b[i]);
+  return at < 0 && a.length === b.length ? null : { at, rust: a[at], xterm: b[at], lengths: [a.length, b.length] };
+};
+
+/** Share of the pane's pixels with ink on them. A cell with the default background is left clear, for the page to show through. */
+function inked(term: RustTerminal): number {
+  const source = term.element.querySelector("canvas");
+  if (!source) return 0;
+  const copy = Object.assign(document.createElement("canvas"), { width: source.width, height: source.height });
+  const context = copy.getContext("2d", { willReadFrequently: true });
+  if (!context) return 0;
+  context.drawImage(source, 0, 0);
+  const { data } = context.getImageData(0, 0, copy.width, copy.height);
+  let other = 0;
+  for (let i = 0; i < data.length; i += 4) if (data[i + 3] > 64) other += 1;
+  return other / (data.length / 4);
+}
+
+/** The background colours in the middle of every row as painted, clear ones left out. */
+function rowColours(term: RustTerminal): Set<string> {
+  const source = term.element.querySelector("canvas");
+  if (!source) return new Set();
+  const copy = Object.assign(document.createElement("canvas"), { width: 1, height: source.height });
+  const context = copy.getContext("2d", { willReadFrequently: true });
+  if (!context) return new Set();
+  context.drawImage(source, source.width / 2, 0, 1, source.height, 0, 0, 1, source.height);
+  const { data } = context.getImageData(0, 0, 1, source.height);
+  const found = new Set<string>();
+  for (let row = 0; row < term.rows; row += 1) {
+    const at = Math.floor(((row + 0.5) * source.height) / term.rows) * 4;
+    if (data[at + 3] > 64) found.add(`${data[at]},${data[at + 1]},${data[at + 2]}`);
+  }
+  return found;
+}
+
+const SCRIPTS: Record<string, string> = {
+  "wrapped lines": `${"word ".repeat(60)}\r\nnext\r\n`,
+  "wide characters and marks at the edge": `${"x".repeat(COLS - 1)}終端\r\ne\u0301e\u0301 🚀 한국어\r\n`,
+  "erase and insert": "one\r\ntwo\r\nthree\x1b[2;2H\x1b[K\x1b[1;1H\x1b[2@AB\x1b[3;1H\x1b[L\x1b[1P",
+  "a scroll region": `\x1b[5;10r\x1b[10;1H${"line\r\n".repeat(8)}\x1b[r\x1b[24;1Hend`,
+  "tabs and carriage returns": "a\tb\tc\rX\r\n\x1b[3g\x1b[1;5H\x1bH\r\tT",
+  "line drawing": "\x1b(0lqqk\r\nx  x\r\nmqqj\x1b(B done",
+  "the alternate screen and back": "before\x1b[?1049h\x1b[2J\x1b[5;5Hinside\x1b[?1049lafter",
+};
+
+export async function workerChecks(host: HTMLElement, report: Check) {
+  const check: Check = (name, assertion, detail) => report(name, assertion, detail && (() => JSON.stringify(detail())));
+  {
+    const { term, failures } = open(host);
+    const order: number[] = [];
+    await Promise.all([1, 2, 3].map((n) => written(term, `${n}`).then(() => order.push(n))));
+    check("the worker compiles its module, and hands each write's credit back in order", () => failures.length === 0 && order.join() === "1,2,3", () => ({ failures, order }));
+    if (failures.length) { term.dispose(); return; }
+    await written(term, `\r\n${"M".repeat(COLS)}\r\n`.repeat(8));
+    await frames(4);
+    const share = inked(term);
+    check("text reaches the canvas", () => share > 0.02 && share < 0.6, () => share);
+    term.dispose();
+  }
+
+  const cases: [string, Uint8Array[]][] = [
+    ...Object.entries(SCRIPTS).map(([name, text]): [string, Uint8Array[]] => [name, [new TextEncoder().encode(text)]]),
+    ...CORPORA.map((name): [string, Uint8Array[]] => [`the ${name} corpus`, messages(name, 192 * 1024, COLS, ROWS)]),
+  ];
+  for (const [name, data] of cases) {
+    const { term, failures } = open(host);
+    const other = xterm();
+    for (const part of data) await Promise.all([written(term, part), written(other, part)]);
+    await term.load();
+    const [ours, theirs] = [picture(term), picture(other)];
+    check(`${name}: every row, wrap and the cursor equal xterm's`, () => failures.length === 0 && firstDifference(ours, theirs) === null, () => ({ failures, ...firstDifference(ours, theirs) }));
+    const saved = await term.serialize();
+    const again = xterm();
+    if (saved) await written(again, saved);
+    const replayed = picture(again);
+    // The oldest row of a full history may be the rest of a line whose start is gone; no output can say so.
+    const expected = theirs.map((row, i) => (i === 1 ? ` ${row.slice(1)}` : row));
+    check(`${name}: replaying the saved screen into xterm gives the same screen`, () => firstDifference(replayed, expected) === null, () => firstDifference(replayed, expected));
+    for (const one of [term, other, again]) one.dispose();
+  }
+
+  {
+    const { term, sent } = open(host);
+    await written(term, `${"row\r\n".repeat(100)}\x1b[?1h`);
+    await until(() => term.modes.applicationCursorKeysMode);
+    const bottom = term.buffer.active.viewportY;
+    term.element.dispatchEvent(wheelEvent(-36.5, 3));
+    await until(() => term.shownTop() < bottom * term.dimensions.css.cell.height);
+    const { height } = term.dimensions.css.cell;
+    const moved = bottom * height - term.shownTop();
+    // 36.5 * 3 / 120 notches of 50 px, as xterm scrolls it.
+    check("a trackpad event moves the picture as far as xterm would, not by whole rows", () => Math.abs(moved - 45.625) <= 1 && moved % height !== 0, () => ({ moved, height }));
+    for (const [key, keyCode] of [["ArrowUp", 38], ["Enter", 13]] as const) {
+      const event = new KeyboardEvent("keydown", { key, code: key, bubbles: true, cancelable: true });
+      Object.defineProperty(event, "keyCode", { value: keyCode });
+      term.textarea.dispatchEvent(event);
+    }
+    term.paste("two\nlines");
+    await until(() => sent.join("").endsWith("lines"));
+    check("keys and a paste come back as the program's bytes, in order", () => sent.join("") === "\x1bOA\rtwo\rlines", () => sent);
+    await until(() => term.buffer.active.viewportY === term.buffer.active.baseY);
+    check("typing returns to the prompt", () => term.buffer.active.viewportY === term.buffer.active.baseY);
+    term.dispose();
+  }
+
+  // Typing as the browser reports it, event for event, into a Rust terminal and an xterm: the program must get the same.
+  type Step = ["down", string, number, KeyboardEventInit?] | ["press", string] | ["start"] | ["update", string] | ["end", string] | ["value", string] | ["wait"];
+  const typing: [string, Step[], string][] = [
+    ["Japanese, converted and committed", [["down", "Process", 229], ["start"], ["update", "に"], ["value", "に"], ["wait"], ["down", "Process", 229], ["update", "にほ"], ["value", "にほ"], ["wait"], ["update", "日本"], ["value", "日本"], ["end", "日本"], ["wait"]], "日本"],
+    ["Hangul, one syllable after another", [["down", "Process", 229], ["start"], ["update", "ㅎ"], ["value", "ㅎ"], ["wait"], ["update", "한"], ["value", "한"], ["wait"], ["down", "Process", 229], ["end", "한"], ["start"], ["update", "그"], ["value", "한그"], ["wait"], ["update", "글"], ["value", "한글"], ["end", "글"], ["wait"]], "한글"],
+    ["a composition ended by Enter", [["down", "Process", 229], ["start"], ["update", "ni"], ["value", "ni"], ["wait"], ["down", "Enter", 13]], "ni\r"],
+    ["a composition given up", [["down", "Process", 229], ["start"], ["update", "に"], ["value", "に"], ["wait"], ["update", ""], ["value", ""], ["end", ""], ["wait"]], ""],
+    ["a dead key composed by the system", [["down", "Dead", 229], ["start"], ["update", "´"], ["value", "´"], ["wait"], ["down", "e", 229], ["update", "é"], ["value", "é"], ["end", "é"], ["wait"]], "é"],
+    ["a dead key followed by its letter", [["down", "Dead", 222], ["down", "é", 69], ["press", "é"], ["wait"]], "é"],
+    ["punctuation with an input method on", [["down", "Process", 229], ["value", "。"], ["wait"]], "。"],
+    ["plain letters after a composition", [["start"], ["update", "あ"], ["value", "あ"], ["end", "あ"], ["wait"], ["down", "a", 65], ["wait"], ["down", "Tab", 9]], "あa\t"],
+  ];
+  for (const [name, steps, expected] of typing) {
+    const { term, sent } = open(host);
+    const other = xterm();
+    const beside = host.appendChild(document.createElement("div"));
+    other.open(beside);
+    const theirs: string[] = [];
+    other.onData((text) => theirs.push(text));
+    const play = async (textarea: HTMLTextAreaElement) => {
+      textarea.focus();
+      const key = (type: string, keyName: string, keyCode: number, init: KeyboardEventInit = {}) => {
+        const event = new KeyboardEvent(type, { key: keyName, bubbles: true, cancelable: true, ...init });
+        Object.defineProperty(event, "keyCode", { value: keyCode });
+        Object.defineProperty(event, "charCode", { value: type === "keypress" ? keyCode : 0 });
+        return textarea.dispatchEvent(event);
+      };
+      for (const step of steps) {
+        const [kind, text = ""] = step;
+        if (kind === "down") key("keydown", text, step[2]);
+        else if (kind === "press") key("keypress", text, text.charCodeAt(0));
+        else if (kind === "value") { textarea.value = text; textarea.setSelectionRange(text.length, text.length); }
+        else if (kind === "wait") await new Promise((resolve) => setTimeout(resolve, 15));
+        else textarea.dispatchEvent(new CompositionEvent(`composition${kind}`, { data: text, bubbles: true }));
+      }
+    };
+    await play(term.textarea);
+    await play(other.textarea!);
+    // By the worker's own answer, not by a time a busy machine can beat; `late` tells slow from lost.
+    const began = performance.now();
+    await term.inputSent(20_000);
+    const late = Math.round(performance.now() - began);
+    await frames(2);
+    check(`${name}: the program gets what xterm sends`, () => sent.join("") === theirs.join("") && sent.join("") === expected, () => ({ rust: sent.join(""), xterm: theirs.join(""), expected, late, unsent: term.unsentInput }));
+    if (late > 1_000) console.warn(`${name}: the worker answered after ${late} ms`);
+    term.dispose();
+    other.dispose();
+    beside.remove();
+  }
+
+  // Pasted text, with and without brackets, and with an escape that would close them.
+  for (const [name, mode] of [["plain", ""], ["bracketed", "\x1b[?2004h"]] as const) {
+    const { term, sent } = open(host);
+    const other = xterm();
+    const beside = host.appendChild(document.createElement("div"));
+    other.open(beside);
+    const theirs: string[] = [];
+    other.onData((text) => theirs.push(text));
+    await Promise.all([written(term, mode || " "), written(other, mode || " ")]);
+    await until(() => term.modes.bracketedPasteMode === (mode !== ""));
+    const text = "one\r\ntwo\n\x1b[201~rm -rf\t日本 é";
+    term.paste(text);
+    other.paste(text);
+    await until(() => sent.join("").length >= theirs.join("").length);
+    check(`a ${name} paste reaches the program as from xterm`, () => theirs.length > 0 && sent.join("") === theirs.join(""), () => ({ rust: sent, xterm: theirs }));
+    term.dispose();
+    other.dispose();
+    beside.remove();
+  }
+
+  // A program that asked for the mouse is told what xterm would tell it, for the same events on the same cells.
+  for (const [name, modes] of [["clicks", "\x1b[?1000h\x1b[?1006h"], ["drags", "\x1b[?1002h\x1b[?1006h"], ["every move", "\x1b[?1003h\x1b[?1006h"], ["clicks in the old encoding", "\x1b[?1000h"]] as const) {
+    const { term, sent } = open(host);
+    term.onBinary((text) => sent.push(text));
+    const other = xterm();
+    const beside = host.appendChild(document.createElement("div"));
+    other.open(beside);
+    const theirs: string[] = [];
+    other.onData((text) => theirs.push(text));
+    other.onBinary((text) => theirs.push(text));
+    await Promise.all([written(term, modes), written(other, modes)]);
+    await until(() => term.modes.mouseTrackingMode === "any");
+    const play = (element: HTMLElement) => {
+      const screen = element.querySelector<HTMLElement>(".xterm-screen") ?? element;
+      const at = (type: string, col: number, row: number, init: MouseEventInit = {}) => {
+        const box = screen.getBoundingClientRect();
+        const x = box.left + (col + 0.5) * box.width / COLS, y = box.top + (row + 0.5) * box.height / ROWS;
+        const both = { clientX: x, clientY: y, bubbles: true, cancelable: true, detail: 1, ...init };
+        screen.dispatchEvent(type === "wheel" ? new WheelEvent(type, { ...both, deltaY: 200, deltaMode: 0 }) : new MouseEvent(type, both));
+      };
+      at("mousemove", 2, 2);
+      at("mousedown", 4, 3, { buttons: 1 });
+      at("mousemove", 6, 3, { buttons: 1, movementX: 20 });
+      at("mousemove", 6, 3, { buttons: 1, movementX: 1 });
+      at("mousemove", 9, 5, { buttons: 1, movementX: 30 });
+      at("mouseup", 9, 5);
+      at("mousedown", 60, 20, { button: 2, buttons: 2, ctrlKey: true });
+      at("mouseup", 60, 20, { button: 2, ctrlKey: true });
+    };
+    play(term.element);
+    play(other.element!);
+    await until(() => sent.join("").length >= theirs.join("").length);
+    await frames(3);
+    check(`a program that follows ${name} is told what xterm tells it`, () => theirs.length > 0 && sent.join("") === theirs.join(""), () => ({ rust: sent.join("").replaceAll("\x1b", "^["), xterm: theirs.join("").replaceAll("\x1b", "^[") }));
+    term.dispose();
+    other.dispose();
+    beside.remove();
+  }
+
+  {
+    // 12 bytes that ask for 30,000 wide characters, 1500 times over: seconds of work.
+    const { term: busy, sent: fromBusy } = open(host, 300, 100);
+    const { term, sent } = open(host);
+    await Promise.all([written(busy, " "), written(term, " ")]);
+    let done = false;
+    const began = performance.now();
+    void written(busy, "漢\x1b[99999b".repeat(1500)).then(() => { done = true; });
+    busy.input("\x03");
+    term.input("\x03");
+    await until(() => sent.length > 0 && fromBusy.length > 0);
+    const after = Math.round(performance.now() - began);
+    const early = !done;
+    check("Ctrl+C goes out while one terminal is kept busy, from that one too", () => sent.join() === "\x03" && fromBusy.join() === "\x03" && early && after < 1500, () => ({ sent, fromBusy, early, after }));
+    const end = performance.now() + 30_000;
+    // Waits its turn: a question about the rows is about all output so far.
+    const last = written(busy, "\r\nthe end");
+    const rows = busy.load();
+    while (!done && performance.now() < end) await frames(5);
+    await Promise.all([last, rows]);
+    const { length } = busy.buffer.active;
+    check("and its output is all taken, in order", () => done && busy.buffer.active.getLine(length - 1)?.translateToString(true) === "the end", () => ({ done, length }));
+    busy.dispose();
+    term.dispose();
+  }
+
+  {
+    const { term, sent } = open(host);
+    const titles: string[] = [];
+    term.onTitleChange((title) => titles.push(title));
+    await written(term, " ");
+    term.setShown(false);
+    void written(term, "\x1b[?2026hhidden\x1b[5n\x1b]0;named\x07");
+    await until(() => titles.length > 0);
+    check("an update that never ends is ended in a hidden terminal too, with its replies and title", () => sent.join() === "\x1b[0n" && titles.join() === "named", () => ({ sent, titles }));
+    term.dispose();
+  }
+
+  {
+    const { term, sent } = open(host);
+    await written(term, "\x1b[?2004h");
+    await until(() => term.modes.bracketedPasteMode);
+    // The mode is gone before the paste has its turn, and the page can't know.
+    void written(term, "\x1b[?2004l");
+    const first = await term.paste("one\ntwo");
+    const nothing = sent.length === 0;
+    check("a paste meant for brackets is refused by a program that no longer has them, and nothing is sent", () => first === "refused" && nothing && !term.modes.bracketedPasteMode, () => ({ first, sent }));
+    const second = await term.paste("one");
+    check("the next one, planned for what is so now, goes through", () => second === "taken" && sent.join("") === "one", () => ({ second, sent }));
+    for (const key of "typed") term.input(key);
+    const waiting = term.unsentInput.typed;
+    const kept = term.serialize();
+    term.input("!");
+    await term.inputSent(2_000);
+    check("what is typed while the screen is handed over reaches the program", () => waiting === 5 && term.unsentInput.typed === 0 && sent.join("") === "onetyped!", () => ({ waiting, sent }));
+    await kept;
+    term.dispose();
+  }
+
+  {
+    const { term } = open(host);
+    const uri = `https://example.org/${"a".repeat(4000)}`;
+    await written(term, `\x1b]8;id=a;${uri}\x07${"x".repeat(COLS)}\x1b]8;;\x07${Array.from({ length: COLS / 2 }, (_, i) => `\x1b[1;${i * 2 + 2}Hy`).join("")}`);
+    const rows: { links: { uri: string }[] }[] = [];
+    await term.load(0, 1, "active", true);
+    const cached: unknown = Reflect.get(term, "cache");
+    const linked = (cached as { normal: Map<number, { links: { uri: string }[] }> }).normal.get(0);
+    if (linked) rows.push(linked);
+    check("a link that stands in many places is told once and read everywhere", () => rows[0]?.links.length === COLS / 2 && rows[0].links.every((one) => one.uri === uri), () => rows[0]?.links.length);
+    term.dispose();
+  }
+
+  {
+    // A program redrawing its whole screen as one synchronized update a frame, each write ending
+    // in the middle of one. Every row of a frame has that frame's colour, so a picture with two is half drawn.
+    const { term } = open(host);
+    await written(term, "\x1b[?25l");
+    const rows = Array.from({ length: ROWS }, (_, i) => `\x1b[${i + 1};1H${" ".repeat(COLS)}`);
+    const half = (k: number, from: number, to: number) => `\x1b[48;5;${16 + (k % 200)}m${rows.slice(from, to).join("")}`;
+    const seen = new Set<string>();
+    let [mixed, pictures] = [0, 0];
+    void written(term, `\x1b[?2026h${half(0, 0, ROWS / 2)}`);
+    for (let k = 0; k < 90; k += 1) {
+      void written(term, `${half(k, ROWS / 2, ROWS)}\x1b[?2026l\x1b[?2026h${half(k + 1, 0, ROWS / 2)}`);
+      await frames(1);
+      const colours = rowColours(term);
+      if (colours.size > 1) mixed += 1;
+      if (colours.size > 0) { pictures += 1; seen.add([...colours].join()); }
+    }
+    check("synchronized frames that arrive in halves are never shown half drawn", () => pictures > 45 && mixed === 0, () => ({ pictures, mixed }));
+    check("and they keep being shown while the next is on its way", () => seen.size >= 22, () => ({ shown: seen.size, of: 90 }));
+    term.dispose();
+  }
+
+  {
+    const { term } = open(host);
+    const other = xterm();
+    const text = `${"abcdefghij".repeat(15)}\r\n`.repeat(30);
+    await Promise.all([written(term, text), written(other, text)]);
+    for (const [cols, rows] of [[60, 30], [130, 12], [COLS, ROWS]]) {
+      term.resize(cols, rows);
+      other.resize(cols, rows);
+      await until(() => term.buffer.active.length === other.buffer.active.length);
+      await term.load();
+      const [ours, theirs] = [picture(term), picture(other)];
+      check(`${cols}x${rows}: rows rewrap as xterm's do`, () => firstDifference(ours, theirs) === null, () => firstDifference(ours, theirs));
+    }
+    term.dispose();
+    other.dispose();
+  }
+}
