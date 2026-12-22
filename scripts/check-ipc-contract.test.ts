@@ -436,8 +436,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 524 with cmd_resolve_repo_paths_batch (the boot coordinator's one-call path resolution).
     // 525 with cmd_research_runtime_status (unified research runtime status snapshot).
     // 525 with cmd_set_task_planned_symbols (structured dc-store planned_symbols write endpoint).
+    // 534 with cmd_stash_clear (guarded bulk stash clear).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(526);
+    expect(found.size).toBe(534);
+    expect(found.has("cmd_stash_clear")).toBe(true);
     expect(found.has("cmd_research_runtime_status")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);

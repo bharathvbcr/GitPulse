@@ -136,6 +136,7 @@ pub async fn cmd_stash_save(
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let options = options.unwrap_or_default();
+        options.validate_options()?;
         let argv = options.argv(message.as_deref());
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -183,6 +184,27 @@ pub async fn cmd_stash_action(
             &expected_oid,
             |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
         )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Clears the entire stash stack after re-verifying the top entry under lock.
+///
+/// `expected_top_oid` is the object id of `stash@{0}` when the client listed
+/// the stack. If another worktree, client, or agent pushed or dropped a stash
+/// in the meantime, the engine refuses with `StaleStash` before the write gate
+/// or `git stash clear` runs.
+#[tauri::command(async)]
+pub async fn cmd_stash_clear(
+    repo_path: String,
+    expected_top_oid: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let (policy, output) =
+            crate::engine::stash::clear_with(&repo_path, &expected_top_oid, |argv| {
+                guard(&repo_path, argv).map_err(CommandError::from)
+            })?;
         Ok(Guarded { policy, output })
     })
     .await

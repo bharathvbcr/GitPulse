@@ -11,9 +11,11 @@ import {
   isStaleStackError,
   stashActionConsequence,
   stashActionLabel,
+  stashClearConsequence,
   stashSubtitle,
   stashTitle,
   type StashEntry,
+  type StashSaveOptions,
 } from "./stash";
 
 describe("stash listing contract", () => {
@@ -122,5 +124,27 @@ describe("isStaleStackError", () => {
     expect(isStaleStackError(text)).toBe(false);
     expect(isStaleStackError(new Error(text))).toBe(false);
     expect(isStaleStackError(new IpcError("unclassified", text))).toBe(false);
+  });
+});
+
+describe("bulk clear and staged-only options", () => {
+  it("names the exact entry count and unrecoverable consequence for bulk clear", () => {
+    expect(stashClearConsequence(1)).toContain("all 1 stash entry");
+    expect(stashClearConsequence(1)).toContain("not recoverable");
+    expect(stashClearConsequence(4)).toContain("all 4 stash entries");
+  });
+
+  it("supports optional staged_only on StashSaveOptions", () => {
+    const staged: StashSaveOptions = {
+      include_untracked: false,
+      keep_index: false,
+      staged_only: true,
+    };
+    const defaultShape: StashSaveOptions = {
+      include_untracked: true,
+      keep_index: false,
+    };
+    expect(staged.staged_only).toBe(true);
+    expect(defaultShape.staged_only).toBeUndefined();
   });
 });

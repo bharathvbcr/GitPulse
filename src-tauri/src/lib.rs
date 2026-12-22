@@ -870,6 +870,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_stash_list,
             cmd_stash_show,
             cmd_stash_action,
+            cmd_stash_clear,
             cmd_cherry_pick,
             cmd_revert,
             cmd_reset,

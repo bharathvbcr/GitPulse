@@ -4505,6 +4505,54 @@ describe("repoStore stash actions", () => {
     expect(outcome.ok).toBe(false);
     expect(outcome.error).toContain("Refresh the stash list");
   });
+
+  it("clears the entire stash stack with the listed top object id", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_stash_clear: async (_cmd, args) => {
+          calls.push(args ?? {});
+          return { policy: null, output: "" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const outcome = await store.stashClear("deadbeef");
+    expect(outcome.ok).toBe(true);
+    expect(calls).toEqual([{ repoPath: "/r/a", expectedTopOid: "deadbeef" }]);
+  });
+
+  it("forwards staged_only in stashSave options", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_stash_save: async (_cmd, args) => {
+          calls.push(args ?? {});
+          return { policy: null, output: "Saved working directory" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const outcome = await store.stashSave("only staged", {
+      include_untracked: false,
+      keep_index: false,
+      staged_only: true,
+      paths: [],
+    });
+    expect(outcome.ok).toBe(true);
+    expect(calls).toEqual([
+      {
+        repoPath: "/r/a",
+        message: "only staged",
+        options: {
+          include_untracked: false,
+          keep_index: false,
+          staged_only: true,
+          paths: [],
+        },
+      },
+    ]);
+  });
 });
 
 describe("repoStore live-update health", () => {
