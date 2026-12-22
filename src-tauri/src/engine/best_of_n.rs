@@ -2799,7 +2799,8 @@ impl MaviCandidateLauncher {
         }
     }
 
-    #[cfg(test)]
+    // The one test that uses this needs both.
+    #[cfg(all(test, unix, feature = "gui"))]
     pub(crate) fn with_test_overrides(
         mavi: crate::mavi::MaviState,
         program_override: Option<String>,
