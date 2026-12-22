@@ -3431,12 +3431,12 @@ mod tests {
         // The same upgrade in `packages`.
         let base = package_lock(3, &[("x", "1.0.0", None)]);
         let gains = |name, version| package_lock(3, &[(name, "1.0.0", None), ("x", version, None)]);
-        let merge_lock = |sides| merge("package-lock.json", sides);
-        assert!(merge_lock([&base, &gains("a", "1.0.0"), &gains("b", "1.0.0")]).is_some());
-        assert_eq!(
-            merge_lock([&base, &gains("a", "2.0.0"), &gains("b", "2.0.0")]),
-            None
-        );
+        let merge_lock = |version| {
+            let (ours, theirs) = (gains("a", version), gains("b", version));
+            merge("package-lock.json", [&base, &ours, &theirs])
+        };
+        assert!(merge_lock("1.0.0").is_some());
+        assert_eq!(merge_lock("2.0.0"), None);
 
         let base = "{\n  \"lockfileVersion\": 2,\n  \"dependencies\": {\n    \"x\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n";
         let gains = |name: &str, version: &str| {
