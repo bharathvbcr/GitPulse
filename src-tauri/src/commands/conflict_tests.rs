@@ -734,6 +734,62 @@ fn bulk_resolve_judges_the_removal_it_runs_and_a_refusal_writes_nothing() {
     assert!(!repo.join("gone.txt").exists());
 }
 
+/// Manvi refuses a `git checkout` or `git rm` line of more than 64 paths whole,
+/// so a bigger selection has to reach it in several lines. With Manvi installed
+/// the first half goes through the real gate.
+#[test]
+fn bulk_resolve_takes_more_paths_than_one_judged_line_holds() {
+    use crate::engine::git_writer::{BulkResolveSide, MAX_GATED_DISCARD_PATHS};
+    let count = MAX_GATED_DISCARD_PATHS + 1;
+    let names: Vec<String> = (0..count).map(|i| format!("file_{i}.txt")).collect();
+
+    let dir = init_conflicted_repo(count);
+    crate::test_support::trust_repo(dir.path());
+    let res = tauri::async_runtime::block_on(cmd_bulk_resolve_conflicts(
+        dir.path().to_str().unwrap().to_string(),
+        names.clone(),
+        BulkResolveSide::Ours,
+    ))
+    .expect("keep one side of 65 files");
+    assert_eq!(res.output.resolved, names);
+
+    // Every path deleted on their side: stages 1 and 2, no stage 3.
+    let dir = init_conflicted_repo(1);
+    let repo = dir.path();
+    let blob = crate::engine::git_cli::git_text(repo, &["rev-parse", ":2:file_0.txt"]).unwrap();
+    let blob = blob.trim();
+    let gone: Vec<String> = (0..count).map(|i| format!("gone_{i}.txt")).collect();
+    let mut index = String::new();
+    for name in &gone {
+        index.push_str(&format!(
+            "100644 {blob} 1\t{name}\n100644 {blob} 2\t{name}\n"
+        ));
+        std::fs::write(repo.join(name), "still here\n").unwrap();
+    }
+    crate::engine::git_cli::git_with_stdin(
+        repo,
+        &["update-index", "--index-info"],
+        index.as_bytes(),
+    )
+    .unwrap();
+    let mut judged: Vec<Vec<String>> = Vec::new();
+    let outcome = GitWriter::bulk_resolve_conflicts_with_gate(
+        repo.to_str().unwrap(),
+        &gone,
+        BulkResolveSide::Theirs,
+        &mut |argv| {
+            judged.push(argv.iter().map(|arg| arg.to_string()).collect());
+            Ok(())
+        },
+    )
+    .expect("remove 65 files");
+    assert_eq!(outcome.resolved, gone);
+    let operands: Vec<usize> = judged.iter().map(|line| line.len() - 4).collect();
+    assert_eq!(operands, [MAX_GATED_DISCARD_PATHS, 1]);
+    let judged_paths: Vec<String> = judged.into_iter().flat_map(|l| l[4..].to_vec()).collect();
+    assert_eq!(judged_paths, gone, "every removed path is judged, once");
+}
+
 #[test]
 fn benchmark_bulk_resolve_20_files_and_mergetool_launch_5x() {
     let mut bulk_ms = Vec::with_capacity(5);

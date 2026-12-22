@@ -371,6 +371,9 @@ const MAX_INDEX_PATH_BYTES: usize = 4 * 1024 * 1024;
 /// Leave room for Git's executable and quoting within Windows' command limit.
 const MAX_INDEX_ARGV_BYTES: usize = 12 * 1024;
 const MAX_INDEX_CHUNK_PATHS: usize = 128;
+/// The most paths Manvi's gate reads on one `git checkout` or `git rm` line. It
+/// refuses a longer one whole, so a bigger selection is judged in several lines.
+pub(crate) const MAX_GATED_DISCARD_PATHS: usize = 64;
 /// ASCII files staged by one `git add` in [`GitWriter::stage_files_attributed`];
 /// the bound on its stdin (about 150 KiB at typical note paths). Non-ASCII
 /// names in a batch cost further processes, in chunks of
@@ -6442,16 +6445,18 @@ impl GitWriter {
         // a file name and refuses the colon in `:(literal)`. The prefix only
         // stops git from reading `*` as a pattern, so git never touches more
         // than the line that was judged.
-        for (verb, selected) in [(&add[..], &keep), (&rm[..], &remove)] {
-            if selected.is_empty() {
-                continue;
-            }
+        for (verb, selected, most) in [
+            (&add[..], &keep, MAX_INDEX_CHUNK_PATHS),
+            (&rm[..], &remove, MAX_GATED_DISCARD_PATHS),
+        ] {
             let prefix: Vec<String> = std::iter::once("git")
                 .chain(verb.iter().copied())
                 .map(String::from)
                 .collect();
-            for line in index_chunks(&prefix, selected) {
-                gate(&Self::argv_refs(&line))?;
+            for part in selected.chunks(most) {
+                for line in index_chunks(&prefix, part) {
+                    gate(&Self::argv_refs(&line))?;
+                }
             }
         }
 
