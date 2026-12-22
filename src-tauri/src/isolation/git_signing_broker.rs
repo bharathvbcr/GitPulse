@@ -799,20 +799,20 @@ pub async fn start_signing_broker_unix(
 }
 
 impl SigningBrokerServer {
+    /// Answers until the lane's handle is shut down or dropped. The connections
+    /// are this future's: those still open end with it, and one that is done is
+    /// let go of while it runs.
     pub async fn serve(mut self) {
+        let mut open = tokio::task::JoinSet::new();
         loop {
             match &self.listener {
                 BrokerListener::Tcp(listener) => {
                     tokio::select! {
                         _ = &mut self.shutdown_rx => break,
+                        Some(ended) = open.join_next(), if !open.is_empty() => note_ended(ended),
                         res = listener.accept() => {
                             if let Ok((stream, _)) = res {
-                                let cfg = Arc::clone(&self.config);
-                                let sem = Arc::clone(&self.conn_sem);
-                                tokio::spawn(async move {
-                                    let Ok(_permit) = sem.acquire_owned().await else { return; };
-                                    handle_signing_connection(stream, cfg).await;
-                                });
+                                open.spawn(self.connection(stream));
                             }
                         }
                     }
@@ -821,19 +821,38 @@ impl SigningBrokerServer {
                 BrokerListener::Unix(listener) => {
                     tokio::select! {
                         _ = &mut self.shutdown_rx => break,
+                        Some(ended) = open.join_next(), if !open.is_empty() => note_ended(ended),
                         res = listener.accept() => {
                             if let Ok((stream, _)) = res {
-                                let cfg = Arc::clone(&self.config);
-                                let sem = Arc::clone(&self.conn_sem);
-                                tokio::spawn(async move {
-                                    let Ok(_permit) = sem.acquire_owned().await else { return; };
-                                    handle_signing_connection(stream, cfg).await;
-                                });
+                                open.spawn(self.connection(stream));
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn connection<S>(&self, stream: S) -> impl std::future::Future<Output = ()> + Send + 'static
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let cfg = Arc::clone(&self.config);
+        let sem = Arc::clone(&self.conn_sem);
+        async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            handle_signing_connection(stream, cfg).await;
+        }
+    }
+}
+
+/// A connection that panicked is said in Diagnostics like any other thread.
+fn note_ended(ended: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = ended {
+        if error.is_panic() {
+            crate::supervisor::note_stopped("git signing broker", &*error.into_panic());
         }
     }
 }

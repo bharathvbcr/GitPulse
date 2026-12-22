@@ -2031,9 +2031,10 @@ mod linux_slirp4netns {
             .set_nonblocking(true)
             .map_err(|e| format!("Fail-closed: set_nonblocking on guest listener failed: {e}"))?;
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-        let handle = std::thread::Builder::new()
-            .name("slirp4netns-proxy-bridge".to_owned())
-            .spawn(move || {
+        let handle = crate::supervisor::spawn_one_of_many(
+            "slirp4netns-proxy-bridge",
+            "sandbox network bridge",
+            move || {
                 let raw_fd = guest_listener.as_raw_fd();
                 loop {
                     if stop_rx.try_recv().is_ok() {
@@ -2052,9 +2053,10 @@ mod linux_slirp4netns {
                     while let Ok((guest_stream, _)) = guest_listener.accept() {
                         let _ = guest_stream.set_nonblocking(false);
                         let target = host_proxy_addr;
-                        let _ = std::thread::Builder::new()
-                            .name("slirp4netns-proxy-conn".to_owned())
-                            .spawn(move || {
+                        let _ = crate::supervisor::spawn_one_of_many(
+                            "slirp4netns-proxy-conn",
+                            "sandbox network connection",
+                            move || {
                                 let Ok(host_stream) = TcpStream::connect(target) else {
                                     return;
                                 };
@@ -2064,18 +2066,21 @@ mod linux_slirp4netns {
                                     return;
                                 };
                                 let (mut g_w, mut h_r) = (guest_stream, host_stream);
-                                let forward = std::thread::spawn(move || {
-                                    let _ = std::io::copy(&mut g_r, &mut h_w);
-                                    let _ = h_w.shutdown(std::net::Shutdown::Write);
+                                std::thread::scope(|both| {
+                                    both.spawn(|| {
+                                        let _ = std::io::copy(&mut g_r, &mut h_w);
+                                        let _ = h_w.shutdown(std::net::Shutdown::Write);
+                                    });
+                                    let _ = std::io::copy(&mut h_r, &mut g_w);
+                                    let _ = g_w.shutdown(std::net::Shutdown::Write);
                                 });
-                                let _ = std::io::copy(&mut h_r, &mut g_w);
-                                let _ = g_w.shutdown(std::net::Shutdown::Write);
-                                let _ = forward.join();
-                            });
+                            },
+                        );
                     }
                 }
-            })
-            .map_err(|e| format!("Fail-closed: failed to spawn proxy bridge thread: {e}"))?;
+            },
+        )
+        .map_err(|e| format!("Fail-closed: failed to spawn proxy bridge thread: {e}"))?;
         Ok((stop_tx, handle))
     }
 
@@ -3506,16 +3511,18 @@ print("ALL_BWRAP_ASSERTIONS_PASSED")
             .build()
             .unwrap();
         let proxy_handle = rt
-            .block_on(crate::isolation::egress_proxy::start_egress_proxy_for_test(
-                EgressPolicy {
-                    mode: EgressMode::Allowlist,
-                    allowed_domains: vec!["localhost".into()],
-                    deny_raw_ips: false,
-                    ..Default::default()
-                },
-                crate::isolation::egress_proxy::ProxySecretStore::default(),
-                None,
-            ))
+            .block_on(
+                crate::isolation::egress_proxy::tests::start_egress_proxy_for_test(
+                    EgressPolicy {
+                        mode: EgressMode::Allowlist,
+                        allowed_domains: vec!["localhost".into()],
+                        deny_raw_ips: false,
+                        ..Default::default()
+                    },
+                    crate::isolation::egress_proxy::ProxySecretStore::default(),
+                    None,
+                ),
+            )
             .unwrap();
         let proxy_port_num = proxy_handle.addr.port();
         let proxy_addr = proxy_handle.addr.to_string();

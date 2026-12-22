@@ -1129,9 +1129,11 @@ fn announce_coalescer() -> &'static AnnounceCoalescer {
             state: Mutex::new(AnnounceState::default()),
             cv: std::sync::Condvar::new(),
         };
-        let _ = std::thread::Builder::new()
-            .name("ledger-announce".into())
-            .spawn(run_announce_coalescer);
+        if let Err(error) =
+            crate::supervisor::spawn_service("ledger-announce", run_announce_coalescer)
+        {
+            crate::supervisor::note_degraded("ledger-announce", &error.to_string());
+        }
         coalescer
     })
 }
@@ -2435,13 +2437,15 @@ fn batch_pool_if_initialized() -> Option<&'static BatchPool> {
 fn batch_pool() -> &'static BatchPool {
     BATCH_POOL.get_or_init(|| {
         let mut shards = Vec::with_capacity(BATCH_FLUSHER_SHARDS);
-        for idx in 0..BATCH_FLUSHER_SHARDS {
+        for _ in 0..BATCH_FLUSHER_SHARDS {
             let shard = std::sync::Arc::new(BatchShard::new());
             let worker_shard = std::sync::Arc::clone(&shard);
-            std::thread::Builder::new()
-                .name(format!("ledger-batch-flusher-{idx}"))
-                .spawn(move || run_shard_flusher(worker_shard))
-                .expect("could not spawn ledger batch flusher worker");
+            // Started again after a panic: the batch in hand is lost, the other
+            // repositories of the shard go on being written.
+            crate::supervisor::spawn_service("ledger-batch-flusher", move || {
+                run_shard_flusher(std::sync::Arc::clone(&worker_shard))
+            })
+            .expect("could not spawn ledger batch flusher worker");
             BATCH_FLUSHER_THREADS_SPAWNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             shards.push(shard);
         }

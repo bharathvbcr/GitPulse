@@ -544,9 +544,8 @@ impl PooledMcpClient {
         };
 
         let (tx, stdout_rx) = std::sync::mpsc::channel::<StdoutFrame>();
-        let _ = std::thread::Builder::new()
-            .name("devmap-mcp-stdout".into())
-            .spawn(move || {
+        let reading =
+            crate::supervisor::spawn_one_of_many("devmap-mcp-stdout", "devmap mcp", move || {
                 let mut reader = BufReader::new(stdout_pipe);
                 loop {
                     let frame = read_line_bounded(&mut reader, MCP_MAX_STDOUT_BYTES);
@@ -556,6 +555,11 @@ impl PooledMcpClient {
                     }
                 }
             });
+        if let Err(e) = reading {
+            drop(stdin);
+            let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
+            return Err(format!("devmap mcp output could not be read: {e}").into());
+        }
 
         let mut client = Self {
             child,
@@ -1202,15 +1206,20 @@ pub fn call_mcp_tool_uncached(
     };
 
     let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
-    std::thread::spawn(move || {
-        let mut reader = stdout_pipe.take(MCP_MAX_STDOUT_BYTES as u64 + 1);
-        let mut out = Vec::new();
-        let res = reader
-            .read_to_end(&mut out)
-            .map(|_| out)
-            .map_err(|e| format!("failed reading devmap mcp stdout: {e}"));
-        let _ = tx.send(res);
-    });
+    let reading =
+        crate::supervisor::spawn_one_of_many("devmap-mcp-call", "devmap mcp", move || {
+            let mut reader = stdout_pipe.take(MCP_MAX_STDOUT_BYTES as u64 + 1);
+            let mut out = Vec::new();
+            let res = reader
+                .read_to_end(&mut out)
+                .map(|_| out)
+                .map_err(|e| format!("failed reading devmap mcp stdout: {e}"));
+            let _ = tx.send(res);
+        });
+    if let Err(e) = reading {
+        let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
+        return Err(format!("devmap mcp output could not be read: {e}").into());
+    }
 
     let effective_timeout = timeout.max(Duration::from_millis(50));
     let raw_stdout = match rx.recv_timeout(effective_timeout) {

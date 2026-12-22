@@ -116,10 +116,7 @@ pub(crate) fn retry_adoption() {
 
 fn adopted_profile_path(patience: Option<Duration>) -> Result<PathBuf, WorkbenchError> {
     adopted_profile_path_on(patience, &|work| {
-        std::thread::Builder::new()
-            .name("board-adoption".into())
-            .spawn(work)
-            .map(drop)
+        crate::supervisor::spawn_one_of_many("board-adoption", ADOPTION_NOTE, work).map(drop)
     })
 }
 
