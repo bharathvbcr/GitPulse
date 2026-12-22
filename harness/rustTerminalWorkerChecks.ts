@@ -110,6 +110,22 @@ export async function workerChecks(host: HTMLElement, report: Check) {
     term.dispose();
   }
 
+  {
+    const { term } = open(host);
+    const other = xterm();
+    const both = (text: string) => Promise.all([written(term, text), written(other, text)]);
+    const seen: number[][] = [];
+    const look = async () => { await frames(6); seen.push([term.buffer.active.viewportY, other.buffer.active.viewportY]); };
+    await both(Array.from({ length: 100 }, (_, i) => `line ${i}\r\n`).join(""));
+    await until(() => term.buffer.active.baseY > 0);
+    term.scrollToLine(20);
+    other.scrollToLine(20);
+    await look();
+    for (const text of ["\x1b[?1049hinside", "\x1b[?1049l", "more\r\n", "\x1b[?1049h\x1b[?1049lmore\r\n"]) { await both(text); await look(); }
+    check("someone who reads further up is still there after a program used the alternate screen, as in xterm", () => seen.map(String).join(" ") === "20,20 0,0 20,20 20,20 20,20", () => seen);
+    for (const one of [term, other]) one.dispose();
+  }
+
   const cases: [string, Uint8Array[]][] = [
     ...Object.entries(SCRIPTS).map(([name, text]): [string, Uint8Array[]] => [name, [new TextEncoder().encode(text)]]),
     ...CORPORA.map((name): [string, Uint8Array[]] => [`the ${name} corpus`, messages(name, 192 * 1024, COLS, ROWS)]),

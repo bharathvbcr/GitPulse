@@ -116,6 +116,10 @@ impl TermGrid for Terminal {
         self.screen.epoch
     }
 
+    fn switches(&self) -> u64 {
+        self.screen.switches
+    }
+
     fn alt_screen(&self) -> bool {
         self.screen.alt
     }

@@ -153,6 +153,17 @@ impl ScrollState {
         };
     }
 
+    /// Puts the view where it was, and stops any glide. A cell that has shrunk since loses the pixels.
+    pub(crate) fn rest_at(&mut self, position: ScrollPosition, cell_h: f64, max_rows: usize) {
+        self.glide = None;
+        let whole = position.sub_px >= cell_h;
+        self.position = ScrollPosition {
+            sub_px: if whole { 0.0 } else { position.sub_px },
+            ..position
+        };
+        self.settle(cell_h, max_rows);
+    }
+
     /// Trackpad and momentum deltas: one to one, no smoothing. Takes over from a glide.
     pub(crate) fn scroll_by(&mut self, delta_px: f64, cell_h: f64, max_rows: usize) {
         if !delta_px.is_finite() {

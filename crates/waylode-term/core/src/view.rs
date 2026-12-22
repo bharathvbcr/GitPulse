@@ -29,7 +29,16 @@ pub enum Moved {
 struct Seen {
     origin: i64,
     epoch: u64,
+    switches: u64,
     columns: usize,
+    alt: bool,
+}
+
+impl Seen {
+    /// Whether the main screen's lines are named as they were then.
+    fn same_main(&self, then: &Self) -> bool {
+        self.epoch - self.switches == then.epoch - then.switches
+    }
 }
 
 /// The view onto one grid. Pixels are the units of the cell height it was given; the frame
@@ -45,6 +54,8 @@ pub struct View {
     theme: Theme,
     theme_revision: u64,
     seen: Option<Seen>,
+    /// While the alternate screen is up: where the view of the main one was, and what it saw.
+    left: Option<(ScrollPosition, Seen)>,
     /// The open synchronized update and when it runs out.
     update: Option<(u64, f64)>,
 }
@@ -74,6 +85,7 @@ impl View {
             theme: Theme::default(),
             theme_revision: 0,
             seen: None,
+            left: None,
             update: None,
         };
         view.set_cell_height(cell_height);
@@ -124,16 +136,37 @@ impl View {
     /// Catches up with the grid. A view at the live bottom stays there; one that is scrolled
     /// back moves with its content by whole rows, exactly, and rests on the oldest row once
     /// the history cap has evicted that content. When the content was replaced the view
-    /// returns to the bottom, or after a reflow stays as far from it as it was.
+    /// returns to the bottom, or after a reflow stays as far from it as it was. The alternate
+    /// screen is seen from its bottom; the view of the main one is then where it was.
     pub fn follow<G: TermGrid>(&mut self, grid: &G) -> Moved {
         let max = max_scroll(grid);
         let now = Seen {
             origin: grid.origin(),
             epoch: grid.epoch(),
+            switches: grid.switches(),
             columns: grid.columns(),
+            alt: grid.alt_screen(),
         };
         let moved = match self.seen.replace(now) {
             None => Moved::By(0),
+            Some(before) if before.switches != now.switches => {
+                let left = if before.alt {
+                    self.left
+                } else {
+                    Some((self.position(), before))
+                };
+                self.left = left.filter(|_| now.alt);
+                self.scroll.jump_to_row(0, max);
+                if let Some((position, then)) = left.filter(|_| !now.alt) {
+                    if now.same_main(&then) {
+                        self.scroll.rest_at(position, self.cell_h, max);
+                        self.scroll.shift(now.origin - then.origin, max);
+                    } else if now.columns != then.columns {
+                        self.scroll.rest_at(position, self.cell_h, max);
+                    }
+                }
+                Moved::Replaced
+            }
             Some(before) if before.epoch != now.epoch => {
                 if before.columns == now.columns {
                     self.scroll.jump_to_row(0, max);

@@ -225,6 +225,7 @@ pub(crate) struct Screen {
     pub(crate) stamps: Slot<u64>,
     pub(crate) revision: u64,
     pub(crate) epoch: u64,
+    pub(crate) switches: u64,
     pub(crate) numbering: u32,
     /// Counts the times a row came back out of history, where it may then change.
     pub(crate) reopened: u64,
@@ -267,6 +268,7 @@ impl Screen {
             stamps: Slot::new(0),
             revision: 0,
             epoch: 0,
+            switches: 0,
             numbering: 0,
             reopened: 0,
         }
@@ -446,6 +448,7 @@ impl Screen {
             focused: self.focused.clone(),
             revision: self.revision + 1,
             epoch: self.epoch,
+            switches: self.switches,
             numbering: self.numbering,
             reopened: self.reopened + 1,
             ..blank

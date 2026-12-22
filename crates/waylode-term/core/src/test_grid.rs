@@ -35,6 +35,7 @@ pub struct TestGrid {
     pub torn: bool,
     origin: i64,
     epoch: u64,
+    switches: u64,
     writes: u64,
 }
 
@@ -55,6 +56,7 @@ impl TestGrid {
             torn: false,
             origin: 0,
             epoch: 0,
+            switches: 0,
             writes: 0,
         };
         grid.screen = (0..rows).map(|_| grid.blank()).collect();
@@ -158,6 +160,7 @@ impl TestGrid {
             return;
         }
         self.epoch += 1;
+        self.switches += 1;
         match self.primary.take() {
             Some((history, screen, origin)) => {
                 (self.history, self.screen, self.origin) = (history, screen, origin);
@@ -271,6 +274,10 @@ impl TermGrid for TestGrid {
 
     fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    fn switches(&self) -> u64 {
+        self.switches
     }
 
     fn alt_screen(&self) -> bool {

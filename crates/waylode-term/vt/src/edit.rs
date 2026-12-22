@@ -423,6 +423,7 @@ impl Screen {
         }
         (self.buf.x, self.buf.y) = (x, y);
         self.renumbered();
+        self.switches += 1;
     }
 
     /// DECSTR.
