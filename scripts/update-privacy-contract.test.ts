@@ -63,8 +63,15 @@ function tokenProblems(files: Readonly<Record<string, string>>): string[] {
   only("configured_broker_config(", { [updaterFile]: 1, [commandsFile]: 1 });
   only("query_broker_entitlement(", { [updaterFile]: 1, [commandsFile]: 1 });
   only("resolve_oss_entitlement(", { [commandsFile]: 2 });
-  only(".bearer_auth(", { [updaterFile]: 2 });
-  only(".bearer_token", { [updaterFile]: 2 });
+  only(".bearer_auth(", { [updaterFile]: 3 });
+  only(".bearer_token", { [updaterFile]: 3 });
+  // The headless suite-lock and its bundle: from the broker, on Labs only.
+  has(
+    updaterFile,
+    "let use_broker = channel.requires_labs_entitlement() && custom_base_url.is_none(); let bearer = if use_broker { broker.map(|b| b.bearer_token.as_str()) } else { None };",
+    "the suite-lock token is not limited to a Labs broker",
+  );
+  has(updaterFile, "if let Some(token) = bearer_token { req = req.bearer_auth(token); }", "the suite-lock request changed");
   has(updaterFile, "client .get(&endpoint) .bearer_auth(&broker.bearer_token)", "the entitlement query changed");
   has(updaterFile, 'format!("{}/v1/entitlement", broker.base_url', "the entitlement query left the broker");
   has(
@@ -157,6 +164,8 @@ describe("update check privacy contract", () => {
     ["a command queries the broker itself", inCommands("async fn set_channel_in(", "async fn leak(b: &UpdaterBrokerConfig) { query_broker_entitlement(b).await; }\nasync fn set_channel_in(")],
     ["the manifest token is sent on any channel", inUpdater("effective_channel.requires_labs_entitlement() && custom_base.is_none()", "custom_base.is_none()")],
     ["the manifest token skips use_broker", inUpdater(/if use_broker \{\s+if let Some\(cfg\) = broker \{\s+request/, "if true { if let Some(cfg) = broker { request")],
+    ["the suite-lock token is sent on any channel", inUpdater("channel.requires_labs_entitlement() && custom_base_url.is_none()", "custom_base_url.is_none()")],
+    ["the suite archive carries the token", inUpdater(/\.get\(&url\)\s+\.send\(\)/, ".get(&url).bearer_auth(&cfg.bearer_token).send()")],
     ["the download carries the token", inUpdater(".get(&url)", ".get(&url).bearer_auth(token)")],
     ["another module sends it", { ...crate, "cli/update.rs": `${crate["cli/update.rs"]}\nfn leak() { client.get(url).bearer_auth(token); }` }],
     ["another module reads it", { ...crate, "github/mod.rs": `${crate["github/mod.rs"]}\nfn leak() { std::env::var("WAYLODE_ACCOUNT_SESSION_TOKEN"); }` }],

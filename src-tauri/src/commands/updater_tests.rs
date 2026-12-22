@@ -3,6 +3,10 @@
 //! and records every connection and request it gets.
 
 use super::*;
+use crate::desktop::updater::{
+    download_and_extract_verified_suite_asset_async, fetch_and_verify_headless_suite_asset_async,
+    SuiteLockAsset,
+};
 use crate::enterprise_policy::EnterprisePolicy;
 use ed25519_dalek::{Signer, SigningKey};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -431,4 +435,57 @@ async fn a_redirecting_broker_cannot_pass_the_token_to_another_host() {
     assert!(matches!(state, LabsEntitlementState::NotEntitled { .. }));
     assert_eq!(broker.seen().requests, [authorized("/v1/entitlement")]);
     assert_eq!(other.seen().requests, [("/taken".to_string(), None)]);
+}
+
+#[tokio::test]
+async fn a_headless_suite_sends_the_token_for_the_labs_lockfile_only() {
+    let broker = FakeServer::broker(entitled());
+    let mirror = FakeServer::start(|_| ("404 Not Found".into(), String::new()));
+    let config = UpdaterBrokerConfig::new(&broker.base_url, SESSION_TOKEN).unwrap();
+    let mirror_base = format!("{}/", mirror.base_url);
+    for (channel, base) in [
+        (ReleaseChannel::OssStable, Some(mirror_base.as_str())),
+        (ReleaseChannel::LabsStable, Some(mirror_base.as_str())),
+        (ReleaseChannel::LabsStable, None),
+    ] {
+        fetch_and_verify_headless_suite_asset_async(
+            "99.0.0",
+            "x86_64",
+            channel,
+            base,
+            Some(&config),
+        )
+        .await
+        .expect_err("the fixture serves no lockfile");
+    }
+    let lock = "/v1/updates/download/v99.0.0/suite-lock.json";
+    assert_eq!(broker.seen().requests, [authorized(lock)]);
+    let mirrored = mirror.seen().requests;
+    assert_eq!(mirrored.len(), 2, "{mirrored:?}");
+    for (path, authorization) in &mirrored {
+        assert_eq!(authorization, &None, "{path} carried a token");
+    }
+
+    // The archive is a payload: no token, even from the broker's own address.
+    let dir = tempfile::tempdir().unwrap();
+    let asset = SuiteLockAsset {
+        name: "suite.tar.gz".into(),
+        url: format!("{}/v1/updates/download/suite.tar.gz", broker.base_url),
+        sha256: "0".repeat(64),
+        format: "tar.gz".into(),
+        binaries: Vec::new(),
+    };
+    download_and_extract_verified_suite_asset_async(
+        dir.path(),
+        &asset,
+        ReleaseChannel::LabsStable,
+        None,
+        Some(&config),
+    )
+    .await
+    .expect_err("the fixture serves no archive");
+    assert_eq!(
+        broker.seen().requests[1..],
+        [("/v1/updates/download/suite.tar.gz".to_string(), None)]
+    );
 }
