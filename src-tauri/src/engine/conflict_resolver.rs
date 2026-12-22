@@ -2286,7 +2286,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let slow_script = dir.path().join("slow-devmap.sh");
-        std::fs::write(&slow_script, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 60\n").unwrap();
         let mut perms = std::fs::metadata(&slow_script).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&slow_script, perms).unwrap();
@@ -2309,7 +2309,7 @@ mod tests {
             "timed-out CLI fallback must fail closed with DevMapCliFailed, got {tree:?}"
         );
         assert!(
-            elapsed < Duration::from_secs(3),
+            elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(3)),
             "fallback must enforce strict timeout, elapsed={elapsed:?}"
         );
         assert_eq!(
@@ -2759,7 +2759,7 @@ impl Service {
         // 2) Timeout exceeding fallback deadline.
         let dir = tempfile::tempdir().unwrap();
         let slow_script = dir.path().join("slow-devmap.sh");
-        std::fs::write(&slow_script, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 60\n").unwrap();
         let mut perms = std::fs::metadata(&slow_script).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&slow_script, perms).unwrap();

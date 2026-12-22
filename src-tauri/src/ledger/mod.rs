@@ -9962,7 +9962,8 @@ mod identity_tests {
         let sibling_elapsed = t0.elapsed();
         assert!(sibling_cursor >= 2);
         assert!(
-            sibling_elapsed < std::time::Duration::from_secs(2),
+            sibling_elapsed
+                < crate::test_support::coverage_relaxed(std::time::Duration::from_secs(2)),
             "sibling repo on same shard was starved: took {sibling_elapsed:?}"
         );
 

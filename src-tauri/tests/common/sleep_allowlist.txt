@@ -98,6 +98,9 @@ site | src/desktop/instance_tests.rs | the_pool_never_starts_more_threads_than_t
 # src/desktop/popover.rs
 site | src/desktop/popover.rs | wait_for | 0 | bounded-poll
 
+# src/daemon/ptyd_handoff.rs
+site | src/daemon/ptyd_handoff.rs | ptyd_takeover_retries_through_post_fin_drain_race_and_succeeds | 1 | unbounded-poll   # the fake ptyd listener polls a non-blocking accept until the test sets its stop flag and joins it
+
 # src/devmap/cli.rs
 # Each of four readers holds a read slot for 5 ms so the two-slot budget is
 # always full with a user read waiting; the length is not asserted.
@@ -238,6 +241,10 @@ site | src/ingest/reflog_replay_tests.rs | adv_a_future_dated_entry_is_not_recor
 site | src/ingest/reflog_replay_tests.rs | replay_child | 0 | bounded-poll
 site | src/ingest/reflog_replay_tests.rs | two_processes_replaying_at_once_record_exactly_one_row_per_entry | 0 | bounded-poll
 
+# src/isolation/os_sandbox.rs
+site | src/isolation/os_sandbox.rs | linux_allowlist_live_pasta_and_bwrap_forwards_proxy_and_blocks_direct_outbound | 0 | bounded-poll   # the mock proxy polls a non-blocking accept, with a 6 s deadline
+site | src/isolation/os_sandbox.rs | live_linux_bwrap_allowlist_blocks_direct_tcp_and_abstract_unix_and_logs_proxied_http | 0 | unbounded-poll   # the host server polls a non-blocking accept until the test sets its stop flag
+
 # src/ledger/anchor.rs
 site | src/ledger/anchor.rs | a_busy_ledger_does_not_stall_another_repositorys_settle | 0 | hold
 site | src/ledger/anchor.rs | a_hung_path_costs_one_probe_thread_however_often_it_is_asked | 0 | bounded-poll
@@ -302,7 +309,6 @@ site | src/runner/tunnel.rs | MockDaemonTransport::open | 1 | fixture-delay   # 
 site | src/runner/tunnel.rs | mock_transport_multiplexes_out_of_order_requests_by_id | 0 | race-widen   # lets the slow call reach the pipe first; each reply is matched by id whatever the order
 
 # src/storage/hygiene/global/tests.rs
-site | src/remote/tests.rs | ptyd_takeover_retries_through_post_fin_drain_race_and_succeeds | 1 | unbounded-poll   # the fake ptyd listener polls a non-blocking accept; it ends when the test drops the socket
 site | src/storage/hygiene/global/tests.rs | wait | 0 | bounded-poll
 
 # src/supervisor.rs
