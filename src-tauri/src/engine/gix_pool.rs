@@ -204,7 +204,7 @@ pub(crate) fn open_repo(
         }
     }
 
-    let Ok(repo) = gix::open(dir) else {
+    let Ok(repo) = gix::open_opts(dir, open_options()) else {
         return Ok(None);
     };
     let common_dir = canonical_key(repo.common_dir());
@@ -248,6 +248,23 @@ pub(crate) fn open_repo(
         },
     );
     Ok(Some(local))
+}
+
+/// How a repository is opened in this process: with the configuration a git
+/// child of ours would read, so the two cannot answer differently. A child is
+/// started without the `GIT_*` names that name a configuration, a directory or
+/// an object store (`pin_git_environment`), so none of them counts here either.
+fn open_options() -> gix::open::Options {
+    let mut permissions = gix::open::Permissions::default();
+    permissions.env.git_prefix = gix::sec::Permission::Deny;
+    permissions.env.objects = gix::sec::Permission::Deny;
+    permissions.config.env = false;
+    // The one name of this kind a child does keep.
+    permissions.config.system = !std::env::var("GIT_CONFIG_NOSYSTEM").is_ok_and(|value| {
+        let value = value.to_ascii_lowercase();
+        !matches!(value.as_str(), "" | "0" | "false" | "no" | "off")
+    });
+    gix::open::Options::default().permissions(permissions)
 }
 
 /// Evicts every pooled handle belonging to the repository family rooted at
@@ -906,6 +923,41 @@ mod tests {
         assert!(contains_worktree(&repo));
         assert!(trim_idle() >= 1);
         assert!(!contains_worktree(&repo));
+    }
+
+    /// A configuration the environment names reaches neither git nor the reads
+    /// made in this process; the person's own `~/.gitconfig` reaches both.
+    #[test]
+    fn a_configuration_named_by_the_environment_is_not_read_here_either() {
+        use crate::test_support::env::{bind_env, env_serial, write_git_config};
+        let serial = env_serial();
+        reset_for_tests();
+        let home = tempfile::tempdir().expect("tempdir");
+        let repo = home.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(&repo);
+        let named = home.path().join("named.gitconfig");
+        write_git_config(&named, "[probe]\n\tnamed = yes\n").unwrap();
+        write_git_config(&home.path().join(".gitconfig"), "[probe]\n\tmine = yes\n").unwrap();
+        let _env = bind_env(&serial)
+            .set("HOME", home.path())
+            .set("GIT_CONFIG_GLOBAL", &named)
+            .set("GIT_CONFIG_COUNT", "1")
+            .set("GIT_CONFIG_KEY_0", "probe.counted")
+            .set("GIT_CONFIG_VALUE_0", "yes");
+        let here = config_snapshot(&repo).unwrap().expect("opened in process");
+        let child = crate::engine::git_reader::config_snapshot_fresh(&repo).unwrap();
+        for (config, from) in [(&here, "in process"), (&child, "git")] {
+            assert_eq!(
+                config.get("probe.mine").map(String::as_str),
+                Some("yes"),
+                "{from}"
+            );
+            assert_eq!(config.get("probe.named"), None, "{from}");
+            assert_eq!(config.get("probe.counted"), None, "{from}");
+        }
+        reset_for_tests();
     }
 
     #[test]
