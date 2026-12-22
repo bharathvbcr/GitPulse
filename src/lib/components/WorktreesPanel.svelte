@@ -21,6 +21,7 @@
   import Skeleton from "./Skeleton.svelte";
   import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
+  import { askConfirm } from "../stores/modalStore";
   import type { TaskScope, TaskView } from "../tasks/types";
   import { loadWorktreeTasks } from "../tasks/bindings";
   import { loadTaskScopes } from "../tasks/scopes";
@@ -63,6 +64,7 @@
     type WorktreeMergeBatchResult,
   } from "../workbench/attemptWorktree";
   import {
+    askAndRestack,
     describeLeftOut,
     describeMoved,
     RESTACK_MODE_EXPLAINED,
@@ -70,6 +72,7 @@
     withRestacked,
     type RestackRecord,
     type PostLandRestackStep,
+    type StackRestackPlan,
   } from "../workbench/postLandRestack";
   import type { PostLandRestackMode, ToolConfigView } from "../tools/externalTools";
   import PostLandRestackSteps from "./PostLandRestackSteps.svelte";
@@ -216,6 +219,8 @@
   let restackBusy = $state<string | null>(null);
   let restackError = $state<string | null>(null);
   let restackLeftOut = $state<string | null>(null);
+  /** Why nothing can be restacked in this repository, or null. */
+  let restackUnavailable = $state<string | null>(null);
   const earlierRestacks = $derived(restacksToShow(restackRecords, batchResult?.restack_id ?? null));
   let batchPlan = $state<MergeQueuePlanReport | null>(null);
   let batchPlanBusy = $state(false);
@@ -333,6 +338,7 @@
       restackBusy = null;
       restackError = null;
       restackLeftOut = null;
+      restackUnavailable = null;
       batchPlanGuard?.cancel();
       batchPlan = null;
       batchPlanBusy = false;
@@ -412,6 +418,8 @@
       if (!guard.isLive()) return;
       restackRecords = records;
       restackRecordsError = null;
+      const why = await invoke<string | null>("cmd_restack_unavailable", { repoPath: repo });
+      if (guard.isLive()) restackUnavailable = why;
     } catch (err: unknown) {
       if (guard.isLive()) restackRecordsError = reportPanelError("worktrees", err);
     }
@@ -1126,16 +1134,37 @@
 
   async function runRestack(step: PostLandRestackStep) {
     const target = repoStore.captureTarget();
-    if (!target || restackBusy !== null) return;
+    const repo = $repoStore.currentPath;
+    if (!target || !repo || restackBusy !== null) return;
     const epoch = tabScope.epoch;
     restackBusy = step.branch;
     restackError = null;
     restackLeftOut = null;
+    const failed: { outcome?: MutationOutcome } = {};
     try {
-      const request = { branch: step.branch, onto: step.onto, forkPoint: step.fork_point };
-      const outcome = await repoStore.restackBranch(request, target, true);
-      if (!outcome.ok) return showRestackFailure(outcome, `Couldn't restack ${step.branch}`, epoch);
-      if (outcome.output) toastStore.success(describeMoved(outcome.output));
+      const request = { branch: step.branch, onto: step.onto, fork_point: step.fork_point };
+      const asked = await askAndRestack([request], {
+        plan: (requests) => invoke<StackRestackPlan[]>("cmd_plan_restack", { repoPath: repo, requests }),
+        confirm: async (message, branches) => {
+          const agreed = await askConfirm({
+            title: "Restack branch",
+            message: step.note ? `${message}\n\n${step.branch}: ${step.note}.` : message,
+            confirmLabel: branches === 1 ? "Restack" : `Restack ${branches} branches`,
+          });
+          return agreed && tabScope.isCurrent(epoch);
+        },
+        restack: async (request, agreed) => {
+          const outcome = await repoStore.restackBranch(request, agreed, target, true);
+          if (!outcome.ok) {
+            failed.outcome = outcome;
+            throw outcome.cause ?? new Error(outcome.error);
+          }
+          if (!outcome.output) throw new Error(`Restacking ${request.branch} gave no answer.`);
+          return outcome.output;
+        },
+      });
+      if (asked.declined) return;
+      toastStore.success(asked.done.map(describeMoved).join(" "));
       if (!tabScope.isCurrent(epoch)) return;
       if (batchResult) {
         batchResult = {
@@ -1143,8 +1172,14 @@
           restack_steps: withRestacked(batchResult.restack_steps ?? [], step.branch),
         };
       }
-      restackLeftOut = describeLeftOut(outcome.output?.left_out ?? []);
+      restackLeftOut = describeLeftOut(asked.done.flatMap((done) => done.left_out));
       await load();
+    } catch (err: unknown) {
+      const what = `Couldn't restack ${step.branch}`;
+      const { outcome } = failed;
+      if (outcome) showRestackFailure(outcome, what, epoch);
+      else if (tabScope.isCurrent(epoch)) restackError = `${what}: ${reportPanelError("worktrees", err)}`;
+      else toastStore.error(`${what}: ${reportPanelError("worktrees", err)}`);
     } finally {
       if (tabScope.isCurrent(epoch)) restackBusy = null;
     }
@@ -1489,6 +1524,11 @@
               {/if}
             </p>
           {/if}
+          {#if restackUnavailable && restackSetting !== "off"}
+            <p class="basis-full text-warn" role="status" data-testid="worktrees-restack-unavailable">
+              Nothing can be restacked here: {restackUnavailable}
+            </p>
+          {/if}
           {#if restackSettingError}
             <p class="basis-full text-danger" role="alert">{restackSettingError}</p>
           {/if}
@@ -1629,9 +1669,9 @@
                 Landed; the worktree was kept: {out.removal_error}
               </div>
             {/if}
-            {#if out.ok && !out.branch_deleted && out.branch_error}
+            {#if out.ok && out.branch_error}
               <div class="text-micro text-textMuted" data-testid="worktrees-outcome-branch-kept">
-                Landed; the branch was kept: {out.branch_error}
+                Landed; {out.branch_deleted ? "the branch was deleted" : "the branch was kept"}: {out.branch_error}
               </div>
             {/if}
             {#if out.plan_degraded_reason && out.plan_degraded_reason !== batchResult.plan_degraded_reason}
@@ -1663,6 +1703,7 @@
               <PostLandRestackSteps
                 steps={batchResult.restack_steps ?? []}
                 busy={restackBusy}
+                unavailable={restackUnavailable}
                 onrestack={(step) => void runRestack(step)}
               />
             </div>

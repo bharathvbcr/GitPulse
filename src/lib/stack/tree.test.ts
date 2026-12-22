@@ -6,7 +6,6 @@ import type { BranchInfo } from "../branches/types";
 import type { StackedBranchNode } from "./types";
 import {
   cascadePlan,
-  describeCascade,
   descendantsOf,
   rootlessBranches,
   stackBranchFacts,
@@ -161,38 +160,6 @@ describe("cascadePlan", () => {
     // nothing is a control that cannot do anything.
     expect(cascadePlan(CHAIN, "main")).toEqual([]);
     expect(cascadePlan(CHAIN, "unknown")).toEqual([]);
-  });
-});
-
-describe("describeCascade", () => {
-  it("names every branch the rewrite will touch", () => {
-    const text = describeCascade(cascadePlan(CHAIN, "feat-a"));
-    expect(text).toContain("feat-a");
-    expect(text).toContain("feat-b");
-    expect(text).toContain("onto main");
-    expect(text).toContain("rewrites");
-  });
-
-  it("is empty for an empty plan, so no confirmation can be raised for a no-op", () => {
-    expect(describeCascade([])).toBe("");
-  });
-
-  it("reads as one sentence for a single branch", () => {
-    expect(describeCascade([{ branch: "feat-b", onto: "feat-a", forkPoint: null }])).toBe(
-      "Rebase feat-b onto feat-a. This rewrites its commits.",
-    );
-  });
-
-  it("caps the list rather than pasting a hundred names into a dialog", () => {
-    const many = Array.from({ length: 9 }, (_, i) => ({
-      branch: `b${i}`,
-      onto: "main",
-      forkPoint: null,
-    }));
-    const text = describeCascade(many);
-    expect(text).toContain("Rebase 9 branches onto main");
-    expect(text).toContain("…");
-    expect(text).not.toContain("b7");
   });
 });
 

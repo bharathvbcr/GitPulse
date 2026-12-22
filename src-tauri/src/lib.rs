@@ -192,9 +192,16 @@ impl<R: tauri::Runtime> engine::land_queue::TrainEventSink for TauriTrainEventSi
 /// Attaches the desktop Tauri event sink to the global Land Queue registry.
 #[cfg(feature = "gui")]
 fn attach_land_queue_event_sink<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    engine::land_queue::global_land_queue().set_event_sink(Some(std::sync::Arc::new(
-        TauriTrainEventSink { app: app.clone() },
-    )));
+    let receiver = std::sync::Arc::new(TauriTrainEventSink { app: app.clone() });
+    match engine::land_queue::QueuedTrainEventSink::new(receiver) {
+        Ok(sink) => {
+            engine::land_queue::global_land_queue().set_event_sink(Some(std::sync::Arc::new(sink)))
+        }
+        Err(error) => log::error!(
+            target: "land_queue",
+            "live merge-train events are off, because their thread did not start: {error}"
+        ),
+    }
 }
 
 /// Starts the app's host-load sampler, emitting each tick's pulse as
@@ -901,6 +908,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_push,
             cmd_merge_branch,
             cmd_restack,
+            cmd_plan_restack,
+            cmd_restack_unavailable,
             cmd_stash_save,
             cmd_repo_operation,
             cmd_note_tab_activated,

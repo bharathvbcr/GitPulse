@@ -4919,8 +4919,8 @@ fn confirm_automatic_restack(
         || confirm(
             "Restack branches automatically?",
             "After a branch lands, Waylode will rewrite the branches stacked on it, without asking \
-             each time. Branches that are in use, have uncommitted changes or merge commits, or are \
-             already pushed are left alone, and each restack can be undone.\n\n\
+             each time. Branches that are in use, have uncommitted changes, merge commits or signed \
+             commits, or are already pushed are left alone, and each restack can be undone.\n\n\
              Only continue if you chose this.",
         )
 }
@@ -5150,9 +5150,6 @@ pub fn session_alerts() -> SessionAlertSettings {
         .unwrap_or_default()
 }
 
-/// Host-level LandQueue speculative merge-train and lookahead settings,
-/// failing closed to safe defaults (`speculative_train_enabled = false`) when
-/// `tools.json` cannot be read.
 /// What the person chose to happen to stacked branches after a landing.
 ///
 /// Automatic rewriting has to be the person's own choice. A `tools.json` that an
@@ -5170,6 +5167,9 @@ pub(crate) fn personal_post_land_restack() -> crate::engine::land_queue::PostLan
     }
 }
 
+/// Host-level LandQueue speculative merge-train and lookahead settings,
+/// failing closed to safe defaults (`speculative_train_enabled = false`) when
+/// `tools.json` cannot be read.
 pub fn land_queue() -> LandQueueSettings {
     load()
         .ok()
@@ -6325,6 +6325,89 @@ mod tests {
             next.devmap.binary = Some(String::new());
             save_confirmed(&next, &|_, _| panic!("clearing must not prompt")).expect("clear");
         });
+    }
+
+    /// Whichever way the settings are saved, turning on "auto" needs the system
+    /// dialog. Turning it off, or saving something else while it is on, does not.
+    #[test]
+    fn only_turning_automatic_restacking_on_asks_and_a_no_saves_nothing() {
+        use crate::engine::land_queue::PostLandRestackMode::{Auto, Off, Suggest};
+        type Save = fn(
+            crate::engine::land_queue::PostLandRestackMode,
+            &dyn Fn(&str, &str) -> bool,
+        ) -> Result<(), String>;
+        let ways: [Save; 2] = [
+            |mode, confirm| save_post_land_restack(mode, confirm).map(drop),
+            |mode, confirm| {
+                let mut next = load().unwrap();
+                next.land_queue.post_land_restack = mode;
+                save_confirmed(&next, confirm).map(drop)
+            },
+        ];
+        for save in ways {
+            with_temp_config(|_| {
+                let saved = || load().unwrap().land_queue.post_land_restack;
+                let asked = std::cell::RefCell::new(Vec::new());
+                let answer = |yes: bool| {
+                    let asked = &asked;
+                    move |title: &str, body: &str| {
+                        asked.borrow_mut().push(format!("{title} {body}"));
+                        yes
+                    }
+                };
+                assert_eq!(saved(), Suggest);
+                let refused = save(Auto, &answer(false)).expect_err("a no changes nothing");
+                assert!(refused.contains("not confirmed"), "{refused}");
+                assert_eq!(saved(), Suggest);
+                assert!(asked.borrow()[0].contains("will rewrite the branches"));
+
+                save(Off, &answer(false)).expect("needs no question");
+                assert_eq!((saved(), asked.borrow().len()), (Off, 1));
+                save(Auto, &answer(true)).expect("confirmed");
+                assert_eq!((saved(), asked.borrow().len()), (Auto, 2));
+                save(Auto, &answer(false)).expect("it is on already");
+                save(Suggest, &answer(false)).expect("needs no question");
+                assert_eq!((saved(), asked.borrow().len()), (Suggest, 2));
+            });
+        }
+    }
+
+    /// The setting of the person's own file counts. A file that a variable points
+    /// at may be anyone's, and can turn restacking down but not to automatic.
+    #[test]
+    fn a_redirected_settings_file_cannot_turn_automatic_restacking_on() {
+        use crate::engine::land_queue::PostLandRestackMode::{Auto, Off, Suggest};
+        let write = |path: &Path, mode: &str| {
+            write_raw(
+                path,
+                &format!(r#"{{"version":1,"land_queue":{{"post_land_restack":"{mode}"}}}}"#),
+            );
+        };
+        for variable in [TOOL_CONFIG_ENV, LEGACY_TOOL_CONFIG_ENV] {
+            let serial = crate::test_support::env::env_serial();
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("elsewhere.json");
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove(TOOL_CONFIG_ENV)
+                .remove(LEGACY_TOOL_CONFIG_ENV)
+                .set(variable, &path)
+                .invalidating(invalidate_cache);
+            for (chosen, counts) in [("auto", Suggest), ("suggest", Suggest), ("off", Off)] {
+                write(&path, chosen);
+                assert_eq!(personal_post_land_restack(), counts, "{variable}: {chosen}");
+            }
+        }
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove(TOOL_CONFIG_ENV)
+            .remove(LEGACY_TOOL_CONFIG_ENV)
+            .set(crate::path_layout::WAYLODE_CONFIG_DIR_ENV, dir.path())
+            .invalidating(invalidate_cache);
+        let own = config_path().unwrap();
+        assert!(own.starts_with(dir.path()), "{}", own.display());
+        write(&own, "auto");
+        assert_eq!(personal_post_land_restack(), Auto);
     }
 
     #[test]

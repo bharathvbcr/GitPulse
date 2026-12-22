@@ -6,7 +6,9 @@
 //! [`plan`] only reads. It says which branches would move, which stay and why,
 //! so it can be shown to somebody who decides. [`apply`] does exactly that plan:
 //! it asks the gate it is given about every command first, and moves all the
-//! branches in one ref transaction or none.
+//! branches in one ref transaction or none. There is no other way than `git
+//! replay`: a `git rebase` in its place overwrote ignored files and could leave
+//! the lower branches behind.
 //!
 //! `git replay --contained` would find the lower branches itself, but it also
 //! rewrites every backup and `archive/` branch that points into the range. So
@@ -15,7 +17,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -23,23 +24,10 @@ use super::post_land_restack::{
     branch_tip, history_kept_because, is_ancestor, require_clean, short, worktree_of, Checks,
 };
 use crate::engine::agent_bus::{restack_hold, same_worktree_path};
-use crate::engine::git_cli::{git_captured_with_env, git_text};
+use crate::engine::git_cli::git_text;
 use crate::engine::git_writer::{repo_mutation_lock, BranchReplay, OpAsk};
-use crate::engine::GitWriter;
-use crate::harness::HostCommand;
+use crate::engine::{restack_facts, GitWriter};
 use crate::ipc_error::CommandError;
-
-/// A rebase runs the repository's hooks.
-const REBASE_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// `git rebase` with this only ever does less than the line the gate was shown:
-/// `rebase.updateRefs=true` would also move every other branch in the range,
-/// `archive/` ones included, without a word of it in the command.
-const NO_UPDATE_REFS: [(&str, &str); 3] = [
-    ("GIT_CONFIG_COUNT", "1"),
-    ("GIT_CONFIG_KEY_0", "rebase.updateRefs"),
-    ("GIT_CONFIG_VALUE_0", "false"),
-];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedMove {
@@ -65,6 +53,17 @@ pub struct StackRestackPlan {
     /// From the bottom up. Empty when `branch` already sits on `onto`.
     pub moves: Vec<PlannedMove>,
     pub left_out: Vec<LeftOutBranch>,
+    /// What is lost or stays behind, a sentence each, for whoever decides.
+    pub warnings: Vec<String>,
+}
+
+/// One restack that somebody asks about. `fork_point` is where `branch` was cut
+/// from `onto`, for a caller that read the stack before `onto` moved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestackRequest {
+    pub branch: String,
+    pub onto: String,
+    pub fork_point: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +82,30 @@ pub struct StackRestack {
     pub left_out: Vec<LeftOutBranch>,
 }
 
+/// Works out restacks that are done one after the other, as for a branch and the
+/// ones above it. Each is planned on what the ones before it leave.
+pub(crate) fn plan_each(
+    repo: &Path,
+    requests: &[RestackRequest],
+) -> Result<Vec<StackRestackPlan>, CommandError> {
+    let mut plans: Vec<StackRestackPlan> = Vec::with_capacity(requests.len());
+    for request in requests {
+        let upstream = GitWriter::prepare_restack(
+            repo,
+            &request.branch,
+            &request.onto,
+            request.fork_point.as_deref(),
+        )?;
+        let onto_moves = plans
+            .iter()
+            .flat_map(|plan| &plan.moves)
+            .any(|step| step.branch == request.onto);
+        let plan = plan_onto(repo, &request.branch, &request.onto, &upstream, onto_moves)?;
+        plans.push(plan);
+    }
+    Ok(plans)
+}
+
 /// Works out the restack of `branch` onto `onto`, whose own commits start after
 /// `upstream`. An error is a refusal, with the reason.
 pub(crate) fn plan(
@@ -90,6 +113,18 @@ pub(crate) fn plan(
     branch: &str,
     onto: &str,
     upstream: &str,
+) -> Result<StackRestackPlan, CommandError> {
+    plan_onto(repo, branch, onto, upstream, false)
+}
+
+/// [`plan`]. With `onto_moves`, `onto` is going to be rewritten first, so
+/// `branch` has to follow though it still sits on it.
+fn plan_onto(
+    repo: &Path,
+    branch: &str,
+    onto: &str,
+    upstream: &str,
+    onto_moves: bool,
 ) -> Result<StackRestackPlan, CommandError> {
     if let Some(parked) = crate::engine::repo_op::detect(repo)? {
         return Err(format!(
@@ -115,8 +150,9 @@ pub(crate) fn plan(
         base,
         moves: Vec::new(),
         left_out: Vec::new(),
+        warnings: Vec::new(),
     };
-    if is_ancestor(repo, &plan.onto_tip, &top)? {
+    if !onto_moves && is_ancestor(repo, &plan.onto_tip, &top)? {
         return Ok(plan);
     }
 
@@ -196,6 +232,8 @@ pub(crate) fn plan(
         )
         .into());
     }
+    plan.require_movable(repo)?;
+    plan.warnings = plan.warnings(repo, &top)?;
     Ok(plan)
 }
 
@@ -224,6 +262,95 @@ impl StackRestackPlan {
         .into()
     }
 
+    /// Refuses when Git is too old, or one of the branches is in the middle of a
+    /// rebase or already pushed. One that stays would be left out of the others.
+    fn require_movable(&self, repo: &Path) -> Result<(), CommandError> {
+        let copies = self.moves.iter().any(|step| step.old_tip != self.base);
+        if copies {
+            GitWriter::require_replay(repo).map_err(|why| self.refused(why.message()))?;
+        }
+        let busy = restack_facts::branches_in_an_operation(repo)?;
+        for step in &self.moves {
+            if let Some(why) = busy.get(&step.branch) {
+                return Err(self.refused(format!("'{}': {why}", step.branch)));
+            }
+        }
+        let mut pushed = Vec::new();
+        for step in &self.moves {
+            if let Some(at) = restack_facts::pushed_as(repo, &step.branch, &self.onto)? {
+                pushed.push(format!("'{}' is already pushed, to {at}", step.branch));
+            }
+        }
+        let top = self.moves.last().map_or(&self.base, |step| &step.old_tip);
+        if pushed.is_empty() && restack_facts::on_a_remote(repo, &self.base, top)? {
+            pushed.push("some of the commits are already on a remote".to_string());
+        }
+        if pushed.is_empty() {
+            return Ok(());
+        }
+        let (flag, moved_along) = match (self.moves.as_slice(), self.left_out.as_slice()) {
+            ([_], _) => ("", String::new()),
+            (_, []) => (" --update-refs", String::new()),
+            (_, left) => {
+                let names: Vec<&str> = left.iter().map(|b| b.branch.as_str()).collect();
+                let names = names.join(", ");
+                (" --update-refs", format!(" (that also moves {names})"))
+            }
+        };
+        Err(self.refused(format!(
+            "{}. The pull request, and everyone who has fetched it, would keep the old commits \
+             until somebody overwrites them with a forced push, and Waylode never does that. To do \
+             it yourself, run `git rebase{flag} --onto {} {} {}`{moved_along}, and then `git push \
+             --force-with-lease` for each pushed branch",
+            pushed.join(", "),
+            self.onto,
+            short(&self.base),
+            self.branch,
+        )))
+    }
+
+    /// What whoever decides has to know besides which branches move.
+    fn warnings(&self, repo: &Path, top: &str) -> Result<Vec<String>, CommandError> {
+        let mut warnings = Vec::new();
+        let below = format!("{}...{}", self.onto_tip, self.base);
+        let not_copied =
+            restack_facts::name_commits(repo, &["--cherry-pick", "--right-only", &below])?;
+        if let Some((count, named)) = not_copied {
+            warnings.push(format!(
+                "Not copied, because '{}' was stacked on {}: {named}. '{}' has no commit with the \
+                 same change, which is normal after a squash. If one of them was never landed, it \
+                 is left out.",
+                self.branch,
+                if count == 1 { "it" } else { "them" },
+                self.onto,
+            ));
+        }
+        let signed = restack_facts::signed_commits(repo, &self.base, top)?;
+        if signed > 0 {
+            warnings.push(format!(
+                "The copies are not signed: {signed} {} the signature.",
+                if signed == 1 {
+                    "commit loses"
+                } else {
+                    "commits lose"
+                },
+            ));
+        }
+        let notes = git_text(repo, &["for-each-ref", "--count=1", "refs/notes"])?;
+        if !notes.trim().is_empty() {
+            warnings.push("Git notes stay with the old commits.".to_string());
+        }
+        Ok(warnings)
+    }
+
+    /// Refuses when what would move is not what somebody agreed to.
+    pub(crate) fn require_agreed(&self, agreed: &[PlannedMove]) -> Result<(), CommandError> {
+        if self.moves == agreed {
+            return Ok(());
+        }
+        Err(self.refused("what it would move has changed since it was shown. Try again"))
+    }
+
     /// Refuses when a branch is no longer where the plan found it. Under the
     /// repository lock, so that it still holds when the branches move.
     fn require_current(&self, repo: &Path) -> Result<(), CommandError> {
@@ -247,18 +374,12 @@ pub(crate) fn apply(
     plan: &StackRestackPlan,
     checks: &Checks<'_>,
 ) -> Result<StackRestack, CommandError> {
-    let Some(top) = plan.moves.last() else {
+    if plan.moves.is_empty() {
         record_bases(repo, plan, &[])?;
         return Ok(plan.done(Vec::new()));
-    };
+    }
     // Every replayed commit names the configured committer.
     GitWriter::refuse_fixture_identity(repo, false)?;
-    let has_commits = plan.moves.len() > 1 || top.old_tip != plan.base;
-    if has_commits {
-        if let Err(missing) = GitWriter::require_replay(repo) {
-            return rebase_in_place(repo_path, repo, plan, checks, missing.message());
-        }
-    }
     // Every branch's old tip, before the first one moves. Takes the lock itself.
     snapshot(repo_path, plan)?;
 
@@ -329,96 +450,6 @@ pub(crate) fn apply(
         (checks.worktree_free)(path).map_err(|why| plan.refused(format!("'{branch}': {why}")))?;
     }
     moves.run(repo)?;
-    record_bases(repo, plan, &moved)?;
-    Ok(plan.done(moved))
-}
-
-/// For a Git without `git replay --ref-action`: a rebase of one branch, where it
-/// is checked out. It never checks out another branch in the person's checkout,
-/// so there is none to go back to.
-fn rebase_in_place(
-    repo_path: &str,
-    repo: &Path,
-    plan: &StackRestackPlan,
-    checks: &Checks<'_>,
-    no_replay: &str,
-) -> Result<StackRestack, CommandError> {
-    let [step] = plan.moves.as_slice() else {
-        let mut below: Vec<&str> = plan.moves.iter().map(|m| m.branch.as_str()).collect();
-        below.pop();
-        return Err(plan.refused(format!(
-            "{no_replay}. A plain rebase would leave {} behind",
-            below.join(", ")
-        )));
-    };
-    let branch = step.branch.as_str();
-    if !is_checked_out_here(repo, branch)? {
-        let entries = crate::engine::worktree::read_worktree_entries(repo)?;
-        let holder = entries.iter().find(|e| e.branch.as_deref() == Some(branch));
-        return Err(plan.refused(match holder {
-            Some(entry) => format!("{no_replay}, and it is checked out in {}", entry.path),
-            None => format!(
-                "{no_replay}, and a plain rebase would switch this checkout to it. Check it out \
-                 first, or update Git"
-            ),
-        }));
-    }
-    let require_no_changes = || -> Result<(), CommandError> {
-        let status = git_text(repo, &["status", "--porcelain"])?;
-        if status.trim().is_empty() {
-            return Ok(());
-        }
-        Err(plan.refused("this checkout has uncommitted changes. Commit or stash them first"))
-    };
-    require_no_changes()?;
-    snapshot(repo_path, plan)?;
-    let _hold = restack_hold::take(repo_path, branch, None)
-        .map_err(|error| plan.refused(error.message()))?;
-    let lock = repo_mutation_lock(repo);
-    let _locked = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    plan.require_current(repo)?;
-
-    let rebase = HostCommand::git(["rebase", "--onto"])
-        .reference(&plan.onto)
-        .oid(&plan.base)
-        .reference(branch);
-    let abort = HostCommand::git(["rebase", "--abort"]);
-    (checks.gate)(&rebase)?;
-    (checks.gate)(&abort)?;
-    require_no_changes()?;
-    let run = git_captured_with_env(repo, &rebase.args(), REBASE_TIMEOUT, &NO_UPDATE_REFS);
-    let failure = match run {
-        Ok(run) if run.success && run.incomplete.is_none() => None,
-        Ok(run) => Some(String::from_utf8_lossy(&run.stderr).trim().to_string()),
-        Err(error) => Some(error.message().to_string()),
-    };
-    if let Some(failure) = failure {
-        if crate::engine::repo_op::detect(repo)?.is_some() {
-            git_text(repo, &abort.args()).map_err(|error| {
-                format!(
-                    "Rebasing '{branch}' failed and could not be undone ({}). The repository is \
-                     still in the middle of the rebase. What failed first: {failure}",
-                    error.message()
-                )
-            })?;
-        }
-        if branch_tip(repo, branch)? != step.old_tip {
-            return Err(format!(
-                "Rebasing '{branch}' failed, and it is no longer where it was, {}. What failed: \
-                 {failure}",
-                short(&step.old_tip)
-            )
-            .into());
-        }
-        return Err(plan.refused(failure));
-    }
-    let moved = vec![MovedBranch {
-        branch: branch.to_string(),
-        old_tip: step.old_tip.clone(),
-        new_tip: branch_tip(repo, branch)?,
-    }];
     record_bases(repo, plan, &moved)?;
     Ok(plan.done(moved))
 }

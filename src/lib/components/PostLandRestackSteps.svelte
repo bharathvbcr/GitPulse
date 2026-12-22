@@ -14,10 +14,12 @@
     steps: PostLandRestackStep[];
     /** The branch being restacked; every button waits for it. */
     busy?: string | null;
+    /** Why nothing can be restacked by hand here, said once by the panel. */
+    unavailable?: string | null;
     onrestack?: (step: PostLandRestackStep) => void;
   }
 
-  let { steps, busy = null, onrestack }: Props = $props();
+  let { steps, busy = null, unavailable = null, onrestack }: Props = $props();
 
   const TONE = { ok: "text-ok", muted: "text-textMuted", warn: "text-warn", danger: "text-danger" };
 </script>
@@ -38,7 +40,8 @@
           class="gp-btn px-1.5! text-micro"
           data-size="sm"
           data-variant="ghost"
-          disabled={busy !== null}
+          disabled={busy !== null || unavailable !== null}
+          title={unavailable ?? undefined}
           aria-label={`Restack ${step.branch} onto ${step.onto}`}
           data-testid="restack-step-btn"
           onclick={() => onrestack(step)}

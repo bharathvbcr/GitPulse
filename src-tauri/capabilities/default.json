@@ -374,6 +374,8 @@
     "allow-cmd-resolve-repo",
     "allow-cmd-resolve-repo-paths-batch",
     "allow-cmd-restack",
+    "allow-cmd-plan-restack",
+    "allow-cmd-restack-unavailable",
     "allow-cmd-restore-file-from-commit",
     "allow-cmd-restore-turn-checkpoint",
     "allow-cmd-reveal-repository",

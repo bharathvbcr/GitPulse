@@ -887,7 +887,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
         Ok(Vec::new())
     } else {
         crate::commands::commit_graph::stack_hierarchy_for_repo(repo_path)
-            .map(|payload| payload.nodes)
+            .and_then(crate::engine::post_land_restack::complete_stack)
     };
 
     let mut landed_branches: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1000,7 +1000,8 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
             let mut safe_to_delete_branch = true;
             // Asked here, after the restack, which may have taken a while.
             let landed_oid = outcome.source_oid.clone().unwrap_or_default();
-            if let Err(moved) = GitWriter::landed_branch_unmoved(&repo, &outcome.branch, &landed_oid)
+            if let Err(moved) =
+                GitWriter::landed_branch_unmoved(&repo, &outcome.branch, &landed_oid)
             {
                 outcome.branch_error = Some(moved.into_message());
                 safe_to_delete_branch = false;
