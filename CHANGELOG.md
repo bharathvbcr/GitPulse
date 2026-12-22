@@ -20,6 +20,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **Worktrees use relative links on Git 2.48 or newer.** They keep working when the
+  folder that holds the repository is moved. Git records this in the repository as
+  `extensions.relativeWorktrees`; it stays after the worktree is removed, and Git
+  older than 2.48 then refuses to open the repository. The undo steps are in
+  `docs/ZERO_COPY_AGENTIC_WORKTREES.md`.
+
 - **The release workflow compiles the two macOS architectures side by side.** The
   macOS build was one job that compiled arm64 and then x86_64: 189m05s in the
   v0.2.0-beta.2 run (47635513607), the longest job of the release. It is now three
