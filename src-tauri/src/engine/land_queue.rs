@@ -7143,16 +7143,15 @@ impl QuarantineGix {
         };
 
         // Fail closed on any truthy or unparseable `commit.gpgsign` setting so
-        // signed repositories always fall back to `git commit-tree`.
+        // those repositories always fall back to `git commit-tree`. That is where
+        // signing would be added: `commit-tree` does not sign on its own.
         let gpgsign_active = child_config
             .boolean("commit.gpgsign")
             .is_some_and(|value| value != Some(false));
         let encoding_ok = match child_config.get("i18n.commitencoding") {
             Some(Some(enc)) => {
-                let trimmed = enc.trim();
-                trimmed.is_empty()
-                    || trimmed.eq_ignore_ascii_case("utf-8")
-                    || trimmed.eq_ignore_ascii_case("utf8")
+                // Git writes a header for every other value, an empty one too.
+                enc.eq_ignore_ascii_case("utf-8") || enc.eq_ignore_ascii_case("utf8")
             }
             Some(None) => false,
             None => true,
@@ -7271,8 +7270,8 @@ impl QuarantineGix {
                 gix::object::Kind::Tag => None,
                 _ => Some(false),
             },
-            Ok(None) => Some(false),
-            Err(_) => None,
+            // Git may still find it: in a partial clone it fetches the commit.
+            Ok(None) | Err(_) => None,
         }
     }
 
@@ -7469,7 +7468,8 @@ impl QuarantineGix {
             ),
         ];
         for rel in &candidates {
-            if let Ok(Some(entry)) = tree.lookup_entry_by_path(Path::new(rel)) {
+            // A subtree that cannot be read is not "no note": git is asked.
+            if let Some(entry) = tree.lookup_entry_by_path(Path::new(rel)).ok()? {
                 let obj = entry.object().ok()?;
                 let note = serde_json::from_slice::<SessionEpisodeNote>(&obj.data).ok();
                 return Some(note);
@@ -7509,7 +7509,7 @@ const GIX_DIVERGENT_GIT_ENV_PREFIXES: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG
 /// Whether this process's environment could make the in-process reader see
 /// other config, objects or history than a git child (which runs with the
 /// injected names stripped) would. Anything it cannot settle counts.
-fn process_git_env_diverges_from_git_children() -> bool {
+pub(super) fn process_git_env_diverges_from_git_children() -> bool {
     if std::env::vars_os().any(|(name, _)| {
         let name = name.to_string_lossy().to_ascii_uppercase();
         GIX_DIVERGENT_GIT_ENV.contains(&name.as_str())
@@ -7669,6 +7669,10 @@ fn parse_raw_git_time(raw: &str) -> Option<gix::date::Time> {
         return None;
     }
     let seconds = seconds.parse::<i64>().ok()?;
+    // Git refuses shorter numbers and dates it holds to be too far off.
+    if !(100_000_000..=4_102_444_799).contains(&seconds) {
+        return None;
+    }
     let zone = zone.as_bytes();
     if zone.len() != 5 || !zone[1..].iter().all(u8::is_ascii_digit) {
         return None;
@@ -17970,6 +17974,8 @@ qa = "require_full_suite"
             "Tue, 14 Nov 2023 22:13:20 +0100",
             "2023-11-14 22:13:20",
         ];
+        // Git refuses these, and so must the session.
+        let refused_dates = ["100 +0000", "99999999 +0000", "99999999999 +0000"];
         let messages = [
             "subject",
             "subject\n\nbody\n",
@@ -17993,6 +17999,15 @@ qa = "require_full_suite"
                     if expected.is_none() || written != expected {
                         differ.push(format!("date {date:?} / {message:?}"));
                     }
+                }
+            }
+            for date in refused_dates {
+                let _env = scenario_env(&[("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)]);
+                let (written, expected) = both(&mut session, None, "refused");
+                if expected.is_some() || written.is_some() {
+                    differ.push(format!(
+                        "date {date:?}: git {expected:?}, session {written:?}"
+                    ));
                 }
             }
             let _env = scenario_env(&[]);
@@ -18092,20 +18107,21 @@ qa = "require_full_suite"
             &["config", "--local", "user.email", "test@gitpulse.local"],
         );
 
-        // A non-UTF-8 commit encoding is handed to git, which writes its header.
-        git(
-            repo,
-            &["config", "--local", "i18n.commitEncoding", "ISO-8859-1"],
-        );
-        {
+        // Git writes an encoding header for anything but UTF-8, an empty value
+        // included, so those are handed to it.
+        for encoding in ["ISO-8859-1", ""] {
+            git(
+                repo,
+                &["config", "--local", "i18n.commitEncoding", encoding],
+            );
             let _env = scenario_env(&[]);
             let mut session = open();
             if session.uses_gix_commit_write() {
-                differ.push("ISO-8859-1 left commits in process".to_string());
+                differ.push(format!("encoding {encoding:?} left commits in process"));
             }
             let (written, expected) = both(&mut session, None, "latin");
             if expected.is_none() || written != expected {
-                differ.push("i18n.commitEncoding ISO-8859-1".to_string());
+                differ.push(format!("i18n.commitEncoding {encoding:?}"));
             }
         }
         git(
@@ -18133,6 +18149,34 @@ qa = "require_full_suite"
             differ.is_empty(),
             "differs from git commit-tree: {differ:?}"
         );
+    }
+
+    /// In a partial clone git fetches a commit it is missing, so a landing of
+    /// one that is only on the remote must not be refused as nonexistent.
+    #[test]
+    fn a_commit_missing_from_a_partial_clone_is_looked_up_by_git() {
+        let upstream = init_repo();
+        git(
+            upstream.path(),
+            &["config", "uploadpack.allowFilter", "true"],
+        );
+        git(
+            upstream.path(),
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        let root = tempfile::tempdir().unwrap();
+        let clone = root.path().join("clone");
+        let url = format!("file://{}", upstream.path().display());
+        crate::test_support::git_in(
+            root.path(),
+            &["clone", "-q", "--filter=blob:none", &url, "clone"],
+        );
+        let base = git(upstream.path(), &["rev-parse", "HEAD"]);
+        let later = make_branch_commit(upstream.path(), "later", "later.txt", "x\n", &base);
+
+        let mut session =
+            QuarantineSession::open(&clone, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(session.commit_exists(&later).unwrap());
     }
 
     /// An identity variable that is not Unicode is still set: git writes its
@@ -18245,6 +18289,28 @@ qa = "require_full_suite"
         assert!(
             unreadable.read_session_note(&base).is_none(),
             "a notes ref gix cannot peel must be read by git, not taken as 'no note'"
+        );
+        drop(unreadable);
+
+        // The notes tree is there, but the fan-out directory that would hold
+        // this commit's note is not.
+        let entry = format!("040000 tree {}\t{}\n", "1".repeat(40), &base[..2]);
+        let made = crate::engine::git_cli::git_captured_with_stdin(
+            repo,
+            &["mktree", "--missing"],
+            entry.as_bytes(),
+        )
+        .unwrap();
+        assert!(made.success, "{}", String::from_utf8_lossy(&made.stderr));
+        let tree = String::from_utf8_lossy(&made.stdout).trim().to_string();
+        let notes = git(repo, &["commit-tree", &tree, "-m", "notes"]);
+        git(repo, &["update-ref", SESSION_NOTES_REF, &notes]);
+        let session =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(session.uses_gix_reads());
+        assert!(
+            session.read_session_note(&base).is_none(),
+            "an unreadable part of the notes tree is not 'no note'"
         );
     }
 
