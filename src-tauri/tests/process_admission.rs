@@ -247,6 +247,7 @@ const UNMETERED_ALLOWLIST: &[(&str, &str)] = &[
     ("hook_load_gate.rs", "subprocess-only: drives gitpulse-hook; the library supplies the sysload snapshot writer and types and LockedSpawn, and nothing here reaches the metered git gate"),
     ("hook_scratch_exit.rs", "subprocess-only: drives gitpulse-hook against a fake manvi; the library supplies logging::LOG_DIR_ENV and LockedSpawn, and nothing here reaches the metered git gate"),
     ("host_load_soak.rs", "no git spawn: samples host load (sysload)"),
+    ("land_queue_gix_plumbing.rs", "measures the production spawn gate: a 50-branch batch has to land inside its burst; lifting the cap would take that away"),
     ("lane_solver_fuzz.rs", "no git spawn: graph::LaneSolver over synthetic commits"),
     ("lane_solver_stress.rs", "no git spawn: graph::LaneSolver over synthetic commits"),
     ("lane_stability.rs", "no git spawn: graph::LaneSolver over synthetic commits"),
