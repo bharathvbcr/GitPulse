@@ -194,10 +194,18 @@ impl EnvBinding<'_> {
     /// Setting `HOME` moves the whole home on Windows: the per-user config and
     /// cache directories there come from `USERPROFILE`, `APPDATA` and
     /// `LOCALAPPDATA`, not from `HOME`, so a test that bound only `HOME` kept
-    /// writing GitPulse's state into the one directory every test shares.
+    /// writing GitPulse's state into the one directory every test shares. On
+    /// Linux the state folder is `XDG_STATE_HOME` before it is under `HOME`, so
+    /// that is unset, unless this binding has named one itself.
     pub(crate) fn set(self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
         let (key, value) = (key.as_ref(), value.as_ref());
         let mut this = self.set_one(key, value);
+        if !cfg!(windows)
+            && key == "HOME"
+            && !this.saved.iter().any(|(name, _)| name == "XDG_STATE_HOME")
+        {
+            this = this.remove("XDG_STATE_HOME");
+        }
         if cfg!(windows) && key == "HOME" {
             let home = std::path::Path::new(value);
             this = this
