@@ -16737,8 +16737,19 @@ qa = "require_full_suite"
         let mut session =
             QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
         assert!(session.uses_gix_commit_write());
+        let unix_now = || {
+            i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .unwrap()
+        };
+        let before = unix_now();
         let written = session.commit_tree(&tree, &base, None, "now").unwrap();
         let expected = git(repo, &["commit-tree", &tree, "-p", &base, "-m", "now"]);
+        let after = unix_now();
         session.pack_and_migrate().unwrap();
         drop(session);
         let stamp = |oid: &str| {
@@ -16755,12 +16766,15 @@ qa = "require_full_suite"
         };
         let (ours, gits) = (stamp(&written), stamp(&expected));
         assert_eq!(ours.len(), 2);
+        assert_eq!(gits.len(), 2);
         for ((our_seconds, our_zone), (git_seconds, git_zone)) in ours.iter().zip(&gits) {
             assert_eq!(our_zone, git_zone, "zone: {ours:?} vs {gits:?}");
-            assert!(
-                (our_seconds - git_seconds).abs() <= 5,
-                "{ours:?} vs {gits:?}"
-            );
+            for seconds in [our_seconds, git_seconds] {
+                assert!(
+                    (before..=after).contains(seconds),
+                    "{seconds} outside {before}..={after}: {ours:?} vs {gits:?}"
+                );
+            }
         }
     }
 
