@@ -699,6 +699,67 @@ fn the_matrix_counts_uncommitted_files_as_they_are_now() {
     assert_eq!(dirty(&race.candidates[1].id), (FILLED_FILES, false));
 }
 
+/// A lane whose status cannot be read is not a clean lane: not in the table, not
+/// in the record of the race, not for a promotion and not for a removal.
+#[test]
+fn a_lane_with_a_broken_index_is_never_taken_for_a_clean_one() {
+    let (_dir, root) = repository();
+    let coordinator = BestOfNCoordinator::new();
+    let race = race(&coordinator, &root);
+    let root_text = root.to_string_lossy().into_owned();
+    let lane = &race.candidates[1];
+    let at = PathBuf::from(&lane.worktree_path);
+    std::fs::write(at.join("work.txt"), "work\n").unwrap();
+    let index = at.join(out(&at, &["rev-parse", "--git-path", "index"]));
+    let good = std::fs::read(&index).unwrap();
+    std::fs::write(&index, "not an index").unwrap();
+    let main = out(&root, &["rev-parse", "main"]);
+
+    let recorded = coordinator
+        .record_candidate_run(&race.id, &lane.id, 1, 0.0, None)
+        .unwrap();
+    assert!(recorded.candidates[1].metrics.dirty_unknown);
+    assert!(!recorded.candidates[0].metrics.dirty_unknown);
+    let view = recorded.to_view();
+    assert!(view.candidates[1].dirty_unknown && !view.candidates[0].dirty_unknown);
+    let reread = BestOfNCoordinator::load_for_repo(&root_text)
+        .unwrap()
+        .get_race(&race.id)
+        .unwrap();
+    assert!(
+        reread.candidates[1].metrics.dirty_unknown,
+        "after a restart"
+    );
+    for matrix in [
+        coordinator.comparison_matrix(&race.id).unwrap(),
+        coordinator
+            .comparison_matrix_in_repo(&root_text, &race.id)
+            .unwrap(),
+    ] {
+        let row = |id: &str| matrix.rows.iter().find(|r| r.candidate_id == id).unwrap();
+        assert!(row(&lane.id).dirty_unknown);
+        assert!(!row(&race.candidates[0].id).dirty_unknown);
+    }
+
+    let error = coordinator
+        .promote_winner(&race.id, &lane.id, None, false, false, &mut allow)
+        .unwrap_err();
+    assert!(
+        error.message().contains("could not be checked"),
+        "{why}",
+        why = error.message()
+    );
+    assert_eq!(out(&root, &["rev-parse", "main"]), main);
+    let outcome = cancel(&coordinator, &race, lane);
+    assert!(!outcome.worktree_removed && !outcome.branch_deleted);
+    assert!(at.join("work.txt").exists() && has_branch(&root, lane));
+
+    std::fs::write(&index, good).unwrap();
+    let outcome = cancel(&coordinator, &race, lane);
+    assert_gone(&root, lane, &outcome);
+    assert_eq!(show(&root, &outcome.saved_refs[0], "work.txt"), "work\n");
+}
+
 /// Cancels the race and lets `at_removal` act on `lane` each time its removal is
 /// asked for: after the save, before anything is removed.
 fn cancel_while(

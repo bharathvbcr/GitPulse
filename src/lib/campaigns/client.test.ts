@@ -29,6 +29,7 @@ import {
   recordBestOfNCandidateRun,
   startBestOfNRace,
   syncMatrixWithRaceUpdate,
+  uncommittedLabel,
   verifyBestOfNCandidate,
   type BestOfNPromoteResponse,
   type BestOfNRaceView,
@@ -39,6 +40,16 @@ import {
 describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
   beforeEach(() => {
     invokeMock.mockReset();
+  });
+
+  it("never shows a lane that could not be checked as clean", () => {
+    expect(uncommittedLabel({ dirty_files: 0, dirty_unknown: false })).toBeNull();
+    expect(uncommittedLabel({})).toBeNull();
+    expect(uncommittedLabel({ dirty_files: 3 })).toBe("3 uncommitted");
+    expect(uncommittedLabel({ dirty_files: 0, dirty_unknown: true })).toBe("Uncommitted files could not be checked");
+    expect(uncommittedLabel({ dirty_files: 2048, dirty_unknown: true })).toBe(
+      "At least 2048 uncommitted, not all files could be checked",
+    );
   });
 
   it("computes topological DAG layers and catches cycles/missing deps", () => {

@@ -202,6 +202,10 @@ pub struct CandidateMetrics {
     pub diff: DiffMetrics,
     #[serde(default)]
     pub dirty_files: usize,
+    /// The lane's files could not be looked at, or not all of them, so
+    /// `dirty_files` may be too low. Records from before this read as `false`.
+    #[serde(default)]
+    pub dirty_unknown: bool,
     pub duration_ms: u64,
     pub cost_usd: f64,
 }
@@ -390,6 +394,9 @@ pub struct BestOfNCandidateResult {
     pub deletions: usize,
     #[serde(default)]
     pub dirty_files: usize,
+    /// See [`CandidateMetrics::dirty_unknown`].
+    #[serde(default)]
+    pub dirty_unknown: bool,
     pub duration_ms: u64,
     pub cost_usd: f64,
     pub score: f64,
@@ -440,6 +447,7 @@ impl BestOfNRace {
                     insertions: c.metrics.diff.insertions,
                     deletions: c.metrics.diff.deletions,
                     dirty_files: c.metrics.dirty_files,
+                    dirty_unknown: c.metrics.dirty_unknown,
                     duration_ms: c.metrics.duration_ms,
                     cost_usd: c.metrics.cost_usd,
                     score: c.score.composite_score,
@@ -1302,16 +1310,11 @@ impl BestOfNCoordinator {
         for row in &mut matrix.rows {
             let lane = race.candidates.iter().find(|c| c.id == row.candidate_id);
             let Some(lane) = lane.filter(|c| Path::new(&c.worktree_path).exists()) else {
-                row.dirty_files = 0;
+                (row.dirty_files, row.dirty_unknown) = (0, false);
                 continue;
             };
-            match user_changed_paths_before_removal(&lane.worktree_path) {
-                Ok((paths, truncated)) => {
-                    row.dirty_files = paths.len();
-                    row.dirty_unknown = truncated;
-                }
-                Err(_) => row.dirty_unknown = true,
-            }
+            (row.dirty_files, row.dirty_unknown) =
+                count_uncommitted_files(Path::new(&lane.worktree_path));
         }
         Ok(matrix)
     }
@@ -1424,7 +1427,7 @@ impl BestOfNCoordinator {
 
         let diff =
             compute_worktree_diff_metrics(Path::new(&wt_path), &base_oid).unwrap_or_default();
-        let dirty_files = compute_worktree_dirty_file_count(Path::new(&wt_path));
+        let (dirty_files, dirty_unknown) = count_uncommitted_files(Path::new(&wt_path));
 
         let mut guard = self
             .races
@@ -1445,6 +1448,7 @@ impl BestOfNCoordinator {
         cand.metrics.cost_usd = cost_usd.max(0.0);
         cand.metrics.diff = diff;
         cand.metrics.dirty_files = dirty_files;
+        cand.metrics.dirty_unknown = dirty_unknown;
         cand.error = error.clone();
         cand.status = if error.is_some() {
             CandidateStatus::Failed
@@ -1584,8 +1588,8 @@ impl BestOfNCoordinator {
                 cand.metrics.diff = diff;
             }
             if Path::new(&cand.worktree_path).is_dir() {
-                cand.metrics.dirty_files =
-                    compute_worktree_dirty_file_count(Path::new(&cand.worktree_path));
+                (cand.metrics.dirty_files, cand.metrics.dirty_unknown) =
+                    count_uncommitted_files(Path::new(&cand.worktree_path));
             }
             cand.metrics.ci = Some(ci.clone());
             if cand.metrics.duration_ms == 0 {
@@ -2328,10 +2332,11 @@ fn recover_orphaned_race_dir(
         } else {
             DiffMetrics::default()
         };
-        let dirty_files = compute_worktree_dirty_file_count(&wt_dir);
+        let (dirty_files, dirty_unknown) = count_uncommitted_files(&wt_dir);
         let metrics = CandidateMetrics {
             diff,
             dirty_files,
+            dirty_unknown,
             ..CandidateMetrics::default()
         };
         let score = score_candidate(&metrics);
@@ -2540,7 +2545,7 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
             insertions: c.metrics.diff.insertions,
             deletions: c.metrics.diff.deletions,
             dirty_files: c.metrics.dirty_files,
-            dirty_unknown: false,
+            dirty_unknown: c.metrics.dirty_unknown,
             duration_ms: c.metrics.duration_ms,
             cost_usd: c.metrics.cost_usd,
             score: c.score.composite_score,
@@ -2574,7 +2579,7 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
 
 /// Computes committed `DiffMetrics` for a candidate worktree (`base_oid..HEAD`),
 /// excluding uncommitted working-tree edits (which are tracked separately via
-/// [`compute_worktree_dirty_file_count`]).
+/// `count_uncommitted_files`).
 pub fn compute_worktree_diff_metrics(
     worktree_path: &Path,
     base_oid: &str,
@@ -2595,11 +2600,15 @@ pub fn compute_worktree_diff_metrics(
 }
 
 /// Counts uncommitted (staged, unstaged, or untracked) paths inside a candidate
-/// worktree so the comparison matrix can flag dirty lanes before promotion.
-pub fn compute_worktree_dirty_file_count(worktree_path: &Path) -> usize {
-    user_changed_paths_before_removal(&worktree_path.to_string_lossy())
-        .map(|(paths, _)| paths.len())
-        .unwrap_or(0)
+/// worktree so the comparison matrix can flag dirty lanes before promotion, and
+/// says whether there may be more: a status that failed or was cut short is not
+/// a clean lane. For showing only. What is saved, removed or promoted asks Git
+/// itself.
+fn count_uncommitted_files(worktree_path: &Path) -> (usize, bool) {
+    match user_changed_paths_before_removal(&worktree_path.to_string_lossy()) {
+        Ok((paths, truncated)) => (paths.len(), truncated),
+        Err(_) => (0, true),
+    }
 }
 
 fn parse_numstat_into(stdout: &str, files: &mut HashSet<String>, totals: &mut DiffMetrics) {
@@ -2829,7 +2838,15 @@ fn snapshot_dirty_winner_worktree(
     winner_session: &CommitSessionContext,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<bool, CommandError> {
-    let (dirty_paths, truncated) = user_changed_paths_before_removal(&winner.worktree_path)?;
+    let (dirty_paths, truncated) = user_changed_paths_before_removal(&winner.worktree_path)
+        .map_err(|e| {
+            e.wrap(|e| {
+                format!(
+                    "Cannot promote '{}': its worktree could not be checked for uncommitted files, so nothing was merged: {e}",
+                    winner.id
+                )
+            })
+        })?;
     if truncated {
         return Err(CommandError::plain(format!(
             "Cannot auto-snapshot winner '{}': worktree status exceeded scan cap; commit changes manually before promoting.",
@@ -3406,6 +3423,7 @@ mod tests {
                 deletions: 2,
             },
             dirty_files: 0,
+            dirty_unknown: false,
             duration_ms: 5_000,
             cost_usd: 0.05,
         });
@@ -3417,6 +3435,7 @@ mod tests {
                 deletions: 80,
             },
             dirty_files: 0,
+            dirty_unknown: false,
             duration_ms: 60_000,
             cost_usd: 0.80,
         });
@@ -3428,6 +3447,7 @@ mod tests {
                 deletions: 0,
             },
             dirty_files: 0,
+            dirty_unknown: false,
             duration_ms: 1_000,
             cost_usd: 0.01,
         });
@@ -4915,6 +4935,7 @@ mod tests {
         }"#;
         let metrics: CandidateMetrics = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(metrics.dirty_files, 0);
+        assert!(!metrics.dirty_unknown);
         assert_eq!(metrics.diff.files_changed, 1);
     }
 

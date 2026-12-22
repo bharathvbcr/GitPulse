@@ -83,6 +83,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   lanes have uncommitted files. Files that Git ignores and commits an agent threw
   away itself are not saved. The refs are never pushed or cleaned up by Waylode.
 
+- **A best-of-N lane that could not be checked no longer looks clean.** When Git could not
+  read a lane's status, the comparison table showed no uncommitted files. It now says that
+  they could not be checked, and promoting such a lane stops before anything is merged.
+
 - **A removal that is cut short no longer costs a worktree's files.** Waylode moves a
   worktree aside before it deletes it. If the app ended in between, a later cleanup could
   delete those files although the worktree was still in Git's list, and pruning stale

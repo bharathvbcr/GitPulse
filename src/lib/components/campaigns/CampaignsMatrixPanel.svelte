@@ -41,6 +41,7 @@
     promoteBestOfNWinner,
     startBestOfNRace,
     syncMatrixWithRaceUpdate,
+    uncommittedLabel,
     verifyBestOfNCandidate,
     type BestOfNCandidateSpec,
     type BestOfNRaceView,
@@ -359,6 +360,8 @@
             files_changed: row.files_changed,
             insertions: row.insertions,
             deletions: row.deletions,
+            dirty_files: row.dirty_files,
+            dirty_unknown: row.dirty_unknown,
             duration_ms: row.duration_ms,
             cost_usd: row.cost_usd,
             score: row.score,
@@ -560,6 +563,7 @@
       insertions: c.insertions,
       deletions: c.deletions,
       dirty_files: c.dirty_files ?? 0,
+      dirty_unknown: c.dirty_unknown ?? false,
       duration_ms: c.duration_ms,
       cost_usd: c.cost_usd,
       score: c.score,
@@ -919,6 +923,7 @@
                   {#each rows as c (c.candidate_id)}
                     {@const isVerifying = verifyingKey === `${race.id}:${c.candidate_id}`}
                     {@const isRecommended = matrix?.recommended_winner_id === c.candidate_id}
+                    {@const uncommitted = uncommittedLabel(c)}
                     {@const isClosed = race.status === "promoted" || race.status === "cancelled"}
                     <tr class="hover:bg-surfaceHover/40" data-testid="best-of-n-candidate">
                       <td class="py-1.5 pr-3 font-mono text-micro">
@@ -955,9 +960,9 @@
                           <span>
                             {c.files_changed}f · <span class="text-ok">+{c.insertions}</span> <span class="text-danger">-{c.deletions}</span>
                           </span>
-                          {#if (c.dirty_files ?? 0) > 0}
+                          {#if uncommitted}
                             <span class="gp-chip" data-tone="warn" data-testid="candidate-dirty-badge">
-                              {c.dirty_files} uncommitted
+                              {uncommitted}
                             </span>
                           {/if}
                         </div>
