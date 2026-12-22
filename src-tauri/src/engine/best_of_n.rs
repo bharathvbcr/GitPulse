@@ -4719,7 +4719,7 @@ mod tests {
             &race.id,
             &cand,
             Some("its agent is still running"),
-            &mut Duration::ZERO,
+            &mut Duration::default(),
             &mut |_: &GateArgv<'_>| Ok(()),
         );
         outcome.unsaved_commit = Some("1".repeat(40));

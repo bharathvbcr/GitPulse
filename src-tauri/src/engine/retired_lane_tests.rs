@@ -1401,7 +1401,7 @@ fn stuck_lane(root: &Path, race: &BestOfNRace, lane: &CandidateLane) -> (PathBuf
         root,
         &to_save(race, lane),
         true,
-        &mut Duration::ZERO,
+        &mut Duration::default(),
         &mut allow,
         &|at| {
             if !place.exists() {
@@ -1577,7 +1577,7 @@ fn a_program_that_comes_late_puts_the_lane_back_for_another_round() {
             &root,
             &to_save(&race, lane),
             true,
-            &mut Duration::ZERO,
+            &mut Duration::default(),
             &mut allow,
             &|at| look(at, comes),
         )
@@ -1605,7 +1605,7 @@ fn a_process_table_that_cannot_be_read_keeps_the_lane() {
         &root,
         &to_save(&race, lane),
         true,
-        &mut Duration::ZERO,
+        &mut Duration::default(),
         &mut |argv: &GateArgv<'_>| panic!("asked for {argv:?}"),
         &|_| Err("the table grew".into()),
     )
@@ -1658,14 +1658,14 @@ fn a_commit_that_lost_its_branch_holds_the_lane_until_it_is_saved() {
     let refused = retire_lane(
         &root_text,
         &to_save(&race, &next),
-        &mut Duration::ZERO,
+        &mut Duration::default(),
         &mut refuse,
     );
     assert!(!refused.branch_deleted, "{refused:?}");
     let done = retire_lane(
         &root_text,
         &to_save(&race, &next),
-        &mut Duration::ZERO,
+        &mut Duration::default(),
         &mut allow,
     );
     assert!(done.worktree_removed && done.branch_deleted, "{done:?}");
