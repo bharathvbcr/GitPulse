@@ -817,7 +817,8 @@ fn archive_extraction_and_suite_lockfile_reject_unsafe_inputs() {
         "expected SymlinkRefused, got: {sym_err}"
     );
 
-    // Non-HTTPS URL in suite-lock.json is rejected fail-closed.
+    // Non-HTTPS URL in suite-lock.json is rejected fail-closed. The schema
+    // numbers are fixed on purpose: only their agreement inside the file counts.
     let bad_lock = r#"{
         "schema_version": 1,
         "suite_version": "0.3.0",

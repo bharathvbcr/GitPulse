@@ -5997,6 +5997,8 @@ mod tests {
     #[test]
     fn parse_and_validate_suite_lockfile_enforces_https_and_schema_parity() {
         let good_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0";
+        // The schema numbers are fixed on purpose: the parser compares the
+        // components with each other, not with the vendored crates.
         let valid_json = serde_json::json!({
             "schema_version": 1,
             "suite_version": "v0.3.0",

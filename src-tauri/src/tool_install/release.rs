@@ -3477,6 +3477,8 @@ mod tests {
 
     #[test]
     fn golden_nodejs_signed_manifests_verify_in_rust_and_pass_schema_parity() {
+        // The fixtures are signed, so their numbers cannot follow the constants:
+        // a workbench schema bump needs them signed again, and fails here until then.
         let devmap_json = include_str!("fixtures/devmap-golden-manifest-v1.json");
         let devmap_manifest: SignedReleaseManifest =
             serde_json::from_str(devmap_json).expect("valid devmap golden manifest JSON");

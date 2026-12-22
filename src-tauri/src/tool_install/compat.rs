@@ -1718,7 +1718,10 @@ esac"#
             "fixture lost workbench_schema"
         );
         let wrong_type = EMBEDDED_MANIFEST_JSON.replacen(
-            "\"csr_graph_version\": 2",
+            &format!(
+                "\"csr_graph_version\": {}",
+                devmap_store::csr::DC_GRAPH_VERSION
+            ),
             "\"csr_graph_version\": \"two\"",
             1,
         );

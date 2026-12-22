@@ -115,6 +115,7 @@ replace (
     );
     expect(checkSchemaManifest(okPath, store, workbench).ok).toBe(true);
 
+    // Old on purpose: numbers no vendored crate writes any more.
     const stalePath = path.join(dir, "stale.json");
     writeFileSync(
       stalePath,
@@ -191,6 +192,7 @@ exit 1`,
       "utf8",
     );
 
+    // Old on purpose, here and in the fake devmap below: both must be refused.
     const badManifest = path.join(dir, "v1.json");
     writeFileSync(
       badManifest,

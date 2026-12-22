@@ -3521,7 +3521,8 @@ mod tests {
     #[test]
     fn doctor_json_reads_expected_schema_not_legacy_store_schema() {
         // Real `devmap doctor --json` contract from DevCouncil — never
-        // `store_schema`. A binary with no on-disk store still handshakes.
+        // `store_schema`. A binary with no on-disk store still handshakes. The
+        // numbers are fixed on purpose: only the parser is under test.
         let v: serde_json::Value = serde_json::json!({
             "schema_version": null,
             "expected_schema_version": 19,
@@ -4385,13 +4386,14 @@ if [ "$1" = "--version" ]; then
 fi
 req=$(cat)
 path=$(printf '%s' "$req" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
-printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"%s","ok":true,"status":"ok","reported":{{"expected_schema_version":{},"code_graph_schema_version":2}},"detail":"ok"}}]}}\n' "$path"
+printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"%s","ok":true,"status":"ok","reported":{{"expected_schema_version":{},"code_graph_schema_version":{}}},"detail":"ok"}}]}}\n' "$path"
 "#,
                 compat::COMPAT_PROTOCOL_VERSION,
                 compat::COMPAT_MANIFEST_DIGEST,
                 compat::COMPAT_PROTOCOL_VERSION,
                 compat::COMPAT_MANIFEST_DIGEST,
                 crate::codeintel::SUPPORTED_STORE_SCHEMA,
+                devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION,
             ),
         )
         .unwrap();

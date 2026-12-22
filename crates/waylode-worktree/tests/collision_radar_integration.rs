@@ -26,6 +26,19 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// The resolver epoch a current code map is stamped with, from the manifest the
+/// app embeds. This crate does not link `devmap-resolve`, and a number written
+/// here goes stale on the next re-vendor, which makes the map read as stale too.
+fn current_resolver_epoch() -> String {
+    let manifest: serde_json::Value =
+        serde_json::from_str(waylode_lib::tool_install::compat::EMBEDDED_MANIFEST_JSON)
+            .expect("the embedded schema manifest parses");
+    manifest["devmap_formats"]["resolution_reuse_epoch"]
+        .as_str()
+        .expect("the embedded schema manifest names the resolver epoch")
+        .to_owned()
+}
+
 fn commit_file(dir: &Path, rel: &str, content: &str, msg: &str) -> String {
     let path = dir.join(rel);
     if let Some(parent) = path.parent() {
@@ -378,10 +391,21 @@ fn preflight_report_surfaces_collision_radar_and_devmap_blast_and_degrades_grace
         conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, path))
             .unwrap();
     }
+    let analysis = serde_json::json!({
+        "resolver_epoch": current_resolver_epoch(),
+        "total_files": 2,
+        "total_symbols": 2,
+        "total_edges": 1,
+        "dead_symbols": [],
+        "communities": [],
+        "status": "Ok",
+        "unresolved_calls": 0,
+    })
+    .to_string();
     conn.execute(
         "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
-         VALUES (1, 0.0, ?1, '{\"resolver_epoch\":\"36\",\"total_files\":2,\"total_symbols\":2,\"total_edges\":1,\"dead_symbols\":[],\"communities\":[],\"status\":\"Ok\",\"unresolved_calls\":0}', ?2)",
-        (&head_sha, canon_root.to_string_lossy().as_ref()),
+         VALUES (1, 0.0, ?1, ?2, ?3)",
+        (&head_sha, &analysis, canon_root.to_string_lossy().as_ref()),
     )
     .unwrap();
     for (id, path) in (1i64..).zip(files) {
