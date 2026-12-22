@@ -15,7 +15,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 
 test("committed GitPulse docs match vendored stack manifest and preserve DevCouncil replace note", () => {
   const manifest = loadStackManifest(REPO_ROOT);
-  const vendored = (file, name) => {
+  const vendored = (/** @type {string} */ file, /** @type {string} */ name) => {
     const text = readFileSync(path.join(REPO_ROOT, "src-tauri/vendored", file), "utf8");
     const value = text.match(new RegExp(`^pub const ${name}: \\w+ = (\\d+);`, "m"));
     assert.ok(value, `${file} no longer declares ${name}`);
