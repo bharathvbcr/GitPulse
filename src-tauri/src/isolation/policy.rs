@@ -1018,6 +1018,7 @@ pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path
     paths.push(dot_git.join("hooks"));
     paths.push(dot_git.join("config"));
     paths.push(dot_git.join("commondir"));
+    paths.push(dot_git.join("config.worktree"));
     paths.push(dot_git.join("modules"));
 
     let worktrees_dir = dot_git.join("worktrees");
@@ -1032,6 +1033,7 @@ pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path
         paths.push(common.join("hooks"));
         paths.push(common.join("config"));
         paths.push(common.join("commondir"));
+        paths.push(common.join("config.worktree"));
         paths.push(common.join("modules"));
         if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
             for entry in entries.flatten() {

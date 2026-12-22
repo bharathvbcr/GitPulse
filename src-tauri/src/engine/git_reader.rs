@@ -4501,11 +4501,28 @@ pub(crate) fn config_entries_fresh(repo: &Path) -> Result<Vec<ConfigEntry>, Comm
     config_entries_with(repo, Reads::Fresh)
 }
 
+const CONFIG_ENTRIES_ARGS: [&str; 5] = ["config", "--list", "-z", "--show-origin", "--show-scope"];
+
+/// Every value git has for `keys` (lowercase, no subsection), from any file it reads and the
+/// files those include, each with where it is set. The same read as [`config_entries_fresh`].
+pub(crate) fn config_values_with_origin(
+    repo: &Path,
+    keys: &[&str],
+) -> Result<Vec<(ConfigEntry, String)>, CommandError> {
+    let text = git_text(repo, &CONFIG_ENTRIES_ARGS)?;
+    let entries = parse_config_entries(&text)?;
+    let origins = text.split('\0').skip(1).step_by(3).map(str::to_owned);
+    Ok(entries
+        .into_iter()
+        .zip(origins)
+        .filter(|(entry, _)| keys.contains(&entry.key.as_str()))
+        .collect())
+}
+
 fn config_entries_with(repo: &Path, reads: Reads) -> Result<Vec<ConfigEntry>, CommandError> {
-    let args = ["config", "--list", "-z", "--show-origin", "--show-scope"];
     let text = match reads {
-        Reads::Cached => ref_cache::git_text(repo, &[], &args)?,
-        Reads::Fresh => git_text(repo, &args)?,
+        Reads::Cached => ref_cache::git_text(repo, &[], &CONFIG_ENTRIES_ARGS)?,
+        Reads::Fresh => git_text(repo, &CONFIG_ENTRIES_ARGS)?,
     };
     parse_config_entries(&text).map_err(CommandError::from)
 }
