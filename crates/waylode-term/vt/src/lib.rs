@@ -69,6 +69,7 @@ impl Terminal {
     /// Takes program output. It may be cut anywhere, inside a character or a sequence too.
     pub fn feed(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
+            self.rest();
             bytes = &bytes[self.feed_to_update(bytes)..];
         }
     }
@@ -77,20 +78,25 @@ impl Terminal {
     /// the bytes used. The rows are then the finished picture from before the update, and
     /// [`is_torn`](waylode_term_core::grid::TermGrid::is_torn) says so until more is fed.
     ///
-    /// It also stops after a sequence once those so far asked for much work, a few milliseconds of it:
-    /// a few bytes can fill a screen, and other terminals wait. Then [`is_tired`](Self::is_tired).
+    /// It also stops after a sequence once those since [`rest`](Self::rest) asked for much work, a few
+    /// milliseconds of it: a few bytes can fill a screen, and other terminals wait. Then
+    /// [`is_tired`](Self::is_tired).
     pub fn feed_to_update(&mut self, bytes: &[u8]) -> usize {
         if bytes.is_empty() {
             return 0;
         }
         self.screen.update_untouched = false;
-        self.screen.work = 0;
         let used = self.parser.feed(&mut self.screen, bytes);
         self.screen.revision += 1;
         used
     }
 
-    /// Whether the last call of [`feed_to_update`](Self::feed_to_update) ended for the work it had done.
+    /// Begins a step: the work so far no longer counts.
+    pub fn rest(&mut self) {
+        self.screen.work = 0;
+    }
+
+    /// Whether [`feed_to_update`](Self::feed_to_update) stops for the work done since [`rest`](Self::rest).
     pub fn is_tired(&self) -> bool {
         self.screen.is_tired()
     }
@@ -101,6 +107,38 @@ impl Terminal {
             rows.clamp(MIN_ROWS, MAX_SIDE),
         );
         self.screen.revision += 1;
+    }
+
+    /// Resizes, and says which line has the text now that `line` of the main screen had, both numbered as
+    /// [`TermGrid`](waylode_term_core::grid::TermGrid) does. `None` if it is gone, or was not on show.
+    /// Also tells how many cells of the text of the line that wraps over it stand in front of what was
+    /// read. Given back as `read` with the next resize, a drag does not round to a row at every step.
+    pub fn resize_from(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        line: i32,
+        read: Option<usize>,
+    ) -> Option<(i32, usize)> {
+        let row = usize::try_from(self.screen.history_rows() as i64 + i64::from(line)).ok();
+        let Some(row) = row.filter(|row| !self.screen.alt && *row < self.screen.total_rows())
+        else {
+            self.resize(cols, rows);
+            return None;
+        };
+        let (start, before) = self.screen.place_of(row);
+        let cells = read
+            .filter(|cells| self.screen.row_at(start, *cells) == row)
+            .unwrap_or(before);
+        let anchor = self.screen.anchors.hold(self.screen.evicted + start as u64);
+        self.resize(cols, rows);
+        let screen = &mut self.screen;
+        let start = screen.anchors.row(anchor);
+        screen.anchors.drop(anchor);
+        let start = start?.checked_sub(screen.evicted)? as usize;
+        let row = screen.row_at(start, cells);
+        let line = i32::try_from(row as i64 - screen.history_rows() as i64).ok()?;
+        Some((line, cells))
     }
 
     /// Changes how many rows history keeps; the oldest go at once.

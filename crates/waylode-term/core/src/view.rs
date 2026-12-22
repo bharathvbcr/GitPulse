@@ -29,7 +29,16 @@ pub enum Moved {
 struct Seen {
     origin: i64,
     epoch: u64,
+    switches: u64,
     columns: usize,
+    alt: bool,
+}
+
+impl Seen {
+    /// Whether the main screen's lines are named as they were then.
+    fn same_main(&self, then: &Self) -> bool {
+        self.epoch - self.switches == then.epoch - then.switches
+    }
 }
 
 /// The view onto one grid. Pixels are the units of the cell height it was given; the frame
@@ -45,6 +54,8 @@ pub struct View {
     theme: Theme,
     theme_revision: u64,
     seen: Option<Seen>,
+    /// While the alternate screen is up: where the view of the main one was, and what it saw.
+    left: Option<(ScrollPosition, Seen)>,
     /// The open synchronized update and when it runs out.
     update: Option<(u64, f64)>,
 }
@@ -74,6 +85,7 @@ impl View {
             theme: Theme::default(),
             theme_revision: 0,
             seen: None,
+            left: None,
             update: None,
         };
         view.set_cell_height(cell_height);
@@ -117,6 +129,11 @@ impl View {
         self.scroll.position()
     }
 
+    /// The same, but the bottom while the view is on its way there.
+    pub fn place(&self) -> ScrollPosition {
+        self.scroll.place()
+    }
+
     pub fn is_at_bottom(&self) -> bool {
         self.position() == ScrollPosition::default()
     }
@@ -124,16 +141,39 @@ impl View {
     /// Catches up with the grid. A view at the live bottom stays there; one that is scrolled
     /// back moves with its content by whole rows, exactly, and rests on the oldest row once
     /// the history cap has evicted that content. When the content was replaced the view
-    /// returns to the bottom, or after a reflow stays as far from it as it was.
+    /// returns to the bottom, or after a reflow stays as far from it as it was. The alternate
+    /// screen is seen from its bottom; the view of the main one is then where it was.
     pub fn follow<G: TermGrid>(&mut self, grid: &G) -> Moved {
         let max = max_scroll(grid);
         let now = Seen {
             origin: grid.origin(),
             epoch: grid.epoch(),
+            switches: grid.switches(),
             columns: grid.columns(),
+            alt: grid.alt_screen(),
         };
         let moved = match self.seen.replace(now) {
             None => Moved::By(0),
+            Some(before) if before.switches != now.switches => {
+                let left = if before.alt {
+                    self.left
+                } else {
+                    Some((self.place(), before))
+                };
+                self.left = left.filter(|_| now.alt);
+                self.scroll.jump_to_row(0, max);
+                if let Some((mut position, then)) = left.filter(|_| !now.alt) {
+                    if now.same_main(&then) && position != ScrollPosition::default() {
+                        // Before `rest_at` holds it to the history there is now.
+                        let rows = position.rows as i64 + now.origin - then.origin;
+                        position.rows = rows.max(0) as usize;
+                    }
+                    if now.same_main(&then) || now.columns != then.columns {
+                        self.scroll.rest_at(position, self.cell_h, max);
+                    }
+                }
+                Moved::Replaced
+            }
             Some(before) if before.epoch != now.epoch => {
                 if before.columns == now.columns {
                     self.scroll.jump_to_row(0, max);
@@ -220,6 +260,16 @@ impl View {
     pub fn jump_to_row<G: TermGrid>(&mut self, grid: &G, rows: usize) {
         self.follow(grid);
         self.scroll.jump_to_row(rows, max_scroll(grid));
+    }
+
+    /// As [`jump_to_row`](Self::jump_to_row), but by whole rows: what shows of a row at the top stays.
+    pub fn move_to_row<G: TermGrid>(&mut self, grid: &G, rows: usize) {
+        self.follow(grid);
+        let position = ScrollPosition {
+            rows,
+            ..self.position()
+        };
+        self.scroll.rest_at(position, self.cell_h, max_scroll(grid));
     }
 
     /// Brings `line` to the middle of the view, unless all of it is visible already.

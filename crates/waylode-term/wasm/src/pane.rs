@@ -122,6 +122,8 @@ pub struct Pane {
     options: Options,
     focused: bool,
     drag: Drag,
+    /// The absolute row at the top after a resize, and the cells of its line in front of what is read.
+    reading: Option<(i64, usize)>,
     link: Option<(i32, i32, i32, i32)>,
     notices: Vec<Notice>,
     had_selection: bool,
@@ -163,6 +165,7 @@ impl Pane {
             },
             focused: false,
             drag: Drag::None,
+            reading: None,
             link: None,
             notices: Vec::new(),
             had_selection: false,
@@ -249,7 +252,26 @@ impl Pane {
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.release();
-        self.term.resize(cols, rows);
+        self.view.follow(&self.term);
+        let above = self.view.place().rows;
+        let row = self.term.origin() - above as i64;
+        // Still the same row: nobody has scrolled since.
+        let read = self.reading.take().filter(|(at, _)| *at == row);
+        if above == 0 {
+            self.term.resize(cols, rows);
+        } else {
+            // Someone reads further up: the same text stays at the top, or the oldest there is.
+            let read = read.map(|(_, cells)| cells);
+            match self.term.resize_from(cols, rows, -(above as i32), read) {
+                Some((line @ ..0, cells)) => {
+                    self.view
+                        .move_to_row(&self.term, line.unsigned_abs() as usize);
+                    self.reading = Some((self.term.origin() + i64::from(line), cells));
+                }
+                Some(_) => self.view.jump_to_row(&self.term, 0),
+                None => self.view.jump_to_row(&self.term, usize::MAX),
+            }
+        }
         self.collect();
     }
 
@@ -320,12 +342,21 @@ impl Pane {
     /// Returns how many are dealt with: not all when the work is long.
     fn take(&mut self, bytes: &[u8], mut seen: usize, hold: bool) -> usize {
         let mut at = 0;
+        // Where an update ends next. Looked for again only once that is behind: output can open
+        // thousands of updates before the one end it has.
+        let mut end = None;
+        self.term.rest();
         while at < bytes.len() {
             let left = &bytes[at..];
             let opened = hold && self.term.open_update().is_some() && !self.term.is_torn();
-            if opened && left.len() <= HELD_MAX && !contains(&left[seen..], UPDATE_END) {
-                self.held.extend_from_slice(left);
-                break;
+            if opened && left.len() <= HELD_MAX {
+                if end.is_none_or(|end| end < at) {
+                    end = find(&left[seen..], UPDATE_END).map(|found| at + seen + found);
+                }
+                if end.is_none() {
+                    self.held.extend_from_slice(left);
+                    break;
+                }
             }
             seen = 0;
             at += self.term.feed_to_update(left);
@@ -952,8 +983,17 @@ impl Pane {
     }
 }
 
-fn contains(bytes: &[u8], what: &[u8]) -> bool {
-    bytes.windows(what.len()).any(|at| at == what)
+fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
+    let found = bytes.windows(what.len()).position(|at| at == what);
+    #[cfg(test)]
+    SEARCHED.with(|all| all.set(all.get() + found.unwrap_or(bytes.len())));
+    found
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes gone through in search of the end of an update.
+    pub(crate) static SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn range((row, col, end_row, end_col): (usize, usize, usize, usize)) -> Range {

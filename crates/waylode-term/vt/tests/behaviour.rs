@@ -471,3 +471,62 @@ fn an_update_is_open_until_it_ends() {
     t.end_update();
     assert_eq!((t.open_update(), t.is_torn()), (None, false));
 }
+
+#[test]
+fn a_line_is_found_again_after_a_resize() {
+    // Every character once, so that each names its place: one cell wide, or two, which leave a gap
+    // at the end of a row with an odd number of columns.
+    let mut t = Terminal::new(80, 24, 60_000);
+    let (narrow, wide) = (0x1_0400..0x1_0450, 0x4e00..0x9000);
+    let (mut narrow, mut wide) = (narrow.cycle(), wide);
+    for line in 0..400 {
+        let text: String = (0..1 + line * 37 % 400)
+            .filter_map(|at| match (line + at / 7) % 3 {
+                0 => narrow.next(),
+                _ => wide.next(),
+            })
+            .filter_map(char::from_u32)
+            .collect();
+        t.feed(format!("{text}\r\n").as_bytes());
+    }
+    let mut seed = 1usize;
+    let mut next = |below: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % below
+    };
+    let mut checked = 0;
+    for _ in 0..400 {
+        let (cols, rows) = (9 + next(120), 1 + next(50));
+        let line = -1 - next(t.history_rows()) as i32;
+        let text = row(&t, (t.history_rows() as i32 + line) as usize).0;
+        let at = t
+            .resize_from(cols, rows, line, None)
+            .expect("still there")
+            .0;
+        let shown = row(&t, (t.history_rows() as i32 + at) as usize).0;
+        let Some(first) = text
+            .chars()
+            .next()
+            .filter(|c| ('\u{4e00}'..).contains(c) && *c < '\u{9000}')
+        else {
+            continue;
+        };
+        checked += 1;
+        assert!(
+            shown.contains(first),
+            "{first} not in {shown:?} at {cols}x{rows}"
+        );
+    }
+    assert!(checked > 200, "{checked}");
+    // What the limit of the history took is gone.
+    let mut t = Terminal::new(80, 5, 20);
+    t.feed("x".repeat(70).as_bytes());
+    for _ in 0..24 {
+        t.feed(format!("\r\n{}", "y".repeat(70)).as_bytes());
+    }
+    assert_eq!(t.resize_from(10, 5, -20, None), None);
+    t.feed(b"\x1b[?1049h");
+    assert_eq!(t.resize_from(20, 5, 0, None), None);
+}

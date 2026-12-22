@@ -541,6 +541,7 @@ fn output_that_asks_for_much_work_is_taken_in_steps() {
         let (mut whole, mut steps) = (Terminal::new(300, 100, 100), Terminal::new(300, 100, 100));
         let (mut at, mut most, mut count) = (0, 0, 0);
         while at < bytes.len() {
+            steps.rest();
             let used = steps.feed_to_update(&bytes.as_bytes()[at..]);
             (at, most, count) = (at + used, most.max(used), count + 1);
         }

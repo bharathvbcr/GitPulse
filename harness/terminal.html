@@ -650,6 +650,32 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await hover("src/lib/terminal/links.ts:240:5", 3);
           check("hovering a repository file names the path, line and column",
             () => footer().includes("Open src/lib/terminal/links.ts (line 240, column 5)"));
+          // A link the program marked itself: what it shows and where it goes need not agree.
+          {
+            for (const id of sessions.keys()) await output(id, "\r\n\x1b]8;;https://elsewhere.example/login\x07https://bank.example\x1b]8;;\x07 marked\r\n");
+            await wait(300);
+            await hover("https://bank.example", 3);
+            check("hovering a link the program marked names where it goes, not what it shows",
+              () => footer().includes("Open https://elsewhere.example/login in your browser") && !footer().includes("bank.example"), footer);
+            await hover("marked", 3);
+            check("and leaving it takes the target away again", () => !footer().includes("elsewhere.example"), footer);
+            const longLabel = (name) => "abcdefghij".repeat(6) + name;
+            const longHost = `bank.example.${Array.from({ length: 12 }, (_, i) => longLabel(i)).join(".")}.evil.example`;
+            const targets = { "long-path": ["bank.example", `https://bank.example/${"path/".repeat(300)}`], "long-host": ["evil.example", `https://${longHost}/${"path/".repeat(20)}`] };
+            for (const id of sessions.keys()) await output(id, `\r\n${Object.entries(targets).map(([name, [, uri]]) => `\x1b]8;;${uri}\x07${name}\x1b]8;;\x07`).join(" ")}\r\n`);
+            await wait(300);
+            for (const [name, [end]] of Object.entries(targets)) {
+              await hover(name, 3);
+              const shownLink = visible("[data-terminal-link]")[0];
+              const host = shownLink?.querySelector("bdi");
+              const range = document.createRange();
+              if (host) { range.setStart(host.firstChild, host.textContent.length - end.length); range.setEnd(host.firstChild, host.textContent.length); }
+              // What is cut off has a place on the page as well, so every box around the letters is asked.
+              const letters = range.getBoundingClientRect(), box = shownLink?.getBoundingClientRect(), own = host?.parentElement.getBoundingClientRect();
+              check(`a link with a ${name} shows the end of its host`, () => host.textContent.endsWith(end) && letters.width > 20
+                && [box, own].every((around) => letters.left >= around.left - 1 && letters.right <= around.right + 1), () => JSON.stringify({ letters, box, own, host: host?.textContent.slice(-40) }));
+            }
+          }
           await hover("file:///etc/passwd", 3);
           check("a refused scheme is not a link at all",
             () => !footer().includes("file:///etc/passwd")
@@ -743,6 +769,23 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("the viewer reports the revealed line as selected",
             () => visible("[data-code-host]")[0].textContent.includes("Ln 240"));
           repoStore.selectFilePath(null); await wait();
+
+          // Parsers differ on these: the page's reads a backslash as a slash. What is opened is what was shown.
+          {
+            // In plain text a link may end before the letter in question.
+            const tricky = { backslash: "https:\\\\evil.example\\@bank.example/a", lookalike: "https://\u0430pple.example/a", turned: "https://e.example/\u202Egpj.exe" };
+            const shownUrl = () => (visible("[data-terminal-link]")[0]?.textContent ?? "").trim().replace(/^Open (.*) in your browser$/, "$1");
+            for (const [name, uri] of Object.entries(tricky)) {
+              for (const id of sessions.keys()) await output(id, `\r\n\x1b]8;;${uri}\x07marked-${name}\x1b]8;;\x07\r\nplain-${name} ${uri.replace("https:\\\\", "https://")}\r\n`);
+              await wait(300);
+              for (const [kind, needle, offset] of [["marked", `marked-${name}`, 3], ["plain", `plain-${name}`, `plain-${name}`.length + 3]]) {
+                await hover(needle, offset);
+                const shownNow = shownUrl(), before = opened.length;
+                await clickLink(needle, offset);
+                check(`a ${kind} link opens exactly the address that is shown (${name})`, () => (kind === "marked" ? shownNow === new URL(uri).href : /^https:\/\/[!-~]+$/.test(shownNow)) && opened.length === before + 1 && opened.at(-1) === shownNow, () => JSON.stringify({ shownNow, opened: opened.slice(before) }));
+              }
+            }
+          }
 
           // ---- SVG link hover parity & viewport right-click context menu (including proximity precedence over HTML selection)
           {
@@ -1501,19 +1544,21 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             }
 
             // -- A lost context: the DOM at once, then WebGL again, within the budget.
+            // The app's own delay: at 300 ms a page slowed by a busy machine has a new context before its next two frames.
+            gpuPolicy.recoverDelayMs = 1500;
             const loseNow = async () => {
               const canvas = glCanvas(target);
               const gl = canvas.getContext("webgl2");
               // Resolves on the canvas's own target phase, after the session's
               // capture listener has already reacted to the loss.
-              const lostAt = new Promise((resolve) => canvas.addEventListener("webglcontextlost", () => resolve(performance.now()), { once: true }));
+              const lostAt = new Promise((resolve) => canvas.addEventListener("webglcontextlost", () => resolve({ at: performance.now(), canvases: paneCanvases(target).length }), { once: true }));
               gl.getExtension("WEBGL_lose_context").loseContext();
               const lost = await lostAt;
               await frames(2);
-              return performance.now() - lost;
+              return { settled: performance.now() - lost.at, canvases: lost.canvases };
             };
-            const settled = await loseNow();
-            check("a lost context is disposed at once: no canvas left in the pane", () => !paneCanvases(target).length);
+            const { settled, canvases } = await loseNow();
+            check("a lost context is disposed at once: no canvas left in the pane", () => canvases === 0, () => `${canvases} left`);
             check("the session is marked reset, not final", () => target.dataset.renderer === "reset");
             check("the DOM renderer draws the same rows on the next frame, so the pane never blanks", () => {
               const text = domText(target);
@@ -5307,7 +5352,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             interfaceStore.setTerminalScreenReader(false);
           }
           const REPO = "/fixture/Loss", ids = ["loss-1", "loss-2", "loss-ended"];
-          ids.forEach((id) => { sessions.set(id, REPO); detachedIds.add(id); rings.set(id, `${id} before the view\r\n\x1b]52;c;${btoa("copied long ago")}\x07`); });
+          ids.forEach((id) => { sessions.set(id, REPO); detachedIds.add(id); rings.set(id, `${id} before the view\r\n\x1b]52;c;${btoa("copied long ago")}\x07\x1b]7700;frames-stop\x07`); });
           localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip: {
             activeId: "t1", order: ids.map((_, i) => `t${i + 1}`), leaves: Object.fromEntries(ids.map((id, i) => [`t${i + 1}`, { launcher: "shell", slotIndex: i, backendSessionId: id }])),
           } }));
@@ -5347,6 +5392,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await emitExit("loss-ended", { exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false });
           await until(() => times("loss-1 on rust"), 3000);
           if (!neverRuns) check("both terminals run on the Rust engine", () => shown.every(Boolean) && pane().dataset.engine === "rust" && terminalWorkers.length === 1, () => JSON.stringify({ shown, engine: pane()?.dataset.engine, workers: terminalWorkers.length, text: text() }));
+          let named = "";
+          if (loss === "crash") {
+            printTo("loss-1", "\x1b]8;;https://left.example/\x07pointed at\x1b]8;;\x07\r\n");
+            await until(() => times("pointed at"), 3000);
+            await hover("pointed at", 3);
+            await until(() => footer().includes("left.example"), 2000);
+            named = footer();
+          }
           const before = { spawned: report.spawned, killed: report.killed, writes: report.writes };
           if (loss === "crash") terminalWorkers[0].dispatchEvent(new ErrorEvent("error", { message: "the module crashed" }));
           else terminalWorkers[0].postMessage("lose");
@@ -5367,6 +5420,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           }
           const went = await until(() => pane().dataset.engine === "xterm", 30000);
           await until(() => times("loss-1 into the silence"), 5000);
+          if (loss === "crash") check("the link that was under the pointer is no longer named", () => named.includes("left.example") && !footer().includes("left.example"), () => JSON.stringify([named, footer()]));
           check("a worker that stops answering is given up, and the terminal goes on in xterm", () => went, () => JSON.stringify(get(terminalEngineStatus)));
           check("it shows all the host kept, each line once, also what was printed into the silence", () => ["before the view", "on rust", "into the silence"].every((part) => times(`loss-1 ${part}`) === 1), text);
           const note = visible("[data-terminal-engine-note]")[0]?.textContent ?? "";
@@ -5375,6 +5429,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           if (neverRuns) check("a terminal that had to change says that its engine didn't start, and nothing about older output", () => notes.length > 0 && notes.every((one) => /didn't start/.test(one) && !/Older output/.test(one)), () => JSON.stringify(notes));
           else check("the terminal says that its engine stopped, and what of the typing may be lost", () => /engine stopped/.test(note) && /3 keystrokes may not have reached/.test(note) === (loss === "hang"), () => note);
           check("clipboard writes from before the view are not done again", () => visible('[data-testid="terminal-osc52-ask"]').length === 0);
+          check("nor is the frame probe answered again", () => !written.some((data) => data.includes("7700")), () => JSON.stringify(written));
           printTo("loss-1", "loss-1 after\r\n");
           const follows = await until(() => times("loss-1 after") === 1, 3000);
           check("and what is printed next", () => follows, text);

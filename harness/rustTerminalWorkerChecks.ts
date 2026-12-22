@@ -27,7 +27,7 @@ async function until(ready: () => boolean) {
 function open(host: HTMLElement, cols = COLS, rows = ROWS) {
   const term = new RustTerminal(terminalPort, {
     fontFamily: "Menlo, monospace", fontSize: 13, lineHeight: 1.15, scrollback: HISTORY, theme: { background: "#141a29", foreground: "#e9edf8" },
-    macOptionIsMeta: false, smooth: true, mac: true, openLink: () => {},
+    macOptionIsMeta: false, smooth: true, mac: true, openLink: () => {}, hoverLink: () => {},
   }, { cols, rows });
   const failures: string[] = [];
   const sent: string[] = [];
@@ -108,6 +108,22 @@ export async function workerChecks(host: HTMLElement, report: Check) {
     const share = inked(term);
     check("text reaches the canvas", () => share > 0.02 && share < 0.6, () => share);
     term.dispose();
+  }
+
+  {
+    const { term } = open(host);
+    const other = xterm();
+    const both = (text: string) => Promise.all([written(term, text), written(other, text)]);
+    const seen: number[][] = [];
+    const look = async () => { await frames(6); seen.push([term.buffer.active.viewportY, other.buffer.active.viewportY]); };
+    await both(Array.from({ length: 100 }, (_, i) => `line ${i}\r\n`).join(""));
+    await until(() => term.buffer.active.baseY > 0);
+    term.scrollToLine(20);
+    other.scrollToLine(20);
+    await look();
+    for (const text of ["\x1b[?1049hinside", "\x1b[?1049l", "more\r\n", "\x1b[?1049h\x1b[?1049lmore\r\n"]) { await both(text); await look(); }
+    check("someone who reads further up is still there after a program used the alternate screen, as in xterm", () => seen.map(String).join(" ") === "20,20 0,0 20,20 20,20 20,20", () => seen);
+    for (const one of [term, other]) one.dispose();
   }
 
   const cases: [string, Uint8Array[]][] = [
@@ -320,6 +336,16 @@ export async function workerChecks(host: HTMLElement, report: Check) {
     await term.inputSent(2_000);
     check("what is typed while the screen is handed over reaches the program", () => waiting === 5 && term.unsentInput.typed === 0 && sent.join("") === "onetyped!", () => ({ waiting, sent }));
     await kept;
+    term.dispose();
+  }
+
+  {
+    const { term, sent } = open(host);
+    await written(term, " ");
+    void written(term, "\x1b[?2026h\x1b[6n");
+    let answered = 0;
+    await term.serialize().then(() => { answered = sent.length; });
+    check("a question in an update that is still held is answered before the screen is handed over", () => answered === 1 && /^\x1b\[\d+;\d+R$/.test(sent[0]), () => ({ answered, sent }));
     term.dispose();
   }
 

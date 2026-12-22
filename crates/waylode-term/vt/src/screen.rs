@@ -211,8 +211,8 @@ pub(crate) struct Screen {
     /// That update was opened by the last sequence handled: the rows are still the finished picture before it.
     pub(crate) update_untouched: bool,
     pub(crate) updates: u64,
-    /// Cells written since the last [`feed_to_update`](crate::Terminal::feed_to_update) began by
-    /// sequences that write many, about 3 ns each.
+    /// Cells written since the last [`rest`](crate::Terminal::rest) by sequences that write many,
+    /// about 3 ns each.
     pub(crate) work: usize,
     pub(crate) links: Links,
     pub(crate) anchors: Anchors,
@@ -225,6 +225,7 @@ pub(crate) struct Screen {
     pub(crate) stamps: Slot<u64>,
     pub(crate) revision: u64,
     pub(crate) epoch: u64,
+    pub(crate) switches: u64,
     pub(crate) numbering: u32,
     /// Counts the times a row came back out of history, where it may then change.
     pub(crate) reopened: u64,
@@ -267,6 +268,7 @@ impl Screen {
             stamps: Slot::new(0),
             revision: 0,
             epoch: 0,
+            switches: 0,
             numbering: 0,
             reopened: 0,
         }
@@ -446,6 +448,7 @@ impl Screen {
             focused: self.focused.clone(),
             revision: self.revision + 1,
             epoch: self.epoch,
+            switches: self.switches,
             numbering: self.numbering,
             reopened: self.reopened + 1,
             ..blank

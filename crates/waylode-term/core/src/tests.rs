@@ -603,11 +603,12 @@ fn resizing_rows_keeps_the_content_and_a_new_width_keeps_the_distance() {
 }
 
 #[test]
-fn the_alternate_screen_has_no_history_and_leaves_the_view_at_the_bottom() {
+fn the_alternate_screen_has_no_history_and_the_view_comes_back_to_where_it_was() {
     let mut rig = Rig::new(TestGrid::numbered(5, 20, 100, 50));
-    rig.view.scroll_by_px(&rig.grid, 100.0);
-    rig.view.wheel(&rig.grid, 100.0, rig.now);
+    rig.view.scroll_by_px(&rig.grid, 103.0);
     rig.draw();
+    let (before, top) = (rig.view.position(), rig.gpu.text(0));
+    rig.view.wheel(&rig.grid, 100.0, rig.now);
     rig.grid.set_alt(true);
     assert_eq!(rig.view.follow(&rig.grid), Moved::Replaced);
     rig.frame();
@@ -619,8 +620,44 @@ fn the_alternate_screen_has_no_history_and_leaves_the_view_at_the_bottom() {
     assert!(rig.view.is_at_bottom());
     rig.grid.set_alt(false);
     rig.frame();
-    assert_eq!(rig.gpu.text(4), "49");
+    assert_eq!((rig.view.position(), rig.gpu.text(0)), (before, top));
     rig.matches_scratch().expect("same picture");
+    // Up and away again between two frames, with output around it.
+    rig.grid.print("one");
+    rig.grid.set_alt(true);
+    rig.grid.set_alt(false);
+    rig.grid.print("two");
+    rig.frame();
+    assert_eq!(rig.view.position().rows, before.rows + 2);
+    // Its history is gone: there is nothing to come back to.
+    rig.grid.set_alt(true);
+    rig.frame();
+    rig.grid.set_alt(false);
+    rig.grid.clear_history();
+    rig.frame();
+    assert!(rig.view.is_at_bottom());
+    // From the bottom it comes back to the bottom.
+    rig.grid.set_alt(true);
+    rig.frame();
+    rig.grid.set_alt(false);
+    rig.grid.print("three");
+    rig.frame();
+    assert!(rig.view.is_at_bottom());
+}
+
+#[test]
+fn a_glide_to_the_bottom_that_a_program_cuts_off_counts_as_there() {
+    let mut rig = Rig::new(TestGrid::numbered(5, 20, 100, 50));
+    rig.view.scroll_by_px(&rig.grid, 400.0);
+    rig.frame();
+    rig.view.glide_to_bottom(&rig.grid, rig.now);
+    rig.frame();
+    assert!(!rig.view.is_at_bottom());
+    rig.grid.set_alt(true);
+    rig.frame();
+    rig.grid.set_alt(false);
+    rig.frame();
+    assert!(rig.view.is_at_bottom());
 }
 
 #[test]

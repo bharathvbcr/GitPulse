@@ -144,6 +144,16 @@ impl ScrollState {
         self.glide.is_some()
     }
 
+    /// Where the view is, or the bottom if it is on its way there.
+    pub(crate) fn place(&self) -> ScrollPosition {
+        match self.glide {
+            Some(Glide {
+                to_bottom: true, ..
+            }) => ScrollPosition::BOTTOM,
+            _ => self.position,
+        }
+    }
+
     /// Jumps to a whole row and stops any glide.
     pub(crate) fn jump_to_row(&mut self, rows: usize, max_rows: usize) {
         self.glide = None;
@@ -151,6 +161,17 @@ impl ScrollState {
             rows: rows.min(max_rows),
             sub_px: 0.0,
         };
+    }
+
+    /// Puts the view where it was, and stops any glide. A cell that has shrunk since loses the pixels.
+    pub(crate) fn rest_at(&mut self, position: ScrollPosition, cell_h: f64, max_rows: usize) {
+        self.glide = None;
+        let whole = position.sub_px >= cell_h;
+        self.position = ScrollPosition {
+            sub_px: if whole { 0.0 } else { position.sub_px },
+            ..position
+        };
+        self.settle(cell_h, max_rows);
     }
 
     /// Trackpad and momentum deltas: one to one, no smoothing. Takes over from a glide.

@@ -17,7 +17,7 @@ function setup(host: HTMLElement, open = true) {
   let receive: (message: FromWorker) => void = () => {};
   const term = new RustTerminal(
     { post: (message) => { sent.push(message); }, listen: (_id, run) => { receive = run; return () => {}; } },
-    { fontFamily: "monospace", fontSize: 13, lineHeight: 1.15, scrollback: 1000, theme: {}, macOptionIsMeta: false, smooth: true, mac: true, openLink: () => {} },
+    { fontFamily: "monospace", fontSize: 13, lineHeight: 1.15, scrollback: 1000, theme: {}, macOptionIsMeta: false, smooth: true, mac: true, openLink: () => {}, hoverLink: () => {} },
   );
   if (open) term.open(host);
   return {
@@ -56,6 +56,16 @@ export async function pageChecks(host: HTMLElement, check: (name: string, assert
     check("every write's credit is released when the worker dies", () => done.join() === "a,b", () => done);
     const answers = [await asked, await term.find("x", { caseSensitive: false, backwards: false, incremental: false })];
     check("a question to a dead worker is answered, not left waiting", () => answers.every((a) => a === null));
+    term.dispose();
+  }
+  {
+    const { term, receive } = setup(host);
+    term.input("x");
+    receive({ t: "failed", id: term.id, reason: "gone", alive: false });
+    const began = performance.now();
+    await term.inputSent(1_000);
+    const took = performance.now() - began;
+    check("nobody waits for a dead worker to take the input", () => took < 500 && term.unsentInput.typed === 1, () => JSON.stringify({ took, unsent: term.unsentInput }));
     term.dispose();
   }
   {

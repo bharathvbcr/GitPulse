@@ -71,10 +71,14 @@ impl Source<'_> {
 /// How many cells of row `at` of a logical line belong to its text. A blank last column in front of a
 /// wide character is where that one did not fit.
 fn text_len(lines: &[Line], at: usize, cols: usize) -> usize {
-    let line = &lines[at];
-    let Some(next) = lines.get(at + 1) else {
-        return line.trimmed().min(cols);
-    };
+    match lines.get(at + 1) {
+        Some(next) => full(&lines[at], next, cols),
+        None => lines[at].trimmed().min(cols),
+    }
+}
+
+/// The same for a row that `next` continues.
+fn full(line: &Line, next: &Line, cols: usize) -> usize {
     let last = line.cell(cols - 1);
     if !last.has_content() && last.width() == 1 && next.cell(0).width() == 2 {
         cols - 1
@@ -114,6 +118,34 @@ fn cut(line: &mut Line, cols: usize) {
 }
 
 impl Screen {
+    /// Where row `index` stands in the line that wraps over it: that line's first row, and the cells of
+    /// its text in front of `index`. Both outlast a change of width.
+    pub(crate) fn place_of(&self, index: usize) -> (usize, usize) {
+        let (mut start, mut cells) = (index, 0);
+        while start > 0 && self.is_wrapped(start) {
+            start -= 1;
+            cells += self.cells_of(start);
+        }
+        (start, cells)
+    }
+
+    /// The row with cell `cells` of the line that begins at row `start`.
+    pub(crate) fn row_at(&self, start: usize, mut cells: usize) -> usize {
+        let mut row = start;
+        while self.is_wrapped(row + 1) && cells >= self.cells_of(row) {
+            cells -= self.cells_of(row);
+            row += 1;
+        }
+        row
+    }
+
+    fn cells_of(&self, index: usize) -> usize {
+        match (self.row(index), self.row(index + 1)) {
+            (Some(line), Some(next)) => full(&line, &next, self.cols),
+            _ => self.cols,
+        }
+    }
+
     pub(crate) fn resize(&mut self, cols: usize, rows: usize) {
         if (cols, rows) == (self.cols, self.rows) {
             return;

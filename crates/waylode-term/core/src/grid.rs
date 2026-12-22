@@ -320,6 +320,12 @@ pub trait TermGrid {
     /// became active, columns changed (reflow), or history was cleared.
     fn epoch(&self) -> u64;
 
+    /// How many of the changes of [`epoch`](Self::epoch) were only the other screen buffer becoming
+    /// active. Without them it says whether the main screen and its history are still the same.
+    fn switches(&self) -> u64 {
+        0
+    }
+
     /// The alternate screen is active. It has no history to scroll.
     fn alt_screen(&self) -> bool;
 

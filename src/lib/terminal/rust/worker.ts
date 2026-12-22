@@ -334,6 +334,8 @@ function handle(engine: Engine, message: ToWorker, itsTurn = false) {
       x.pane_settle(at);
       if (!settled(pane)) { pane.waiting.unshift(message); return; }
       if (message.t === "clear") { x.pane_clear(at); break; }
+      // What was held back may ask something: once the screen is handed over, nobody passes the answer on.
+      pane.report(false);
       const bytes = engine.serialize(at);
       send({ t: "serialized", id, request: message.request, bytes }, [bytes.buffer]);
       return;

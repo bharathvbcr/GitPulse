@@ -422,6 +422,7 @@
   import {
     linksForRow,
     resolveLinkAction,
+    splitAtHost,
     type LinkBuffer,
     type LinkRange,
     type ResolveLinkOptions,
@@ -754,7 +755,7 @@
   let scrollFeel: ScrollFeel | null = null;
   /** What the pointer is currently over, shown in the footer so the target is
    * readable before the click rather than only after it. */
-  let hoveredLink = $state<string | null>(null);
+  let hoveredLink = $state<{ title: string; before: string; host: string; after: string } | null>(null);
   let hoveredLinkRaw: string | null = null;
   let hoveredLinkRange: LinkRange | null = null;
   /** Set once xterm is open in its container; a renderer can only attach after. */
@@ -1354,13 +1355,21 @@
   }
 
   /** Hover text for a link, so the target is readable before it is clicked. */
-  function linkTitle(text: string): string {
+  function linkTitle(text: string) {
     const action = resolveLinkInSession(text);
-    return formatTerminalLinkTitle(action, {
+    const title = formatTerminalLinkTitle(action, {
       os: $hostPlatform.os,
       canSplit: Boolean(onOpenFileSplit),
       browserSession: action.kind === "url" && opensInBrowserSession(action.url),
     });
+    return { title, ...(action.kind === "url" ? splitAtHost(title) : { before: "", host: "", after: title }) };
+  }
+
+  /** The status row says where the link under the pointer goes; null: there is none. */
+  function hoverLink(target: string | null, range: LinkRange | null = null) {
+    hoveredLinkRaw = target;
+    hoveredLinkRange = range;
+    hoveredLink = target === null ? null : linkTitle(target);
   }
 
   function pointerTerminalCell(event: MouseEvent): { row1: number; col1: number } | null {
@@ -1467,6 +1476,7 @@
       macOptionIsMeta: macOptionOptions(os, prefs.terminalOptionAsMeta).macOptionIsMeta,
       smooth: prefs.terminalSmoothWheel && !prefersReducedMotion(), mac: os === "macos",
       openLink: (event, uri) => { void activateLink(uri, event); },
+      hoverLink: (link) => hoverLink(link?.uri ?? null, link?.range),
     });
     created.onSlow((slow) => { engineSilent = slow; });
     created.onFailure((reason) => { void fallBackToXterm(reason); });
@@ -1515,6 +1525,7 @@
     const lost = from.unsentInput;
     leaving = null;
     from.dispose();
+    hoverLink(null);
     if (disposed) return;
     // Nothing below waits until the new terminal stands, so no output can fall between the two.
     const shownAgain = kept === null ? showAgain() : null;
@@ -1586,6 +1597,8 @@
        */
       linkHandler: {
         activate: (event, text) => { void activateLink(text, event); },
+        hover: (_event, text, range) => hoverLink(text, range),
+        leave: () => hoverLink(null),
         allowNonHttpProtocols: false,
       },
     });
@@ -1638,8 +1651,8 @@
             range: link.range,
             text: link.text,
             activate: (event, text) => { void activateLink(text, event); },
-            hover: () => { hoveredLinkRaw = link.text; hoveredLinkRange = link.range; hoveredLink = linkTitle(link.text); },
-            leave: () => { hoveredLinkRaw = null; hoveredLinkRange = null; hoveredLink = null; },
+            hover: () => hoverLink(link.text, link.range),
+            leave: () => hoverLink(null),
           })) : undefined);
         } catch {
           // A buffer read that races a reset must not break linkification for
@@ -1682,6 +1695,8 @@
     // pacing from inside the session. The answer goes back as the terminal's
     // own reply, not as typing; see diagnostics/frameProbe.ts.
     created.parser.registerOscHandler(FRAME_PROBE_OSC, (payload) => {
+      // Asked before this view: the program that did is not waiting, and the answer would be typed into another.
+      if (replaying) return true;
       const reply = handleFrameProbeCommand(frameProbe, payload);
       if (reply) created.input(reply, false);
       return true;
@@ -3934,11 +3949,7 @@
     if (active) reveal();
     // A hover label left over from before the switch names a link the pointer
     // is no longer on, in a tab that may not even be visible.
-    else {
-      hoveredLink = null;
-      hoveredLinkRaw = null;
-      hoveredLinkRange = null;
-    }
+    else hoverLink(null);
   });
 
   $effect(() => {
@@ -4423,7 +4434,10 @@
       {:else if hoveredLink}
         <!-- Same row, so revealing a link target never resizes the grid. -->
         <ExternalLink size={11} class="text-accent shrink-0" aria-hidden="true" />
-        <span class="text-micro text-textMuted truncate" title={hoveredLink}>{hoveredLink}</span>
+        <!-- The path is cut first, then the host, from its left: its end says whose site it is. -->
+        <span data-terminal-link class="flex flex-1 min-w-0 text-micro text-textMuted" title={hoveredLink.title}>
+          <span class="flex shrink-0 max-w-full"><span class="shrink-0">{hoveredLink.before}</span><span dir="rtl" class="min-w-0 truncate"><bdi dir="ltr">{hoveredLink.host}</bdi></span></span><span class="flex-1 min-w-0 truncate">{hoveredLink.after}</span>
+        </span>
       {:else}
         {@const liveSubdir = activeCwdSubdir ?? startDir ?? ""}
         <span class="w-1.5 h-1.5 rounded-full {lastExitCode !== null && lastExitCode !== 0 ? 'bg-danger' : 'bg-ok'} shrink-0" aria-hidden="true"></span>
