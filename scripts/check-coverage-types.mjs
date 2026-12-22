@@ -489,13 +489,6 @@ export const CONTRACTS = Object.freeze([
     tsPath: ts("repos", "storeTypes.ts"),
     structs: ["BatchResolvedRepoItem"],
   },
-  // Unified research runtime status (`cmd_research_runtime_status`).
-  {
-    label: "research-runtime",
-    rustPath: rust("engine", "research_runtime", "mod.rs"),
-    tsPath: ts("ipc", "researchRuntime.ts"),
-    structs: ["ResearchStudyStatus", "ResearchRuntimeStatus"],
-  },
 ]);
 
 /**

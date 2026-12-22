@@ -36,9 +36,9 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         .to_string();
     crate::test_support::git_in(repo, &["update-ref", "refs/backup/save-1", &head_oid]);
 
-    // Inventory command sees both refs/gitpulse and refs/backup without mutating them.
-    let inv = tauri::async_runtime::block_on(cmd_non_standard_ref_inventory(repo_str.clone()))
-        .expect("cmd_non_standard_ref_inventory");
+    // Internal inventory helper sees both refs/gitpulse and refs/backup without mutating them.
+    let inv =
+        crate::ops::non_standard_ref_inventory(&repo_str).expect("non_standard_ref_inventory");
     assert!(inv.total_refs >= 2);
     assert!(inv
         .namespaces

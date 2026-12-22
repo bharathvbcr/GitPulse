@@ -26,7 +26,6 @@ import {
   MIN_RACE_CANDIDATES,
   normalizeCandidateSpecs,
   promoteBestOfNWinner,
-  recordBestOfNCandidateRun,
   startBestOfNRace,
   syncMatrixWithRaceUpdate,
   verifyBestOfNCandidate,
@@ -184,17 +183,6 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_cancel", {
       repoPath: "/repo",
       raceId: "race-1",
-    });
-
-    invokeMock.mockResolvedValueOnce({ id: "race-1", status: "ready_for_selection" });
-    await recordBestOfNCandidateRun("/repo", "race-1", "cand-1", 4200, 0.05, null);
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_record_run", {
-      repoPath: "/repo",
-      raceId: "race-1",
-      candidateId: "cand-1",
-      durationMs: 4200,
-      costUsd: 0.05,
-      error: null,
     });
 
     invokeMock.mockResolvedValueOnce({ files: [] });

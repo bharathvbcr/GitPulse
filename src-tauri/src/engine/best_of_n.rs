@@ -3096,34 +3096,6 @@ pub async fn cmd_best_of_n_cancel(
     .await
 }
 
-/// Wave-3 IPC helper: records a candidate's run metrics (duration, USD spend,
-/// optional error) and refreshes its diff metrics and race status.
-#[cfg(feature = "gui")]
-#[tauri::command(async)]
-pub async fn cmd_best_of_n_record_run(
-    app: tauri::AppHandle,
-    repo_path: String,
-    race_id: String,
-    candidate_id: String,
-    duration_ms: u64,
-    cost_usd: f64,
-    error: Option<String>,
-) -> Result<BestOfNRaceView, IpcError> {
-    shared_coordinator().ensure_tauri_emitter(&app);
-    crate::commands::off_thread(move || {
-        let updated = shared_coordinator().record_candidate_run_in_repo(
-            &repo_path,
-            &race_id,
-            &candidate_id,
-            duration_ms,
-            cost_usd,
-            error,
-        )?;
-        Ok(updated.to_view())
-    })
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

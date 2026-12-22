@@ -406,13 +406,6 @@ pub async fn cmd_restore_turn_checkpoint(
     .await
 }
 
-#[tauri::command(async)]
-pub async fn cmd_non_standard_ref_inventory(
-    repo_path: String,
-) -> Result<crate::ops::NonStandardRefInventory, IpcError> {
-    off_thread(move || crate::ops::non_standard_ref_inventory(&repo_path)).await
-}
-
 #[cfg(test)]
 #[path = "refs_tests.rs"]
 mod tests;

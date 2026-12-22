@@ -14,7 +14,6 @@ import type {
   EnterprisePostureFloor,
   FloorTrustLevel,
   FloorViolation,
-  HostResignPushResult,
   IsolationPolicy,
   IsolationPosture,
   ReconcileReport,
@@ -253,41 +252,5 @@ export async function loadEgressAuditLog(limit = 50): Promise<EgressAuditEntry[]
       error: err instanceof Error ? err.message : String(err),
     }));
     return [];
-  }
-}
-
-export interface ResignAndPushLaneParams {
-  repoPath: string;
-  laneBranch: string;
-  baseCommit?: string;
-  remote?: string;
-  remoteBranch?: string;
-  signCommits?: boolean;
-}
-
-/**
- * Re-signs unsigned lane commits on the host using the user's host Git signing
- * configuration and optionally pushes the lane branch from the host.
- */
-export async function resignAndPushLane(
-  params: ResignAndPushLaneParams,
-): Promise<HostResignPushResult | null> {
-  if (!isTauri() || !params.repoPath.trim() || !params.laneBranch.trim()) return null;
-  store.update((s) => ({ ...s, error: null }));
-  try {
-    return await invoke<HostResignPushResult>("cmd_isolation_resign_and_push_lane", {
-      repoPath: params.repoPath,
-      laneBranch: params.laneBranch,
-      baseCommit: params.baseCommit ?? null,
-      remote: params.remote ?? null,
-      remoteBranch: params.remoteBranch ?? null,
-      signCommits: params.signCommits ?? true,
-    });
-  } catch (err) {
-    store.update((s) => ({
-      ...s,
-      error: err instanceof Error ? err.message : String(err),
-    }));
-    return null;
   }
 }
