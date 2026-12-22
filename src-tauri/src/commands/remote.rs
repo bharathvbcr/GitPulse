@@ -97,20 +97,15 @@ pub async fn cmd_set_git_identity(
 pub async fn cmd_fetch(
     repo_path: String,
     remote: Option<String>,
+    options: Option<FetchOptions>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let argv: Vec<String> = match remote.as_deref() {
-            Some(remote) => vec!["git".into(), "fetch".into(), remote.into()],
-            None => vec![
-                "git".into(),
-                "fetch".into(),
-                "--all".into(),
-                "--prune".into(),
-            ],
-        };
+        let options = options.unwrap_or_default();
+        options.validate()?;
+        let argv = GitWriter::fetch_argv(remote.as_deref(), &options);
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = GitWriter::fetch(&repo_path, remote.as_deref())?;
+        let output = GitWriter::fetch_with(&repo_path, remote.as_deref(), &options)?;
         Ok(Guarded { policy, output })
     })
     .await

@@ -365,9 +365,8 @@
     }
   }
 
-  async function leaveForTools() {
+  function leaveForTools() {
     if (!tour.dismiss()) return;
-    await tick();
     onTools();
   }
 

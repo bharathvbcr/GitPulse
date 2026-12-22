@@ -5,6 +5,7 @@
   import { onMount, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import {
+    AlertTriangle,
     Award,
     Copy,
     Download,
@@ -20,9 +21,11 @@
     X,
     XCircle,
   } from "@lucide/svelte";
+  import { fade, scale } from "svelte/transition";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import {
     applyBestOfNRaceUpdate,
+    BEST_OF_N_PROVIDERS,
     BEST_OF_N_UPDATED_EVENT,
     cancelBestOfNRace,
     compareBestOfNRace,
@@ -33,6 +36,7 @@
     formatPromotionOutcome,
     getBestOfNCandidateCompareDiff,
     getBestOfNCandidateCompareFiles,
+    getCandidatePromotionState,
     listBestOfNRaces,
     listCampaigns,
     MAX_RACE_CANDIDATES,
@@ -55,11 +59,15 @@
   import { canCancelRace, confirmCancelRace, savedLaneNotes } from "../../campaigns/retiredLanes";
   import type { CompareFiles } from "../../diff/compareTypes";
   import { createListenerTracker } from "../../dom/listenerTracker";
+  import { portal } from "../../dom/portal";
   import { isTauri } from "../../platform";
   import type { DiffPayload } from "../../repos/storeTypes";
   import { currentRepoPath } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
+  import { trapFocus } from "../../ui/focusTrap";
   import { formatError } from "../../ui/formatError";
+  import { LAYERS } from "../../ui/layers";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import Checkbox from "../Checkbox.svelte";
 
   let {
@@ -111,6 +119,21 @@
     { label: "Codex", provider: "codex", model: null },
   ]);
 
+  interface PendingPromotion {
+    raceId: string;
+    raceTitle: string;
+    baseOid: string;
+    candidateId: string;
+    candidateLabel: string;
+    branch: string;
+    dirtyFiles: number;
+    losingCount: number;
+    overrideCi: boolean;
+  }
+
+  let pendingPromotion = $state<PendingPromotion | null>(null);
+  let overrideCiConfirmed = $state(false);
+
   let refreshGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
   let eventCompareGuard: AsyncGuard | null = null;
@@ -133,6 +156,8 @@
     cancellingRaceId = null;
     loading = false;
     busy = false;
+    pendingPromotion = null;
+    overrideCiConfirmed = false;
     closeDiffInspector();
   }
 
@@ -201,6 +226,12 @@
       inspectedRaceId === payload.race.id
     ) {
       closeDiffInspector();
+    }
+    if (
+      (payload.race.status === "cancelled" || payload.race.status === "promoted") &&
+      pendingPromotion?.raceId === payload.race.id
+    ) {
+      closePromoteDialog(true);
     }
     if (payload.race.status === "ready_for_selection") {
       void refreshMatrixForEvent(repo, payload.race.id);
@@ -437,6 +468,9 @@
       if (inspectedRaceId === raceId) {
         closeDiffInspector();
       }
+      if (pendingPromotion?.raceId === raceId) {
+        closePromoteDialog(true);
+      }
       notice =
         updated.status === "promoted"
           ? `Removed the remaining worktrees of race "${updated.title}".`
@@ -571,7 +605,51 @@
     }));
   }
 
-  async function handlePromoteWinner(raceId: string, candidateId: string) {
+  function openPromoteDialog(
+    race: BestOfNRaceView,
+    row: ComparisonRow,
+    overrideCi: boolean,
+  ) {
+    const losingCount = race.candidates.filter(
+      (cand) => cand.id !== row.candidate_id && cand.status !== "retired",
+    ).length;
+    pendingPromotion = {
+      raceId: race.id,
+      raceTitle: race.title,
+      baseOid: race.base_oid,
+      candidateId: row.candidate_id,
+      candidateLabel: row.label,
+      branch: row.branch,
+      dirtyFiles: row.dirty_files ?? 0,
+      losingCount,
+      overrideCi,
+    };
+    overrideCiConfirmed = false;
+  }
+
+  function closePromoteDialog(force = false) {
+    if (busy && !force) return;
+    pendingPromotion = null;
+    overrideCiConfirmed = false;
+  }
+
+  async function confirmPromoteWinner() {
+    const target = pendingPromotion;
+    if (!target || busy) return;
+    if (target.overrideCi && !overrideCiConfirmed) return;
+    await handlePromoteWinner(
+      target.raceId,
+      target.candidateId,
+      target.overrideCi ? false : undefined,
+    );
+    closePromoteDialog(true);
+  }
+
+  async function handlePromoteWinner(
+    raceId: string,
+    candidateId: string,
+    requireCiPass?: boolean,
+  ) {
     const repo = $currentRepoPath;
     if (!repo) return;
     busy = true;
@@ -579,7 +657,12 @@
     warning = null;
     notice = null;
     try {
-      const { race: updated, report } = await promoteBestOfNWinner(repo, raceId, candidateId);
+      const { race: updated, report } = await promoteBestOfNWinner(
+        repo,
+        raceId,
+        candidateId,
+        requireCiPass,
+      );
       if ($currentRepoPath !== repo) return;
       races = races.map((r) => (r.id === updated.id ? updated : r));
       const refreshed = await compareBestOfNRace(repo, raceId).catch(() => null);
@@ -799,7 +882,16 @@
         {#each raceCandidates as candidate, idx (`${idx}`)}
           <div class="gp-card px-2 py-1 text-micro flex items-center gap-1.5 bg-surface" data-testid="race-candidate-row">
             <input type="text" class="gp-field w-28" bind:value={raceCandidates[idx]!.label} aria-label="Candidate label" data-testid="candidate-label-input" />
-            <input type="text" class="gp-field w-20" bind:value={raceCandidates[idx]!.provider} aria-label="Candidate provider" data-testid="candidate-provider-input" />
+            <select
+              class="gp-select"
+              bind:value={raceCandidates[idx]!.provider}
+              aria-label="Candidate provider"
+              data-testid="candidate-provider-select"
+            >
+              {#each BEST_OF_N_PROVIDERS as provider (provider)}
+                <option value={provider}>{provider}</option>
+              {/each}
+            </select>
             <input
               type="text"
               class="gp-field w-36"
@@ -925,6 +1017,7 @@
                     {@const isRecommended = matrix?.recommended_winner_id === c.candidate_id}
                     {@const uncommitted = uncommittedLabel(c)}
                     {@const isClosed = race.status === "promoted" || race.status === "cancelled"}
+                    {@const promo = getCandidatePromotionState(c)}
                     <tr class="hover:bg-surfaceHover/40" data-testid="best-of-n-candidate">
                       <td class="py-1.5 pr-3 font-mono text-micro">
                         <span
@@ -1012,13 +1105,27 @@
                           {#if race.winner_id === c.candidate_id}
                             <span class="gp-chip" data-tone="ok"><Award size={10} /> Winner</span>
                           {:else if !isClosed}
+                            {#if promo.canOverrideCi}
+                              <button
+                                type="button"
+                                class="gp-btn"
+                                data-size="sm"
+                                disabled={busy || verifyingKey !== null}
+                                title="Promote without passing CI (requires confirmation)"
+                                onclick={() => openPromoteDialog(race, c, true)}
+                                data-testid="promote-override-ci-btn"
+                              >
+                                Override CI
+                              </button>
+                            {/if}
                             <button
                               type="button"
                               class="gp-btn"
                               data-variant="primary"
                               data-size="sm"
-                              disabled={busy || verifyingKey !== null}
-                              onclick={() => void handlePromoteWinner(race.id, c.candidate_id)}
+                              disabled={busy || verifyingKey !== null || !promo.canPromote}
+                              title={promo.reason ?? undefined}
+                              onclick={() => openPromoteDialog(race, c, false)}
                               data-testid="promote-winner-btn"
                             >
                               Promote Winner
@@ -1110,3 +1217,139 @@
     {/if}
   {/if}
 </section>
+
+{#if pendingPromotion}
+  <div
+    use:portal={"body"}
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="promote-winner-dialog-title"
+    aria-describedby="promote-winner-dialog-description"
+    aria-busy={busy}
+    tabindex="-1"
+    in:fade|global={backdropFade()}
+    out:fade|global={backdropFadeOut()}
+    class="gp-scrim bg-black/40 flex items-center justify-center p-4 gp-gpu"
+    style="z-index: {LAYERS.MODAL}"
+    data-testid="promote-winner-dialog"
+    onclick={(event) => event.target === event.currentTarget && closePromoteDialog()}
+    onkeydown={(event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closePromoteDialog();
+      }
+    }}
+  >
+    <div
+      use:trapFocus
+      in:scale|global={cardScale()}
+      out:scale|global={cardScaleOut()}
+      class="gp-card gp-gpu w-full max-w-md rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs"
+    >
+      <div class="px-5 pt-4 pb-3 flex items-center justify-between gap-3">
+        <h2 id="promote-winner-dialog-title" class="text-sm font-semibold text-textPrimary">
+          Confirm winner promotion
+        </h2>
+        <button
+          type="button"
+          class="gp-icon-btn shrink-0"
+          data-size="md"
+          aria-label="Close promotion dialog"
+          disabled={busy}
+          onclick={() => closePromoteDialog()}
+          data-testid="close-promote-dialog-btn"
+        >
+          <X size={15} />
+        </button>
+      </div>
+
+      <div class="px-5 pb-4 flex flex-col gap-3">
+        <div class="rounded-xl bg-background border border-edge p-3 flex flex-col gap-2">
+          <div class="flex items-center justify-between gap-3">
+            <span class="text-micro text-textMuted">Winner</span>
+            <span class="font-medium text-textPrimary truncate" data-testid="promote-dialog-winner-label">
+              {pendingPromotion.candidateLabel}
+            </span>
+          </div>
+          <div class="flex items-center justify-between gap-3">
+            <span class="text-micro text-textMuted">Source branch</span>
+            <code class="text-micro font-mono text-accent break-all text-right" data-testid="promote-dialog-winner-branch">
+              {pendingPromotion.branch}
+            </code>
+          </div>
+          <div class="flex items-center justify-between gap-3 pt-1">
+            <span class="text-micro text-textMuted">Race started at</span>
+            <code class="text-micro font-mono text-textPrimary bg-surface px-1.5 py-0.5 rounded border border-edge" data-testid="promote-dialog-base-oid">
+              {pendingPromotion.baseOid.slice(0, 8)}
+            </code>
+          </div>
+        </div>
+
+        <p
+          id="promote-winner-dialog-description"
+          class="gp-notice text-meta"
+          data-tone="warn"
+          data-testid="promote-dialog-retire-warning"
+        >
+          <AlertTriangle size={14} class="shrink-0 mt-0.5" />
+          <span>
+            Promotion merges this branch and permanently retires {pendingPromotion.losingCount} losing {pendingPromotion.losingCount === 1 ? "worktree and branch" : "worktrees and branches"}.
+          </span>
+        </p>
+
+        {#if pendingPromotion.dirtyFiles > 0}
+          <p class="gp-notice text-meta" data-tone="warn" data-testid="promote-dialog-dirty-warning">
+            <AlertTriangle size={14} class="shrink-0 mt-0.5" />
+            <span>
+              This candidate has {pendingPromotion.dirtyFiles} uncommitted {pendingPromotion.dirtyFiles === 1 ? "file" : "files"} in its worktree. Uncommitted and untracked files that aren't ignored will be committed to the branch and merged too.
+            </span>
+          </p>
+        {/if}
+
+        {#if pendingPromotion.overrideCi}
+          <p class="gp-notice text-meta" data-tone="danger" role="alert" data-testid="promote-dialog-ci-override-warning">
+            <AlertTriangle size={14} class="shrink-0 mt-0.5" />
+            <span>
+              CI verification has not passed for this candidate. Promoting without passing CI skips the verification gate.
+            </span>
+          </p>
+          <Checkbox
+            label="Promote without passing CI verification"
+            description="I understand CI checks have not passed and want to merge this candidate anyway."
+            checked={overrideCiConfirmed}
+            disabled={busy}
+            testId="promote-override-ci-checkbox"
+            onchange={(next) => {
+              overrideCiConfirmed = next;
+            }}
+          />
+        {/if}
+      </div>
+
+      <div class="px-5 py-3.5 bg-background/60 flex items-center justify-end gap-2">
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={busy}
+          onclick={() => closePromoteDialog()}
+          data-testid="cancel-promote-dialog-btn"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant={pendingPromotion.overrideCi ? "danger" : "primary"}
+          data-size="sm"
+          disabled={busy || (pendingPromotion.overrideCi && !overrideCiConfirmed)}
+          onclick={() => void confirmPromoteWinner()}
+          data-testid="confirm-promote-dialog-btn"
+        >
+          {busy ? "Promoting…" : "Confirm Promotion"}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}

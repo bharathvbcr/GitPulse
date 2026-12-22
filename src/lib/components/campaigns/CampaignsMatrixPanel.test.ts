@@ -10,8 +10,10 @@ import { fileURLToPath } from "node:url";
 import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
 import {
   applyBestOfNRaceUpdate,
+  BEST_OF_N_PROVIDERS,
   BEST_OF_N_UPDATED_EVENT,
   formatPromotionOutcome,
+  getCandidatePromotionState,
   MAX_RACE_CANDIDATES,
   MIN_RACE_CANDIDATES,
   normalizeCandidateSpecs,
@@ -460,5 +462,115 @@ describe("CampaignsMatrixPanel", () => {
     expect(outcome.notice).toContain("2 commits merged into main");
     expect(outcome.warning).toContain("Winner worktree could not be removed cleanly.");
     expect(outcome.warning).toContain("Branch could not be deleted.");
+  });
+
+  it("renders a constrained gp-select provider picker with only claude and codex options", () => {
+    const { body } = render(CampaignsMatrixPanel, {
+      props: { active: false, initialTab: "races" },
+    });
+    expect(body).not.toContain('data-testid="candidate-provider-input"');
+    const selects = body.match(/<select[^>]*data-testid="candidate-provider-select"[^>]*>[\s\S]*?<\/select>/g) ?? [];
+    expect(selects).toHaveLength(2);
+    for (const selectHtml of selects) {
+      expect(selectHtml).toContain('class="gp-select"');
+      const optionValues = [...selectHtml.matchAll(/<option[^>]*value="([^"]+)"/g)].map((m) => m[1]);
+      expect(optionValues).toEqual([...BEST_OF_N_PROVIDERS]);
+    }
+    expect(() =>
+      normalizeCandidateSpecs([{ label: "Unsupported", provider: "gemini", model: null }]),
+    ).toThrow(/Unsupported Best-of-N provider/);
+  });
+
+  it("gates Promote Winner by candidate readiness with tooltips and exposes CI-override only for completed unverified/failed candidates", () => {
+    expect(source).toContain("getCandidatePromotionState(c)");
+    expect(source).toContain("disabled={busy || verifyingKey !== null || !promo.canPromote}");
+    expect(source).toContain("title={promo.reason ?? undefined}");
+    expect(source).toContain("onclick={() => openPromoteDialog(race, c, false)}");
+    expect(source).toContain("{#if promo.canOverrideCi}");
+    expect(source).toContain('data-testid="promote-override-ci-btn"');
+    expect(source).toContain("onclick={() => openPromoteDialog(race, c, true)}");
+    // Direct unconfirmed promotion from the row button must no longer exist.
+    expect(source).not.toContain("onclick={() => void handlePromoteWinner(race.id, c.candidate_id)}");
+
+    // Verify readiness helper behavior for running, unverified, CI-failed, and ready candidates.
+    const running = getCandidatePromotionState({ status: "running", ci_passed: null });
+    expect(running.canPromote).toBe(false);
+    expect(running.canOverrideCi).toBe(false);
+    expect(running.reason).toBeTruthy();
+
+    const verifying = getCandidatePromotionState({ status: "verifying", ci_passed: null });
+    expect(verifying.canPromote).toBe(false);
+    expect(verifying.canOverrideCi).toBe(false);
+
+    const provisioned = getCandidatePromotionState({ status: "provisioned", ci_passed: null });
+    expect(provisioned.canPromote).toBe(false);
+    expect(provisioned.canOverrideCi).toBe(false);
+
+    const unverified = getCandidatePromotionState({ status: "completed", ci_passed: null });
+    expect(unverified.canPromote).toBe(false);
+    expect(unverified.canOverrideCi).toBe(true);
+    expect(unverified.reason).toContain("Verify CI");
+
+    const ciFailed = getCandidatePromotionState({ status: "completed", ci_passed: false });
+    expect(ciFailed.canPromote).toBe(false);
+    expect(ciFailed.canOverrideCi).toBe(true);
+    expect(ciFailed.reason).toContain("CI failed");
+
+    // The backend marks a candidate "failed" when Verify CI fails, so the override must cover it.
+    const failedCi = getCandidatePromotionState({ status: "failed", ci_passed: false });
+    expect(failedCi.canPromote).toBe(false);
+    expect(failedCi.canOverrideCi).toBe(true);
+    expect(failedCi.reason).toContain("CI failed");
+
+    // A run that failed without a CI verdict stays blocked.
+    const failedRun = getCandidatePromotionState({ status: "failed", ci_passed: null });
+    expect(failedRun.canPromote).toBe(false);
+    expect(failedRun.canOverrideCi).toBe(false);
+
+    const ready = getCandidatePromotionState({ status: "completed", ci_passed: true });
+    expect(ready.canPromote).toBe(true);
+    expect(ready.canOverrideCi).toBe(false);
+    expect(ready.reason).toBeNull();
+  });
+
+  it("routes promotion through a focus-trapped confirmation dialog with CI-override checkbox, dirty_files warning, and lifecycle cleanup", () => {
+    // Modal dialog wiring follows MergeBranchDialog accessibility pattern.
+    expect(source).toContain('use:portal={"body"}');
+    expect(source).toContain('role="dialog"');
+    expect(source).toContain('aria-modal="true"');
+    expect(source).toContain("use:trapFocus");
+    expect(source).toContain('data-testid="promote-winner-dialog"');
+    expect(source).toContain('event.key === "Escape"');
+    expect(source).toContain("event.target === event.currentTarget && closePromoteDialog()");
+
+    // Summary details, losing worktree warning, and dirty_files warning.
+    expect(source).toContain('data-testid="promote-dialog-winner-label"');
+    expect(source).toContain('data-testid="promote-dialog-winner-branch"');
+    expect(source).toContain('data-testid="promote-dialog-base-oid"');
+    expect(source).toContain('data-testid="promote-dialog-retire-warning"');
+    expect(source).toContain('data-testid="promote-dialog-dirty-warning"');
+    // promote_winner snapshots uncommitted files onto the branch before merging.
+    expect(source).not.toContain("Only committed changes on the branch will be merged");
+    expect(source).toContain("committed to the branch and merged too");
+    // base_oid is where the race started, not the commit being merged into.
+    expect(source).toContain("Race started at");
+    expect(source).not.toContain(">Merging into<");
+
+    // CI-override mode requires ticking a confirmation checkbox and passes requireCiPass = false.
+    expect(source).toContain('data-testid="promote-dialog-ci-override-warning"');
+    expect(source).toContain('testId="promote-override-ci-checkbox"');
+    expect(source).toContain("disabled={busy || (pendingPromotion.overrideCi && !overrideCiConfirmed)}");
+    expect(source).toContain("target.overrideCi ? false : undefined");
+
+    // Dialog state is cleared on repo switch and when active race is promoted or cancelled.
+    const resetIdx = source.indexOf("function resetRepoState()");
+    const resetBody = source.slice(resetIdx, source.indexOf("\n  async function ", resetIdx));
+    expect(resetBody).toContain("pendingPromotion = null;");
+    expect(resetBody).toContain("overrideCiConfirmed = false;");
+
+    const updateIdx = source.indexOf("function handleBestOfNUpdated(");
+    const updateBody = source.slice(updateIdx, source.indexOf("\n  $effect(", updateIdx));
+    expect(updateBody).toContain("pendingPromotion?.raceId === payload.race.id");
+    expect(updateBody).toContain("closePromoteDialog(true);");
   });
 });
