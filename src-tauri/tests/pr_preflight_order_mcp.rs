@@ -713,6 +713,7 @@ fn pr_execute_plan_refuses_an_untrusted_repo_on_every_surface() {
         None,
         None,
         None,
+        Default::default(),
         Some(pins.clone()),
         Some(0),
         None,
@@ -727,6 +728,7 @@ fn pr_execute_plan_refuses_an_untrusted_repo_on_every_surface() {
 
     // CLI: `wl pr execute`.
     let code = waylode_lib::cli::pr::run(waylode_lib::cli::pr::PrCommand::Execute {
+        dependency_policy: Default::default(),
         repo: Some(repo_str.clone()),
         plan_hash: plan_hash.clone(),
         approval_receipt: receipt.clone(),

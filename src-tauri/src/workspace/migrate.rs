@@ -616,8 +616,17 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
                 validate_terminal_sessions_jsonl(staged_path)?;
                 let dst = opts
                     .config_dir
-                    .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
-                install_plan.push((staged_path.clone(), dst, Some(0o600), false));
+                    .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+                if install_plan
+                    .iter()
+                    .any(|(_, planned, _, _)| *planned == dst)
+                {
+                    return Err("archive holds two terminal session stores".to_string());
+                }
+                let converted = staged_path.with_extension("converted.sqlite");
+                crate::terminal::session_ledger::convert_jsonl_to_sqlite(staged_path, &converted)?;
+                verify_sqlite_integrity(&converted)?;
+                install_plan.push((converted, dst, Some(0o600), true));
                 restored_stores.push("terminal-sessions.v1.jsonl".to_string());
             }
             StoreKind::StackLeaseJson
@@ -786,7 +795,8 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
     let term_db_live = opts
         .config_dir
         .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
-    if term_db_live.exists() {
+    let has_term_db = term_db_live.exists();
+    if has_term_db {
         let staged = staging
             .path()
             .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
@@ -805,7 +815,10 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
     if term_live.exists() {
         let staged = staging.path().join("terminal-sessions.v1.jsonl");
         let updated = rebind_terminal_sessions_staged(&term_live, &staged, &old_root, &new_root)?;
-        report.terminal_rows_updated += updated;
+        // Beside a database this file holds older copies of the same rows.
+        if !has_term_db {
+            report.terminal_rows_updated += updated;
+        }
         staged_swaps.push((staged, term_live, Some(0o600), false));
     }
 

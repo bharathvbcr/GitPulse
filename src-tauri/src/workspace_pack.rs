@@ -707,7 +707,10 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                 ),
                 PackEntryKind::TerminalSessionsJsonl => (
                     &opts.profile_dir,
-                    opts.profile_dir.join("terminal-sessions.v1.jsonl"),
+                    // Installed as the database it is converted to: a profile
+                    // that has one never reads the older file again.
+                    opts.profile_dir
+                        .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE),
                 ),
                 PackEntryKind::LedgerSqlite => {
                     (&dest_canon, dest_canon.join(".devcouncil/ledger.sqlite"))
@@ -785,13 +788,7 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                             &dest_canon,
                         )?;
                     install(folder, path, dest, Some(0o600))?;
-                    // A log left beside the replaced database must not be
-                    // replayed over the one just installed.
-                    for suffix in ["-wal", "-shm"] {
-                        let mut os = dest.as_os_str().to_os_string();
-                        os.push(suffix);
-                        let _ = fs::remove_file(PathBuf::from(os));
-                    }
+                    remove_sqlite_logs(dest);
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::TerminalSessionsJsonl => {
@@ -802,7 +799,11 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                             Some(&manifest.source_repo_root),
                             &dest_canon,
                         )?;
-                    install(folder, path, dest, None)?;
+                    let converted = path.with_extension("converted.sqlite");
+                    crate::terminal::session_ledger::convert_jsonl_to_sqlite(path, &converted)?;
+                    verify_sqlite_quick_check(&converted)?;
+                    install(folder, &converted, dest, Some(0o600))?;
+                    remove_sqlite_logs(dest);
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::DevmapSqlite => {
@@ -845,6 +846,16 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
 
     let _ = fs::remove_dir_all(&stage);
     result
+}
+
+/// Removes the logs a replaced database left beside it, which must not be
+/// replayed over the one just installed.
+fn remove_sqlite_logs(db_path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(os));
+    }
 }
 
 #[cfg(test)]
@@ -1069,17 +1080,19 @@ mod tests {
         );
 
         // Verify terminal session row was rebound to Repo B.
-        let term_b = fs::read_to_string(profile_b.join("terminal-sessions.v1.jsonl")).unwrap();
-        let parsed_row: serde_json::Value = serde_json::from_str(term_b.trim()).unwrap();
-        assert_eq!(
-            parsed_row["repo_path"].as_str().unwrap(),
-            repo_b_canon.to_string_lossy()
-        );
-        assert!(parsed_row["start_dir"].is_null());
-        assert_eq!(
-            parsed_row["cwd"].as_str().unwrap(),
-            repo_b_canon.join("crates/app").to_string_lossy()
-        );
+        let sessions_b = profile_b.join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+        let (repo_path, start_dir, cwd): (String, Option<String>, String) =
+            Connection::open(&sessions_b)
+                .unwrap()
+                .query_row(
+                    "SELECT repo_path, start_dir, cwd FROM session_ledger_rows",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+        assert_eq!(repo_path, repo_b_canon.to_string_lossy());
+        assert_eq!(start_dir, None);
+        assert_eq!(cwd, repo_b_canon.join("crates/app").to_string_lossy());
 
         // Verify unpacked devmap.sqlite was rebound to Repo B.
         let devmap_b = devmap_extract::paths::store_path(&repo_b_canon);

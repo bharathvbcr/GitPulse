@@ -398,7 +398,26 @@ impl PendingFlush {
             std::mem::take(&mut self.delete_ids),
         )
     }
+
+    /// Puts back what a failed write took. A change queued for the same row in
+    /// the meantime is newer and wins.
+    fn requeue(&mut self, upsert_ids: HashSet<String>, delete_ids: HashSet<String>) {
+        for id in upsert_ids {
+            if !self.delete_ids.contains(&id) {
+                self.upsert_ids.insert(id);
+            }
+        }
+        for id in delete_ids {
+            if !self.upsert_ids.contains(&id) {
+                self.delete_ids.insert(id);
+            }
+        }
+    }
 }
+
+/// How long the flusher waits after a write that failed, so a database that
+/// stays unwritable is retried without a busy loop.
+const FLUSH_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Thread-safe, bounded durable store for hosted terminal tab recovery rows.
 ///
@@ -2061,7 +2080,26 @@ impl SessionLedger {
                         break;
                     }
                 }
-                flush_dirty_to_sqlite(&db, &state, &pending_flush, [], [], path_for_log.as_deref());
+                if !flush_dirty_to_sqlite(
+                    &db,
+                    &state,
+                    &pending_flush,
+                    [],
+                    [],
+                    path_for_log.as_deref(),
+                ) {
+                    // Closing makes its own last attempt after this thread ends.
+                    let (lock, cvar) = &*pending_flush;
+                    let pending = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let (pending, _) = cvar
+                        .wait_timeout_while(pending, FLUSH_RETRY_DELAY, |p| !p.shutdown)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if pending.shutdown {
+                        break;
+                    }
+                }
             }) {
             Ok(handle) => {
                 *slot = Some(handle);
@@ -3365,6 +3403,8 @@ fn open_or_init_sqlite_store(
     })
 }
 
+/// Writes every queued row and the extra ones in one transaction. `false` when
+/// the write failed, in which case all of them are queued again.
 fn flush_dirty_to_sqlite(
     db: &Mutex<Connection>,
     state: &RwLock<LedgerState>,
@@ -3372,7 +3412,7 @@ fn flush_dirty_to_sqlite(
     extra_upserts: impl IntoIterator<Item = String>,
     extra_deletes: impl IntoIterator<Item = String>,
     path_for_log: Option<&Path>,
-) {
+) -> bool {
     // Lock order: `db` -> `pending_flush` (brief) -> `state.read()` (brief) -> SQLite I/O.
     // Neither `state` nor `pending_flush` is ever held across SQLite disk I/O.
     let mut conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3392,7 +3432,7 @@ fn flush_dirty_to_sqlite(
         delete_ids.insert(id);
     }
     if upsert_ids.is_empty() && delete_ids.is_empty() {
-        return;
+        return true;
     }
 
     // Snapshot the latest in-memory version of only the dirty rows so a
@@ -3452,16 +3492,62 @@ fn flush_dirty_to_sqlite(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<unknown>".to_owned())
         );
-    } else if let Some(path) = path_for_log {
+        // Nothing was written: the rows stay queued for the next write.
+        pending_flush
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .requeue(upsert_ids, delete_ids);
+        return false;
+    }
+    if let Some(path) = path_for_log {
         tighten_sqlite_sidecar_permissions(path);
     }
+    true
+}
+
+/// Opens a staged ledger database. It may come from someone else's archive, so
+/// nothing its schema names may run with this connection's rights.
+fn open_staged_ledger(db_path: &Path) -> Result<Connection, String> {
+    let conn =
+        Connection::open(db_path).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .and_then(|_| {
+            conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA cell_size_check = ON;")
+        })
+        .map_err(|e| format!("cannot configure {}: {e}", db_path.display()))?;
+    Ok(conn)
+}
+
+/// Builds the SQLite ledger an archived `terminal-sessions.v1.jsonl` stands for
+/// at `db_path`, which must not exist yet. A profile that already has a SQLite
+/// ledger never reads a JSONL file again, so installing the file would restore
+/// nothing.
+pub(crate) fn convert_jsonl_to_sqlite(jsonl_path: &Path, db_path: &Path) -> Result<(), String> {
+    let store = open_or_init_sqlite_store(db_path, Some(jsonl_path), None)?;
+    // One file is installed, so nothing may be left in the write-ahead log.
+    store
+        .conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map_err(|e| format!("cannot checkpoint {}: {e}", db_path.display()))
+        .and_then(|busy| {
+            if busy == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "cannot checkpoint {}: it is in use",
+                    db_path.display()
+                ))
+            }
+        })
 }
 
 /// Validates a staged SQLite session ledger file's schema version and row
 /// versions (`workspace/migrate.rs` export/import).
 pub(crate) fn validate_sqlite_session_ledger(db_path: &Path) -> Result<i64, String> {
-    let conn =
-        Connection::open(db_path).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
+    let conn = open_staged_ledger(db_path)?;
     let user_version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|e| format!("cannot read user_version of {}: {e}", db_path.display()))?;
@@ -3501,8 +3587,7 @@ pub(crate) fn rebind_sqlite_file_for_repo(
     let new_root_str = new_repo_root
         .to_str()
         .ok_or_else(|| "destination repository path is not valid UTF-8".to_owned())?;
-    let mut conn =
-        Connection::open(db_path).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
+    let mut conn = open_staged_ledger(db_path)?;
     let entries = load_sqlite_entries(&conn)?;
     let mut updated_entries: Vec<Entry> = Vec::new();
     for entry in entries {
@@ -3584,8 +3669,7 @@ pub(crate) fn rebind_sqlite_prefixes(
     new_root: &Path,
 ) -> Result<usize, String> {
     validate_sqlite_session_ledger(db_path)?;
-    let mut conn =
-        Connection::open(db_path).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
+    let mut conn = open_staged_ledger(db_path)?;
     let entries = load_sqlite_entries(&conn)?;
     let mut updated_entries: Vec<Entry> = Vec::new();
     for entry in entries {
@@ -5285,6 +5369,89 @@ mod tests {
                 .unwrap();
             assert_eq!(title.as_deref(), Some(format!("Task #{i}").as_str()));
         }
+    }
+
+    #[test]
+    fn a_failed_write_keeps_its_rows_queued() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SESSION_LEDGER_SCHEMA_SQL).unwrap();
+        conn.execute_batch(
+            "INSERT INTO session_ledger_meta (key, value) VALUES ('probe', '1');
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        let db = Mutex::new(conn);
+        let state = RwLock::new(LedgerState {
+            entries: Vec::new(),
+            load_error: None,
+            early_exits: std::collections::VecDeque::new(),
+        });
+        let pending = (Mutex::new(PendingFlush::default()), Condvar::new());
+        pending
+            .0
+            .lock()
+            .unwrap()
+            .enqueue([], ["row-queued".to_owned()]);
+
+        let extra = ["row-now".to_owned()];
+        assert!(!flush_dirty_to_sqlite(
+            &db,
+            &state,
+            &pending,
+            [],
+            extra,
+            None
+        ));
+        let kept = pending.0.lock().unwrap().delete_ids.clone();
+        assert_eq!(
+            kept,
+            HashSet::from(["row-queued".to_owned(), "row-now".to_owned()])
+        );
+
+        db.lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only = OFF;")
+            .unwrap();
+        assert!(flush_dirty_to_sqlite(&db, &state, &pending, [], [], None));
+        assert!(pending.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_requeued_row_does_not_undo_a_newer_change() {
+        let mut pending = PendingFlush::default();
+        pending.enqueue(["back".to_owned()], ["gone".to_owned()]);
+        pending.requeue(
+            HashSet::from(["gone".to_owned()]),
+            HashSet::from(["back".to_owned()]),
+        );
+        assert_eq!(pending.upsert_ids, HashSet::from(["back".to_owned()]));
+        assert_eq!(pending.delete_ids, HashSet::from(["gone".to_owned()]));
+    }
+
+    #[test]
+    fn an_archived_jsonl_becomes_a_ledger_that_opens_with_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl_path = dir.path().join("archived.jsonl");
+        let staged = dir.path().join("staged.sqlite");
+        fs::write(
+            &jsonl_path,
+            format!(
+                r#"{{"v":1,"row_id":"row-quit","terminal_id":"t-quit","launcher":"codex","native_id":"{UUID_2}","repo_path":"/r","start_dir":null,"cwd":"/r","mode":null,"started_at":20,"ended_at":30,"end_state":"app_quit","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#
+            ) + "\n",
+        )
+        .unwrap();
+        convert_jsonl_to_sqlite(&jsonl_path, &staged).unwrap();
+        validate_sqlite_session_ledger(&staged).unwrap();
+
+        // Only the one file is installed.
+        let profile = tempfile::tempdir().unwrap();
+        let live = profile.path().join(SESSION_LEDGER_DB_FILE);
+        fs::copy(&staged, &live).unwrap();
+        let ledger = SessionLedger::open(&live);
+        assert!(ledger
+            .raw_states()
+            .iter()
+            .any(|(id, _, _)| id == "row-quit"));
     }
 
     #[test]

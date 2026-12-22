@@ -229,6 +229,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
             &trusted,
             LaunchGateRequest {
                 preflight: LaunchPreflightRequest {
+                    candidate_file_symbols: Default::default(),
                     repo_path: repo_str.into(),
                     checkout_path: Some(repo_str.into()),
                     target_branch: Some("feat/new-auth".into()),
@@ -273,6 +274,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
             &trusted,
             LaunchGateRequest {
                 preflight: LaunchPreflightRequest {
+                    candidate_file_symbols: Default::default(),
                     repo_path: repo_str.into(),
                     checkout_path: Some(repo_str.into()),
                     target_branch: Some("feat/billing-fix".into()),
@@ -315,6 +317,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
             &trusted,
             LaunchGateRequest {
                 preflight: LaunchPreflightRequest {
+                    candidate_file_symbols: Default::default(),
                     repo_path: repo_str.into(),
                     checkout_path: Some(repo_str.into()),
                     target_branch: Some("feat/unscoped".into()),
@@ -356,6 +359,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
             &trusted,
             LaunchGateRequest {
                 preflight: LaunchPreflightRequest {
+                    candidate_file_symbols: Default::default(),
                     repo_path: repo_str.into(),
                     checkout_path: Some(repo_str.into()),
                     target_branch: Some("feat/unscoped".into()),
