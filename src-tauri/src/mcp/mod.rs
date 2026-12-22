@@ -3007,14 +3007,6 @@ tool_args! {
         repo_path: String = repo_spec(),
         title: String = Spec::chars("Short title for the Best-of-N race", 1, 200),
         prompt: String = Spec::chars("Task prompt given to every candidate", 1, 16_384),
-        base_branch: Option<String> = path_spec(
-            "Optional base branch or ref (defaults to current repository HEAD)",
-        ),
-        verify_command: Option<String> = Spec::chars(
-            "Optional shell verification command executed in candidate worktrees",
-            1,
-            2048,
-        ),
         candidates: Vec<BestOfNCandidateSpecArgs> = Spec::ObjArray {
             desc: "Candidate specifications to race in parallel isolated worktrees (2..=4)",
             min_items: 2,
@@ -3039,11 +3031,6 @@ tool_args! {
         repo_path: String = repo_spec(),
         race_id: String = Spec::bytes("Best-of-N race identifier", 1, 128),
         candidate_id: String = Spec::bytes("Candidate identifier within the race", 1, 64),
-        command: Option<String> = Spec::chars(
-            "Optional verification command override",
-            1,
-            2048,
-        ),
     }
 }
 
@@ -3063,19 +3050,21 @@ tool_args! {
         repo_path: String = repo_spec(),
         race_id: String = Spec::bytes("Best-of-N race identifier", 1, 128),
         candidate_id: String = Spec::bytes("Candidate identifier within the race", 1, 64),
-        run_id: String = Spec::bytes("External or managed run identifier", 1, 128),
         status: String = Spec::one_of(
-            "Candidate run status",
-            &["pending", "running", "succeeded", "failed", "cancelled"],
+            "How the finished run ended; 'failed' and 'cancelled' are both recorded as a failed candidate",
+            &["succeeded", "failed", "cancelled"],
         ),
-        tokens: Option<u64> = Spec::int("Optional total token usage", 0, 100_000_000),
         cost_usd: Option<f32> = Spec::Num {
             desc: "Optional estimated cost in USD",
             min: 0.0,
             max: 10_000.0,
         },
         elapsed_ms: Option<u64> = Spec::int("Optional elapsed runtime in milliseconds", 0, 86_400_000),
-        error: Option<String> = Spec::chars("Optional error detail for failed runs", 0, 2048),
+        error: Option<String> = Spec::chars(
+            "Optional detail for a failed or cancelled run; refused with status 'succeeded'",
+            0,
+            2048,
+        ),
     }
 }
 
@@ -6283,16 +6272,15 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_best_of_n_verify",
             "Verify a Best-of-N candidate",
-            "Run or re-run the verification command inside a Best-of-N candidate worktree via the headless Waylode daemon under repository trust and `harness::guard_command`.",
+            "Run or re-run the repository's verification inside a Best-of-N candidate worktree via the headless Waylode daemon under repository trust and `harness::guard_command`. Returns the race's refreshed comparison matrix.",
             BestOfNVerifyArgs::properties(),
             &BestOfNVerifyArgs::required(),
             json!({
                 "type": "object",
                 "properties": {
-                    "race": { "type": "object" },
-                    "verification": { "type": "object" }
+                    "comparison": { "type": "object" }
                 },
-                "required": ["race", "verification"]
+                "required": ["comparison"]
             }),
             true,
         ),
@@ -6327,7 +6315,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_best_of_n_record_run",
             "Record Best-of-N candidate run",
-            "Record or update an external or managed run result for a Best-of-N candidate via the headless Waylode daemon under repository trust.",
+            "Record or update the result of a finished external or managed run for a Best-of-N candidate via the headless Waylode daemon under repository trust.",
             BestOfNRecordRunArgs::properties(),
             &BestOfNRecordRunArgs::required(),
             json!({
@@ -9173,13 +9161,16 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: BestOfNListArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
-            call_best_of_n_daemon("best_of_n.list", json!({ "repo_path": a.repo_path }))
+            call_best_of_n_daemon(
+                "best_of_n.list",
+                json!({ "repo_path": a.repo_path }),
+                "races",
+            )
         }
         "waylode_best_of_n_start" => {
             let a: BestOfNStartArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
-            let _ = (&a.base_branch, &a.verify_command);
             let candidates: Vec<Value> = a
                 .candidates
                 .into_iter()
@@ -9200,6 +9191,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     "candidates": candidates,
                     "acknowledged": a.user_consented_multi_agent,
                 }),
+                "race",
             )
         }
         "waylode_best_of_n_compare" => {
@@ -9209,13 +9201,13 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             call_best_of_n_daemon(
                 "best_of_n.compare",
                 json!({ "repo_path": a.repo_path, "race_id": a.race_id }),
+                "comparison",
             )
         }
         "waylode_best_of_n_verify" => {
             let a: BestOfNVerifyArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
-            let _ = &a.command;
             call_best_of_n_daemon(
                 "best_of_n.verify",
                 json!({
@@ -9223,6 +9215,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     "race_id": a.race_id,
                     "candidate_id": a.candidate_id,
                 }),
+                "comparison",
             )
         }
         "waylode_best_of_n_promote" => {
@@ -9237,6 +9230,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     "candidate_id": a.candidate_id,
                     "target_branch": a.target_branch,
                 }),
+                "result",
             )
         }
         "waylode_best_of_n_cancel" => {
@@ -9246,13 +9240,14 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             call_best_of_n_daemon(
                 "best_of_n.cancel",
                 json!({ "repo_path": a.repo_path, "race_id": a.race_id }),
+                "race",
             )
         }
         "waylode_best_of_n_record_run" => {
             let a: BestOfNRecordRunArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
-            let _ = (&a.run_id, &a.status, a.tokens);
+            let error = best_of_n_run_error(&a.status, a.error)?;
             call_best_of_n_daemon(
                 "best_of_n.record_run",
                 json!({
@@ -9261,15 +9256,71 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     "candidate_id": a.candidate_id,
                     "duration_ms": a.elapsed_ms.unwrap_or(0),
                     "cost_usd": a.cost_usd.map(f64::from).unwrap_or(0.0),
-                    "error": a.error,
+                    "error": error,
                 }),
+                "race",
             )
         }
         _ => Err(format!("Unknown tool: {requested}")),
     }
 }
 
-fn call_best_of_n_daemon(method: &str, params: Value) -> Result<Value, String> {
+/// The `error` the daemon is sent for a finished run. The daemon reads "no
+/// error" as success, so a failed or cancelled run always carries a text.
+fn best_of_n_run_error(status: &str, error: Option<String>) -> Result<Option<String>, String> {
+    let error = error.filter(|text| !text.trim().is_empty());
+    let fallback = match status {
+        "succeeded" => {
+            return match error {
+                None => Ok(None),
+                Some(_) => Err(
+                    "a succeeded run cannot carry an `error`; record it with status `failed`"
+                        .to_string(),
+                ),
+            }
+        }
+        "failed" => "Candidate run failed.",
+        "cancelled" => "Candidate run was cancelled.",
+        other => return Err(format!("`status` {other:?} is not a finished run state")),
+    };
+    Ok(Some(error.unwrap_or_else(|| fallback.to_string())))
+}
+
+/// Asks the daemon and puts its reply under `key`, the one property the tool's
+/// `outputSchema` declares.
+fn call_best_of_n_daemon(method: &str, params: Value, key: &str) -> Result<Value, String> {
+    let reply = best_of_n_rpc(method, params)?;
+    Ok(json!({ key: reply }))
+}
+
+// A test's own daemon, answered in-process on the calling thread so no socket,
+// shared coordinator or agent CLI is involved.
+#[cfg(test)]
+thread_local! {
+    static BEST_OF_N_IN_PROCESS: std::cell::RefCell<Option<crate::daemon::DaemonConfig>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn best_of_n_rpc(method: &str, params: Value) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(config) = BEST_OF_N_IN_PROCESS.with(|slot| slot.borrow().clone()) {
+        let request = crate::daemon::protocol::RpcRequest {
+            protocol: Some(crate::daemon::protocol::PROTOCOL_VERSION.to_string()),
+            id: Value::from(1),
+            method: method.to_string(),
+            params,
+            timeout_ms: None,
+        };
+        let response =
+            crate::daemon::handlers::dispatch_request(request, &config, std::time::Instant::now())
+                .response;
+        return match response.error {
+            Some(err) => Err(format!("{} ({}): {}", err.kind, err.code, err.message)),
+            None => response
+                .result
+                .ok_or_else(|| "daemon returned neither result nor error".to_string()),
+        };
+    }
     crate::daemon::call_daemon_rpc(method, params, None)
 }
 
@@ -12981,6 +13032,210 @@ mod tests {
             .any(|(exempt, _)| *exempt == name)
     }
 
+    /// Starts no agent: a candidate stays running until its result is recorded.
+    struct IdleCandidateLauncher;
+
+    impl crate::engine::best_of_n::CandidateLauncher for IdleCandidateLauncher {
+        fn launch(
+            &self,
+            _req: crate::engine::best_of_n::CandidateLaunchRequest,
+            _on_complete: crate::engine::best_of_n::OnCandidateComplete,
+        ) -> Result<crate::engine::best_of_n::ActiveCandidateHandle, crate::ipc_error::CommandError>
+        {
+            Ok(crate::engine::best_of_n::ActiveCandidateHandle::new(
+                None,
+                || {},
+            ))
+        }
+    }
+
+    /// Answers this thread's Best-of-N tool calls from the real daemon handlers,
+    /// with a coordinator and launcher of the test's own, until dropped.
+    struct InProcessBestOfN;
+
+    impl InProcessBestOfN {
+        fn install() -> Self {
+            let coordinator = crate::engine::best_of_n::BestOfNCoordinator::new()
+                .with_candidate_timeout(std::time::Duration::ZERO);
+            let config = crate::daemon::DaemonConfig {
+                best_of_n_coordinator: Some(std::sync::Arc::new(coordinator)),
+                best_of_n_launcher: Some(std::sync::Arc::new(IdleCandidateLauncher)),
+                ..crate::daemon::DaemonConfig::new(None)
+            };
+            BEST_OF_N_IN_PROCESS.with(|slot| *slot.borrow_mut() = Some(config));
+            Self
+        }
+    }
+
+    impl Drop for InProcessBestOfN {
+        fn drop(&mut self) {
+            BEST_OF_N_IN_PROCESS.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// A trusted repository on `main` whose verification is `cargo --version`.
+    fn best_of_n_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical fixture");
+        let repo = root.to_string_lossy().into_owned();
+        let git = |args: &[&str]| crate::test_support::git_stdout(&root, args);
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Race Probe"]);
+        git(&["config", "user.email", "probe@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::create_dir_all(root.join(".waylode")).expect("mkdir .waylode");
+        std::fs::write(
+            root.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .expect("write ci.toml");
+        std::fs::write(root.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").expect("write lib");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        crate::test_support::trust_repo(&root);
+        (dir, repo)
+    }
+
+    fn best_of_n_start_arguments(repo: &str, title: &str) -> Value {
+        json!({
+            "repo_path": repo,
+            "title": title,
+            "prompt": "Change lib.rs",
+            "candidates": [
+                { "id": "claude-a", "provider": "claude" },
+                { "id": "codex-a", "provider": "codex" }
+            ],
+            "user_consented_multi_agent": true
+        })
+    }
+
+    #[test]
+    fn best_of_n_refuses_the_arguments_and_states_the_daemon_cannot_honour() {
+        let start = best_of_n_start_arguments("/r", "t");
+        let verify = json!({ "repo_path": "/r", "race_id": "r", "candidate_id": "c" });
+        let record = json!({
+            "repo_path": "/r", "race_id": "r", "candidate_id": "c", "status": "failed"
+        });
+        for (tool, base, field, value) in [
+            (
+                "waylode_best_of_n_start",
+                &start,
+                "base_branch",
+                json!("main"),
+            ),
+            (
+                "waylode_best_of_n_start",
+                &start,
+                "verify_command",
+                json!("true"),
+            ),
+            (
+                "waylode_best_of_n_verify",
+                &verify,
+                "command",
+                json!("true"),
+            ),
+            (
+                "waylode_best_of_n_record_run",
+                &record,
+                "run_id",
+                json!("run-1"),
+            ),
+            ("waylode_best_of_n_record_run", &record, "tokens", json!(5)),
+            (
+                "waylode_best_of_n_record_run",
+                &record,
+                "status",
+                json!("pending"),
+            ),
+            (
+                "waylode_best_of_n_record_run",
+                &record,
+                "status",
+                json!("running"),
+            ),
+        ] {
+            assert!(validate_arguments(tool, base).is_ok(), "{tool}: {base}");
+            let mut arguments = base.clone();
+            arguments[field] = value;
+            let error = handle_tool_call(tool, &arguments).expect_err("refused");
+            assert!(
+                error.starts_with("invalid arguments for") && error.contains(field),
+                "{tool} {field}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn best_of_n_never_records_a_failed_or_cancelled_run_as_a_success() {
+        let _daemon = InProcessBestOfN::install();
+        let (_dir, repo) = best_of_n_repo();
+        let started = handle_tool_call(
+            "waylode_best_of_n_start",
+            &best_of_n_start_arguments(&repo, "Recorded outcomes"),
+        )
+        .expect("start");
+        let race_id = started["race"]["id"].clone();
+        let candidate = started["race"]["candidates"][0]["id"].clone();
+        let record = |status: &str, error: Option<&str>| {
+            let mut arguments = json!({
+                "repo_path": repo,
+                "race_id": race_id,
+                "candidate_id": candidate,
+                "status": status
+            });
+            if let Some(error) = error {
+                arguments["error"] = json!(error);
+            }
+            handle_tool_call("waylode_best_of_n_record_run", &arguments)
+        };
+        let recorded = |reply: Result<Value, String>| {
+            reply.expect("record_run")["race"]["candidates"][0]["status"].clone()
+        };
+
+        for (status, error) in [
+            ("failed", None),
+            ("failed", Some("")),
+            ("failed", Some("crashed")),
+            ("cancelled", None),
+            ("cancelled", Some("  ")),
+        ] {
+            assert_eq!(
+                recorded(record(status, error)),
+                "failed",
+                "{status} {error:?}"
+            );
+        }
+        assert_eq!(recorded(record("succeeded", Some(""))), "completed");
+        assert_eq!(recorded(record("failed", None)), "failed");
+
+        let refused = record("succeeded", Some("crashed")).expect_err("contradiction");
+        assert!(refused.contains("cannot carry an `error`"), "{refused}");
+        let listed = handle_tool_call("waylode_best_of_n_list", &json!({ "repo_path": repo }))
+            .expect("list");
+        assert_eq!(
+            listed["races"][0]["candidates"][0]["status"], "failed",
+            "a refused call records nothing"
+        );
+    }
+
+    #[test]
+    fn best_of_n_run_error_always_names_a_failure() {
+        for status in ["failed", "cancelled"] {
+            for given in [None, Some(String::new()), Some(" \n".to_string())] {
+                let sent = best_of_n_run_error(status, given).expect(status);
+                assert!(sent.is_some_and(|text| !text.trim().is_empty()), "{status}");
+            }
+            assert_eq!(
+                best_of_n_run_error(status, Some("why".to_string())),
+                Ok(Some("why".to_string()))
+            );
+        }
+        assert_eq!(best_of_n_run_error("succeeded", None), Ok(None));
+        assert!(best_of_n_run_error("succeeded", Some("why".to_string())).is_err());
+        assert!(best_of_n_run_error("running", None).is_err());
+    }
+
     /// A tool's result is checked by the client against its `outputSchema`,
     /// and a mismatch fails the whole call. `waylode_change_context` declared
     /// `collisions` an array while it has always returned the collision facet
@@ -13010,6 +13265,8 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         };
+        // The Best-of-N tools ask a daemon; this thread's is in-process.
+        let _daemon = InProcessBestOfN::install();
         // `task_fixture` leaves this one untrusted: the trust refusal is a
         // failure path of its own.
         let (_untrusted_dir, _profile, untrusted) = task_fixture();
@@ -14020,6 +14277,86 @@ mod tests {
             }),
             &mut validated,
         );
+
+        // One small race through all seven Best-of-N tools, against the real
+        // daemon handlers. The second race exists to be cancelled.
+        {
+            let (_race_dir, race_repo) = best_of_n_repo();
+            let started = call_writer(
+                "waylode_best_of_n_start",
+                best_of_n_start_arguments(&race_repo, "Schema race"),
+                &mut validated,
+            )
+            .expect("waylode_best_of_n_start succeeds");
+            let race_id = started["race"]["id"].clone();
+            let lanes = &started["race"]["candidates"];
+            let winner = lanes[0]["id"].clone();
+            let winner_path = lanes[0]["worktree_path"]
+                .as_str()
+                .expect("candidate worktree_path")
+                .to_string();
+            std::fs::write(
+                std::path::Path::new(&winner_path).join("lib.rs"),
+                "pub fn v() -> i32 { 2 }\n",
+            )
+            .expect("write candidate change");
+            git(&["-C", &winner_path, "add", "lib.rs"]);
+            git(&["-C", &winner_path, "commit", "-q", "-m", "candidate"]);
+            for (candidate, status) in [(&winner, "succeeded"), (&lanes[1]["id"], "failed")] {
+                call_writer(
+                    "waylode_best_of_n_record_run",
+                    json!({
+                        "repo_path": race_repo,
+                        "race_id": race_id,
+                        "candidate_id": candidate,
+                        "status": status,
+                        "elapsed_ms": 10,
+                        "cost_usd": 0.01
+                    }),
+                    &mut validated,
+                )
+                .expect("waylode_best_of_n_record_run succeeds");
+            }
+            let lane_arguments = json!({
+                "repo_path": race_repo,
+                "race_id": race_id,
+                "candidate_id": winner
+            });
+            call_writer(
+                "waylode_best_of_n_verify",
+                lane_arguments.clone(),
+                &mut validated,
+            )
+            .expect("waylode_best_of_n_verify succeeds");
+            call_writer(
+                "waylode_best_of_n_compare",
+                json!({ "repo_path": race_repo, "race_id": race_id }),
+                &mut validated,
+            )
+            .expect("waylode_best_of_n_compare succeeds");
+            call_writer(
+                "waylode_best_of_n_list",
+                json!({ "repo_path": race_repo }),
+                &mut validated,
+            )
+            .expect("waylode_best_of_n_list succeeds");
+            let promoted = call_writer("waylode_best_of_n_promote", lane_arguments, &mut validated)
+                .expect("waylode_best_of_n_promote succeeds");
+            assert_eq!(promoted["result"]["race"]["status"], "promoted");
+            let second = call_writer(
+                "waylode_best_of_n_start",
+                best_of_n_start_arguments(&race_repo, "Cancelled race"),
+                &mut validated,
+            )
+            .expect("second race starts");
+            let cancelled = call_writer(
+                "waylode_best_of_n_cancel",
+                json!({ "repo_path": race_repo, "race_id": second["race"]["id"] }),
+                &mut validated,
+            )
+            .expect("waylode_best_of_n_cancel succeeds");
+            assert_eq!(cancelled["race"]["status"], "cancelled");
+        }
 
         // The pull request tools ask `gh`, so they get one that answers for a
         // repository with one pull request and nobody's sign-in.

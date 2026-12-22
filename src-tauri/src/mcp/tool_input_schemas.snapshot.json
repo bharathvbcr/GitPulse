@@ -1739,7 +1739,7 @@
         "type": "integer"
       },
       "error": {
-        "description": "Optional error detail for failed runs (at most 2048 characters)",
+        "description": "Optional detail for a failed or cancelled run; refused with status 'succeeded' (at most 2048 characters)",
         "maxLength": 2048,
         "type": "string"
       },
@@ -1755,36 +1755,21 @@
         "minLength": 1,
         "type": "string"
       },
-      "run_id": {
-        "description": "External or managed run identifier (at most 128 bytes, UTF-8)",
-        "maxLength": 128,
-        "minLength": 1,
-        "type": "string"
-      },
       "status": {
-        "description": "Candidate run status",
+        "description": "How the finished run ended; 'failed' and 'cancelled' are both recorded as a failed candidate",
         "enum": [
-          "pending",
-          "running",
           "succeeded",
           "failed",
           "cancelled"
         ],
         "maxLength": 32,
         "type": "string"
-      },
-      "tokens": {
-        "description": "Optional total token usage",
-        "maximum": 100000000,
-        "minimum": 0,
-        "type": "integer"
       }
     },
     "required": [
       "repo_path",
       "race_id",
       "candidate_id",
-      "run_id",
       "status"
     ],
     "type": "object"
@@ -1792,12 +1777,6 @@
   "waylode_best_of_n_start": {
     "additionalProperties": false,
     "properties": {
-      "base_branch": {
-        "description": "Optional base branch or ref (defaults to current repository HEAD) (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      },
       "candidates": {
         "description": "Candidate specifications to race in parallel isolated worktrees (2..=4)",
         "items": {
@@ -1856,12 +1835,6 @@
       "user_consented_multi_agent": {
         "description": "Explicit user consent confirming parallel multi-agent candidate execution (must be true)",
         "type": "boolean"
-      },
-      "verify_command": {
-        "description": "Optional shell verification command executed in candidate worktrees (at most 2048 characters)",
-        "maxLength": 2048,
-        "minLength": 1,
-        "type": "string"
       }
     },
     "required": [
@@ -1879,12 +1852,6 @@
       "candidate_id": {
         "description": "Candidate identifier within the race (at most 64 bytes, UTF-8)",
         "maxLength": 64,
-        "minLength": 1,
-        "type": "string"
-      },
-      "command": {
-        "description": "Optional verification command override (at most 2048 characters)",
-        "maxLength": 2048,
         "minLength": 1,
         "type": "string"
       },
