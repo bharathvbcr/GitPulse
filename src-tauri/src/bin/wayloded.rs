@@ -150,7 +150,8 @@ EXIT:
     1  stdout could not receive a complete report, or the daemon lock could
        not be taken
     2  the arguments could not be understood
-    3  another wayloded already runs for this profile
+    3  another wayloded, or the gitpulsed it replaces, already runs for this
+       profile (a service that restarts on failure should leave this one out)
     4  --relay refused: free tier or remote_control opt-in is disabled
 ";
 
@@ -535,6 +536,24 @@ fn main() {
             // writers on one ledger duplicate transcript rows, and an old
             // daemon left over from before an upgrade writes with the old
             // build's cursors.
+            // The one from before the rename takes a lock of its own, and records
+            // into the same ledgers.
+            match waylode_lib::daemon_lock::legacy_owner() {
+                Ok(None) => {}
+                Ok(Some(owner)) => {
+                    let pid = owner.pid.map_or("unknown".into(), |pid| pid.to_string());
+                    log::error!(
+                        target: "wayloded",
+                        "gitpulsed, this daemon under its old name, still runs for this profile (pid {pid}, version {}) and records the same history. Quit it, then start wayloded again",
+                        owner.version.as_deref().unwrap_or("unknown"),
+                    );
+                    waylode_lib::procguard::exit(3);
+                }
+                Err(reason) => {
+                    log::error!(target: "wayloded", "whether the old gitpulsed still runs could not be checked, so nothing runs: {reason}");
+                    waylode_lib::procguard::exit(1);
+                }
+            }
             let _daemon = match waylode_lib::daemon_lock::acquire_in(
                 &waylode_lib::daemon_lock::default_dirs(),
                 waylode_lib::daemon_lock::LOCK_FILE,

@@ -287,6 +287,9 @@ pub struct DaemonStatus {
     /// A daemon is running and is not this build: it writes with another
     /// build's rules and should be restarted.
     pub mismatch: bool,
+    /// It is `gitpulsed`, from before the rename. `wayloded` does not start
+    /// while it runs ([`legacy_owner`]).
+    pub legacy: bool,
     /// Set when the lock could not be examined: not the same as "not running".
     pub error: Option<String>,
 }
@@ -299,11 +302,13 @@ pub fn status_in(dirs: &[PathBuf], app_version: &'static str) -> DaemonStatus {
             version: None,
             app_version,
             mismatch: false,
+            legacy: false,
             error: None,
         },
         Ok(Some(owner)) => DaemonStatus {
             running: true,
             mismatch: owner.version.as_deref() != Some(app_version),
+            legacy: false,
             pid: owner.pid,
             version: owner.version,
             app_version,
@@ -315,6 +320,7 @@ pub fn status_in(dirs: &[PathBuf], app_version: &'static str) -> DaemonStatus {
             version: None,
             app_version,
             mismatch: false,
+            legacy: false,
             error: Some(error),
         },
     }
@@ -328,6 +334,20 @@ pub fn default_dirs() -> Vec<PathBuf> {
     own.clone().map_or_else(Vec::new, |dir| {
         crate::path_layout::owner_lock_dirs(&dir, own, DIR)
     })
+}
+
+/// The `gitpulsed` from before the rename that still runs for this person's
+/// profile. It takes a lock of its own, so nothing else keeps `wayloded` from
+/// recording into the same ledgers beside it. A lock file nobody holds is not
+/// one, and neither is one beside a profile named by an override.
+pub fn legacy_owner() -> Result<Option<Owner>, String> {
+    if crate::path_layout::any_override_active() {
+        return Ok(None);
+    }
+    match legacy_default_dir() {
+        Some(dir) => running_named(&dir, LEGACY_LOCK_FILE),
+        None => Ok(None),
+    }
 }
 
 /// Where a pre-rename `gitpulsed` daemon kept its lock.
@@ -357,6 +377,7 @@ pub fn status_with_legacy(
             version: owner.version,
             app_version,
             mismatch: true,
+            legacy: true,
             error: None,
         },
         Ok(None) => primary,
@@ -366,6 +387,7 @@ pub fn status_with_legacy(
             version: None,
             app_version,
             mismatch: false,
+            legacy: false,
             error: Some(error),
         },
     }
@@ -386,6 +408,7 @@ pub fn cmd_daemon_status() -> DaemonStatus {
             version: None,
             app_version,
             mismatch: false,
+            legacy: false,
             error: Some("Application config directory unavailable".into()),
         },
     }
@@ -488,7 +511,7 @@ mod tests {
         // No daemon running anywhere.
         let dirs = [waylode_dir.path().to_path_buf()];
         let clean = status_with_legacy(&dirs, Some(legacy_dir.path()), "0.2.0");
-        assert!(!clean.running);
+        assert!(!clean.running && !clean.legacy);
 
         // Orphaned pre-upgrade gitpulsed holds legacy gitpulsed.lock even with same version.
         let orphan = match acquire_named(legacy_dir.path(), LEGACY_LOCK_FILE, "0.2.0") {
@@ -496,7 +519,7 @@ mod tests {
             other => panic!("legacy lock was not acquired: {other:?}"),
         };
         let detected = status_with_legacy(&dirs, Some(legacy_dir.path()), "0.2.0");
-        assert!(detected.running);
+        assert!(detected.running && detected.legacy);
         assert!(
             detected.mismatch,
             "orphaned legacy daemon must be flagged as mismatch"
@@ -530,5 +553,41 @@ mod tests {
             acquire_in(&[], LOCK_FILE, "2"),
             Acquire::Unavailable(_)
         ));
+    }
+
+    /// A `gitpulsed` counts while a process holds its lock, not for the file it
+    /// leaves, and not beside a profile an override names.
+    #[test]
+    fn only_a_running_gitpulsed_is_the_legacy_owner() {
+        use crate::test_support::env::{bind_env, env_serial};
+        let serial = env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let bind = || {
+            bind_env(&serial)
+                .set("HOME", home.path())
+                .set("APPDATA", home.path())
+                .set("XDG_CONFIG_HOME", home.path().join(".config"))
+                .remove(crate::path_layout::WAYLODE_HOME_ENV)
+                .remove(crate::path_layout::WAYLODE_CONFIG_DIR_ENV)
+                .remove(crate::path_layout::WAYLODE_STATE_DIR_ENV)
+                .remove(crate::path_layout::WAYLODE_RUNTIME_DIR_ENV)
+                .remove(crate::tool_config::TOOL_CONFIG_ENV)
+                .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV)
+        };
+        let _env = bind();
+        let dir = legacy_default_dir().unwrap();
+        assert!(dir.starts_with(home.path()));
+        assert_eq!(legacy_owner(), Ok(None));
+        let running = acquire_named(&dir, LEGACY_LOCK_FILE, "0.2.0-beta.1");
+        assert!(matches!(running, Acquire::Held(_)));
+        let owner = legacy_owner().unwrap().expect("it runs");
+        assert_eq!(owner.pid, Some(std::process::id()));
+        {
+            let _own = bind().set(crate::path_layout::WAYLODE_HOME_ENV, home.path().join("p"));
+            assert_eq!(legacy_owner(), Ok(None));
+        }
+        drop(running);
+        assert!(dir.join(LEGACY_LOCK_FILE).exists());
+        assert_eq!(legacy_owner(), Ok(None), "a leftover file does not block");
     }
 }
