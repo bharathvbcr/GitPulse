@@ -602,6 +602,8 @@ pub struct CleanerState {
 type ActivityCheck = fn(&Path) -> Result<(), String>;
 #[cfg(test)]
 type QuietCheck = fn(&str) -> Result<(), CommandError>;
+#[cfg(test)]
+type GateCheck = fn(&str, Option<&[String]>, &str) -> Result<(), CommandError>;
 
 pub struct Cleaner {
     dir: PathBuf,
@@ -621,6 +623,11 @@ pub struct Cleaner {
     /// it without putting the machine under memory pressure.
     #[cfg(test)]
     quiet_override: Option<QuietCheck>,
+    /// Replaces the policy gate of a run on the worker thread. The test build's
+    /// gate takes the environment lock, so a test that holds that lock while it
+    /// waits for the worker would wait forever.
+    #[cfg(test)]
+    gate_override: Option<GateCheck>,
     #[cfg(test)]
     state_after_read: Option<Box<dyn Fn() + Send + Sync>>,
     /// What a test says about the machine for the agent scratch scopes, so an
@@ -691,6 +698,8 @@ impl Cleaner {
             activity_override: None,
             #[cfg(test)]
             quiet_override: None,
+            #[cfg(test)]
+            gate_override: None,
             #[cfg(test)]
             state_after_read: None,
             #[cfg(test)]
@@ -1971,6 +1980,10 @@ impl Cleaner {
         })
     }
     fn perform(&self, config: &CleanerConfig, run: &mut CleanerRun) -> Result<(), CommandError> {
+        #[cfg(test)]
+        if let Some(gate) = self.gate_override {
+            return self.perform_with_gate(config, run, gate);
+        }
         self.perform_with_gate(config, run, |repo, argv, path| {
             if let Some(argv) = argv {
                 crate::harness::guard_command(

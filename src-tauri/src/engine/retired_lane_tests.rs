@@ -111,6 +111,14 @@ fn assert_kept(root: &Path, lane: &CandidateLane, outcome: &RetiredCandidateOutc
     assert!(has_branch(root, lane));
 }
 
+/// An untracked file whose name Git would read as a pattern. Windows allows no `*` in a
+/// name; what this one says as a pattern does not even match itself.
+const UNTRACKED: &str = if cfg!(windows) {
+    "new dir/un[t]racked.txt"
+} else {
+    "new dir/un*tracked.txt"
+};
+
 /// A lane with one commit and every kind of change on top of it.
 fn fill(lane: &CandidateLane) {
     let at = PathBuf::from(&lane.worktree_path);
@@ -121,7 +129,7 @@ fn fill(lane: &CandidateLane) {
     std::fs::write(at.join("staged.txt"), "staged\n").unwrap();
     git_in(&at, &["add", "staged.txt"]);
     std::fs::create_dir_all(at.join("new dir")).unwrap();
-    std::fs::write(at.join("new dir/un*tracked.txt"), "untracked\n").unwrap();
+    std::fs::write(at.join(UNTRACKED), "untracked\n").unwrap();
     std::fs::write(at.join("bytes.bin"), [0_u8, 159, 146, 150, 13, 10]).unwrap();
     std::fs::write(at.join("cache.ignored"), "ignored\n").unwrap();
     #[cfg(unix)]
@@ -150,7 +158,7 @@ fn assert_filled_work_comes_back(root: &Path, reference: &str) {
         ("committed.txt", b"committed\n"),
         ("lib.rs", b"pub fn v() -> i32 { 2 }\n"),
         ("staged.txt", b"staged\n"),
-        ("new dir/un*tracked.txt", b"untracked\n"),
+        (UNTRACKED, b"untracked\n"),
         ("bytes.bin", &[0, 159, 146, 150, 13, 10]),
     ];
     for (name, content) in expected {
@@ -1545,7 +1553,9 @@ fn a_program_that_ends_soon_is_waited_for() {
     assert_eq!(show(&root, &saved.refs[0], "last.txt"), "last\n");
 }
 
-/// It comes after the lane was found free, so the look under the lock sees it.
+/// It comes after the lane was found free, so the look under the lock sees it: on Unix
+/// in the folder the lane was moved to, on Windows in its own place, since a folder that a
+/// program works in cannot be moved there.
 #[test]
 fn a_program_that_comes_late_puts_the_lane_back_for_another_round() {
     let (_dir, root) = repository();
@@ -1553,22 +1563,28 @@ fn a_program_that_comes_late_puts_the_lane_back_for_another_round() {
     let race = race(&coordinator, &root);
     let lane = &race.candidates[1];
     let place = PathBuf::from(&lane.worktree_path);
-    let program = std::cell::RefCell::new(None);
+    // The program, and whether the look under the lock saw it.
+    let program = std::cell::RefCell::new(None::<(std::process::Child, bool)>);
     let late = std::cell::Cell::new(0);
     let look = |at: &Path, comes: usize| -> Result<Vec<i32>, String> {
-        if let Some(program) = program.borrow_mut().take() {
-            end(program);
-        }
-        if !place.exists() && late.get() < comes {
-            late.set(late.get() + 1);
-            let started = program_in(at);
-            let pid = i32::try_from(started.id()).unwrap();
-            *program.borrow_mut() = Some(started);
+        let running = program.borrow_mut().take();
+        if let Some((started, false)) = running {
+            assert_eq!(place.exists(), cfg!(windows), "where the lane is now");
             let found = crate::sysload::procscan::working_in(at)?;
+            let pid = i32::try_from(started.id()).unwrap();
             assert!(found.contains(&pid), "{found:?}");
+            *program.borrow_mut() = Some((started, true));
             return Ok(found);
         }
-        crate::sysload::procscan::working_in(at)
+        if let Some((seen, _)) = running {
+            end(seen);
+        }
+        let found = crate::sysload::procscan::working_in(at)?;
+        if late.get() < comes {
+            late.set(late.get() + 1);
+            *program.borrow_mut() = Some((program_in(at), false));
+        }
+        Ok(found)
     };
     let remove = |comes: usize| {
         late.set(0);
@@ -1591,6 +1607,53 @@ fn a_program_that_comes_late_puts_the_lane_back_for_another_round() {
     let removed = remove(1);
     assert!(removed.is_ok(), "{removed:?}");
     assert!(!place.exists());
+}
+
+/// Windows moves no folder that a program works in, so one that is in the lane's folder
+/// while it is set aside holds it there. The files stay, and go back once it has ended.
+#[cfg(windows)]
+#[test]
+fn a_program_that_holds_the_set_aside_lane_keeps_its_files_there_until_it_ends() {
+    let (_dir, root) = repository();
+    let coordinator = BestOfNCoordinator::new();
+    let race = race(&coordinator, &root);
+    let lane = &race.candidates[1];
+    let place = PathBuf::from(&lane.worktree_path);
+    let held = std::cell::RefCell::new(None::<(std::process::Child, PathBuf)>);
+    let remove = |working_in: WorkingIn<'_>| {
+        save_and_remove_worktree_with(
+            &root.to_string_lossy(),
+            &root,
+            &to_save(&race, lane),
+            true,
+            &mut Duration::default(),
+            &mut allow,
+            working_in,
+        )
+    };
+
+    let error = remove(&|at| {
+        if !place.exists() && held.borrow().is_none() {
+            std::fs::write(at.join("late.txt"), "late\n").unwrap();
+            *held.borrow_mut() = Some((program_in(at), at.to_path_buf()));
+        }
+        crate::sysload::procscan::working_in(at)
+    })
+    .expect_err("it cannot be put back");
+
+    let (program, aside) = held.into_inner().expect("it was set aside");
+    let name = aside.file_name().unwrap().to_str().unwrap();
+    assert!(error.contains("could not be put back"), "{error}");
+    assert!(error.contains(name), "names {name}: {error}");
+    assert!(!place.exists() && aside.join("late.txt").exists());
+    assert!(has_branch(&root, lane));
+
+    end(program);
+    let removed = remove(&crate::sysload::procscan::working_in);
+    assert!(removed.is_ok(), "{removed:?}");
+    assert!(!place.exists() && !aside.exists());
+    let saved = saved_lane(&root, &to_save(&race, lane)).unwrap();
+    assert_eq!(show(&root, &saved.refs[0], "late.txt"), "late\n");
 }
 
 #[test]

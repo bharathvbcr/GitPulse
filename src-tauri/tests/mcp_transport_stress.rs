@@ -392,6 +392,9 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
     assert!(init.success());
     let wrapper_dir = fixture.path().join("bin");
     std::fs::create_dir_all(&wrapper_dir).unwrap();
+    // Written by the wrapper when it slows a call down: without it the "slow"
+    // call was not slow, and the order below says nothing.
+    let slowed = fixture.path().join("slowed");
     let orig_path = std::env::var_os("PATH").unwrap_or_default();
     let real_git = resolve_real_git(&orig_path);
     #[cfg(unix)]
@@ -403,11 +406,13 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
             .to_string_lossy()
             .replace('\'', "'\"'\"'");
         let real_git_escaped = real_git.to_string_lossy().replace('\'', "'\"'\"'");
+        let slowed = slowed.to_string_lossy().replace('\'', "'\"'\"'");
         let wrapper_path = wrapper_dir.join("git");
         let script = format!(
             "#!/bin/sh\n\
              for arg in \"$@\"; do\n\
-               if [ \"$arg\" = \"worktree\" ]; then\n\
+               if [ \"$arg\" = \"symbolic-ref\" ]; then\n\
+                 : > '{slowed}'\n\
                  '{executable}' --exact slow_status_fixture --ignored >/dev/null 2>&1\n\
                  break\n\
                fi\n\
@@ -422,11 +427,13 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
         let wrapper_path = wrapper_dir.join("git.cmd");
         let script = format!(
             "@echo off\r\n\
-             echo %* | findstr /C:\"worktree\" >nul\r\n\
+             echo %* | findstr /C:\"symbolic-ref\" >nul\r\n\
              if not errorlevel 1 (\r\n\
+               type nul > \"{}\"\r\n\
                \"{}\" --exact slow_status_fixture --ignored >nul 2>&1\r\n\
              )\r\n\
              \"{}\" %*\r\n",
+            slowed.display(),
             std::env::current_exe().unwrap().display(),
             real_git.display(),
         );
@@ -465,7 +472,9 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
             request(
                 json!("slow"),
                 "tools/call",
-                json!({ "name": "gitpulse_insights", "arguments": { "repo_path": repo } }),
+                // Its first read is a `git symbolic-ref` child. An insights
+                // read of this repository no longer starts git at all.
+                json!({ "name": "waylode_turn_checkpoints", "arguments": { "repo_path": repo } }),
             )
             .as_bytes(),
         );
@@ -487,6 +496,10 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
     drop(server.stdin.take());
     let _ = server.child.wait();
 
+    assert!(
+        slowed.exists(),
+        "no git child of the slow call was slowed, so there was nothing to overtake: {lines:?}"
+    );
     // Order, not wall-clock: a serialized loop answers `slow` first whatever the
     // host's speed, and an absolute bound on the fast answer is what flaked
     // under CPU contention (510 ms against a typical 26 ms).

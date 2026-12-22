@@ -60,6 +60,13 @@ fn fnv1a64_hex(path: &Path) -> String {
     format!("{hash:016x}")
 }
 
+/// The key the ledger keeps a worktree's rows under: the digest of its plain spelling,
+/// where `canonicalize` puts `\\?\` in front of it on Windows.
+fn worktree_key_hex(path: &Path) -> String {
+    let text = path.to_str().unwrap();
+    fnv1a64_hex(Path::new(text.strip_prefix(r"\\?\").unwrap_or(text)))
+}
+
 /// The approval of `repo_root`, and of the folder it is, in `config_dir`'s trust store.
 /// The directories are named as the product itself identifies them, which on Windows
 /// takes the volume serial and file id.
@@ -191,8 +198,8 @@ fn seed_ledger_db(repo_root: &Path) -> (String, String) {
 
     let repo_str = canon_repo.to_string_lossy().into_owned();
     let lane_str = lane_path.to_string_lossy().into_owned();
-    let repo_key = fnv1a64_hex(&canon_repo);
-    let lane_key = fnv1a64_hex(&lane_path);
+    let repo_key = worktree_key_hex(&canon_repo);
+    let lane_key = worktree_key_hex(&lane_path);
 
     conn.execute(
         "INSERT INTO events (ulid, ts_utc, schema_version, repo_path, worktree_path, actor_kind, action, outcome)
@@ -670,8 +677,8 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
         .unwrap();
     assert_eq!(snap_repo, canon_b.to_string_lossy());
 
-    let new_repo_key = fnv1a64_hex(&canon_b);
-    let new_lane_key = fnv1a64_hex(&canon_b.join(".gitpulse/worktrees/lane-1"));
+    let new_repo_key = worktree_key_hex(&canon_b);
+    let new_lane_key = worktree_key_hex(&canon_b.join(".gitpulse/worktrees/lane-1"));
     let offset_a: i64 = ledger_conn
         .query_row(
             "SELECT byte_offset FROM transcript_cursors WHERE worktree_key = ?1 AND file_key = 'file-a'",
