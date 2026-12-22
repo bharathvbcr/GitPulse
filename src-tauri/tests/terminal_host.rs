@@ -614,7 +614,7 @@ fn upgraded_app() {
             .map(|session| session.id)
             .collect()
     };
-    assert_eq!(held(), [earlier.clone()]);
+    assert_eq!(held(), std::slice::from_ref(&earlier));
     app.state.legacy_kill(PROTOCOL, &earlier).unwrap();
     assert!(held().is_empty());
 }
