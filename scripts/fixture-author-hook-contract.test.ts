@@ -471,7 +471,7 @@ describe.skipIf(!gitAvailable || !hasBash)("pre-push across remotes, tags and ma
     expect(result.ok).toBe(false);
     expect(result.stderr).toContain("refs/heads/b17 would push 1 commit(s)");
     expect(result.stderr.match(/would push/g)).toHaveLength(1);
-  }, 30_000);
+  }, 120_000); // 40 branches, a Git process each: past 30 s on a Windows runner
 
   it("lists twenty fixture commits and counts the rest", () => {
     const dir = initPushed();

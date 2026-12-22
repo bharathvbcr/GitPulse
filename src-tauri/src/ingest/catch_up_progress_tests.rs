@@ -130,6 +130,7 @@ fn eager_gate() -> flight::Gate {
     })
 }
 
+#[cfg(unix)]
 fn git_count(dirs: &[std::path::PathBuf], verb: &[&str]) -> usize {
     dirs.iter()
         .flat_map(|dir| spawn_log::spawns_in(&as_spawned(dir)))

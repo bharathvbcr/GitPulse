@@ -156,10 +156,11 @@ flowchart TD
   value-aware where a value can name a program (`remote.<n>.url`, `pushurl`
   and `submodule.<n>.url` must not start `ext::` or `fd::`, and
   `core.fsmonitor` is allowed only as a boolean, never a path or program);
-  every key occurrence is judged, not the last one; no `config.worktree`
-  exists in the common directory or in any `worktrees/<name>/`; `hooks` is
+  every key occurrence is judged, not the last one; no `config.worktree` with
+  anything in it exists in the common directory or in any `worktrees/<name>/`;
+  `hooks` is
   absent or a real directory of regular files that all end in `.sample`;
-  there is no `modules/` directory; and the working tree has no `.gitmodules`
+  `modules/` is absent, or a real, private and empty directory; and the working tree has no `.gitmodules`
   and its index holds no gitlink. A submodule or an embedded repository is
   not inert, because Git reads a nested repository's own configuration and
   runs what it names (a clean filter, say) during an ordinary `status`, so the
@@ -197,7 +198,9 @@ flowchart TD
     terminal, since one cannot be started. Refused with
     `REPOSITORY_TRUST_REQUIRED`: the agent-to-agent reads (`waylode_agent_peers`,
     `waylode_agent_peek`, `waylode_agent_status`, one agent reading another's
-    screen and run state). `waylode_stack_info` answers: it is Git reads plus
+    screen and run state) and the pull request reads (`waylode_pr_list`,
+    `waylode_pr_view`, `waylode_pr_checks`, `waylode_pr_order`), which run
+    `gh`. `waylode_stack_info` answers: it is Git reads plus
     one bounded plain read of the stack metadata file, and runs no repository
     program (owner decision, 2026-11-30); `waylode_stack_restack` writes and is
     refused. Refused with

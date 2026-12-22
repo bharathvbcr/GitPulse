@@ -368,7 +368,8 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: third_party/DevCouncil/tools/mcp-conformance/go.mod
+          # Go builds the tool inside this workspace, whose go line is the newer one.
+          go-version-file: third_party/DevCouncil/go.work
           cache: false
 
       - name: MCP Negotiation Conformance
