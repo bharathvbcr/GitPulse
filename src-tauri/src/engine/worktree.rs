@@ -18,6 +18,9 @@ use crate::engine::git_writer::is_full_oid;
 use crate::engine::git_writer::validate_oid_or_revision;
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::git_writer::{GitWriter, MergeMode, SquashFailure};
+use crate::engine::index_notes::{
+    has_submodule_repositories, index_notes, named, submodules_may_hold_work,
+};
 use crate::engine::process::plain_path_text;
 use crate::engine::worktree_undo::{refuse_if_worked_in, undo_new_worktree, MadeWorktree};
 use crate::harness::{GateArgv, HostCommand};
@@ -6591,11 +6594,13 @@ pub(crate) fn merge_and_teardown_configured(
             })?;
             if !changed.is_empty() {
                 return Err(format!(
-                    "{kept}: {} file change(s) appeared in the worktree after the merge was checked.",
+                    "{kept}: {} file change(s) in the worktree are not in the merge.",
                     changed.len()
                 )
                 .into());
             }
+            refuse_submodule_work(repo, &worktree_text)
+                .map_err(|e| e.wrap(|e| format!("{kept}: {e}")))?;
         }
         let tip = git_text(repo, &["rev-parse", "--verify", branch_ref.as_str()]).map_err(|e| {
             e.wrap(|e| format!("{kept}, because the branch could not be re-read: {e}"))
@@ -7831,23 +7836,48 @@ fn try_rename_aside(
     )
 }
 
+/// Where a worktree is moved to that cannot be moved into [`TEARDOWN_DIR`]:
+/// next to its own place, which is on the same disk.
+fn beside(target: &Path, name: &str) -> Option<PathBuf> {
+    let base = target.file_name()?.to_string_lossy();
+    Some(
+        target
+            .parent()?
+            .join(format!(".{base}.gitpulse-teardown-{name}")),
+    )
+}
+
 /// One [`UNDECIDED`] file.
 struct Undecided {
     marker: PathBuf,
-    /// The process that moved the worktree, by the marker's name.
+    /// The process that moved the worktree, by the marker's name, and when it
+    /// had started, if the system said.
     pid: u32,
+    started_us: Option<u64>,
     /// Where the worktree was, and where it is now.
     target: PathBuf,
     aside: PathBuf,
 }
 
 /// Writes the marker and has it on the disk before the caller moves anything.
-fn write_undecided(marker: &Path, target: &str, aside: &Path) -> std::io::Result<()> {
+/// `started_us` is the start of the process the marker is named after.
+fn write_undecided(
+    marker: &Path,
+    target: &Path,
+    aside: &Path,
+    started_us: Option<u64>,
+) -> std::io::Result<()> {
     use std::io::Write;
-    let aside = aside
-        .to_str()
-        .ok_or_else(|| std::io::Error::other("the path is not UTF-8"))?;
-    let text = serde_json::to_vec(&(target, aside)).map_err(std::io::Error::other)?;
+    // As the system knows them, so that they are found again also when the
+    // folder they are in is missing.
+    let known = |path: &Path| {
+        lane_identity(path)
+            .to_str()
+            .map(plain_path_text)
+            .ok_or_else(|| std::io::Error::other("the path is not UTF-8"))
+    };
+    let text = serde_json::to_vec(&(known(target)?, known(aside)?, started_us))
+        .map_err(std::io::Error::other)?;
     let mut file = std::fs::File::create_new(marker)?;
     file.write_all(&text)?;
     file.sync_all()
@@ -7855,6 +7885,7 @@ fn write_undecided(marker: &Path, target: &str, aside: &Path) -> std::io::Result
 
 /// The undecided moves of this repository. One whose text is cut short was never
 /// followed by a move, so it is left out; one that cannot be read is an error.
+/// So is one that names a folder no removal of ours would have moved to.
 fn undecided_in(holding: &Path) -> std::io::Result<Vec<Undecided>> {
     let listing = match std::fs::read_dir(holding) {
         Ok(listing) => listing,
@@ -7865,11 +7896,10 @@ fn undecided_in(holding: &Path) -> std::io::Result<Vec<Undecided>> {
     for entry in listing {
         let entry = entry?;
         let name = entry.file_name();
-        let Some((pid, _)) = name
-            .to_str()
-            .and_then(|name| name.strip_suffix(UNDECIDED))
-            .and_then(parse_aside_name)
-        else {
+        let Some(name) = name.to_str().and_then(|name| name.strip_suffix(UNDECIDED)) else {
+            continue;
+        };
+        let Some((pid, _)) = parse_aside_name(name) else {
             continue;
         };
         let text = match std::fs::read(entry.path()) {
@@ -7878,14 +7908,29 @@ fn undecided_in(holding: &Path) -> std::io::Result<Vec<Undecided>> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if let Ok((target, aside)) = serde_json::from_slice::<(PathBuf, PathBuf)>(&text) {
-            found.push(Undecided {
-                marker: entry.path(),
-                pid,
-                target,
-                aside,
-            });
-        }
+        let Ok((target, aside, started_us)) =
+            serde_json::from_slice::<(PathBuf, PathBuf, Option<u64>)>(&text)
+        else {
+            continue;
+        };
+        let aside = if aside.file_name().is_some_and(|last| last == name) {
+            // Here, also when the repository itself was moved since.
+            holding.join(name)
+        } else if beside(&target, name).as_ref() == Some(&aside) {
+            aside
+        } else {
+            return Err(std::io::Error::other(format!(
+                "{} does not name a folder that a removal uses",
+                entry.path().display()
+            )));
+        };
+        found.push(Undecided {
+            marker: entry.path(),
+            pid,
+            started_us,
+            target,
+            aside,
+        });
     }
     Ok(found)
 }
@@ -7895,12 +7940,41 @@ fn undecided_in(holding: &Path) -> std::io::Result<Vec<Undecided>> {
 enum Settled {
     /// There is nothing set aside (any more).
     Nothing,
-    /// The process that moved it is still at it.
+    /// The process that moves it is still at it.
     InUse,
     PutBack,
-    /// It cannot go back by itself: something else is at its place, or Git has
-    /// no record of the worktree any more.
-    Held,
+    /// It cannot go back by itself, and why.
+    Held(String),
+    /// Git has no record of the worktree any more, so there is no worktree that
+    /// the files could go back to be.
+    Forgotten,
+}
+
+impl Settled {
+    /// Why the files are still set aside, or `None` when they are not.
+    fn why_aside(&self) -> Option<&str> {
+        match self {
+            Settled::Nothing | Settled::PutBack => None,
+            Settled::InUse => Some("another removal is still at work on it"),
+            Settled::Held(why) => Some(why),
+            Settled::Forgotten => Some("Git has no record of it any more"),
+        }
+    }
+}
+
+/// How far a start time in a marker may differ from the one read now: Linux
+/// works it out from the clock, which may have been set since.
+const MOVER_START_SLACK_US: u64 = 2_000_000;
+
+/// Whether another process that began this move still runs. One that has its id
+/// but started at another time is not it.
+fn mover_lives(move_: &Undecided) -> bool {
+    move_.pid != std::process::id()
+        && crate::sysload::procscan::process_start_us(move_.pid).is_some_and(|now| {
+            move_
+                .started_us
+                .is_none_or(|then| now.abs_diff(then) <= MOVER_START_SLACK_US)
+        })
 }
 
 /// Puts a worktree back that was moved aside by a removal which never decided:
@@ -7909,35 +7983,56 @@ fn settle_undecided(repo: &Path, move_: &Undecided) -> Settled {
     if ASIDES_IN_FLIGHT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .contains(&move_.aside)
+        .iter()
+        .any(|busy| lane_identity(busy) == lane_identity(&move_.aside))
+        || mover_lives(move_)
     {
         return Settled::InUse;
     }
-    let mover_lives = move_.pid != std::process::id()
-        && crate::sysload::procscan::process_start_us(move_.pid).is_some();
     if path_is_gone(&move_.aside) {
-        // A living process may be about to move the worktree.
-        if !mover_lives {
+        // Not while the folder it would be in is gone as well: that may be a
+        // disk that is not connected.
+        if move_
+            .aside
+            .parent()
+            .is_some_and(|folder| !path_is_gone(folder))
+        {
             let _ = std::fs::remove_file(&move_.marker);
         }
         return Settled::Nothing;
     }
-    if mover_lives {
-        return Settled::InUse;
+    let target = move_.target.display();
+    match move_.target.to_str() {
+        None => return Settled::Held("its path is not UTF-8".into()),
+        Some(text) => match find_own_worktree_record(repo, text) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Settled::Forgotten,
+            Err(e) => {
+                return Settled::Held(format!(
+                    "its record could not be read: {e}",
+                    e = e.message()
+                ))
+            }
+        },
     }
-    let recorded = move_.target.to_str().is_some_and(|target| {
-        find_own_worktree_record(repo, target).is_ok_and(|record| record.is_some())
-    });
+    if let Some(parent) = move_.target.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return Settled::Held(format!(
+                "the folder {} could not be made: {e}",
+                parent.display()
+            ));
+        }
+    }
     // Unix `rename` replaces an empty directory, so look first.
-    if !recorded || !path_is_gone(&move_.target) {
-        return Settled::Held;
+    if !path_is_gone(&move_.target) {
+        return Settled::Held(format!("something else is at {target} now"));
     }
-    if std::fs::rename(&move_.aside, &move_.target).is_err() {
+    if let Err(e) = std::fs::rename(&move_.aside, &move_.target) {
         // Another process may have put it back first.
         return if path_is_gone(&move_.aside) {
             Settled::Nothing
         } else {
-            Settled::Held
+            Settled::Held(format!("it could not be moved to {target}: {e}"))
         };
     }
     for ours in [HOLD_FILE, SENTINEL_FILE] {
@@ -7948,15 +8043,10 @@ fn settle_undecided(repo: &Path, move_: &Undecided) -> Settled {
     Settled::PutBack
 }
 
-/// Where the files of the worktree at `target_text` are, when a removal moved
-/// them aside and they are not back. This puts them back first if it can, so
-/// `None` means that what is at `target_text`, or that nothing is there, is all
-/// there is to know.
-pub(crate) fn files_set_aside(
-    repo: &Path,
-    target_text: &str,
-) -> Result<Option<PathBuf>, CommandError> {
-    let wanted = lane_identity(Path::new(target_text));
+/// [`settle_undecided`] for every undecided move of the repository. A move that
+/// this process is making now is in flight, so it is left alone also without the
+/// repository lock.
+fn settle_all(repo: &Path) -> Result<Vec<(Undecided, Settled)>, CommandError> {
     let holding = resolve_git_common_dir(repo)?.join(TEARDOWN_DIR);
     let moves = undecided_in(&holding).map_err(|e| {
         format!(
@@ -7966,14 +8056,92 @@ pub(crate) fn files_set_aside(
     })?;
     Ok(moves
         .into_iter()
-        .filter(|move_| lane_identity(&move_.target) == wanted)
-        .find(|move_| {
-            matches!(
-                settle_undecided(repo, move_),
-                Settled::InUse | Settled::Held
-            )
+        .map(|move_| {
+            let settled = settle_undecided(repo, &move_);
+            (move_, settled)
         })
-        .map(|move_| move_.aside))
+        .collect())
+}
+
+/// The files of a worktree that are not at its place.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SetAside {
+    pub at: PathBuf,
+    /// Why they are not back.
+    pub why: String,
+}
+
+/// Where the files of the worktree at `target_text` are, when a removal moved
+/// them aside and they are not back. This puts them back first if it can, so
+/// `None` means that what is at `target_text`, or that nothing is there, is all
+/// there is to know.
+pub(crate) fn files_set_aside(
+    repo: &Path,
+    target_text: &str,
+) -> Result<Option<SetAside>, CommandError> {
+    let settled = settle_all(repo)?;
+    // Only now: a folder that was missing may have been made again.
+    let wanted = lane_identity(Path::new(target_text));
+    Ok(settled
+        .into_iter()
+        .filter(|(move_, _)| lane_identity(&move_.target) == wanted)
+        .find_map(|(move_, settled)| {
+            let why = settled.why_aside()?.to_string();
+            Some(SetAside {
+                at: move_.aside,
+                why,
+            })
+        }))
+}
+
+/// Puts back what removals that never finished left aside, for a repository that
+/// was just opened, on a thread of its own: nobody waits for it, and it may wait
+/// for the repository lock.
+pub fn settle_removals_in_background(repo_path: &str) {
+    let repo_path = repo_path.to_string();
+    let _ = crate::supervisor::spawn_one_of_many(
+        "settle-removals",
+        "unfinished worktree removals",
+        move || {
+            for note in settle_removals(&repo_path) {
+                log::warn!(target: "worktree", "{note}");
+            }
+        },
+    );
+}
+
+/// What [`settle_removals_in_background`] does. Returns what to say about it. A
+/// repository that is not trusted is left as it is.
+fn settle_removals(repo_path: &str) -> Vec<String> {
+    let Ok(repo) = validate_repo(repo_path) else {
+        return Vec::new();
+    };
+    let _repo_lock = repo_mutation_lock(&repo);
+    let _guard = _repo_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    match settle_all(&repo) {
+        Ok(settled) => settled
+            .iter()
+            .filter_map(|(move_, settled)| settled_note(move_, settled))
+            .collect(),
+        Err(e) => vec![e.into_message()],
+    }
+}
+
+/// What a person should hear about a move that was looked at, if anything.
+fn settled_note(move_: &Undecided, settled: &Settled) -> Option<String> {
+    match settled {
+        Settled::Nothing | Settled::InUse => None,
+        Settled::PutBack => Some(format!(
+            "{} had been moved aside by a removal that did not finish, and was put back",
+            move_.target.display()
+        )),
+        Settled::Held(_) | Settled::Forgotten => Some(format!(
+            "{} holds the files of {}, which could not be put back, so it was left: {}",
+            move_.aside.display(),
+            move_.target.display(),
+            settled.why_aside().unwrap_or_default()
+        )),
+    }
 }
 
 /// Asked once, as late as a worktree can still be put back: with the directory
@@ -8023,14 +8191,10 @@ fn try_rename_aside_with(
     let name = new_aside_name();
     let token = new_aside_token();
     let (aside, marker) = match target.file_name() {
-        Some(base) if !same_device(target, &holding) => {
-            let Some(parent) = target.parent() else {
+        Some(_) if !same_device(target, &holding) => {
+            let Some(aside) = beside(target, &name) else {
                 return Ok(None);
             };
-            let aside = parent.join(format!(
-                ".{}.gitpulse-teardown-{name}",
-                base.to_string_lossy()
-            ));
             let marker = holding.join(format!("{name}.sibling"));
             // The aside's path, then the token the sentinel inside it repeats:
             // the sweep deletes what a marker names only when both agree.
@@ -8052,7 +8216,8 @@ fn try_rename_aside_with(
     }
     let held = TeardownAside::register(aside, marker);
     let undecided = holding.join(format!("{name}{UNDECIDED}"));
-    if write_undecided(&undecided, target_text, &held.path).is_err()
+    let started_us = crate::sysload::procscan::process_start_us(std::process::id());
+    if write_undecided(&undecided, target, &held.path, started_us).is_err()
         || std::fs::rename(target, &held.path).is_err()
     {
         let _ = std::fs::remove_file(&undecided);
@@ -8272,17 +8437,21 @@ struct SweepReport {
     /// Left alone, each with why: a symlink, one that could not be deleted,
     /// a marker that could not be read.
     problems: Vec<String>,
-    /// Leftovers not looked at because the cap was reached.
+    /// Leftovers not deleted because the cap was reached.
     beyond_cap: usize,
 }
 
 impl SweepReport {
     /// What a person should hear about: each problem and the cap being hit,
-    /// each bounded to [`SWEEP_NOTE_LEN`] characters. At most `SWEEP_CAP + 1`
-    /// entries, since the sweep stops looking at the cap. Empty for a sweep
-    /// with nothing to say.
+    /// each bounded to [`SWEEP_NOTE_LEN`] characters. At most `SWEEP_CAP + 2`
+    /// entries: past the cap, problems are counted. Empty for a sweep with
+    /// nothing to say.
     fn notes(&self) -> Vec<String> {
-        let mut parts = self.problems.clone();
+        let mut parts: Vec<String> = self.problems.iter().take(SWEEP_CAP).cloned().collect();
+        let unnamed = self.problems.len() - parts.len();
+        if unnamed > 0 {
+            parts.push(format!("{unnamed} more like these are not listed"));
+        }
         if self.beyond_cap > 0 {
             parts.push(format!(
                 "{} more leftover teardown director{} wait for the next teardown (the sweep deletes at most {SWEEP_CAP} at a time)",
@@ -8373,27 +8542,16 @@ fn sweep_teardown_asides_from(
         }
     };
     // Before anything is deleted: what a removal moved and never decided on.
-    match undecided_in(&holding) {
-        Ok(moves) => {
-            for move_ in &moves {
-                match settle_undecided(repo, move_) {
-                    Settled::Nothing | Settled::InUse => {}
-                    Settled::PutBack => report.problems.push(format!(
-                        "{} had been moved aside by a removal that did not finish, and was put back",
-                        move_.target.display()
-                    )),
-                    Settled::Held => report.problems.push(format!(
-                        "{} holds the files of {}, which could not be put back, so it was left",
-                        move_.aside.display(),
-                        move_.target.display()
-                    )),
-                }
-            }
-        }
+    match settle_all(repo) {
+        Ok(settled) => report.problems.extend(
+            settled
+                .iter()
+                .filter_map(|(move_, settled)| settled_note(move_, settled)),
+        ),
         Err(e) => {
             report.problems.push(format!(
-                "unfinished removals in {} could not be read, so no leftover was deleted this time: {e}",
-                holding.display()
+                "unfinished removals were not looked at, so no leftover was deleted this time: {e}",
+                e = e.message()
             ));
             return report;
         }
@@ -8453,11 +8611,10 @@ fn sweep_teardown_asides_from(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
+    // Only what is deleted, or was to be, counts towards the cap: a folder that
+    // stays would otherwise hold up the others for as long as it is there.
+    let mut deletes = 0;
     for (entry, marker, pid, nanos) in leftovers {
-        if report.removed + report.kept + report.problems.len() >= SWEEP_CAP {
-            report.beyond_cap += 1;
-            continue;
-        }
         // Looked at now and not in the listing: the marker is written before
         // its aside, so an aside that was listed has it or is decided.
         let undecided = holding
@@ -8588,6 +8745,11 @@ fn sweep_teardown_asides_from(
             report.kept += 1;
             continue;
         }
+        if deletes >= SWEEP_CAP {
+            report.beyond_cap += 1;
+            continue;
+        }
+        deletes += 1;
         match delete_tree(&target) {
             Ok(()) => {
                 if let Some(marker) = &marker {
@@ -8706,7 +8868,33 @@ pub fn remove_worktree_with(
     force: bool,
     delete_aside: &mut dyn FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<WorktreeRemoval, CommandError> {
-    remove_worktree_inner(repo_path, target_path, force, &mut |_| Ok(()), delete_aside)
+    remove_worktree_inner(
+        repo_path,
+        target_path,
+        force,
+        &mut |_| Ok(()),
+        &mut |_| Ok(()),
+        delete_aside,
+    )
+}
+
+/// A forced [`remove_worktree`] that nobody confirmed for what the worktree
+/// holds. `check` is asked with the worktree's path, still in its place, under
+/// the repository lock and as the last thing before the removal begins. Its
+/// error keeps the worktree.
+fn remove_worktree_after_check(
+    repo_path: &str,
+    target_path: &str,
+    check: &mut dyn FnMut(&str) -> Result<(), CommandError>,
+) -> Result<WorktreeRemoval, CommandError> {
+    remove_worktree_inner(
+        repo_path,
+        target_path,
+        true,
+        check,
+        &mut |_| Ok(()),
+        &mut delete_dir_tree,
+    )
 }
 
 /// [`remove_worktree`] for a caller that has saved what is in the worktree and
@@ -8723,6 +8911,7 @@ pub(crate) fn remove_worktree_after_look(
         repo_path,
         target_path,
         force,
+        &mut |_| Ok(()),
         last_look,
         &mut delete_dir_tree,
     )
@@ -8732,6 +8921,7 @@ fn remove_worktree_inner(
     repo_path: &str,
     target_path: &str,
     force: bool,
+    check: &mut dyn FnMut(&str) -> Result<(), CommandError>,
     last_look: &mut LastLook<'_>,
     delete_aside: &mut dyn FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<WorktreeRemoval, CommandError> {
@@ -8763,6 +8953,9 @@ fn remove_worktree_inner(
         // The directory is gone but its record is not: a teardown that was
         // cut short after the rename. Finishing it is removing that record;
         // `validate_repo` below would refuse a path that is not there.
+        if !force {
+            refuse_vanished_submodules(&repo, target_path)?;
+        }
         if finish_vanished_worktree(&repo, target_path, last_look)? {
             let _ = crate::engine::agent_bus::release_lanes_matching(
                 repo_path,
@@ -8776,6 +8969,7 @@ fn remove_worktree_inner(
         }
         let target = validate_repo(target_path)?;
         let target_text = plain_path_text(target.to_str().ok_or("Worktree path is not UTF-8")?);
+        check(&target_text)?;
         remove_worktree_split(&repo, &target_text, force, last_look, &mut || {
             remove_worktree_locked(&repo, target_path, force)
         })?
@@ -8789,6 +8983,62 @@ fn remove_worktree_inner(
         cleanup_error: finish_teardown(aside, delete_aside),
         sweep_problems,
     })
+}
+
+/// Refuses while commits may exist only in the submodules of the worktree at
+/// `worktree_text`: a removal deletes their repositories with it.
+fn refuse_submodule_work(repo: &Path, worktree_text: &str) -> Result<(), CommandError> {
+    let record = find_own_worktree_record(repo, worktree_text)?
+        .ok_or_else(|| format!("Git has no record of {worktree_text}"))?;
+    if submodules_may_hold_work(Path::new(worktree_text), &record)? {
+        return Err(format!(
+            "it has submodules, and commits made in them may be nowhere else. Push them from \
+             inside each submodule, and then remove the worktree yourself with \
+             `git worktree remove --force {worktree_text}`"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The same for a worktree whose directory is gone: its record still holds the
+/// repositories of its submodules.
+fn refuse_vanished_submodules(repo: &Path, target_path: &str) -> Result<(), CommandError> {
+    let text = plain_path_text(target_path);
+    if !path_is_gone(Path::new(&text)) {
+        return Ok(());
+    }
+    let Some(record) = find_own_worktree_record(repo, &text)? else {
+        return Ok(());
+    };
+    if has_submodule_repositories(&record)? {
+        return Err(format!(
+            "The folder of this worktree is gone, but commits made in its submodules may be only in {}. \
+             Copy what you need from there before you remove it",
+            record.join("modules").display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Refuses what Git deletes without a word also when it is not forced: changed
+/// files that it was told not to compare. Ordinary changes it refuses itself.
+fn refuse_unshown_changes(repo: &Path, worktree: &Path) -> Result<(), CommandError> {
+    let notes = index_notes(worktree)
+        .map_err(|why| format!("The worktree was kept, because it could not be checked: {why}"))?;
+    if !notes.hidden.is_empty() {
+        let files: Vec<&str> = notes.hidden.iter().map(String::as_str).collect();
+        return Err(format!(
+            "The worktree was kept, because Git does not show that these files are changed. They \
+             are marked assume-unchanged or skip-worktree: {}",
+            named(&files)
+        )
+        .into());
+    }
+    let text = plain_path_text(&worktree.to_string_lossy());
+    refuse_submodule_work(repo, &text)
+        .map_err(|e| e.wrap(|e| format!("The worktree was kept, because {e}")))
 }
 
 /// Whether `target_path` is a worktree whose directory is already gone, and
@@ -8810,8 +9060,9 @@ fn finish_vanished_worktree(
     }
     if let Some(aside) = files_set_aside(repo, &text)? {
         return Err(format!(
-            "the files of {text} were moved to {} by a removal that did not finish, and could not be put back",
-            aside.display()
+            "the files of {text} were moved to {} by a removal that did not finish, and could not be put back: {}",
+            aside.at.display(),
+            aside.why
         )
         .into());
     }
@@ -8842,6 +9093,8 @@ fn remove_worktree_locked(repo: &Path, target_path: &str, force: bool) -> Result
     let mut args: Vec<&str> = vec!["worktree", "remove"];
     if force {
         args.push("--force");
+    } else {
+        refuse_unshown_changes(repo, &target)?;
     }
     args.push(target_path);
     match git_text(repo, &args) {
@@ -8906,6 +9159,11 @@ pub fn unlock_worktree(repo_path: &str, target_path: &str) -> Result<(), Command
 }
 
 /// Prunes stale worktree administrative data where worktree directory no longer exists.
+///
+/// That deletes the record of every worktree whose directory is missing, and with
+/// it what was staged there and any commit only its `HEAD` held. One that a
+/// removal moved aside and never decided on is put back first; while that cannot
+/// be done, nothing is pruned.
 pub fn prune_worktree(repo_path: &str) -> Result<(), CommandError> {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
@@ -8913,6 +9171,20 @@ pub fn prune_worktree(repo_path: &str) -> Result<(), CommandError> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+    for (move_, settled) in settle_all(&repo)? {
+        // Without a record there is nothing a prune could take from it.
+        if settled == Settled::Forgotten {
+            continue;
+        }
+        if let Some(why) = settled.why_aside() {
+            return Err(format!(
+                "Nothing was pruned, because the files of {} were moved to {} by a removal that did not finish, and could not be put back: {why}",
+                move_.target.display(),
+                move_.aside.display()
+            )
+            .into());
+        }
+    }
     git_text(&repo, &["worktree", "prune", "--expire", "now"])?;
     Ok(())
 }
@@ -9660,12 +9932,25 @@ pub fn user_changed_paths(worktree_path: &str) -> Result<(Vec<String>, bool), Co
 /// [`changed_paths`] may be answered in-process from a repository that was opened
 /// earlier, which can miss a file that only an ignore rule changed since then was hiding.
 /// A list that is briefly out of date is fine to show and not to delete by.
+///
+/// It also has what `git status` leaves out: changes in submodules that a setting hides,
+/// and changed files marked assume-unchanged or skip-worktree.
 pub fn changed_paths_before_removal(
     worktree_path: &str,
 ) -> Result<(Vec<String>, bool), CommandError> {
     let repo = validate_repo_git_safe(worktree_path)?;
-    let raw = git_text(&repo, crate::engine::git_cli::STATUS_ARGV)?;
-    Ok(bounded_status_paths(raw.as_bytes()))
+    let mut args = crate::engine::git_cli::STATUS_ARGV.to_vec();
+    args.push("--ignore-submodules=none");
+    let raw = git_text(&repo, &args)?;
+    let (mut paths, mut truncated) = bounded_status_paths(raw.as_bytes());
+    let hidden = index_notes(&repo)?.hidden;
+    let known: std::collections::HashSet<String> = paths.iter().cloned().collect();
+    paths.extend(hidden.into_iter().filter(|path| !known.contains(path)));
+    if paths.len() > MAX_CHANGED_PATHS {
+        paths.truncate(MAX_CHANGED_PATHS);
+        truncated = true;
+    }
+    Ok((paths, truncated))
 }
 
 /// [`changed_paths_before_removal`] without the files Waylode and DevMap keep there.
@@ -9985,12 +10270,29 @@ pub(crate) fn merge_worktree_pipeline_verified(
                 }
                 Ok(None) => {}
             }
+            // Why the lane has to stay, if it has to. The merge is done either way.
+            let to_keep = |wt_path: &str| -> Option<String> {
+                let clean = user_changed_paths_before_removal(wt_path)
+                    .is_ok_and(|(dirty, _)| dirty.is_empty());
+                if !clean {
+                    return Some(
+                        "it has uncommitted changes, or its status could not be read".to_string(),
+                    );
+                }
+                if let Err(e) = refuse_submodule_work(&anchor, wt_path) {
+                    return Some(e.into_message());
+                }
+                let source_ref = format!("refs/heads/{source_branch}");
+                let tip = git_text(&anchor, &["rev-parse", "--verify", &source_ref]);
+                if !tip.is_ok_and(|tip| tip.trim() == source_sha) {
+                    return Some(format!("{source_branch} has moved since it was merged"));
+                }
+                None
+            };
             if safe_to_delete_branch {
                 if let Some(ref wt_path) = source_wt_path {
-                    let still_clean = user_changed_paths_before_removal(wt_path)
-                        .map(|(dirty, _)| dirty.is_empty())
-                        .unwrap_or(false);
-                    if still_clean {
+                    let keep = to_keep(wt_path);
+                    if keep.is_none() {
                         let remove_argv = remove_worktree_argv(wt_path, true);
                         match crate::harness::guard_argv(anchor_str, &remove_argv.line()) {
                             Ok(_) => {
@@ -10014,16 +10316,34 @@ pub(crate) fn merge_worktree_pipeline_verified(
                                         kept_reason = Some(reason);
                                         safe_to_delete_branch = false;
                                     }
-                                    None => match remove_worktree(anchor_str, wt_path, true) {
-                                        Ok(_) => wt_removed = true,
-                                        Err(e) => {
-                                            kept_reason = Some(format!(
-                                                "git could not remove it: {}",
-                                                e.message()
-                                            ));
-                                            safe_to_delete_branch = false;
+                                    None => {
+                                        // Once more: what was just stopped may have
+                                        // written something on its way out.
+                                        let mut late = None;
+                                        let removal = remove_worktree_after_check(
+                                            anchor_str,
+                                            wt_path,
+                                            &mut |at| match to_keep(at) {
+                                                None => Ok(()),
+                                                Some(why) => {
+                                                    late = Some(why.clone());
+                                                    Err(CommandError::plain(why))
+                                                }
+                                            },
+                                        );
+                                        match removal {
+                                            Ok(_) => wt_removed = true,
+                                            Err(e) => {
+                                                kept_reason = Some(late.unwrap_or_else(|| {
+                                                    format!(
+                                                        "git could not remove it: {}",
+                                                        e.message()
+                                                    )
+                                                }));
+                                                safe_to_delete_branch = false;
+                                            }
                                         }
-                                    },
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -10032,10 +10352,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
                             }
                         }
                     } else {
-                        kept_reason = Some(
-                            "it has uncommitted changes, or its status could not be read"
-                                .to_string(),
-                        );
+                        kept_reason = keep;
                         safe_to_delete_branch = false;
                     }
                 }
@@ -11393,7 +11710,8 @@ mod tests {
             .expect("forced removal must tear down initialized submodule worktree");
         assert!(!wt_unforced.exists());
 
-        // merge_worktree_pipeline with remove_wt = true merges and removes initialized submodule lane.
+        // merge_worktree_pipeline with remove_wt = true merges, and keeps a lane whose
+        // submodules may hold the only copy of a commit.
         let wt_merge = sandbox.path().join("wt-sub-merge");
         add_worktree(
             repo.to_str().unwrap(),
@@ -11428,9 +11746,11 @@ mod tests {
         )
         .expect("merge_worktree_pipeline with initialized submodule");
         assert!(merged.ok);
-        assert!(merged.worktree_removed, "{merged:?}");
-        assert!(!wt_merge.exists());
-        assert!(!branch_exists(&repo, "feat/sub-merge"));
+        assert!(!merged.worktree_removed, "{merged:?}");
+        let why = merged.worktree_kept_reason.unwrap();
+        assert!(why.contains("submodules"), "{why}");
+        assert!(wt_merge.join("libs/sub/lib.txt").exists());
+        assert!(branch_exists(&repo, "feat/sub-merge"));
         assert_eq!(
             std::fs::read_to_string(repo.join("feature.txt")).unwrap(),
             "sub lane work\n"
@@ -17038,24 +17358,245 @@ some-future-field whatever
         let (dir, wt, included) = lane_with_an_included_ignore_rule();
         let lane = wt.path().to_str().unwrap();
         assert_eq!(changed_paths(lane).unwrap().0, Vec::<String>::new());
-        std::fs::write(included.path(), "").unwrap();
-        let merged = merge_and_teardown_with(
+        // The rule goes when the merge is done and the removal is asked about.
+        let mut gate = |argv: &GateArgv<'_>| {
+            if argv[0] == "worktree" {
+                std::fs::write(included.path(), "").unwrap();
+            }
+            Ok(())
+        };
+        let result = merge_and_teardown_with(
             dir.path().to_str().unwrap(),
+            lane,
+            Some("main"),
+            false,
+            None,
+            &mut gate,
+            &mut |_| {},
+        )
+        .expect("the merge itself is done");
+        assert!(result.merged && !result.worktree_removed, "{result:?}");
+        let why = result.removal_error.unwrap();
+        assert!(why.contains("not in the merge"), "{why}");
+        assert_eq!(
+            std::fs::read_to_string(wt.path().join("hidden.txt")).unwrap(),
+            "work\n"
+        );
+        assert!(branch_exists(dir.path(), "feature-x"));
+    }
+
+    /// A lane that recorded a commit which only its own submodule repository has.
+    /// Returns the submodule's folder and that commit.
+    fn commit_only_in_a_submodule(repo: &Path, lane: &Path, source: &Path) -> (PathBuf, String) {
+        let git = crate::test_support::git_in;
+        git(source, &["init", "-q", "-b", "main"]);
+        std::fs::write(source.join("lib.txt"), "lib\n").unwrap();
+        git(source, &["add", "."]);
+        git(source, &["commit", "-qm", "lib"]);
+        let from = source.to_str().unwrap();
+        let allow = "protocol.file.allow=always";
+        git(
+            lane,
+            &["-c", allow, "submodule", "--quiet", "add", from, "sub"],
+        );
+        let sub = lane.join("sub");
+        git(&sub, &["config", "user.name", "Test User"]);
+        git(&sub, &["config", "user.email", "user@example.com"]);
+        std::fs::write(sub.join("lib.txt"), "only here\n").unwrap();
+        git(&sub, &["commit", "-qam", "only here"]);
+        git(lane, &["add", "-A"]);
+        git(lane, &["commit", "-qm", "use the new lib"]);
+        crate::test_support::trust_repo(repo);
+        crate::test_support::trust_repo(lane);
+        let commit = crate::test_support::git_stdout(&sub, &["rev-parse", "HEAD"]);
+        (sub, commit.trim().to_string())
+    }
+
+    /// The merge makes the target point at the submodule's commit, so the only
+    /// copy of it must not go with the lane.
+    #[test]
+    fn a_merge_keeps_a_lane_whose_submodule_has_the_only_copy_of_a_commit() {
+        let (dir, wt) = teardown_fixture(None);
+        let repo = dir.path();
+        let source = tempfile::tempdir().unwrap();
+        let (sub, commit) = commit_only_in_a_submodule(repo, wt.path(), source.path());
+        let lane = wt.path().to_str().unwrap();
+        assert!(changed_paths_before_removal(lane).unwrap().0.is_empty());
+
+        let result = merge_and_teardown_with(
+            repo.to_str().unwrap(),
             lane,
             Some("main"),
             false,
             None,
             &mut allow_all,
             &mut |_| {},
-        );
-        if let Ok(result) = &merged {
-            assert!(!result.worktree_removed, "{result:?}");
+        )
+        .expect("the merge itself is done");
+
+        assert!(result.merged, "{result:?}");
+        assert!(!result.worktree_removed && !result.branch_deleted);
+        let why = result.removal_error.unwrap();
+        assert!(why.contains("submodules") && why.contains("Push"), "{why}");
+        let recorded = git_text(repo, &["rev-parse", "main:sub"]).unwrap();
+        assert_eq!(recorded.trim(), commit);
+        // Fails when the commit is gone.
+        crate::test_support::git_in(&sub, &["cat-file", "-e", &commit]);
+        assert!(branch_exists(repo, "feature-x"));
+
+        // Not without force either, and also not when only the record is left.
+        assert!(remove_worktree(repo.to_str().unwrap(), lane, false).is_err());
+        let away = wt.path().with_extension("away");
+        std::fs::rename(wt.path(), &away).unwrap();
+        let refused = remove_worktree(repo.to_str().unwrap(), lane, false).unwrap_err();
+        std::fs::rename(&away, wt.path()).unwrap();
+        assert!(refused.message().contains("submodules"), "{refused:?}");
+        // Fails when the commit is gone.
+        crate::test_support::git_in(&sub, &["cat-file", "-e", &commit]);
+    }
+
+    /// Git itself deletes these, also without `--force`.
+    #[test]
+    fn a_changed_file_that_git_was_told_not_to_compare_keeps_its_worktree() {
+        for mark in ["--assume-unchanged", "--skip-worktree"] {
+            let (dir, wt) = teardown_fixture(None);
+            let repo = dir.path().to_str().unwrap();
+            let lane = wt.path().to_str().unwrap();
+            crate::test_support::git_in(wt.path(), &["update-index", mark, "README.md"]);
+            assert!(changed_paths_before_removal(lane).unwrap().0.is_empty());
+            std::fs::write(wt.path().join("README.md"), "work\n").unwrap();
+            let shown = git_text(wt.path(), crate::engine::git_cli::STATUS_ARGV).unwrap();
+            assert_eq!(shown, "", "{mark}: status does not show it");
+
+            assert_eq!(
+                changed_paths_before_removal(lane).unwrap().0,
+                ["README.md"],
+                "{mark}"
+            );
+            let refused = remove_worktree(repo, lane, false).unwrap_err();
+            assert!(refused.message().contains("README.md"), "{refused:?}");
+            let result = merge_and_teardown_with(
+                repo,
+                lane,
+                Some("main"),
+                false,
+                None,
+                &mut allow_all,
+                &mut |_| {},
+            )
+            .expect("the merge itself is done");
+            assert!(result.merged && !result.worktree_removed, "{result:?}");
+            assert_eq!(
+                std::fs::read_to_string(wt.path().join("README.md")).unwrap(),
+                "work\n"
+            );
+            assert!(branch_exists(dir.path(), "feature-x"));
+
+            // A person who says so gets it removed.
+            remove_worktree(repo, lane, true).expect("forced");
+            assert!(!wt.path().exists());
         }
+    }
+
+    #[test]
+    fn a_sparse_checkout_is_removed_without_force() {
+        let (dir, wt) = teardown_fixture(None);
+        let lane = wt.path().to_str().unwrap();
+        crate::test_support::git_in(wt.path(), &["update-index", "--skip-worktree", "README.md"]);
+        std::fs::remove_file(wt.path().join("README.md")).unwrap();
+
+        assert!(changed_paths_before_removal(lane).unwrap().0.is_empty());
+        remove_worktree(dir.path().to_str().unwrap(), lane, false).expect("nothing is lost");
+        assert!(!wt.path().exists());
+    }
+
+    #[test]
+    fn a_submodule_change_that_a_setting_hides_counts_before_a_removal() {
+        let (dir, wt) = teardown_fixture(None);
+        let source = tempfile::tempdir().unwrap();
+        let (sub, _) = commit_only_in_a_submodule(dir.path(), wt.path(), source.path());
+        let lane = wt.path().to_str().unwrap();
+        std::fs::write(sub.join("lib.txt"), "not committed\n").unwrap();
+        for setting in ["submodule.sub.ignore", "diff.ignoreSubmodules"] {
+            crate::test_support::git_in(dir.path(), &["config", setting, "all"]);
+            crate::test_support::trust_repo(dir.path());
+            crate::test_support::trust_repo(wt.path());
+            let shown = git_text(wt.path(), crate::engine::git_cli::STATUS_ARGV).unwrap();
+            assert_eq!(shown, "", "{setting}: status does not show it");
+            assert_eq!(changed_paths_before_removal(lane).unwrap().0, ["sub"]);
+            crate::test_support::git_in(dir.path(), &["config", "--unset", setting]);
+        }
+    }
+
+    /// The pipeline stops what still works in the lane, and that may write a file
+    /// when it is asked to.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_written_while_a_lanes_processes_stop_is_kept() {
+        use std::io::BufRead;
+        let sandbox = tempfile::tempdir().unwrap();
+        let repo = sandbox.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = crate::test_support::git_in;
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Test User"]);
+        git(&repo, &["config", "user.email", "user@example.com"]);
+        std::fs::write(repo.join("root.txt"), "root\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "root"]);
+        crate::test_support::trust_repo(&repo);
+        let lane = sandbox.path().join("lane");
+        add_worktree(
+            repo.to_str().unwrap(),
+            lane.to_str().unwrap(),
+            Some("feat/late"),
+            Some("main"),
+            false,
+        )
+        .unwrap();
+        crate::test_support::trust_repo(&lane);
+        std::fs::write(lane.join("feature.txt"), "work\n").unwrap();
+        git(&lane, &["add", "feature.txt"]);
+        git(&lane, &["commit", "-m", "work"]);
+
+        // Not a shell: those are left running. It ends by itself in any case.
+        let script = "$SIG{TERM} = sub { open(my $f, '>', 'late.txt'); print $f \"late\\n\"; \
+                      close $f; exit 0 }; $| = 1; print \"ready\\n\"; sleep 1 for 1..60;";
+        let mut program = std::process::Command::new("perl")
+            .args(["-e", script])
+            .current_dir(&lane)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn_locked()
+            .unwrap();
+        let mut said = String::new();
+        std::io::BufReader::new(program.stdout.take().unwrap())
+            .read_line(&mut said)
+            .unwrap();
+        assert_eq!(said, "ready\n");
+        let waiter = std::thread::spawn(move || program.wait().unwrap());
+
+        let merged = merge_worktree_pipeline(
+            repo.to_str().unwrap(),
+            "feat/late",
+            Some("main"),
+            true,
+            Some("feat: late"),
+            true,
+        )
+        .expect("the merge itself is done");
+        waiter.join().unwrap();
+
+        assert!(merged.ok && !merged.worktree_removed, "{merged:?}");
+        let why = merged.worktree_kept_reason.unwrap();
+        assert!(why.contains("uncommitted changes"), "{why}");
         assert_eq!(
-            std::fs::read_to_string(wt.path().join("hidden.txt")).unwrap(),
-            "work\n"
+            std::fs::read_to_string(lane.join("late.txt")).unwrap(),
+            "late\n"
         );
-        assert!(branch_exists(dir.path(), "feature-x"));
+        assert!(branch_exists(&repo, "feat/late"));
     }
 
     /// [`teardown_fixture`] whose worktree holds `hidden.txt`, ignored only by a rule that
@@ -17526,7 +18067,12 @@ some-future-field whatever
             assert_eq!(report.problems.len(), 1, "{report:?}");
             assert!(aside.join("feature.txt").exists());
         }
-        assert_eq!(files_set_aside(repo, lane).unwrap(), Some(aside.clone()));
+        let held = files_set_aside(repo, lane).unwrap().expect("still aside");
+        assert_eq!(
+            held.at.canonicalize().unwrap(),
+            aside.canonicalize().unwrap()
+        );
+        assert!(held.why.contains("something else is at"), "{held:?}");
 
         // Its place is free again.
         std::fs::remove_dir(lane).unwrap();
@@ -17552,13 +18098,22 @@ some-future-field whatever
         std::fs::create_dir_all(&holding).unwrap();
         let name = format!("{}-11-1", other.id());
         let aside = holding.join(&name);
-        write_undecided(&holding.join(format!("{name}{UNDECIDED}")), lane, &aside).unwrap();
+        let started = crate::sysload::procscan::process_start_us(other.id());
+        assert!(started.is_some());
+        let marker = holding.join(format!("{name}{UNDECIDED}"));
+        write_undecided(&marker, Path::new(lane), &aside, started).unwrap();
         std::fs::rename(lane, &aside).unwrap();
 
         let report = sweep_teardown_asides(repo);
         let vanished = finish_vanished_worktree(repo, lane, &mut |_| Ok(()));
+        let pruned = prune_worktree(repo.to_str().unwrap()).unwrap_err();
 
         assert_eq!(report, SweepReport::default());
+        assert!(
+            pruned.message().contains("still at work"),
+            "{pruned}",
+            pruned = pruned.message()
+        );
         assert!(aside.join("feature.txt").exists() && !Path::new(lane).exists());
         assert!(vanished.is_err(), "its record is not finished off either");
         assert!(still_listed(repo, lane).unwrap());
@@ -17567,6 +18122,165 @@ some-future-field whatever
         other.wait().unwrap();
         sweep_teardown_asides(repo);
         assert!(wt.path().join("feature.txt").exists());
+    }
+
+    /// The pid in a marker belongs to a living process, but to one that started
+    /// at another time than the one that moved the worktree.
+    #[test]
+    fn a_worktree_does_not_stay_aside_for_a_process_that_only_has_the_movers_pid() {
+        let (dir, wt) = teardown_fixture(None);
+        let repo = dir.path();
+        let lane = wt.path().to_str().unwrap();
+        let mut other = std::process::Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .current_dir(repo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn_locked()
+            .unwrap();
+        let started = crate::sysload::procscan::process_start_us(other.id()).unwrap();
+        let holding = teardown_holding_dir(repo);
+        std::fs::create_dir_all(&holding).unwrap();
+        let name = format!("{}-11-1", other.id());
+        let aside = holding.join(&name);
+        let marker = holding.join(format!("{name}{UNDECIDED}"));
+        let earlier = started - 60_000_000;
+        write_undecided(&marker, Path::new(lane), &aside, Some(earlier)).unwrap();
+        std::fs::rename(lane, &aside).unwrap();
+
+        let notes = settle_removals(repo.to_str().unwrap());
+
+        assert!(notes[0].contains("was put back"), "{notes:?}");
+        assert!(wt.path().join("feature.txt").exists() && !aside.exists());
+        assert!(!marker.exists());
+        drop(other.stdin.take());
+        other.wait().unwrap();
+    }
+
+    /// What a removal writes about itself is what the next start compares with.
+    #[test]
+    fn a_marker_holds_the_start_of_the_process_that_wrote_it() {
+        let (dir, wt) = teardown_fixture(None);
+        die_after_the_move(dir.path(), wt.path().to_str().unwrap());
+        let moves = undecided_in(&teardown_holding_dir(dir.path())).unwrap();
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].pid, std::process::id());
+        assert!(moves[0].started_us.is_some());
+        assert_eq!(
+            moves[0].started_us,
+            crate::sysload::procscan::process_start_us(std::process::id())
+        );
+    }
+
+    /// The record is the only thing that knows what was staged, and the commit
+    /// that a detached `HEAD` is on.
+    #[test]
+    fn a_prune_after_a_removal_that_died_takes_nothing_of_the_worktree() {
+        let (dir, wt) = teardown_fixture(None);
+        let repo = dir.path();
+        let repo_text = repo.to_str().unwrap();
+        let lane = wt.path().to_str().unwrap();
+        git_text(wt.path(), &["checkout", "-q", "--detach"]).unwrap();
+        let commit = ["commit", "-q", "--allow-empty", "-m", "only here"];
+        git_text(wt.path(), &commit).unwrap();
+        let head = git_text(wt.path(), &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(wt.path().join("staged.txt"), "staged\n").unwrap();
+        git_text(wt.path(), &["add", "staged.txt"]).unwrap();
+        let aside = die_after_the_move(repo, lane);
+
+        // Its place is taken: the record has to stay.
+        std::fs::create_dir(lane).unwrap();
+        let refused = prune_worktree(repo_text).unwrap_err();
+        assert!(
+            refused.message().contains("something else is at"),
+            "{why}",
+            why = refused.message()
+        );
+        assert!(aside.join("staged.txt").exists());
+        assert!(still_listed(repo, lane).unwrap());
+
+        std::fs::remove_dir(lane).unwrap();
+        prune_worktree(repo_text).expect("prune");
+
+        assert_eq!(git_text(wt.path(), &["rev-parse", "HEAD"]).unwrap(), head);
+        let staged = git_text(wt.path(), &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(staged.trim(), "staged.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_repository_puts_a_worktree_back_also_without_its_folder() {
+        let (dir, _wt) = teardown_fixture(None);
+        let repo = dir.path();
+        let outer = tempfile::tempdir().unwrap();
+        let races = outer.path().join("races");
+        let lane = races.join("one").join("lane");
+        let lane_text = lane.to_str().unwrap();
+        let add = ["worktree", "add", "-q", "--detach", lane_text];
+        git_text(repo, &add).unwrap();
+        std::fs::write(lane.join("feature.txt"), "work\n").unwrap();
+        die_after_the_move(repo, lane_text);
+        std::fs::remove_dir_all(&races).unwrap();
+
+        // Something that is no folder is where the folder has to be.
+        std::fs::write(&races, "").unwrap();
+        let held = settle_removals(repo.to_str().unwrap());
+        assert!(held[0].contains("could not be made"), "{held:?}");
+
+        std::fs::remove_file(&races).unwrap();
+        let back = settle_removals(repo.to_str().unwrap());
+        assert!(back[0].contains("was put back"), "{back:?}");
+        assert!(lane.join("feature.txt").exists());
+        assert!(still_listed(repo, lane_text).unwrap());
+        assert!(settle_removals(repo.to_str().unwrap()).is_empty());
+    }
+
+    /// A marker that names any other folder moves nothing, and nothing is
+    /// deleted or pruned on the strength of it.
+    #[test]
+    fn a_marker_that_names_a_folder_of_somebody_else_moves_nothing() {
+        let (dir, wt) = teardown_fixture(None);
+        let repo = dir.path();
+        let lane = wt.path().to_str().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("precious.txt"), "keep\n").unwrap();
+        let holding = teardown_holding_dir(repo);
+        std::fs::create_dir_all(&holding).unwrap();
+        let away = wt.path().with_extension("away");
+        std::fs::rename(lane, &away).unwrap();
+        let marker = holding.join(format!("1-11-1{UNDECIDED}"));
+        write_undecided(&marker, Path::new(lane), elsewhere.path(), None).unwrap();
+
+        assert!(prune_worktree(repo.to_str().unwrap()).is_err());
+        assert_eq!(settle_removals(repo.to_str().unwrap()).len(), 1);
+
+        assert!(elsewhere.path().join("precious.txt").exists());
+        assert!(!Path::new(lane).exists());
+        std::fs::rename(&away, lane).unwrap();
+    }
+
+    /// Folders that stay do not use up the cap for those that can go.
+    #[test]
+    fn folders_that_stay_do_not_hold_up_the_sweep() {
+        let (dir, _wt) = teardown_fixture(None);
+        for n in 0..SWEEP_CAP + 2 {
+            let name = format!("1-{}-{n}", 100 + n);
+            plant_aside(dir.path(), &name);
+            std::fs::write(
+                teardown_holding_dir(dir.path()).join(&name).join(HOLD_FILE),
+                "",
+            )
+            .unwrap();
+        }
+        plant_aside(dir.path(), "1-900-1");
+
+        let report = sweep_teardown_asides(dir.path());
+
+        assert_eq!((report.removed, report.beyond_cap), (1, 0), "{report:?}");
+        assert_eq!(report.problems.len(), SWEEP_CAP + 2);
+        let notes = report.notes();
+        assert_eq!(notes.len(), SWEEP_CAP + 1);
+        assert!(notes[SWEEP_CAP].contains("2 more"), "{notes:?}");
     }
 
     /// A marker is trusted only for a name that is ours: one pointing at any

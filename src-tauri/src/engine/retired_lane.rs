@@ -36,6 +36,7 @@ use crate::engine::git_cli::{
 };
 use crate::engine::git_writer::{deleted_branch_tip, validate_ref_name};
 use crate::engine::handoff::{self, create_ref_argv, secret_like_reason, PathsToTake};
+use crate::engine::index_notes::{has_submodule_repositories, index_notes, named, stderr_of};
 use crate::engine::process::{plain_path_text, BoundedRun};
 use crate::engine::repo_op::parked_in;
 use crate::engine::turn_checkpoint::commit_tree_and_parent;
@@ -49,6 +50,7 @@ use crate::ipc_error::CommandError;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Asked about every Git command that changes the repository, with the very
 /// arguments that run.
@@ -67,12 +69,12 @@ const READABLE_NAME_CHARS: usize = 32;
 /// Most uncommitted bytes one lane is saved with. How many files it may have
 /// is bounded by the status read (`worktree::MAX_CHANGED_PATHS`).
 const MAX_SAVED_BYTES: u64 = 256 * 1024 * 1024;
-/// How many files an error names itself.
-const NAMED_FILES: usize = 10;
 /// Tries to take a number, when others take the same ones at the same time.
 const MAX_REF_ATTEMPTS: usize = 8;
 /// How often a lane that keeps changing is saved again before it stays.
 const MAX_ROUNDS: usize = 3;
+/// How often a lane that a program works in is looked at again.
+const IN_USE_POLL: Duration = Duration::from_millis(100);
 /// Most files a lane is compared with itself by, ignored ones left out.
 const MAX_LOOKED_AT: usize = 500_000;
 const SECRETS: &str = "these files look like credentials or secrets";
@@ -207,14 +209,6 @@ fn lane_prefix(race_id: &str, candidate_id: &str) -> String {
     )
 }
 
-fn stderr_of(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr)
-        .trim()
-        .chars()
-        .take(500)
-        .collect()
-}
-
 fn resolve_commit(repo: &Path, name: &str) -> Result<String, String> {
     git_text(
         repo,
@@ -332,19 +326,6 @@ fn keep(repo: &Path, prefix: &str, work: &Work, gate: Gate<'_>) -> Result<(), St
     ))
 }
 
-fn named(files: &[&str]) -> String {
-    let shown = files
-        .iter()
-        .take(NAMED_FILES)
-        .copied()
-        .collect::<Vec<_>>()
-        .join(", ");
-    match files.len().saturating_sub(NAMED_FILES) {
-        0 => shown,
-        more => format!("{shown} and {more} more"),
-    }
-}
-
 /// Whether the lane's directory is gone.
 fn is_gone(lane: &LaneToSave<'_>) -> bool {
     matches!(
@@ -387,23 +368,13 @@ fn record_head(repo: &Path, record: &Path) -> Result<Option<String>, String> {
     Err(why)
 }
 
-/// Whether the record holds repositories of submodules. Their commits are
-/// nowhere else for sure, and go with the record.
-fn has_submodule_repositories(record: &Path) -> Result<bool, String> {
-    match std::fs::read_dir(record.join("modules")) {
-        Ok(mut entries) => Ok(entries.next().is_some()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("its submodules could not be looked at: {e}")),
-    }
-}
-
 /// Refuses a lane that holds something no saved commit can hold.
 fn refuse_what_cannot_be_saved(record: &Path) -> Result<(), String> {
     if has_submodule_repositories(record)? {
         return Err(
             "it has submodules, and commits made in them would be lost with the lane. \
-             Push or copy what you need from it, remove its worktree in the Worktrees panel, \
-             and then cancel the race again"
+             Push or copy what you need from it, remove its worktree with \
+             `git worktree remove --force`, and then cancel the race again"
                 .into(),
         );
     }
@@ -416,115 +387,6 @@ fn refuse_what_cannot_be_saved(record: &Path) -> Result<(), String> {
             "Waylode could not tell whether a merge or rebase is under way in it: {e}"
         )),
     }
-}
-
-/// What the index alone knows and `git status` does not show.
-#[derive(Default)]
-struct IndexNotes {
-    /// Paths of submodules.
-    submodules: BTreeSet<String>,
-    /// Entries Git was told not to compare, and that differ on the disk.
-    hidden: Vec<String>,
-}
-
-/// Reads the index for submodules, which a setting can hide from `git status`,
-/// and for entries marked assume-unchanged or skip-worktree, which it never
-/// compares. One that is skipped and not on the disk is an ordinary sparse
-/// checkout and no change.
-fn index_notes(worktree: &Path) -> Result<IndexNotes, String> {
-    let listed =
-        git(worktree, &["ls-files", "-s", "-v", "-z"]).map_err(CommandError::into_message)?;
-    let mut notes = IndexNotes::default();
-    let mut compare: Vec<(String, String)> = Vec::new();
-    for line in listed.split(|byte| *byte == 0).filter(|l| !l.is_empty()) {
-        let unreadable = || "its index lists something Waylode cannot read".to_string();
-        let tab = line
-            .iter()
-            .position(|b| *b == b'\t')
-            .ok_or_else(unreadable)?;
-        let about = std::str::from_utf8(&line[..tab]).map_err(|_| unreadable())?;
-        let fields: Vec<&str> = about.split(' ').collect();
-        let [tag, mode, oid, _stage] = fields.as_slice() else {
-            return Err(unreadable());
-        };
-        let assumed = tag.starts_with(|c: char| c.is_ascii_lowercase());
-        let skipped = tag.eq_ignore_ascii_case("s");
-        let submodule = *mode == "160000";
-        if !(assumed || skipped || submodule) {
-            continue;
-        }
-        let path = std::str::from_utf8(&line[tab + 1..])
-            .map_err(|_| "it has a marked file whose name is not text".to_string())?
-            .to_string();
-        if submodule {
-            notes.submodules.insert(path);
-            continue;
-        }
-        let meta = match std::fs::symlink_metadata(worktree.join(&path)) {
-            Ok(meta) => meta,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                if !skipped {
-                    notes.hidden.push(path);
-                }
-                continue;
-            }
-            Err(e) => return Err(format!("{path} cannot be read: {e}")),
-        };
-        // The list of names below has one per line, and a quote starts a quoted
-        // one. Those, and anything that is not a plain file, count as changed.
-        if !meta.is_file()
-            || path.contains('\n')
-            || path.starts_with('"')
-            || is_executable(&meta).is_some_and(|on| on != (*mode == "100755"))
-        {
-            notes.hidden.push(path);
-        } else {
-            compare.push((path, (*oid).to_string()));
-        }
-    }
-    if compare.is_empty() {
-        return Ok(notes);
-    }
-    let names: String = compare
-        .iter()
-        .map(|(path, _)| format!("{path}\n"))
-        .collect();
-    let run = git_captured_with_stdin(
-        worktree,
-        &["hash-object", "--stdin-paths"],
-        names.as_bytes(),
-    )
-    .map_err(CommandError::into_message)?;
-    let hashed = String::from_utf8_lossy(&run.stdout);
-    let on_disk: Vec<&str> = hashed.lines().collect();
-    if !run.success || on_disk.len() != compare.len() {
-        return Err(format!(
-            "files marked unchanged could not be compared: {}",
-            stderr_of(&run.stderr)
-        ));
-    }
-    for ((path, oid), now) in compare.into_iter().zip(on_disk) {
-        if oid != now {
-            notes.hidden.push(path);
-        }
-    }
-    Ok(notes)
-}
-
-#[cfg(unix)]
-fn is_executable(meta: &std::fs::Metadata) -> Option<bool> {
-    use std::os::unix::fs::PermissionsExt;
-    Some(meta.permissions().mode() & 0o100 != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable(_meta: &std::fs::Metadata) -> Option<bool> {
-    None
 }
 
 /// The lane's changed files, once all of them can be saved.
@@ -1087,8 +949,12 @@ fn path_from_git(name: &[u8]) -> Option<PathBuf> {
 
 /// Saves the lane and removes its worktree, unless something in it changes in
 /// between: the removal looks once more when nothing but a rename has happened,
-/// and a changed lane is put back and saved again, up to [`MAX_ROUNDS`] times.
-/// A lane that a program is working in stays. `Ok` carries what is left to say
+/// and a lane that changed or that a program works in is put back and tried
+/// again, up to [`MAX_ROUNDS`] times. Before each round this waits for such
+/// programs to end, for as long as `wait` lasts; what it waited is taken off
+/// `wait`, so that several lanes can share it. They may be the app's own: it runs
+/// Git in a lane when an agent ends, and that can write as well. A lane that a
+/// program goes on working in stays. `Ok` carries what is left to say
 /// about files that could not be deleted. `Err` means the worktree is still
 /// there, or says where its files are.
 pub(crate) fn save_and_remove_worktree(
@@ -1096,6 +962,7 @@ pub(crate) fn save_and_remove_worktree(
     repo: &Path,
     lane: &LaneToSave<'_>,
     force: bool,
+    wait: &mut Duration,
     gate: Gate<'_>,
 ) -> Result<WorktreeRemoval, String> {
     save_and_remove_worktree_with(
@@ -1103,6 +970,7 @@ pub(crate) fn save_and_remove_worktree(
         repo,
         lane,
         force,
+        wait,
         gate,
         &crate::sysload::procscan::working_in,
     )
@@ -1130,16 +998,37 @@ fn refuse_in_use(at: &Path, working_in: WorkingIn<'_>) -> Result<(), String> {
     ))
 }
 
+/// Waits until nothing works in `at` ([`refuse_in_use`]), at most for `wait`,
+/// which it takes the time off. Looks at least once.
+fn wait_until_free(
+    at: &Path,
+    working_in: WorkingIn<'_>,
+    wait: &mut Duration,
+) -> Result<(), String> {
+    loop {
+        let began = Instant::now();
+        let Err(why) = refuse_in_use(at, working_in) else {
+            return Ok(());
+        };
+        if wait.is_zero() {
+            return Err(why);
+        }
+        std::thread::sleep(IN_USE_POLL.min(*wait));
+        *wait = wait.saturating_sub(began.elapsed());
+    }
+}
+
 /// Refuses while files of the lane are set aside: what is at its path, if
 /// anything, is not the lane then.
 fn refuse_set_aside(repo: &Path, lane: &LaneToSave<'_>) -> Result<(), String> {
     match files_set_aside(repo, &plain_path_text(lane.worktree_path)) {
         Ok(None) => Ok(()),
-        Ok(Some(at)) => Err(format!(
-            "This lane stays, because its files could not be put back at {path}. They are in {at}. \
-             Move away what is at {path} now, and then cancel the race again",
-            path = lane.worktree_path,
-            at = at.display()
+        Ok(Some(aside)) => Err(format!(
+            "This lane stays, because its files could not be put back at {}: {}. They are in {}. \
+             Cancel the race again when that is out of the way",
+            lane.worktree_path,
+            aside.why,
+            aside.at.display()
         )),
         Err(e) => Err(format!("This lane stays, because {}", e.message())),
     }
@@ -1150,14 +1039,17 @@ fn save_and_remove_worktree_with(
     repo: &Path,
     lane: &LaneToSave<'_>,
     force: bool,
+    wait: &mut Duration,
     gate: Gate<'_>,
     working_in: WorkingIn<'_>,
 ) -> Result<WorktreeRemoval, String> {
     let not_saved =
         |why: String| format!("This lane stays, because its work could not be saved: {why}");
+    // Why the last round has to be repeated.
+    let mut again = String::new();
     for _ in 0..MAX_ROUNDS {
         refuse_set_aside(repo, lane)?;
-        refuse_in_use(Path::new(lane.worktree_path), working_in)?;
+        wait_until_free(Path::new(lane.worktree_path), working_in, wait)?;
         // Looked at before it is saved, so that a change during the save counts.
         let look = LaneLook::new(repo, lane).map_err(not_saved)?;
         let before = look
@@ -1171,13 +1063,19 @@ fn save_and_remove_worktree_with(
         }
         gate(&remove_worktree_argv(lane.worktree_path, force).args())
             .map_err(CommandError::into_message)?;
-        let mut changed = false;
+        again.clear();
         let removed = remove_worktree_after_look(repo_path, lane.worktree_path, force, &mut |at| {
-            refuse_in_use(at, working_in).map_err(CommandError::plain)?;
+            // No waiting here: the repository is locked.
+            if let Err(why) = refuse_in_use(at, working_in) {
+                again.clone_from(&why);
+                return Err(CommandError::plain(why));
+            }
             match look.state(repo, at) {
                 Ok(now) if now == before => Ok(()),
                 Ok(_) => {
-                    changed = true;
+                    again = not_saved(format!(
+                        "something kept changing it, also after {MAX_ROUNDS} tries"
+                    ));
                     Err(CommandError::plain("it changed after it was saved"))
                 }
                 Err(why) => Err(CommandError::plain(not_saved(why))),
@@ -1189,13 +1087,11 @@ fn save_and_remove_worktree_with(
         };
         // Not put back: nothing may be made of what is at the path now.
         refuse_set_aside(repo, lane)?;
-        if !changed || is_gone(lane) {
+        if again.is_empty() || is_gone(lane) {
             return Err(why);
         }
     }
-    Err(not_saved(format!(
-        "something kept changing it, also after {MAX_ROUNDS} tries"
-    )))
+    Err(again)
 }
 
 /// Deletes the lane's branch, with its tip saved right before and compared with
@@ -1250,8 +1146,14 @@ pub(crate) struct RetiredLane {
 /// `gate`. A lane whose work cannot be saved keeps both. A worktree or branch
 /// that is already gone counts as removed, so retrying finishes a lane whose
 /// earlier teardown stopped part-way. The branch is left while its worktree is
-/// still there, since Git refuses to delete a checked-out branch.
-pub(crate) fn retire_lane(repo_path: &str, lane: &LaneToSave<'_>, gate: Gate<'_>) -> RetiredLane {
+/// still there, since Git refuses to delete a checked-out branch. For `wait` see
+/// [`save_and_remove_worktree`].
+pub(crate) fn retire_lane(
+    repo_path: &str,
+    lane: &LaneToSave<'_>,
+    wait: &mut Duration,
+    gate: Gate<'_>,
+) -> RetiredLane {
     let mut retired = RetiredLane::default();
     let repo = match validate_repo(repo_path) {
         Ok(repo) => repo,
@@ -1260,7 +1162,7 @@ pub(crate) fn retire_lane(repo_path: &str, lane: &LaneToSave<'_>, gate: Gate<'_>
             return retired;
         }
     };
-    match save_and_remove_worktree(repo_path, &repo, lane, true, gate) {
+    match save_and_remove_worktree(repo_path, &repo, lane, true, wait, gate) {
         Ok(left) => {
             retired.worktree_removed = true;
             retired.errors.extend(left.cleanup_error);

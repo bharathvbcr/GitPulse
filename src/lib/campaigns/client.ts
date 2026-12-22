@@ -86,6 +86,8 @@ export interface BestOfNCandidateResult {
   insertions: number;
   deletions: number;
   dirty_files?: number;
+  /** The lane's files could not all be looked at, so `dirty_files` may be too low. */
+  dirty_unknown?: boolean;
   duration_ms: number;
   cost_usd: number;
   score: number;
@@ -187,6 +189,22 @@ export function formatPromotionOutcome(
   }
   const warning = warnings.length > 0 ? warnings.join(" ") : null;
   return { notice, warning };
+}
+
+/**
+ * What the comparison table says about a lane's uncommitted files, or null when
+ * it was checked and has none.
+ */
+export function uncommittedLabel(
+  row: Pick<ComparisonRow, "dirty_files" | "dirty_unknown">,
+): string | null {
+  const count = row.dirty_files ?? 0;
+  if (row.dirty_unknown) {
+    return count > 0
+      ? `At least ${count} uncommitted, not all files could be checked`
+      : "Uncommitted files could not be checked";
+  }
+  return count > 0 ? `${count} uncommitted` : null;
 }
 
 /** Mirrors Rust engine::best_of_n::MIN_RACE_CANDIDATES. */
@@ -497,6 +515,7 @@ export function syncMatrixWithRaceUpdate(
           insertions: cand.insertions,
           deletions: cand.deletions,
           dirty_files: cand.dirty_files ?? row.dirty_files ?? 0,
+          dirty_unknown: cand.dirty_unknown ?? row.dirty_unknown ?? false,
           duration_ms: cand.duration_ms,
           cost_usd: cand.cost_usd,
           score: cand.score,

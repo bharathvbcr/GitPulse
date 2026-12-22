@@ -234,6 +234,8 @@ pub(crate) struct Session {
     /// What the agent had started when it was asked to stop, once somebody
     /// watches for its end.
     descendants: Arc<Mutex<Descendants>>,
+    /// How many [`AtWork`] there are.
+    at_work: Arc<std::sync::atomic::AtomicUsize>,
     /// The conversation this session was started to resume, for the
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
@@ -254,8 +256,26 @@ struct Descendants {
     watched: bool,
     /// `(pid, start_us)`, so a reused pid is not taken for one of them.
     found: HashSet<(i32, u64)>,
-    /// Why the process table could not be read, if it once could not.
-    unread: Option<String>,
+    /// The process table could not be read last time.
+    unread: bool,
+}
+
+/// Work of the app itself in a session's directory: the thread that takes in
+/// the agent's lines, and with them its end, and each check of what a turn
+/// changed. Counted from before its thread starts until that thread is done.
+struct AtWork(Arc<std::sync::atomic::AtomicUsize>);
+
+impl AtWork {
+    fn begin(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Those of `noted` that still run, by a process table read now. One whose start
@@ -295,18 +315,26 @@ fn named_group(group: i32) -> String {
     format!("process group {group}")
 }
 
+/// Reads the process table.
+type ReadLinks<'a> = &'a dyn Fn() -> Result<
+    std::collections::HashMap<i32, crate::sysload::procscan::ProcLink>,
+    String,
+>;
+
 /// Watches the processes of one session end; see [`Session::end_watch`].
 #[derive(Clone)]
 pub(crate) struct EndWatch {
     exited: Arc<std::sync::atomic::AtomicBool>,
     groups: Arc<Mutex<Vec<u32>>>,
     descendants: Arc<Mutex<Descendants>>,
+    at_work: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl EndWatch {
     /// Waits up to `limit` until the agent is reaped and nothing is left in the
     /// process groups it was started in, nor of what was below it when it was
-    /// asked to stop. `Err` says what still runs, or that it could not be told.
+    /// asked to stop, and until the app has done what it does when an agent ends:
+    /// it runs Git in the directory for that. `Err` says what still runs, or that it could not be told.
     /// Looks at least once, and never signals anything.
     ///
     /// Not seen: a process outside the group whose parent had already ended when
@@ -327,6 +355,15 @@ impl EndWatch {
     }
 
     fn ended(&self) -> Result<(), String> {
+        self.processes_ended(&crate::sysload::procscan::process_links)?;
+        // Asked last: before the agent is reaped, none of it has begun.
+        if self.at_work.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Err("Waylode is still checking what its agent changed".into());
+        }
+        Ok(())
+    }
+
+    fn processes_ended(&self, read_links: ReadLinks<'_>) -> Result<(), String> {
         // The groups are looked at only after the reap: Linux reports a group
         // that holds nothing but an unreaped agent as alive.
         if !self.exited.load(std::sync::atomic::Ordering::SeqCst) {
@@ -373,20 +410,17 @@ impl EndWatch {
                 }
             }
         }
-        let noted = self.descendants.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(why) = &noted.unread {
-            return Err(format!(
-                "Waylode could not list the programs its agent had started: {why}"
-            ));
-        }
-        if noted.found.is_empty() {
+        let mut noted = self.descendants.lock().unwrap_or_else(|p| p.into_inner());
+        if noted.found.is_empty() && !noted.unread {
             return Ok(());
         }
-        let links = crate::sysload::procscan::process_links().map_err(|why| {
+        let links = read_links().map_err(|why| {
             format!(
                 "Waylode could not tell whether the programs its agent started have ended: {why}"
             )
         })?;
+        // One failed read must not keep the answer open for good.
+        noted.unread = false;
         let running = still_running(&noted.found, &links);
         if !running.is_empty() {
             return Err(format!(
@@ -575,6 +609,7 @@ impl Session {
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             groups: Arc::new(Mutex::new(vec![group])),
             descendants: Arc::default(),
+            at_work: Arc::default(),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
@@ -634,7 +669,9 @@ impl Session {
         .map_err(|e| e.to_string())?;
         drop(tx);
         let processor = Arc::clone(&session);
+        let work = AtWork::begin(&session.at_work);
         crate::supervisor::spawn_one_of_many("mavi-events", SUBSYSTEM, move || {
+            let _work = work;
             processor.process(rx)
         })
         .map_err(|e| e.to_string())?;
@@ -718,6 +755,7 @@ impl Session {
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             groups: Arc::new(Mutex::new(Vec::new())),
             descendants: Arc::default(),
+            at_work: Arc::default(),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
@@ -756,7 +794,9 @@ impl Session {
         let (tx, rx) = mpsc::channel::<Msg>();
         *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
         let processor = Arc::clone(&session);
+        let work = AtWork::begin(&session.at_work);
         crate::supervisor::spawn_one_of_many("mavi-events", SUBSYSTEM, move || {
+            let _work = work;
             processor.process(rx)
         })
         .map_err(|e| e.to_string())?;
@@ -1417,10 +1457,13 @@ impl Session {
             .filter_map(|id| i32::try_from(*id).ok())
             .collect();
         match crate::sysload::procscan::process_links() {
-            Ok(links) => noted
-                .found
-                .extend(crate::sysload::procscan::descendants_in(&links, &roots)),
-            Err(why) => noted.unread = Some(why),
+            Ok(links) => {
+                noted.unread = false;
+                noted
+                    .found
+                    .extend(crate::sysload::procscan::descendants_in(&links, &roots));
+            }
+            Err(_) => noted.unread = true,
         }
     }
 
@@ -1461,6 +1504,7 @@ impl Session {
             exited: Arc::clone(&self.exited),
             groups: Arc::clone(&self.groups),
             descendants: Arc::clone(&self.descendants),
+            at_work: Arc::clone(&self.at_work),
         }
     }
 
@@ -1982,7 +2026,9 @@ impl Session {
         };
         let target = self.target.clone();
         let me = Arc::clone(self);
+        let work = AtWork::begin(&self.at_work);
         let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+            let _work = work;
             match take_fingerprint(&target).and_then(|print| {
                 print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
             }) {
@@ -2602,19 +2648,106 @@ read hold
     }
 
     #[test]
-    fn a_process_table_that_could_not_be_read_is_never_an_ended_agent() {
+    fn a_process_table_that_could_not_be_read_is_an_ended_agent_only_after_a_good_read() {
+        use crate::sysload::procscan::ProcLink;
+        let link = ProcLink {
+            ppid: 1,
+            start_us: 110,
+        };
         let watch = EndWatch {
             exited: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             // An id no process can have: this group is gone.
             groups: Arc::new(Mutex::new(vec![i32::MAX as u32])),
             descendants: Arc::new(Mutex::new(Descendants {
                 watched: true,
-                found: HashSet::new(),
-                unread: Some("the table grew".into()),
+                found: HashSet::from([(11, 110)]),
+                unread: true,
             })),
+            at_work: Arc::default(),
         };
+        for _ in 0..2 {
+            let why = watch
+                .processes_ended(&|| Err("the table grew".into()))
+                .unwrap_err();
+            assert!(why.contains("the table grew"), "{why}");
+        }
+        let why = watch
+            .processes_ended(&|| Ok(std::collections::HashMap::from([(11, link)])))
+            .unwrap_err();
+        assert!(why.contains("still running"), "{why}");
+        watch
+            .processes_ended(&|| Ok(std::collections::HashMap::new()))
+            .expect("read, and nothing of it is left");
+
+        // With nothing noted, the failed read alone held it, and no longer does.
+        watch.descendants.lock().unwrap().found.clear();
+        watch
+            .processes_ended(&|| Err("must not be read again".into()))
+            .expect("the failed read is made good");
+    }
+
+    /// The status that says a session ended is what a race measures its lane on,
+    /// with Git and in the lane, so the agent's end is not the end of the work.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_has_not_ended_while_the_app_still_works_on_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "echo '{\"type\":\"ready\"}'; read never"])
+            .current_dir(dir.path());
+        let (reached_tx, reached_rx) = mpsc::channel::<()>();
+        let (go_on_tx, go_on_rx) = mpsc::channel::<()>();
+        let held = Mutex::new(Some((reached_tx, go_on_rx)));
+        let emit: Emit = Arc::new(move |name, value| {
+            if name == STATUS_EVENT && value["phase"] == "ended" {
+                if let Some((reached, go_on)) = held.lock().unwrap().take() {
+                    let _ = reached.send(());
+                    let _ = go_on.recv_timeout(END_LIMIT);
+                }
+            }
+        });
+        let session = Session::spawn(
+            "t".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        let watch = session.end_watch();
+        session.stop();
+        reached_rx.recv_timeout(END_LIMIT).expect("the end is told");
+        assert!(session.has_exited());
+
         let why = watch.wait(Duration::ZERO).unwrap_err();
-        assert!(why.contains("the table grew"), "{why}");
+        assert!(why.contains("still checking"), "{why}");
+
+        go_on_tx.send(()).unwrap();
+        watch.wait(END_LIMIT).expect("the work is done");
+    }
+
+    /// An agent stopped in the middle of a turn: the check of what that turn
+    /// changed runs Git in the directory after the agent is gone.
+    #[cfg(unix)]
+    #[test]
+    fn the_check_of_a_turns_files_is_counted_until_it_is_done() {
+        let (session, _dir) = scripted_session("sh", "echo '{\"type\":\"ready\"}'; read never");
+        let watch = session.end_watch();
+        session.stop();
+        watch.wait(END_LIMIT).expect("nothing is at work");
+
+        // The check ends by taking this lock, so it cannot be done before.
+        let core = session.core.lock().unwrap();
+        session.finish_turn(Some(Fingerprint::default()), 1);
+        let why = watch.wait(Duration::ZERO).unwrap_err();
+        assert!(why.contains("still checking"), "{why}");
+        drop(core);
+        watch.wait(END_LIMIT).expect("the check is done");
     }
 
     /// A local session that runs `script` and has printed its first line.

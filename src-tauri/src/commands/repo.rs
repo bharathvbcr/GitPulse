@@ -198,7 +198,13 @@ pub async fn cmd_watch_repo(
     // worker thread. WatcherState is an Arc-backed Clone; snapshot it so the
     // 'static closure does not borrow the request-scoped State.
     let watcher_state = state.inner().clone();
-    off_thread(move || start_watch(app, &watcher_state, repo_path, scope)).await
+    off_thread(move || {
+        let canonical = start_watch(app, &watcher_state, repo_path, scope)?;
+        // A repository is watched when it is opened. This does not wait for it.
+        crate::engine::worktree::settle_removals_in_background(&canonical);
+        Ok(canonical)
+    })
+    .await
 }
 
 #[tauri::command(async)]
