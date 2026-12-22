@@ -240,41 +240,53 @@ pub fn lock_dir() -> Option<PathBuf> {
 pub(crate) const LOCKS: &str = "run";
 
 /// The folders to look in for the lock of whoever owns `dir`: first the one the
-/// lock is taken in, then `dir` itself, where a build from before [`lock_dir`]
-/// may still hold it. `own` is what `dir` is in the person's own profile and
+/// lock is taken in, then where a build from before [`lock_dir`] may still hold
+/// it, `dir` itself and the settings folder (0.2.0-beta.2). `own` is what `dir` is in the person's own profile and
 /// `name` its folder there; any other `dir` (a test's, one named on a command
 /// line) keeps its lock inside, and so does every `dir` on macOS and Windows.
 pub(crate) fn owner_lock_dirs(dir: &Path, own: Option<PathBuf>, name: &str) -> Vec<PathBuf> {
     let one_folder = cfg!(any(target_os = "macos", target_os = "windows"));
     let locks = (!one_folder).then(lock_dir).flatten();
-    owner_lock_dirs_in(dir, own, locks, name)
+    owner_lock_dirs_in(dir, own, locks, config_dir(), name)
 }
 
 fn owner_lock_dirs_in(
     dir: &Path,
     own: Option<PathBuf>,
     locks: Option<PathBuf>,
+    settings: Option<PathBuf>,
     name: &str,
 ) -> Vec<PathBuf> {
-    let same = |own: &PathBuf| {
-        own == dir
-            || match (own.canonicalize(), dir.canonicalize()) {
-                (Ok(own), Ok(dir)) => own == dir,
-                _ => false,
-            }
+    let (Some(_), Some(locks)) = (own.filter(|own| same_folder(own, dir)), locks) else {
+        return vec![dir.to_path_buf()];
     };
-    let mut dirs = Vec::with_capacity(2);
-    if let (Some(_), Some(locks)) = (own.filter(same), locks) {
-        dirs.push(if name.is_empty() {
-            locks
-        } else {
-            locks.join(name)
-        });
-    }
-    if !dirs.iter().any(|locks| same(locks)) {
-        dirs.push(dir.to_path_buf());
+    let named = |folder: PathBuf| match name {
+        "" => folder,
+        name => folder.join(name),
+    };
+    let mut dirs = vec![named(locks)];
+    for earlier in [Some(dir.to_path_buf()), settings.map(named)]
+        .into_iter()
+        .flatten()
+    {
+        push_folder(&mut dirs, earlier);
     }
     dirs
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b
+        || match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+}
+
+/// Adds `dir` unless it is one of `dirs` already, however it is spelled.
+pub(crate) fn push_folder(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.iter().any(|known| same_folder(known, &dir)) {
+        dirs.push(dir);
+    }
 }
 
 impl PathLayout {
@@ -683,25 +695,45 @@ mod tests {
     /// The lock of the person's own profile has one place, however `dir` is
     /// spelled and wherever the sockets go; a folder of someone's own keeps it.
     #[test]
-    fn an_owner_lock_has_one_place_and_the_earlier_one_is_still_looked_in() {
+    fn an_owner_lock_has_one_place_and_the_earlier_ones_are_still_looked_in() {
         let root = tempfile::tempdir().expect("tempdir");
         let (run, state) = (root.path().join("run"), root.path().join("state/run"));
+        let settings = root.path().join("config");
         let dirs = |dir: &Path, own: &Path, name: &str| {
-            owner_lock_dirs_in(dir, Some(own.to_path_buf()), Some(state.clone()), name)
+            owner_lock_dirs_in(
+                dir,
+                Some(own.to_path_buf()),
+                Some(state.clone()),
+                Some(settings.clone()),
+                name,
+            )
         };
-        assert_eq!(dirs(&run, &run, ""), [state.clone(), run.clone()]);
+        assert_eq!(
+            dirs(&run, &run, ""),
+            [state.clone(), run.clone(), settings.clone()]
+        );
         let hosts = run.join("pty-host");
         assert_eq!(
             dirs(&hosts, &hosts, "pty-host"),
-            [state.join("pty-host"), hosts.clone()]
+            [
+                state.join("pty-host"),
+                hosts.clone(),
+                settings.join("pty-host")
+            ]
         );
         // Sockets and locks in one folder, as without XDG_RUNTIME_DIR.
-        assert_eq!(dirs(&state, &state, ""), [state.clone()]);
+        assert_eq!(dirs(&state, &state, ""), [state.clone(), settings.clone()]);
         // Not the person's own profile.
         let other = root.path().join("other");
         assert_eq!(dirs(&other, &run, ""), [other.clone()]);
         assert_eq!(
-            owner_lock_dirs_in(&other, None, Some(state.clone()), ""),
+            owner_lock_dirs_in(
+                &other,
+                None,
+                Some(state.clone()),
+                Some(settings.clone()),
+                ""
+            ),
             [other]
         );
         #[cfg(unix)]
@@ -763,6 +795,55 @@ mod tests {
             );
             drop(held);
             assert!(matches!(acquire_in(&second, file, "1"), Acquire::Held(_)));
+        }
+    }
+
+    /// 0.2.0-beta.2 has its locks in the settings folder.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn an_owner_with_its_lock_in_the_settings_folder_is_not_started_beside() {
+        use crate::daemon_lock::{acquire_in, acquire_named, Acquire};
+        let serial = env_serial();
+        let root = tempfile::tempdir().expect("tempdir");
+        let _env = bind_env(&serial)
+            .remove(WAYLODE_HOME_ENV)
+            .remove(WAYLODE_CONFIG_DIR_ENV)
+            .remove(WAYLODE_STATE_DIR_ENV)
+            .remove(WAYLODE_RUNTIME_DIR_ENV)
+            .set("HOME", root.path())
+            .set("XDG_CONFIG_HOME", root.path().join(".config"))
+            .set("XDG_STATE_HOME", root.path().join(".local/state"))
+            .set("XDG_RUNTIME_DIR", root.path().join("run-user"));
+        let settings = root.path().join(".config/waylode");
+        for (dirs, folder, file) in [
+            (
+                owner_lock_dirs(&runtime_dir().unwrap(), runtime_dir(), ""),
+                settings.clone(),
+                "instance.lock",
+            ),
+            (
+                crate::daemon_lock::default_dirs(),
+                settings.join("wayloded"),
+                "wayloded.lock",
+            ),
+            (
+                crate::terminal::host::lock_dirs(&crate::terminal::host::default_dir().unwrap()),
+                settings.join("pty-host"),
+                "ptyd.lock",
+            ),
+        ] {
+            let held = acquire_named(&folder, file, "0.2.0-beta.2");
+            assert!(matches!(held, Acquire::Held(_)), "{file}: {held:?}");
+            let refused = acquire_in(&dirs, file, "1");
+            assert!(
+                matches!(&refused, Acquire::Occupied(owner)
+                    if owner.version.as_deref() == Some("0.2.0-beta.2")),
+                "{file}: {refused:?}"
+            );
+            // The file stays behind when its owner goes, and refuses nobody.
+            drop(held);
+            assert!(folder.join(file).exists());
+            assert!(matches!(acquire_in(&dirs, file, "1"), Acquire::Held(_)));
         }
     }
 
