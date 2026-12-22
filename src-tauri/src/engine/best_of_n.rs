@@ -1085,10 +1085,18 @@ impl BestOfNCoordinator {
                     // the rollback could not retire is named in the error, and
                     // the race directory holding it is kept.
                     let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&repo, argv);
+                    let mut wait = self.agent_end_limit;
                     let retired: Vec<RetiredCandidateOutcome> = candidates
                         .iter()
                         .map(|partial| {
-                            retire_candidate_lane(&repo_canon, &race_id, partial, None, &mut gate)
+                            retire_candidate_lane(
+                                &repo_canon,
+                                &race_id,
+                                partial,
+                                None,
+                                &mut wait,
+                                &mut gate,
+                            )
                         })
                         .collect();
                     let refs: Vec<String> =
@@ -1230,8 +1238,8 @@ impl BestOfNCoordinator {
 
     /// Waits until the race's agents have ended, all of them within one limit
     /// and with no lock held. Returns why each of the others may still be at
-    /// work, by candidate.
-    fn wait_for_agents(&self, race_id: &str) -> BTreeMap<String, String> {
+    /// work, by candidate, and what is left of the limit.
+    fn wait_for_agents(&self, race_id: &str) -> (BTreeMap<String, String>, Duration) {
         let agents: Vec<(String, AgentEnded)> = self
             .agents_ended
             .lock()
@@ -1241,13 +1249,14 @@ impl BestOfNCoordinator {
             .map(|((_, candidate), ended)| (candidate.clone(), Arc::clone(ended)))
             .collect();
         let deadline = Instant::now() + self.agent_end_limit;
-        agents
+        let running = agents
             .into_iter()
             .filter_map(|(candidate, ended)| {
                 let left = deadline.saturating_duration_since(Instant::now());
                 ended(left).err().map(|why| (candidate, why))
             })
-            .collect()
+            .collect();
+        (running, deadline.saturating_duration_since(Instant::now()))
     }
 
     /// Hydrates `repo_path` if needed and verifies that `race_id` belongs to
@@ -1755,7 +1764,7 @@ impl BestOfNCoordinator {
 
         // Stop any remaining live candidate agent sessions before tearing down worktrees.
         self.terminate_race_sessions(race_id);
-        let running = self.wait_for_agents(race_id);
+        let (running, mut wait) = self.wait_for_agents(race_id);
 
         // What the winner's lane has beyond the commit that landed is no part
         // of the target.
@@ -1769,6 +1778,7 @@ impl BestOfNCoordinator {
             &winner_lane,
             squash,
             running.get(&winner.id).map(String::as_str),
+            &mut wait,
             gate,
         );
         let winner_saved = saved_lane(&repo, &winner_lane);
@@ -1826,6 +1836,7 @@ impl BestOfNCoordinator {
                 &race.id,
                 loser,
                 running.get(&loser.id).map(String::as_str),
+                &mut wait,
                 gate,
             ));
         }
@@ -1914,12 +1925,12 @@ impl BestOfNCoordinator {
         if !promoted {
             self.terminate_race_sessions(race_id);
         }
-        let running = self.wait_for_agents(race_id);
+        let (running, mut wait) = self.wait_for_agents(race_id);
         let retired: Vec<RetiredCandidateOutcome> = leftover
             .into_iter()
             .map(|cand| {
                 let running = running.get(&cand.id).map(String::as_str);
-                retire_candidate_lane(&race.repo_path, &race.id, cand, running, gate)
+                retire_candidate_lane(&race.repo_path, &race.id, cand, running, &mut wait, gate)
             })
             .collect();
         let gone = fully_retired(&retired);
@@ -2430,12 +2441,13 @@ fn lane_to_save<'a>(race_id: &'a str, cand: &'a CandidateLane) -> LaneToSave<'a>
 
 /// Retires one candidate lane through `gate` (the harness command gate promotion
 /// uses): see [`retire_lane`]. `running` says why its agent may still be at work,
-/// which keeps the lane as it is.
+/// which keeps the lane as it is; `wait` is how long to wait for anything else in it.
 fn retire_candidate_lane(
     repo_path: &str,
     race_id: &str,
     cand: &CandidateLane,
     running: Option<&str>,
+    wait: &mut Duration,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> RetiredCandidateOutcome {
     let retired = match running {
@@ -2443,7 +2455,7 @@ fn retire_candidate_lane(
             errors: vec![format!("This lane stays, because {why}")],
             ..RetiredLane::default()
         },
-        None => retire_lane(repo_path, &lane_to_save(race_id, cand), gate),
+        None => retire_lane(repo_path, &lane_to_save(race_id, cand), wait, gate),
     };
     RetiredCandidateOutcome {
         candidate_id: cand.id.clone(),
@@ -2881,13 +2893,14 @@ struct WinnerTeardown {
 /// Removes the lane of a winner that has landed. `lane.base_oid` is the commit
 /// that landed: whatever was committed after it is saved first, as for a losing
 /// lane, since after a squash nothing else holds it. `running` says why its agent
-/// may still be at work.
+/// may still be at work; `wait` is how long to wait for anything else in it.
 fn teardown_winner_lane(
     repo_path: &str,
     repo: &Path,
     lane: &LaneToSave<'_>,
     squash: bool,
     running: Option<&str>,
+    wait: &mut Duration,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> WinnerTeardown {
     let kept = |why: String| WinnerTeardown {
@@ -2906,7 +2919,7 @@ fn teardown_winner_lane(
                 .to_string(),
         );
     }
-    let left = match save_and_remove_worktree(repo_path, repo, lane, false, gate) {
+    let left = match save_and_remove_worktree(repo_path, repo, lane, false, wait, gate) {
         Ok(left) => left,
         Err(why) => return kept(why),
     };
@@ -4674,6 +4687,7 @@ mod tests {
             &race.id,
             &cand,
             Some("its agent is still running"),
+            &mut Duration::ZERO,
             &mut |_: &GateArgv<'_>| Ok(()),
         );
         outcome.unsaved_commit = Some("1".repeat(40));

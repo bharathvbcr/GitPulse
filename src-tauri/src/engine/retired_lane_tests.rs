@@ -1318,6 +1318,7 @@ fn stuck_lane(root: &Path, race: &BestOfNRace, lane: &CandidateLane) -> (PathBuf
         root,
         &to_save(race, lane),
         true,
+        &mut Duration::ZERO,
         &mut allow,
         &|at| {
             if !place.exists() {
@@ -1378,30 +1379,135 @@ fn a_lane_that_cannot_be_put_back_says_where_it_is_and_is_never_retired() {
     );
 }
 
-#[test]
-fn a_program_running_in_the_lane_keeps_it_and_is_named() {
+/// A program that works in `at` until [`end`].
+fn program_in(at: &Path) -> std::process::Child {
     use crate::procguard::LockedSpawn;
+    std::process::Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .current_dir(at)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn_locked()
+        .unwrap()
+}
+
+fn end(mut program: std::process::Child) {
+    drop(program.stdin.take());
+    program.wait().unwrap();
+}
+
+#[test]
+fn a_program_that_stays_in_the_lane_keeps_it_and_is_named_once_the_time_is_up() {
     let (_dir, root) = repository();
     let coordinator = BestOfNCoordinator::new();
     let race = race(&coordinator, &root);
     let lane = &race.candidates[1];
-    let mut program = std::process::Command::new("git")
-        .args(["hash-object", "--stdin"])
-        .current_dir(&lane.worktree_path)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn_locked()
-        .unwrap();
+    let program = program_in(Path::new(&lane.worktree_path));
+    let mut wait = IN_USE_POLL * 2;
 
-    let outcome = cancel(&coordinator, &race, lane);
+    let kept = retire_lane(
+        &root.to_string_lossy(),
+        &to_save(&race, lane),
+        &mut wait,
+        &mut |argv: &GateArgv<'_>| panic!("asked for {argv:?}"),
+    );
 
-    assert!(!outcome.worktree_removed && !outcome.branch_deleted);
-    let error = outcome.error.unwrap();
+    assert!(!kept.worktree_removed && !kept.branch_deleted, "{kept:?}");
+    let error = kept.errors.join("; ");
     assert!(error.contains("a program is still running"), "{error}");
     assert!(error.contains(&format!("pid {}", program.id())), "{error}");
-    drop(program.stdin.take());
-    program.wait().unwrap();
+    assert!(wait.is_zero(), "the time was used, and is used up");
+    assert!(Path::new(&lane.worktree_path).is_dir());
+    end(program);
     assert_gone(&root, lane, &cancel(&coordinator, &race, lane));
+}
+
+/// As the app's own Git commands are, when an agent has just ended.
+#[test]
+fn a_program_that_ends_soon_is_waited_for() {
+    let (_dir, root) = repository();
+    let coordinator = BestOfNCoordinator::new();
+    let race = race(&coordinator, &root);
+    let lane = &race.candidates[1];
+    let program = program_in(Path::new(&lane.worktree_path));
+    let pid = i32::try_from(program.id()).unwrap();
+    let program = std::cell::RefCell::new(Some(program));
+    let seen = std::cell::Cell::new(0);
+
+    let removed = save_and_remove_worktree_with(
+        &root.to_string_lossy(),
+        &root,
+        &to_save(&race, lane),
+        true,
+        &mut Duration::from_secs(60),
+        &mut allow,
+        &|at| {
+            let found = crate::sysload::procscan::working_in(at)?;
+            if found.contains(&pid) {
+                seen.set(seen.get() + 1);
+                // It ends because it was seen, and leaves something behind.
+                std::fs::write(at.join("last.txt"), "last\n").unwrap();
+                if let Some(program) = program.borrow_mut().take() {
+                    end(program);
+                }
+            }
+            Ok(found)
+        },
+    );
+
+    assert!(removed.is_ok(), "{removed:?}");
+    assert_eq!(seen.get(), 1, "it was there, and then it was not");
+    assert!(!Path::new(&lane.worktree_path).exists());
+    let saved = saved_lane(&root, &to_save(&race, lane)).unwrap();
+    assert_eq!(show(&root, &saved.refs[0], "last.txt"), "last\n");
+}
+
+/// It comes after the lane was found free, so the look under the lock sees it.
+#[test]
+fn a_program_that_comes_late_puts_the_lane_back_for_another_round() {
+    let (_dir, root) = repository();
+    let coordinator = BestOfNCoordinator::new();
+    let race = race(&coordinator, &root);
+    let lane = &race.candidates[1];
+    let place = PathBuf::from(&lane.worktree_path);
+    let program = std::cell::RefCell::new(None);
+    let late = std::cell::Cell::new(0);
+    let look = |at: &Path, comes: usize| -> Result<Vec<i32>, String> {
+        if let Some(program) = program.borrow_mut().take() {
+            end(program);
+        }
+        if !place.exists() && late.get() < comes {
+            late.set(late.get() + 1);
+            let started = program_in(at);
+            let pid = i32::try_from(started.id()).unwrap();
+            *program.borrow_mut() = Some(started);
+            let found = crate::sysload::procscan::working_in(at)?;
+            assert!(found.contains(&pid), "{found:?}");
+            return Ok(found);
+        }
+        crate::sysload::procscan::working_in(at)
+    };
+    let remove = |comes: usize| {
+        late.set(0);
+        save_and_remove_worktree_with(
+            &root.to_string_lossy(),
+            &root,
+            &to_save(&race, lane),
+            true,
+            &mut Duration::ZERO,
+            &mut allow,
+            &|at| look(at, comes),
+        )
+    };
+
+    let error = remove(MAX_ROUNDS).expect_err("one came every time");
+    assert!(error.contains("a program is still running"), "{error}");
+    assert_eq!(late.get(), MAX_ROUNDS, "every round was used");
+    assert!(place.is_dir(), "it is back");
+
+    let removed = remove(1);
+    assert!(removed.is_ok(), "{removed:?}");
+    assert!(!place.exists());
 }
 
 #[test]
@@ -1416,6 +1522,7 @@ fn a_process_table_that_cannot_be_read_keeps_the_lane() {
         &root,
         &to_save(&race, lane),
         true,
+        &mut Duration::ZERO,
         &mut |argv: &GateArgv<'_>| panic!("asked for {argv:?}"),
         &|_| Err("the table grew".into()),
     )
@@ -1465,9 +1572,19 @@ fn a_commit_that_lost_its_branch_holds_the_lane_until_it_is_saved() {
     let mut next = lane.clone();
     next.unsaved_commits.extend(unsaved);
     let root_text = root.to_string_lossy();
-    let refused = retire_lane(&root_text, &to_save(&race, &next), &mut refuse);
+    let refused = retire_lane(
+        &root_text,
+        &to_save(&race, &next),
+        &mut Duration::ZERO,
+        &mut refuse,
+    );
     assert!(!refused.branch_deleted, "{refused:?}");
-    let done = retire_lane(&root_text, &to_save(&race, &next), &mut allow);
+    let done = retire_lane(
+        &root_text,
+        &to_save(&race, &next),
+        &mut Duration::ZERO,
+        &mut allow,
+    );
     assert!(done.worktree_removed && done.branch_deleted, "{done:?}");
     assert_eq!(out(&root, &["rev-parse", &done.saved.refs[0]]), later);
 }
