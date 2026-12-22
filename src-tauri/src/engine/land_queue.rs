@@ -16842,37 +16842,59 @@ qa = "require_full_suite"
         );
         main_unmoved("a held answer");
 
-        // 3. The process dies during verification: nothing resets the pooled
-        //    checkout's HEAD. A panic unwinds past that reset the same way.
-        let crashing_registry = LandQueueRegistry::with_verifier(
-            LandQueueConfig::default(),
-            Arc::new(|_scratch, _candidate| panic!("simulated crash during verification")),
-        );
-        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crashing_registry.land_resolved_proposal(ResolvedProposalLandRequest {
-                repo: repo.to_path_buf(),
-                proposal_ref: summary.ref_name.clone(),
-                target_branch: "main".to_string(),
-                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
-                expected_target_tip_oid: main_oid.clone(),
-                tree_oid: built.tree_oid.clone(),
-                answer: ok_answer.clone(),
-                resolver: "test-model".to_string(),
-                requested_by: "tester".to_string(),
-                commit_message: None,
-                session: None,
-                resolver_session: None,
-                cancel: None,
-            })
-        }));
-        assert!(crashed.is_err(), "the verifier must have run");
-        let gc = git_captured(repo, &["gc", "--quiet"]).unwrap();
-        assert!(
-            gc.success,
-            "git gc after a crash during verification: {}",
-            String::from_utf8_lossy(&gc.stderr)
-        );
-        main_unmoved("a crash during verification");
+        // 3. The process dies during verification, before anything resets the
+        //    pooled checkout's HEAD. That leaves on disk what is there while a
+        //    check runs, so `git gc` has to work then. A check that panics is
+        //    reported as failed, and leaves the repository usable as well.
+        for (how, expected) in [("dies", "stopped here"), ("panics", "the check panicked")] {
+            let repo_for_gc = repo.to_path_buf();
+            let gc_during = Arc::new(Mutex::new(None::<Result<(), String>>));
+            let gc_during_v = Arc::clone(&gc_during);
+            let interrupted_registry = LandQueueRegistry::with_verifier(
+                LandQueueConfig::default(),
+                Arc::new(move |scratch, candidate| {
+                    assert_eq!(git(scratch, &["rev-parse", "HEAD"]), candidate);
+                    let gc = git_captured(&repo_for_gc, &["gc", "--quiet"]).unwrap();
+                    *gc_during_v.lock().unwrap() = Some(if gc.success {
+                        Ok(())
+                    } else {
+                        Err(String::from_utf8_lossy(&gc.stderr).into_owned())
+                    });
+                    assert_eq!(how, "dies", "simulated panic during verification");
+                    Err("stopped here".to_string())
+                }),
+            );
+            let err = interrupted_registry
+                .land_resolved_proposal(ResolvedProposalLandRequest {
+                    repo: repo.to_path_buf(),
+                    proposal_ref: summary.ref_name.clone(),
+                    target_branch: "main".to_string(),
+                    expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                    expected_target_tip_oid: main_oid.clone(),
+                    tree_oid: built.tree_oid.clone(),
+                    answer: ok_answer.clone(),
+                    resolver: "test-model".to_string(),
+                    requested_by: "tester".to_string(),
+                    commit_message: None,
+                    session: None,
+                    resolver_session: None,
+                    cancel: None,
+                })
+                .expect_err("an interrupted verification must not land");
+            assert!(err.to_string().contains(expected), "{how}: {err}");
+            assert_eq!(
+                *gc_during.lock().unwrap(),
+                Some(Ok(())),
+                "{how}: git gc with the candidate checked out"
+            );
+            let gc = git_captured(repo, &["gc", "--quiet"]).unwrap();
+            assert!(
+                gc.success,
+                "{how}: git gc afterwards: {}",
+                String::from_utf8_lossy(&gc.stderr)
+            );
+            main_unmoved("an interrupted verification");
+        }
 
         // 4. Target branch advances during scratch verification: the landing's
         //    compare-and-swap refuses the moved tip.
