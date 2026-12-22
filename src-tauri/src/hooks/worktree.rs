@@ -95,6 +95,7 @@ use crate::engine::worktree::{
     add_worktree_argv, add_worktree_with_devmap, remove_worktree, remove_worktree_argv, DevmapMode,
 };
 use crate::engine::GitWriter;
+use crate::harness::GateArgv;
 use crate::harness::PolicyVerdict;
 
 /// The subcommand registered for `WorktreeCreate`.
@@ -212,7 +213,8 @@ impl Finished {
 
 /// The command gate as these hooks are handed it: the repository and the argv
 /// (program first), answering with the recorded verdict.
-pub(crate) type Gate<'a> = &'a (dyn Fn(&str, &[&str]) -> Result<PolicyVerdict, String> + Sync);
+pub(crate) type Gate<'a> =
+    &'a (dyn Fn(&str, &GateArgv<'_>) -> Result<PolicyVerdict, String> + Sync);
 
 /// Runs `worktree-create` or `worktree-remove` under [`WORKTREE_BUDGET`].
 pub fn run(subcommand: &str, input: &HookInput) -> Finished {
@@ -222,7 +224,7 @@ pub fn run(subcommand: &str, input: &HookInput) -> Finished {
     let subcommand = subcommand.to_string();
     let input = input.clone();
     run_within(budget, &PANIC_EXIT, move |progress| {
-        let gate: Gate<'_> = &crate::harness::judge_command;
+        let gate: Gate<'_> = &|repo, argv| crate::harness::judge_command(repo, &argv.full());
         match subcommand.as_str() {
             CREATE => create(&input, gate, progress),
             REMOVE => remove(&input, gate, progress),
@@ -379,8 +381,7 @@ pub(crate) fn create(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
     };
 
     let argv = add_worktree_argv(&target, Some(&plan.branch), plan.base.as_deref(), false);
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    match gate(&root_text, &refs) {
+    match gate(&root_text, &argv.line()) {
         Ok(verdict) if verdict.blocks() => {
             return Finished::failed(notes, format!("refused by policy: {}", verdict.refusal()))
         }
@@ -723,8 +724,7 @@ fn discard(plan: &CreatePlan, gate: Gate<'_>) -> String {
         return "it could not be removed (its path is not UTF-8)".into();
     };
     let argv = remove_worktree_argv(target, true);
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    if let Some(refused) = refusal(gate(root, &refs)) {
+    if let Some(refused) = refusal(gate(root, &argv.line())) {
         return format!(
             "it is left at {target} on {}: removing it was refused: {refused}",
             plan.branch
@@ -740,7 +740,7 @@ fn discard(plan: &CreatePlan, gate: Gate<'_>) -> String {
     match GitWriter::delete_branch_argv(&plan.branch, true) {
         Ok(argv) => {
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            if let Some(refused) = refusal(gate(root, &refs)) {
+            if let Some(refused) = refusal(gate(root, &GateArgv::plain_line(&refs))) {
                 return format!(
                     "the worktree was removed; branch {} is kept: {refused}",
                     plan.branch
@@ -888,8 +888,7 @@ pub(crate) fn remove(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
     }
     let force = input.discard_changes || work.is_some();
     let argv = remove_worktree_argv(worktree_text, force);
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    if let Some(refused) = refusal(gate(main_text, &refs)) {
+    if let Some(refused) = refusal(gate(main_text, &argv.line())) {
         // Unlike a creation, a removal that does not happen loses nothing.
         return Finished::failed(notes, format!("refused: {refused}"));
     }
@@ -1028,7 +1027,7 @@ fn delete_branch(main: &str, branch: &str, force: bool, gate: Gate<'_>) -> Strin
         Err(error) => return format!("branch {branch} is kept: {}", error.into_message()),
     };
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    if let Some(refused) = refusal(gate(main, &refs)) {
+    if let Some(refused) = refusal(gate(main, &GateArgv::plain_line(&refs))) {
         return format!("branch {branch} is kept: {refused}");
     }
     match GitWriter::delete_branch(main, branch, force) {

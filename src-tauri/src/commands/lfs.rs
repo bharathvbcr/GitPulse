@@ -43,7 +43,7 @@ pub async fn cmd_lfs_pull(
         let (policy, output) = crate::engine::lfs::run_pull_with(
             &repo_path,
             operation_id.as_deref(),
-            |refs| guard(&repo_path, refs).map_err(CommandError::from),
+            |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
             &mut on_progress,
         )?;
         Ok(Guarded { policy, output })
