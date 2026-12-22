@@ -7272,8 +7272,12 @@ impl QuarantineGix {
 /// it stands in for: git children have the location, config and shallow names
 /// stripped (`engine::process::env`) while this process might honour them, and
 /// git honours the replace and graft switches this reader does not model.
-/// `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` are judged by what they name,
-/// in [`process_git_env_diverges_from_git_children`].
+/// `GIT_CONFIG_SYSTEM` is judged with `GIT_CONFIG_NOSYSTEM`, in
+/// [`process_git_env_diverges_from_git_children`]. `GIT_CONFIG_GLOBAL` is not
+/// judged here: it is stripped from git children, which read `$HOME/.gitconfig`
+/// instead, so with it set this reader can see another global config than git
+/// does. That is a scope question for `gix_pool::open_repo` (which every
+/// in-process reader shares), not for this session alone.
 const GIX_DIVERGENT_GIT_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -7313,52 +7317,7 @@ fn process_git_env_diverges_from_git_children() -> bool {
             "1" | "true" | "yes" | "on"
         )
     });
-    if std::env::var_os("GIT_CONFIG_SYSTEM").is_some() && !nosystem {
-        return true;
-    }
-    match std::env::var_os("GIT_CONFIG_GLOBAL") {
-        None => false,
-        Some(global) => !global_config_override_matches_git_children(Path::new(&global)),
-    }
-}
-
-/// A git child, with `GIT_CONFIG_GLOBAL` stripped, reads the XDG git config
-/// and `$HOME/.gitconfig`; the in-process reader reads only `global`. They
-/// agree when there is no XDG git config and the two files hold the same
-/// bytes with no include (whose relative paths resolve against the file).
-fn global_config_override_matches_git_children(global: &Path) -> bool {
-    let Some(home) = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-    else {
-        return false;
-    };
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(|| home.join(".config"), PathBuf::from)
-        .join("git")
-        .join("config");
-    match std::fs::symlink_metadata(&xdg) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        _ => return false,
-    }
-    let read = |path: &Path| match std::fs::read(path) {
-        Ok(bytes) => Some(Some(bytes)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(None),
-        Err(_) => None,
-    };
-    match (read(global), read(&home.join(".gitconfig"))) {
-        (Some(ours), Some(theirs)) => {
-            ours == theirs
-                && ours.as_deref().is_none_or(|bytes| {
-                    !bytes
-                        .to_ascii_lowercase()
-                        .windows(b"[include".len())
-                        .any(|w| w == b"[include")
-                })
-        }
-        _ => false,
-    }
+    std::env::var_os("GIT_CONFIG_SYSTEM").is_some() && !nosystem
 }
 
 /// Whether the in-process reader could answer differently from git here, so
@@ -16357,8 +16316,8 @@ qa = "require_full_suite"
 
     /// The names this reader treats as divergent because git children never
     /// see them must be names the child environment actually strips, and the
-    /// two config-file overrides judged by what they name must be stripped
-    /// too; a name dropped from or added to `engine::process::env` shows here.
+    /// system config override judged with `GIT_CONFIG_NOSYSTEM` must be
+    /// stripped too; a name dropped from `engine::process::env` shows here.
     #[test]
     fn gix_divergent_git_env_names_are_the_ones_git_children_lose() {
         for name in GIX_DIVERGENT_GIT_ENV {
@@ -16378,46 +16337,12 @@ qa = "require_full_suite"
                 "{prefix}"
             );
         }
-        for name in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
-            assert!(crate::engine::process::is_injected_git_env(name), "{name}");
-        }
+        assert!(crate::engine::process::is_injected_git_env(
+            "GIT_CONFIG_SYSTEM"
+        ));
         assert!(!crate::engine::process::is_injected_git_env(
             "GIT_CONFIG_NOSYSTEM"
         ));
-    }
-
-    /// `GIT_CONFIG_GLOBAL` is stripped from git children, which read
-    /// `$HOME/.gitconfig` instead: an override naming a file with the same
-    /// bytes (as the test harness sets up) leaves the in-process reader on, and
-    /// one naming a different config turns it off.
-    #[test]
-    fn quarantine_gix_follows_git_when_a_global_config_override_differs() {
-        let serial = crate::test_support::env::env_serial();
-        let dir = init_repo();
-        let repo = dir.path();
-        let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
-        let same = dir.path().join("same-global.gitconfig");
-        std::fs::copy(home.join(".gitconfig"), &same).expect("copy $HOME/.gitconfig");
-        let other = dir.path().join("other-global.gitconfig");
-        std::fs::write(&other, "[commit]\n\tgpgsign = false\n").unwrap();
-        {
-            let _env = crate::test_support::env::bind_env(&serial).set("GIT_CONFIG_GLOBAL", &same);
-            let session =
-                QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
-            assert!(
-                session.uses_gix_reads(),
-                "an override with git's own global config bytes changes nothing"
-            );
-        }
-        {
-            let _env = crate::test_support::env::bind_env(&serial).set("GIT_CONFIG_GLOBAL", &other);
-            let session =
-                QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
-            assert!(
-                !session.uses_gix_reads(),
-                "a global config git children never read must send the session to git"
-            );
-        }
     }
 
     /// What `git commit-tree` refuses (a NUL in the message, a tree that is not
