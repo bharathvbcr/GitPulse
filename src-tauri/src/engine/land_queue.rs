@@ -14647,6 +14647,142 @@ qa = "require_full_suite"
         );
     }
 
+    /// Holds batch 1's scratch check open, submits batch 2 behind it with every
+    /// speculative knob on and the runtime flag set, and reports whether batch 2
+    /// was verified stacked on batch 1's unlanded candidate while batch 1 was
+    /// still held. Both batches are then released and must land. Every check
+    /// also asks git, as a CI step would (no alternates), for the checkout's
+    /// `HEAD^{tree}`; the candidates whose tree it could not read come back.
+    fn front_held_second_batch_stacks() -> (bool, LandOutcome, LandOutcome, usize, Vec<String>) {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial).set(
+            crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
+            "1",
+        );
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid1 = make_branch_commit(repo, "ns-b1", "ns_1.txt", "one\n", &base);
+        let oid2 = make_branch_commit(repo, "ns-b2", "ns_2.txt", "two\n", &base);
+
+        let front_entered = Arc::new(AtomicBool::new(false));
+        let release_front = Arc::new(AtomicBool::new(false));
+        let stacked_while_front_held = Arc::new(AtomicBool::new(false));
+
+        let front_entered_v = Arc::clone(&front_entered);
+        let release_front_v = Arc::clone(&release_front);
+        let stacked_v = Arc::clone(&stacked_while_front_held);
+        let unreadable_heads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let unreadable_v = Arc::clone(&unreadable_heads);
+        let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+            let head_tree =
+                crate::engine::git_cli::git_captured(scratch, &["rev-parse", "HEAD^{tree}"]);
+            if !head_tree.as_ref().is_ok_and(|run| run.success) {
+                unreadable_v.lock().unwrap().push(candidate.to_string());
+            }
+            let has_1 = scratch.join("ns_1.txt").exists();
+            let has_2 = scratch.join("ns_2.txt").exists();
+            if has_1 && !has_2 {
+                front_entered_v.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !release_front_v.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else if has_1 && has_2 && !release_front_v.load(Ordering::SeqCst) {
+                // Batch 2 verified on top of batch 1's unlanded candidate.
+                stacked_v.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(15),
+                initial_max_size: 1,
+                hard_cap: 1,
+                speculative_train_enabled: true,
+                speculative_train_depth: MAX_SPECULATIVE_TRAIN_DEPTH,
+                speculative_lookahead: true,
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        ));
+
+        let reg1 = Arc::clone(&registry);
+        let r1 = repo.to_path_buf();
+        let h1 =
+            std::thread::spawn(move || reg1.submit(LandRequest::new(r1, "ns-b1", "main", oid1)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(front_entered.load(Ordering::SeqCst));
+
+        let reg2 = Arc::clone(&registry);
+        let r2 = repo.to_path_buf();
+        let h2 =
+            std::thread::spawn(move || reg2.submit(LandRequest::new(r2, "ns-b2", "main", oid2)));
+        // Give a speculative slot ample time to pick batch 2 up and verify it,
+        // and stop early once it has.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !stacked_while_front_held.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stacked = stacked_while_front_held.load(Ordering::SeqCst);
+        release_front.store(true, Ordering::SeqCst);
+
+        let out1 = h1.join().unwrap().expect("batch 1 must land");
+        let out2 = h2.join().unwrap().expect("batch 2 must land");
+        assert_eq!(git(repo, &["show", "main:ns_1.txt"]), "one");
+        assert_eq!(git(repo, &["show", "main:ns_2.txt"]), "two");
+        let depth = registry.effective_speculative_depth(repo, "main");
+        let unreadable = unreadable_heads.lock().unwrap().clone();
+        (stacked, out1, out2, depth, unreadable)
+    }
+
+    /// Default build (no `research-speculative-train`): even with the runtime
+    /// flag set and every speculative knob on, a second batch must never be
+    /// verified on top of an in-flight front candidate, and no outcome may
+    /// record a speculative hit or train invalidation.
+    #[cfg(not(feature = "research-speculative-train"))]
+    #[test]
+    fn default_build_never_takes_the_speculative_path() {
+        let (stacked, out1, out2, depth, unreadable) = front_held_second_batch_stacks();
+        assert!(
+            unreadable.is_empty(),
+            "a CI step must be able to read every checked candidate's HEAD tree: {unreadable:?}"
+        );
+        assert!(
+            !stacked,
+            "default build verified batch 2 speculatively on top of the in-flight front batch"
+        );
+        for out in [&out1, &out2] {
+            assert_eq!(
+                out.telemetry.speculative_train_hits, 0,
+                "{:?}",
+                out.telemetry
+            );
+            assert_eq!(out.telemetry.train_invalidations, 0, "{:?}", out.telemetry);
+        }
+        assert_eq!(depth, 1);
+    }
+
+    /// The same scenario with the feature compiled in does stack batch 2 on the
+    /// held front batch, so the default-build test above can tell the two apart.
+    #[cfg(feature = "research-speculative-train")]
+    #[test]
+    fn feature_build_takes_the_speculative_path_in_the_same_scenario() {
+        let (stacked, _out1, _out2, depth, unreadable) = front_held_second_batch_stacks();
+        // Speculative checks run against quarantined objects; report what a CI
+        // step could not read rather than assert it (see the feature's note).
+        eprintln!("candidates whose HEAD tree a CI step could not read: {unreadable:?}");
+        assert!(
+            stacked,
+            "with the feature and its runtime flag, batch 2 must be verified speculatively on the held front batch"
+        );
+        assert!(depth > 1, "effective depth {depth}");
+    }
+
     #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_train_commits_directly_on_front_hit_and_rebuilds_on_front_failure() {
@@ -14967,6 +15103,7 @@ qa = "require_full_suite"
         }
     }
 
+    #[cfg(feature = "research-speculative-train")]
     fn list_pack_files(repo: &Path) -> BTreeSet<String> {
         let common = resolve_git_common_dir(repo).expect("resolve git common dir");
         let pack_dir = common.join("objects").join("pack");
@@ -14980,8 +15117,15 @@ qa = "require_full_suite"
             .collect()
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_prefix_invalidation_leaves_no_orphan_packs() {
+        // Lookahead and train slots exist only with the feature and its runtime flag.
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial).set(
+            crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
+            "1",
+        );
         let dir = init_repo();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
@@ -15084,8 +15228,15 @@ qa = "require_full_suite"
         );
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_train_slot_defers_migration_until_promotion_and_drops_cleanly_on_invalidation() {
+        // Lookahead and train slots exist only with the feature and its runtime flag.
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial).set(
+            crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
+            "1",
+        );
         // Part A: Invalidated speculative slot leaves zero new packs.
         {
             let dir = init_repo();

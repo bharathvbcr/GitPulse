@@ -926,6 +926,44 @@ fn join_alternate_object_dirs_appends_without_overwriting() {
     assert_eq!(solo_parts, vec![PathBuf::from("/tmp/quarantine-only")]);
 }
 
+/// A single quarantine directory is one alternate, never a list: one whose
+/// path holds the list separator cannot be handed to git, so the check is
+/// refused rather than run against alternates split out of that path.
+#[cfg(unix)]
+#[test]
+fn scratch_refuses_a_single_alternate_dir_holding_the_list_separator() {
+    use crate::engine::merge_tree::{
+        verify_in_scratch_with_pool_capacity_and_alternates, IntegrateFailure,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    let repo = dir.path();
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let mut verified = false;
+    let result = verify_in_scratch_with_pool_capacity_and_alternates(
+        repo,
+        &head,
+        Some(&mut |_: &Path, _: &str| {
+            verified = true;
+            Ok(())
+        }),
+        &mut allow_all,
+        crate::sysload::free_bytes,
+        2,
+        Some(Path::new("/nonexistent/quarantine:objects")),
+    );
+    assert!(
+        matches!(result, Err(IntegrateFailure::Refused { .. })),
+        "a separator-bearing quarantine dir must be refused, got {:?}",
+        result.as_ref().map(|r| r.verified)
+    );
+    assert!(
+        !verified,
+        "the verifier must not run against split alternates"
+    );
+}
+
 #[test]
 fn scratch_pooled_and_detached_checkouts_resolve_quarantined_commit_without_migrating() {
     use crate::engine::merge_tree::{

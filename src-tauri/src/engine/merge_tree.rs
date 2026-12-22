@@ -589,6 +589,17 @@ pub(crate) fn verify_in_scratch_with_pool_capacity_and_alternates(
     pool_capacity: usize,
     alternate_objects: Option<&Path>,
 ) -> Result<ScratchReport, IntegrateFailure> {
+    // One directory is one alternate. Downstream the value is read as a path
+    // list, so a directory holding the list separator would be split into
+    // others; it is refused here instead, as it was before chained alternates.
+    let alternates = alternate_objects
+        .map(|dir| std::env::join_paths([dir]))
+        .transpose()
+        .map_err(|e| {
+            refused_text(format!(
+                "The quarantine directory cannot be handed to git as an alternate object directory ({e}), so {candidate} was not checked. Nothing was merged."
+            ))
+        })?;
     verify_in_scratch_with_slot_mode(
         repo,
         candidate,
@@ -596,7 +607,7 @@ pub(crate) fn verify_in_scratch_with_pool_capacity_and_alternates(
         verify,
         gate,
         free_space,
-        alternate_objects.map(Path::as_os_str),
+        alternates.as_deref(),
     )
 }
 
