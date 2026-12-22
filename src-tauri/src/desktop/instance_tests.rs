@@ -264,23 +264,36 @@ fn requests_are_bounded_before_anything_acts_on_them() {
 
 /// What `gitpulse_browser_open` sends reaches the owner's sink as is, and an
 /// owner that does not know the request (a GitPulse built before browser
-/// sessions) refuses it with a reason rather than accepting it silently.
+/// sessions) refuses it with a reason rather than accepting it silently. Where
+/// there are no browser sessions nothing is sent, and the caller is told so.
 #[test]
 fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
     let dir = profile();
     let owner = primary(dir.path());
     let requests = recorder(&owner);
-    crate::browser::ask_app_to_browse(dir.path(), "/repo", "http://localhost:5173/")
-        .expect("the owner takes a browse request");
-    assert_eq!(
-        requests
-            .recv_timeout(Duration::from_secs(5))
-            .expect("delivered"),
-        Request::Browse {
-            repo: "/repo".into(),
-            url: "http://localhost:5173/".into(),
-        }
-    );
+    let asked = crate::browser::ask_app_to_browse(dir.path(), "/repo", "http://localhost:5173/");
+    if cfg!(target_os = "macos") {
+        asked.expect("the owner takes a browse request");
+        assert_eq!(
+            requests
+                .recv_timeout(Duration::from_secs(5))
+                .expect("delivered"),
+            Request::Browse {
+                repo: "/repo".into(),
+                url: "http://localhost:5173/".into(),
+            }
+        );
+    } else {
+        assert_eq!(asked, Err(crate::browser::UNSUPPORTED.to_owned()));
+        // Handed over in order, so nothing came before this one.
+        secondary(dir.path())
+            .forward(&Request::Reveal)
+            .expect("forward");
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(5)),
+            Ok(Request::Reveal)
+        );
+    }
     let refused = crate::browser::ask_app_to_browse(dir.path(), "/repo", "https://example.com/")
         .expect_err("a remote URL is refused before it is sent");
     assert!(refused.contains("loopback"), "{refused}");
@@ -308,7 +321,12 @@ fn a_browse_request_with_no_app_running_says_so() {
     let dir = profile();
     let error = crate::browser::ask_app_to_browse(dir.path(), "/repo", "http://localhost:5173/")
         .expect_err("nobody owns this profile");
-    assert!(error.contains("not running"), "{error}");
+    let said = if cfg!(target_os = "macos") {
+        "not running"
+    } else {
+        crate::browser::UNSUPPORTED
+    };
+    assert!(error.contains(said), "{error}");
 }
 
 #[test]
