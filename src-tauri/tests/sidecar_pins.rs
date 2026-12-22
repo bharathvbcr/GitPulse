@@ -19,6 +19,7 @@ use std::path::Path;
 
 #[test]
 fn sidecar_pin_env_vars_match_vendor_and_shared_manifests() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let vendor_json =
         fs::read_to_string(manifest_dir.join("vendored/VENDOR.json")).expect("VENDOR.json");
@@ -43,6 +44,7 @@ fn sidecar_pin_env_vars_match_vendor_and_shared_manifests() {
 
 #[test]
 fn sidecar_pin_parser_rejects_missing_malformed_or_mismatched_shas() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let sha_a = "a".repeat(40);
     let sha_b = "b".repeat(40);
 

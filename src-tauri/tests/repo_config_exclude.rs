@@ -68,6 +68,7 @@ fn init_repo() -> tempfile::TempDir {
 
 #[test]
 fn repo_config_lists_sets_unsets_and_rejects_blocked_keys() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let dir = init_repo();
     let path = dir.path().to_str().unwrap();
 
@@ -134,6 +135,7 @@ fn repo_config_lists_sets_unsets_and_rejects_blocked_keys() {
 
 #[test]
 fn git_exclude_reads_writes_worktrees_and_enforces_safety_caps() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let dir = init_repo();
     let path = dir.path().to_str().unwrap();
 
@@ -204,6 +206,7 @@ fn git_exclude_reads_writes_worktrees_and_enforces_safety_caps() {
 
 #[test]
 fn repo_config_and_exclude_warm_read_latency_is_under_50ms() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let dir = init_repo();
     let path = dir.path().to_str().unwrap();
     GitWriter::set_repo_config_value(path, "pull.rebase", "true").unwrap();

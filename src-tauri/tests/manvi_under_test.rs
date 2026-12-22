@@ -21,6 +21,7 @@ fn say(line: &str) {
 
 #[test]
 fn the_manvi_that_answers_is_the_one_that_was_named() {
+    common::unmetered_spawns();
     let _serial = common::env::env_serial();
     let Some((name, named)) = common::env::manvi_under_test() else {
         let names = common::env::MANVI_UNDER_TEST_ENVS.join(" nor ");

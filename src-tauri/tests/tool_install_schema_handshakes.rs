@@ -31,6 +31,7 @@ printf '%s\n' '{{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.
 
 #[test]
 fn devmap_verify_connected_enforces_every_canonical_schema_field() {
+    common::unmetered_spawns();
     let serial = common::env::env_serial();
     let devmap_is = |stub: &Path| {
         common::env::bind_env(&serial)
@@ -124,6 +125,7 @@ exit 1
 
 #[test]
 fn suite_status_enforces_dcstore_dcverify_dcgrep_and_devcouncil_handshakes() {
+    common::unmetered_spawns();
     let serial = common::env::env_serial();
     let tmp = tempfile::tempdir().expect("tempdir");
     let orig_path = std::env::var_os("PATH").unwrap_or_default();

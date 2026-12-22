@@ -116,6 +116,7 @@ fn collect_git_objects(repo: &Path) -> BTreeSet<String> {
 
 #[test]
 fn offline_local_ref_snapshot_shares_cache_with_live_entries_and_invalidates_on_devmap_change() {
+    common::unmetered_spawns();
     let dir = init_repo();
     let repo = dir.path();
     let base_sha = git(repo, &["rev-parse", "HEAD"]);
@@ -196,6 +197,7 @@ fn offline_local_ref_snapshot_shares_cache_with_live_entries_and_invalidates_on_
 
 #[test]
 fn snapshot_respects_configurable_max_prs_and_warns_on_truncation() {
+    common::unmetered_spawns();
     let dir = init_repo();
     let repo = dir.path();
 
@@ -232,6 +234,7 @@ fn snapshot_respects_configurable_max_prs_and_warns_on_truncation() {
 
 #[test]
 fn plan_dry_run_unifies_devmap_and_stacked_order_surfaces_metadata_and_quarantines_objects() {
+    common::unmetered_spawns();
     let dir = init_repo();
     let repo = dir.path();
 

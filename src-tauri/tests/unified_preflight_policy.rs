@@ -112,6 +112,7 @@ fn sample_clean_pr_report() -> PrPreflightReport {
 
 #[test]
 fn pr_coordinator_fails_closed_on_empty_head_oid_unknown_mergeability_and_unknown_verdict() {
+    common::unmetered_spawns();
     let policy = PrGatePolicy::default();
     let merge_action = PrGateAction::Merge {
         number: 42,
@@ -191,6 +192,7 @@ fn pr_coordinator_fails_closed_on_empty_head_oid_unknown_mergeability_and_unknow
 
 #[test]
 fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_when_unscoped() {
+    common::unmetered_spawns();
     let (_dir, repo) = init_temp_repo();
     let repo_str = repo.to_str().unwrap();
 
@@ -374,6 +376,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
 
 #[test]
 fn launch_gate_policy_refuses_degraded_radar_and_errors_consistently() {
+    common::unmetered_spawns();
     let policy = LaunchGatePolicy::default();
     let scope = InferredLaunchScope {
         source: PreflightScopeSource::Explicit,
@@ -439,6 +442,10 @@ fn launch_gate_policy_refuses_degraded_radar_and_errors_consistently() {
 fn call_mcp_stdio(requests: &[Value]) -> Vec<Value> {
     let bin = env!("CARGO_BIN_EXE_waylode-mcp");
     let mut child = Command::new(bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            common::env::hermetic::root().join("logs"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -468,6 +475,7 @@ fn call_mcp_stdio(requests: &[Value]) -> Vec<Value> {
 
 #[test]
 fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_refusals() {
+    common::unmetered_spawns();
     let (_dir, repo) = init_temp_repo();
     let repo_str = repo.to_str().unwrap();
 
