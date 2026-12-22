@@ -367,6 +367,9 @@ impl WorkbenchState {
     /// a read first, and reads never create task storage.
     pub(crate) fn reconcile_stale_runs(&self) -> Result<usize, WorkbenchError> {
         reconcile::sweep_briefs();
+        if self.0.path.is_none() {
+            intake::wait_for_owned_profile()?;
+        }
         if !self.profile_path()?.exists() {
             return Ok(0);
         }
@@ -807,6 +810,10 @@ impl WorkbenchState {
                 "invalid_input",
                 "Task request exceeds the size limit.",
             ));
+        }
+        if method == "board.retry" {
+            intake::retry_adoption();
+            return Ok(Value::Null);
         }
         if method.starts_with("notifications.native.") {
             return notifications::native_request(self, method, input);

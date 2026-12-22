@@ -717,3 +717,40 @@ fn the_host_adopts_and_other_processes_wait_for_it() {
     let board = crate::workbench::intake::default_profile_path().unwrap();
     assert_eq!(titles(&board), ["mine"]);
 }
+
+/// While the copy runs a request says so at once, and a copy that failed is
+/// tried again when the person asks for it, not at every request.
+#[test]
+fn a_request_during_the_copy_is_told_and_a_failed_copy_can_be_retried() {
+    use crate::test_support::env::{bind_env, env_serial};
+    let serial = env_serial();
+    let home = tempfile::tempdir().unwrap();
+    let _env = bind_env(&serial).set("HOME", home.path());
+    let old = earlier_boards().pop().unwrap();
+    board(&old, &["mine"]);
+    let good = fs::read(&old).unwrap();
+    let profile = crate::path_layout::state_dir().unwrap();
+    let running =
+        crate::tool_config::MigrationLock::for_profile(&profile, Duration::from_secs(1)).unwrap();
+    let host = crate::workbench::WorkbenchState::default();
+    let list = || host.request("items.list", "{}");
+    let asked = std::time::Instant::now();
+    assert_eq!(list().unwrap_err().code, "board_adopting");
+    assert!(asked.elapsed() < Duration::from_secs(20));
+    fs::write(&old, b"not a database").unwrap();
+    drop(running);
+    let settled = || loop {
+        match list() {
+            Err(error) if error.code == "board_adopting" => {}
+            answer => return answer,
+        }
+    };
+    let failed = settled().unwrap_err();
+    assert_eq!(failed.code, "board_not_adopted", "{}", failed.message);
+    assert!(failed.message.contains("could not be brought over"));
+
+    fs::write(&old, good).unwrap();
+    assert_eq!(list().unwrap_err().code, "board_not_adopted");
+    host.request("board.retry", "{}").unwrap();
+    assert!(settled().unwrap().to_string().contains("mine"));
+}
