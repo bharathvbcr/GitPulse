@@ -358,7 +358,7 @@ jobs:
             echo "::error::WAYLODE_SIDECAR_VERIFYING_KEYS is empty."
             exit 1
           fi
-          xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --lib tool_install::release::tests::compiled_production_verifying_keys_smoke_test -- --exact --nocapture
+          xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --lib tool_install::release::tests::compiled_production_verifying_keys_smoke_test -- --exact --nocapture --test-threads=1
 
   prepare:
     name: Prepare Verified Draft
