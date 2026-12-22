@@ -64,8 +64,12 @@ pub(crate) fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
     let path = board_path()?;
     let mut settled = crate::supervisor::lock_or_recover(&SETTLED);
     if settled.as_ref() != Some(&path) {
-        super::board_adoption::pending(&path, &super::board_adoption::earlier_boards())
-            .map_err(|error| WorkbenchError::new("store_error", error))?;
+        super::board_adoption::pending(
+            &path,
+            &super::board_adoption::earlier_boards(),
+            super::board_adoption::Edition::active(),
+        )
+        .map_err(|error| WorkbenchError::new("store_error", error))?;
         *settled = Some(path.clone());
     }
     Ok(path)
@@ -117,9 +121,14 @@ fn adopted_profile_path(patience: Option<Duration>) -> Result<PathBuf, Workbench
         *asked = Some((path.clone(), None));
         let (target, sources) = (path.clone(), super::board_adoption::earlier_boards());
         std::thread::spawn(move || {
-            let ended =
-                std::panic::catch_unwind(|| super::board_adoption::adopt(&target, &sources))
-                    .unwrap_or_else(|_| Err("bringing the earlier task board over failed".into()));
+            let ended = std::panic::catch_unwind(|| {
+                super::board_adoption::adopt(
+                    &target,
+                    &sources,
+                    super::board_adoption::Edition::active(),
+                )
+            })
+            .unwrap_or_else(|_| Err("bringing the earlier task board over failed".into()));
             match &ended {
                 Ok(()) => crate::supervisor::note_recovered(ADOPTION_NOTE),
                 Err(error) => {

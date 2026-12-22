@@ -117,12 +117,27 @@ impl Held {
     }
 }
 
-/// Where an earlier build may have left this edition's board, newest first.
-pub(super) fn earlier_boards() -> Vec<PathBuf> {
-    // The Labs edition starts its own board; this one is not its to take.
-    if crate::path_layout::ACTIVE_CHANNEL != crate::path_layout::CHANNEL_OSS {
-        return Vec::new();
+/// What an edition does with the boards both editions shared before December 19.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Edition {
+    /// Adopts one of them.
+    Primary,
+    /// Has a board of its own and says where the shared tasks are.
+    Labs,
+}
+
+impl Edition {
+    pub(super) fn active() -> Self {
+        if crate::path_layout::ACTIVE_CHANNEL == crate::path_layout::CHANNEL_OSS {
+            Self::Primary
+        } else {
+            Self::Labs
+        }
     }
+}
+
+/// Where an earlier build may have left a board, newest first.
+pub(super) fn earlier_boards() -> Vec<PathBuf> {
     let mut dirs = vec![
         crate::path_layout::state_dir(),
         crate::path_layout::config_dir(),
@@ -154,7 +169,7 @@ pub(crate) fn board_in(profile: &Path) -> PathBuf {
 pub(crate) fn settled_board_in(profile: &Path) -> Result<PathBuf, String> {
     let board = board_in(profile);
     let earlier = profile.join("workbench.sqlite");
-    pending(&board, std::slice::from_ref(&earlier)).map_err(|error| {
+    pending(&board, std::slice::from_ref(&earlier), Edition::active()).map_err(|error| {
         if crate::path_layout::state_dir().as_deref() == Some(profile) {
             return error;
         }
@@ -171,8 +186,9 @@ pub(crate) fn settled_board_in(profile: &Path) -> Result<PathBuf, String> {
 }
 
 /// Adopts the first of `sources` that holds anything, by the rules above.
-pub(super) fn adopt(target: &Path, sources: &[PathBuf]) -> Result<(), String> {
-    adopt_with(target, sources, false, &|_| Ok(()))
+pub(super) fn adopt(target: &Path, sources: &[PathBuf], edition: Edition) -> Result<(), String> {
+    let leave = edition == Edition::Labs;
+    adopt_with(target, sources, leave, &|_| Ok(()))
 }
 
 /// For a person who chose to go on without the old GitPulse profile: its board
@@ -197,7 +213,7 @@ pub(crate) fn room_for(legacy: &Path, profile: &Path) -> u64 {
     let settled = board_in(profile)
         .parent()
         .is_none_or(|dir| decided(dir).unwrap_or(true));
-    if settled || profile.join("workbench.sqlite").exists() {
+    if settled || Edition::active() == Edition::Labs || profile.join("workbench.sqlite").exists() {
         0
     } else {
         room(&board).unwrap_or(0)
@@ -313,7 +329,10 @@ fn adopt_with(
 
 /// Why this board must not be opened yet, for a process that does not own the
 /// profile: an earlier board is waiting for the host that does. Changes nothing.
-pub(super) fn pending(target: &Path, sources: &[PathBuf]) -> Result<(), String> {
+pub(super) fn pending(target: &Path, sources: &[PathBuf], edition: Edition) -> Result<(), String> {
+    if edition == Edition::Labs {
+        return Ok(());
+    }
     let dir = target
         .parent()
         .ok_or_else(|| format!("{} has no folder", target.display()))?;
@@ -403,7 +422,7 @@ fn check_room(source: &Path, dir: &Path) -> Result<(), String> {
 /// What to tell the person about earlier boards, each with its title. Read by
 /// the app when it opens the board, so the answer does not depend on which
 /// process made the decision.
-pub(super) fn notices(target: &Path) -> Vec<(&'static str, String)> {
+pub(super) fn notices(target: &Path, edition: Edition) -> Vec<(&'static str, String)> {
     let Some((dir, record)) = target
         .parent()
         .and_then(|dir| Some((dir, read_record(dir).ok()??)))
@@ -411,7 +430,7 @@ pub(super) fn notices(target: &Path) -> Vec<(&'static str, String)> {
         return Vec::new();
     };
     [
-        ("Older task board", left_alone(dir, &record)),
+        ("Older task board", left_alone(dir, &record, edition)),
         ("Earlier task board changed", changed_since(dir, &record)),
     ]
     .into_iter()
@@ -441,7 +460,7 @@ fn changed_since(dir: &Path, record: &Record) -> Option<String> {
 }
 
 /// The earlier boards that were not adopted and hold more than this one.
-fn left_alone(dir: &Path, record: &Record) -> Option<String> {
+fn left_alone(dir: &Path, record: &Record, edition: Edition) -> Option<String> {
     let left: Vec<&OlderBoard> = record
         .older
         .iter()
@@ -458,6 +477,13 @@ fn left_alone(dir: &Path, record: &Record) -> Option<String> {
             None => format!("{} (could not be read)", board.path.display()),
         })
         .collect();
+    if edition == Edition::Labs {
+        return Some(format!(
+            "Waylode Labs now has a task board of its own. The tasks from before are not lost: they \
+             are in {}. Open Waylode, not Labs, to work on them.",
+            named.join("; ")
+        ));
+    }
     // Opened again without this board, Waylode takes the first earlier one it
     // finds, which can be the one this board was copied from.
     let mut aside = vec![dir.display().to_string()];

@@ -37,10 +37,10 @@ impl Machine {
         [self.waylode(), self.gitpulse()]
     }
     fn adopt(&self) -> Result<(), String> {
-        adopt(&self.target(), &self.sources())
+        adopt(&self.target(), &self.sources(), Edition::Primary)
     }
     fn pending(&self) -> Result<(), String> {
-        pending(&self.target(), &self.sources())
+        pending(&self.target(), &self.sources(), Edition::Primary)
     }
     fn files(&self) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(self.dir())
@@ -59,7 +59,14 @@ impl Machine {
 }
 
 fn notice(target: &Path) -> Option<String> {
-    let said: Vec<String> = notices(target).into_iter().map(|(_, said)| said).collect();
+    notice_in(target, Edition::Primary)
+}
+
+fn notice_in(target: &Path, edition: Edition) -> Option<String> {
+    let said: Vec<String> = notices(target, edition)
+        .into_iter()
+        .map(|(_, said)| said)
+        .collect();
     (!said.is_empty()).then(|| said.join("\n"))
 }
 
@@ -324,7 +331,12 @@ fn a_racing_process_adopts() {
         return;
     };
     let profile = PathBuf::from(root).join("Waylode");
-    adopt(&board_in(&profile), &[profile.join("workbench.sqlite")]).unwrap();
+    adopt(
+        &board_in(&profile),
+        &[profile.join("workbench.sqlite")],
+        Edition::Primary,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -676,7 +688,7 @@ fn the_folder_for_the_lock_is_made_first() {
     let old = root.path().join("GitPulse/workbench.sqlite");
     board(&old, &["a"]);
     let target = board_in(&root.path().join("state/waylode"));
-    adopt(&target, &[old]).unwrap();
+    adopt(&target, &[old], Edition::Primary).unwrap();
     assert_eq!(titles(&target), ["a"]);
 }
 
@@ -753,4 +765,35 @@ fn a_request_during_the_copy_is_told_and_a_failed_copy_can_be_retried() {
     assert_eq!(list().unwrap_err().code, "board_not_adopted");
     host.request("board.retry", "{}").unwrap();
     assert!(settled().unwrap().to_string().contains("mine"));
+}
+
+/// Both editions used one board until December 19. Labs starts its own, and
+/// says where the tasks from before are.
+#[test]
+fn labs_copies_nothing_and_says_where_the_shared_tasks_are() {
+    let machine = Machine::new();
+    board(&machine.waylode(), &["a", "b"]);
+    let before = fs::read(machine.waylode()).unwrap();
+    let labs = machine.profile().join("labs/workbench.sqlite");
+    pending(&labs, &machine.sources(), Edition::Labs).unwrap();
+    adopt(&labs, &machine.sources(), Edition::Labs).unwrap();
+    assert!(!labs.exists(), "nothing is copied");
+    let said = notice_in(&labs, Edition::Labs).unwrap();
+    assert!(
+        said.contains(&format!("{} (2 tasks)", machine.waylode().display())),
+        "{said}"
+    );
+    assert!(said.contains("Open Waylode, not Labs"), "{said}");
+    assert_eq!(fs::read(machine.waylode()).unwrap(), before);
+
+    // Waylode itself still gets them.
+    machine.adopt().unwrap();
+    assert_eq!(titles(&machine.target()), ["a", "b"]);
+
+    // Nobody without shared tasks is told anything.
+    let machine = Machine::new();
+    board(&machine.waylode(), &[]);
+    let labs = machine.profile().join("labs/workbench.sqlite");
+    adopt(&labs, &machine.sources(), Edition::Labs).unwrap();
+    assert_eq!(notice_in(&labs, Edition::Labs), None);
 }

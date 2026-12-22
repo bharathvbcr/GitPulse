@@ -655,7 +655,9 @@ impl WorkbenchState {
             // until it is fixed rather than leaving reads against an old schema.
             upgrade_owned_profile(&store, &path)?;
             if self.0.path.is_none() {
-                for (title, notice) in board_adoption::notices(&path) {
+                for (title, notice) in
+                    board_adoption::notices(&path, board_adoption::Edition::active())
+                {
                     crate::supervisor::note_degraded(title, &notice);
                 }
             }
