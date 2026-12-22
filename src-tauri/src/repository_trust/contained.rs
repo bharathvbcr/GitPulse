@@ -336,6 +336,9 @@ pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError>
         return Ok(());
     }
     let unknown = |what: &str| refuse_unknown(&root, &current, what, "");
+    if matches!(step, Step::Aborts(_) | Step::Goes { .. }) && goes_into_submodules(repo, args)? {
+        unknown("which nested repositories a submodule's other commit lists")?;
+    }
     if let Step::Aborts(command) = step {
         return match leads_back_to(repo, command)? {
             Some(trees) => goes_to(repo, &root, &current, true, &trees),
@@ -361,9 +364,6 @@ pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError>
         Step::Unknown => return unknown("what this command brings into the checkout"),
         Step::Goes { enters, trees } => (enters, trees),
     };
-    if goes_into_submodules(repo, args)? {
-        unknown("which nested repositories a submodule's other commit lists")?;
-    }
     goes_to(repo, &root, &current, enters, &targets)
 }
 
@@ -2288,6 +2288,36 @@ mod tests {
             git_in(&repo, &["config", "submodule.old.url", "x"]);
             let error = git_text(&repo, command).expect_err("the submodule could enter it");
             assert!(error.message().contains("deep"), "{command:?}: {error:?}");
+        }
+    }
+
+    /// Giving a merge up goes back to a commit as well, so the same holds for it.
+    #[test]
+    fn giving_a_merge_up_is_held_back_when_submodules_move_too() {
+        use crate::engine::git_cli::git_text;
+        for in_use in [false, true] {
+            let (_tmp, repo, _) = fixture();
+            for (branch, text) in [("theirs", "2\n"), ("main", "3\n")] {
+                if branch != "main" {
+                    git_in(&repo, &["switch", "-q", "-c", branch]);
+                } else {
+                    git_in(&repo, &["switch", "-q", branch]);
+                }
+                fs::write(repo.join("f"), text).unwrap();
+                git_in(&repo, &["commit", "-q", "-am", branch]);
+            }
+            begin(&repo).unwrap();
+            git_text(&repo, &["merge", "theirs"]).expect_err("both changed the file");
+            git_in(&repo, &["config", "submodule.recurse", "true"]);
+            if in_use {
+                git_in(&repo, &["config", "submodule.old.url", "x"]);
+            }
+            nest(&repo.join("old"), "deep");
+            let gave_up = git_text(&repo, &["merge", "--abort"]);
+            assert_eq!(gave_up.is_err(), in_use, "{gave_up:?}");
+            if let Err(error) = gave_up {
+                assert!(error.message().contains("deep"), "{error:?}");
+            }
         }
     }
 
