@@ -73,6 +73,8 @@ pub enum LegacyError {
     NoCompat(u32),
     /// Nothing answers at the socket: a file a dead host left, or no file.
     Unreachable(String),
+    /// Whether anything answers at the socket could not be found out.
+    NotReached(String),
     /// The host is there and turned this app away: another window holds it.
     Refused(String),
     /// The host did not answer within the deadline.
@@ -97,6 +99,9 @@ impl std::fmt::Display for LegacyError {
                 "this version has no way to talk to a terminal host of protocol {protocol}"
             ),
             Self::Unreachable(why) => write!(f, "the older terminal host is not reachable: {why}"),
+            Self::NotReached(why) => {
+                write!(f, "the older terminal host could not be reached: {why}")
+            }
             Self::Refused(why) => write!(f, "the older terminal host refused this app: {why}"),
             Self::TimedOut(what) => write!(f, "the older terminal host did not answer: {what}"),
             Self::Protocol(why) => write!(
@@ -293,7 +298,8 @@ pub fn inspect(dir: &Path, protocol: u32) -> LegacyStatus {
     inspect_with(dir, protocol, CALL_DEADLINE)
 }
 
-fn inspect_with(dir: &Path, protocol: u32, deadline: Duration) -> LegacyStatus {
+/// [`inspect`], giving the host `deadline` for each answer.
+pub(super) fn inspect_with(dir: &Path, protocol: u32, deadline: Duration) -> LegacyStatus {
     let listed = LegacyHost::connect_with(dir, protocol, deadline).and_then(|mut host| {
         let sessions = host.list()?;
         Ok(LegacyStatus::Listed {
@@ -348,8 +354,15 @@ impl LegacyHost {
             return Err(LegacyError::NoCompat(protocol));
         }
         let path = dir.join(super::socket_name(protocol));
-        let stream = UnixStream::connect(&path)
-            .map_err(|error| LegacyError::Unreachable(format!("{}: {error}", path.display())))?;
+        let stream = UnixStream::connect(&path).map_err(|error| {
+            let why = format!("{}: {error}", path.display());
+            match error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                    LegacyError::Unreachable(why)
+                }
+                _ => LegacyError::NotReached(why),
+            }
+        })?;
         let mut host = Self {
             stream,
             info: LegacyHostInfo {

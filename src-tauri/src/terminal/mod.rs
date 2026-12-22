@@ -1403,6 +1403,9 @@ fn clock_ms() -> u64 {
     u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// How long the ledger's reconcile waits for the hosts of earlier versions.
+const EARLIER_HOSTS_WAIT: Duration = Duration::from_secs(10);
+
 /// What older-protocol hosts hold, for the ledger's startup reconcile. An older
 /// host whose socket has nothing behind it is gone (its sessions died with it);
 /// one that is refused, failed or has no dialect here could not be asked.
@@ -1847,21 +1850,38 @@ impl TerminalSessions {
 
     /// Reconciles leftover `Running` rows on startup against currently live PTYs.
     ///
-    /// When the host cannot be asked this changes nothing and leaves
+    /// The hosts of earlier versions are asked first, and waited for: what they
+    /// run is not lost. When a host cannot be asked this changes nothing and leaves
     /// [`session_ledger::SessionLedger::reconcile_pending`] set, so the view says
     /// the ledger is unreconciled; the host's next successful connect retries
     /// (`SessionEvents::host_adopted`, bounded by `MAX_RECONCILE_RETRIES`).
     pub fn reconcile_session_ledger(&self) -> usize {
+        self.reconcile_session_ledger_within(EARLIER_HOSTS_WAIT)
+    }
+
+    pub(crate) fn reconcile_session_ledger_within(&self, within: Duration) -> usize {
         let _gate = self.session_ledger.reconcile_gate();
+        let foreign = match self.earlier_holds(within) {
+            Ok(Some(foreign)) => foreign,
+            Ok(None) => {
+                log::warn!(target: "terminal", "session ledger reconciliation waits for the terminal hosts of earlier versions");
+                return 0;
+            }
+            Err(error) => {
+                log::warn!(target: "terminal", "skipping session ledger reconciliation because the terminal host could not be reached: {error}");
+                return 0;
+            }
+        };
+        // Before the listing: a session started after it is not judged by it.
+        let known = self.session_ledger.running_terminal_ids();
         match list_sessions(self) {
             Ok(listed) => {
                 let live_ids: std::collections::HashSet<String> =
                     listed.into_iter().map(|s| s.id).collect();
-                // Sessions an older-protocol host still runs are alive too: a
-                // row for one is never `lost`, and so never offered for reopen.
-                let foreign = foreign_holds(&self.legacy_hosts());
+                // Sessions an earlier host still runs are alive too: a row for
+                // one is never `lost`, and so never offered for reopen.
                 self.session_ledger
-                    .reconcile_startup_with(&live_ids, &foreign)
+                    .settle(&live_ids, &foreign, Some(&known))
             }
             Err(error) => {
                 log::warn!(
@@ -1871,6 +1891,49 @@ impl TerminalSessions {
                 0
             }
         }
+    }
+
+    /// What the hosts of earlier versions hold, asked for the open connection.
+    /// `None` when they have not all been asked within `within`.
+    #[cfg(unix)]
+    fn earlier_holds(
+        &self,
+        within: Duration,
+    ) -> Result<Option<session_ledger::ForeignHolds>, String> {
+        let asked = self.host.earlier_hosts(within)?;
+        Ok(asked.map(|(hosts, unknown)| {
+            let mut holds = foreign_holds(&hosts);
+            holds.unverified |= unknown;
+            holds
+        }))
+    }
+
+    #[cfg(not(unix))]
+    fn earlier_holds(
+        &self,
+        _within: Duration,
+    ) -> Result<Option<session_ledger::ForeignHolds>, String> {
+        Ok(Some(foreign_holds(&[])))
+    }
+
+    /// Judges again the sessions the ledger left to earlier hosts, now that more
+    /// is known of those. Returns whether there were any.
+    pub fn resettle_session_ledger(&self) -> bool {
+        let _gate = self.session_ledger.reconcile_gate();
+        let left = self.session_ledger.elsewhere_ids();
+        // One that never completed is owed whole, and judges these as well.
+        if left.is_empty() || self.session_ledger.reconcile_pending() {
+            return false;
+        }
+        let Ok(Some(foreign)) = self.earlier_holds(Duration::ZERO) else {
+            return false;
+        };
+        let Ok(listed) = list_sessions(self) else {
+            return false;
+        };
+        let live = listed.into_iter().map(|s| s.id).collect();
+        self.session_ledger.settle(&live, &foreign, Some(&left));
+        true
     }
 
     /// The reconcile a later host connect owes: `None` when none is owed or the

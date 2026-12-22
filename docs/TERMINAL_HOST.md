@@ -210,6 +210,12 @@ host of another protocol by accident.
   listed under Sessions, where its sessions can be read and stopped. It does not
   hold this version's lock, so new terminals open beside it. The two share no
   receipts, saved output or key.
+* A host that takes the connection and refuses, or gives no answer in time, is not
+  taken for gone, and neither is a host folder that cannot be read: a notice says
+  so, its sessions stay "could not check" in the session ledger (not offered for
+  reopening, also after a quit), and it is asked again for some nine minutes and
+  whenever Sessions opens. The ledger is settled only after the first round of
+  asking; terminals do not wait for it. A socket nothing listens at is ignored.
 
 ## Durable exit receipts
 

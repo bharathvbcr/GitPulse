@@ -946,17 +946,17 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
         log_dir: None,
     };
     let client = HostClient::new(cfg);
-    let mut reports = Vec::new();
     client
         .inner
-        .probe_legacy_dir_for(legacy_dir.path(), PROTOCOL, &mut reports);
+        .probe_other_protocols_in(PROTOCOL, [legacy_dir.path()]);
+    let reports = client.legacy_hosts();
 
     stop.store(true, Ordering::Release);
     let _ = server.join();
 
     assert!(
         !saw_wrong_protocol.load(Ordering::Acquire),
-        "probe_legacy_dir_for must send socket protocol 4, not current PROTOCOL"
+        "an earlier folder's host must be greeted with its own protocol 4, not current PROTOCOL"
     );
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert_eq!(reports[0].protocol, 4);

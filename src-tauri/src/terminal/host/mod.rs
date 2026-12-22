@@ -76,16 +76,31 @@ pub(crate) fn settings_dir() -> Option<PathBuf> {
 /// speaks to it as to any host it leaves behind: it is listed and can be
 /// stopped, or asked to exit when idle. The settings folder is held to the same
 /// rule as this version's own (`local_socket::private_dir`).
-pub fn earlier_dirs() -> Vec<PathBuf> {
-    let settings = settings_dir().filter(|dir| {
-        dir.is_dir()
-            && crate::local_socket::private_dir(dir)
-                .inspect_err(|why| {
-                    log::warn!(target: "terminal", "an earlier terminal host is not looked for: {why}")
-                })
-                .is_ok()
-    });
-    settings.into_iter().chain(legacy_dir()).collect()
+#[derive(Debug, Default)]
+pub struct EarlierDirs {
+    pub dirs: Vec<PathBuf>,
+    /// Folders that are there, or may be, and are not looked in, each with why.
+    /// Not the same as empty: a host there may run sessions.
+    pub unusable: Vec<(PathBuf, String)>,
+}
+
+/// See [`EarlierDirs`].
+pub fn earlier_dirs() -> EarlierDirs {
+    let mut found = EarlierDirs::default();
+    if let Some(dir) = settings_dir() {
+        let usable = match std::fs::symlink_metadata(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => Some(Err(error.to_string())),
+            Ok(_) => Some(crate::local_socket::private_dir(&dir)),
+        };
+        match usable {
+            None => {}
+            Some(Ok(())) => found.dirs.push(dir),
+            Some(Err(why)) => found.unusable.push((dir, why)),
+        }
+    }
+    found.dirs.extend(legacy_dir());
+    found
 }
 
 /// The pre-rename `gitpulse-ptyd` host directory (`GitPulse/pty-host` or `gitpulse/pty-host`).

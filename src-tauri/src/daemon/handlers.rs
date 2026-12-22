@@ -296,7 +296,7 @@ fn handle_ptyd_list_sessions(config: &DaemonConfig, timeout: Duration) -> Result
         return serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()));
     };
 
-    let earlier = earlier_dirs();
+    let earlier = earlier_dirs().dirs;
     let legacy_hosts: Vec<LegacyPtydSummary> = discover_with_legacy(
         &host_dir,
         earlier.iter().map(std::path::PathBuf::as_path),
