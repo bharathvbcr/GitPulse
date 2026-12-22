@@ -1119,6 +1119,12 @@ pub struct LandQueueRegistry {
     free_space_override: Option<FreeSpace>,
     #[cfg(test)]
     shed_override: Option<Arc<dyn Fn() -> crate::sysload::Shed + Send + Sync>>,
+    /// Stands in for `WAYLODE_RESEARCH_SPECULATIVE_TRAIN=1` in tests that run
+    /// the Land Queue worker, so they neither hold the env serial across a
+    /// landing nor change the process environment under parallel tests. It
+    /// cannot turn speculation on in a build without the feature.
+    #[cfg(test)]
+    speculative_runtime_override: Option<bool>,
     #[cfg(test)]
     devmap_scorer: Option<DevMapImpactScorer>,
     /// When `true` (only on [`LandQueueRegistry::global`]), speculative settings
@@ -1159,6 +1165,8 @@ impl LandQueueRegistry {
             free_space_override: None,
             #[cfg(test)]
             shed_override: None,
+            #[cfg(test)]
+            speculative_runtime_override: None,
             #[cfg(test)]
             devmap_scorer: None,
             use_runtime_config: false,
@@ -1327,6 +1335,22 @@ impl LandQueueRegistry {
     {
         self.shed_override = Some(Arc::new(shed));
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_speculative_runtime_override(mut self, active: bool) -> Self {
+        self.speculative_runtime_override = Some(active);
+        self
+    }
+
+    /// Whether the speculative train is compiled in and switched on at
+    /// runtime (`research_runtime::is_speculative_train_active`).
+    fn speculative_train_active(&self) -> bool {
+        #[cfg(test)]
+        if let Some(active) = self.speculative_runtime_override {
+            return cfg!(feature = "research-speculative-train") && active;
+        }
+        crate::engine::research_runtime::is_speculative_train_active()
     }
 
     #[cfg(test)]
@@ -1838,7 +1862,7 @@ impl LandQueueRegistry {
         repo: &Path,
         target_branch: &str,
     ) -> ResolvedSpeculativeSettings {
-        if !crate::engine::research_runtime::is_speculative_train_active() {
+        if !self.speculative_train_active() {
             return ResolvedSpeculativeSettings {
                 speculative_train_enabled: false,
                 speculative_train_depth: 1,
@@ -7439,6 +7463,10 @@ fn map_integrate_failure(failure: IntegrateFailure) -> LandError {
 struct QuarantineSession {
     repo: PathBuf,
     quarantine: Arc<ObjectQuarantine>,
+    /// Holds the speculative parents' quarantines open for as long as this one
+    /// names them as alternates. Only the speculative train reads it back; the
+    /// default build always passes none.
+    #[cfg_attr(not(feature = "research-speculative-train"), allow(dead_code))]
     parent_quarantines: Vec<Arc<ObjectQuarantine>>,
     common_objects: PathBuf,
     alternates: std::ffi::OsString,
@@ -9154,6 +9182,23 @@ mod tests {
             outcome.landed_oid
         );
         assert!(would_refuse_events(repo).is_empty());
+    }
+
+    /// Turns the speculative train on for this registry the way
+    /// `WAYLODE_RESEARCH_SPECULATIVE_TRAIN=1` would (without touching the
+    /// process environment or holding the env serial across a landing), and
+    /// pins the host-load and disk budgets open so a busy test host cannot
+    /// quietly fall back to depth 1. Without the feature compiled in,
+    /// speculation stays off regardless.
+    fn speculation_unthrottled(registry: LandQueueRegistry) -> LandQueueRegistry {
+        registry
+            .with_speculative_runtime_override(true)
+            .with_shed_override(|| crate::sysload::Shed {
+                background: false,
+                reactive: false,
+                cause: None,
+            })
+            .with_free_space(|_| crate::sysload::Reading::Value(u64::MAX))
     }
 
     fn passing_scratch_verifier() -> ScratchVerifier {
@@ -14059,7 +14104,7 @@ qa = "require_full_suite"
             Ok(())
         });
 
-        let registry = Arc::new(LandQueueRegistry::with_verifier(
+        let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(15),
                 scratch_pool_capacity: 2,
@@ -14067,7 +14112,7 @@ qa = "require_full_suite"
                 ..LandQueueConfig::default()
             },
             verifier,
-        ));
+        )));
 
         let reg_a = Arc::clone(&registry);
         let repo_a = repo.to_path_buf();
@@ -14147,7 +14192,7 @@ qa = "require_full_suite"
             Ok(())
         });
 
-        let registry = Arc::new(LandQueueRegistry::with_verifier(
+        let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(15),
                 scratch_pool_capacity: 2,
@@ -14155,7 +14200,7 @@ qa = "require_full_suite"
                 ..LandQueueConfig::default()
             },
             verifier,
-        ));
+        )));
 
         let reg_a = Arc::clone(&registry);
         let repo_a = repo.to_path_buf();
@@ -14213,7 +14258,7 @@ qa = "require_full_suite"
             Ok(())
         });
 
-        let registry = Arc::new(LandQueueRegistry::with_verifier(
+        let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(15),
                 scratch_pool_capacity: 2,
@@ -14221,7 +14266,7 @@ qa = "require_full_suite"
                 ..LandQueueConfig::default()
             },
             verifier,
-        ));
+        )));
 
         let reg_a = Arc::clone(&registry);
         let repo_a = repo.to_path_buf();
@@ -14648,17 +14693,12 @@ qa = "require_full_suite"
     }
 
     /// Holds batch 1's scratch check open, submits batch 2 behind it with every
-    /// speculative knob on and the runtime flag set, and reports whether batch 2
+    /// speculative knob on, and reports whether batch 2
     /// was verified stacked on batch 1's unlanded candidate while batch 1 was
     /// still held. Both batches are then released and must land. Every check
     /// also asks git, as a CI step would (no alternates), for the checkout's
     /// `HEAD^{tree}`; the candidates whose tree it could not read come back.
     fn front_held_second_batch_stacks() -> (bool, LandOutcome, LandOutcome, usize, Vec<String>) {
-        let serial = crate::test_support::env::env_serial();
-        let _env = crate::test_support::env::bind_env(&serial).set(
-            crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
-            "1",
-        );
         let dir = init_repo();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
@@ -14695,7 +14735,7 @@ qa = "require_full_suite"
             Ok(())
         });
 
-        let registry = Arc::new(LandQueueRegistry::with_verifier(
+        let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(15),
                 initial_max_size: 1,
@@ -14706,7 +14746,7 @@ qa = "require_full_suite"
                 ..LandQueueConfig::default()
             },
             verifier,
-        ));
+        )));
 
         let reg1 = Arc::clone(&registry);
         let r1 = repo.to_path_buf();
@@ -14740,8 +14780,8 @@ qa = "require_full_suite"
         (stacked, out1, out2, depth, unreadable)
     }
 
-    /// Default build (no `research-speculative-train`): even with the runtime
-    /// flag set and every speculative knob on, a second batch must never be
+    /// Default build (no `research-speculative-train`): with every speculative
+    /// knob on and the runtime switch forced on, a second batch must never be
     /// verified on top of an in-flight front candidate, and no outcome may
     /// record a speculative hit or train invalidation.
     #[cfg(not(feature = "research-speculative-train"))]
@@ -14767,8 +14807,47 @@ qa = "require_full_suite"
         assert_eq!(depth, 1);
     }
 
+    /// With the feature compiled in, `WAYLODE_RESEARCH_SPECULATIVE_TRAIN=1` in
+    /// the process environment is what switches speculation on: the same
+    /// registry and config resolve to disabled without it. No Land Queue
+    /// worker runs, so holding the env serial here cannot stall one.
+    #[cfg(feature = "research-speculative-train")]
+    #[test]
+    fn speculative_runtime_env_flag_is_what_turns_speculation_on() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let registry = LandQueueRegistry::new(LandQueueConfig {
+            speculative_train_enabled: true,
+            speculative_train_depth: 3,
+            speculative_lookahead: true,
+            ..LandQueueConfig::default()
+        });
+        let serial = crate::test_support::env::env_serial();
+        {
+            let _off = crate::test_support::env::bind_env(&serial)
+                .remove(crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG);
+            assert!(!crate::engine::research_runtime::is_speculative_train_active());
+            let off = registry.resolve_speculative_settings(repo, "main");
+            assert!(!off.speculative_train_enabled, "{off:?}");
+            assert_eq!(off.speculative_train_depth, 1, "{off:?}");
+            assert!(!off.speculative_lookahead, "{off:?}");
+        }
+        {
+            let _on = crate::test_support::env::bind_env(&serial).set(
+                crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
+                "1",
+            );
+            assert!(crate::engine::research_runtime::is_speculative_train_active());
+            let on = registry.resolve_speculative_settings(repo, "main");
+            assert!(on.speculative_train_enabled, "{on:?}");
+            assert_eq!(on.speculative_train_depth, 3, "{on:?}");
+            assert!(on.speculative_lookahead, "{on:?}");
+        }
+    }
+
     /// The same scenario with the feature compiled in does stack batch 2 on the
-    /// held front batch, so the default-build test above can tell the two apart.
+    /// held front batch, so the default-build test above can tell the two
+    /// apart.
     #[cfg(feature = "research-speculative-train")]
     #[test]
     fn feature_build_takes_the_speculative_path_in_the_same_scenario() {
@@ -14811,7 +14890,7 @@ qa = "require_full_suite"
                 Ok(())
             });
 
-            let registry = Arc::new(LandQueueRegistry::with_verifier(
+            let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
                 LandQueueConfig {
                     window: Duration::from_millis(20),
                     initial_max_size: 1,
@@ -14821,7 +14900,7 @@ qa = "require_full_suite"
                     ..LandQueueConfig::default()
                 },
                 verifier,
-            ));
+            )));
 
             let reg1 = Arc::clone(&registry);
             let r1 = repo.to_path_buf();
@@ -14896,7 +14975,7 @@ qa = "require_full_suite"
                 Ok(())
             });
 
-            let registry = Arc::new(LandQueueRegistry::with_verifier(
+            let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
                 LandQueueConfig {
                     window: Duration::from_millis(20),
                     initial_max_size: 1,
@@ -14906,7 +14985,7 @@ qa = "require_full_suite"
                     ..LandQueueConfig::default()
                 },
                 verifier,
-            ));
+            )));
 
             let reg1 = Arc::clone(&registry);
             let r1 = repo.to_path_buf();
@@ -15120,12 +15199,8 @@ qa = "require_full_suite"
     #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_prefix_invalidation_leaves_no_orphan_packs() {
-        // Lookahead and train slots exist only with the feature and its runtime flag.
-        let serial = crate::test_support::env::env_serial();
-        let _env = crate::test_support::env::bind_env(&serial).set(
-            crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
-            "1",
-        );
+        // Lookahead and train slots exist only with the feature compiled in and
+        // its runtime switch on; `speculation_unthrottled` turns the switch on.
         let dir = init_repo();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
@@ -15160,7 +15235,7 @@ qa = "require_full_suite"
             Ok(())
         });
 
-        let registry = Arc::new(LandQueueRegistry::with_verifier(
+        let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(20),
                 initial_max_size: 1,
@@ -15172,7 +15247,7 @@ qa = "require_full_suite"
                 ..LandQueueConfig::default()
             },
             verifier,
-        ));
+        )));
 
         let reg1 = Arc::clone(&registry);
         let r1 = repo.to_path_buf();
@@ -15231,12 +15306,8 @@ qa = "require_full_suite"
     #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_train_slot_defers_migration_until_promotion_and_drops_cleanly_on_invalidation() {
-        // Lookahead and train slots exist only with the feature and its runtime flag.
-        let serial = crate::test_support::env::env_serial();
-        let _env = crate::test_support::env::bind_env(&serial).set(
-            crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
-            "1",
-        );
+        // Lookahead and train slots exist only with the feature compiled in and
+        // its runtime switch on; `speculation_unthrottled` turns the switch on.
         // Part A: Invalidated speculative slot leaves zero new packs.
         {
             let dir = init_repo();
@@ -15276,7 +15347,7 @@ qa = "require_full_suite"
                 Ok(())
             });
 
-            let registry = Arc::new(LandQueueRegistry::with_verifier(
+            let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
                 LandQueueConfig {
                     window: Duration::from_millis(20),
                     initial_max_size: 1,
@@ -15287,7 +15358,7 @@ qa = "require_full_suite"
                     ..LandQueueConfig::default()
                 },
                 verifier,
-            ));
+            )));
 
             let reg1 = Arc::clone(&registry);
             let r1 = repo.to_path_buf();
@@ -15377,7 +15448,7 @@ qa = "require_full_suite"
                 Ok(())
             });
 
-            let registry = Arc::new(LandQueueRegistry::with_verifier(
+            let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
                 LandQueueConfig {
                     window: Duration::from_millis(20),
                     initial_max_size: 1,
@@ -15388,7 +15459,7 @@ qa = "require_full_suite"
                     ..LandQueueConfig::default()
                 },
                 verifier,
-            ));
+            )));
 
             let reg1 = Arc::clone(&registry);
             let r1 = repo.to_path_buf();
@@ -15991,7 +16062,7 @@ qa = "require_full_suite"
                 Ok(())
             });
 
-            let registry = Arc::new(LandQueueRegistry::with_verifier(
+            let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
                 LandQueueConfig {
                     window: Duration::from_millis(20),
                     initial_max_size: 1,
@@ -16002,7 +16073,7 @@ qa = "require_full_suite"
                     ..LandQueueConfig::default()
                 },
                 verifier,
-            ));
+            )));
 
             let reg1 = Arc::clone(&registry);
             let r1 = repo.to_path_buf();
@@ -16091,7 +16162,7 @@ qa = "require_full_suite"
                 Ok(())
             });
 
-            let registry = Arc::new(LandQueueRegistry::with_verifier(
+            let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
                 LandQueueConfig {
                     window: Duration::from_millis(20),
                     initial_max_size: 1,
@@ -16101,7 +16172,7 @@ qa = "require_full_suite"
                     ..LandQueueConfig::default()
                 },
                 verifier,
-            ));
+            )));
 
             let reg1 = Arc::clone(&registry);
             let r1 = repo.to_path_buf();
@@ -16195,7 +16266,7 @@ qa = "require_full_suite"
             Ok(())
         });
 
-        let registry = Arc::new(LandQueueRegistry::with_verifier(
+        let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(40),
                 initial_max_size: 2,
@@ -16205,7 +16276,7 @@ qa = "require_full_suite"
                 ..LandQueueConfig::default()
             },
             verifier,
-        ));
+        )));
 
         let reg1 = Arc::clone(&registry);
         let r1 = repo.to_path_buf();
@@ -16332,7 +16403,7 @@ qa = "require_full_suite"
             Ok(())
         });
 
-        let registry = Arc::new(LandQueueRegistry::with_verifier(
+        let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(40),
                 initial_max_size: 2,
@@ -16343,7 +16414,7 @@ qa = "require_full_suite"
                 ..LandQueueConfig::default()
             },
             verifier,
-        ));
+        )));
 
         let reg_a = Arc::clone(&registry);
         let r_a = repo.to_path_buf();
@@ -16451,7 +16522,7 @@ qa = "require_full_suite"
             Ok(())
         });
 
-        let registry = Arc::new(LandQueueRegistry::with_verifier(
+        let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(15),
                 initial_max_size: 1,
@@ -16461,7 +16532,7 @@ qa = "require_full_suite"
                 ..LandQueueConfig::default()
             },
             verifier,
-        ));
+        )));
 
         let reg1 = Arc::clone(&registry);
         let r1 = repo.to_path_buf();
@@ -16567,7 +16638,7 @@ qa = "require_full_suite"
             Ok(())
         });
 
-        let registry = Arc::new(LandQueueRegistry::with_verifier(
+        let registry = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(15),
                 initial_max_size: 1,
@@ -16577,7 +16648,7 @@ qa = "require_full_suite"
                 ..LandQueueConfig::default()
             },
             verifier,
-        ));
+        )));
 
         let reg1 = Arc::clone(&registry);
         let r1 = repo.to_path_buf();
