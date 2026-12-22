@@ -336,6 +336,12 @@ pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError>
         return Ok(());
     }
     let unknown = |what: &str| refuse_unknown(&root, &current, what, "");
+    if let Step::Aborts(command) = step {
+        return match leads_back_to(repo, command)? {
+            Some(trees) => goes_to(repo, &root, &current, true, &trees),
+            None => unknown("where giving this up leads"),
+        };
+    }
     if matches!(step, Step::Commits | Step::Goes { .. })
         && !trees_of(repo, "MERGE_AUTOSTASH")?.is_empty()
     {
@@ -343,7 +349,7 @@ pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError>
         unknown("what the changes saved in MERGE_AUTOSTASH bring back")?;
     }
     let (enters, targets) = match step {
-        Step::Stays | Step::Commits => return Ok(()),
+        Step::Stays | Step::Commits | Step::Aborts(_) => return Ok(()),
         Step::BySetting(command) => {
             return match setting_that_enters(repo, command, args)? {
                 Some(setting) => unknown(&format!(
@@ -355,12 +361,24 @@ pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError>
         Step::Unknown => return unknown("what this command brings into the checkout"),
         Step::Goes { enters, trees } => (enters, trees),
     };
+    goes_to(repo, &root, &current, enters, &targets)
+}
+
+/// Refuses a move of the working tree to `targets` when one of them lists a nested
+/// repository that nobody has seen, and puts that up for review.
+fn goes_to(
+    repo: &Path,
+    root: &Path,
+    current: &Identity,
+    enters: bool,
+    targets: &[String],
+) -> Result<(), CommandError> {
     let mut links = Vec::new();
-    for target in &targets {
+    for target in targets {
         let trees = trees_of(repo, target)?;
         // The others only write files and the index, and the next command looks there.
         if trees.is_empty() && enters {
-            return unknown(&format!("where `{target}` leads"));
+            return refuse_unknown(root, current, &format!("where `{target}` leads"), "");
         }
         for tree in trees {
             links.extend(links_in(repo, &tree)?);
@@ -371,8 +389,8 @@ pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError>
     let mut found = Nested::new();
     collect(&current.checkout.path, links, "", 0, &mut found)?;
     let here = key(&current.checkout.path);
-    let review = with_store_lock(&root, || {
-        let Some(mut record) = list(&root, &current)? else {
+    let review = with_store_lock(root, || {
+        let Some(mut record) = list(root, current)? else {
             return Err("the list of nested repositories is missing".into());
         };
         let new = new_in(record.nested.get(&here), &found);
@@ -384,16 +402,72 @@ pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError>
         pending.sort();
         pending.dedup();
         publish_locked(
-            &root,
-            &record_path(&root, &current.common_dir.path, LIST),
+            root,
+            &record_path(root, &current.common_dir.path, LIST),
             &record,
         )?;
-        Ok(review(&root, &current))
+        Ok(review(root, current))
     })?;
     match review {
         None => Ok(()),
         Some(review) => Err(format!("Git did not leave this branch. {}", review.notice).into()),
     }
+}
+
+/// Every commit that giving up `command` can put into the working tree: the one the operation
+/// began at, and the changes Git saved then and brings back. `None` when Git wrote none down
+/// where one has to be, or something that is no commit's name.
+fn leads_back_to(repo: &Path, command: &str) -> Result<Option<Vec<String>>, CommandError> {
+    let folder = crate::engine::git_cli::git_text(repo, &["rev-parse", "--absolute-git-dir"])?;
+    let folder = PathBuf::from(folder.trim_end_matches(['\r', '\n']));
+    // `Err` when the file is there and does not name a commit.
+    let named = |file: &str| -> Result<Option<String>, ()> {
+        use std::io::Read;
+        let file = match fs::File::open(folder.join(file)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        let mut text = String::new();
+        file.take(128).read_to_string(&mut text).map_err(|_| ())?;
+        let name = text.trim_end();
+        let is_id = matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_id {
+            Ok(Some(name.to_string()))
+        } else {
+            Err(())
+        }
+    };
+    let (begins, saved): (&[&str], &[&str]) = match command {
+        "rebase" => (
+            &["rebase-merge/orig-head", "rebase-apply/orig-head"],
+            &["rebase-merge/autostash", "rebase-apply/autostash"],
+        ),
+        "am" => (&["ORIG_HEAD"], &["rebase-apply/autostash"]),
+        "merge" => (&[], &["MERGE_AUTOSTASH"]),
+        // One commit alone leaves no file: Git goes back to HEAD.
+        _ => (&["sequencer/head"], &["MERGE_AUTOSTASH"]),
+    };
+    let mut trees = Vec::new();
+    for file in begins {
+        match named(file) {
+            Ok(found) => trees.extend(found),
+            Err(()) => return Ok(None),
+        }
+    }
+    if trees.is_empty() && matches!(command, "rebase" | "am") {
+        return Ok(None);
+    }
+    trees.push("HEAD".to_string());
+    for file in saved {
+        match named(file) {
+            // What it holds, and the index it was made from.
+            Ok(Some(stash)) => trees.extend([format!("{stash}^2"), stash]),
+            Ok(None) => {}
+            Err(()) => return Ok(None),
+        }
+    }
+    Ok(Some(trees))
 }
 
 /// [`before_git`] for a program that runs its own `git checkout`: `gh pr checkout`, and `gh
@@ -467,8 +541,11 @@ enum Step {
     /// It brings these trees into the working tree. `enters` when it goes into what they
     /// list itself; the others leave that to the next command, which is checked.
     Goes { enters: bool, trees: Vec<String> },
-    /// Everything else, and what ends or goes on with an operation: where that leads is in
-    /// files that a session may have written.
+    /// It gives an operation up and goes back to the commit that Git wrote down for it.
+    /// [`leads_back_to`] reads which, because a session may have written it.
+    Aborts(&'static str),
+    /// Everything else, and what goes on with an operation: that does what files say which a
+    /// session may have written.
     Unknown,
 }
 
@@ -480,8 +557,18 @@ fn targets(args: &[&str]) -> Step {
     };
     let (command, mut rest) = (args[at], &args[at + 1..]);
     let ends = |word: &&str| matches!(*word, "--abort" | "--continue" | "--skip" | "--quit");
-    if rest.iter().take_while(|word| **word != "--").any(ends) {
-        return Step::Unknown;
+    let mut ending = rest
+        .iter()
+        .take_while(|word| **word != "--")
+        .filter(|w| ends(w));
+    if let Some(end) = ending.next() {
+        let aborted = ["rebase", "merge", "cherry-pick", "revert", "am"]
+            .into_iter()
+            .find(|name| *name == command);
+        return match aborted {
+            Some(name) if *end == "--abort" && ending.next().is_none() => Step::Aborts(name),
+            _ => Step::Unknown,
+        };
     }
     let first = rest.first().copied().unwrap_or_default();
     let enters = match command {
@@ -1786,7 +1873,7 @@ mod tests {
             ("rebase continue", none, &["rebase", "--continue"]),
             ("rebase skip", none, &["-c", "a.b=c", "rebase", "--skip"]),
             ("rebase quit", none, &["rebase", "--quit"]),
-            ("merge abort", none, &["merge", "--abort"]),
+            ("merge continue", none, &["merge", "--continue"]),
             (
                 "pick continue",
                 none,
@@ -1872,6 +1959,152 @@ mod tests {
                     !error.message().contains("contained session"),
                     "{what}: {error:?}"
                 );
+            }
+        }
+    }
+
+    /// A conflict must never leave a person in the middle of an operation: giving it up goes
+    /// back to where it began, which lists nothing new.
+    #[test]
+    fn an_operation_that_stopped_can_be_given_up_beside_an_unknown_repository() {
+        use crate::engine::git_cli::git_text;
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t.invalid"];
+        let ways: [(&str, &[&str], &[&str]); 7] = [
+            ("rebase", &["rebase", "theirs"], &["rebase", "--abort"]),
+            (
+                "rebase by patches",
+                &["rebase", "--apply", "theirs"],
+                &["rebase", "--abort"],
+            ),
+            (
+                "saved changes",
+                &["rebase", "--autostash", "theirs"],
+                &["rebase", "--abort"],
+            ),
+            ("merge", &["merge", "theirs"], &["merge", "--abort"]),
+            (
+                "merge saving",
+                &["merge", "--autostash", "theirs"],
+                &["merge", "--abort"],
+            ),
+            (
+                "pick",
+                &["cherry-pick", "theirs"],
+                &["cherry-pick", "--abort"],
+            ),
+            (
+                "picks",
+                &["cherry-pick", "theirs", "theirs~1"],
+                &["cherry-pick", "--abort"],
+            ),
+        ];
+        for (what, start, abort) in ways {
+            let (_tmp, repo, _) = fixture();
+            fs::write(repo.join("g"), "1\n").unwrap();
+            git_in(&repo, &["add", "g"]);
+            git_in(&repo, &["commit", "-q", "-m", "g"]);
+            git_in(&repo, &["checkout", "-q", "-b", "theirs"]);
+            for text in ["2\n", "3\n"] {
+                fs::write(repo.join("f"), text).unwrap();
+                git_in(&repo, &["commit", "-q", "-m", "theirs", "f"]);
+            }
+            git_in(&repo, &["checkout", "-q", "main"]);
+            fs::write(repo.join("f"), "4\n").unwrap();
+            git_in(&repo, &["commit", "-q", "-m", "ours", "f"]);
+            begin(&repo).unwrap();
+            let ran = plant(&repo, "loose");
+            let _ = fs::remove_file(&ran);
+            let saves = start.contains(&"--autostash");
+            if saves {
+                fs::write(repo.join("g"), "mine\n").unwrap();
+            }
+            let before = out(&repo, &["rev-parse", "HEAD"]);
+            let error = git_text(&repo, &[&id, start].concat()).expect_err(what);
+            assert!(!error.message().contains("loose"), "{what}: {error:?}");
+            let f = fs::read_to_string(repo.join("f")).unwrap();
+            assert!(f.contains("<<<<"), "{what}");
+
+            git_text(&repo, &[&id, abort].concat()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+
+            assert_eq!(out(&repo, &["rev-parse", "HEAD"]), before, "{what}");
+            assert_eq!(fs::read_to_string(repo.join("f")).unwrap(), "4\n", "{what}");
+            let kept = if saves { "mine\n" } else { "1\n" };
+            assert_eq!(fs::read_to_string(repo.join("g")).unwrap(), kept, "{what}");
+            assert!(!ran.exists(), "{what}: git went in");
+        }
+    }
+
+    /// Where giving up leads is in files that a session can write, so it is held to the same
+    /// rule as going there by name.
+    #[test]
+    fn giving_up_does_not_lead_to_what_nobody_has_seen() {
+        use crate::engine::git_cli::git_text;
+        let ways: [(&str, &str, bool, &[&str]); 8] = [
+            (
+                "rebase",
+                "rebase-merge/orig-head",
+                false,
+                &["rebase", "--abort"],
+            ),
+            (
+                "patches",
+                "rebase-apply/orig-head",
+                false,
+                &["rebase", "--abort"],
+            ),
+            (
+                "picks",
+                "sequencer/head",
+                false,
+                &["cherry-pick", "--abort"],
+            ),
+            ("reverts", "sequencer/head", false, &["revert", "--abort"]),
+            ("mailbox", "ORIG_HEAD", false, &["am", "--abort"]),
+            (
+                "saved by a merge",
+                "MERGE_AUTOSTASH",
+                true,
+                &["merge", "--abort"],
+            ),
+            (
+                "saved by a rebase",
+                "rebase-merge/autostash",
+                true,
+                &["rebase", "--abort"],
+            ),
+            (
+                "saved by a pick",
+                "MERGE_AUTOSTASH",
+                true,
+                &["cherry-pick", "--abort"],
+            ),
+        ];
+        for (what, file, saved, command) in ways {
+            for content in ["the commit", "ref: refs/heads/other", ""] {
+                let (_tmp, repo, _) = fixture();
+                begin(&repo).unwrap();
+                let ran = plant(&repo, "loose");
+                let target = match (content, saved) {
+                    ("the commit", true) => saved_changes(&repo, "other"),
+                    ("the commit", false) => out(&repo, &["rev-parse", "other"]),
+                    _ => content.to_string(),
+                };
+                let git = repo.join(".git");
+                let head = out(&repo, &["rev-parse", "HEAD"]);
+                if file == "rebase-merge/autostash" {
+                    fs::create_dir_all(git.join("rebase-merge")).unwrap();
+                    fs::write(git.join("rebase-merge/orig-head"), &head).unwrap();
+                }
+                fs::create_dir_all(git.join(file).parent().unwrap()).unwrap();
+                fs::write(git.join(file), target + "\n").unwrap();
+                let _ = fs::remove_file(&ran);
+                let error = git_text(&repo, command).expect_err(what);
+                assert!(
+                    error.message().contains("loose"),
+                    "{what}, {content:?}: {error:?}"
+                );
+                assert!(!ran.exists(), "{what}: git went in");
+                assert_eq!(out(&repo, &["rev-parse", "HEAD"]), head, "{what}");
             }
         }
     }
