@@ -41,6 +41,9 @@ pub mod freshness;
 pub mod ids;
 pub mod land_identity;
 pub mod lifecycle;
+// The saved terminal output uses the spans in here, and its host is Unix only.
+// Unix builds still report what nobody uses.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod redact;
 pub mod transcript_fts;
 

@@ -725,7 +725,7 @@ mod tests {
         assert_eq!(dirs(&state, &state, ""), [state.clone(), settings.clone()]);
         // Not the person's own profile.
         let other = root.path().join("other");
-        assert_eq!(dirs(&other, &run, ""), [other.clone()]);
+        assert_eq!(dirs(&other, &run, ""), std::slice::from_ref(&other));
         assert_eq!(
             owner_lock_dirs_in(
                 &other,

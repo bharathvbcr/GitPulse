@@ -52,7 +52,8 @@ thread_local! {
 }
 
 /// Shortens the extraction deadline on this thread, for tests outside this module.
-#[cfg(test)]
+/// The one that uses it runs a shell script as `devmap`.
+#[cfg(all(test, unix))]
 pub(crate) fn set_test_fallback_deadline(deadline: Option<Duration>) {
     TEST_FALLBACK_DEADLINE.with(|slot| slot.set(deadline));
 }
