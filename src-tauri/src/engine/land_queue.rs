@@ -6526,7 +6526,9 @@ fn resolve_request_session_in_quarantine(
         return Some(ctx);
     }
     match quarantine.read_session_note(&req.source_oid) {
-        Some(note) => note.and_then(session_context_from_note),
+        Some(note) => note
+            .or_else(|| read_commit_trailer_session(repo, &req.source_oid))
+            .and_then(session_context_from_note),
         None => resolve_request_session(repo, req),
     }
 }
@@ -6642,6 +6644,7 @@ fn resolve_request_session(repo: &Path, req: &LandRequest) -> Option<CommitSessi
     read_session_note(&repo_str, &req.source_oid)
         .ok()
         .flatten()
+        .or_else(|| read_commit_trailer_session(repo, &req.source_oid))
         .and_then(session_context_from_note)
 }
 
@@ -22061,5 +22064,35 @@ qa = "require_full_suite"
             let outcomes = registry.submit_batch(vec![r1, r2]);
             assert!(outcomes.iter().all(|o| o.is_ok()), "{outcomes:?}");
         }
+    }
+
+    #[test]
+    fn resolve_request_session_falls_back_to_commit_trailer_before_hydration() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.name", "Test"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::trust_repo(repo);
+
+        std::fs::write(repo.join("f.txt"), "hello\n").unwrap();
+        git(repo, &["add", "f.txt"]);
+        git(
+            repo,
+            &[
+                "commit",
+                "-m",
+                "feat: trailer only\n\nWaylode-Session: ses_trailer_lq\nWaylode-Actor: claude-code",
+            ],
+        );
+        let oid = git(repo, &["rev-parse", "HEAD"]);
+
+        let req = LandRequest::new(repo, "feat/trailer", "main", &oid);
+
+        let resolved = resolve_request_session(repo, &req)
+            .expect("resolve_request_session must fall back to Waylode-Session trailer");
+        assert_eq!(resolved.session_id, "ses_trailer_lq");
+        assert_eq!(resolved.actor_kind, "claude-code");
+        assert_eq!(resolved.summary, None);
     }
 }

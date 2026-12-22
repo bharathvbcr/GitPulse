@@ -581,6 +581,29 @@
       </div>
     </div>
 
+    {#if provenance?.session}
+      {@const sess = provenance.session}
+      {@const attr = sess.attribution?.trim() || "recorded"}
+      <div
+        class="flex items-center gap-2 bg-accent/5 px-4 py-1 text-micro text-textMuted min-w-0 shrink-0"
+        aria-label="Agent provenance"
+        data-testid="commit-provenance-strip"
+      >
+        <span class="gp-chip shrink-0" data-tone="accent">{sess.actor_kind?.trim() || "agent"}</span>
+        <span class="shrink-0 font-mono text-textPrimary select-text">{sess.session_id}</span>
+        <span aria-hidden="true">·</span>
+        <span class="shrink-0 font-mono text-accent">{attr}</span>
+        {#if sess.summary}
+          <span aria-hidden="true">·</span>
+          <span class="min-w-0 truncate text-textPrimary select-text" title={sess.summary}>{sess.summary}</span>
+        {/if}
+        {#if sess.transcript_path}
+          <span aria-hidden="true">·</span>
+          <span class="min-w-0 truncate font-mono text-textMuted select-text" title={sess.transcript_path}>{sess.transcript_path}</span>
+        {/if}
+      </div>
+    {/if}
+
     {#if suspect}
       <!-- The Suspects verdict on this commit, under whichever list selected it.
            Told apart from the header by its tint, not by a rule. -->
