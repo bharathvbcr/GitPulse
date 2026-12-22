@@ -1277,6 +1277,8 @@ pub(crate) fn handle_agent_deregister(a: super::AgentDeregisterArgs) -> Result<V
     crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
     let caller = resolve_caller_identity();
     let reconciled = agent_bus::list_reconciled_peers(&a.repo_path).unwrap_or_default();
+    // Asked before the record goes: afterwards nothing says who held the role.
+    let owns_claims = require_claims_owner(&a.repo_path, &a.peer_id).is_ok();
     let removed_peer_ids = if let Some(sid) = proven_caller_session(&caller, &reconciled) {
         agent_bus::deregister_peer_as(
             &a.repo_path,
@@ -1293,7 +1295,7 @@ pub(crate) fn handle_agent_deregister(a: super::AgentDeregisterArgs) -> Result<V
     let removed = !removed_peer_ids.is_empty();
     let mut lane_released = false;
     if a.release_lane.unwrap_or(true) {
-        if agent_bus::release_lane(&a.repo_path, &a.peer_id).unwrap_or(false) {
+        if owns_claims && agent_bus::release_lane(&a.repo_path, &a.peer_id).unwrap_or(false) {
             lane_released = true;
         }
         for id in &removed_peer_ids {
@@ -1796,6 +1798,56 @@ pub(super) fn require_caller_is(repo_path: &str, from_peer: &str) -> Result<(), 
     let reconciled =
         agent_bus::list_reconciled_peers(repo_path).map_err(CommandError::into_message)?;
     refuse_spoofed_sender(&caller, &reconciled, from_peer.trim())
+}
+
+/// [`require_caller_is`] for a call that makes, moves or drops claims.
+///
+/// A role is a name any peer may give itself, so holding one lets a peer speak in it and
+/// nothing more: claims made under a role belong to the session that made them. While another
+/// running peer holds the role too, only that session may touch them; a claim from before
+/// sessions were recorded, or one not made yet, is then nobody's, and each uses its own
+/// peer id. Returns the caller's session when `agent_id` is a role it holds, to record with
+/// a new claim.
+pub(super) fn require_claims_owner(
+    repo_path: &str,
+    agent_id: &str,
+) -> Result<Option<String>, String> {
+    let caller = resolve_caller_identity();
+    let reconciled =
+        agent_bus::list_reconciled_peers(repo_path).map_err(CommandError::into_message)?;
+    let name = agent_id.trim();
+    refuse_spoofed_sender(&caller, &reconciled, name)?;
+    let mine = proven_caller_session(&caller, &reconciled);
+    // As in `refuse_spoofed_sender`: the app's own peers are the caller's while nothing
+    // shows it to be another session.
+    let foreign = |p: &agent_bus::ReconciledPeer| {
+        p.liveness == "live"
+            && p.record.provider_session_id.is_some()
+            && p.record.provider_session_id != mine
+            && !caller_is_peer_process(&caller, p)
+            && !(mine.is_none() && p.record.pid == Some(std::process::id()))
+    };
+    let in_role = |p: &agent_bus::ReconciledPeer| p.record.role.as_deref() == Some(name);
+    let owner = agent_bus::list_lanes(repo_path)
+        .map_err(CommandError::into_message)?
+        .into_iter()
+        .find(|lane| lane.agent_id == name)
+        .and_then(|lane| lane.session_id);
+    let own_claim = owner.is_some() && owner == mine;
+    let owned_by_another = owner.is_some()
+        && reconciled
+            .iter()
+            .any(|p| foreign(p) && p.record.provider_session_id == owner);
+    let shared = reconciled.iter().any(|p| in_role(p) && foreign(p));
+    if !own_claim && (owned_by_another || shared) {
+        return Err(format!(
+            "role_claims_refused: another running peer holds '{name}' too, and a shared role does not share its claims; claim, release and transfer under your own peer_id"
+        ));
+    }
+    let holds_role = reconciled
+        .iter()
+        .any(|p| in_role(p) && p.record.provider_session_id == mine);
+    Ok(mine.filter(|_| holds_role))
 }
 
 /// Refuses `force_busy` on a terminal that another live agent session is running in:
@@ -3576,7 +3628,7 @@ pub(crate) fn handle_claim_transfer(a: super::ClaimTransferArgs) -> Result<Value
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-    require_caller_is(&a.repo_path, &a.from_peer)?;
+    require_claims_owner(&a.repo_path, &a.from_peer)?;
 
     let res = agent_bus::execute_claim_transfer(ClaimTransferRequest {
         repo_path: a.repo_path.clone(),
@@ -4566,6 +4618,116 @@ mod unit_tests {
                 "{junk}"
             );
         }
+    }
+
+    /// A role is a name anyone may take, so it opens a conversation and not another peer's
+    /// claims.
+    #[test]
+    fn taking_a_role_gives_no_hold_on_the_claims_made_under_it() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let call = |tool: &str, extra: Value| {
+            let mut args = json!({ "repo_path": repo_str });
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            super::super::handle_tool_call(tool, &args)
+        };
+        let (victim, intruder) = (StandInProcess::spawn(), StandInProcess::spawn());
+        for (peer, sid, process) in [
+            (
+                "claude:victim",
+                "55555555-5555-4555-8555-555555555521",
+                &victim,
+            ),
+            (
+                "claude:intruder",
+                "55555555-5555-4555-8555-555555555522",
+                &intruder,
+            ),
+        ] {
+            register_test_peer(
+                &repo_str,
+                peer,
+                Some(sid),
+                process.pid(),
+                crate::workbench::process_birth::started_unix_nanos(process.pid()),
+            );
+        }
+        let take_role = |peer: &str| {
+            call(
+                "waylode_agent_register",
+                json!({ "provider": "claude", "peer_id": peer, "role": "reviewer" }),
+            )
+        };
+        let claim = |files: Value| {
+            call(
+                "waylode_worktree_claim",
+                json!({ "agent_id": "reviewer", "branch": "main", "claimed_files": files }),
+            )
+        };
+        let lanes = || {
+            agent_bus::list_lanes(&repo_str)
+                .unwrap()
+                .into_iter()
+                .map(|lane| (lane.agent_id, lane.claimed_files))
+                .collect::<Vec<_>>()
+        };
+        {
+            let _ancestor = TestAncestor::bind(victim.pid());
+            take_role("claude:victim").unwrap();
+            claim(json!(["src/a.rs"])).expect("the only reviewer claims as the reviewer");
+        }
+        let held = vec![("reviewer".to_string(), vec!["src/a.rs".to_string()])];
+        assert_eq!(lanes(), held);
+        {
+            let _ancestor = TestAncestor::bind(intruder.pid());
+            take_role("claude:intruder").expect("a role may be shared");
+            for (tool, args) in [
+                (
+                    "waylode_worktree_release",
+                    json!({ "agent_id": "reviewer" }),
+                ),
+                (
+                    "waylode_claim_transfer",
+                    json!({ "from_peer": "reviewer",
+                    "to_peer": "claude:intruder", "files": ["src/a.rs"] }),
+                ),
+                (
+                    "waylode_worktree_claim",
+                    json!({ "agent_id": "reviewer", "branch": "main",
+                    "claimed_files": ["src/b.rs"] }),
+                ),
+                (
+                    "waylode_agent_handoff",
+                    json!({ "action": "offer", "from_peer": "reviewer",
+                    "to_peer": "claude:intruder", "title": "t", "acceptance": ["x"],
+                    "files": ["src/a.rs"], "transfer_claims": true }),
+                ),
+            ] {
+                let err = call(tool, args).expect_err(tool);
+                assert!(err.contains("role_claims_refused"), "{tool}: {err}");
+                assert_eq!(lanes(), held, "{tool}");
+            }
+            // Its own goodbye does not take the other's claims with it.
+            let _ = call("waylode_agent_deregister", json!({ "peer_id": "reviewer" }));
+            assert_eq!(lanes(), held, "deregister");
+            let _ = call(
+                "waylode_agent_register",
+                json!({ "provider": "claude",
+                "peer_id": "claude:intruder", "role": "reviewer",
+                "provider_session_id": "55555555-5555-4555-8555-555555555522",
+                "pid": intruder.pid() }),
+            );
+        }
+        let _ancestor = TestAncestor::bind(victim.pid());
+        let released = call(
+            "waylode_worktree_release",
+            json!({ "agent_id": "reviewer" }),
+        )
+        .expect("whoever made the claim still holds it");
+        assert_eq!(released["released"], true);
     }
 
     #[test]
