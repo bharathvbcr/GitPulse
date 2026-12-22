@@ -344,10 +344,8 @@ fn rebase_in_place(
     no_replay: &str,
 ) -> Result<StackRestack, CommandError> {
     let [step] = plan.moves.as_slice() else {
-        let below: Vec<&str> = plan.moves[..plan.moves.len() - 1]
-            .iter()
-            .map(|step| step.branch.as_str())
-            .collect();
+        let mut below: Vec<&str> = plan.moves.iter().map(|m| m.branch.as_str()).collect();
+        below.pop();
         return Err(plan.refused(format!(
             "{no_replay}. A plain rebase would leave {} behind",
             below.join(", ")

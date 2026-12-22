@@ -82,6 +82,9 @@ pub const DEFAULT_TICKET_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_PLAN_BUDGET_MS: u64 = 2_000;
 /// Tauri event name emitted on Land Queue speculative merge-train transitions.
 pub const LAND_QUEUE_TRAIN_EVENT: &str = "land-queue-train-event";
+
+/// Finished trains whose last state is kept for a panel that is opened later.
+const MAX_FINISHED_TRAINS: usize = 64;
 /// Minimum per-lane interval between identical high-frequency train status emissions.
 pub const DEFAULT_TRAIN_EVENT_THROTTLE: Duration = Duration::from_millis(75);
 
@@ -178,6 +181,10 @@ pub struct LandQueueStatusSnapshot {
 /// Injectable event sink for [`LandQueueRegistry`] so desktop builds can emit
 /// Tauri IPC events while headless binaries and unit tests run without a Tauri
 /// runtime.
+///
+/// Events of one registry arrive one at a time and in order. A sink is told what
+/// already happened: one that panics is logged and changes no landing. It must
+/// not land anything itself.
 pub trait TrainEventSink: Send + Sync {
     fn emit(&self, event: LandQueueTrainEvent);
 }
@@ -1310,6 +1317,8 @@ struct LaneWorkerGuard<'a> {
 impl Drop for LaneWorkerGuard<'_> {
     fn drop(&mut self) {
         if !std::thread::panicking() {
+            // The lane was retired, so every outcome has been delivered.
+            self.registry.train_ended(&self.lane.key);
             return;
         }
         // Lock order: `inner`, then `lane.queue`. Retiring the lane first makes
@@ -1339,6 +1348,7 @@ impl Drop for LaneWorkerGuard<'_> {
                 LandPlanMeta::default(),
             );
         }
+        self.registry.train_ended(&self.lane.key);
     }
 }
 
@@ -1363,6 +1373,8 @@ pub struct LandQueueRegistry {
     use_runtime_config: bool,
     event_sink: RwLock<Option<Arc<dyn TrainEventSink>>>,
     event_throttle: Duration,
+    /// Held while an event is recorded and sent, so that events arrive in order.
+    event_order: Mutex<()>,
     closed: AtomicBool,
     inner: Mutex<RegistryInner>,
     #[cfg(test)]
@@ -1405,6 +1417,7 @@ impl LandQueueRegistry {
             use_runtime_config: false,
             event_sink: RwLock::new(None),
             event_throttle: DEFAULT_TRAIN_EVENT_THROTTLE,
+            event_order: Mutex::new(()),
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
@@ -1534,7 +1547,11 @@ impl LandQueueRegistry {
                 bisection_steps: ev.bisection_steps,
                 tree_verify_cache_hits: ev.tree_verify_cache_hits,
                 cas_attempts: ev.cas_attempts,
-                slots: ev.slots.clone(),
+                slots: if lane_active || !ev.active {
+                    ev.slots.clone()
+                } else {
+                    Vec::new()
+                },
                 post_land_restack_mode: restack_mode.as_str().to_string(),
                 timestamp_ms: ev.timestamp_ms,
             };
@@ -1595,6 +1612,10 @@ impl LandQueueRegistry {
             transition,
             "published" | "idle" | "speculative_hit" | "invalidation" | "governor_clamp"
         );
+        let _order = self
+            .event_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let should_emit = {
             let mut inner = self
                 .inner
@@ -1626,14 +1647,73 @@ impl LandQueueRegistry {
         };
 
         if should_emit {
-            let sink = self
-                .event_sink
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(sink) = sink {
-                sink.emit(event);
+            self.send_event(event);
+        }
+    }
+
+    /// Hands `event` to the sink. A landing goes on whatever the sink does.
+    fn send_event(&self, event: LandQueueTrainEvent) {
+        let sink = self
+            .event_sink
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(sink) = sink else { return };
+        let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.emit(event)));
+        if sent.is_err() {
+            log::error!(target: "land_queue", "the receiver of merge-train events panicked");
+        }
+    }
+
+    /// Reports "idle" for a retired lane whose last event still says it is at
+    /// work, as after a batch that failed. One that ended with a landing keeps
+    /// saying so. Also forgets the oldest finished trains.
+    fn train_ended(&self, key: &LaneKey) {
+        let _order = self
+            .event_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idle = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let inner = &mut *guard;
+            // A submission after the retirement started a new worker: the train is
+            // that worker's now, and so is its end.
+            let idle = if inner.lanes.contains_key(key) {
+                None
+            } else {
+                inner.train_states.get_mut(key).and_then(|state| {
+                    let event = &mut state.last_event;
+                    if !event.active {
+                        return None;
+                    }
+                    event.transition = "idle".to_string();
+                    event.active = false;
+                    event.slots.clear();
+                    event.timestamp_ms = now_epoch_ms().max(0) as u64;
+                    state.last_emitted_transition = Some(event.transition.clone());
+                    state.last_emitted_at = Some(Instant::now());
+                    Some(event.clone())
+                })
+            };
+            let mut finished: Vec<(u64, LaneKey)> = inner
+                .train_states
+                .iter()
+                .filter(|(key, _)| !inner.lanes.contains_key(*key))
+                .map(|(key, state)| (state.last_event.timestamp_ms, key.clone()))
+                .collect();
+            if let Some(extra) = finished.len().checked_sub(MAX_FINISHED_TRAINS) {
+                finished.sort_by_key(|(at, _)| *at);
+                for (_, key) in finished.into_iter().take(extra) {
+                    inner.train_states.remove(&key);
+                }
             }
+            idle
+        };
+        if let Some(event) = idle {
+            self.send_event(event);
         }
     }
 
@@ -4275,25 +4355,6 @@ impl LandQueueRegistry {
                             .iter()
                             .map(|&idx| batch[idx].req.branch.clone())
                             .collect();
-                        self.emit_train_transition(
-                            key,
-                            &repo,
-                            "published",
-                            !remaining_all.is_empty()
-                                && (!pending.is_empty() || !planned_groups.is_empty()),
-                            vec![LandQueueTrainSlot {
-                                slot_index: 0,
-                                branches: published_branches,
-                                state: "published".to_string(),
-                                base_tip: Some(tip.clone()),
-                                candidate_tip: Some(attempt.cur_tip.clone()),
-                            }],
-                            speculative_hits,
-                            train_invalidations,
-                            bisection_steps,
-                            tree_verify_cache_hits,
-                            cas_attempts,
-                        );
                         let narrowed_note = self.apply_post_publish_narrowed_ref(
                             &repo,
                             &key.target_branch,
@@ -4359,6 +4420,26 @@ impl LandQueueRegistry {
                             }
                             final_outcomes[orig_idx] = Some(res);
                         }
+                        // Only now: the results are stored, whatever a receiver does.
+                        self.emit_train_transition(
+                            key,
+                            &repo,
+                            "published",
+                            !remaining_all.is_empty()
+                                && (!pending.is_empty() || !planned_groups.is_empty()),
+                            vec![LandQueueTrainSlot {
+                                slot_index: 0,
+                                branches: published_branches,
+                                state: "published".to_string(),
+                                base_tip: Some(tip.clone()),
+                                candidate_tip: Some(attempt.cur_tip.clone()),
+                            }],
+                            speculative_hits,
+                            train_invalidations,
+                            bisection_steps,
+                            tree_verify_cache_hits,
+                            cas_attempts,
+                        );
                     }
                     PublishOutcome::LostCas(reason) => {
                         disarm_speculation(lane, true);
@@ -18270,6 +18351,149 @@ qa = "require_full_suite"
         assert_eq!(snap.post_land_restack_mode, "suggest");
         assert!(snap.cas_attempts >= 1);
         assert!(snap.effective_depth >= 1);
+    }
+
+    /// Sends every event on, so a test waits for one instead of sleeping.
+    struct ChannelSink(Mutex<std::sync::mpsc::Sender<LandQueueTrainEvent>>);
+
+    impl TrainEventSink for ChannelSink {
+        fn emit(&self, event: LandQueueTrainEvent) {
+            let _ = self.0.lock().unwrap().send(event);
+        }
+    }
+
+    fn train_registry(
+        verifier: ScratchVerifier,
+        sink: Arc<dyn TrainEventSink>,
+    ) -> Arc<LandQueueRegistry> {
+        Arc::new(
+            LandQueueRegistry::with_verifier(
+                LandQueueConfig {
+                    window: Duration::from_millis(5),
+                    ..LandQueueConfig::default()
+                },
+                verifier,
+            )
+            .with_event_sink(sink)
+            .with_event_throttle(Duration::ZERO),
+        )
+    }
+
+    /// A failed batch publishes nothing. Without a last event the panel would show
+    /// it as running until it is opened again.
+    #[test]
+    fn a_batch_that_fails_ends_with_an_idle_event() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let oid = make_branch_commit(repo, "bad", "bad.txt", "1\n", "main");
+        let (sender, events) = std::sync::mpsc::channel();
+        let registry = train_registry(
+            Arc::new(|_, _| Err("the check failed".to_string())),
+            Arc::new(ChannelSink(Mutex::new(sender))),
+        );
+        registry
+            .submit(LandRequest::new(repo.to_path_buf(), "bad", "main", oid))
+            .expect_err("the check fails");
+        let mut seen = Vec::new();
+        let last = loop {
+            let event = events
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("no idle event after {seen:?}"));
+            if event.transition == "idle" {
+                break event;
+            }
+            assert!(event.active, "{event:?}");
+            seen.push(event.transition);
+        };
+        assert!(!last.active && last.slots.is_empty(), "{last:?}");
+        assert_eq!(last.target_branch, "main");
+        let snapshot = registry.status_snapshot(repo, Some("main"));
+        assert_eq!(snapshot.transition, "idle");
+        assert!(!snapshot.active && snapshot.slots.is_empty());
+    }
+
+    /// The branch has landed by the time "published" is sent. A receiver that
+    /// breaks must not turn that into a failure.
+    #[test]
+    fn a_broken_event_receiver_changes_no_landing() {
+        struct Broken;
+        impl TrainEventSink for Broken {
+            fn emit(&self, event: LandQueueTrainEvent) {
+                panic!("cannot show {}", event.transition);
+            }
+        }
+        let dir = init_repo();
+        let repo = dir.path();
+        let oid = make_branch_commit(repo, "good", "good.txt", "1\n", "main");
+        let registry = train_registry(passing_scratch_verifier(), Arc::new(Broken));
+        let landed = registry
+            .submit(LandRequest::new(repo.to_path_buf(), "good", "main", oid))
+            .expect("the landing does not depend on the receiver");
+        assert_eq!(
+            landed.batch_tip,
+            git(repo, &["rev-parse", "refs/heads/main"])
+        );
+    }
+
+    #[test]
+    fn a_finished_train_goes_idle_unless_a_new_worker_has_it_and_old_ones_are_forgotten() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let registry = LandQueueRegistry::new(LandQueueConfig::default());
+        let key = |n: usize| LaneKey {
+            repo_common_dir: repo.to_path_buf(),
+            target_branch: format!("target-{n}"),
+        };
+        let report = |n: usize, transition: &str, active: bool| {
+            registry.emit_train_transition(
+                &key(n),
+                repo,
+                transition,
+                active,
+                Vec::new(),
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            let mut inner = registry.inner.lock().unwrap();
+            let state = inner.train_states.get_mut(&key(n)).unwrap();
+            state.last_event.timestamp_ms = n as u64;
+        };
+        let last = |n: usize| {
+            let inner = registry.inner.lock().unwrap();
+            let state = inner.train_states.get(&key(n))?;
+            Some((state.last_event.transition.clone(), state.last_event.active))
+        };
+
+        report(0, "slot_queued", true);
+        let lane = Arc::new(Lane {
+            key: key(0),
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            max_size: Mutex::new(1),
+            conflict_cache: Mutex::new(ConflictVerdictCache::default()),
+            #[cfg(feature = "research-speculative-train")]
+            active_speculation: Mutex::new(None),
+        });
+        registry.inner.lock().unwrap().lanes.insert(key(0), lane);
+        registry.train_ended(&key(0));
+        assert_eq!(last(0), Some(("slot_queued".to_string(), true)));
+
+        let finished = MAX_FINISHED_TRAINS + 6;
+        for n in 1..=finished {
+            report(n, "published", false);
+        }
+        registry.train_ended(&key(finished));
+        assert_eq!(last(finished), Some(("published".to_string(), false)));
+        assert_eq!(last(6), None, "the oldest are forgotten");
+        assert!(last(7).is_some());
+        assert!(last(0).is_some(), "a train at work is never forgotten");
+
+        registry.inner.lock().unwrap().lanes.remove(&key(0));
+        registry.train_ended(&key(0));
+        assert_eq!(last(0), Some(("idle".to_string(), false)));
     }
 
     #[test]
