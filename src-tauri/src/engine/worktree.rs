@@ -7713,6 +7713,11 @@ const SENTINEL_FILE: &str = ".gitpulse-teardown-sentinel";
 /// Written inside an aside that holds a worktree's files whose record is gone
 /// and that could not be put back: the sweep refuses it and says so.
 const HOLD_FILE: &str = ".gitpulse-teardown-hold";
+/// Ends the name of the file in [`TEARDOWN_DIR`] that says, for as long as it is
+/// there, that the aside of the same name may still go back: its worktree was
+/// moved, and whether it is removed is not decided. It is written before the
+/// move, so an aside without one is decided. No sweep deletes an aside with one.
+const UNDECIDED: &str = ".undecided";
 /// A name dated further ahead than this is a bad clock or a bad name, not
 /// another process still working: the age rule stops holding it off.
 const FUTURE_SLACK: Duration = Duration::from_secs(3600);
@@ -7826,6 +7831,151 @@ fn try_rename_aside(
     )
 }
 
+/// One [`UNDECIDED`] file.
+struct Undecided {
+    marker: PathBuf,
+    /// The process that moved the worktree, by the marker's name.
+    pid: u32,
+    /// Where the worktree was, and where it is now.
+    target: PathBuf,
+    aside: PathBuf,
+}
+
+/// Writes the marker and has it on the disk before the caller moves anything.
+fn write_undecided(marker: &Path, target: &str, aside: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let aside = aside
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("the path is not UTF-8"))?;
+    let text = serde_json::to_vec(&(target, aside)).map_err(std::io::Error::other)?;
+    let mut file = std::fs::File::create_new(marker)?;
+    file.write_all(&text)?;
+    file.sync_all()
+}
+
+/// The undecided moves of this repository. One whose text is cut short was never
+/// followed by a move, so it is left out; one that cannot be read is an error.
+fn undecided_in(holding: &Path) -> std::io::Result<Vec<Undecided>> {
+    let listing = match std::fs::read_dir(holding) {
+        Ok(listing) => listing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut found = Vec::new();
+    for entry in listing {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((pid, _)) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(UNDECIDED))
+            .and_then(parse_aside_name)
+        else {
+            continue;
+        };
+        let text = match std::fs::read(entry.path()) {
+            Ok(text) => text,
+            // Decided since it was listed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if let Ok((target, aside)) = serde_json::from_slice::<(PathBuf, PathBuf)>(&text) {
+            found.push(Undecided {
+                marker: entry.path(),
+                pid,
+                target,
+                aside,
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// What became of one undecided move.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    /// There is nothing set aside (any more).
+    Nothing,
+    /// The process that moved it is still at it.
+    InUse,
+    PutBack,
+    /// It cannot go back by itself: something else is at its place, or Git has
+    /// no record of the worktree any more.
+    Held,
+}
+
+/// Puts a worktree back that was moved aside by a removal which never decided:
+/// the process ended in between, or could not put it back then.
+fn settle_undecided(repo: &Path, move_: &Undecided) -> Settled {
+    if ASIDES_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&move_.aside)
+    {
+        return Settled::InUse;
+    }
+    let mover_lives = move_.pid != std::process::id()
+        && crate::sysload::procscan::process_start_us(move_.pid).is_some();
+    if path_is_gone(&move_.aside) {
+        // A living process may be about to move the worktree.
+        if !mover_lives {
+            let _ = std::fs::remove_file(&move_.marker);
+        }
+        return Settled::Nothing;
+    }
+    if mover_lives {
+        return Settled::InUse;
+    }
+    let recorded = move_.target.to_str().is_some_and(|target| {
+        find_own_worktree_record(repo, target).is_ok_and(|record| record.is_some())
+    });
+    // Unix `rename` replaces an empty directory, so look first.
+    if !recorded || !path_is_gone(&move_.target) {
+        return Settled::Held;
+    }
+    if std::fs::rename(&move_.aside, &move_.target).is_err() {
+        // Another process may have put it back first.
+        return if path_is_gone(&move_.aside) {
+            Settled::Nothing
+        } else {
+            Settled::Held
+        };
+    }
+    for ours in [HOLD_FILE, SENTINEL_FILE] {
+        let _ = std::fs::remove_file(move_.target.join(ours));
+    }
+    let _ = std::fs::remove_file(move_.marker.with_extension("sibling"));
+    let _ = std::fs::remove_file(&move_.marker);
+    Settled::PutBack
+}
+
+/// Where the files of the worktree at `target_text` are, when a removal moved
+/// them aside and they are not back. This puts them back first if it can, so
+/// `None` means that what is at `target_text`, or that nothing is there, is all
+/// there is to know.
+pub(crate) fn files_set_aside(
+    repo: &Path,
+    target_text: &str,
+) -> Result<Option<PathBuf>, CommandError> {
+    let wanted = lane_identity(Path::new(target_text));
+    let holding = resolve_git_common_dir(repo)?.join(TEARDOWN_DIR);
+    let moves = undecided_in(&holding).map_err(|e| {
+        format!(
+            "could not read what is set aside in {}: {e}",
+            holding.display()
+        )
+    })?;
+    Ok(moves
+        .into_iter()
+        .filter(|move_| lane_identity(&move_.target) == wanted)
+        .find(|move_| {
+            matches!(
+                settle_undecided(repo, move_),
+                Settled::InUse | Settled::Held
+            )
+        })
+        .map(|move_| move_.aside))
+}
+
 /// Asked once, as late as a worktree can still be put back: with the directory
 /// its files are in now, which is no longer the worktree's own path once they
 /// were moved aside, and so no place to run Git in. `Err` keeps the worktree.
@@ -7901,7 +8051,11 @@ fn try_rename_aside_with(
         return Ok(None);
     }
     let held = TeardownAside::register(aside, marker);
-    if std::fs::rename(target, &held.path).is_err() {
+    let undecided = holding.join(format!("{name}{UNDECIDED}"));
+    if write_undecided(&undecided, target_text, &held.path).is_err()
+        || std::fs::rename(target, &held.path).is_err()
+    {
+        let _ = std::fs::remove_file(&undecided);
         if let Some(marker) = &held.marker {
             let _ = std::fs::remove_file(marker);
         }
@@ -7911,14 +8065,16 @@ fn try_rename_aside_with(
         match rename_back(&held.path, target) {
             Ok(()) => {
                 if let Some(marker) = &held.marker {
+                    let _ = std::fs::remove_file(target.join(SENTINEL_FILE));
                     let _ = std::fs::remove_file(marker);
                 }
+                let _ = std::fs::remove_file(&undecided);
                 format!("{why}; the worktree was put back")
             }
             Err(e) => {
                 // The files are the person's and may no longer have a record:
-                // a sweep must not take them. A hold file says so across
-                // restarts; failing that, this process keeps the aside
+                // a sweep must not take them. The undecided marker stays, and
+                // a hold file inside says so too, across restarts; failing that, this process keeps the aside
                 // registered for as long as it lives.
                 if std::fs::write(held.path.join(HOLD_FILE), why.as_bytes()).is_err() {
                     std::mem::forget(TeardownAside::register(held.path.clone(), None));
@@ -7945,7 +8101,11 @@ fn try_rename_aside_with(
         return Err(e.wrap(|why| put_back(why.to_string())));
     }
     match still_listed(repo, target_text) {
-        Ok(false) => Ok(Some(held)),
+        Ok(false) => {
+            // Decided. If this file stays, the aside is kept, not lost.
+            let _ = std::fs::remove_file(&undecided);
+            Ok(Some(held))
+        }
         Ok(true) => Err(put_back(format!("git still lists {target_text}")).into()),
         Err(e) => Err(e.wrap(|why| put_back(why.to_string()))),
     }
@@ -8212,6 +8372,32 @@ fn sweep_teardown_asides_from(
             return report;
         }
     };
+    // Before anything is deleted: what a removal moved and never decided on.
+    match undecided_in(&holding) {
+        Ok(moves) => {
+            for move_ in &moves {
+                match settle_undecided(repo, move_) {
+                    Settled::Nothing | Settled::InUse => {}
+                    Settled::PutBack => report.problems.push(format!(
+                        "{} had been moved aside by a removal that did not finish, and was put back",
+                        move_.target.display()
+                    )),
+                    Settled::Held => report.problems.push(format!(
+                        "{} holds the files of {}, which could not be put back, so it was left",
+                        move_.aside.display(),
+                        move_.target.display()
+                    )),
+                }
+            }
+        }
+        Err(e) => {
+            report.problems.push(format!(
+                "unfinished removals in {} could not be read, so no leftover was deleted this time: {e}",
+                holding.display()
+            ));
+            return report;
+        }
+    }
     // (entry, the directory to delete, the marker to delete with it)
     let mut leftovers: Vec<(PathBuf, Option<PathBuf>, u32, u128)> = Vec::new();
     for entry in listing {
@@ -8270,6 +8456,14 @@ fn sweep_teardown_asides_from(
     for (entry, marker, pid, nanos) in leftovers {
         if report.removed + report.kept + report.problems.len() >= SWEEP_CAP {
             report.beyond_cap += 1;
+            continue;
+        }
+        // Looked at now and not in the listing: the marker is written before
+        // its aside, so an aside that was listed has it or is decided.
+        let undecided = holding
+            .join(entry.file_stem().unwrap_or_default())
+            .with_extension(UNDECIDED.trim_start_matches('.'));
+        if !path_is_gone(&undecided) {
             continue;
         }
         // The directory to delete: the entry itself, or what its marker names
@@ -8612,6 +8806,17 @@ fn finish_vanished_worktree(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
     );
     if !missing || find_own_worktree_record(repo, &text)?.is_none() {
+        return Ok(false);
+    }
+    if let Some(aside) = files_set_aside(repo, &text)? {
+        return Err(format!(
+            "the files of {text} were moved to {} by a removal that did not finish, and could not be put back",
+            aside.display()
+        )
+        .into());
+    }
+    // They may just have been put back.
+    if !path_is_gone(Path::new(&text)) {
         return Ok(false);
     }
     last_look(Path::new(&text))?;
@@ -17256,7 +17461,10 @@ some-future-field whatever
             "{why}",
             why = why.message()
         );
-        let entries = teardown_entries(repo);
+        let (undecided, entries): (Vec<String>, Vec<String>) = teardown_entries(repo)
+            .into_iter()
+            .partition(|entry| entry.ends_with(UNDECIDED));
+        assert_eq!(undecided.len(), 1, "{undecided:?}");
         assert_eq!(entries.len(), 1, "{entries:?}");
         let aside = teardown_aside_dir(repo, &entries[0]);
         assert!(aside.join("feature.txt").exists(), "the files were lost");
@@ -17269,6 +17477,96 @@ some-future-field whatever
             aside.join("feature.txt").exists(),
             "the sweep took held files"
         );
+    }
+
+    /// Moves the lane aside and stops there, as an app that dies would: the
+    /// unwinding drops only what lives in memory.
+    fn die_after_the_move(repo: &Path, lane: &str) -> PathBuf {
+        let mut at = PathBuf::new();
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            try_rename_aside(repo, lane, true, &mut |aside| {
+                at = aside.to_path_buf();
+                std::panic::resume_unwind(Box::new("died"));
+            })
+        }));
+        assert!(died.is_err());
+        assert!(at.join("feature.txt").exists() && !Path::new(lane).exists());
+        at
+    }
+
+    #[test]
+    fn a_worktree_moved_by_a_removal_that_died_is_put_back_by_the_next_sweep() {
+        let (dir, wt) = teardown_fixture(None);
+        let repo = dir.path();
+        let lane = wt.path().to_str().unwrap();
+        let aside = die_after_the_move(repo, lane);
+        std::fs::write(aside.join("late.txt"), "written after the save\n").unwrap();
+
+        let report = sweep_teardown_asides(repo);
+
+        assert_eq!(report.removed, 0, "{report:?}");
+        assert!(report.problems[0].contains("put back"), "{report:?}");
+        assert!(wt.path().join("late.txt").exists());
+        assert!(!wt.path().join(SENTINEL_FILE).exists());
+        assert!(still_listed(repo, lane).unwrap());
+        assert!(teardown_entries(repo).is_empty(), "nothing is left to say");
+    }
+
+    #[test]
+    fn a_worktree_that_cannot_go_back_is_kept_and_its_record_with_it() {
+        let (dir, wt) = teardown_fixture(None);
+        let repo = dir.path();
+        let lane = wt.path().to_str().unwrap();
+        let aside = die_after_the_move(repo, lane);
+        std::fs::create_dir(lane).unwrap();
+
+        for _ in 0..2 {
+            let report = sweep_teardown_asides(repo);
+            assert_eq!(report.removed, 0, "{report:?}");
+            assert_eq!(report.problems.len(), 1, "{report:?}");
+            assert!(aside.join("feature.txt").exists());
+        }
+        assert_eq!(files_set_aside(repo, lane).unwrap(), Some(aside.clone()));
+
+        // Its place is free again.
+        std::fs::remove_dir(lane).unwrap();
+        assert_eq!(files_set_aside(repo, lane).unwrap(), None);
+        assert!(wt.path().join("feature.txt").exists() && !aside.exists());
+    }
+
+    /// Another living Waylode took longer than [`FOREIGN_ASIDE_MIN_AGE`] over
+    /// its last look: its aside is neither deleted nor put back.
+    #[test]
+    fn a_move_that_another_living_process_has_not_decided_on_is_left_alone() {
+        let (dir, wt) = teardown_fixture(None);
+        let repo = dir.path();
+        let lane = wt.path().to_str().unwrap();
+        let mut other = std::process::Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .current_dir(repo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn_locked()
+            .unwrap();
+        let holding = teardown_holding_dir(repo);
+        std::fs::create_dir_all(&holding).unwrap();
+        let name = format!("{}-11-1", other.id());
+        let aside = holding.join(&name);
+        write_undecided(&holding.join(format!("{name}{UNDECIDED}")), lane, &aside).unwrap();
+        std::fs::rename(lane, &aside).unwrap();
+
+        let report = sweep_teardown_asides(repo);
+        let vanished = finish_vanished_worktree(repo, lane, &mut |_| Ok(()));
+
+        assert_eq!(report, SweepReport::default());
+        assert!(aside.join("feature.txt").exists() && !Path::new(lane).exists());
+        assert!(vanished.is_err(), "its record is not finished off either");
+        assert!(still_listed(repo, lane).unwrap());
+
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        sweep_teardown_asides(repo);
+        assert!(wt.path().join("feature.txt").exists());
     }
 
     /// A marker is trusted only for a name that is ours: one pointing at any
