@@ -691,7 +691,7 @@ mod tests {
 
     #[test]
     fn claim_fd_reads_once_closes_descriptor_and_unsets_env() {
-        let _guard = crate::test_support::env::env_serial();
+        let serial = crate::test_support::env::env_serial();
         reset_fd_secrets_for_test();
 
         let mut fds = [0i32; 2];
@@ -711,7 +711,8 @@ mod tests {
             writer.write_all(payload.as_bytes()).unwrap();
         }
 
-        std::env::set_var(CREDENTIAL_FD_ENV, read_fd.to_string());
+        let _env =
+            crate::test_support::env::bind_env(&serial).set(CREDENTIAL_FD_ENV, read_fd.to_string());
         let claimed = claim_fd().expect("claim_fd should succeed");
         assert!(claimed);
         assert!(
@@ -744,7 +745,7 @@ mod tests {
 
     #[test]
     fn claim_fd_error_never_echoes_secret_payload() {
-        let _guard = crate::test_support::env::env_serial();
+        let serial = crate::test_support::env::env_serial();
         reset_fd_secrets_for_test();
 
         let mut fds = [0i32; 2];
@@ -756,7 +757,8 @@ mod tests {
                 .write_all(format!("not-json-{sentinel}").as_bytes())
                 .unwrap();
         }
-        std::env::set_var(CREDENTIAL_FD_ENV, fds[0].to_string());
+        let _env =
+            crate::test_support::env::bind_env(&serial).set(CREDENTIAL_FD_ENV, fds[0].to_string());
         let err = claim_fd().unwrap_err();
         assert!(!err.contains(sentinel), "error leaked payload: {err}");
         assert!(std::env::var_os(CREDENTIAL_FD_ENV).is_none());

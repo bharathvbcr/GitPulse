@@ -2628,6 +2628,7 @@ rl.on("line", (line) => {
     #[cfg(unix)]
     #[test]
     fn apply_managed_collision_gate_materializes_shim_for_codex_without_dirtying_tracked_hooks() {
+        let serial = crate::test_support::env::env_serial();
         let repo = crate::test_support::git_repo();
         let root = repo.path();
         std::fs::create_dir_all(root.join(".githooks")).unwrap();
@@ -2648,8 +2649,7 @@ rl.on("line", (line) => {
         }
 
         // Exercise the exact managed-run helper with an explicit hook path.
-        let prev = std::env::var_os("WAYLODE_HOOK_PATH");
-        std::env::set_var("WAYLODE_HOOK_PATH", &stub_hook);
+        let _env = crate::test_support::env::bind_env(&serial).set("WAYLODE_HOOK_PATH", &stub_hook);
         let item = json!({
             "id": "run_managed_codex",
             "kind": "managed",
@@ -2657,10 +2657,6 @@ rl.on("line", (line) => {
             "cwd": root.to_string_lossy(),
         });
         let env = apply_managed_collision_gate(&item);
-        match prev {
-            Some(v) => std::env::set_var("WAYLODE_HOOK_PATH", v),
-            None => std::env::remove_var("WAYLODE_HOOK_PATH"),
-        }
 
         assert!(
             env.iter().any(|(k, v)| k == "WAYLODE_HOOK_PATH" && v == stub_hook.to_string_lossy().as_ref()),
@@ -2688,13 +2684,13 @@ rl.on("line", (line) => {
         use crate::isolation::policy::IsolationPolicy;
         use std::os::unix::fs::PermissionsExt as _;
 
+        let serial = crate::test_support::env::env_serial();
         let dir = tempfile::tempdir().unwrap();
         let (state, root) = prepared_attempt(dir.path(), "codex");
         let stub_hook = dir.path().join("waylode-hook");
         std::fs::write(&stub_hook, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&stub_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let prev_hook = std::env::var_os("WAYLODE_HOOK_PATH");
-        std::env::set_var("WAYLODE_HOOK_PATH", &stub_hook);
+        let _env = crate::test_support::env::bind_env(&serial).set("WAYLODE_HOOK_PATH", &stub_hook);
 
         let expected_shim = crate::hooks::pre_push::shim_hooks_dir(&root)
             .unwrap()
@@ -2776,10 +2772,6 @@ rl.on("line", (line) => {
             },
             |_| Ok(birth.clone()),
         );
-        match prev_hook {
-            Some(v) => std::env::set_var("WAYLODE_HOOK_PATH", v),
-            None => std::env::remove_var("WAYLODE_HOOK_PATH"),
-        }
         assert!(result2.is_ok(), "launch without cap failed: {result2:?}");
         assert!(
             omitted_when_unsupported,

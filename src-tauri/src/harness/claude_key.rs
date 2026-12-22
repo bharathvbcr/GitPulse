@@ -1621,7 +1621,7 @@ exit 2
     /// while refusing non-owners with `NOT_OWNER`.
     #[test]
     fn headless_provider_loads_claude_key_and_setup_token_from_fd_and_sealed_file() {
-        let _guard = crate::test_support::env::env_serial();
+        let serial = crate::test_support::env::env_serial();
         crate::headless_credentials::reset_fd_secrets_for_test();
 
         // Non-owner is refused even when FD secrets are seeded.
@@ -1661,7 +1661,8 @@ exit 2
         )
         .unwrap();
         std::fs::set_permissions(&keyfile, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::env::set_var(crate::headless_credentials::CREDENTIALS_FILE_ENV, &keyfile);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::headless_credentials::CREDENTIALS_FILE_ENV, &keyfile);
         let kc2 =
             Keychain::system_headless_for_test(true).expect("0600 sealed file should succeed");
         assert_eq!(kc2.load(), Ok(Some(KEY.to_string())));
@@ -1669,7 +1670,6 @@ exit 2
             kc2.load_setup_token(None).unwrap().map(|s| s.to_string()),
             Some(SETUP_TOKEN_VALUE.to_string())
         );
-        std::env::remove_var(crate::headless_credentials::CREDENTIALS_FILE_ENV);
         crate::headless_credentials::reset_fd_secrets_for_test();
     }
 }

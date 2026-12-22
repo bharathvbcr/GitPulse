@@ -1,6 +1,8 @@
 //! Headless integration tests for PR preflight, structured Check Runs,
 //! Check Run annotations, and the 8 `waylode_pr_*` MCP tools.
 
+mod common;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

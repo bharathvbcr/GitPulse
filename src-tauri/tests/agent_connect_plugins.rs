@@ -1,6 +1,8 @@
 //! Integration tests for unified offline plugin installation in `agent_connect`
 //! and the canonical OS-aware Rust setup prompt builder.
 
+mod common;
+
 use std::ffi::OsString;
 use waylode_lib::agent_connect::{
     apply, build_plan, build_setup_prompt_for_os, AgentCommand, CliRun, CliRunner, CommandMode,

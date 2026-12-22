@@ -9,6 +9,8 @@
 //! - Enterprise `policy.json` fail-closed + `waylode-ptyd` busy-gated restart readiness
 //! - `rustls` HTTPS client initialization
 
+mod common;
+
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};

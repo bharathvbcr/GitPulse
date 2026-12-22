@@ -65,6 +65,16 @@ fn every_integration_test_crate_runs_in_the_hermetic_environment() {
     );
 }
 
+/// The environment writes shipped code makes: the file, the exact line, how many
+/// times it appears there, and why. Everything else is a test's, and goes through
+/// `bind_env`.
+const PRODUCTION_ENV_WRITES: &[(&str, &str, usize, &str)] = &[(
+    "src/headless_credentials.rs",
+    "std::env::remove_var(CREDENTIAL_FD_ENV);",
+    2,
+    "claim_fd forgets the credential descriptor on both paths, so no child process inherits it",
+)];
+
 /// `set_var` and `remove_var` write one slot shared by every thread, and a test
 /// that fails between the write and its undo leaves the value for every later
 /// test. `test_support/env.rs` owns the only sanctioned form (`bind_env`, which
@@ -77,6 +87,7 @@ fn no_test_mutates_the_environment_outside_the_env_owner() {
     let owner = manifest("src/test_support/env.rs");
     let this = manifest("tests/hermetic_contract.rs");
     let mut offenders = Vec::new();
+    let mut shipped = vec![0; PRODUCTION_ENV_WRITES.len()];
     for path in files {
         if path == owner || path == this {
             continue;
@@ -85,6 +96,13 @@ fn no_test_mutates_the_environment_outside_the_env_owner() {
         for (index, line) in text.lines().enumerate() {
             let code = line.trim_start();
             if code.starts_with("//") {
+                continue;
+            }
+            let row = PRODUCTION_ENV_WRITES
+                .iter()
+                .position(|(file, write, ..)| path == manifest(file) && code == *write);
+            if let Some(row) = row {
+                shipped[row] += 1;
                 continue;
             }
             if code.contains("set_var(") || code.contains("remove_var(") {
@@ -97,6 +115,11 @@ fn no_test_mutates_the_environment_outside_the_env_owner() {
         "raw environment mutation outside src/test_support/env.rs; use \
          `env_serial()` + `bind_env(..).set(..)` so it is serialized and restored:\n{}",
         offenders.join("\n")
+    );
+    let expected: Vec<usize> = PRODUCTION_ENV_WRITES.iter().map(|row| row.2).collect();
+    assert_eq!(
+        shipped, expected,
+        "PRODUCTION_ENV_WRITES no longer matches the shipped code: {PRODUCTION_ENV_WRITES:?}"
     );
 }
 
