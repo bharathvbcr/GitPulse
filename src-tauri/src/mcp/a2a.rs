@@ -795,6 +795,13 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     let auto_wake = a.wake_mode.as_deref().map(|mode| mode == "auto");
     let capabilities = parse_capabilities_tags(a.capabilities.as_deref(), auto_wake);
 
+    // As the upsert reads it: an id that is not one is no id. The check below and the upsert
+    // are given this same value, so the first cannot see a session where the second sees none
+    // and goes on to match by terminal.
+    let provider_session_id = provider_session_id
+        .map(|id| id.trim().to_ascii_lowercase())
+        .filter(|id| crate::workbench::terminal_command::is_canonical_uuid(id));
+
     let rich = PeerRichUpsert {
         base: PeerUpsert {
             peer_id,
@@ -900,7 +907,8 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
 /// A record nobody is running in may be replaced, the caller's own may be changed, and sending
 /// the bindings a record already holds changes nobody's identity: that is how an agent whose
 /// process cannot be matched refreshes itself. `unknown` counts as running: only a record
-/// known to be idle or gone is free to take. The records are the ones the upsert would match.
+/// known to be idle or gone is free to take. The records are the ones the upsert would match,
+/// given the `update` the upsert is given: its session id is a canonical one or absent.
 fn refuse_peer_takeover(
     caller: &CallerIdentity,
     reconciled: &[agent_bus::ReconciledPeer],
@@ -914,7 +922,7 @@ fn refuse_peer_takeover(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
-    let sid = given(&update.provider_session_id).map(|s| s.to_ascii_lowercase());
+    let sid = given(&update.provider_session_id);
     let tid = given(&update.terminal_session_id);
     let provider = agent_bus::canonical_provider(&update.provider);
     let peer_id = given(&update.peer_id)
@@ -4503,6 +4511,61 @@ mod unit_tests {
             "provider_session_id": "55555555-5555-4555-8555-555555555503" }))
         .expect("a dead peer may be replaced");
         assert_eq!(record("claude:victim").unwrap().pid, Some(intruder.pid()));
+    }
+
+    /// The upsert drops a session id that is not one and then matches by terminal, so the
+    /// check has to read the same id as absent.
+    #[test]
+    fn a_session_id_that_is_not_one_does_not_hide_a_takeover() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let (victim, intruder) = (StandInProcess::spawn(), StandInProcess::spawn());
+        let sid = "55555555-5555-4555-8555-555555555511";
+        register_test_peer(
+            &repo_str,
+            "claude:victim",
+            Some(sid),
+            victim.pid(),
+            crate::workbench::process_birth::started_unix_nanos(victim.pid()),
+        );
+        super::super::handle_tool_call(
+            "waylode_agent_register",
+            &json!({ "repo_path": repo_str, "provider": "claude", "peer_id": "claude:other",
+                "terminal_session_id": "term-8-8" }),
+        )
+        .expect("a peer of its own");
+        let _owner = {
+            let _ancestor = TestAncestor::bind(victim.pid());
+            super::super::handle_tool_call(
+                "waylode_agent_register",
+                &json!({ "repo_path": repo_str, "provider": "claude", "peer_id": "claude:victim",
+                    "provider_session_id": sid, "pid": victim.pid(),
+                    "terminal_session_id": "term-9-9" }),
+            )
+            .expect("the victim adds its terminal")
+        };
+        let before = agent_bus::list_stored_peers(&repo_str).unwrap();
+        for junk in [
+            "junk",
+            "{55555555-5555-4555-8555-555555555512}",
+            " x ",
+            "claude:y",
+        ] {
+            let err = super::super::handle_tool_call(
+                "waylode_agent_register",
+                &json!({ "repo_path": repo_str, "provider": "claude",
+                    "terminal_session_id": "term-9-9", "provider_session_id": junk,
+                    "pid": intruder.pid() }),
+            )
+            .expect_err(junk);
+            assert!(err.contains("peer_takeover_refused"), "{junk}: {err}");
+            assert_eq!(
+                agent_bus::list_stored_peers(&repo_str).unwrap(),
+                before,
+                "{junk}"
+            );
+        }
     }
 
     #[test]
