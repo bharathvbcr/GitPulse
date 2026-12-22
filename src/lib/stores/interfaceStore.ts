@@ -423,9 +423,9 @@ export interface InterfacePrefs extends AppearancePrefs {
   terminalGpu: boolean;
   /**
    * Run new terminals on the Rust engine (`terminal/rust/`): parsing, history
-   * and drawing on their own thread. Off by default while xterm is the engine
-   * with the longer record. A session keeps the engine it opened with, and one
-   * whose engine fails goes on in xterm.
+   * and drawing on their own thread. On by default. A session keeps the engine
+   * it opened with, and one whose engine fails goes on in xterm. It draws with
+   * WebGL only, so `terminalGpu` off means xterm, for live sessions too.
    */
   terminalRustEngine: boolean;
   /**
@@ -749,7 +749,7 @@ const DEFAULTS: InterfacePrefs = {
   terminalOptionAsMeta: true,
   terminalSmoothWheel: true,
   terminalGpu: true,
-  terminalRustEngine: false,
+  terminalRustEngine: true,
   terminalCopyOnSelect: true,
   terminalAgentComposer: false,
   terminalLauncher: "shell",

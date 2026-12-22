@@ -916,7 +916,7 @@ export function isSectionModified(
         !prefs.statusBarWidgets.manvi
       );
     case "terminal":
-      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu || prefs.terminalRustEngine;
+      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu || !prefs.terminalRustEngine;
     case "appearance":
       return (
         prefs.accent !== "blue" ||

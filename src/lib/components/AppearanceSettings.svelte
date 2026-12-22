@@ -769,8 +769,8 @@
         onchange={(next) => interfaceStore.setTerminalRustEngine(next)}
       />
       <p class="text-micro text-textMuted">
-        Off by default. Applies to terminals you open from now on. With the screen-reader tree on, or on graphics
-        hardware it can't use, a terminal keeps the standard engine.
+        On by default. Applies to terminals you open from now on. With the screen-reader tree on, with GPU drawing
+        off, or on graphics hardware it can't use, a terminal gets the standard engine.
       </p>
     </div>
 
