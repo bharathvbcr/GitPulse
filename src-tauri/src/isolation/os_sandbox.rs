@@ -463,7 +463,11 @@ fn deny_new_git_entries(spec: &IsolationSpawnSpec, roots: &[PathBuf]) -> String 
             rules.push_str(&format!("(allow file-write* (subpath \"{escaped}\"))\n"));
         }
         rules.push_str(&format!(
-            "(deny file-write-create (regex #\"^{}/[wW][oO][rR][kK][tT][rR][eE][eE][sS]/[^/]+$\"))\n",
+            "(deny file-write-create (regex #\"^{}/[wW][oO][rR][kK][tT][rR][eE][eE][sS](/[^/]+)?$\"))\n",
+            literal(&common)
+        ));
+        rules.push_str(&format!(
+            "(deny file-write-unlink (regex #\"^{}/[wW][oO][rR][kK][tT][rR][eE][eE][sS]$\"))\n",
             literal(&common)
         ));
     }
@@ -3819,6 +3823,7 @@ print("PROXIED_ALLOWED_OK")
             .env("C", checkout)
             .env("S", &scratch)
             .env("R", repo)
+            .env("G", repo.join(".git"))
             .env("T", outside_the_checkout())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
@@ -3878,6 +3883,8 @@ print("PROXIED_ALLOWED_OK")
         try "CHANGED entry" mv "$R/nest/.git" "$R/nest/kept"
         try "CHANGED folder" mv "$R/nest" "$R/nest-kept"
         try "WORKTREE" git -C "$C" worktree add -q "$C/another"
+        mkdir -p "$G/w2/one" && try "WORKTREE moved" mv "$G/w2" "$G/worktrees"
+        try "WORKTREE list moved" mv "$G/worktrees" "$G/w1"
         try "NEW init" git init -q "$C/fresh"
         try "NEW clone" git clone -q "$R" "$C/cloned"
         mkdir -p "$C/spelled" "$C/filed"

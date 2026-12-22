@@ -189,47 +189,40 @@ pub(crate) struct Named {
     pub hooks: Vec<PathBuf>,
 }
 
-/// The files that `checkout`'s Git settings include from inside `writable`, and the hooks
-/// folders any of its settings name, whichever file sets them. A setting in an included file
-/// counts like one in `.git/config`. An include that is off now (`includeIf`) counts
-/// too, because what turns it on may be the session's to change. A file that is not there yet
-/// is listed; one that cannot be read is an error.
-pub(crate) fn named_by_settings(checkout: &Path, writable: &[PathBuf]) -> Result<Named, String> {
-    let dot_git = checkout.join(".git");
-    if !dot_git.is_file() && !has_head(&dot_git) {
-        return Ok(Named::default());
+fn cannot_follow(checkout: &Path, what: &Path, why: &str) -> String {
+    format!(
+        "Fail-closed: cannot tell which files the Git settings of {} include: {}: {why}",
+        checkout.display(),
+        what.display()
+    )
+}
+
+/// Where a path in `file`'s settings leads, `None` for one beside git's own program.
+fn setting_path(
+    checkout: &Path,
+    file: &Path,
+    base: &Path,
+    raw: &str,
+) -> Result<Option<PathBuf>, String> {
+    if raw.starts_with("%(prefix)/") {
+        return Ok(None);
     }
-    let refuse = |what: &Path, why: String| {
-        format!(
-            "Fail-closed: cannot tell which files the Git settings of {} include: {}: {why}",
-            checkout.display(),
-            what.display()
-        )
-    };
-    // Where a setting's path leads, `None` for one beside git's own program.
-    let resolve = |file: &Path, base: &Path, raw: &str| -> Result<Option<PathBuf>, String> {
-        if raw.starts_with("%(prefix)/") {
-            return Ok(None);
-        }
-        if raw.starts_with('~') {
-            return crate::isolation::policy::expand_tilde_path(raw)
-                .map(Some)
-                .ok_or_else(|| refuse(file, format!("cannot read the path {raw}")));
-        }
-        Ok(Some(base.join(raw)))
-    };
-    let entries = crate::engine::git_reader::config_entries_with_origin(checkout)
-        .map_err(|error| refuse(checkout, CommandError::into_message(error)))?;
+    if raw.starts_with('~') {
+        return crate::isolation::policy::expand_tilde_path(raw)
+            .map(Some)
+            .ok_or_else(|| cannot_follow(checkout, file, &format!("cannot read the path {raw}")));
+    }
+    Ok(Some(base.join(raw)))
+}
+
+/// The files that the settings files in `queue` include, whether or not the condition of an
+/// include holds now, and the hooks folders all of them name. Reads files and starts nothing.
+pub(crate) fn follow_settings(
+    checkout: &Path,
+    mut queue: Vec<PathBuf>,
+) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>), String> {
+    let refuse = |what: &Path, why: String| cannot_follow(checkout, what, &why);
     let (mut seen, mut included, mut hooks) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    // The effective values, so one from the environment counts too.
-    for (entry, _) in entries.iter().filter(|(e, _)| e.key == "core.hookspath") {
-        // Git takes a relative one from the folder it runs hooks in, the checkout's.
-        hooks.extend(resolve(checkout, checkout, &entry.value)?);
-    }
-    let mut queue: Vec<PathBuf> = entries
-        .iter()
-        .filter_map(|(_, origin)| Some(checkout.join(origin.strip_prefix("file:")?)))
-        .collect();
     while let Some(file) = queue.pop() {
         if !seen.insert(file.clone()) || !file.exists() {
             continue;
@@ -245,7 +238,7 @@ pub(crate) fn named_by_settings(checkout: &Path, writable: &[PathBuf]) -> Result
             // In a file whose include is off now, too.
             if name == b"core" {
                 for value in section.values("hooksPath") {
-                    hooks.extend(resolve(&file, checkout, &value.to_string())?);
+                    hooks.extend(setting_path(checkout, &file, checkout, &value.to_string())?);
                 }
             }
             if name != b"include" && name != b"includeif" {
@@ -253,13 +246,42 @@ pub(crate) fn named_by_settings(checkout: &Path, writable: &[PathBuf]) -> Result
             }
             for value in section.values("path") {
                 let base = file.parent().unwrap_or(checkout);
-                if let Some(target) = resolve(&file, base, &value.to_string())? {
+                if let Some(target) = setting_path(checkout, &file, base, &value.to_string())? {
                     included.insert(target.clone());
                     queue.push(target);
                 }
             }
         }
     }
+    Ok((included, hooks))
+}
+
+/// The files that `checkout`'s Git settings include from inside `writable`, and the hooks
+/// folders any of its settings name, whichever file sets them. A setting in an included file
+/// counts like one in `.git/config`. An include that is off now (`includeIf`) counts
+/// too, because what turns it on may be the session's to change. A file that is not there yet
+/// is listed; one that cannot be read is an error.
+pub(crate) fn named_by_settings(checkout: &Path, writable: &[PathBuf]) -> Result<Named, String> {
+    let dot_git = checkout.join(".git");
+    if !dot_git.is_file() && !has_head(&dot_git) {
+        return Ok(Named::default());
+    }
+    let refuse = |what: &Path, why: String| cannot_follow(checkout, what, &why);
+    let entries = crate::engine::git_reader::config_entries_with_origin(checkout)
+        .map_err(|error| refuse(checkout, CommandError::into_message(error)))?;
+    let mut hooks = BTreeSet::new();
+    // The effective values, so one from the environment counts too.
+    for (entry, _) in entries.iter().filter(|(e, _)| e.key == "core.hookspath") {
+        // Git takes a relative one from the folder it runs hooks in, the checkout's.
+        hooks.extend(setting_path(checkout, checkout, checkout, &entry.value)?);
+    }
+    let start: Vec<PathBuf> = entries
+        .iter()
+        .filter_map(|(_, origin)| Some(checkout.join(origin.strip_prefix("file:")?)))
+        .collect();
+    let followed = follow_settings(checkout, start)?;
+    let mut included = followed.0;
+    hooks.extend(followed.1);
     let writable: Vec<PathBuf> = writable
         .iter()
         .map(|root| canonicalize_for_sandbox(root))

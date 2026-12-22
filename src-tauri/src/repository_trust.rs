@@ -1134,8 +1134,12 @@ fn resolve_in_with(
             review: None,
         });
     }
+    let mut planted = None;
     match folder::covering(root, current, member)? {
-        folder::Cover::Folder => return Ok(done(TrustScope::Folder)),
+        folder::Cover::Folder => match contained::not_covered_by_folder(root, current) {
+            None => return Ok(done(TrustScope::Folder)),
+            why => planted = why,
+        },
         folder::Cover::NotMember => return Ok(done(TrustScope::None)),
         folder::Cover::Uncovered => {}
     }
@@ -1157,7 +1161,7 @@ fn resolve_in_with(
         Err(reason) => Ok(Resolution {
             scope: TrustScope::None,
             always_ask: false,
-            not_inert: Some(display_reason(&reason.0)),
+            not_inert: Some(display_reason(planted.as_ref().unwrap_or(&reason.0))),
             review: None,
         }),
     }
@@ -1463,19 +1467,40 @@ fn worktree_count(current: &Identity) -> u32 {
 }
 
 pub fn inspect(repo_path: &str) -> Result<TrustPreview, CommandError> {
+    inspect_with_review(repo_path).map(|(preview, _)| preview)
+}
+
+/// What an approval has to name: the repository and, when a contained session left something
+/// to look at, exactly that. An approval of what was shown earlier does not match later.
+fn approval_token(
+    current: &Identity,
+    review: Option<&contained::Review>,
+) -> Result<String, CommandError> {
+    let mut token = serde_json::to_string(current).map_err(|e| e.to_string())?;
+    if let Some(review) = review {
+        token.push(' ');
+        token.push_str(&review.token());
+    }
+    Ok(token)
+}
+
+fn inspect_with_review(
+    repo_path: &str,
+) -> Result<(TrustPreview, Option<contained::Review>), CommandError> {
     let current = identity(repo_path)?;
     let resolution = resolve(&current)?;
-    contained::show(&current, resolution.review);
-    Ok(TrustPreview {
+    let identity = approval_token(&current, resolution.review.as_ref())?;
+    let preview = TrustPreview {
         path: current.checkout.path.to_string_lossy().into_owned(),
         git_dir: current.git_dir.path.to_string_lossy().into_owned(),
         common_dir: current.common_dir.path.to_string_lossy().into_owned(),
-        identity: serde_json::to_string(&current).map_err(|e| e.to_string())?,
+        identity,
         scope: resolution.scope,
         always_ask: resolution.always_ask,
         not_inert: resolution.not_inert,
         worktrees: worktree_count(&current),
-    })
+    };
+    Ok((preview, resolution.review))
 }
 
 /// Metadata-only family resolution must not execute an unapproved sibling's
@@ -2134,7 +2159,8 @@ fn grant_as(
         return Err("Repository identity is too large".into());
     }
     let current = identity(repo_path)?;
-    if serde_json::to_string(&current).map_err(|e| e.to_string())? != expected_identity {
+    let review = contained::review(&persistent_root()?, &current);
+    if approval_token(&current, review.as_ref())? != expected_identity {
         return Err(
             "Repository changed while trust was being requested. Inspect and approve it again."
                 .into(),
@@ -2178,7 +2204,7 @@ fn grant_as(
         );
     }
     result?;
-    contained::accept(&persistent_root()?, &current)
+    contained::accept(&persistent_root()?, &current, review.as_ref())
 }
 
 /// Records a session grant, within [`MAX_SESSION_GRANTS`].
@@ -2222,16 +2248,23 @@ pub fn grant_confirmed_as(
     source: GrantSource,
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<(), CommandError> {
-    let preview = inspect(repo_path)?;
+    let (preview, review) = inspect_with_review(repo_path)?;
+    // The person approves what this shows, so it has to be what they are asked about.
+    if preview.identity != expected_identity {
+        return Err(
+            "Repository changed while trust was being requested. Inspect and approve it again."
+                .into(),
+        );
+    }
     let mut message = format!(
         "Trust the repository at:\n\n{}\n\nWaylode and its agents will be allowed to run \
          this repository's Git hooks, filters and tools on this computer. Only continue if you \
          trust everyone who can change it.",
         preview.path
     );
-    if let Some(notice) = contained::shown_notice(&preview.path) {
+    if let Some(review) = review {
         message.push_str("\n\n");
-        message.push_str(&notice);
+        message.push_str(&review.full_notice(&persistent_root()?)?);
     }
     if !confirm("Trust this repository?", &message) {
         return Err("Repository was not trusted: the approval was not confirmed".into());

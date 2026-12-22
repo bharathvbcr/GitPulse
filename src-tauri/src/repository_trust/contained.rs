@@ -10,6 +10,9 @@
 //! ([`super::resolve`]) compares. One that is new or different makes the repository ask, and
 //! the only thing that replaces the list is a person trusting it again.
 //!
+//! The index is not the only way in: `git switch` and `git checkout` enter what the branch
+//! they go to lists, in the same command. So [`before_git`] looks at that branch first.
+//!
 //! There are two records per repository: the list, and a mark that there has to be one. A
 //! repository that never had a contained session has neither and costs one file lookup.
 
@@ -19,10 +22,9 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
 const MARK: &str = ".contained";
 const LIST: &str = ".contained-list";
@@ -30,6 +32,10 @@ const KIND: &str = "contained_nested";
 const SCHEMA: u32 = 1;
 /// Bounds on what one repository may nest. Past them it is refused, not sampled.
 const MAX_NESTED: usize = 2048;
+/// How many a notice names itself.
+const SHOWN: usize = 10;
+/// How many files and folders are looked at for repositories that no list has.
+const MAX_WALK: usize = 2_000_000;
 const MAX_DEPTH: usize = 8;
 const MAX_FILE: u64 = 1024 * 1024;
 
@@ -44,6 +50,10 @@ struct Record {
     repository: DirectoryIdentity,
     /// By checkout. One that is not here had none.
     nested: BTreeMap<String, Nested>,
+    /// By checkout, those a branch lists that Waylode was asked to go to. They are looked at
+    /// as if the index had them, so that a person can decide.
+    #[serde(default)]
+    pending: BTreeMap<String, Vec<String>>,
 }
 
 /// Why a repository has to be looked at by a person, and what they are shown.
@@ -53,6 +63,8 @@ pub(super) struct Review {
     pub reason: String,
     /// The whole notice.
     pub notice: String,
+    /// Every path that is new or changed.
+    names: Vec<String>,
     /// What is there now, when it could be read: approving accepts this and nothing else.
     now: Option<Nested>,
 }
@@ -63,7 +75,9 @@ fn record_path(root: &Path, repository: &Path, suffix: &str) -> PathBuf {
 }
 
 pub(super) fn is_record(name: &str) -> bool {
-    name.ends_with(MARK) || name.ends_with(LIST)
+    [MARK, LIST, ".contained-names"]
+        .iter()
+        .any(|end| name.ends_with(end))
 }
 
 fn key(path: &Path) -> String {
@@ -89,13 +103,20 @@ pub(super) fn review(root: &Path, current: &Identity) -> Option<Review> {
     {
         return None;
     }
-    if let Ok(Some(there)) = stored::<DirectoryIdentity>(&mark) {
-        if !there.same_persisted_object(&current.common_dir) {
-            return None;
-        }
-    }
-    let now = nested_in(current);
-    let why = match (list(root, current), &now) {
+    // Another repository at this path had the session and this one took its place. It asks
+    // too, and approving gives it records of its own.
+    let replaced = matches!(stored::<DirectoryIdentity>(&mark),
+        Ok(Some(there)) if !there.same_persisted_object(&current.common_dir));
+    let before = list(root, current);
+    let here = key(&current.checkout.path);
+    let pending = match &before {
+        Ok(Some(record)) => record.pending.get(&here).cloned().unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let now = nested_in(current, &pending);
+    let mut names = Vec::new();
+    let why = match (&before, &now) {
+        _ if replaced => "another repository took its place since".to_string(),
         (Err(error), _) => format!(
             "the list of nested repositories cannot be read ({})",
             error.message()
@@ -103,37 +124,91 @@ pub(super) fn review(root: &Path, current: &Identity) -> Option<Review> {
         (Ok(None), _) => "the list of nested repositories is missing".to_string(),
         (Ok(_), Err(error)) => format!("nested repositories cannot be checked: {error}"),
         (Ok(Some(before)), Ok(now)) => {
-            let known = before.nested.get(&key(&current.checkout.path));
-            let new: Vec<&str> = now
-                .iter()
-                .filter(|(path, print)| known.and_then(|k| k.get(*path)) != Some(*print))
-                .map(|(path, _)| path.as_str())
-                .collect();
-            if new.is_empty() {
+            names = new_in(before.nested.get(&here), now);
+            if names.is_empty() {
                 return None;
             }
-            let shown: Vec<String> = new.iter().take(10).map(|p| display_reason(p)).collect();
-            let more = match new.len() - shown.len() {
-                0 => String::new(),
-                more => format!(" and {more} more"),
-            };
-            format!(
-                "new or changed nested repository: {}{more}",
-                shown.join(", ")
-            )
+            summary(&names)
         }
     };
+    let shown: Vec<String> = names
+        .iter()
+        .take(SHOWN)
+        .map(|p| display_reason(p))
+        .collect();
+    let listed = match names.len() - shown.len() {
+        0 if names.is_empty() => why.clone(),
+        0 => format!("{why} ({})", shown.join(", ")),
+        more => format!("{why} ({} and {more} more)", shown.join(", ")),
+    };
     let notice = format!(
-        "A contained session ran in this repository, and {why}. Git uses a nested repository's \
+        "A contained session ran in this repository, and {listed}. Git uses a nested repository's \
          own settings, which can start programs, so Waylode does not run Git here until a person \
-         trusts the repository again. Trusting it accepts what is listed. Nothing was deleted. \
+         trusts the repository again. Trusting it accepts every nested repository that is there now. Nothing was deleted. \
          This does not stop your own terminal: look before you run Git there."
     );
     Some(Review {
         reason: why,
         notice,
+        names,
         now: now.ok(),
     })
+}
+
+impl Review {
+    /// Stands for exactly what this review shows, for the approval that answers it.
+    pub(super) fn token(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(&self.reason);
+        hash.update(serde_json::to_vec(&self.now).unwrap_or_default());
+        hex(&hash.finalize())
+    }
+
+    /// The notice for a person who is about to decide. When it cannot name everything, it
+    /// says where everything is named.
+    pub(super) fn full_notice(&self, root: &Path) -> Result<String, CommandError> {
+        if self.names.len() <= SHOWN {
+            return Ok(self.notice.clone());
+        }
+        let path = root.join(format!("{}.contained-names", self.token()));
+        let names: Vec<String> = self.names.iter().map(|p| display_reason(p)).collect();
+        fs::create_dir_all(root)
+            .and_then(|()| fs::write(&path, names.join("\n") + "\n"))
+            .map_err(|e| format!("cannot write the list of nested repositories: {e}"))?;
+        Ok(format!(
+            "{}\n\nAll {} are listed in {}.",
+            self.notice,
+            self.names.len(),
+            path.display()
+        ))
+    }
+}
+
+fn new_in(known: Option<&Nested>, now: &Nested) -> Vec<String> {
+    now.iter()
+        .filter(|(path, print)| known.and_then(|k| k.get(*path)) != Some(*print))
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// How many are new and the first of them, short enough for one line in the app.
+fn summary(names: &[String]) -> String {
+    let mut line = match names.len() {
+        1 => "1 new or changed nested repository: ".to_string(),
+        count => format!("{count} new or changed nested repositories: "),
+    };
+    for (at, name) in names.iter().enumerate() {
+        let name = display_reason(name);
+        if at > 0 && line.chars().count() + name.chars().count() > 95 {
+            line.push_str(&format!(" and {} more", names.len() - at));
+            break;
+        }
+        if at > 0 {
+            line.push_str(", ");
+        }
+        line.push_str(&name);
+    }
+    line
 }
 
 /// Called before a contained session starts in `checkout`. The first time, saves what is
@@ -157,11 +232,11 @@ pub(crate) fn begin(checkout: &Path) -> Result<(), String> {
             let marked = fs::symlink_metadata(&mark).is_ok();
             // A list without a mark is a start that was interrupted. It still counts.
             if !marked && list(&root, &current)?.is_none() {
-                let own = nested_in(&current)?;
+                let own = nested_in(&current, &[])?;
                 let mut nested = BTreeMap::new();
                 for (path, git_dir) in checkouts(&current) {
                     // Another checkout that cannot be read is left out, so it asks.
-                    let found = nested_at(&path, &git_dir, &repository.path);
+                    let found = nested_at(&path, &git_dir, &repository.path, &[]);
                     nested.extend(found.ok().map(|found| (key(&path), found)));
                 }
                 nested.insert(key(&current.checkout.path), own);
@@ -171,6 +246,7 @@ pub(crate) fn begin(checkout: &Path) -> Result<(), String> {
                     schema: SCHEMA,
                     repository: repository.clone(),
                     nested,
+                    pending: BTreeMap::new(),
                 };
                 publish_locked(&root, &record_path(&root, &repository.path, LIST), &record)?;
             }
@@ -187,58 +263,41 @@ pub(crate) fn begin(checkout: &Path) -> Result<(), String> {
     }
 }
 
-/// What each repository's prompt last showed, so that approving cannot accept something that
-/// appeared after the person looked.
-fn prompts() -> &'static Mutex<HashMap<PathBuf, Review>> {
-    static SHOWN: OnceLock<Mutex<HashMap<PathBuf, Review>>> = OnceLock::new();
-    SHOWN.get_or_init(Default::default)
-}
-
-pub(super) fn show(current: &Identity, review: Option<Review>) {
-    let mut shown = prompts().lock().unwrap_or_else(|p| p.into_inner());
-    match review {
-        Some(review) => shown.insert(current.checkout.path.clone(), review),
-        None => shown.remove(&current.checkout.path),
-    };
-}
-
-/// The notice last shown for the checkout at `path`.
-pub(super) fn shown_notice(path: &str) -> Option<String> {
-    let shown = prompts().lock().unwrap_or_else(|p| p.into_inner());
-    shown.get(Path::new(path)).map(|r| r.notice.clone())
-}
-
-/// A person trusted the repository: accepts what they were shown in this checkout.
-pub(super) fn accept(root: &Path, current: &Identity) -> Result<(), CommandError> {
+/// A person trusted the repository after they were shown `review`: accepts that and nothing
+/// that came later.
+pub(super) fn accept(
+    root: &Path,
+    current: &Identity,
+    shown: Option<&Review>,
+) -> Result<(), CommandError> {
     with_store_lock(root, || {
         let Some(review) = review(root, current) else {
             return Ok(());
         };
+        if shown.map(Review::token) != Some(review.token()) {
+            return Err(
+                "The nested repositories here changed while trust was being requested. Look at them and approve again."
+                    .into(),
+            );
+        }
         let now = review.now.ok_or_else(|| {
             CommandError::from(format!(
                 "Trust was recorded, but Git stays off here: {}",
                 review.reason
             ))
         })?;
-        let shown = prompts().lock().unwrap_or_else(|p| p.into_inner());
-        if shown
-            .get(&current.checkout.path)
-            .and_then(|r| r.now.as_ref())
-            != Some(&now)
-        {
-            return Err(
-                "The nested repositories here changed while trust was being requested. Look at them and approve again."
-                    .into(),
-            );
-        }
         // Without a readable list the other checkouts have none, so each asks for itself.
         let mut record = list(root, current).ok().flatten().unwrap_or(Record {
             kind: KIND.into(),
             schema: SCHEMA,
             repository: current.common_dir.clone(),
             nested: BTreeMap::new(),
+            pending: BTreeMap::new(),
         });
-        record.nested.insert(key(&current.checkout.path), now);
+        let here = key(&current.checkout.path);
+        record.pending.remove(&here);
+        // One that only another branch lists stays known.
+        record.nested.entry(here).or_default().extend(now);
         publish_locked(
             root,
             &record_path(root, &current.common_dir.path, LIST),
@@ -252,6 +311,331 @@ pub(super) fn accept(root: &Path, current: &Identity) -> Result<(), CommandError
     })
 }
 
+/// The repository's list, when it had a contained session. `None` costs one file lookup.
+fn list_after_session(root: &Path, current: &Identity) -> Result<Option<Record>, CommandError> {
+    if fs::symlink_metadata(record_path(root, &current.common_dir.path, MARK)).is_err() {
+        return Ok(None);
+    }
+    list(root, current)?
+        .map(Some)
+        .ok_or_else(|| "the list of nested repositories is missing".into())
+}
+
+/// The one check before Git moves a working tree to another tree. `git switch` and `git
+/// checkout` enter the nested repositories of the branch they go to in the same command, so
+/// the index says nothing about them yet. Called by the runner that every Git command of
+/// Waylode passes, after its admission.
+pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError> {
+    let Some((goes_in, targets)) = targets(args) else {
+        return Ok(());
+    };
+    let current = identity(repo.to_str().ok_or("Repository path is not UTF-8")?)?;
+    let root = persistent_root()?;
+    if targets.is_empty() || list_after_session(&root, &current)?.is_none() {
+        return Ok(());
+    }
+    let mut links = Vec::new();
+    for target in &targets {
+        let trees = trees_of(repo, target)?;
+        // The others only write files and the index, and the next command looks there.
+        if trees.is_empty() && goes_in {
+            return refuse_unknown(&root, &current, &format!("where `{target}` leads"));
+        }
+        for tree in trees {
+            links.extend(links_in(repo, &tree)?);
+        }
+    }
+    links.sort();
+    links.dedup();
+    let mut found = Nested::new();
+    collect(&current.checkout.path, links, "", 0, &mut found)?;
+    let here = key(&current.checkout.path);
+    let review = with_store_lock(&root, || {
+        let Some(mut record) = list(&root, &current)? else {
+            return Err("the list of nested repositories is missing".into());
+        };
+        let new = new_in(record.nested.get(&here), &found);
+        if new.is_empty() {
+            return Ok(None);
+        }
+        let pending = record.pending.entry(here.clone()).or_default();
+        pending.extend(new);
+        pending.sort();
+        pending.dedup();
+        publish_locked(
+            &root,
+            &record_path(&root, &current.common_dir.path, LIST),
+            &record,
+        )?;
+        Ok(review(&root, &current))
+    })?;
+    match review {
+        None => Ok(()),
+        Some(review) => Err(format!("Git did not leave this branch. {}", review.notice).into()),
+    }
+}
+
+/// [`before_git`] for a program that runs its own `git checkout`: `gh pr checkout`, and `gh
+/// pr merge` when it deletes the branch. It fetches first, so nobody knows the tree yet.
+pub(crate) fn before_program(
+    program: &str,
+    args: &[&str],
+    dir: Option<&Path>,
+) -> Result<(), CommandError> {
+    let moves = program == "gh"
+        && (args.starts_with(&["pr", "checkout"])
+            || (args.starts_with(&["pr", "merge"])
+                && args.iter().any(|a| matches!(*a, "--delete-branch" | "-d"))));
+    let Some(dir) = dir.filter(|_| moves) else {
+        return Ok(());
+    };
+    let current = identity(dir.to_str().ok_or("Repository path is not UTF-8")?)?;
+    let root = persistent_root()?;
+    if list_after_session(&root, &current)?.is_none() {
+        return Ok(());
+    }
+    refuse_unknown(&root, &current, "which branch `gh` checks out")
+}
+
+/// Without a tree to look at, what is on the disk decides: any repository in the checkout
+/// that the list does not have could be in that tree.
+fn refuse_unknown(root: &Path, current: &Identity, what: &str) -> Result<(), CommandError> {
+    let record = list_after_session(root, current)?;
+    let known = record.and_then(|mut r| r.nested.remove(&key(&current.checkout.path)));
+    let loose = loose_in(current, &known.unwrap_or_default())?;
+    if loose.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "A contained session ran in this repository. Waylode cannot tell beforehand {what}, and \
+         Git could enter these on the way: {}. Move them out of the checkout, or use a separate \
+         worktree.",
+        summary(&loose)
+    )
+    .into())
+}
+
+/// The revisions whose tree a Git command brings into the working tree, and whether the
+/// command goes into nested repositories itself. `None` for any other command.
+fn targets(args: &[&str]) -> Option<(bool, Vec<String>)> {
+    let at = crate::engine::git_cli::subcommand_index(args)?;
+    let (command, rest) = (args[at], &args[at + 1..]);
+    let goes_in = matches!(command, "switch" | "checkout");
+    let moves = match command {
+        "switch" | "checkout" | "merge" | "rebase" | "cherry-pick" | "revert" | "reset"
+        | "restore" => true,
+        "read-tree" => rest.contains(&"-u"),
+        "stash" => matches!(rest.first(), Some(&"apply" | &"pop")),
+        _ => false,
+    };
+    if !moves {
+        return None;
+    }
+    let rest = &rest[usize::from(command == "stash")..];
+    let mut found = Vec::new();
+    let mut words = rest.iter().take_while(|word| **word != "--");
+    while let Some(word) = words.next() {
+        match *word {
+            "-" => found.push("@{-1}".to_string()),
+            "-m" if command == "read-tree" => {}
+            // The name of a new branch, a message, a parent or a strategy.
+            "-m" | "-b" | "-B" | "-c" | "-C" | "--orphan" | "--create" | "--force-create"
+            | "-F" | "-s" | "-X" | "--message" | "--strategy" | "--strategy-option"
+            | "--mainline" => {
+                words.next();
+            }
+            flag if flag.starts_with('-') => {
+                if let Some((_, value)) = flag
+                    .split_once('=')
+                    .filter(|(name, _)| matches!(*name, "--source" | "--onto"))
+                {
+                    found.push(value.to_string());
+                }
+            }
+            range => found.extend(
+                range
+                    .split("..")
+                    .map(|end| end.trim_start_matches('.'))
+                    .filter(|end| !end.is_empty())
+                    .map(str::to_string),
+            ),
+        }
+    }
+    if command == "stash" && found.is_empty() {
+        found.push("stash@{0}".to_string());
+    }
+    Some((goes_in, found))
+}
+
+/// Every tree `name` could mean. Git asks for a branch where the general rule prefers a tag,
+/// and makes a branch from a remote's, so all of them count.
+fn trees_of(repo: &Path, name: &str) -> Result<Vec<String>, CommandError> {
+    use crate::engine::git_cli::git_captured;
+    let mut found = Vec::new();
+    let tree = format!("{name}^{{tree}}");
+    let run = git_captured(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &tree,
+        ],
+    )?;
+    if run.success {
+        let text = String::from_utf8_lossy(&run.stdout).into_owned();
+        found.extend(text.lines().map(str::to_string));
+    }
+    if !name.contains(['*', '?', '[', ':', '^', '~', '@', ' ', '\\']) {
+        let refs = [
+            format!("refs/heads/{name}"),
+            format!("refs/tags/{name}"),
+            format!("refs/remotes/{name}"),
+            format!("refs/remotes/*/{name}"),
+        ];
+        let mut args = vec!["for-each-ref", "--format=%(refname)"];
+        args.extend(refs.iter().map(String::as_str));
+        let run = git_captured(repo, &args)?;
+        if !run.success {
+            return Err(format!("Cannot tell where `{name}` leads").into());
+        }
+        found.extend(
+            String::from_utf8_lossy(&run.stdout)
+                .lines()
+                .map(str::to_string),
+        );
+    }
+    Ok(found)
+}
+
+/// The nested repositories a tree lists.
+fn links_in(repo: &Path, tree: &str) -> Result<Vec<String>, CommandError> {
+    let run =
+        crate::engine::git_cli::git_captured(repo, &["ls-tree", "-r", "-z", "--full-tree", tree])?;
+    if !run.success || run.incomplete.is_some() {
+        return Err(format!("Cannot read which nested repositories {tree} lists").into());
+    }
+    run.stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| entry.starts_with(b"160000 "))
+        .map(|entry| {
+            let path = entry
+                .splitn(2, |byte| *byte == b'\t')
+                .nth(1)
+                .unwrap_or_default();
+            std::str::from_utf8(path)
+                .map(str::to_string)
+                .map_err(|_| "a nested repository's path is not UTF-8".into())
+        })
+        .collect()
+}
+
+/// The repositories on the disk below the checkout that `known` does not have. The
+/// repository's own worktrees have its settings and are left out.
+fn loose_in(current: &Identity, known: &Nested) -> Result<Vec<String>, String> {
+    let top = &current.checkout.path;
+    let (mut loose, mut looked) = (Vec::new(), 0usize);
+    let mut folders = vec![top.clone()];
+    while let Some(folder) = folders.pop() {
+        let entries = match fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{}: {error}", folder.display())),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
+            looked += 1;
+            if looked > MAX_WALK {
+                return Err("there are too many files to look for repositories".into());
+            }
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if entry.file_name().eq_ignore_ascii_case(".git") {
+                let name = folder.strip_prefix(top).unwrap_or(&folder);
+                if name.as_os_str().is_empty() || is_own_worktree(current, &path) {
+                    continue;
+                }
+                let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+                let name = key(name);
+                if known.get(&name) != Some(&fingerprint(&folder, &path, &meta)?.0) {
+                    loose.push(name);
+                }
+            } else if kind.is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+    loose.sort();
+    Ok(loose)
+}
+
+fn is_own_worktree(current: &Identity, dot_git: &Path) -> bool {
+    let common = &current.common_dir.path;
+    let Ok(Some(pointer)) = read(dot_git) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&pointer).into_owned();
+    let Some(Ok(git_dir)) = text
+        .trim()
+        .strip_prefix("gitdir:")
+        .map(|to| Path::new(to.trim()).canonicalize())
+    else {
+        return false;
+    };
+    let shared = read(&git_dir.join("commondir")).ok().flatten();
+    let shared = shared.map(|to| {
+        git_dir
+            .join(String::from_utf8_lossy(&to).trim())
+            .canonicalize()
+    });
+    git_dir.parent() == Some(common.join("worktrees").as_path())
+        && matches!(shared, Some(Ok(shared)) if shared == *common)
+        && read(&git_dir.join("config.worktree"))
+            .is_ok_and(|own| own.unwrap_or_default().is_empty())
+}
+
+/// Why trusting a folder does not reach the repository `current`: it lies in a checkout that
+/// had a contained session, and that checkout's list does not have it, or not like this.
+pub(super) fn not_covered_by_folder(root: &Path, current: &Identity) -> Option<String> {
+    let checkout = &current.checkout.path;
+    for above in checkout.ancestors().skip(1) {
+        if fs::symlink_metadata(above.join(".git")).is_err() {
+            continue;
+        }
+        let Some(Ok(outer)) = above.to_str().map(identity) else {
+            continue;
+        };
+        if outer.common_dir.path == current.common_dir.path {
+            continue;
+        }
+        let why = |detail: &str| {
+            Some(format!(
+                "it lies in {}, where a contained session ran, and {detail}",
+                above.display()
+            ))
+        };
+        let record = match list_after_session(root, &outer) {
+            Ok(None) => continue,
+            Ok(Some(record)) => record,
+            Err(error) => return why(error.message()),
+        };
+        let name = checkout.strip_prefix(above).map(key).unwrap_or_default();
+        let known = record
+            .nested
+            .get(&key(&outer.checkout.path))
+            .and_then(|nested| nested.get(&name));
+        let dot_git = checkout.join(".git");
+        let print = fs::symlink_metadata(&dot_git)
+            .map_err(|e| e.to_string())
+            .and_then(|meta| fingerprint(checkout, &dot_git, &meta));
+        if known.is_none() || print.ok().map(|print| print.0).as_ref() != known {
+            return why("it is new or changed since");
+        }
+    }
+    None
+}
+
 /// The `.git` entries a sandbox has to hold: those of nested repositories, and the ones that
 /// make each worktree of this repository what it is.
 pub(crate) fn git_entries(checkout: &Path) -> Result<Vec<PathBuf>, String> {
@@ -260,7 +644,7 @@ pub(crate) fn git_entries(checkout: &Path) -> Result<Vec<PathBuf>, String> {
     }
     let current = identity(checkout.to_str().ok_or("the path is not UTF-8")?)
         .map_err(CommandError::into_message)?;
-    let own = nested_in(&current)?;
+    let own = nested_in(&current, &[])?;
     let mut entries: Vec<PathBuf> = own
         .keys()
         .map(|path| current.checkout.path.join(path).join(".git"))
@@ -269,7 +653,8 @@ pub(crate) fn git_entries(checkout: &Path) -> Result<Vec<PathBuf>, String> {
         if git_dir != current.common_dir.path {
             entries.push(path.join(".git"));
         }
-        for nested in nested_at(&path, &git_dir, &current.common_dir.path).unwrap_or_default() {
+        for nested in nested_at(&path, &git_dir, &current.common_dir.path, &[]).unwrap_or_default()
+        {
             entries.push(path.join(nested.0).join(".git"));
         }
     }
@@ -308,30 +693,38 @@ fn checkouts(current: &Identity) -> Vec<(PathBuf, PathBuf)> {
     found
 }
 
-fn nested_in(current: &Identity) -> Result<Nested, String> {
+fn nested_in(current: &Identity, also: &[String]) -> Result<Nested, String> {
     nested_at(
         &current.checkout.path,
         &current.git_dir.path,
         &current.common_dir.path,
+        also,
     )
 }
 
-/// The nested repositories Git would enter from `checkout`, those inside them included.
-fn nested_at(checkout: &Path, git_dir: &Path, common: &Path) -> Result<Nested, String> {
+/// The nested repositories Git would enter from `checkout`, those inside them included, and
+/// `also` those at the paths given.
+fn nested_at(
+    checkout: &Path,
+    git_dir: &Path,
+    common: &Path,
+    also: &[String],
+) -> Result<Nested, String> {
+    let mut links = crate::storage::repo_tuning::index_file::gitlinks(git_dir, common)?;
+    links.extend(also.iter().cloned());
     let mut found = Nested::new();
-    collect(checkout, git_dir, common, "", 0, &mut found)?;
+    collect(checkout, links, "", 0, &mut found)?;
     Ok(found)
 }
 
 fn collect(
     folder: &Path,
-    git_dir: &Path,
-    common: &Path,
+    links: Vec<String>,
     prefix: &str,
     depth: usize,
     found: &mut Nested,
 ) -> Result<(), String> {
-    for path in crate::storage::repo_tuning::index_file::gitlinks(git_dir, common)? {
+    for path in links {
         let nested = folder.join(&path);
         let dot_git = nested.join(".git");
         // The file system says what `.git` is, so another spelling of it counts where it
@@ -355,21 +748,16 @@ fn collect(
         let (print, inner) = fingerprint(&nested, &dot_git, &meta)?;
         found.insert(name.clone(), print);
         if let Some((git_dir, common)) = inner {
-            collect(
-                &nested,
-                &git_dir,
-                &common,
-                &format!("{name}/"),
-                depth + 1,
-                found,
-            )?;
+            let links = crate::storage::repo_tuning::index_file::gitlinks(&git_dir, &common)?;
+            collect(&nested, links, &format!("{name}/"), depth + 1, found)?;
         }
     }
     Ok(())
 }
 
 /// What tells one nested repository from another put in its place: the folder, its `.git`,
-/// where that leads, and the settings Git reads there. With it, the Git directory and the
+/// where that leads, and what there can start a program or send Git elsewhere: settings, the
+/// files they include, and hooks. Other settings may change, as a push does. With it, the Git directory and the
 /// shared one, when they are there.
 fn fingerprint(
     nested: &Path,
@@ -414,19 +802,105 @@ fn fingerprint(
             if dir.exists() {
                 add("directory is", object(dir)?.as_bytes());
             }
-            for name in ["config", "config.worktree", "commondir"] {
-                match read(&dir.join(name))? {
-                    Some(bytes) => add(name, &bytes),
-                    None => add("without", name.as_bytes()),
-                }
+            if let Some(bytes) = read(&dir.join("commondir"))? {
+                add("commondir", &bytes);
+            }
+        }
+        let own: Vec<PathBuf> = [&git_dir, &common]
+            .iter()
+            .flat_map(|dir| [dir.join("config"), dir.join("config.worktree")])
+            .collect();
+        let (included, mut hooks) =
+            crate::isolation::git_guard::follow_settings(nested, own.clone())?;
+        for file in own.iter().chain(&included) {
+            add("settings in", file.as_os_str().as_encoded_bytes());
+            add(
+                "settings",
+                &settings_that_matter(&read(file)?.unwrap_or_default()),
+            );
+        }
+        hooks.extend([git_dir.join("hooks"), common.join("hooks")]);
+        for folder in &hooks {
+            add("hooks in", folder.as_os_str().as_encoded_bytes());
+            for (name, print) in hooks_in(folder)? {
+                add(&name, print.as_bytes());
             }
         }
         if git_dir.is_dir() {
             inner = Some((git_dir, common));
         }
     }
-    let print = hash.finalize();
-    Ok((print.iter().map(|b| format!("{b:02x}")).collect(), inner))
+    Ok((hex(&hash.finalize()), inner))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The settings that can start a program or send Git to another place, one after the other.
+/// The rest are the ones an untrusted repository may have as well ([`super::inert`]). A file
+/// that is not understood counts as a whole.
+fn settings_that_matter(bytes: &[u8]) -> Vec<u8> {
+    #[cfg(unix)]
+    if let Some(settings) = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| super::inert::settings_of(text, true).ok())
+    {
+        let mut kept = Vec::new();
+        for set in settings {
+            let (sub, value) = (set.subsection.as_deref(), set.value.as_deref());
+            let harmless = super::inert::allowed(&set.section, sub, &set.key, value).is_ok();
+            if !harmless || matches!(set.key.as_str(), "url" | "pushurl") {
+                kept.extend(format!("{:?}\n", (&set.section, sub, &set.key, value)).bytes());
+            }
+        }
+        return kept;
+    }
+    bytes.to_vec()
+}
+
+/// The hooks in a folder, by name, with what each one is. Git's samples do not run.
+fn hooks_in(folder: &Path) -> Result<BTreeMap<String, String>, String> {
+    let fail = |error: std::io::Error| format!("{}: {error}", folder.display());
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(BTreeMap::new())
+        }
+        Err(error) => return Err(fail(error)),
+    };
+    let mut found = BTreeMap::new();
+    for entry in entries {
+        let path = entry.map_err(fail)?.path();
+        let name = key(Path::new(path.file_name().unwrap_or_default()));
+        if name.ends_with(".sample") {
+            continue;
+        }
+        if found.len() >= MAX_NESTED {
+            return Err(format!("{} has too many files", folder.display()));
+        }
+        let print = match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let mut hash = Sha256::new();
+                fs::File::open(&path)
+                    .and_then(|mut file| std::io::copy(&mut file, &mut hash))
+                    .map_err(fail)?;
+                #[cfg(unix)]
+                hash.update(
+                    std::os::unix::fs::PermissionsExt::mode(&meta.permissions()).to_le_bytes(),
+                );
+                hex(&hash.finalize())
+            }
+            _ => object(&path)?,
+        };
+        found.insert(name, print);
+    }
+    Ok(found)
 }
 
 /// What the file system calls this object, itself and not what a link leads to.
@@ -468,6 +942,7 @@ mod tests {
     use super::super::{grant, inspect, TrustScope};
     use super::*;
     use crate::test_support::{git_in, trust_repo};
+    use std::time::Duration;
 
     /// `repo` with a nested repository `old` that its index lists, and a linked worktree.
     fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -562,6 +1037,7 @@ mod tests {
         let error = grant(path, &preview.identity, true).unwrap_err();
         assert!(error.message().contains("changed while"), "{error:?}");
         assert!(git_runs(&repo).unwrap_err().contains("later"));
+        let preview = inspect(path).unwrap();
         let asked = std::cell::RefCell::new(String::new());
         super::super::grant_confirmed(path, &preview.identity, &|_, text| {
             *asked.borrow_mut() = text.to_owned();
@@ -571,7 +1047,7 @@ mod tests {
         for part in [
             "shown",
             "later",
-            "accepts what is listed",
+            "accepts every nested repository",
             "your own terminal",
         ] {
             assert!(asked.borrow().contains(part), "{part}: {}", asked.borrow());
@@ -716,5 +1192,398 @@ mod tests {
             "nothing is committed: {error:?}"
         );
         assert!(git_runs(&repo).unwrap_err().contains("added"));
+    }
+
+    /// Leaves a repository at `name` that git knows nothing about on this branch, and a
+    /// branch `other` that lists it. Its filter writes `ran` when git goes in.
+    fn plant(repo: &Path, name: &str) -> PathBuf {
+        let ran = repo.parent().unwrap().join("ran");
+        nest(repo, name);
+        let nested = repo.join(name);
+        fs::write(nested.join(".gitattributes"), "* filter=c\n").unwrap();
+        fs::write(nested.join("x"), "1\n").unwrap();
+        git_in(&nested, &["add", "."]);
+        git_in(&nested, &["commit", "-q", "-m", "x"]);
+        let head = String::from_utf8(
+            crate::engine::git_cli::git_global(&[
+                "-C",
+                nested.to_str().unwrap(),
+                "rev-parse",
+                "HEAD",
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let entry = format!("160000,{},{name}", head.trim());
+        git_in(repo, &["update-index", "--add", "--cacheinfo", &entry]);
+        git_in(repo, &["remote", "add", "o", "."]);
+        git_in(repo, &["checkout", "-q", "-b", "other"]);
+        git_in(repo, &["commit", "-q", "-m", "lists it"]);
+        git_in(repo, &["checkout", "-q", "main"]);
+        git_in(repo, &["update-index", "--force-remove", name]);
+        let clean = format!("touch '{}'; cat", ran.display());
+        git_in(&nested, &["config", "filter.c.clean", &clean]);
+        fs::write(nested.join("x"), "2\n").unwrap();
+        ran
+    }
+
+    #[test]
+    fn a_branch_is_looked_at_before_git_goes_to_it() {
+        use crate::engine::git_cli::git_text;
+        let ways: [(&str, &[&str], &[&str]); 14] = [
+            ("switch", &[], &["switch", "other"]),
+            ("detach", &[], &["switch", "--detach", "other"]),
+            ("new branch", &[], &["switch", "-c", "mine", "other"]),
+            ("checkout", &[], &["checkout", "other"]),
+            ("checkout detach", &[], &["checkout", "--detach", "other"]),
+            ("checkout new", &[], &["checkout", "-b", "mine", "other"]),
+            (
+                "by parent",
+                &[],
+                &["-c", "advice.detachedHead=false", "checkout", "other~0"],
+            ),
+            (
+                "remote",
+                &["update-ref", "refs/remotes/o/far", "other"],
+                &["switch", "--guess", "far"],
+            ),
+            (
+                "tag hides it",
+                &["tag", "other", "main"],
+                &["switch", "other"],
+            ),
+            (
+                "earlier branch",
+                &[
+                    "symbolic-ref",
+                    "-m",
+                    "checkout: moving from other to main",
+                    "HEAD",
+                    "refs/heads/main",
+                ],
+                &["switch", "-"],
+            ),
+            ("merge", &[], &["merge", "--no-edit", "other"]),
+            ("reset", &[], &["reset", "--hard", "other"]),
+            ("pick", &[], &["cherry-pick", "main..other"]),
+            ("tree", &[], &["read-tree", "--reset", "-u", "other"]),
+        ];
+        for (what, before, command) in ways {
+            let (_tmp, repo, _) = fixture();
+            begin(&repo).unwrap();
+            let ran = plant(&repo, "loose");
+            if !before.is_empty() {
+                git_in(&repo, before);
+            }
+            let _ = fs::remove_file(&ran);
+            git_runs(&repo).expect("this branch does not list it");
+            let error = git_text(&repo, command).expect_err(what);
+            assert!(error.message().contains("loose"), "{what}: {error:?}");
+            assert!(!ran.exists(), "{what}: git went in");
+            let head = fs::read_to_string(repo.join(".git/HEAD")).unwrap();
+            assert_eq!(head.trim(), "ref: refs/heads/main", "{what}");
+            // It waits for a person now, and once they decide the same command runs.
+            assert!(git_runs(&repo).unwrap_err().contains("loose"), "{what}");
+            approve(&repo).unwrap();
+            git_text(&repo, command).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        }
+        // Without a contained session nothing is looked at, and a branch that lists only
+        // what is known is free to go to.
+        let (_tmp, repo, _) = fixture();
+        git_in(&repo, &["branch", "plain"]);
+        begin(&repo).unwrap();
+        git_text(&repo, &["switch", "plain"]).unwrap();
+        git_text(&repo, &["switch", "-c", "new"]).unwrap();
+        git_text(&repo, &["checkout", "--", "f"]).unwrap();
+        // Taking the repository away is a way out too.
+        plant(&repo, "loose");
+        git_text(&repo, &["switch", "other"]).unwrap_err();
+        fs::remove_dir_all(repo.join("loose")).unwrap();
+        git_text(&repo, &["switch", "other"]).unwrap();
+    }
+
+    /// There is one admission, and each way to run git in a repository passes it.
+    #[test]
+    fn every_way_to_run_git_looks_at_the_branch() {
+        use crate::engine::git_cli as cli;
+        let (_tmp, repo, _) = fixture();
+        begin(&repo).unwrap();
+        let ran = plant(&repo, "loose");
+        let args = ["switch", "other"];
+        let wait = Duration::from_secs(20);
+        let objects = repo.join(".git/objects");
+        let refused: Vec<(&str, bool)> = vec![
+            ("text", cli::git_text(&repo, &args).is_err()),
+            ("partial", cli::git_text_partial(&repo, &args).is_err()),
+            ("captured", cli::git_captured(&repo, &args).is_err()),
+            ("stdin", cli::git_with_stdin(&repo, &args, b"").is_err()),
+            (
+                "stdin timeout",
+                cli::git_captured_with_stdin_timeout(&repo, &args, b"", wait).is_err(),
+            ),
+            (
+                "observed",
+                cli::git_observed(&repo, &args, wait, 1000, &mut ()).is_err(),
+            ),
+            (
+                "env",
+                cli::git_captured_with_env(&repo, &args, wait, &[]).is_err(),
+            ),
+            (
+                "index",
+                cli::git_with_index(&repo, &repo.join(".git/index"), &args, b"").is_err(),
+            ),
+            (
+                "alternates",
+                cli::git_captured_with_alternate_objects(&repo, &args, Some(&objects)).is_err(),
+            ),
+            (
+                "quarantined",
+                cli::git_captured_quarantined(
+                    &repo,
+                    &args,
+                    &objects,
+                    "".as_ref(),
+                    None,
+                    None,
+                    wait,
+                )
+                .is_err(),
+            ),
+            (
+                "streaming",
+                cli::git_spawn_quarantined_streaming(&repo, &args, &objects, "".as_ref(), wait)
+                    .is_err(),
+            ),
+            ("network", cli::git_text_network(&repo, &args).is_err()),
+            ("shared", cli::git_text_shared(&repo, &args).is_err()),
+            ("detached", cli::git_spawn_detached(&repo, &args).is_err()),
+        ];
+        assert!(refused.iter().all(|(_, refused)| *refused), "{refused:?}");
+        assert!(!ran.exists());
+        let source = include_str!("../engine/git_cli.rs");
+        assert_eq!(
+            source
+                .matches("repository_trust::require_git_safe_scope(")
+                .count(),
+            1,
+            "a new way to run git goes through `admit`"
+        );
+    }
+
+    #[test]
+    fn a_program_that_checks_out_by_itself_is_stopped_at_what_is_on_the_disk() {
+        let (_tmp, repo, _) = fixture();
+        let checkout: &[&str] = &["pr", "checkout", "7"];
+        let merge: &[&str] = &["pr", "merge", "7", "--merge", "--delete-branch"];
+        nest(&repo, "deep/loose");
+        before_program("gh", checkout, Some(&repo)).expect("no contained session yet");
+        fs::rename(repo.join("deep"), repo.parent().unwrap().join("deep")).unwrap();
+        begin(&repo).unwrap();
+        // Known ones and the repository's own worktrees are fine.
+        let own = repo.join("trees/one");
+        git_in(&repo, &["worktree", "add", "-q", own.to_str().unwrap()]);
+        before_program("gh", checkout, Some(&repo)).unwrap();
+        fs::rename(repo.parent().unwrap().join("deep"), repo.join("deep")).unwrap();
+        for args in [checkout, merge] {
+            let error = before_program("gh", args, Some(&repo)).unwrap_err();
+            assert!(error.message().contains("deep/loose"), "{error:?}");
+        }
+        before_program("gh", &["pr", "merge", "7", "--merge"], Some(&repo)).unwrap();
+        // The runner asks before it starts the program.
+        let error = crate::engine::process::run_command_in(
+            "gh",
+            checkout,
+            Duration::from_secs(5),
+            Some(&repo),
+        )
+        .unwrap_err();
+        assert!(error.message().contains("deep/loose"), "{error:?}");
+    }
+
+    #[test]
+    fn another_repository_at_the_same_path_asks_and_is_checked_from_then_on() {
+        let (_tmp, repo, _) = fixture();
+        begin(&repo).unwrap();
+        fs::remove_dir_all(repo.join(".git")).unwrap();
+        fs::remove_dir_all(repo.join("old")).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "again"]);
+        trust_grant_only(&repo);
+        assert!(begin(&repo).is_err(), "nobody has looked at this one");
+        assert!(git_runs(&repo).unwrap_err().contains("took its place"));
+        approve(&repo).unwrap();
+        begin(&repo).unwrap();
+        git_runs(&repo).unwrap();
+        nest(&repo, "added");
+        git_in(&repo, &["add", "added"]);
+        assert!(git_runs(&repo).unwrap_err().contains("added"));
+    }
+
+    /// The approval a person gave before, without its answer to a review.
+    fn trust_grant_only(repo: &Path) {
+        let _ = approve(repo);
+        let current = identity(repo.to_str().unwrap()).unwrap();
+        let store = persistent_root().unwrap();
+        let mark = record_path(&store, &current.common_dir.path, MARK);
+        let other = identity(repo.parent().unwrap().join("linked").to_str().unwrap());
+        assert!(other.is_err(), "its worktree belonged to the one before");
+        let _ = fs::remove_file(record_path(&store, &current.common_dir.path, LIST));
+        let mut before = current.common_dir.clone();
+        before.created_ns += 1;
+        fs::write(&mark, serde_json::to_vec(&before).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_trusted_folder_does_not_reach_what_a_session_left_in_a_checkout() {
+        let (_tmp, repo, _) = fixture();
+        let store = persistent_root().unwrap();
+        let reached = |name: &str| {
+            let nested = identity(repo.join(name).to_str().unwrap()).unwrap();
+            not_covered_by_folder(&store, &nested).is_none()
+        };
+        nest(&repo, "loose");
+        assert!(reached("old") && reached("loose"), "no session ran");
+        begin(&repo).unwrap();
+        assert!(reached("old"));
+        assert!(!reached("loose"));
+        let linked = identity(repo.parent().unwrap().join("linked").to_str().unwrap()).unwrap();
+        assert!(not_covered_by_folder(&store, &linked).is_none());
+        git_in(&repo.join("old"), &["config", "core.sshCommand", "x"]);
+        assert!(!reached("old"), "it is not the one on the list any more");
+
+        // And so says the answer that everything asks for.
+        use super::super::{folder, resolve_in, GrantSource};
+        let above = repo.parent().unwrap().to_str().unwrap();
+        let places = folder::Places::default();
+        let preview = folder::inspect_in(&store, above, &places).unwrap();
+        let yes = |_: &str, _: &str| true;
+        folder::grant_confirmed_in(
+            &store,
+            None,
+            above,
+            &preview.identity,
+            GrantSource::Cli,
+            &places,
+            &yes,
+        )
+        .unwrap();
+        let scope = |path: &Path| {
+            let found =
+                resolve_in(&store, None, &identity(path.to_str().unwrap()).unwrap()).unwrap();
+            (found.scope, found.not_inert)
+        };
+        git_in(&repo.join("loose"), &["config", "core.sshCommand", "x"]);
+        assert_eq!(scope(&repo).0, TrustScope::Folder);
+        let (planted, why) = scope(&repo.join("loose"));
+        assert_eq!(planted, TrustScope::None);
+        assert!(why.unwrap().contains("a contained session ran"));
+    }
+
+    #[test]
+    fn what_matters_in_a_nested_repository_asks_and_what_does_not_is_left_alone() {
+        type Change = (&'static str, bool, fn(&Path));
+        let changes: [Change; 9] = [
+            ("a push that sets its branch", false, |old| {
+                git_in(old, &["config", "branch.main.remote", "origin"]);
+                git_in(old, &["config", "branch.main.merge", "refs/heads/main"]);
+            }),
+            ("a name", false, |old| {
+                git_in(old, &["config", "user.name", "Some One"])
+            }),
+            ("a commit", false, |old| {
+                git_in(old, &["commit", "-q", "--allow-empty", "-m", "y"])
+            }),
+            ("a sample hook", false, |old| {
+                fs::create_dir_all(old.join(".git/hooks")).unwrap();
+                fs::write(old.join(".git/hooks/new.sample"), "x").unwrap();
+            }),
+            ("a program", true, |old| {
+                git_in(old, &["config", "filter.c.clean", "x"])
+            }),
+            ("an address", true, |old| {
+                git_in(
+                    old,
+                    &["config", "remote.origin.url", "https://example.invalid/x"],
+                )
+            }),
+            ("a file it includes", true, |old| {
+                fs::write(old.join("team.cfg"), "[alias]\n\tx = y\n").unwrap()
+            }),
+            ("a file that one includes", true, |old| {
+                fs::write(old.join("more.cfg"), "[core]\n\tpager = x\n").unwrap()
+            }),
+            ("a hook", true, |old| {
+                fs::create_dir_all(old.join(".git/hooks")).unwrap();
+                fs::write(old.join(".git/hooks/post-index-change"), "x").unwrap();
+            }),
+        ];
+        for (what, asks, change) in changes {
+            let (_tmp, repo, _) = fixture();
+            let old = repo.join("old");
+            git_in(&old, &["config", "include.path", "../team.cfg"]);
+            fs::write(
+                old.join("team.cfg"),
+                "[includeIf \"gitdir:/nowhere\"]\n\tpath = more.cfg\n",
+            )
+            .unwrap();
+            begin(&repo).unwrap();
+            git_runs(&repo).unwrap();
+            change(&old);
+            assert_eq!(git_runs(&repo).is_err(), asks, "{what}");
+        }
+    }
+
+    /// The app asks for the state again while a prompt is open.
+    #[test]
+    fn looking_again_while_a_prompt_is_open_approves_nothing_new() {
+        let (_tmp, repo, _) = fixture();
+        begin(&repo).unwrap();
+        nest(&repo, "shown");
+        git_in(&repo, &["add", "shown"]);
+        let path = repo.to_str().unwrap();
+        let first = inspect(path).unwrap();
+        let answer = super::super::grant_confirmed(path, &first.identity, &|_, text| {
+            assert!(text.contains("shown") && !text.contains("later"));
+            nest(&repo, "later");
+            git_in(&repo, &["add", "later"]);
+            inspect(path).unwrap();
+            true
+        });
+        assert!(answer.unwrap_err().message().contains("changed while"));
+        assert!(git_runs(&repo).is_err());
+        // And a prompt is not opened for something other than what the app showed.
+        let error = super::super::grant_confirmed(path, &first.identity, &|_, _| {
+            panic!("asked about something else")
+        });
+        assert!(error.is_err());
+    }
+
+    #[test]
+    fn a_prompt_says_how_many_there_are_and_where_all_of_them_are() {
+        let (_tmp, repo, _) = fixture();
+        begin(&repo).unwrap();
+        for n in 10..35 {
+            nest(&repo, &format!("nested-repository-{n}"));
+        }
+        git_in(&repo, &["add", "."]);
+        let path = repo.to_str().unwrap();
+        let preview = inspect(path).unwrap();
+        let reason = preview.not_inert.clone().unwrap();
+        assert!(reason.starts_with("25 new"), "{reason}");
+        assert!(
+            reason.ends_with(" more") && reason.chars().count() <= 120,
+            "{reason}"
+        );
+        super::super::grant_confirmed(path, &preview.identity, &|_, text| {
+            assert!(text.contains("and 15 more"), "{text}");
+            let list = text.split("All 25 are listed in ").nth(1).unwrap();
+            let all = fs::read_to_string(list.trim_end_matches('.')).unwrap();
+            assert_eq!(all.lines().count(), 25);
+            true
+        })
+        .unwrap();
+        git_runs(&repo).unwrap();
     }
 }

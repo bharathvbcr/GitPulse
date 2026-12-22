@@ -392,6 +392,13 @@ pub(crate) fn assess_config(text: &str) -> Result<(), NotInert> {
 /// Every setting in `text`, in file order, with no include followed (an
 /// `include` section is refused outright: nothing here reads another file).
 pub(crate) fn settings(text: &str) -> Result<Vec<Setting>, NotInert> {
+    settings_of(text, false)
+}
+
+#[cfg(unix)]
+/// [`settings`], with `includes` telling whether an `include` section is a setting like any
+/// other. For a caller that reads the included files itself.
+pub(crate) fn settings_of(text: &str, includes: bool) -> Result<Vec<Setting>, NotInert> {
     use gix::config::parse::{EventRef, Events};
     let events = Events::from_bytes(text.as_bytes(), None)
         .map_err(|e| NotInert(format!("config does not parse: {e}")))?;
@@ -420,7 +427,7 @@ pub(crate) fn settings(text: &str) -> Result<Vec<Setting>, NotInert> {
         };
         let name = String::from_utf8_lossy(name).to_ascii_lowercase();
         let subsection = subsection_name.map(|s| String::from_utf8_lossy(s).into_owned());
-        if matches!(name.as_str(), "include" | "includeif") {
+        if !includes && matches!(name.as_str(), "include" | "includeif") {
             return no(format!("config has an [{name}] section"));
         }
         let mut pending: Option<Pending> = None;

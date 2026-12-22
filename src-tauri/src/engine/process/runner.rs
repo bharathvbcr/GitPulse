@@ -228,6 +228,7 @@ pub(crate) fn capture_command_with_env(
     home: Option<&std::ffi::OsStr>,
     source: PathSource,
 ) -> Result<CapturedOutput, CommandError> {
+    crate::repository_trust::contained::before_program(program, args, cwd)?;
     let cmd = build_capture_command_in(program, args, cwd, extra_env, path_var, home, source);
 
     let out = run_bounded(cmd, program, timeout, None)?.require_complete(program)?;
