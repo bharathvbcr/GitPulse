@@ -37,7 +37,8 @@ use crate::engine::git_cli::{
     git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
 };
 use crate::engine::git_writer::{
-    apply_provenance_trailers, is_full_oid, repo_mutation_lock, CommitSessionContext, GitWriter,
+    apply_provenance_trailers, apply_provenance_trailers_with_enabled, is_full_oid,
+    provenance_trailers_enabled, repo_mutation_lock, CommitSessionContext, GitWriter,
 };
 use crate::engine::land_proposals::{
     decide_land, inspect_merge_conflicts_in_quarantine, materialize_resolved_tree_in_quarantine,
@@ -56,7 +57,8 @@ use crate::engine::object_quarantine::{
 };
 use crate::engine::process::{StreamingChild, DEFAULT_TIMEOUT};
 use crate::engine::provenance::{
-    read_commit_trailer_session, read_session_note, write_session_note,
+    read_commit_trailer_session, read_session_note, write_session_note, SessionEpisodeNote,
+    SESSION_NOTES_REF,
 };
 use crate::engine::sqlite_wal::{enter_wal, LEDGER_WAL_PATIENCE};
 use crate::harness::GateArgv;
@@ -2696,6 +2698,14 @@ impl LandQueueRegistry {
             return;
         }
         let repo = batch[0].req.repo.clone();
+        #[cfg(test)]
+        let has_test_scorer = self.devmap_scorer.is_some();
+        #[cfg(not(test))]
+        let has_test_scorer = false;
+        if !has_test_scorer && !crate::codeintel::devmap_db_path(&repo.to_string_lossy()).is_file()
+        {
+            return;
+        }
         let Ok(tip) = read_target_tip(&repo, &key.target_branch) else {
             return;
         };
@@ -5104,6 +5114,9 @@ impl LandQueueRegistry {
         let mut quarantine = QuarantineSession::open(repo, Instant::now() + DEFAULT_TIMEOUT)?;
         let mut cur = tip.to_string();
         let mut cur_tree_oid: Option<String> = None;
+        let mut identity_checked: Option<Result<(), String>> = None;
+        let mut active_hooks_checked: Option<Result<Vec<String>, String>> = None;
+        let mut trailers_enabled: Option<bool> = None;
         let mut members: Vec<usize> = Vec::new();
         let mut member_count_before: HashMap<usize, usize> = HashMap::new();
         let mut landed_as: HashMap<String, String> = HashMap::new();
@@ -5183,12 +5196,15 @@ impl LandQueueRegistry {
 
             let fast_forward = quarantine.is_ancestor(&cur, &req.source_oid)?;
             if req.squash || !fast_forward {
-                if let Err(err) = GitWriter::require_commit_identity(repo) {
+                let id_res = identity_checked.get_or_insert_with(|| {
+                    GitWriter::require_commit_identity(repo).map_err(|e| e.into_message())
+                });
+                if let Err(message) = id_res {
                     steps.push((
                         orig_idx,
                         StepResult::Fail {
                             err: LandError::PermissionDenied {
-                                message: err.into_message(),
+                                message: message.clone(),
                             },
                             tip_independent: true,
                         },
@@ -5302,8 +5318,15 @@ impl LandQueueRegistry {
                 }
             };
 
-            let effective_session = resolve_request_session(repo, req);
-            let cur_tree = quarantine.tree_of(&cur)?;
+            let effective_session = resolve_request_session_in_quarantine(repo, &quarantine, req);
+            let cur_tree = match &cur_tree_oid {
+                Some(tree) => tree.clone(),
+                None => {
+                    let tree = quarantine.tree_of(&cur)?;
+                    cur_tree_oid = Some(tree.clone());
+                    tree
+                }
+            };
             let next_cur = if !req.squash && fast_forward && step_auto_verdicts.is_empty() {
                 req.source_oid.clone()
             } else if req.squash && merged_tree == cur_tree {
@@ -5316,16 +5339,25 @@ impl LandQueueRegistry {
                 ));
                 continue;
             } else {
-                let mut gate = |args: &GateArgv<'_>| harness_policy_gate(repo, args);
-                let hooks =
-                    active_commit_hooks(repo, &mut gate).map_err(|e| LandError::Failed {
-                        message: e.into_message(),
-                    })?;
+                let hooks_res = active_hooks_checked.get_or_insert_with(|| {
+                    let mut gate = |args: &GateArgv<'_>| harness_policy_gate(repo, args);
+                    active_commit_hooks(repo, &mut gate).map_err(|e| e.into_message())
+                });
+                let hooks = match hooks_res {
+                    Ok(hooks) => hooks,
+                    Err(message) => {
+                        return Err(LandError::Failed {
+                            message: message.clone(),
+                        });
+                    }
+                };
                 if !hooks.is_empty() {
                     steps.push((
                         orig_idx,
                         StepResult::Fail {
-                            err: LandError::CommitHooks { hooks },
+                            err: LandError::CommitHooks {
+                                hooks: hooks.clone(),
+                            },
                             tip_independent: false,
                         },
                     ));
@@ -5340,8 +5372,13 @@ impl LandQueueRegistry {
                     None if req.squash => format!("Merge branch '{}' (squashed)", req.branch),
                     None => format!("Merge branch '{}' into {target_branch}", req.branch),
                 };
-                let message =
-                    apply_provenance_trailers(repo, &raw_message, effective_session.as_ref());
+                let enabled = *trailers_enabled
+                    .get_or_insert_with(|| quarantine.provenance_trailers_enabled());
+                let message = apply_provenance_trailers_with_enabled(
+                    enabled,
+                    &raw_message,
+                    effective_session.as_ref(),
+                );
                 let second = if req.squash {
                     None
                 } else {
@@ -5515,6 +5552,46 @@ impl LandQueueRegistry {
     }
 }
 
+/// [`resolve_request_session`] reading the note through the batch's
+/// in-process reader when it can answer, and through git when it cannot.
+fn resolve_request_session_in_quarantine(
+    repo: &Path,
+    quarantine: &QuarantineSession,
+    req: &LandRequest,
+) -> Option<CommitSessionContext> {
+    if let Some(ctx) = explicit_request_session(req) {
+        return Some(ctx);
+    }
+    match quarantine.read_session_note(&req.source_oid) {
+        Some(note) => note
+            .or_else(|| read_commit_trailer_session(repo, &req.source_oid))
+            .and_then(session_context_from_note),
+        None => resolve_request_session(repo, req),
+    }
+}
+
+/// `req.session` when it names a session.
+fn explicit_request_session(req: &LandRequest) -> Option<CommitSessionContext> {
+    req.session
+        .as_ref()
+        .filter(|ctx| !ctx.session_id.trim().is_empty())
+        .cloned()
+}
+
+/// The commit provenance a `SessionEpisodeNote` records, if it names a session.
+fn session_context_from_note(note: SessionEpisodeNote) -> Option<CommitSessionContext> {
+    let sid = note.session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    Some(CommitSessionContext {
+        session_id: sid.to_string(),
+        actor_kind: note.actor_kind,
+        transcript_path: note.transcript_path,
+        summary: note.summary,
+    })
+}
+
 /// Resolves the effective session provenance for a conflict-resolved proposal
 /// landing: prefers explicit `explicit_session`, then a `SessionEpisodeNote` on
 /// `source_commit_oid`, then `Waylode-Session` / `Waylode-Actor` commit trailers
@@ -5597,29 +5674,15 @@ fn resolve_proposal_session(
 /// `waylode_worktree_commit` retain deterministic attribution across merge and
 /// squash landings (never copying `VerificationNote` per owner decision 10).
 fn resolve_request_session(repo: &Path, req: &LandRequest) -> Option<CommitSessionContext> {
-    if let Some(ref ctx) = req.session {
-        if !ctx.session_id.trim().is_empty() {
-            return Some(ctx.clone());
-        }
+    if let Some(ctx) = explicit_request_session(req) {
+        return Some(ctx);
     }
     let repo_str = repo.to_string_lossy();
     read_session_note(&repo_str, &req.source_oid)
         .ok()
         .flatten()
-        .or_else(|| crate::engine::provenance::read_commit_trailer_session(repo, &req.source_oid))
-        .and_then(|note| {
-            let sid = note.session_id.trim();
-            if sid.is_empty() {
-                None
-            } else {
-                Some(CommitSessionContext {
-                    session_id: sid.to_string(),
-                    actor_kind: note.actor_kind,
-                    transcript_path: note.transcript_path,
-                    summary: note.summary,
-                })
-            }
-        })
+        .or_else(|| read_commit_trailer_session(repo, &req.source_oid))
+        .and_then(session_context_from_note)
 }
 
 struct AttemptState {
@@ -7000,6 +7063,729 @@ fn map_integrate_failure(failure: IntegrateFailure) -> LandError {
     }
 }
 
+/// Upper bound on commits traversed during in-process `QuarantineSession::is_ancestor`
+/// before falling back to `git merge-base --is-ancestor` (matches `gix_pool`).
+const MAX_QUARANTINE_ANCESTOR_WALK: usize = 50_000;
+
+static LOOSE_OBJ_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
+struct ResolvedCommitIdent {
+    author_name: String,
+    author_email: String,
+    committer_name: String,
+    committer_email: String,
+}
+
+/// Quarantine-aware in-process `gix` handle reading both `quarantine.path()`
+/// and `<common>/objects`, caching parsed commit headers across the batch, and
+/// writing canonical loose commit objects into `quarantine.path()`.
+/// The config a git child of this session sees (`git config --list -z` run
+/// through the session's own runner, so with the same stripped environment,
+/// system, XDG, home, repository, worktree and included files as the
+/// `git commit-tree` it would stand in for). What a commit written in process
+/// depends on is decided from this, never from gix's reading, which honours
+/// overrides (`GIT_CONFIG_GLOBAL`) that git children never see.
+struct GitChildConfig {
+    /// Last value wins, as for git. `None` is an implicit value (`[commit]
+    /// gpgsign` with no `=`). Keys as git prints them: section and name
+    /// lower-cased, subsection as written.
+    values: HashMap<String, Option<String>>,
+}
+
+impl GitChildConfig {
+    /// Reads it with one bounded git call; `None` when that call fails, so the
+    /// caller leaves the session to git.
+    fn read(quarantine: &ObjectQuarantine, repo: &Path, deadline: Instant) -> Option<Self> {
+        let run = quarantine
+            .run(repo, &["config", "--list", "-z"], deadline)
+            .ok()?;
+        if !run.success {
+            return None;
+        }
+        Self::parse(&run.stdout)
+    }
+
+    fn parse(out: &[u8]) -> Option<Self> {
+        let mut values = HashMap::new();
+        for entry in out.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
+            let entry = std::str::from_utf8(entry).ok()?;
+            match entry.split_once('\n') {
+                Some((key, value)) => values.insert(key.to_string(), Some(value.to_string())),
+                None => values.insert(entry.to_string(), None),
+            };
+        }
+        Some(Self { values })
+    }
+
+    /// `Some(None)` for an implicit value, `None` when unset.
+    fn get(&self, key: &str) -> Option<Option<&str>> {
+        self.values.get(key).map(Option::as_deref)
+    }
+
+    /// A string setting, trimmed; an implicit one reads as empty.
+    fn string(&self, key: &str) -> Option<String> {
+        self.get(key)
+            .map(|value| value.unwrap_or_default().trim().to_string())
+    }
+
+    /// Git's boolean reading: `None` when the value is not one git accepts.
+    fn boolean(&self, key: &str) -> Option<Option<bool>> {
+        self.get(key).map(|value| match value {
+            None => Some(true),
+            Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "on" => Some(true),
+                "false" | "no" | "off" | "" => Some(false),
+                number => number.parse::<i64>().ok().map(|n| n != 0),
+            },
+        })
+    }
+}
+
+struct QuarantineGix {
+    repo: gix::Repository,
+    quarantine_odb: gix::odb::Handle,
+    quarantine_dir: PathBuf,
+    commits: HashMap<gix::ObjectId, (gix::ObjectId, Vec<gix::ObjectId>)>,
+    can_write_commits: bool,
+    ident: Option<ResolvedCommitIdent>,
+    provenance_trailers: bool,
+    session_notes: SessionNotes,
+}
+
+/// What the in-process reader knows about the session notes ref: absent (so
+/// no commit has a note), its tree, or present but unreadable here, in which
+/// case every note read is left to git.
+#[derive(Clone, Copy, Debug)]
+enum SessionNotes {
+    Absent,
+    Tree(gix::ObjectId),
+    Unreadable,
+}
+
+impl QuarantineGix {
+    fn try_open(
+        repo_path: &Path,
+        quarantine_dir: &Path,
+        common_dir: &Path,
+        child_config: Option<&GitChildConfig>,
+    ) -> Result<Option<Self>, LandError> {
+        let Some(child_config) = child_config else {
+            return Ok(None);
+        };
+        let Some(repo) =
+            crate::engine::gix_pool::open_repo(repo_path, "gix quarantine").map_err(|e| {
+                LandError::Failed {
+                    message: e.into_message(),
+                }
+            })?
+        else {
+            return Ok(None);
+        };
+        if has_quarantine_gix_blockers(&repo, common_dir) {
+            return Ok(None);
+        }
+        let Ok(quarantine_odb) = gix::odb::at(quarantine_dir, gix::hash::Kind::Sha1) else {
+            return Ok(None);
+        };
+
+        // Fail closed on any truthy or unparseable `commit.gpgsign` setting so
+        // those repositories always fall back to `git commit-tree`. That is where
+        // signing would be added: `commit-tree` does not sign on its own.
+        let gpgsign_active = child_config
+            .boolean("commit.gpgsign")
+            .is_some_and(|value| value != Some(false));
+        let encoding_ok = match child_config.get("i18n.commitencoding") {
+            Some(Some(enc)) => {
+                // Git writes a header for every other value, an empty one too.
+                enc.eq_ignore_ascii_case("utf-8") || enc.eq_ignore_ascii_case("utf8")
+            }
+            Some(None) => false,
+            None => true,
+        };
+        // `user.useConfigOnly` makes git refuse an identity it would otherwise
+        // take from `EMAIL` or the account; rather than model which, any value
+        // but false leaves commits to git.
+        let config_only = child_config
+            .boolean("user.useconfigonly")
+            .is_some_and(|value| value != Some(false));
+        let ident = if !gpgsign_active && encoding_ok && !config_only {
+            resolve_commit_ident_in_process(child_config)
+        } else {
+            None
+        };
+        let can_write_commits = !gpgsign_active && encoding_ok && ident.is_some();
+        let provenance_trailers = child_config
+            .boolean("waylode.provenancetrailers")
+            .is_some_and(|value| value == Some(true));
+        let session_notes = match repo.try_find_reference(SESSION_NOTES_REF) {
+            Ok(None) => SessionNotes::Absent,
+            Ok(Some(mut reference)) => reference
+                .peel_to_commit()
+                .ok()
+                .and_then(|commit| commit.tree_id().ok().map(|id| id.detach()))
+                .map_or(SessionNotes::Unreadable, SessionNotes::Tree),
+            Err(_) => SessionNotes::Unreadable,
+        };
+
+        Ok(Some(Self {
+            repo,
+            quarantine_odb,
+            quarantine_dir: quarantine_dir.to_path_buf(),
+            commits: HashMap::new(),
+            can_write_commits,
+            ident,
+            provenance_trailers,
+            session_notes,
+        }))
+    }
+
+    fn load_commit_meta(
+        &mut self,
+        oid: gix::ObjectId,
+    ) -> Option<(gix::ObjectId, Vec<gix::ObjectId>)> {
+        if let Some(meta) = self.commits.get(&oid) {
+            return Some(meta.clone());
+        }
+        use gix::objs::Find;
+        let mut buf = Vec::new();
+        if let Some(data) = self.quarantine_odb.try_find(&oid, &mut buf).ok()? {
+            if data.kind == gix::object::Kind::Commit {
+                let commit =
+                    gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+                let tree = commit.tree();
+                let parents: Vec<gix::ObjectId> = commit.parents().collect();
+                let meta = (tree, parents);
+                self.commits.insert(oid, meta.clone());
+                return Some(meta);
+            }
+            return None;
+        }
+        if let Some(obj) = self.repo.try_find_object(oid).ok()? {
+            if obj.kind == gix::object::Kind::Commit {
+                let commit = obj.try_into_commit().ok()?;
+                let tree = commit.tree_id().ok()?.detach();
+                let parents: Vec<gix::ObjectId> =
+                    commit.parent_ids().map(|id| id.detach()).collect();
+                let meta = (tree, parents);
+                self.commits.insert(oid, meta.clone());
+                return Some(meta);
+            }
+        }
+        None
+    }
+
+    fn commit_exists(&mut self, oid_hex: &str) -> Option<bool> {
+        #[cfg(test)]
+        if crate::engine::process::forced_failure_matches_arg("rev-parse") {
+            return None;
+        }
+        let oid = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
+        if self.commits.contains_key(&oid) {
+            return Some(true);
+        }
+        use gix::objs::Find;
+        let mut buf = Vec::new();
+        if let Some(data) = self.quarantine_odb.try_find(&oid, &mut buf).ok()? {
+            return match data.kind {
+                gix::object::Kind::Commit => {
+                    if let Ok(commit) =
+                        gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1)
+                    {
+                        let tree = commit.tree();
+                        let parents: Vec<gix::ObjectId> = commit.parents().collect();
+                        self.commits.insert(oid, (tree, parents));
+                    }
+                    Some(true)
+                }
+                gix::object::Kind::Tag => None,
+                _ => Some(false),
+            };
+        }
+        match self.repo.try_find_object(oid) {
+            Ok(Some(obj)) => match obj.kind {
+                gix::object::Kind::Commit => {
+                    if let Ok(commit) = obj.try_into_commit() {
+                        if let Ok(tree) = commit.tree_id() {
+                            let parents: Vec<gix::ObjectId> =
+                                commit.parent_ids().map(|id| id.detach()).collect();
+                            self.commits.insert(oid, (tree.detach(), parents));
+                        }
+                    }
+                    Some(true)
+                }
+                gix::object::Kind::Tag => None,
+                _ => Some(false),
+            },
+            // Git may still find it: in a partial clone it fetches the commit.
+            Ok(None) | Err(_) => None,
+        }
+    }
+
+    fn tree_of(&mut self, oid_hex: &str) -> Option<String> {
+        #[cfg(test)]
+        if crate::engine::process::forced_failure_matches_arg("rev-parse") {
+            return None;
+        }
+        let oid = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
+        let (tree, _) = self.load_commit_meta(oid)?;
+        Some(tree.to_hex().to_string())
+    }
+
+    fn is_ancestor(&mut self, ancestor_hex: &str, descendant_hex: &str) -> Option<bool> {
+        #[cfg(test)]
+        if crate::engine::process::forced_failure_matches_arg("merge-base") {
+            return None;
+        }
+        let ancestor = gix::ObjectId::from_hex(ancestor_hex.as_bytes()).ok()?;
+        let descendant = gix::ObjectId::from_hex(descendant_hex.as_bytes()).ok()?;
+        self.load_commit_meta(ancestor)?;
+        self.load_commit_meta(descendant)?;
+        if ancestor == descendant {
+            return Some(true);
+        }
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(descendant);
+        queue.push_back(descendant);
+        while let Some(current) = queue.pop_front() {
+            let (_, parents) = self.load_commit_meta(current)?;
+            for parent in parents {
+                if parent == ancestor {
+                    return Some(true);
+                }
+                if visited.insert(parent) {
+                    if visited.len() > MAX_QUARANTINE_ANCESTOR_WALK {
+                        return None;
+                    }
+                    queue.push_back(parent);
+                }
+            }
+        }
+        Some(false)
+    }
+
+    fn commit_tree(
+        &mut self,
+        tree: &str,
+        first_parent: &str,
+        second_parent: Option<&str>,
+        message: &str,
+    ) -> Result<Option<String>, LandError> {
+        #[cfg(test)]
+        if crate::engine::process::forced_failure_matches_arg("commit-tree") {
+            return Ok(None);
+        }
+        if !self.can_write_commits {
+            return Ok(None);
+        }
+        let Some(ident) = self.ident.clone() else {
+            return Ok(None);
+        };
+        let Ok(tree_oid) = gix::ObjectId::from_hex(tree.as_bytes()) else {
+            return Ok(None);
+        };
+        let Ok(p1_oid) = gix::ObjectId::from_hex(first_parent.as_bytes()) else {
+            return Ok(None);
+        };
+        let p2_oid = match second_parent {
+            Some(s) => match gix::ObjectId::from_hex(s.as_bytes()) {
+                Ok(oid) => Some(oid),
+                Err(_) => return Ok(None),
+            },
+            None => None,
+        };
+        // `git commit-tree` refuses a NUL in the message, a tree that is not a
+        // tree and a parent that is not a commit; leave each of those, and any
+        // object this reader cannot find, to git so it answers as it always has.
+        if message.contains('\0') || self.object_kind(tree_oid) != Some(gix::object::Kind::Tree) {
+            return Ok(None);
+        }
+        if std::iter::once(p1_oid)
+            .chain(p2_oid)
+            .any(|parent| self.load_commit_meta(parent).is_none())
+        {
+            return Ok(None);
+        }
+        let now = gix::date::Time::now_local_or_utc();
+        let Some(author_time) = resolve_env_git_time("GIT_AUTHOR_DATE", now) else {
+            return Ok(None);
+        };
+        let Some(committer_time) = resolve_env_git_time("GIT_COMMITTER_DATE", now) else {
+            return Ok(None);
+        };
+
+        let mut body = Vec::with_capacity(256 + message.len());
+        let _ = writeln!(body, "tree {tree_oid}");
+        let _ = writeln!(body, "parent {p1_oid}");
+        if let Some(second) = p2_oid {
+            let _ = writeln!(body, "parent {second}");
+        }
+        let _ = writeln!(
+            body,
+            "author {} <{}> {}",
+            ident.author_name,
+            ident.author_email,
+            format_git_time(author_time)
+        );
+        let _ = writeln!(
+            body,
+            "committer {} <{}> {}",
+            ident.committer_name,
+            ident.committer_email,
+            format_git_time(committer_time)
+        );
+        body.push(b'\n');
+        body.extend_from_slice(message.as_bytes());
+        if !message.is_empty() && !message.ends_with('\n') {
+            body.push(b'\n');
+        }
+
+        let header = format!("commit {}\0", body.len());
+        let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+        hasher.update(header.as_bytes());
+        hasher.update(&body);
+        let oid = hasher.try_finalize().map_err(|e| LandError::Failed {
+            message: format!("commit SHA-1 hash failed: {e}"),
+        })?;
+        let oid_hex = oid.to_hex().to_string();
+
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(header.as_bytes())
+            .and_then(|()| encoder.write_all(&body))
+            .map_err(|e| LandError::Failed {
+                message: format!("commit zlib compression failed: {e}"),
+            })?;
+        let compressed = encoder.finish().map_err(|e| LandError::Failed {
+            message: format!("commit zlib finish failed: {e}"),
+        })?;
+
+        write_loose_object_atomic(&self.quarantine_dir, &oid_hex, &compressed)?;
+
+        let mut parents = Vec::with_capacity(if p2_oid.is_some() { 2 } else { 1 });
+        parents.push(p1_oid);
+        if let Some(p2) = p2_oid {
+            parents.push(p2);
+        }
+        self.commits.insert(oid, (tree_oid, parents));
+        Ok(Some(oid_hex))
+    }
+
+    /// The kind of `oid` in the quarantine or the repository; `None` when it
+    /// is in neither or could not be read.
+    fn object_kind(&self, oid: gix::ObjectId) -> Option<gix::object::Kind> {
+        use gix::objs::Find;
+        let mut buf = Vec::new();
+        if let Some(data) = self.quarantine_odb.try_find(&oid, &mut buf).ok()? {
+            return Some(data.kind);
+        }
+        self.repo
+            .try_find_object(oid)
+            .ok()?
+            .map(|object| object.kind)
+    }
+
+    fn read_session_note(&self, commit_oid: &str) -> Option<Option<SessionEpisodeNote>> {
+        let tree_oid = match self.session_notes {
+            SessionNotes::Absent => return Some(None),
+            SessionNotes::Unreadable => return None,
+            SessionNotes::Tree(tree_oid) => tree_oid,
+        };
+        if commit_oid.len() != 40 {
+            return None;
+        }
+        let tree = self.repo.find_tree(tree_oid).ok()?;
+        let candidates = [
+            commit_oid.to_string(),
+            format!("{}/{}", &commit_oid[..2], &commit_oid[2..]),
+            format!(
+                "{}/{}/{}",
+                &commit_oid[..2],
+                &commit_oid[2..4],
+                &commit_oid[4..]
+            ),
+            format!(
+                "{}/{}/{}/{}",
+                &commit_oid[..2],
+                &commit_oid[2..4],
+                &commit_oid[4..6],
+                &commit_oid[6..]
+            ),
+        ];
+        for rel in &candidates {
+            // A subtree that cannot be read is not "no note": git is asked.
+            if let Some(entry) = tree.lookup_entry_by_path(Path::new(rel)).ok()? {
+                let obj = entry.object().ok()?;
+                let note = serde_json::from_slice::<SessionEpisodeNote>(&obj.data).ok();
+                return Some(note);
+            }
+        }
+        Some(None)
+    }
+}
+
+/// Process environment names that can make the in-process reader see a
+/// different repository, config, object set or history than the git children
+/// it stands in for: git children have the location, config and shallow names
+/// stripped (`engine::process::env`) while this process might honour them, and
+/// git honours the replace and graft switches this reader does not model.
+/// `GIT_CONFIG_SYSTEM` is judged with `GIT_CONFIG_NOSYSTEM`, in
+/// [`process_git_env_diverges_from_git_children`]. `GIT_CONFIG_GLOBAL` is left
+/// to the reads: what a commit written here depends on (signing, identity,
+/// encoding, trailers) is taken from git's own answer, [`GitChildConfig`].
+const GIX_DIVERGENT_GIT_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_SHALLOW_FILE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_GRAFT_FILE",
+];
+const GIX_DIVERGENT_GIT_ENV_PREFIXES: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
+
+/// Whether this process's environment could make the in-process reader see
+/// other config, objects or history than a git child (which runs with the
+/// injected names stripped) would. Anything it cannot settle counts.
+pub(super) fn process_git_env_diverges_from_git_children() -> bool {
+    if std::env::vars_os().any(|(name, _)| {
+        let name = name.to_string_lossy().to_ascii_uppercase();
+        GIX_DIVERGENT_GIT_ENV.contains(&name.as_str())
+            || GIX_DIVERGENT_GIT_ENV_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+    }) {
+        return true;
+    }
+    // A git child reads the system config unless `GIT_CONFIG_NOSYSTEM` (which
+    // it keeps) says not to, so a system override matters only without it.
+    let nosystem = std::env::var("GIT_CONFIG_NOSYSTEM").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    std::env::var_os("GIT_CONFIG_SYSTEM").is_some() && !nosystem
+}
+
+/// Whether the in-process reader could answer differently from git here, so
+/// the whole session goes to git. Anything it cannot read counts as a blocker.
+fn has_quarantine_gix_blockers(repo: &gix::Repository, common_dir: &Path) -> bool {
+    if repo.object_hash() != gix::hash::Kind::Sha1 {
+        return true;
+    }
+    if process_git_env_diverges_from_git_children() {
+        return true;
+    }
+    let present_or_unreadable = |path: PathBuf| match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    };
+    if present_or_unreadable(common_dir.join("shallow"))
+        || present_or_unreadable(common_dir.join("info").join("grafts"))
+    {
+        return true;
+    }
+    match std::fs::read_dir(common_dir.join("refs").join("replace")) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return true;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
+    }
+    let Ok(refs) = repo.references() else {
+        return true;
+    };
+    let Ok(mut replace_refs) = refs.prefixed("refs/replace/") else {
+        return true;
+    };
+    replace_refs.next().is_some()
+}
+
+fn is_clean_git_ident_part(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.bytes()
+        .any(|b| matches!(b, b'<' | b'>' | b'\n' | b'\r' | b'\0'))
+    {
+        return false;
+    }
+    let is_crud = |b: u8| {
+        b <= 0x20
+            || matches!(
+                b,
+                b'.' | b',' | b':' | b';' | b'<' | b'>' | b'"' | b'\\' | b'\''
+            )
+    };
+    let bytes = s.as_bytes();
+    !is_crud(bytes[0]) && !is_crud(bytes[bytes.len() - 1])
+}
+
+fn resolve_ident_field(
+    env_key: &str,
+    primary_cfg: &str,
+    fallback_cfg: &str,
+    email_env_fallback: Option<&str>,
+    config: &GitChildConfig,
+) -> Option<String> {
+    if let Some(val) = std::env::var_os(env_key) {
+        // Git writes the variable's bytes; one that is not Unicode is left to it.
+        let val = val.into_string().ok()?;
+        let trimmed = val.trim();
+        return if is_clean_git_ident_part(trimmed) {
+            Some(trimmed.to_string())
+        } else {
+            None
+        };
+    }
+    let cfg_str = |key: &str| config.string(key);
+    if let Some(v) = cfg_str(primary_cfg).filter(|v| !v.is_empty()) {
+        return is_clean_git_ident_part(&v).then_some(v);
+    }
+    match cfg_str(fallback_cfg) {
+        Some(v) => is_clean_git_ident_part(&v).then_some(v),
+        None => email_env_fallback
+            .and_then(|k| std::env::var(k).ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| is_clean_git_ident_part(v)),
+    }
+}
+
+fn resolve_commit_ident_in_process(config: &GitChildConfig) -> Option<ResolvedCommitIdent> {
+    let author_name =
+        resolve_ident_field("GIT_AUTHOR_NAME", "author.name", "user.name", None, config)?;
+    let author_email = resolve_ident_field(
+        "GIT_AUTHOR_EMAIL",
+        "author.email",
+        "user.email",
+        Some("EMAIL"),
+        config,
+    )?;
+    let committer_name = resolve_ident_field(
+        "GIT_COMMITTER_NAME",
+        "committer.name",
+        "user.name",
+        None,
+        config,
+    )?;
+    let committer_email = resolve_ident_field(
+        "GIT_COMMITTER_EMAIL",
+        "committer.email",
+        "user.email",
+        Some("EMAIL"),
+        config,
+    )?;
+    Some(ResolvedCommitIdent {
+        author_name,
+        author_email,
+        committer_name,
+        committer_email,
+    })
+}
+
+/// The commit time from `env_key` (`GIT_AUTHOR_DATE`, `GIT_COMMITTER_DATE`),
+/// or `default_now` when it is unset. Only git's own raw form, `<seconds>
+/// <+|-><hhmm>`, is read here: git reads every other form its own way (a bare
+/// number or a date without a zone takes the local zone, approxidate accepts
+/// what no other parser does), so `None` leaves the commit to git.
+fn resolve_env_git_time(env_key: &str, default_now: gix::date::Time) -> Option<gix::date::Time> {
+    match std::env::var(env_key) {
+        Ok(raw) => parse_raw_git_time(raw.trim()),
+        Err(std::env::VarError::NotPresent) => Some(default_now),
+        Err(std::env::VarError::NotUnicode(_)) => None,
+    }
+}
+
+/// `<seconds> <+|-><hhmm>`, with minutes under 60 and hours under 24 so the
+/// zone is written back exactly as given.
+fn parse_raw_git_time(raw: &str) -> Option<gix::date::Time> {
+    let (seconds, zone) = raw.split_once(' ')?;
+    if seconds.is_empty() || !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seconds = seconds.parse::<i64>().ok()?;
+    // Git refuses shorter numbers and dates it holds to be too far off.
+    if !(100_000_000..=4_102_444_799).contains(&seconds) {
+        return None;
+    }
+    let zone = zone.as_bytes();
+    if zone.len() != 5 || !zone[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let sign = match zone[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let digit = |i: usize| i32::from(zone[i] - b'0');
+    let (hours, minutes) = (digit(1) * 10 + digit(2), digit(3) * 10 + digit(4));
+    if hours >= 24 || minutes >= 60 {
+        return None;
+    }
+    Some(gix::date::Time {
+        seconds,
+        offset: sign * (hours * 60 + minutes) * 60,
+    })
+}
+
+fn format_git_time(time: gix::date::Time) -> String {
+    let sign = if time.offset < 0 { '-' } else { '+' };
+    let abs_mins = (time.offset / 60).unsigned_abs();
+    let hours = abs_mins / 60;
+    let mins = abs_mins % 60;
+    format!("{} {sign}{hours:02}{mins:02}", time.seconds)
+}
+
+fn write_loose_object_atomic(
+    quarantine_dir: &Path,
+    oid_hex: &str,
+    compressed: &[u8],
+) -> Result<(), LandError> {
+    let fanout_dir = quarantine_dir.join(&oid_hex[..2]);
+    std::fs::create_dir_all(&fanout_dir).map_err(|e| LandError::Failed {
+        message: format!("failed creating quarantine fanout dir: {e}"),
+    })?;
+    let final_path = fanout_dir.join(&oid_hex[2..]);
+    if final_path.exists() {
+        return Ok(());
+    }
+    let seq = LOOSE_OBJ_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = fanout_dir.join(format!("tmp_obj_{}_{seq}", std::process::id()));
+    {
+        let mut file = std::fs::File::create(&tmp_path).map_err(|e| LandError::Failed {
+            message: format!("failed creating quarantine loose object temp file: {e}"),
+        })?;
+        file.write_all(compressed).map_err(|e| LandError::Failed {
+            message: format!("failed writing quarantine loose object: {e}"),
+        })?;
+    }
+    match std::fs::rename(&tmp_path, &final_path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            if final_path.exists() {
+                Ok(())
+            } else {
+                Err(LandError::Failed {
+                    message: format!("failed installing quarantine loose object: {err}"),
+                })
+            }
+        }
+    }
+}
+
 /// Single `ObjectQuarantine` + batch-scoped `git merge-tree --stdin` stream
 /// used for one batch rebuild attempt, packing newly written objects once.
 struct QuarantineSession {
@@ -7011,6 +7797,7 @@ struct QuarantineSession {
     stream: Option<QuarantinedMergeStream>,
     respawns: usize,
     single_shot: bool,
+    gix: Option<QuarantineGix>,
 }
 
 struct QuarantinedMergeStream {
@@ -7029,11 +7816,10 @@ impl Drop for QuarantinedMergeStream {
 
 impl QuarantineSession {
     fn open(repo: &Path, deadline: Instant) -> Result<Self, LandError> {
-        let common_objects = resolve_git_common_dir(repo)
-            .map_err(|e| LandError::Failed {
-                message: e.into_message(),
-            })?
-            .join("objects");
+        let common_dir = resolve_git_common_dir(repo).map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?;
+        let common_objects = common_dir.join("objects");
         let alternates =
             std::env::join_paths([&common_objects]).map_err(|e| LandError::Failed {
                 message: format!("alternates: {e}"),
@@ -7041,6 +7827,9 @@ impl QuarantineSession {
         let quarantine = ObjectQuarantine::new(repo).map_err(|e| LandError::Failed {
             message: e.to_string(),
         })?;
+        let child_config = GitChildConfig::read(&quarantine, repo, deadline);
+        let gix =
+            QuarantineGix::try_open(repo, quarantine.path(), &common_dir, child_config.as_ref())?;
         Ok(Self {
             repo: repo.to_path_buf(),
             quarantine,
@@ -7050,7 +7839,31 @@ impl QuarantineSession {
             stream: None,
             respawns: 0,
             single_shot: false,
+            gix,
         })
+    }
+
+    #[cfg(test)]
+    fn uses_gix_reads(&self) -> bool {
+        self.gix.is_some()
+    }
+
+    #[cfg(test)]
+    fn uses_gix_commit_write(&self) -> bool {
+        self.gix.as_ref().is_some_and(|g| g.can_write_commits)
+    }
+
+    fn provenance_trailers_enabled(&self) -> bool {
+        match &self.gix {
+            Some(gix) => gix.provenance_trailers,
+            None => provenance_trailers_enabled(&self.repo),
+        }
+    }
+
+    fn read_session_note(&self, commit_oid: &str) -> Option<Option<SessionEpisodeNote>> {
+        self.gix
+            .as_ref()
+            .and_then(|gix| gix.read_session_note(commit_oid))
     }
 
     #[cfg_attr(not(feature = "research-speculative-train"), allow(dead_code))]
@@ -7094,7 +7907,12 @@ impl QuarantineSession {
             .collect())
     }
 
-    fn commit_exists(&self, oid: &str) -> Result<bool, LandError> {
+    fn commit_exists(&mut self, oid: &str) -> Result<bool, LandError> {
+        if let Some(gix) = self.gix.as_mut() {
+            if let Some(exists) = gix.commit_exists(oid) {
+                return Ok(exists);
+            }
+        }
         let spec = format!("{oid}^{{commit}}");
         let run = self
             .quarantine
@@ -7109,9 +7927,14 @@ impl QuarantineSession {
         Ok(run.success)
     }
 
-    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, LandError> {
+    fn is_ancestor(&mut self, ancestor: &str, descendant: &str) -> Result<bool, LandError> {
         if ancestor == descendant {
             return Ok(true);
+        }
+        if let Some(gix) = self.gix.as_mut() {
+            if let Some(ans) = gix.is_ancestor(ancestor, descendant) {
+                return Ok(ans);
+            }
         }
         let run = self
             .quarantine
@@ -7135,7 +7958,12 @@ impl QuarantineSession {
         }
     }
 
-    fn tree_of(&self, oid: &str) -> Result<String, LandError> {
+    fn tree_of(&mut self, oid: &str) -> Result<String, LandError> {
+        if let Some(gix) = self.gix.as_mut() {
+            if let Some(tree) = gix.tree_of(oid) {
+                return Ok(tree);
+            }
+        }
         let spec = format!("{oid}^{{tree}}");
         let run = self
             .quarantine
@@ -7161,12 +7989,17 @@ impl QuarantineSession {
     }
 
     fn commit_tree(
-        &self,
+        &mut self,
         tree: &str,
         first_parent: &str,
         second_parent: Option<&str>,
         message: &str,
     ) -> Result<String, LandError> {
+        if let Some(gix) = self.gix.as_mut() {
+            if let Some(oid) = gix.commit_tree(tree, first_parent, second_parent, message)? {
+                return Ok(oid);
+            }
+        }
         let mut owned = vec![
             "commit-tree".to_string(),
             tree.to_string(),
@@ -12660,7 +13493,8 @@ qa = "require_full_suite"
     }
 
     /// Lands `n` lanes on `target` with the real selection, `per_batch` at a time,
-    /// and returns for each check, in order, whether it ran a selection.
+    /// and returns for each check, in order, whether it ran a selection. Every lane
+    /// but `bad` must land: one refused before its check leaves no check to see.
     fn narrowed_checks(target: &str, n: usize, per_batch: usize, bad: Option<usize>) -> Vec<bool> {
         let files: Vec<(String, String, String)> = (0..n)
             .map(|i| {
@@ -12719,8 +13553,20 @@ qa = "require_full_suite"
             },
             verifier,
         ));
-        for batch in reqs.chunks(per_batch) {
-            submit_batch_within_limit(&registry, batch.to_vec());
+        let outcomes = reqs
+            .chunks(per_batch)
+            .flat_map(|batch| submit_batch_within_limit(&registry, batch.to_vec()));
+        for (i, outcome) in outcomes.enumerate() {
+            let as_expected = match &outcome {
+                Ok(_) => bad != Some(i),
+                Err(error) => {
+                    bad == Some(i) && error.to_string().contains(&format!("unit_{i} is bad"))
+                }
+            };
+            assert!(
+                as_expected,
+                "lane {i} on {target}, bad {bad:?}: {outcome:?}"
+            );
         }
         let checks = checks.lock().unwrap().clone();
         eprintln!("{n} lanes on {target}, {per_batch} at a time, bad {bad:?}: {checks:?}");
@@ -16738,6 +17584,1028 @@ qa = "require_full_suite"
     }
 
     #[test]
+    fn in_process_commit_tree_matches_git_and_passes_fsck_strict() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let b1 = make_branch_commit(repo, "feat-a", "a.txt", "alpha\n", &base);
+        let b2 = make_branch_commit(repo, "feat-b", "b.txt", "beta\n", &base);
+        let merged_tree = git(repo, &["merge-tree", "--write-tree", &b1, &b2]);
+
+        let fixed_ts = "1700000000 +0000";
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GIT_AUTHOR_DATE", fixed_ts)
+            .set("GIT_COMMITTER_DATE", fixed_ts)
+            .set("GIT_AUTHOR_NAME", "Waylode Tester")
+            .set("GIT_AUTHOR_EMAIL", "tester@waylode.dev")
+            .set("GIT_COMMITTER_NAME", "Waylode Tester")
+            .set("GIT_COMMITTER_EMAIL", "tester@waylode.dev");
+
+        let merge_msg =
+            "Merge branch 'feat-b' into main\n\nWaylode-Session: sess-1\nWaylode-Actor: agent";
+        let squash_msg = "Merge branch 'feat-a' (squashed)";
+
+        // Reference commits from real `git commit-tree` (in the main ODB, before quarantine).
+        let expected_merge_oid = git(
+            repo,
+            &[
+                "commit-tree",
+                &merged_tree,
+                "-p",
+                &b1,
+                "-p",
+                &b2,
+                "-m",
+                merge_msg,
+            ],
+        );
+        let expected_merge_raw = git_captured(repo, &["cat-file", "commit", &expected_merge_oid])
+            .unwrap()
+            .stdout;
+
+        let expected_squash_oid = git(
+            repo,
+            &["commit-tree", &merged_tree, "-p", &b1, "-m", squash_msg],
+        );
+        let expected_squash_raw = git_captured(repo, &["cat-file", "commit", &expected_squash_oid])
+            .unwrap()
+            .stdout;
+
+        // Now write identical commits in-process into a fresh quarantine, migrate via pack_and_migrate,
+        // and verify OID parity, raw byte parity, and `git fsck --strict`.
+        let mut session =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(session.uses_gix_reads());
+        assert!(session.uses_gix_commit_write());
+
+        let spawns_before = crate::engine::process::spawn_log::spawns_in(repo).len();
+        assert!(session.commit_exists(&b1).unwrap());
+        assert!(session.commit_exists(&b2).unwrap());
+        assert!(session.is_ancestor(&base, &b1).unwrap());
+        assert!(!session.is_ancestor(&b1, &b2).unwrap());
+        let actual_merge_oid = session
+            .commit_tree(&merged_tree, &b1, Some(&b2), merge_msg)
+            .unwrap();
+        let actual_squash_oid = session
+            .commit_tree(&merged_tree, &b1, None, squash_msg)
+            .unwrap();
+        // Verify ancestry and tree_of work immediately against in-process quarantine commits.
+        assert!(session.is_ancestor(&b1, &actual_merge_oid).unwrap());
+        assert!(session.is_ancestor(&b2, &actual_merge_oid).unwrap());
+        assert_eq!(session.tree_of(&actual_merge_oid).unwrap(), merged_tree);
+        let spawns_after = crate::engine::process::spawn_log::spawns_in(repo).len();
+        assert_eq!(
+            spawns_after, spawns_before,
+            "in-process quarantine reads and commit_tree must spawn zero git processes"
+        );
+
+        assert_eq!(
+            actual_merge_oid, expected_merge_oid,
+            "in-process merge commit OID must match git commit-tree"
+        );
+        assert_eq!(
+            actual_squash_oid, expected_squash_oid,
+            "in-process squash commit OID must match git commit-tree"
+        );
+
+        session.pack_and_migrate().unwrap();
+        drop(session);
+
+        let migrated_merge_raw = git_captured(repo, &["cat-file", "commit", &actual_merge_oid])
+            .unwrap()
+            .stdout;
+        assert_eq!(migrated_merge_raw, expected_merge_raw);
+        let migrated_squash_raw = git_captured(repo, &["cat-file", "commit", &actual_squash_oid])
+            .unwrap()
+            .stdout;
+        assert_eq!(migrated_squash_raw, expected_squash_raw);
+
+        let fsck = git_captured(repo, &["fsck", "--strict"]).unwrap();
+        assert!(
+            fsck.success,
+            "git fsck --strict failed: {}",
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+    }
+
+    fn common_dir_of(repo: &Path) -> PathBuf {
+        PathBuf::from(git(
+            repo,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ))
+    }
+
+    /// A ref store that cannot be read may hide replace refs, so the
+    /// in-process reader must step aside for git rather than read it as "no
+    /// replacements".
+    #[test]
+    fn quarantine_gix_blockers_fail_closed_when_refs_cannot_be_read() {
+        let _serial = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        let common = common_dir_of(repo);
+        let gix_repo = gix::open(repo).expect("gix opens the repository");
+        assert!(
+            !has_quarantine_gix_blockers(&gix_repo, &common),
+            "a plain repository must leave the in-process reader on"
+        );
+
+        std::fs::create_dir_all(common.join("packed-refs")).unwrap();
+        let gix_repo = gix::open(repo).expect("gix opens the repository");
+        assert!(
+            has_quarantine_gix_blockers(&gix_repo, &common),
+            "an unreadable packed-refs must count as a blocker"
+        );
+        std::fs::remove_dir_all(common.join("packed-refs")).unwrap();
+
+        std::fs::write(common.join("refs").join("replace"), "not a directory\n").unwrap();
+        let gix_repo = gix::open(repo).expect("gix opens the repository");
+        assert!(
+            has_quarantine_gix_blockers(&gix_repo, &common),
+            "a refs/replace that cannot be listed must count as a blocker"
+        );
+    }
+
+    /// git honours `GIT_REPLACE_REF_BASE` (it is not stripped from git
+    /// children), so replacements under another base change what git reads;
+    /// the in-process reader, which only looks under `refs/replace/`, must not
+    /// answer for it.
+    #[test]
+    fn quarantine_gix_steps_aside_for_a_relocated_replace_ref_base() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let other = make_branch_commit(repo, "rr-other", "rr.txt", "rr\n", &base);
+        git(
+            repo,
+            &["update-ref", &format!("refs/alt-replace/{base}"), &other],
+        );
+        let plain =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(
+            plain.uses_gix_reads(),
+            "without the switch the in-process reader stays on"
+        );
+        drop(plain);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GIT_REPLACE_REF_BASE", "refs/alt-replace/");
+        let session =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(
+            !session.uses_gix_reads(),
+            "replacements under GIT_REPLACE_REF_BASE must send reads to git"
+        );
+    }
+
+    /// git children never see `GIT_CONFIG_*` (they are stripped), so git signs
+    /// here per the repository's `commit.gpgsign`; an override the in-process
+    /// reader might honour must not let it write the commit unsigned.
+    #[test]
+    fn quarantine_gix_leaves_commits_to_git_when_the_process_env_carries_config() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        git(repo, &["config", "commit.gpgsign", "true"]);
+        let plain =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(
+            plain.uses_gix_reads() && !plain.uses_gix_commit_write(),
+            "without an override the reader stays on and the signed repository commits through git"
+        );
+        drop(plain);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GIT_CONFIG_COUNT", "1")
+            .set("GIT_CONFIG_KEY_0", "commit.gpgsign")
+            .set("GIT_CONFIG_VALUE_0", "false");
+        let session =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(
+            !session.uses_gix_commit_write() && !session.uses_gix_reads(),
+            "a process-env config override git never sees must not unlock in-process commit writes"
+        );
+    }
+
+    /// `git commit-tree` takes its identity from the config git children see
+    /// (`$HOME/.gitconfig`, never `GIT_CONFIG_GLOBAL`), so a commit written in
+    /// process must carry that identity, not the one gix reads from the
+    /// override.
+    #[test]
+    fn quarantine_commit_identity_is_the_one_git_children_see() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        git(repo, &["config", "--local", "--unset", "user.name"]);
+        git(repo, &["config", "--local", "--unset", "user.email"]);
+        let pinned =
+            std::fs::read_to_string(crate::test_support::env::hermetic::pinned_git_config())
+                .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let xdg = root.path().join("xdg");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            format!("{pinned}[user]\n\tname = Home Name\n\temail = home@example.test\n"),
+        )
+        .unwrap();
+        let global = root.path().join("global-gitconfig");
+        std::fs::write(
+            &global,
+            format!("{pinned}[user]\n\tname = Global Name\n\temail = global@example.test\n"),
+        )
+        .unwrap();
+        let session = {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("HOME", &home)
+                .set("XDG_CONFIG_HOME", &xdg)
+                .set("GIT_CONFIG_GLOBAL", &global)
+                .remove("GIT_AUTHOR_NAME")
+                .remove("GIT_AUTHOR_EMAIL")
+                .remove("GIT_COMMITTER_NAME")
+                .remove("GIT_COMMITTER_EMAIL")
+                .remove("EMAIL");
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap()
+        };
+        let ident = session
+            .gix
+            .as_ref()
+            .and_then(|gix| gix.ident.clone())
+            .map(|ident| {
+                (
+                    ident.author_name,
+                    ident.author_email,
+                    ident.committer_name,
+                    ident.committer_email,
+                )
+            });
+        assert_eq!(
+            ident,
+            Some((
+                "Home Name".to_string(),
+                "home@example.test".to_string(),
+                "Home Name".to_string(),
+                "home@example.test".to_string(),
+            ))
+        );
+    }
+
+    /// Wherever `commit.gpgsign` is on, commits go to `git commit-tree`. Which
+    /// settings count is what git children see: the XDG git config and then
+    /// `$HOME/.gitconfig`, never the `GIT_CONFIG_GLOBAL` gix honours in their
+    /// place. That holds after signing is switched on while the repository is
+    /// already open in the pool, too.
+    #[test]
+    fn quarantine_commits_through_git_wherever_git_children_see_signing() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        // The fixture pins `commit.gpgsign = false` in the repository, which
+        // would decide every case below; signing here is a global setting.
+        git(repo, &["config", "--local", "--unset", "commit.gpgsign"]);
+        let pinned =
+            std::fs::read_to_string(crate::test_support::env::hermetic::pinned_git_config())
+                .unwrap();
+        let sign = "[commit]\n\tgpgsign = true\n";
+        let unrelated = "[color]\n\tui = never\n";
+        let open_session = |home: &Path, xdg: &Path, global: Option<&Path>| {
+            let env = crate::test_support::env::bind_env(&serial)
+                .set("HOME", home)
+                .set("XDG_CONFIG_HOME", xdg);
+            let _env = match global {
+                Some(global) => env.set("GIT_CONFIG_GLOBAL", global),
+                None => env.remove("GIT_CONFIG_GLOBAL"),
+            };
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap()
+        };
+        // (case, $HOME/.gitconfig adds, GIT_CONFIG_GLOBAL adds (`None`: unset),
+        //  XDG config, in-process writes: on exactly where git children see no
+        //  signing)
+        let cases = [
+            (
+                "no override, signing in $HOME/.gitconfig",
+                sign,
+                None,
+                "",
+                false,
+            ),
+            (
+                "no override, signing in the XDG config",
+                "",
+                None,
+                sign,
+                false,
+            ),
+            ("neither view signs", "", Some(""), "", true),
+            (
+                "only an unrelated setting differs",
+                unrelated,
+                Some(""),
+                "",
+                true,
+            ),
+            (
+                "signing only in $HOME/.gitconfig",
+                sign,
+                Some(""),
+                "",
+                false,
+            ),
+            (
+                "signing only in GIT_CONFIG_GLOBAL",
+                "",
+                Some(sign),
+                "",
+                true,
+            ),
+            ("signing in both", sign, Some(sign), "", false),
+            ("signing only in the XDG config", "", Some(""), sign, false),
+        ];
+        let mut wrong = Vec::new();
+        for (case, home_adds, global_adds, xdg_config, in_process) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let xdg = root.path().join("xdg");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(xdg.join("git")).unwrap();
+            std::fs::write(home.join(".gitconfig"), format!("{pinned}{home_adds}")).unwrap();
+            let global = root.path().join("global-gitconfig");
+            if let Some(global_adds) = global_adds {
+                std::fs::write(&global, format!("{pinned}{global_adds}")).unwrap();
+            }
+            if !xdg_config.is_empty() {
+                std::fs::write(xdg.join("git").join("config"), xdg_config).unwrap();
+            }
+            let session = open_session(&home, &xdg, global_adds.map(|_| global.as_path()));
+            if session.uses_gix_commit_write() != in_process {
+                wrong.push(case);
+            }
+        }
+
+        // Signing switched on after the pool has opened the repository.
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let xdg = root.path().join("xdg");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::write(home.join(".gitconfig"), &pinned).unwrap();
+        if !open_session(&home, &xdg, None).uses_gix_commit_write() {
+            wrong.push("before signing is switched on");
+        }
+        std::fs::write(home.join(".gitconfig"), format!("{pinned}{sign}")).unwrap();
+        if open_session(&home, &xdg, None).uses_gix_commit_write() {
+            wrong.push("signing switched on while the repository is open");
+        }
+
+        assert!(
+            wrong.is_empty(),
+            "in-process commit writes decided wrongly for: {wrong:?}"
+        );
+    }
+
+    /// The names this reader treats as divergent because git children never
+    /// see them must be names the child environment actually strips, and the
+    /// system config override judged with `GIT_CONFIG_NOSYSTEM` must be
+    /// stripped too; a name dropped from `engine::process::env` shows here.
+    #[test]
+    fn gix_divergent_git_env_names_are_the_ones_git_children_lose() {
+        for name in GIX_DIVERGENT_GIT_ENV {
+            let replace_or_graft = matches!(
+                *name,
+                "GIT_REPLACE_REF_BASE" | "GIT_NO_REPLACE_OBJECTS" | "GIT_GRAFT_FILE"
+            );
+            assert_eq!(
+                crate::engine::process::is_injected_git_env(name),
+                !replace_or_graft,
+                "{name}"
+            );
+        }
+        for prefix in GIX_DIVERGENT_GIT_ENV_PREFIXES {
+            assert!(
+                crate::engine::process::is_injected_git_env(&format!("{prefix}0")),
+                "{prefix}"
+            );
+        }
+        assert!(crate::engine::process::is_injected_git_env(
+            "GIT_CONFIG_SYSTEM"
+        ));
+        assert!(!crate::engine::process::is_injected_git_env(
+            "GIT_CONFIG_NOSYSTEM"
+        ));
+    }
+
+    /// What `git commit-tree` refuses (a NUL in the message, a tree that is not
+    /// a tree, a parent that is not a commit, a missing object) must not be
+    /// written in-process; hex in either case is accepted and written as git
+    /// writes it; and the commit stays in the quarantine until migration.
+    #[test]
+    fn in_process_commit_tree_refuses_what_git_refuses_and_writes_what_git_writes() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .set("GIT_COMMITTER_DATE", "1700000000 +0000");
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let tree = git(repo, &["rev-parse", "refs/heads/main^{tree}"]);
+        let blob = git(repo, &["rev-parse", "refs/heads/main:shared.txt"]);
+        let missing = "1".repeat(40);
+
+        let mut session =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(session.uses_gix_commit_write());
+
+        let nul = session.commit_tree(&tree, &base, None, "line one\0line two");
+        assert!(nul.is_err(), "a NUL in the message: {nul:?}");
+        let blob_tree = session.commit_tree(&blob, &base, None, "blob as tree");
+        assert!(blob_tree.is_err(), "a blob as the tree: {blob_tree:?}");
+        let tree_parent = session.commit_tree(&tree, &tree, None, "tree as parent");
+        assert!(tree_parent.is_err(), "a tree as a parent: {tree_parent:?}");
+        let missing_tree = session.commit_tree(&missing, &base, None, "missing tree");
+        assert!(missing_tree.is_err(), "a missing tree: {missing_tree:?}");
+        let missing_parent = session.commit_tree(&tree, &base, Some(&missing), "missing parent");
+        assert!(
+            missing_parent.is_err(),
+            "a missing second parent: {missing_parent:?}"
+        );
+
+        let expected = git(repo, &["commit-tree", &tree, "-p", &base, "-m", "upper"]);
+        let written = session
+            .commit_tree(
+                &tree.to_ascii_uppercase(),
+                &base.to_ascii_uppercase(),
+                None,
+                "upper",
+            )
+            .unwrap();
+        assert_eq!(written, expected, "uppercase hex must write git's commit");
+
+        let lower = session
+            .commit_tree(&tree, &base, None, "quarantined only")
+            .unwrap();
+        let probe = git_captured(repo, &["cat-file", "-e", &lower]).unwrap();
+        assert!(
+            !probe.success,
+            "a quarantined commit must not reach the repository before migration"
+        );
+        session.pack_and_migrate().unwrap();
+        drop(session);
+        let probe = git_captured(repo, &["cat-file", "-e", &lower]).unwrap();
+        assert!(probe.success, "migration installs the commit");
+        let fsck = git_captured(repo, &["fsck", "--strict"]).unwrap();
+        assert!(
+            fsck.success,
+            "git fsck --strict: {}",
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+    }
+
+    /// A commit written in process is the commit `git commit-tree` writes for
+    /// the same input, byte for byte (so the same object id), with git run the
+    /// way the session's git children are. Covered: every form of
+    /// `GIT_AUTHOR_DATE`/`GIT_COMMITTER_DATE` git accepts (a bare number and a
+    /// date without a zone take the local zone); messages with and without a
+    /// final newline, trailing blank lines, CRLF, comment lines and none at all;
+    /// merge commits with their parents in either order; the `GIT_AUTHOR_*`,
+    /// `GIT_COMMITTER_*` and `EMAIL` variables alone and together; a `.mailmap`
+    /// (which neither applies). Handed to git, and checked to be: a non-UTF-8
+    /// `i18n.commitEncoding`, and `user.useConfigOnly` with no identity
+    /// configured, which git refuses and so must the session. (A message that
+    /// is not UTF-8 cannot reach `commit_tree`, which takes `&str`.)
+    #[test]
+    fn in_process_commit_is_the_commit_git_commit_tree_writes() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let tree = git(repo, &["rev-parse", "refs/heads/main^{tree}"]);
+        let other = make_branch_commit(repo, "parity-other", "o.txt", "o\n", &base);
+        const IDENT_ENV: [&str; 7] = [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_AUTHOR_DATE",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "GIT_COMMITTER_DATE",
+            "EMAIL",
+        ];
+        // The environment of one scenario: every identity variable cleared,
+        // then `set` applied, with a fixed date for each date it does not set.
+        let serial = &serial;
+        let scenario_env = move |set: &[(&str, &str)]| {
+            let mut env = crate::test_support::env::bind_env(serial);
+            for name in IDENT_ENV {
+                env = env.remove(name);
+            }
+            for date in ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"] {
+                if !set.iter().any(|(name, _)| *name == date) {
+                    env = env.set(date, "1700000000 +0000");
+                }
+            }
+            for (name, value) in set {
+                env = env.set(name, value);
+            }
+            env
+        };
+        let open =
+            || QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        // Writes one commit both ways; `None` when git refuses it.
+        let both = |session: &mut QuarantineSession, second: Option<&str>, message: &str| {
+            let mut args = vec!["commit-tree", tree.as_str(), "-p", base.as_str()];
+            if let Some(second) = second {
+                args.extend(["-p", second]);
+            }
+            args.extend(["-m", message]);
+            let expected = git_text(repo, &args).ok().map(|oid| oid.trim().to_string());
+            let written = session.commit_tree(&tree, &base, second, message).ok();
+            (written, expected)
+        };
+        let mut differ = Vec::new();
+
+        let dates = [
+            "1700000000 +0000",
+            "1700000000 +0530",
+            "1700000000 -0800",
+            "1700000000",
+            "@1700000000 +0100",
+            "2023-11-14T22:13:20+01:00",
+            "Tue, 14 Nov 2023 22:13:20 +0100",
+            "2023-11-14 22:13:20",
+        ];
+        // Git refuses these, and so must the session.
+        let refused_dates = ["100 +0000", "99999999 +0000", "99999999999 +0000"];
+        let messages = [
+            "subject",
+            "subject\n\nbody\n",
+            "trailing blank lines\n\n\n",
+            "crlf\r\nline two\r\n",
+            "# a comment line\nsubject\n",
+            "",
+            "tab\tand unicode \u{e9}",
+        ];
+        {
+            // The session reads its identity when it opens.
+            let mut session = {
+                let _env = scenario_env(&[]);
+                open()
+            };
+            assert!(session.uses_gix_commit_write());
+            for date in dates {
+                let _env = scenario_env(&[("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)]);
+                for message in messages {
+                    let (written, expected) = both(&mut session, None, message);
+                    if expected.is_none() || written != expected {
+                        differ.push(format!("date {date:?} / {message:?}"));
+                    }
+                }
+            }
+            for date in refused_dates {
+                let _env = scenario_env(&[("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)]);
+                let (written, expected) = both(&mut session, None, "refused");
+                if expected.is_some() || written.is_some() {
+                    differ.push(format!(
+                        "date {date:?}: git {expected:?}, session {written:?}"
+                    ));
+                }
+            }
+            let _env = scenario_env(&[]);
+            for second in [Some(other.as_str()), None] {
+                let (written, expected) = both(&mut session, second, "merge");
+                if expected.is_none() || written != expected {
+                    differ.push(format!("parents {base} {second:?}"));
+                }
+            }
+            // The same two parents the other way round.
+            let expected = git(
+                repo,
+                &["commit-tree", &tree, "-p", &other, "-p", &base, "-m", "m"],
+            );
+            let written = session
+                .commit_tree(&tree, &other, Some(&base), "m")
+                .unwrap();
+            if written != expected {
+                differ.push("parents in reverse order".to_string());
+            }
+        }
+
+        let idents: [&[(&str, &str)]; 6] = [
+            &[("GIT_AUTHOR_NAME", "Env Author")],
+            &[("GIT_AUTHOR_EMAIL", "author@env.test")],
+            &[("GIT_COMMITTER_NAME", "Env Committer")],
+            &[("GIT_COMMITTER_EMAIL", "committer@env.test")],
+            &[("GIT_AUTHOR_DATE", "1600000000 +0200")],
+            &[
+                ("GIT_AUTHOR_NAME", "Env Author"),
+                ("GIT_AUTHOR_EMAIL", "author@env.test"),
+                ("GIT_AUTHOR_DATE", "1600000000 +0200"),
+                ("GIT_COMMITTER_NAME", "Env Committer"),
+                ("GIT_COMMITTER_EMAIL", "committer@env.test"),
+                ("GIT_COMMITTER_DATE", "1650000000 -0300"),
+                ("EMAIL", "ignored@env.test"),
+            ],
+        ];
+        for set in idents {
+            let _env = scenario_env(set);
+            let mut session = open();
+            let (written, expected) = both(&mut session, None, "env identity");
+            if expected.is_none() || written != expected {
+                differ.push(format!("environment {set:?}"));
+            }
+        }
+
+        // `EMAIL` stands in for a missing `user.email`, for git and here.
+        git(repo, &["config", "--local", "--unset", "user.email"]);
+        let root = tempfile::tempdir().unwrap();
+        let no_identity = root.path().join("gitconfig");
+        std::fs::write(&no_identity, crate::test_support::env::GIT_MAINTENANCE_PIN).unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            crate::test_support::env::GIT_MAINTENANCE_PIN,
+        )
+        .unwrap();
+        {
+            let _env = scenario_env(&[("EMAIL", "fallback@env.test")])
+                .set("HOME", &home)
+                .set("XDG_CONFIG_HOME", root.path())
+                .set("GIT_CONFIG_GLOBAL", &no_identity);
+            let mut session = open();
+            let (written, expected) = both(&mut session, None, "email from EMAIL");
+            if expected.is_none() || written != expected {
+                differ.push("EMAIL for a missing user.email".to_string());
+            }
+        }
+
+        // `user.useConfigOnly` with no email configured: git refuses rather than
+        // take `EMAIL`, and the session must not make one up.
+        git(repo, &["config", "--local", "user.useConfigOnly", "true"]);
+        {
+            let _env = scenario_env(&[("EMAIL", "fallback@env.test")])
+                .set("HOME", &home)
+                .set("XDG_CONFIG_HOME", root.path())
+                .set("GIT_CONFIG_GLOBAL", &no_identity);
+            let mut session = open();
+            if session.uses_gix_commit_write() {
+                differ.push("user.useConfigOnly left commits in process".to_string());
+            }
+            let (written, expected) = both(&mut session, None, "config only");
+            if expected.is_some() || written.is_some() {
+                differ.push(format!(
+                    "user.useConfigOnly without an email: git {expected:?}, session {written:?}"
+                ));
+            }
+        }
+        git(
+            repo,
+            &["config", "--local", "--unset", "user.useConfigOnly"],
+        );
+        git(
+            repo,
+            &["config", "--local", "user.email", "test@gitpulse.local"],
+        );
+
+        // Git writes an encoding header for anything but UTF-8, an empty value
+        // included, so those are handed to it.
+        for encoding in ["ISO-8859-1", ""] {
+            git(
+                repo,
+                &["config", "--local", "i18n.commitEncoding", encoding],
+            );
+            let _env = scenario_env(&[]);
+            let mut session = open();
+            if session.uses_gix_commit_write() {
+                differ.push(format!("encoding {encoding:?} left commits in process"));
+            }
+            let (written, expected) = both(&mut session, None, "latin");
+            if expected.is_none() || written != expected {
+                differ.push(format!("i18n.commitEncoding {encoding:?}"));
+            }
+        }
+        git(
+            repo,
+            &["config", "--local", "--unset", "i18n.commitEncoding"],
+        );
+
+        // A mailmap changes how history is shown, never what is written.
+        std::fs::write(
+            repo.join(".mailmap"),
+            "Mapped Name <mapped@mailmap.test> GitPulse Tester <test@gitpulse.local>\n",
+        )
+        .unwrap();
+        {
+            let _env = scenario_env(&[]);
+            let mut session = open();
+            assert!(session.uses_gix_commit_write());
+            let (written, expected) = both(&mut session, None, "mailmap");
+            if expected.is_none() || written != expected {
+                differ.push(".mailmap".to_string());
+            }
+        }
+
+        assert!(
+            differ.is_empty(),
+            "differs from git commit-tree: {differ:?}"
+        );
+    }
+
+    /// In a partial clone git fetches a commit it is missing, so the session must
+    /// not call one that is only on the remote nonexistent. Landing refuses a
+    /// partial clone before it opens a session, so only a test gets this far.
+    #[test]
+    fn a_commit_missing_from_a_partial_clone_is_looked_up_by_git() {
+        let upstream = init_repo();
+        git(
+            upstream.path(),
+            &["config", "uploadpack.allowFilter", "true"],
+        );
+        git(
+            upstream.path(),
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        let root = tempfile::tempdir().unwrap();
+        let clone = root.path().join("clone");
+        let url = format!("file://{}", upstream.path().display());
+        crate::test_support::git_in(
+            root.path(),
+            &["clone", "-q", "--filter=blob:none", &url, "clone"],
+        );
+        crate::test_support::trust_repo(&clone);
+        let base = git(upstream.path(), &["rev-parse", "HEAD"]);
+        let later = make_branch_commit(upstream.path(), "later", "later.txt", "x\n", &base);
+
+        let mut session =
+            QuarantineSession::open(&clone, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(session.commit_exists(&later).unwrap());
+    }
+
+    /// An identity variable that is not Unicode is still set: git writes its
+    /// bytes, so the commit goes to git and does not take the config's name.
+    #[cfg(unix)]
+    #[test]
+    fn an_identity_variable_that_is_not_unicode_is_left_to_git() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .set("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .set(
+                "GIT_AUTHOR_NAME",
+                std::ffi::OsStr::from_bytes(b"Andr\xe9 Test"),
+            );
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let tree = git(repo, &["rev-parse", "refs/heads/main^{tree}"]);
+        let mut session =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(!session.uses_gix_commit_write());
+        let expected = git(repo, &["commit-tree", &tree, "-p", &base, "-m", "bytes"]);
+        assert_eq!(
+            session.commit_tree(&tree, &base, None, "bytes").unwrap(),
+            expected
+        );
+    }
+
+    /// With no date in the environment, an in-process commit takes the local
+    /// zone, as `git commit-tree` does.
+    #[test]
+    fn in_process_commit_takes_the_local_zone_git_takes() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove("GIT_AUTHOR_DATE")
+            .remove("GIT_COMMITTER_DATE");
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let tree = git(repo, &["rev-parse", "refs/heads/main^{tree}"]);
+        let mut session =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(session.uses_gix_commit_write());
+        let unix_now = || {
+            i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .unwrap()
+        };
+        let before = unix_now();
+        let written = session.commit_tree(&tree, &base, None, "now").unwrap();
+        let expected = git(repo, &["commit-tree", &tree, "-p", &base, "-m", "now"]);
+        let after = unix_now();
+        session.pack_and_migrate().unwrap();
+        drop(session);
+        let stamp = |oid: &str| {
+            let text = git(repo, &["cat-file", "commit", oid]);
+            text.lines()
+                .filter(|line| line.starts_with("author ") || line.starts_with("committer "))
+                .map(|line| {
+                    let mut fields = line.rsplitn(3, ' ');
+                    let zone = fields.next().unwrap().to_string();
+                    let seconds: i64 = fields.next().unwrap().parse().unwrap();
+                    (seconds, zone)
+                })
+                .collect::<Vec<_>>()
+        };
+        let (ours, gits) = (stamp(&written), stamp(&expected));
+        assert_eq!(ours.len(), 2);
+        assert_eq!(gits.len(), 2);
+        for ((our_seconds, our_zone), (git_seconds, git_zone)) in ours.iter().zip(&gits) {
+            assert_eq!(our_zone, git_zone, "zone: {ours:?} vs {gits:?}");
+            for seconds in [our_seconds, git_seconds] {
+                assert!(
+                    (before..=after).contains(seconds),
+                    "{seconds} outside {before}..={after}: {ours:?} vs {gits:?}"
+                );
+            }
+        }
+    }
+
+    /// A notes ref that is present but cannot be read in-process is not "no
+    /// note": the read is left to git.
+    #[test]
+    fn quarantine_session_note_is_unknown_when_the_notes_ref_is_unreadable() {
+        let _serial = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let blob = git(repo, &["rev-parse", "refs/heads/main:shared.txt"]);
+
+        let absent =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(absent.uses_gix_reads());
+        assert!(
+            matches!(absent.read_session_note(&base), Some(None)),
+            "an absent notes ref is a definite 'no note'"
+        );
+        drop(absent);
+
+        git(repo, &["update-ref", SESSION_NOTES_REF, &blob]);
+        let unreadable =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(unreadable.uses_gix_reads());
+        assert!(
+            unreadable.read_session_note(&base).is_none(),
+            "a notes ref gix cannot peel must be read by git, not taken as 'no note'"
+        );
+        drop(unreadable);
+
+        // The notes tree is there, but the fan-out directory that would hold
+        // this commit's note is not.
+        let entry = format!("040000 tree {}\t{}\n", "1".repeat(40), &base[..2]);
+        let made = crate::engine::git_cli::git_captured_with_stdin(
+            repo,
+            &["mktree", "--missing"],
+            entry.as_bytes(),
+        )
+        .unwrap();
+        assert!(made.success, "{}", String::from_utf8_lossy(&made.stderr));
+        let tree = String::from_utf8_lossy(&made.stdout).trim().to_string();
+        let notes = git(repo, &["commit-tree", &tree, "-m", "notes"]);
+        git(repo, &["update-ref", SESSION_NOTES_REF, &notes]);
+        let session =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(session.uses_gix_reads());
+        assert!(
+            session.read_session_note(&base).is_none(),
+            "an unreadable part of the notes tree is not 'no note'"
+        );
+    }
+
+    #[test]
+    fn quarantine_gix_falls_back_cleanly_for_shallow_replace_and_gpgsign() {
+        // 1. Shallow repository (`.git/shallow` present) falls back to git_cli cleanly.
+        {
+            let dir = init_repo();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            git(repo, &["update-ref", "refs/heads/integration", &base]);
+            let b1 = make_branch_commit(repo, "sh-1", "s1.txt", "one\n", &base);
+            let b2 = make_branch_commit(repo, "sh-2", "s2.txt", "two\n", &base);
+            std::fs::write(repo.join(".git/shallow"), format!("{base}\n")).unwrap();
+
+            let session =
+                QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+            assert!(
+                !session.uses_gix_reads(),
+                "shallow repository must fall back to git_cli"
+            );
+            drop(session);
+
+            let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+                window: Duration::from_millis(5),
+                ..LandQueueConfig::default()
+            }));
+            let mut r1 = LandRequest::new(repo, "sh-1", "integration", &b1);
+            r1.verify_in_scratch = false;
+            let mut r2 = LandRequest::new(repo, "sh-2", "integration", &b2);
+            r2.verify_in_scratch = false;
+            let outcomes = registry.submit_batch(vec![r1, r2]);
+            assert!(outcomes.iter().all(|o| o.is_ok()), "{outcomes:?}");
+        }
+
+        // 2. Repository with `refs/replace/` entry falls back to git_cli cleanly.
+        {
+            let dir = init_repo();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            git(repo, &["update-ref", "refs/heads/integration", &base]);
+            let b1 = make_branch_commit(repo, "rp-1", "r1.txt", "one\n", &base);
+            let b2 = make_branch_commit(repo, "rp-2", "r2.txt", "two\n", &base);
+            // A replacement for a commit outside the batch: a commit replaced
+            // by itself would leave git itself unable to read it ("replace
+            // depth too high"), so git would rightly refuse to land it.
+            let replaced = make_branch_commit(repo, "rp-x", "rx.txt", "x\n", &base);
+            let replacement = make_branch_commit(repo, "rp-y", "ry.txt", "y\n", &base);
+            git(repo, &["replace", &replaced, &replacement]);
+
+            let session =
+                QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+            assert!(
+                !session.uses_gix_reads(),
+                "refs/replace/ repository must fall back to git_cli"
+            );
+            drop(session);
+
+            let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+                window: Duration::from_millis(5),
+                ..LandQueueConfig::default()
+            }));
+            let mut r1 = LandRequest::new(repo, "rp-1", "integration", &b1);
+            r1.verify_in_scratch = false;
+            let mut r2 = LandRequest::new(repo, "rp-2", "integration", &b2);
+            r2.verify_in_scratch = false;
+            let outcomes = registry.submit_batch(vec![r1, r2]);
+            assert!(outcomes.iter().all(|o| o.is_ok()), "{outcomes:?}");
+        }
+
+        // 2b. A commit replaced by itself cannot be read by git ("replace depth
+        // too high"), so the git path refuses to land it, by name, and still
+        // lands the rest of the batch.
+        {
+            let dir = init_repo();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            git(repo, &["update-ref", "refs/heads/integration", &base]);
+            let b1 = make_branch_commit(repo, "rs-1", "s1.txt", "one\n", &base);
+            let b2 = make_branch_commit(repo, "rs-2", "s2.txt", "two\n", &base);
+            git(repo, &["replace", &b1, &b1]);
+
+            let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+                window: Duration::from_millis(5),
+                ..LandQueueConfig::default()
+            }));
+            let mut r1 = LandRequest::new(repo, "rs-1", "integration", &b1);
+            r1.verify_in_scratch = false;
+            let mut r2 = LandRequest::new(repo, "rs-2", "integration", &b2);
+            r2.verify_in_scratch = false;
+            let outcomes = registry.submit_batch(vec![r1, r2]);
+            match &outcomes[0] {
+                Err(LandError::InvalidArgument { message }) => assert!(
+                    message.contains(&b1) && message.contains("does not exist"),
+                    "{message}"
+                ),
+                other => panic!("a self-replaced commit must be refused: {other:?}"),
+            }
+            assert!(outcomes[1].is_ok(), "{outcomes:?}");
+        }
+
+        // 3. Repository with `commit.gpgsign = true` falls back to git commit-tree cleanly.
+        {
+            let dir = init_repo();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            git(repo, &["update-ref", "refs/heads/integration", &base]);
+            let b1 = make_branch_commit(repo, "gp-1", "g1.txt", "one\n", &base);
+            let b2 = make_branch_commit(repo, "gp-2", "g2.txt", "two\n", &base);
+            git(repo, &["config", "commit.gpgsign", "true"]);
+
+            let session =
+                QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+            assert!(
+                !session.uses_gix_commit_write(),
+                "commit.gpgsign=true must disable in-process commit writing and fall back to git_cli"
+            );
+            drop(session);
+
+            let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+                window: Duration::from_millis(5),
+                ..LandQueueConfig::default()
+            }));
+            let mut r1 = LandRequest::new(repo, "gp-1", "integration", &b1);
+            r1.verify_in_scratch = false;
+            let mut r2 = LandRequest::new(repo, "gp-2", "integration", &b2);
+            r2.verify_in_scratch = false;
+            let outcomes = registry.submit_batch(vec![r1, r2]);
+            assert!(outcomes.iter().all(|o| o.is_ok()), "{outcomes:?}");
+        }
+    }
+
+    #[test]
     fn proposal_parking_resolves_tier1_manifests_yarn_lock_and_tier2_devmap_on_cold_cache() {
         let dir = init_repo();
         let repo = dir.path();
@@ -17389,17 +19257,7 @@ qa = "require_full_suite"
         );
         let oid = git(repo, &["rev-parse", "HEAD"]);
 
-        let req = LandRequest {
-            request_id: "req-1".to_string(),
-            source_oid: oid,
-            source_branch: Some("feat/trailer".to_string()),
-            source_worktree: None,
-            actor: "agent".to_string(),
-            mode: LandMode::Merge,
-            verify_command: None,
-            session: None,
-            enqueued_at: 0,
-        };
+        let req = LandRequest::new(repo, "feat/trailer", "main", &oid);
 
         let resolved = resolve_request_session(repo, &req)
             .expect("resolve_request_session must fall back to Waylode-Session trailer");

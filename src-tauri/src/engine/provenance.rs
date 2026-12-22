@@ -566,7 +566,7 @@ pub(crate) fn read_commit_trailer_session(
     if !is_object_id(&lower) {
         return None;
     }
-    read_trailer_sessions_batch(repo, std::slice::from_ref(&lower)).remove(&lower)
+    read_trailer_sessions(repo, std::slice::from_ref(&lower)).remove(&lower)
 }
 
 /// Scans commits carrying `Waylode-Session:` trailers in a bounded pass under
