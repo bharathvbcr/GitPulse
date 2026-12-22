@@ -553,7 +553,7 @@ fn import_names(lang: ImportLanguage, line: &str) -> Option<ImportNames> {
         ImportLanguage::JsTs => {
             let body = line.strip_suffix(';').unwrap_or(line).trim_end();
             let quote = body.chars().next_back()?;
-            let module = body[..body.len() - 1].rfind(quote)?;
+            let module = body.strip_suffix(quote)?.rfind(quote)?;
             let clause = body[..module].trim_end().strip_suffix(" from")?;
             let clause = clause.strip_prefix("import ")?.trim();
             let clause = clause.strip_prefix("type ").unwrap_or(clause).trim();
@@ -4152,6 +4152,35 @@ mod tests {
             .as_deref(),
             Some("from gzip import *\nimport abc\nfrom codecs import open\nimport re\n\nbody\n")
         );
+    }
+
+    #[test]
+    fn an_attribute_or_comment_stays_above_its_unnamed_import() {
+        for (path, group, ours, theirs) in [
+            (
+                "a.rs",
+                "#[cfg(unix)]\nuse c::*;\nuse d::D;",
+                "use a::A;",
+                "use b::B;",
+            ),
+            (
+                "a.py",
+                "# type: ignore\nfrom z import *\nimport re",
+                "from a import b",
+                "import abc",
+            ),
+        ] {
+            assert_eq!(
+                add_to_group(path, group, ours, theirs),
+                Some(format!("{group}\n{ours}\n{theirs}\n\nbody\n"))
+            );
+            // Above another import on one side, it could belong to either.
+            let (line, imports) = group.split_once('\n').unwrap();
+            let side = |first: &str, last: &str| format!("{line}\n{first}{imports}{last}\n");
+            let above = side(&format!("{ours}\n"), "");
+            let below = side("", &format!("\n{theirs}"));
+            assert_eq!(merge(path, [&side("", ""), &above, &below]), None);
+        }
     }
 
     #[test]
