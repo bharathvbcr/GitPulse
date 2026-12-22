@@ -19093,7 +19093,7 @@ qa = "require_full_suite"
 
     #[test]
     fn in_process_commit_tree_matches_git_and_passes_fsck_strict() {
-        let _env_guard = crate::test_support::env::env_serial();
+        let serial = crate::test_support::env::env_serial();
         let dir = init_repo();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
@@ -19101,37 +19101,14 @@ qa = "require_full_suite"
         let b2 = make_branch_commit(repo, "feat-b", "b.txt", "beta\n", &base);
         let merged_tree = git(repo, &["merge-tree", "--write-tree", &b1, &b2]);
 
-        let prev_author_date = std::env::var_os("GIT_AUTHOR_DATE");
-        let prev_committer_date = std::env::var_os("GIT_COMMITTER_DATE");
-        let prev_author_name = std::env::var_os("GIT_AUTHOR_NAME");
-        let prev_author_email = std::env::var_os("GIT_AUTHOR_EMAIL");
-        let prev_committer_name = std::env::var_os("GIT_COMMITTER_NAME");
-        let prev_committer_email = std::env::var_os("GIT_COMMITTER_EMAIL");
-
         let fixed_ts = "1700000000 +0000";
-        unsafe {
-            std::env::set_var("GIT_AUTHOR_DATE", fixed_ts);
-            std::env::set_var("GIT_COMMITTER_DATE", fixed_ts);
-            std::env::set_var("GIT_AUTHOR_NAME", "Waylode Tester");
-            std::env::set_var("GIT_AUTHOR_EMAIL", "tester@waylode.dev");
-            std::env::set_var("GIT_COMMITTER_NAME", "Waylode Tester");
-            std::env::set_var("GIT_COMMITTER_EMAIL", "tester@waylode.dev");
-        }
-
-        let _restore = std::mem::DropGuard::new((), move |()| {
-            let restore_var = |k: &str, v: Option<std::ffi::OsString>| unsafe {
-                match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
-                }
-            };
-            restore_var("GIT_AUTHOR_DATE", prev_author_date);
-            restore_var("GIT_COMMITTER_DATE", prev_committer_date);
-            restore_var("GIT_AUTHOR_NAME", prev_author_name);
-            restore_var("GIT_AUTHOR_EMAIL", prev_author_email);
-            restore_var("GIT_COMMITTER_NAME", prev_committer_name);
-            restore_var("GIT_COMMITTER_EMAIL", prev_committer_email);
-        });
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GIT_AUTHOR_DATE", fixed_ts)
+            .set("GIT_COMMITTER_DATE", fixed_ts)
+            .set("GIT_AUTHOR_NAME", "Waylode Tester")
+            .set("GIT_AUTHOR_EMAIL", "tester@waylode.dev")
+            .set("GIT_COMMITTER_NAME", "Waylode Tester")
+            .set("GIT_COMMITTER_EMAIL", "tester@waylode.dev");
 
         let merge_msg =
             "Merge branch 'feat-b' into main\n\nWaylode-Session: sess-1\nWaylode-Actor: agent";
