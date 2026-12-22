@@ -20,6 +20,7 @@ set -eu
 
 REPO="${WAYLODE_REPO:-bharathvbcr/GitPulse}"
 CHANNEL="stable"
+CHANNEL_CHOSEN=0
 VERSION=""
 PREFIX="${WAYLODE_PREFIX:-$HOME/.local}"
 LOCKFILE="${WAYLODE_SUITE_LOCK:-}"
@@ -58,6 +59,7 @@ while [ "$#" -gt 0 ]; do
     --channel)
       [ "$#" -ge 2 ] || die "--channel requires a value"
       CHANNEL="$2"
+      CHANNEL_CHOSEN=1
       shift 2
       ;;
     --version)
@@ -790,12 +792,20 @@ if [ "$CHANNEL" = "preview" ]; then
 else
   PERSISTED_CHANNEL="oss-stable"
 fi
-CFG_DIR="${WAYLODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/waylode}"
-mkdir -p "$CFG_DIR"
-CHANNEL_TMP="${CFG_DIR}/.channel.json.tmp.$$"
-umask 077
-printf '{"channel":"%s"}\n' "$PERSISTED_CHANNEL" > "$CHANNEL_TMP"
-mv "$CHANNEL_TMP" "${CFG_DIR}/channel.json"
+# The folder Waylode itself reads (src-tauri/src/path_layout.rs, config_dir).
+case "$OS" in
+  Darwin) DEFAULT_CFG_DIR="$HOME/Library/Application Support/Waylode" ;;
+  *) DEFAULT_CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/waylode" ;;
+esac
+CFG_DIR="${WAYLODE_CONFIG_DIR:-$DEFAULT_CFG_DIR}"
+# A reinstall that names no channel keeps the one already chosen in Waylode.
+if [ "$CHANNEL_CHOSEN" -eq 1 ] || [ ! -e "${CFG_DIR}/channel.json" ]; then
+  mkdir -p "$CFG_DIR"
+  CHANNEL_TMP="${CFG_DIR}/.channel.json.tmp.$$"
+  umask 077
+  printf '{"channel":"%s"}\n' "$PERSISTED_CHANNEL" > "$CHANNEL_TMP"
+  mv "$CHANNEL_TMP" "${CFG_DIR}/channel.json"
+fi
 
 printf 'Installed %d Waylode suite binaries into %s (Sigstore + SHA-256 verified).\n' "$STAGED_COUNT" "$BIN_DIR"
 printf 'Ensure %s is on your PATH. Waylode did not edit your shell rc files.\n' "$BIN_DIR"

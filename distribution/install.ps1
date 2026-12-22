@@ -32,6 +32,7 @@ param(
 )
 
 Set-StrictMode -Version Latest
+$ChannelChosen = $PSBoundParameters.ContainsKey("Channel")
 $ErrorActionPreference = "Stop"
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
@@ -322,12 +323,18 @@ try {
     $ConfigDir = if ($env:WAYLODE_CONFIG_DIR) {
         $env:WAYLODE_CONFIG_DIR
     } else {
-        Join-Path $env:USERPROFILE ".config\waylode"
+        # The folder Waylode itself reads (src-tauri/src/path_layout.rs, config_dir).
+        Join-Path $env:APPDATA "Waylode"
     }
     New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
     $PersistedChannel = if ($Channel -eq "preview") { "oss-beta" } else { "oss-stable" }
     $ChannelJson = "{`"channel`":`"$PersistedChannel`"}`n"
-    Set-Content -Path (Join-Path $ConfigDir "channel.json") -Value $ChannelJson -Encoding UTF8
+    $ChannelFile = Join-Path $ConfigDir "channel.json"
+    # A reinstall that names no channel keeps the one already chosen in Waylode.
+    if ($ChannelChosen -or -not (Test-Path -LiteralPath $ChannelFile)) {
+        # Not Set-Content -Encoding UTF8: Windows PowerShell 5.1 adds a byte-order mark.
+        [System.IO.File]::WriteAllText($ChannelFile, $ChannelJson)
+    }
 
     Write-Host "Installed $($SuiteBinaries.Count) Waylode suite binaries into $BinDir (Sigstore + SHA-256 verified)."
 } finally {

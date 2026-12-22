@@ -1457,7 +1457,10 @@ pub fn load_channel_from(path: &Path) -> Result<ReleaseChannel, UpdaterError> {
         return Ok(ReleaseChannel::OssStable);
     }
     let raw = read_regular_file_string(path)?;
-    let trimmed = raw.trim();
+    // `install.ps1` writes this file, and Windows PowerShell 5.1 puts a byte-order
+    // mark in front of UTF-8. It is not whitespace, so `trim` leaves it, and a
+    // refused file reads as the stable channel to someone who chose the beta.
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
     if trimmed.is_empty() {
         return Ok(ReleaseChannel::OssStable);
     }
@@ -5111,6 +5114,13 @@ mod tests {
         let loaded_beta = load_channel_from(&path).expect("load oss-beta channel.json");
         assert_eq!(loaded_beta, ReleaseChannel::OssBeta);
         assert!(!loaded_beta.requires_labs_entitlement());
+
+        // Windows PowerShell 5.1 writes UTF-8 with a byte-order mark.
+        std::fs::write(&path, "\u{feff}{\"channel\":\"oss-beta\"}\r\n").unwrap();
+        assert_eq!(
+            load_channel_from(&path).expect("load a channel.json with a byte-order mark"),
+            ReleaseChannel::OssBeta
+        );
     }
 
     #[test]

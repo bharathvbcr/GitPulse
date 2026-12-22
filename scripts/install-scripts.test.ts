@@ -270,6 +270,38 @@ describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile
     }
   });
 
+  it("saves the channel where Waylode reads it, and a reinstall that names none keeps the choice", () => {
+    const env = makeFakeEnv({ version: "v1.5.0-beta.2", verifier: "cosign-ok" });
+    try {
+      const install = (...channel: string[]) =>
+        spawnSync("/bin/sh", [installShPath, ...channel, "--version", "v1.5.0-beta.2", "--prefix", env.prefixDir], {
+          encoding: "utf8",
+          // No WAYLODE_CONFIG_DIR: this is about the folder a real install picks.
+          env: { PATH: env.binDir, HOME: env.root, TMPDIR: env.root },
+        });
+      // The same folders as config_dir() in src-tauri/src/path_layout.rs.
+      const configDir =
+        process.platform === "darwin"
+          ? path.join(env.root, "Library", "Application Support", "Waylode")
+          : path.join(env.root, ".config", "waylode");
+      const saved = () => JSON.parse(readFileSync(path.join(configDir, "channel.json"), "utf8")) as unknown;
+
+      const first = install("--channel", "preview");
+      expect(first.status, first.stdout + first.stderr).toBe(0);
+      expect(saved()).toEqual({ channel: "oss-beta" });
+
+      const again = install();
+      expect(again.status, again.stdout + again.stderr).toBe(0);
+      expect(saved()).toEqual({ channel: "oss-beta" });
+
+      const switched = install("--channel", "stable");
+      expect(switched.status, switched.stdout + switched.stderr).toBe(0);
+      expect(saved()).toEqual({ channel: "oss-stable" });
+    } finally {
+      rmSync(env.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it("resolves the latest stable release from update-channels/stable.json when --version is omitted", () => {
     const env = makeFakeEnv({
       version: "v1.4.0",
@@ -621,5 +653,8 @@ describe("distribution/install.ps1 (lockfile suite meta-installer)", () => {
     expect(ps1).toContain('"bharathvbcr/waylode-releases"');
     expect(ps1).toContain('$PersistedChannel = if ($Channel -eq "preview") { "oss-beta" } else { "oss-stable" }');
     expect(ps1).toContain('$ChannelJson = "{`"channel`":`"$PersistedChannel`"}`n"');
+    // Where Waylode reads it on Windows, and without the mark 5.1's UTF8 adds.
+    expect(ps1).toContain('Join-Path $env:APPDATA "Waylode"');
+    expect(ps1).toContain("[System.IO.File]::WriteAllText($ChannelFile, $ChannelJson)");
   });
 });
