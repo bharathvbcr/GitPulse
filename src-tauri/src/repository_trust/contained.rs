@@ -361,7 +361,35 @@ pub(crate) fn before_git(repo: &Path, args: &[&str]) -> Result<(), CommandError>
         Step::Unknown => return unknown("what this command brings into the checkout"),
         Step::Goes { enters, trees } => (enters, trees),
     };
+    if goes_into_submodules(repo, args)? {
+        unknown("which nested repositories a submodule's other commit lists")?;
+    }
     goes_to(repo, &root, &current, enters, &targets)
+}
+
+/// Whether a command that moves the working tree moves the submodules in it as well. Then
+/// it also enters what their other commits list, which only the submodules know.
+fn goes_into_submodules(repo: &Path, args: &[&str]) -> Result<bool, CommandError> {
+    let flag = args
+        .iter()
+        .rev()
+        .find(|arg| arg.contains("recurse-submodules"));
+    if let Some(flag) = flag {
+        return Ok(!flag.starts_with("--no-"));
+    }
+    let run = crate::engine::git_cli::git_captured(
+        repo,
+        &["config", "--type=bool", "--get", "submodule.recurse"],
+    )?;
+    match (run.success, run.status_code) {
+        (true, _) => Ok(String::from_utf8_lossy(&run.stdout).trim() == "true"),
+        (false, 1) => Ok(false),
+        _ => Err(format!(
+            "Cannot read a setting: {}",
+            String::from_utf8_lossy(&run.stderr)
+        )
+        .into()),
+    }
 }
 
 /// Refuses a move of the working tree to `targets` when one of them lists a nested
@@ -483,18 +511,21 @@ fn leads_back_to(repo: &Path, command: &str) -> Result<Option<Vec<String>>, Comm
     Ok(Some(trees))
 }
 
-/// The commit whose full name is all that `file` holds.
+/// The commit whose full name is all that `file` holds, but for one line ending. Git reads
+/// the whole file and understands more ways to name a commit, so anything else is refused.
 fn commit_named_in(file: &Path) -> Option<String> {
     use std::io::Read;
-    let mut text = String::new();
+    const LONGEST: usize = 64 + 2;
+    let mut bytes = Vec::new();
     fs::File::open(file)
         .ok()?
-        .take(128)
-        .read_to_string(&mut text)
+        .take(LONGEST as u64 + 1)
+        .read_to_end(&mut bytes)
         .ok()?;
-    let name = text.trim_end();
-    (matches!(name.len(), 40 | 64) && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| name.to_string())
+    let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let name = line.strip_suffix(b"\r").unwrap_or(line);
+    (matches!(name.len(), 40 | 64) && name.iter().all(u8::is_ascii_hexdigit))
+        .then(|| String::from_utf8_lossy(name).into_owned())
 }
 
 /// [`before_git`] for a program that runs its own `git checkout`: `gh pr checkout`, and `gh
@@ -2144,7 +2175,7 @@ mod tests {
     fn giving_up_is_refused_when_git_could_read_another_place() {
         use crate::engine::git_cli::git_text;
         type Before = fn(&Path, &str, &str);
-        let ways: [(&str, Before, &[&str]); 5] = [
+        let ways: [(&str, Before, &[&str]); 7] = [
             (
                 "two rebases",
                 |git, head, other| {
@@ -2176,6 +2207,16 @@ mod tests {
                 },
                 &["rebase", "--abort"],
             ),
+            (
+                "more after the name",
+                |git, head, other| more_after_the_name(git, "rebase-merge", head, other),
+                &["rebase", "--abort"],
+            ),
+            (
+                "more after the name, patches",
+                |git, head, other| more_after_the_name(git, "rebase-apply", head, other),
+                &["rebase", "--abort"],
+            ),
             ("a packed ref", pack_saved, &["merge", "--abort"]),
             (
                 "a packed ref, pick",
@@ -2183,6 +2224,15 @@ mod tests {
                 &["cherry-pick", "--abort"],
             ),
         ];
+        fn more_after_the_name(git: &Path, state: &str, head: &str, _: &str) {
+            let repo = git.parent().unwrap();
+            let (plain, far) = (saved_changes(repo, "main"), saved_changes(repo, "other"));
+            let space = "\u{a0}".repeat(44);
+            fs::create_dir_all(git.join(state)).unwrap();
+            fs::write(git.join(state).join("orig-head"), head).unwrap();
+            let text = format!("{plain}{space}-1-g{far}\n");
+            fs::write(git.join(state).join("autostash"), text).unwrap();
+        }
         fn pack_saved(git: &Path, _: &str, _: &str) {
             let saved = saved_changes(git.parent().unwrap(), "other");
             let packed = git.join("packed-refs");
@@ -2203,6 +2253,41 @@ mod tests {
             assert!(!ran.exists(), "{what}: git went in");
             let now = fs::read_to_string(repo.join(".git/refs/heads/main")).unwrap();
             assert_eq!(now.trim(), head, "{what}");
+        }
+    }
+
+    /// When Git moves submodules too, their other commits decide what it enters, and the
+    /// repository's own trees say nothing about those.
+    #[test]
+    fn moving_submodules_too_is_held_to_what_is_on_the_disk() {
+        use crate::engine::git_cli::git_text;
+        let recurse: &[(&[&str], &[&str])] = &[
+            (
+                &["config", "submodule.recurse", "true"],
+                &["switch", "side"],
+            ),
+            (
+                &["config", "submodule.recurse", "true"],
+                &["reset", "--hard", "side"],
+            ),
+            (
+                &["config", "x.y", "z"],
+                &["switch", "--recurse-submodules", "side"],
+            ),
+        ];
+        for (setting, command) in recurse {
+            let (_tmp, repo, linked) = fixture();
+            fs::remove_dir_all(&linked).unwrap();
+            git_in(&repo, &["worktree", "prune"]);
+            begin(&repo).unwrap();
+            nest(&repo.join("old"), "deep");
+            // Without that, only what the two branches list counts.
+            for branch in ["side", "main"] {
+                git_text(&repo, &["switch", branch]).unwrap();
+            }
+            git_in(&repo, setting);
+            let error = git_text(&repo, command).expect_err("the submodule could enter it");
+            assert!(error.message().contains("deep"), "{command:?}: {error:?}");
         }
     }
 
