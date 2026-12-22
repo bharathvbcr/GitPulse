@@ -358,8 +358,10 @@ mod tests {
             })
         });
         assert!(
-            crate::test_support::wait_until(Duration::from_secs(5), || socket.exists()),
-            "the test server never opened {}",
+            crate::test_support::wait_until(Duration::from_secs(5), || {
+                UnixStream::connect(&socket).is_ok()
+            }),
+            "the test server never listened on {}",
             socket.display()
         );
         (handle, socket)

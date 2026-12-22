@@ -1331,11 +1331,16 @@ mod tests {
         let socket = dir
             .path()
             .join(crate::terminal::host::socket_name(super::PROTOCOL));
+        // The file is there a moment before the host listens on it.
+        let mut connected = None;
         assert!(
-            wait_until(Duration::from_secs(10), || socket.exists()),
-            "the host never bound its socket"
+            wait_until(Duration::from_secs(10), || {
+                connected = UnixStream::connect(&socket).ok();
+                connected.is_some()
+            }),
+            "the host never listened on its socket"
         );
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        let mut stream = connected.unwrap();
         write_frame(
             &mut stream,
             &Envelope {
@@ -1392,8 +1397,10 @@ mod tests {
             .path()
             .join(crate::terminal::host::socket_name(super::PROTOCOL));
         assert!(
-            wait_until(Duration::from_secs(10), || socket.exists()),
-            "the host never bound its socket"
+            wait_until(Duration::from_secs(10), || {
+                std::os::unix::net::UnixStream::connect(&socket).is_ok()
+            }),
+            "the host never listened on its socket"
         );
         TestHost {
             _dir: dir,
