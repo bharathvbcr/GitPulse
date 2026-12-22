@@ -10,8 +10,8 @@ use super::*;
 use crate::terminal::host::legacy::LegacyStatus;
 use crate::terminal::host::proto::{decode, read_frame, write_frame};
 use crate::terminal::session_ledger::{
-    NewSessionRow, SessionLedger, SessionLedgerView, OLDER_HOST_REASON, SESSION_LEDGER_FILE,
-    UNVERIFIED_HOST_REASON,
+    NewSessionRow, Resumes, SessionLedger, SessionLedgerView, OLDER_HOST_REASON,
+    SESSION_LEDGER_FILE, UNVERIFIED_HOST_REASON,
 };
 use crate::terminal::TerminalSessions;
 use crate::workbench::conversation;
@@ -19,7 +19,7 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 
 const EARLIER: u32 = 5;
-const SESSION: &str = "term-earlier";
+pub(crate) const SESSION: &str = "term-earlier";
 const CONVERSATION: &str = "11111111-2222-4333-8444-555555555555";
 /// The task run of [`SESSION`].
 pub(crate) const RUN: &str = "run-earlier";
@@ -174,7 +174,17 @@ impl Updated {
             assert_eq!(offer.reason.as_deref(), Some(reason));
             assert_eq!(offer.unverified, reason == UNVERIFIED_HOST_REASON);
         }
-        assert_eq!(ledger.conversation_elsewhere(CONVERSATION), Some(reason));
+        assert_eq!(self.reopen(false), Err(reason));
+    }
+
+    /// Whether [`SESSION`] may be started here a second time.
+    fn reopen(&self, acknowledged: bool) -> Result<(), &'static str> {
+        let resumes = Resumes {
+            conversation: CONVERSATION.to_owned(),
+            row_id: None,
+            acknowledged,
+        };
+        crate::terminal::refuse_running_elsewhere(&self.sessions, &resumes)
     }
 
     /// The runs earlier hosts list, and whether there may be others.
@@ -260,8 +270,7 @@ fn a_host_that_refuses_is_recorded_until_it_is_gone() {
     assert!(app.sessions.host_trouble().is_empty());
     app.sessions.resettle_session_ledger();
     assert_eq!(app.view().reopenable_count, 1);
-    let ledger = app.sessions.session_ledger();
-    assert_eq!(ledger.conversation_elsewhere(CONVERSATION), None);
+    assert_eq!(app.reopen(false), Ok(()));
     assert_eq!(app.runs(), (Vec::new(), false));
 }
 
@@ -288,6 +297,40 @@ fn a_host_that_says_nothing_keeps_its_sessions_unverified_through_a_quit() {
     assert!(next.running_terminal_ids().contains(SESSION));
     // Also when that launch quits before it has settled anything.
     assert_eq!(next.mark_app_quit(), 0);
+}
+
+/// The person is asked while the host is silent, and confirms once it answers: the
+/// start asks again and is refused. When the session has ended by itself, nobody
+/// has to open Sessions first, an agent neither.
+#[test]
+fn a_host_that_answers_while_the_person_is_asked_is_not_overruled() {
+    let app = Updated::new();
+    let host = EarlierHost::start(app.dir(), Manner::SaysNothing);
+    app.sessions.connect_host().unwrap();
+    app.sessions.reconcile_session_ledger();
+    app.assert_kept(UNVERIFIED_HOST_REASON);
+    assert_eq!(app.reopen(true), Ok(()), "confirmed, and still not known");
+
+    host.now(Manner::Answers);
+    assert_eq!(app.reopen(true), Err(OLDER_HOST_REASON));
+    host.now(Manner::AnswersEnded);
+    assert_eq!(app.reopen(false), Ok(()));
+}
+
+/// A host that listed its sessions and has gone silent takes longer to give up on
+/// than a window waits. The limit holds, and what is not known by then is unknown.
+#[test]
+fn asking_again_ends_at_its_limit_with_unknown() {
+    let app = Updated::new();
+    let host = EarlierHost::start(app.dir(), Manner::Answers);
+    app.sessions.connect_host().unwrap();
+    assert_eq!(app.runs(), (vec![RUN.to_owned()], false));
+    host.now(Manner::SaysNothing);
+    let began = Instant::now();
+    let runs = crate::terminal::earlier_runs_within(&app.sessions, Duration::from_millis(500));
+    assert!(began.elapsed() < CALL_DEADLINE, "{:?}", began.elapsed());
+    assert!(runs.unknown);
+    assert!(runs.listed.is_empty());
 }
 
 /// Nothing listens at the socket a dead host left: nothing is said about it.

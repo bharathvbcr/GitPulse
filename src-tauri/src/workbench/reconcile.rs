@@ -433,10 +433,14 @@ fn confirm_no_earlier_host<'a>(
     acknowledged: bool,
     earlier: impl FnOnce() -> &'a crate::terminal::EarlierRuns,
 ) -> Verdict {
-    let from_earlier_app = run["owner_id"]
-        .as_str()
-        .and_then(native_owner)
-        .is_some_and(|(pid, _)| pid != std::process::id());
+    let from_earlier_app =
+        run["owner_id"]
+            .as_str()
+            .and_then(native_owner)
+            .is_some_and(|(pid, since)| {
+                pid != std::process::id()
+                    || process_birth::running_since(pid, since) == Liveness::Gone
+            });
     if !matches!(verdict, Verdict::Release(_)) || !run["process_id"].is_null() || !from_earlier_app
     {
         return verdict;

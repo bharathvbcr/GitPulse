@@ -213,7 +213,9 @@ host of another protocol by accident.
 * A host that takes the connection and refuses, or gives no answer in time, is not
   taken for gone, and neither is a host folder that cannot be read: a notice says
   so, its sessions stay "could not check" in the session ledger (also after a quit;
-  a person can reopen one after confirming, an agent cannot), and it is asked again for some nine minutes and
+  a person can reopen one after confirming, an agent cannot; the host is asked once
+  more right before the start, and one that lists the session is not overruled), and
+  it is asked again for some nine minutes and
   whenever Sessions opens. The ledger is settled only after the first round of
   asking; terminals do not wait for it. A socket nothing listens at is ignored.
 

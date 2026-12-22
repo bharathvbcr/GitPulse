@@ -27,7 +27,7 @@ use crate::terminal::{
     is_session_id, spawn_at_with_isolation, write_input, write_input_with_origin, InputOrigin,
     OutputSink, Place, SessionEvents, SharedSessionTelemetry, TerminalSessions,
 };
-use crate::terminal::{KillOrigin, KillOutcome};
+use crate::terminal::{session_ledger, KillOrigin, KillOutcome};
 #[cfg(unix)]
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -4148,6 +4148,7 @@ fn spawn_child_internal(
     };
 
     let agent_mode = params.agent.as_ref().and_then(|a| a.mode.clone());
+    let mut resumes = None;
     let (program, args, initial_shell_cmd, gate_checked, gate_notice) = if launcher == "shell" {
         if params.prompt.is_some() {
             return Err("prompt applies only to agent launchers; pass command for shell".into());
@@ -4191,12 +4192,16 @@ fn spawn_child_internal(
         } else {
             None
         };
-        if let Some(reason) = resolved_resume_id
-            .as_deref()
-            .and_then(|id| state.session_ledger.conversation_elsewhere(id))
-        {
-            return Err(reason.to_owned());
-        }
+        resumes = resolved_resume_id
+            .clone()
+            .map(|conversation| session_ledger::Resumes {
+                conversation,
+                row_id: agent_opts
+                    .resume_row_id
+                    .as_deref()
+                    .map(|id| id.trim().to_owned()),
+                acknowledged: false,
+            });
         let agent_args = build_agent_child_args(
             &launcher,
             params.prompt.as_deref(),
@@ -4280,7 +4285,10 @@ fn spawn_child_internal(
             pool_id: clean_pool_id.clone(),
             pool_token_hash,
         }),
-        crate::terminal::session_ledger::SpawnHints::default(),
+        session_ledger::SpawnHints {
+            resumes,
+            ..Default::default()
+        },
         child_isolation,
     )
     .map_err(|e| e.into_message())?;
@@ -8311,17 +8319,20 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn an_agent_cannot_resume_a_conversation_left_to_an_older_host() {
-        use crate::terminal::session_ledger::{ForeignHolds, NewSessionRow};
+        use crate::terminal::host::client::earlier_tests::{EarlierHost, Manner, Updated, SESSION};
+        use crate::terminal::session_ledger::NewSessionRow;
         const CONVERSATION: &str = "0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b";
         let (_dir, repo) = init_trusted_repo();
-        let state = TerminalSessions::default();
+        let app = Updated::new();
+        let state = app.sessions.clone();
+        let host = EarlierHost::start(app.dir(), Manner::SaysNothing);
         let parent = "term-90014-1";
         let token = state
             .orchestration
             .register_test_parent(parent, Path::new(&repo));
         let ledger = state.session_ledger();
         let row_id = ledger.record_spawn(NewSessionRow {
-            terminal_id: "term-older".into(),
+            terminal_id: SESSION.into(),
             launcher: "claude".into(),
             native_id: Some(CONVERSATION.into()),
             repo_path: repo.clone(),
@@ -8331,17 +8342,13 @@ pub(crate) mod tests {
             reopen_row_id: None,
             parent_row_id: None,
         });
-        for foreign in [
-            ForeignHolds {
-                unverified: true,
-                ..ForeignHolds::default()
-            },
-            ForeignHolds {
-                held: std::iter::once("term-older".to_owned()).collect(),
-                unverified: false,
-            },
+        state.connect_host().unwrap();
+        state.reconcile_session_ledger();
+        for (manner, reason) in [
+            (Manner::SaysNothing, session_ledger::UNVERIFIED_HOST_REASON),
+            (Manner::Answers, session_ledger::OLDER_HOST_REASON),
         ] {
-            ledger.settle(&std::collections::HashSet::new(), &foreign, None);
+            host.now(manner);
             for (conversation, row) in [(Some(CONVERSATION), None), (None, Some(&row_id))] {
                 let mut agent = opts(None, None, None);
                 agent.resume_conversation_id = conversation.map(str::to_owned);
@@ -8375,7 +8382,7 @@ pub(crate) mod tests {
                     },
                 )
                 .unwrap_err();
-                assert!(refused.contains("older terminal host"), "{refused}");
+                assert!(refused.contains(reason), "{refused}");
             }
         }
     }

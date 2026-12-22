@@ -276,7 +276,10 @@ describe("sessionLedger store dismissal and reopen lifecycle (S2-03 & S2-05)", (
 
     confirm.mockResolvedValue(true);
     expect(await reopenSessionLedgerOffer(unverified, deps)).toMatchObject({ reopened: true });
-    expect(enqueued.map((req) => req.resume?.ledgerRowId)).toEqual(["row-1"]);
+    // The confirmation goes along: the backend decides again when it starts.
+    expect(enqueued.map((req) => req.resume)).toEqual([
+      expect.objectContaining({ ledgerRowId: "row-1", acknowledgeUncertain: true }),
+    ]);
 
     // An older host that does run it is not to be overruled.
     const held = makeOffer({ end_state: "running", resumable: false, reason: "Still running on an older terminal host" });

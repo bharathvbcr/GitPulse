@@ -457,7 +457,7 @@ An attempt holds its checkout until its process is known to have ended. If
 Waylode crashed or was force-quit while an agent ran, the next start — or the
 next launch into that checkout — releases the attempt once its agent process is
 provably gone, and the inbox says so. **Release checkout** on a run asks for that
-check directly; an agent that is still running is never released, and the
+check directly; an agent known to be running is never released, and the
 answer names its process. A run that never recorded its agent's process may still
 run in the terminal host of an earlier Waylode version. Those hosts are asked
 again; when one cannot be asked, the run is kept until you confirm its release. A managed attempt that was never activated recorded
