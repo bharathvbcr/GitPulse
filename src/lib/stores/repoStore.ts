@@ -1322,6 +1322,38 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_unlock_worktree", { repoPath: path, targetPath }),
         { target, expected: handled ? () => true : undefined },
       ),
+    moveWorktree: async (
+      sourcePath: string,
+      destinationPath: string,
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating(
+        "worktree-move",
+        `${sourcePath} → ${destinationPath}`,
+        (path) =>
+          invokeFn("cmd_move_worktree", {
+            repoPath: path,
+            sourcePath,
+            destinationPath,
+          }),
+        { target, expected: handled ? () => true : undefined },
+      ),
+    repairWorktree: async (
+      paths: string[] = [],
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating(
+        "worktree-repair",
+        paths.length > 0 ? paths.join(", ") : "worktree metadata",
+        (path) =>
+          invokeFn("cmd_repair_worktree", {
+            repoPath: path,
+            paths,
+          }),
+        { target, expected: handled ? () => true : undefined },
+      ),
     worktreeMergeTeardown: async (
       request: {
         worktreePath: string;

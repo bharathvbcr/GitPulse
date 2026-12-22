@@ -353,6 +353,69 @@ pub async fn cmd_prune_worktree(repo_path: String) -> Result<Guarded<()>, IpcErr
     .await
 }
 
+/// Moves a linked worktree to a new path, guarded by active-process and policy checks.
+#[tauri::command(async)]
+pub async fn cmd_move_worktree(
+    repo_path: String,
+    source_path: String,
+    destination_path: String,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<Guarded<()>, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        move_worktree_guarded(
+            &workbench,
+            &repo_path,
+            &source_path,
+            &destination_path,
+            &guard_argv,
+        )
+    })
+    .await
+}
+
+/// Body of [`cmd_move_worktree`].
+pub(crate) fn move_worktree_guarded(
+    workbench: &crate::workbench::WorkbenchState,
+    repo_path: &str,
+    source_path: &str,
+    destination_path: &str,
+    gate: WorktreeGate<'_>,
+) -> Result<Guarded<()>, CommandError> {
+    // A task run's agent, a dock tab's agent, or any process may be working in
+    // the source path; moving it would pull its files out from under it.
+    workbench.refuse_if_in_use(source_path)?;
+    let argv_owned = crate::engine::worktree::move_worktree_argv(source_path, destination_path);
+    let policy = gate(repo_path, &argv_owned.line())?;
+    crate::engine::worktree::move_worktree(repo_path, source_path, destination_path)?;
+    Ok(Guarded { policy, output: () })
+}
+
+/// Repairs worktree administrative files and backlinks.
+#[tauri::command(async)]
+pub async fn cmd_repair_worktree(
+    repo_path: String,
+    paths: Option<Vec<String>>,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let paths = paths.unwrap_or_default();
+        repair_worktree_guarded(&repo_path, &paths, &guard_argv)
+    })
+    .await
+}
+
+/// Body of [`cmd_repair_worktree`].
+pub(crate) fn repair_worktree_guarded(
+    repo_path: &str,
+    paths: &[String],
+    gate: WorktreeGate<'_>,
+) -> Result<Guarded<()>, CommandError> {
+    let argv_owned = crate::engine::worktree::repair_worktree_argv(paths);
+    let policy = gate(repo_path, &argv_owned.line())?;
+    crate::engine::worktree::repair_worktree(repo_path, paths)?;
+    Ok(Guarded { policy, output: () })
+}
+
 /// Merges a worktree branch into target_branch (defaulting to main), tears down
 /// the worktree cleanly, and prunes the merged branch.
 ///
@@ -2419,5 +2482,133 @@ mod tests {
             .unwrap_or_default()
             .contains("DevMap SQLite store is missing"));
         assert!(report.has_conflicts.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_worktree_guarded_refuses_when_active_process_uses_source_path() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path().join("repo");
+        let lane = dir.path().join("lane");
+        let moved = dir.path().join("lane-moved");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "base.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "init"]);
+        crate::test_support::git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/busy",
+                lane.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&repo);
+        crate::test_support::trust_repo(&lane);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "read line"])
+            .current_dir(&lane)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn process in worktree");
+
+        let gate = |r: &str, argv: &GateArgv<'_>| crate::harness::guard_argv(r, argv);
+        let refused = move_worktree_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            lane.to_str().unwrap(),
+            moved.to_str().unwrap(),
+            &gate,
+        )
+        .expect_err("move_worktree_guarded must refuse while a process uses source_path")
+        .into_message();
+        assert!(
+            refused.contains("still using this worktree"),
+            "expected active-process refusal, got: {refused}"
+        );
+        assert!(lane.is_dir());
+        assert!(!moved.exists());
+
+        drop(child.stdin.take());
+        let _ = child.wait();
+
+        move_worktree_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            lane.to_str().unwrap(),
+            moved.to_str().unwrap(),
+            &gate,
+        )
+        .expect("move_worktree_guarded succeeds once process exits");
+        assert!(!lane.exists());
+        assert!(moved.is_dir());
+    }
+
+    #[test]
+    fn repair_worktree_guarded_passes_argv_through_gate_and_allows_empty_paths() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path().join("repo");
+        let lane = dir.path().join("lane");
+        let relocated = dir.path().join("lane-relocated");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "base.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "init"]);
+        crate::test_support::git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/repair",
+                lane.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&repo);
+        std::fs::rename(&lane, &relocated).expect("manual move to break backlink");
+
+        let seen = std::sync::Mutex::new(Vec::<Vec<String>>::new());
+        let gate = |r: &str, argv: &GateArgv<'_>| {
+            seen.lock()
+                .unwrap()
+                .push(argv.iter().map(|s| (*s).to_string()).collect());
+            crate::harness::guard_argv(r, argv)
+        };
+
+        let explicit = vec![relocated.to_str().unwrap().to_string()];
+        repair_worktree_guarded(repo.to_str().unwrap(), &explicit, &gate)
+            .expect("guarded repair with explicit path");
+        repair_worktree_guarded(repo.to_str().unwrap(), &[], &gate)
+            .expect("guarded repair with empty paths");
+
+        let recorded = seen.into_inner().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0],
+            vec![
+                "git".to_string(),
+                "worktree".to_string(),
+                "repair".to_string(),
+                relocated.to_str().unwrap().to_string()
+            ]
+        );
+        assert_eq!(
+            recorded[1],
+            vec![
+                "git".to_string(),
+                "worktree".to_string(),
+                "repair".to_string()
+            ]
+        );
     }
 }

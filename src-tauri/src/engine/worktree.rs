@@ -8446,6 +8446,61 @@ pub fn prune_worktree(repo_path: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Moves a linked worktree to a new absolute path. Refuses the main worktree.
+pub fn move_worktree(
+    repo_path: &str,
+    source_path: &str,
+    destination_path: &str,
+) -> Result<(), CommandError> {
+    let repo = validate_repo(repo_path)?;
+    validate_target_path(source_path)?;
+    validate_target_path(destination_path)?;
+    let source = plain_path_text(source_path);
+    let destination = plain_path_text(destination_path);
+    let source_identity = lane_identity(Path::new(&source));
+    if read_worktree_entries(&repo)?
+        .first()
+        .is_some_and(|primary| lane_identity(Path::new(&primary.path)) == source_identity)
+    {
+        return Err("Cannot move the repository's primary checkout"
+            .to_string()
+            .into());
+    }
+
+    let _repo_lock = repo_mutation_lock(&repo);
+    let _guard = _repo_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    git_text(&repo, &["worktree", "move", &source, &destination])?;
+    Ok(())
+}
+
+/// Repairs worktree administrative files and backlinks.
+/// An empty `paths` slice repairs the main repository and known worktrees.
+pub fn repair_worktree(repo_path: &str, paths: &[String]) -> Result<(), CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let mut normalized = Vec::with_capacity(paths.len());
+    for path in paths {
+        validate_target_path(path)?;
+        normalized.push(plain_path_text(path));
+    }
+
+    let _repo_lock = repo_mutation_lock(&repo);
+    let _guard = _repo_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut args: Vec<&str> = Vec::with_capacity(2 + normalized.len());
+    args.push("worktree");
+    args.push("repair");
+    for path in &normalized {
+        args.push(path.as_str());
+    }
+    git_text(&repo, &args)?;
+    Ok(())
+}
+
 /// The exact argv [`add_worktree`] would run, built independently so the
 /// command gate judges the same command line the writer executes.
 pub fn add_worktree_argv(
@@ -8523,6 +8578,20 @@ pub fn unlock_worktree_argv(target_path: &str) -> HostCommand {
 
 pub fn prune_worktree_argv() -> HostCommand {
     HostCommand::git(["worktree", "prune", "--expire", "now"])
+}
+
+pub fn move_worktree_argv(source_path: &str, destination_path: &str) -> HostCommand {
+    HostCommand::git(["worktree", "move"])
+        .path(&plain_path_text(source_path))
+        .path(&plain_path_text(destination_path))
+}
+
+pub fn repair_worktree_argv(paths: &[String]) -> HostCommand {
+    let mut cmd = HostCommand::git(["worktree", "repair"]);
+    for path in paths {
+        cmd = cmd.path(&plain_path_text(path));
+    }
+    cmd
 }
 
 /// `git worktree list --porcelain -z`, the exact line [`read_worktree_entries`]
@@ -21238,6 +21307,199 @@ mod scan_once_adversarial_tests {
         assert!(
             !diff_stamp::contains_worktree(&linked_dir),
             "linked sibling worktree must be evicted from diff_stamp"
+        );
+    }
+
+    #[test]
+    fn move_and_repair_worktree_argv_parity() {
+        let move_cmd = move_worktree_argv("/tmp/wt-src", "/tmp/wt-dst");
+        assert!(move_cmd.vouched());
+        assert_eq!(
+            &*move_cmd.line(),
+            &["git", "worktree", "move", "/tmp/wt-src", "/tmp/wt-dst"]
+        );
+
+        let repair_empty = repair_worktree_argv(&[]);
+        assert!(repair_empty.vouched());
+        assert_eq!(&*repair_empty.line(), &["git", "worktree", "repair"]);
+
+        let repair_paths = vec!["/tmp/wt-a".to_string(), "/tmp/wt-b".to_string()];
+        let repair_cmd = repair_worktree_argv(&repair_paths);
+        assert!(repair_cmd.vouched());
+        assert_eq!(
+            &*repair_cmd.line(),
+            &["git", "worktree", "repair", "/tmp/wt-a", "/tmp/wt-b"]
+        );
+    }
+
+    #[test]
+    fn move_worktree_validates_paths_and_refuses_main_worktree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main_dir = dir.path().join("main");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        git_in(&main_dir, &["init", "-q", "-b", "main"]);
+        git_in(&main_dir, &["config", "commit.gpgsign", "false"]);
+        git_in(&main_dir, &["config", "user.name", "Test"]);
+        git_in(&main_dir, &["config", "user.email", "test@example.com"]);
+        std::fs::write(main_dir.join("f.txt"), "seed\n").unwrap();
+        git_in(&main_dir, &["add", "-A"]);
+        git_in(&main_dir, &["commit", "-q", "-m", "init"]);
+        crate::test_support::trust_repo(&main_dir);
+
+        let repo_str = main_dir.to_str().unwrap();
+        let valid_dest = dir.path().join("dest");
+        let valid_dest_str = valid_dest.to_str().unwrap();
+
+        // Relative, empty, NUL, and flag-prefixed paths must be rejected.
+        for bad in ["", "relative/path", "-flag", "--force", "/tmp/bad\0path"] {
+            assert!(
+                move_worktree(repo_str, bad, valid_dest_str).is_err(),
+                "source path {bad:?} must be rejected"
+            );
+            assert!(
+                move_worktree(repo_str, valid_dest_str, bad).is_err(),
+                "destination path {bad:?} must be rejected"
+            );
+            assert!(
+                repair_worktree(repo_str, &[bad.to_string()]).is_err(),
+                "repair path {bad:?} must be rejected"
+            );
+        }
+
+        // Moving the main worktree itself must be refused.
+        let main_err = move_worktree(repo_str, repo_str, valid_dest_str)
+            .expect_err("moving main worktree must be refused")
+            .into_message();
+        assert!(
+            main_err.contains("primary checkout"),
+            "expected primary checkout refusal, got: {main_err}"
+        );
+    }
+
+    #[test]
+    fn move_and_repair_worktree_lifecycle_and_backlink_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main_dir = dir.path().join("main");
+        let linked_dir = dir.path().join("linked-a");
+        let moved_dir = dir.path().join("linked-b");
+        let manually_moved_dir = dir.path().join("linked-c");
+
+        std::fs::create_dir_all(&main_dir).unwrap();
+        git_in(&main_dir, &["init", "-q", "-b", "main"]);
+        git_in(&main_dir, &["config", "commit.gpgsign", "false"]);
+        git_in(&main_dir, &["config", "user.name", "Test"]);
+        git_in(&main_dir, &["config", "user.email", "test@example.com"]);
+        std::fs::write(main_dir.join("f.txt"), "seed\n").unwrap();
+        git_in(&main_dir, &["add", "-A"]);
+        git_in(&main_dir, &["commit", "-q", "-m", "init"]);
+        git_in(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/move",
+                linked_dir.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&main_dir);
+        let repo_str = main_dir.to_str().unwrap();
+
+        // 1. Move linked worktree to a new absolute path.
+        move_worktree(
+            repo_str,
+            linked_dir.to_str().unwrap(),
+            moved_dir.to_str().unwrap(),
+        )
+        .expect("move_worktree succeeds");
+        assert!(!linked_dir.exists());
+        assert!(moved_dir.is_dir());
+        let entries = read_worktree_entries(&main_dir).expect("list worktrees");
+        assert!(
+            entries
+                .iter()
+                .any(|e| lane_identity(Path::new(&e.path)) == lane_identity(&moved_dir)),
+            "moved path must be listed in git worktree list: {entries:?}"
+        );
+
+        // 2. Break the backlink by manually moving the directory, then repair it.
+        std::fs::rename(&moved_dir, &manually_moved_dir).expect("manual rename");
+        repair_worktree(
+            repo_str,
+            &[manually_moved_dir.to_str().unwrap().to_string()],
+        )
+        .expect("repair_worktree with explicit path succeeds");
+        let repaired_entries = read_worktree_entries(&main_dir).expect("list after repair");
+        assert!(
+            repaired_entries
+                .iter()
+                .any(|e| lane_identity(Path::new(&e.path)) == lane_identity(&manually_moved_dir)),
+            "repaired path must be listed: {repaired_entries:?}"
+        );
+        git_in(&manually_moved_dir, &["status", "--short"]);
+
+        // 3. Empty path list repairs the main repo and known worktrees cleanly.
+        repair_worktree(repo_str, &[]).expect("repair_worktree with empty paths succeeds");
+    }
+
+    #[test]
+    fn move_and_repair_worktree_repeated_run_latency() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main_dir = dir.path().join("main");
+        let mut current = dir.path().join("wt-0");
+
+        std::fs::create_dir_all(&main_dir).unwrap();
+        git_in(&main_dir, &["init", "-q", "-b", "main"]);
+        git_in(&main_dir, &["config", "commit.gpgsign", "false"]);
+        git_in(&main_dir, &["config", "user.name", "Test"]);
+        git_in(&main_dir, &["config", "user.email", "test@example.com"]);
+        std::fs::write(main_dir.join("f.txt"), "seed\n").unwrap();
+        git_in(&main_dir, &["add", "-A"]);
+        git_in(&main_dir, &["commit", "-q", "-m", "init"]);
+        git_in(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/bench",
+                current.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&main_dir);
+        let repo_str = main_dir.to_str().unwrap();
+
+        let mut move_ms = Vec::with_capacity(5);
+        for i in 1..=5 {
+            let next = dir.path().join(format!("wt-{i}"));
+            let start = Instant::now();
+            move_worktree(repo_str, current.to_str().unwrap(), next.to_str().unwrap())
+                .expect("repeated move_worktree");
+            move_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            current = next;
+        }
+
+        let mut repair_ms = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = Instant::now();
+            repair_worktree(repo_str, &[]).expect("repeated repair_worktree");
+            repair_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        move_ms.sort_by(|a, b| a.total_cmp(b));
+        repair_ms.sort_by(|a, b| a.total_cmp(b));
+        let move_median = move_ms[2];
+        let move_spread = move_ms[4] - move_ms[0];
+        let repair_median = repair_ms[2];
+        let repair_spread = repair_ms[4] - repair_ms[0];
+        assert_eq!(move_ms.len(), 5);
+        assert_eq!(repair_ms.len(), 5);
+        assert!(move_median > 0.0 && move_spread >= 0.0);
+        assert!(repair_median > 0.0 && repair_spread >= 0.0);
+        eprintln!(
+            "worktree_latency_5runs move_median_ms={move_median:.2} move_spread_ms={move_spread:.2} repair_median_ms={repair_median:.2} repair_spread_ms={repair_spread:.2}"
         );
     }
 }

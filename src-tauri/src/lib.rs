@@ -928,6 +928,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_lock_worktree,
             cmd_unlock_worktree,
             cmd_prune_worktree,
+            cmd_move_worktree,
+            cmd_repair_worktree,
             cmd_worktree_merge_teardown,
             cmd_worktree_merge_batch,
             cmd_worktree_merge_queue_plan,
