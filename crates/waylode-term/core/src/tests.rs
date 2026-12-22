@@ -646,6 +646,21 @@ fn the_alternate_screen_has_no_history_and_the_view_comes_back_to_where_it_was()
 }
 
 #[test]
+fn a_glide_to_the_bottom_that_a_program_cuts_off_counts_as_there() {
+    let mut rig = Rig::new(TestGrid::numbered(5, 20, 100, 50));
+    rig.view.scroll_by_px(&rig.grid, 400.0);
+    rig.frame();
+    rig.view.glide_to_bottom(&rig.grid, rig.now);
+    rig.frame();
+    assert!(!rig.view.is_at_bottom());
+    rig.grid.set_alt(true);
+    rig.frame();
+    rig.grid.set_alt(false);
+    rig.frame();
+    assert!(rig.view.is_at_bottom());
+}
+
+#[test]
 fn a_torn_update_keeps_the_last_picture_until_it_ends_or_runs_out() {
     let mut rig = Rig::new(TestGrid::numbered(5, 20, 100, 50));
     rig.draw();

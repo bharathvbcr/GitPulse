@@ -31,6 +31,11 @@ impl Anchors {
         if self.live.len() == MAX_ANCHORS {
             self.end(0);
         }
+        self.hold(row)
+    }
+
+    /// As [`add`](Self::add), for one that is dropped again at once: no other ends for it.
+    pub(crate) fn hold(&mut self, row: u64) -> u32 {
         // 0 means none.
         self.last = self.last.checked_add(1).unwrap_or(1);
         self.live.push(Anchor {

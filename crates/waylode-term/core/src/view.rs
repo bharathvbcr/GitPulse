@@ -153,15 +153,17 @@ impl View {
                 let left = if before.alt {
                     self.left
                 } else {
-                    Some((self.position(), before))
+                    Some((self.scroll.place(), before))
                 };
                 self.left = left.filter(|_| now.alt);
                 self.scroll.jump_to_row(0, max);
-                if let Some((position, then)) = left.filter(|_| !now.alt) {
-                    if now.same_main(&then) {
-                        self.scroll.rest_at(position, self.cell_h, max);
-                        self.scroll.shift(now.origin - then.origin, max);
-                    } else if now.columns != then.columns {
+                if let Some((mut position, then)) = left.filter(|_| !now.alt) {
+                    if now.same_main(&then) && position != ScrollPosition::default() {
+                        // Before `rest_at` holds it to the history there is now.
+                        let rows = position.rows as i64 + now.origin - then.origin;
+                        position.rows = rows.max(0) as usize;
+                    }
+                    if now.same_main(&then) || now.columns != then.columns {
                         self.scroll.rest_at(position, self.cell_h, max);
                     }
                 }
@@ -253,6 +255,16 @@ impl View {
     pub fn jump_to_row<G: TermGrid>(&mut self, grid: &G, rows: usize) {
         self.follow(grid);
         self.scroll.jump_to_row(rows, max_scroll(grid));
+    }
+
+    /// As [`jump_to_row`](Self::jump_to_row), but by whole rows: what shows of a row at the top stays.
+    pub fn move_to_row<G: TermGrid>(&mut self, grid: &G, rows: usize) {
+        self.follow(grid);
+        let position = ScrollPosition {
+            rows,
+            ..self.position()
+        };
+        self.scroll.rest_at(position, self.cell_h, max_scroll(grid));
     }
 
     /// Brings `line` to the middle of the view, unless all of it is visible already.

@@ -249,7 +249,20 @@ impl Pane {
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.release();
-        self.term.resize(cols, rows);
+        self.view.follow(&self.term);
+        let above = self.view.position().rows;
+        if above == 0 {
+            self.term.resize(cols, rows);
+        } else {
+            // Someone reads further up: the same text stays at the top, or the oldest there is.
+            match self.term.resize_from(cols, rows, -(above as i32)) {
+                Some(line @ ..0) => self
+                    .view
+                    .move_to_row(&self.term, line.unsigned_abs() as usize),
+                Some(_) => self.view.jump_to_row(&self.term, 0),
+                None => self.view.jump_to_row(&self.term, usize::MAX),
+            }
+        }
         self.collect();
     }
 

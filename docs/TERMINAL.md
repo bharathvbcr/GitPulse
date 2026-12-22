@@ -500,6 +500,11 @@ Not yet bounded, or not yet told (known limits):
   of them take about 0.1 s in one step.
 - Resizing, finding and restarting a terminal wait until the output that arrived
   before them is taken.
+- If you had scrolled up before a full-screen program opened, its end brings you back to
+  the same rows. Not so if meanwhile the width changed: then you are as far from the bottom
+  as before. And you are at the bottom, although the history is still there, if the width
+  changed and changed back, if you used **Clear**, or if the window became lower while the
+  history was full.
 - A prompt of one line from the composer is not followed like a paste: if the engine
   dies in that moment, Return may reach the program without the text.
 - If you switch the engine yourself and the old one does not hand over its screen
@@ -532,6 +537,9 @@ the refusal is the fallback reason.
   an ended tab under xterm.js is not used.
 - The screen-reader tree is xterm.js's: turning it on moves terminals to that engine.
 - Links longer than 8 KiB are plain text.
+- If you have scrolled up and the width changes, the text you were reading stays at the
+  top. xterm.js keeps the number of the row, and the text moves when lines above it wrap
+  anew.
 
 ### Comparing the engines
 

@@ -109,6 +109,26 @@ impl Terminal {
         self.screen.revision += 1;
     }
 
+    /// Resizes, and says which line has the text now that `line` of the main screen had, both numbered as
+    /// [`TermGrid`](waylode_term_core::grid::TermGrid) does. `None` if it is gone, or was not on show.
+    pub fn resize_from(&mut self, cols: usize, rows: usize, line: i32) -> Option<i32> {
+        let row = usize::try_from(self.screen.history_rows() as i64 + i64::from(line)).ok();
+        let Some(row) = row.filter(|row| !self.screen.alt && *row < self.screen.total_rows())
+        else {
+            self.resize(cols, rows);
+            return None;
+        };
+        let (start, cells) = self.screen.place_of(row);
+        let anchor = self.screen.anchors.hold(self.screen.evicted + start as u64);
+        self.resize(cols, rows);
+        let screen = &mut self.screen;
+        let start = screen.anchors.row(anchor);
+        screen.anchors.drop(anchor);
+        let start = start?.checked_sub(screen.evicted)? as usize;
+        let row = screen.row_at(start, cells);
+        i32::try_from(row as i64 - screen.history_rows() as i64).ok()
+    }
+
     /// Changes how many rows history keeps; the oldest go at once.
     pub fn set_history(&mut self, rows: usize) {
         let dropped = self.screen.history.set_limit(rows);

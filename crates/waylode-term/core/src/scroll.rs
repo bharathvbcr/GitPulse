@@ -144,6 +144,16 @@ impl ScrollState {
         self.glide.is_some()
     }
 
+    /// Where the view is, or the bottom if it is on its way there.
+    pub(crate) fn place(&self) -> ScrollPosition {
+        match self.glide {
+            Some(Glide {
+                to_bottom: true, ..
+            }) => ScrollPosition::BOTTOM,
+            _ => self.position,
+        }
+    }
+
     /// Jumps to a whole row and stops any glide.
     pub(crate) fn jump_to_row(&mut self, rows: usize, max_rows: usize) {
         self.glide = None;

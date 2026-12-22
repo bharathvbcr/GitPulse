@@ -550,3 +550,64 @@ fn the_work_of_many_updates_counts_as_one() {
     }
     assert!((15..=25).contains(&steps), "{steps}");
 }
+
+#[test]
+fn someone_who_reads_further_up_keeps_the_text_through_a_resize() {
+    let mut pane = Pane::new(60, ROWS, 1000);
+    assert!(pane.set_metrics(CELL_W as u32, CELL_H as u32, 512));
+    for line in 0..200 {
+        let text = "word ".repeat(1 + line % 15);
+        pane.feed(format!("#{line} {text}\r\n").as_bytes(), 0.0);
+    }
+    let top = |pane: &Pane| {
+        let mut text = String::new();
+        let row = pane.term.history_rows() - rows_up(pane);
+        pane.term.row_text(row, false, &mut text, &mut Vec::new());
+        text.split(' ').next().unwrap().to_owned()
+    };
+    while !top(&pane).starts_with("#100") {
+        pane.scroll(ScrollTo::By(-1), 0.0);
+    }
+    pane.wheel((-7.0, -7.0), false, (5.0, 5.0), NONE, 0.0);
+    let offset = pane.view.position().sub_px;
+    assert!(offset > 0.0);
+    for cols in (20..60).rev().chain(20..90) {
+        pane.resize(cols, 4 + cols % 9);
+        assert_eq!(top(&pane), "#100", "{cols} columns");
+        assert_eq!(pane.view.position().sub_px, offset);
+    }
+    // The last rows come onto the screen of a taller window, and then it is at the bottom.
+    pane.resize(90, 500);
+    assert_eq!(rows_up(&pane), 0);
+}
+
+#[test]
+fn a_resize_that_takes_the_text_away_shows_the_oldest_row_and_the_bottom_stays_the_bottom() {
+    let mut pane = Pane::new(60, ROWS, 100);
+    let text = "word ".repeat(11);
+    pane.feed(format!("{text}\r\n").repeat(150).as_bytes(), 0.0);
+    pane.scroll(ScrollTo::Line(5), 0.0);
+    pane.resize(20, ROWS);
+    assert_eq!(rows_up(&pane), pane.term.history_rows());
+    pane.key("a", "KeyA", NONE, 0.0);
+    for cols in [90, 15, 60] {
+        pane.resize(cols, 7 + cols % 4);
+        pane.feed(b"more\r\n", 0.0);
+        pane.state();
+        assert!(pane.view.is_at_bottom(), "{cols} columns");
+    }
+}
+
+#[test]
+fn a_window_that_grew_under_a_full_screen_program_shows_the_same_rows_after_it() {
+    for from in [0, 3, 50] {
+        let mut pane = filled(100);
+        pane.scroll(ScrollTo::Line(from), 0.0);
+        pane.feed(b"\x1b[?1049h", 0.0);
+        pane.state();
+        pane.resize(20, ROWS + 6);
+        pane.feed(b"\x1b[?1049l", 0.0);
+        pane.state();
+        assert_eq!(pane.term.history_rows() - rows_up(&pane), from as usize);
+    }
+}
