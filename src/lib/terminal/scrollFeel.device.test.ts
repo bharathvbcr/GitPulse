@@ -250,7 +250,7 @@ describe("sub-row pixel scrolling", () => {
       get transform() { return this._t; },
       set transform(value: string) { this._t = value; log.push(value === "" ? "rest" : value.replace(/.*, (-?[\d.]+)px, 0\)/, "shift $1")); },
     };
-    let scrolled: ((event: { scrollTop: number; inSmoothScrolling?: boolean }) => void) | null = null;
+    let scrolled: ((event: { scrollTop: number; inSmoothScrolling?: boolean; scrollTopChanged?: boolean }) => void) | null = null;
     let drawn: (() => void) | null = null;
     const active = { viewportY: 40, baseY: 50, type: "normal" as "normal" | "alternate" };
     const modes = { mouseTrackingMode: "none" };
@@ -265,8 +265,14 @@ describe("sub-row pixel scrolling", () => {
       at.scrollTop = scrollTop;
       const row = Math.round(scrollTop / cell.height);
       if (row !== active.viewportY) { active.viewportY = row; queue._rowStart = 0; queue._rowEnd = 9; }
-      scrolled?.({ scrollTop, inSmoothScrolling });
+      if (measures) {
+        measures = false;
+        viewport._isSyncing = true;
+        try { scrolled?.({ scrollTop, scrollTopChanged: false }); } finally { viewport._isSyncing = false; }
+      }
+      scrolled?.({ scrollTop, inSmoothScrolling, scrollTopChanged: true });
     };
+    let measures = false;
     const model = { _smoothScrolling: null as { to: { scrollTop: number }; startTime: number; duration: number } | null };
     const scrollable = {
       _scrollable: model,
@@ -306,6 +312,7 @@ describe("sub-row pixel scrolling", () => {
     });
     return {
       feel, log, style, active, modes, listeners, scroll, at, cell, draw, model, scrollable,
+      measureDuringNextScroll() { measures = true; },
       patched: () => scrollable.setScrollPosition !== plain,
       /** A new line while there is room: the range grows, and at the bottom xterm follows. */
       addLine() {
@@ -314,7 +321,7 @@ describe("sub-row pixel scrolling", () => {
         furthest += cell.height;
         viewport._isSyncing = true;
         try {
-          scrolled?.({ scrollTop: at.scrollTop });
+          scrolled?.({ scrollTop: at.scrollTop, scrollTopChanged: false });
           if (follows) { active.viewportY += 1; queue._rowStart = 0; queue._rowEnd = 9; scrollable.setScrollPosition({ scrollTop: active.viewportY * cell.height }); }
         } finally { viewport._isSyncing = false; }
       },
@@ -358,6 +365,16 @@ describe("sub-row pixel scrolling", () => {
     r.scroll(750);
     for (let i = 0; i < 3; i += 1) { r.addLine(); r.frame(); }
     expect(r.log).toEqual(["draw 51", "draw 52", "draw 53"]);
+    r.feel.detach();
+  });
+
+  it("takes a scroll for one though xterm measures new lines in the middle of it", () => {
+    const r = rig();
+    // The range's event comes first, from inside the scroll's own, and already has its position.
+    r.measureDuringNextScroll();
+    r.scroll(590);
+    r.frame();
+    expect(r.style.transform).toBe("translate3d(0, -5.00px, 0)");
     r.feel.detach();
   });
 

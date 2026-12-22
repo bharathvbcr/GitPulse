@@ -3564,8 +3564,10 @@ Median change of speed between two frames, px (lower is steadier); median of the
 - Better in every round of every row; the DOM renderer's rows are alike (1.0 to 4.0 after).
 - Frame times are close but not all equal: p50 16 to 17 ms and p95 16.7 to 19 ms in both arms, but in 7 of the 72 WebGL pairs of the first run the shifted arm had one frame over 33 ms and the other none, and in no pair the reverse. In the 36 pairs of the second run it was 1 and 1.
 - Time inside a wheel event stays at 1 ms or less at p95 in both arms.
-- Output speed is within the noise of the release branch at the bottom, while scrolling back and with the history growing (11 pairs each; medians within 2.3%).
+- Output speed against the release branch, 11 pairs each: medians within 2.3% at the bottom, while scrolling back and with the history growing, and the new version the faster one in 3 to 7 of the 11. The release branch was not run against itself, so how much of that is the bench is not known.
 - **The cost:** a strip at the top or bottom edge, in the terminal's background colour, is uncovered while a shift is on: up to 9 px while scrolling, and up to 16 px (nearly a whole row) in the 90 ms it eases to rest. xterm draws no spare row to put there.
+
+**One skip is left.** Scrolling on with a trackpad while the view eases to rest goes on from where the rows are. A wheel glide started in those 90 ms does not: moving the position would end it, so what is left of the easing, up to a row, is skipped.
 
 **A bug in xterm, fixed on the way.** After a font size change xterm's scroll position still counts the old rows' pixels. In plain xterm 6.1.0-beta.340, scrolled back to row 250, a 3 px scroll after 13 px to 17 px text went to row 187. The position and range are now measured again at the first draw with the new height.
 

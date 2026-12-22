@@ -3,8 +3,9 @@
 
 /* A terminal's rows are shifted by a fraction of a row while it scrolls
    (terminal/scrollFeel.ts): clip them to the pane. `clip`, as focus or an input
-   method can still scroll a `hidden` box. */
+   method can still scroll a `hidden` box; that one is for WebKit before 16. */
 .xterm .xterm-scrollable-element {
+  overflow: hidden;
   overflow: clip;
 }
 

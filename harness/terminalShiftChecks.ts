@@ -162,21 +162,27 @@ export async function shiftChecks(host: HTMLElement, check: Check) {
       // On again before the easing ended: from where the rows are, not from where they were going.
       let worst = 0;
       let caught = 0;
-      for (let i = 0; i < 5; i += 1) {
+      const lefts: number[] = [];
+      for (let i = 0; i < 40 && caught < 5; i += 1) {
         t.trackpad(-3);
         await frames(2);
         rest.release();
-        await frames(3);
-        const under = t.shift() !== 0;
+        // The easing begins with the draw of the next row, most of a row away on the other
+        // side. More than half a row must be left, or the row drawn stays the same one. A slow
+        // machine may be past that by its next frame, and tries again.
+        for (let k = 0; k < 4 && t.shift() >= 0; k += 1) await frames(1);
+        const left = -t.shift();
+        const under = left > t.cell() * 0.55;
         const at = t.place();
-        const from = t.position();
+        // Two events in one frame: what is left of the easing counts once. xterm
+        // makes 2.5 px of each and rounds that up.
         t.trackpad(-2);
-        const rests = Math.round(from / t.cell()) * t.cell() === from;
+        t.trackpad(-2);
         await frames(2);
-        if (under && rests) { caught += 1; worst = Math.max(worst, Math.abs(t.place() - at - 2.5)); }
+        if (under) { caught += 1; lefts.push(Math.round(left)); worst = Math.max(worst, Math.abs(t.place() - at - 6)); }
         await t.settled();
       }
-      named("scrolling on while the rows ease to rest skips nothing", () => worst < 0.7, () => ({ worst, caught }));
+      named("scrolling on while the rows ease to rest skips nothing", () => caught > 0 && worst < 0.7, () => ({ worst, caught, lefts }));
     }
     for (const [way, delta] of [["up", -1], ["down", 1]] as const) await rest.whileLive(async () => {
       const { place } = t;
@@ -201,15 +207,32 @@ export async function shiftChecks(host: HTMLElement, check: Check) {
       t.trackpad(-3);
       await t.write("\r\nprinting");
       // One line a frame, never 140 ms apart: the shift has to end by itself.
-      const end = performance.now() + 900;
+      const began = performance.now();
       let printed = 0;
-      while (performance.now() < end) { void t.write(`\r\nprinting ${printed++}`); await frames(1); }
+      while ((printed < 30 || performance.now() < began + 900) && performance.now() < began + 15_000) { void t.write(`\r\nprinting ${printed++}`); await frames(1); }
       const shift = t.shift();
       const { viewportY, baseY } = term.buffer.active;
       named(`${where}, a nudge comes to rest while a program keeps printing`, () => baseY > lines + 10 && shift === 0 && (up !== 0 || viewportY === baseY), () => ({ shift, printed, viewportY, baseY }));
     });
     term.scrollToLine(240);
     await t.settled();
+
+    {
+      // Lines written as one synchronized update are there before xterm has measured them, and
+      // it does so in the middle of the next scroll that crosses a row.
+      let worst = 0;
+      for (let i = 0; i < 4; i += 1) {
+        await t.write("\x1b[?2026h\r\nat\r\nonce\x1b[?2026l");
+        const from = t.position();
+        const at = t.place();
+        t.trackpad(-11.2);
+        const asked = from - t.position();
+        await frames(2);
+        worst = Math.max(worst, Math.abs(t.place() - at - asked));
+        await t.settled();
+      }
+      named("a scroll right after a synchronized update moves as far as it was asked", () => worst < 0.7, () => ({ worst }));
+    }
 
     // ---- Selecting, clicking
     for (const [where, fraction] of [["upper", 0.12], ["lower", 0.88]] as const) {

@@ -193,6 +193,8 @@ export function subRowOffsetPx(scrollTop: number, cellHeight: number): number {
 /** What xterm says of a scroll (`IScrollEvent`), as far as it is read here. */
 export interface SubRowScrollEvent {
   readonly scrollTop: number;
+  /** False when only the range changed. */
+  readonly scrollTopChanged?: boolean;
   /** A step of a glide: raised inside an animation frame. */
   readonly inSmoothScrolling?: boolean;
 }
@@ -452,10 +454,12 @@ export function createScrollFeel(terminal: ScrollGuardTerminal, config: ScrollFe
   /** How far the easing to a whole row still has to go, px. */
   const easingLeft = (): number =>
     easing && screenEl && typeof getComputedStyle === "function" ? new DOMMatrixReadOnly(getComputedStyle(screenEl).transform).m42 : 0;
-  const onScroll = ({ scrollTop, inSmoothScrolling }: SubRowScrollEvent) => {
+  const onScroll = ({ scrollTop, scrollTopChanged, inSmoothScrolling }: SubRowScrollEvent) => {
     // Every new line also raises this event, for the longer range. Nothing has
     // moved then: taken for a scroll, it kept a shift from ever coming to rest.
-    if (scrollTop === position) return;
+    // (It can come from inside a scroll's own event, before that one, and has its
+    // position already: the event says so itself.)
+    if (scrollTopChanged === false || scrollTop === position) return;
     const moved = scrollTop - position;
     position = scrollTop;
     if (carrying) return;
@@ -469,6 +473,9 @@ export function createScrollFeel(terminal: ScrollGuardTerminal, config: ScrollFe
     // from where they were going. A glide is left alone, as this would end it.
     const left = gliding ? 0 : easingLeft();
     if (left !== 0) {
+      // Held where it is until the row it now belongs to is drawn: left easing,
+      // the next event before that would take the same way off again.
+      show(left);
       resting = true;
       try { scrollable?.setScrollPosition?.({ scrollTop: scrollTop - left }); } finally { resting = false; }
     }
