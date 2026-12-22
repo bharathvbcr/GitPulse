@@ -245,7 +245,8 @@ fn include_plugins_fails_closed_when_path_missing_or_plugin_dir_unowned() {
 
     let shadow_bin = dir.path().join("shadow-bin");
     std::fs::create_dir_all(&shadow_bin).unwrap();
-    std::fs::write(shadow_bin.join("waylode-mcp"), b"#!/bin/sh\n# stale").unwrap();
+    let shadow = format!("waylode-mcp{}", std::env::consts::EXE_SUFFIX);
+    std::fs::write(shadow_bin.join(shadow), b"#!/bin/sh\n# stale").unwrap();
     let shadowed_path = std::env::join_paths([&shadow_bin, &local_bin]).unwrap();
     let shadowed_env = ConnectEnv {
         path_env: Some(shadowed_path),

@@ -16002,7 +16002,7 @@ mod move_path_leftovers {
     }
 
     #[test]
-    fn repo_config_and_exclude_warm_read_latency_is_under_50ms() {
+    fn repo_config_and_exclude_reads_start_at_most_one_git_process() {
         use crate::procguard::LockedSpawn;
         let dir = init_config_test_repo();
         let path = dir.path().to_str().unwrap();
@@ -16010,13 +16010,13 @@ mod move_path_leftovers {
         GitWriter::write_git_exclude(path, "*.tmp\n.env.local\n").unwrap();
 
         let host = tempfile::TempDir::new().unwrap();
-        let linked = host.path().join("timing-wt");
+        let linked = host.path().join("reads-wt");
         let out = std::process::Command::new("git")
             .args([
                 "worktree",
                 "add",
                 "-b",
-                "timing-branch",
+                "reads-branch",
                 linked.to_str().unwrap(),
             ])
             .current_dir(dir.path())
@@ -16026,41 +16026,27 @@ mod move_path_leftovers {
         crate::test_support::trust_repo(&linked);
         let linked_path = linked.to_str().unwrap();
 
-        // Warm-up reads.
-        let _ = GitWriter::list_repo_config(path).unwrap();
-        let _ = GitWriter::read_git_exclude(path).unwrap();
-        let _ = GitWriter::list_repo_config(linked_path).unwrap();
-        let _ = GitWriter::read_git_exclude(linked_path).unwrap();
-
-        let measure = |label: &str, f: &dyn Fn()| {
-            let mut samples_us = Vec::with_capacity(10);
-            for _ in 0..10 {
-                let start = Instant::now();
-                f();
-                samples_us.push(start.elapsed().as_micros());
+        // The settings panel reads both on every open: the config costs one git process
+        // and the exclude file none, however slow this machine is to start one.
+        for repo in [path, linked_path] {
+            let spawned_by = |read: &dyn Fn()| {
+                let cwd = Path::new(repo).canonicalize().unwrap();
+                let before = crate::engine::process::spawn_log::spawns_in(&cwd).len();
+                read();
+                crate::engine::process::spawn_log::spawns_in(&cwd).split_off(before)
+            };
+            for _ in 0..3 {
+                let config = spawned_by(&|| {
+                    GitWriter::list_repo_config(repo).unwrap();
+                });
+                assert_eq!(config.len(), 1, "{repo}: {config:?}");
+                assert!(config[0].iter().any(|arg| arg == "config"), "{config:?}");
+                let exclude = spawned_by(&|| {
+                    GitWriter::read_git_exclude(repo).unwrap();
+                });
+                assert!(exclude.is_empty(), "{repo}: {exclude:?}");
             }
-            samples_us.sort_unstable();
-            let median_ms = samples_us[5] as f64 / 1000.0;
-            let p95_ms = samples_us[9] as f64 / 1000.0;
-            eprintln!("[timing] {label}: median={median_ms:.2}ms p95={p95_ms:.2}ms");
-            assert!(
-                p95_ms < 50.0,
-                "{label} warm p95 latency {p95_ms:.2}ms exceeded 50ms budget"
-            );
-        };
-
-        measure("list_repo_config (standard)", &|| {
-            let _ = GitWriter::list_repo_config(path).unwrap();
-        });
-        measure("read_git_exclude (standard)", &|| {
-            let _ = GitWriter::read_git_exclude(path).unwrap();
-        });
-        measure("list_repo_config (worktree)", &|| {
-            let _ = GitWriter::list_repo_config(linked_path).unwrap();
-        });
-        measure("read_git_exclude (worktree)", &|| {
-            let _ = GitWriter::read_git_exclude(linked_path).unwrap();
-        });
+        }
 
         let _ = std::process::Command::new("git")
             .args(["worktree", "remove", "--force", linked.to_str().unwrap()])

@@ -1585,6 +1585,7 @@ mod tests {
     fn init_repo_with_file(rel_path: &str, content: &str) -> (TempDir, String) {
         let dir = TempDir::new().expect("tempdir");
         run_git(dir.path(), &["init", "-b", "main"]);
+        crate::test_support::trust_repo(dir.path());
         run_git(dir.path(), &["config", "user.email", "test@example.com"]);
         run_git(dir.path(), &["config", "user.name", "Test User"]);
         let full = dir.path().join(rel_path);

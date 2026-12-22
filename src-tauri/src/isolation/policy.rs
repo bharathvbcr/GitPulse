@@ -1598,7 +1598,12 @@ mod tests {
         }
 
         // Valid absolute bridge socket path reports enforced Allowlist with no degradation.
-        spec.egress_proxy_bridge_socket = Some("/tmp/wl-ep-1/egress.sock".into());
+        let socket = if cfg!(windows) {
+            r"C:\wl-ep-1\egress.sock"
+        } else {
+            "/tmp/wl-ep-1/egress.sock"
+        };
+        spec.egress_proxy_bridge_socket = Some(socket.into());
         let eff_ok = spec.effective();
         assert_eq!(eff_ok.egress_mode, EgressMode::Allowlist);
         assert_eq!(eff_ok.degraded_reason, None);

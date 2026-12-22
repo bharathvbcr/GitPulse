@@ -2272,13 +2272,15 @@ mod stream_tests {
             "expected main + 2 PR ref lanes, got {first:?}"
         );
         assert_eq!(first.conflict, 1, "{first:?}");
+        // Lanes are named as Git lists them, without the `\\?\` `canonicalize` adds.
+        let main = crate::engine::process::canonicalize_plain(&root).unwrap();
+        let main = main.to_str().unwrap();
         let pr42_conflict = first
             .items
             .iter()
             .find(|item| {
                 // PR 42 is also paired with PR 43, which merges cleanly.
                 let pr42 = "refs/waylode/pr/42/head";
-                let main = root.to_str().unwrap();
                 (item.a_path == main && item.b_path == pr42)
                     || (item.a_path == pr42 && item.b_path == main)
             })
