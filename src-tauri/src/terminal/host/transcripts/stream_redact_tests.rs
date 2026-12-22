@@ -893,3 +893,143 @@ fn any_output_is_read_alike_however_it_is_cut_at_every_width() {
         }
     }
 }
+
+/// Every sequence that is read, with numbers no terminal has: what is held for a
+/// line is bounded (`place` asserts it), nothing panics, and nothing is lost.
+#[test]
+fn numbers_no_terminal_has_cost_no_memory_and_lose_nothing() {
+    let numbers = [
+        "0",
+        "1",
+        "79",
+        "80",
+        "81",
+        "4096",
+        "4097",
+        "65535",
+        "65536",
+        "20000000",
+        "4294967296",
+        "9223372036854775807",
+        "18446744073709551614",
+        "18446744073709551615",
+        "99999999999999999999999999999999999999999999",
+    ];
+    let after = [
+        "a\x08\x1b[K",
+        "ab\x1b[1K",
+        "\x1b[2K\t\x08b",
+        "\u{6f22}\rx",
+        "\r\nc",
+    ];
+    for last in "ABCDEFGHIJKLMPSTXZ`abcdefghlmnrsu".chars() {
+        for number in numbers {
+            for sequence in [
+                format!("\x1b[{number}{last}"),
+                format!("\x1b[1;{number}{last}"),
+                format!("\x1b[{number};{number};{number}{last}"),
+                format!("\x1b[?{number}{last}"),
+            ] {
+                let text: String = after
+                    .iter()
+                    .map(|after| format!("ab{sequence}{after}{sequence}"))
+                    .collect();
+                for columns in [0, 1, 2, 80, 4096, 4097, u16::MAX] {
+                    let out = through_at(columns, text.as_bytes(), &[7]);
+                    assert_eq!(out, text, "{columns} columns");
+                }
+            }
+        }
+    }
+}
+
+/// The program does not know of the new size when it prints on.
+#[test]
+fn a_resize_in_the_middle_of_a_secret_does_not_split_it() {
+    let resized = |before: &str, after: &str| {
+        let mut redactor = StreamRedactor::default();
+        redactor.resize(80);
+        let mut out = redactor.push(before.as_bytes());
+        for columns in [120, 60, 60] {
+            redactor.resize(columns);
+        }
+        out.extend(redactor.push(after.as_bytes()));
+        out.extend(redactor.finish());
+        String::from_utf8(out).unwrap()
+    };
+    for text in [
+        format!("password={VALUE} ok\r\nnext\r\n"),
+        format!("push {TOKEN} ok\r\nnext\r\n"),
+        format!("password=\"a {VALUE} b\" ok\r\nnext\r\n"),
+        format!("password:\x1b[1C{VALUE} ok\r\nnext\r\n"),
+        format!("password=\x1b[1m{VALUE}\x1b[0m ok\r\nnext\r\n"),
+        format!("Cookie: a=b;\x1b[1Cc={VALUE}\r\nnext\r\n"),
+        format!("{{\"token\": {{\"a\": 1,\r\n \"b\": \"{VALUE}\"}}}}\r\nnext\r\n"),
+        format!(
+            "{} {} \r{} ok\r\nnext\r\n",
+            "x".repeat(59),
+            &TOKEN[..20],
+            &TOKEN[20..]
+        ),
+    ] {
+        // A row that wraps for the old size after the new one is known does not
+        // look full, so that line is only resized once it has wrapped.
+        let from = if text.starts_with('x') { 82 } else { 0 };
+        for (at, _) in text.char_indices().skip(from) {
+            let out = resized(&text[..at], &text[at..]);
+            for part in VALUE
+                .as_bytes()
+                .windows(8)
+                .chain(HIDDEN.as_bytes().windows(8))
+            {
+                let part = std::str::from_utf8(part).unwrap();
+                assert!(!out.contains(part), "resized at {at} of {text:?}: {out:?}");
+            }
+            assert!(out.ends_with("next\r\n"), "{out:?}");
+        }
+    }
+}
+
+/// Looking at a long line again for every character printed over it takes time
+/// that every session waits for. Past a bound the rest of the line is hidden, if
+/// there is anything about it that a secret has.
+#[test]
+fn a_line_printed_over_too_often_is_hidden_to_its_end_and_no_further() {
+    let name = format!("{} token: ", "x".repeat(3900));
+    let over = "a\x08b\x08".repeat(3000);
+    let started = std::time::Instant::now();
+    let out = however_cut_in(80, &format!("{name}{over}{VALUE}\r\nshown\r\n"), 1000);
+    assert!(!out.contains(VALUE), "saved after {over:.8}");
+    assert!(
+        out.ends_with("\r\nshown\r\n"),
+        "{:?}",
+        &out[out.len() - 40..]
+    );
+    // Nor printed whole again and again, by what looks for more each time.
+    let whole = ["x", "y"].map(|fill| format!("token: {}\r", fill.repeat(3990)));
+    let text = format!("{}{VALUE}\r\nshown\r\n", whole.concat().repeat(150));
+    let mut redactor = StreamRedactor::default();
+    let mut out = redactor.push(text.as_bytes());
+    out.extend(redactor.finish());
+    let out = String::from_utf8(out).unwrap();
+    assert!(!out.contains(VALUE) && out.ends_with("\r\nshown\r\n"));
+    assert!(out.len() < text.len() / 10, "{} bytes are left", out.len());
+    let took = started.elapsed();
+    let most = crate::test_support::coverage_relaxed(std::time::Duration::from_secs(10));
+    assert!(took < most, "{took:?}");
+    // One with nothing like a secret on it is saved as it is.
+    let clean = format!("{}{over}\r\nshown\r\n", "x".repeat(3900));
+    assert!(however_cut_in(80, &clean, 1000) == clean);
+    // Nor is a short one, such as a progress bar, soon.
+    let progress = "\rrefreshing the token: 45%".repeat(300);
+    let out = however_cut_in(80, &progress, 1000);
+    assert!(out.matches("refreshing").count() == 300);
+}
+
+/// The same whole, and in pieces of `size`.
+fn however_cut_in(columns: u16, text: &str, size: usize) -> String {
+    let whole = through_at(columns, text.as_bytes(), &[]);
+    let cuts: Vec<usize> = (1..text.len()).step_by(size).collect();
+    assert!(through_at(columns, text.as_bytes(), &cuts) == whole);
+    whole
+}

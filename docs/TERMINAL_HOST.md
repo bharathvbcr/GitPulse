@@ -305,11 +305,14 @@ it does not make one safe to share.
   the pieces are also put together as the terminal shows them, at the width it had,
   and the rules see that line too. This covers a wrapped token, a value on the row
   after its name, and a line edited or put together within its own rows. A line is
-  followed for up to 4096 characters.
+  followed for up to 4096 characters. One that names a credential and is printed
+  over so often that looking at it again costs too much is hidden from there to its
+  end. Resizing the terminal does not end a line or a value.
 * **A value in brackets** after a credential's name (`"credentials": {…}`,
   `"token": […]`) is taken out to the bracket that closes it, over several lines
   too. If nothing closes it, that ends at the next shell prompt, at another screen
-  or a cleared one, or with the line on which it reaches 16 KiB.
+  or a cleared one, or with the line on which it reaches 16 KiB. An open bracket
+  followed by nothing but plain words (`token: [1/3 done`) hides only its line.
 * **After a gap marker** the first word is taken out, because what was lost may be
   the name or the start of a secret; after an open quote, header or bracket, the
   rest of that value.
@@ -337,6 +340,8 @@ What it can miss, because it follows one line and not the whole screen:
   full-screen programs do;
 * a secret a program wraps before the terminal's edge, as in a pane, a table or a
   box, or whose value starts on the line after its name (YAML);
+* a secret that wraps in the row being printed while the terminal is resized: the
+  program still wraps for the old width;
 * a token run into the word before it (`okghp_…`), an unquoted value after its
   first word (`password: correct horse`), a value that follows a flag without `=`
   or a known name (`mysql -p…`, `gpg --passphrase …`), and names the rules do not
@@ -353,7 +358,8 @@ What it can miss, because it follows one line and not the whole screen:
 It can also take out text that is not secret, such as a word after `token:`, the
 first one after a gap, or a block of source code after `credentials: {`.
 Transcripts an older host wrote are not rewritten: they stay as printed until
-they age out. A masking read applies the same rules to them.
+they age out. A masking read applies the same rules to them, but cannot tell where
+a line wrapped, because the width of the terminal was not saved.
 
 **Encrypted at rest.** The host writes every segment encrypted
 (`terminal/host/transcripts/seal.rs`), after redaction: a header (`WLDTLOG1` and
