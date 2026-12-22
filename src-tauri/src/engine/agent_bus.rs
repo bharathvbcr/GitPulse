@@ -8501,21 +8501,41 @@ fn same_worktree_path(a: &str, b: &str) -> bool {
     a == b || canonical_path_key(a) == canonical_path_key(b)
 }
 
-/// Reads uncommitted paths from `wt_path` using `git status --porcelain=v1 -z`.
+/// Reads uncommitted paths from `wt_path`, preferring in-process `gix_status`
+/// and falling back to `git status --porcelain=v1 -z` on unsupported worktrees
+/// or when an untracked path lies below a directory.
 /// Returns `(tracked_dirty, untracked)` relative paths, bounded to 256 entries.
 fn read_worktree_dirty_paths(wt_path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
-    let out = crate::engine::git_cli::git_captured(
-        wt_path,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
-    )
-    .and_then(|r| r.require_complete("preflight dirty status"))
-    .map_err(|e| e.into_message())?;
-    if out.status_code != 0 {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
+    // The in-process status lists every untracked file, where git's `normal`
+    // mode collapses a directory holding no tracked file into one `dir/`
+    // entry. The two agree only while every untracked path is top-level, so
+    // once one is nested git is asked, and the bounded list holds its answer.
+    let stdout: Vec<u8> = match crate::engine::gix_status::porcelain_v1_z(wt_path, None) {
+        Ok(crate::engine::gix_status::GixStatus::Porcelain(s))
+            if !s
+                .split('\0')
+                .any(|entry| entry.strip_prefix("?? ").is_some_and(|p| p.contains('/'))) =>
+        {
+            s.into_bytes()
+        }
+        Ok(crate::engine::gix_status::GixStatus::Porcelain(_))
+        | Ok(crate::engine::gix_status::GixStatus::Fallback(_))
+        | Err(_) => {
+            let out = crate::engine::git_cli::git_captured(
+                wt_path,
+                &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+            )
+            .and_then(|r| r.require_complete("preflight dirty status"))
+            .map_err(|e| e.into_message())?;
+            if out.status_code != 0 {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            out.stdout
+        }
+    };
     let mut tracked = BTreeSet::new();
     let mut untracked = BTreeSet::new();
-    let mut iter = out.stdout.split(|&b| b == 0).peekable();
+    let mut iter = stdout.split(|&b| b == 0).peekable();
     while let Some(entry) = iter.next() {
         if entry.len() < 4 {
             continue;
@@ -15429,6 +15449,79 @@ mod tests {
                 "expected all 6 conflicting pairs at {total_branches} branches, got {conflicts:?}"
             );
         }
+    }
+
+    /// The in-process read must give `git status --porcelain=v1
+    /// --untracked-files=normal`'s answer: a wholly untracked directory is one
+    /// entry (so 300 files in it cannot crowd the bounded list), a staged
+    /// rename lists both paths, and a deletion is tracked.
+    #[test]
+    fn read_worktree_dirty_paths_matches_git_status_untracked_normal() {
+        use crate::test_support::git_in;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "user.name", "Test User"]);
+        git_in(&repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("old.txt"), "rename me\n").unwrap();
+        fs::write(repo.join("gone.txt"), "delete me\n").unwrap();
+        git_in(&repo, &["add", "old.txt", "gone.txt"]);
+        git_in(&repo, &["commit", "-q", "-m", "init"]);
+
+        git_in(&repo, &["mv", "old.txt", "new.txt"]);
+        fs::remove_file(repo.join("gone.txt")).unwrap();
+        fs::create_dir_all(repo.join("newdir")).unwrap();
+        for i in 0..300 {
+            fs::write(repo.join("newdir").join(format!("f{i:03}.txt")), "x\n").unwrap();
+        }
+        fs::write(repo.join("zz_top.txt"), "untracked\n").unwrap();
+
+        let (tracked, untracked) =
+            read_worktree_dirty_paths(&repo).expect("read_worktree_dirty_paths");
+        assert_eq!(
+            tracked,
+            vec![
+                "gone.txt".to_string(),
+                "new.txt".to_string(),
+                "old.txt".to_string()
+            ]
+        );
+        assert_eq!(
+            untracked,
+            vec!["newdir".to_string(), "zz_top.txt".to_string()],
+            "untracked paths must match git status --untracked-files=normal"
+        );
+    }
+
+    #[test]
+    fn read_worktree_dirty_paths_uses_gix_status_without_spawning_git() {
+        use crate::test_support::git_in;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "user.name", "Test User"]);
+        git_in(&repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("tracked.txt"), "initial\n").unwrap();
+        git_in(&repo, &["add", "tracked.txt"]);
+        git_in(&repo, &["commit", "-q", "-m", "init"]);
+
+        // Make one tracked modification and one untracked file.
+        fs::write(repo.join("tracked.txt"), "modified\n").unwrap();
+        fs::write(repo.join("new_file.txt"), "untracked\n").unwrap();
+
+        let spawns_before = crate::engine::process::spawn_log::spawns_in(&repo).len();
+        let (tracked, untracked) =
+            read_worktree_dirty_paths(&repo).expect("read_worktree_dirty_paths");
+        let spawns_after = crate::engine::process::spawn_log::spawns_in(&repo).len();
+
+        assert_eq!(tracked, vec!["tracked.txt".to_string()]);
+        assert_eq!(untracked, vec!["new_file.txt".to_string()]);
+        assert_eq!(
+            spawns_after, spawns_before,
+            "read_worktree_dirty_paths must use in-process gix_status without spawning git"
+        );
     }
 
     #[test]

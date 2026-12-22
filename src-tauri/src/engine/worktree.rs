@@ -840,10 +840,37 @@ pub(crate) struct ParsedWorktree {
 /// second read as an unknown line, or as a bogus entry), and a trailing space
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
+    #[cfg(test)]
+    worktree_list_reads::record(repo);
     if let Some(entries) = read_worktree_entries_in_process(repo)? {
         return Ok(entries);
     }
     read_worktree_entries_cli(repo)
+}
+
+/// Test seam: how many times [`read_worktree_entries`] read each repository's
+/// list. An in-process read starts no child, so the spawn log cannot count it.
+#[cfg(test)]
+pub(crate) mod worktree_list_reads {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Mutex::default);
+
+    fn key(repo: &Path) -> PathBuf {
+        crate::engine::process::canonicalize_plain(repo).unwrap_or_else(|_| repo.to_path_buf())
+    }
+
+    pub(super) fn record(repo: &Path) {
+        let mut reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
+        *reads.entry(key(repo)).or_default() += 1;
+    }
+
+    pub(crate) fn count(repo: &Path) -> usize {
+        let reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
+        reads.get(&key(repo)).copied().unwrap_or(0)
+    }
 }
 
 fn read_worktree_entries_cli(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {

@@ -82,6 +82,14 @@ jobs:
         run: |
           set -euo pipefail
 
+          # actions/checkout runs `git sparse-checkout disable`, which leaves a
+          # .git/config.worktree behind, then unsets extensions.worktreeConfig,
+          # so Git never reads the file. Waylode refuses to scan an untrusted
+          # repository that has one. Remove the leftover, never a live file.
+          if ! git config --local --get extensions.worktreeConfig >/dev/null; then
+            rm -f "$(git rev-parse --git-common-dir)/config.worktree"
+          fi
+
           # Fetch up to 30 open peer PR head refs into temporary local refs
           # without persisting credentials to .git/config.
           peer_args=()
@@ -123,6 +131,22 @@ jobs:
           if [ -s radar-stderr.log ]; then
             cat radar-stderr.log >&2
           fi
+
+          # With --json the reason for a run that could not finish is in the
+          # report, not on stderr. 0, 3 and 10 are verdicts; anything else is
+          # a scan that failed, so say why.
+          case "$radar_code" in
+            0 | 3 | 10) ;;
+            *)
+              echo "collision radar could not run (exit $radar_code):" >&2
+              if [ -s radar-report.json ]; then
+                head -c 4000 radar-report.json >&2
+                echo >&2
+              else
+                echo "it wrote no report" >&2
+              fi
+              ;;
+          esac
 
           if [ -s radar-report.json ] && { [ "$radar_code" -eq 0 ] || [ "$radar_code" -eq 3 ] || [ "$radar_code" -eq 10 ]; }; then
             publish_args=(

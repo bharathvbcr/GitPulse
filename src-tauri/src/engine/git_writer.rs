@@ -1208,6 +1208,20 @@ pub(crate) fn apply_provenance_trailers(
     if message.is_empty() || !provenance_trailers_enabled(repo) {
         return message.to_string();
     }
+    apply_provenance_trailers_with_enabled(true, message, session)
+}
+
+/// Same as [`apply_provenance_trailers`] using a pre-evaluated
+/// `waylode.provenanceTrailers` boolean so batch loops avoid spawning
+/// `git config` per commit.
+pub(crate) fn apply_provenance_trailers_with_enabled(
+    enabled: bool,
+    message: &str,
+    session: Option<&CommitSessionContext>,
+) -> String {
+    if !enabled || message.is_empty() {
+        return message.to_string();
+    }
     let Some(ctx) = session else {
         return message.to_string();
     };

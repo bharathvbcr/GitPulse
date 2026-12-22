@@ -205,6 +205,35 @@ impl PreResolvedTestManifest {
     }
 }
 
+/// Test double: a complete code-map answer that selects exactly `paths`.
+#[cfg(test)]
+pub(crate) fn ok_affected(paths: &[&str]) -> crate::codeintel::CodeintelAffectedTests {
+    let items: Vec<_> = paths
+        .iter()
+        .map(|path| crate::codeintel::CodeintelAffectedTest {
+            path: (*path).into(),
+            depth: 1,
+            symbols: vec!["probe".into()],
+            reached_symbols: 1,
+        })
+        .collect();
+    let shown = u32::try_from(items.len()).unwrap_or(u32::MAX);
+    crate::codeintel::CodeintelAffectedTests {
+        available: true,
+        reason: None,
+        targets: vec!["src/lib.rs".into()],
+        tests: crate::codeintel::CodeintelResponse::ok(items, shown, shown, false),
+        blast_radius: crate::codeintel::CodeintelBlastRadius {
+            seeds: vec!["src/lib.rs".into()],
+            unmatched_targets: Vec::new(),
+            layers: crate::codeintel::CodeintelResponse::ok(Vec::new(), 0, 0, false),
+            total_impacted: 1,
+        },
+        fail_closed: false,
+        fail_closed_reason: None,
+    }
+}
+
 impl CiStep {
     fn rendered_command(&self) -> String {
         let mut line = self.program.clone();
@@ -3002,33 +3031,6 @@ mod tests {
             "empty plan should name the reason, got: {err}",
             err = err.message()
         );
-    }
-
-    fn ok_affected(paths: &[&str]) -> crate::codeintel::CodeintelAffectedTests {
-        let items: Vec<_> = paths
-            .iter()
-            .map(|path| crate::codeintel::CodeintelAffectedTest {
-                path: (*path).into(),
-                depth: 1,
-                symbols: vec!["probe".into()],
-                reached_symbols: 1,
-            })
-            .collect();
-        let shown = u32::try_from(items.len()).unwrap_or(u32::MAX);
-        crate::codeintel::CodeintelAffectedTests {
-            available: true,
-            reason: None,
-            targets: vec!["src/lib.rs".into()],
-            tests: crate::codeintel::CodeintelResponse::ok(items, shown, shown, false),
-            blast_radius: crate::codeintel::CodeintelBlastRadius {
-                seeds: vec!["src/lib.rs".into()],
-                unmatched_targets: Vec::new(),
-                layers: crate::codeintel::CodeintelResponse::ok(Vec::new(), 0, 0, false),
-                total_impacted: 1,
-            },
-            fail_closed: false,
-            fail_closed_reason: None,
-        }
     }
 
     fn fail_closed_affected(reason: &str) -> crate::codeintel::CodeintelAffectedTests {
