@@ -95,6 +95,18 @@ struct Record {
     /// What `source` held when it was copied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seen: Option<Tally>,
+    /// A person chose to go on without the earlier board. Until the profile is
+    /// settled, a later choice to bring it over takes that back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    declined: bool,
+}
+
+/// Why no earlier board is adopted, whatever it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    /// Labs keeps a board of its own.
+    Edition,
+    Declined,
 }
 
 /// The tasks of a board. Any write to one raises the sum of the revisions.
@@ -190,16 +202,36 @@ pub(crate) fn settled_board_in(profile: &Path) -> Result<PathBuf, String> {
 
 /// Adopts the first of `sources` that holds anything, by the rules above.
 pub(super) fn adopt(target: &Path, sources: &[PathBuf], edition: Edition) -> Result<(), String> {
-    let leave = edition == Edition::Labs;
+    let leave = (edition == Edition::Labs).then_some(Leave::Edition);
     adopt_with(target, sources, leave, &|_| Ok(()))
 }
 
-/// For a person who chose to go on without the old GitPulse profile: its board
-/// is named, not adopted. A Waylode board of an earlier build still is.
-pub(crate) fn decline_gitpulse_board() -> Result<(), String> {
+/// What the person chose for the old GitPulse profile, applied to its board. To
+/// go on without it (`bring` false): the board is named, not adopted; a Waylode
+/// board of an earlier build still is. Otherwise an earlier decline goes; the
+/// caller holds the profile's migration lock.
+pub(crate) fn settle_gitpulse_board(bring: bool) -> Result<(), String> {
     let target = super::intake::board_path().map_err(|error| error.message)?;
+    if bring {
+        return take_back_decline(&target);
+    }
     let gitpulse = crate::tool_config::legacy_config_dir().map(|dir| dir.join("workbench.sqlite"));
     decline(&target, &earlier_boards(), gitpulse.as_deref())
+}
+
+/// Reopens the question a decline settled. Any other record stays: a finished
+/// adoption, or a board that was kept for what it holds.
+fn take_back_decline(target: &Path) -> Result<(), String> {
+    let Some(dir) = target.parent() else {
+        return Ok(());
+    };
+    if !read_record(dir)?.is_some_and(|record| record.declined) {
+        return Ok(());
+    }
+    let path = dir.join(RECORD);
+    fs::remove_file(&path)
+        .and_then(|()| sync_dir(dir))
+        .map_err(|error| format!("cannot remove {}: {error}", path.display()))
 }
 
 fn decline(target: &Path, sources: &[PathBuf], declined: Option<&Path>) -> Result<(), String> {
@@ -213,7 +245,7 @@ fn decline(target: &Path, sources: &[PathBuf], declined: Option<&Path>) -> Resul
     if own {
         return Ok(());
     }
-    adopt_with(target, sources, true, &|_| Ok(()))
+    adopt_with(target, sources, Some(Leave::Declined), &|_| Ok(()))
 }
 
 /// The free space adopting `legacy`'s board into `profile` will take, or zero
@@ -248,7 +280,7 @@ enum Step {
 fn adopt_with(
     target: &Path,
     sources: &[PathBuf],
-    leave: bool,
+    leave: Option<Leave>,
     reached: &dyn Fn(Step) -> Result<(), String>,
 ) -> Result<(), String> {
     let dir = target
@@ -280,7 +312,7 @@ fn adopt_with(
     let _ = fs::remove_file(dir.join(FAILURE));
 
     let source = match choose(target, &present) {
-        _ if leave => None,
+        _ if leave.is_some() => None,
         Ok(Choice::Nothing) => return Ok(()),
         Ok(Choice::KeepTarget) => None,
         Ok(Choice::Adopt(source, theirs)) => Some((source, theirs)),
@@ -301,6 +333,7 @@ fn adopt_with(
                 older: older_boards(&present, target),
                 board: None,
                 seen: None,
+                declined: leave == Some(Leave::Declined),
             },
         };
         return write_record(dir, &record);
@@ -318,6 +351,7 @@ fn adopt_with(
                 older: older_boards(&present, source),
                 board: board_id(&copy),
                 seen: Some(seen),
+                declined: false,
             };
             write_record(dir, &record)?;
             reached(Step::Recorded)?;
@@ -569,6 +603,7 @@ fn read_record(dir: &Path) -> Result<Option<Record>, String> {
             older: Vec::new(),
             board: None,
             seen: None,
+            declined: false,
         }))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("cannot read {}: {error}", path.display())),

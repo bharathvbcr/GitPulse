@@ -377,7 +377,7 @@ fn a_crash_at_any_step_is_finished_by_the_next_start() {
             }
             // A panic unwinds past the clean-up, as a killed process would.
             let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                adopt_with(&machine.target(), &machine.sources(), false, &|at| {
+                adopt_with(&machine.target(), &machine.sources(), None, &|at| {
                     assert_ne!(at, step, "crash");
                     Ok(())
                 })
@@ -403,7 +403,7 @@ fn a_board_filled_after_an_interrupted_run_is_kept_as_its_own() {
     let machine = Machine::new();
     board(&machine.waylode(), &["old"]);
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        adopt_with(&machine.target(), &machine.sources(), false, &|at| {
+        adopt_with(&machine.target(), &machine.sources(), None, &|at| {
             assert_ne!(at, Step::Recorded, "crash");
             Ok(())
         })
@@ -514,7 +514,7 @@ fn a_new_board_open_in_another_process_is_not_replaced() {
     let other = Store::open(machine.target()).unwrap();
     other.ensure_local_repository().unwrap();
     let steps = AtomicUsize::new(0);
-    let error = adopt_with(&machine.target(), &machine.sources(), false, &|_| {
+    let error = adopt_with(&machine.target(), &machine.sources(), None, &|_| {
         steps.fetch_add(1, Ordering::Relaxed);
         Ok(())
     })
@@ -540,7 +540,7 @@ fn a_task_added_after_a_failed_swap_does_not_pass_for_the_adopted_board() {
         board(&machine.target(), &[]);
         if crash {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                adopt_with(&machine.target(), &machine.sources(), false, &|at| {
+                adopt_with(&machine.target(), &machine.sources(), None, &|at| {
                     assert_ne!(at, Step::Recorded, "crash");
                     Ok(())
                 })
@@ -699,7 +699,13 @@ fn a_declined_board_is_left_and_named() {
     board(&machine.gitpulse(), &["a"]);
     let room = room_for(&machine.root.path().join("GitPulse"), &machine.profile());
     assert!(room >= fs::metadata(machine.gitpulse()).unwrap().len());
-    adopt_with(&machine.target(), &machine.sources(), true, &|_| Ok(())).unwrap();
+    adopt_with(
+        &machine.target(),
+        &machine.sources(),
+        Some(Leave::Edition),
+        &|_| Ok(()),
+    )
+    .unwrap();
     assert!(!machine.target().exists());
     machine.pending().unwrap();
     assert!(notice(&machine.target()).unwrap().contains("(1 task)"));
@@ -920,4 +926,46 @@ fn an_empty_waylode_board_does_not_undo_the_decline() {
     .unwrap();
     machine.adopt().unwrap();
     assert_eq!(titles(&machine.target()), ["mine"]);
+}
+
+/// Choosing to go on without the old profile and then, after a crash, to bring
+/// it over: the later choice counts.
+#[test]
+fn a_decline_can_be_taken_back_and_a_finished_decision_cannot() {
+    let machine = Machine::new();
+    board(&machine.gitpulse(), &["wanted"]);
+    let decline = || {
+        decline(
+            &machine.target(),
+            &machine.sources(),
+            Some(&machine.gitpulse()),
+        )
+        .unwrap();
+    };
+    decline();
+    machine.adopt().unwrap();
+    assert!(!machine.target().exists(), "declined until taken back");
+    take_back_decline(&machine.target()).unwrap();
+    machine.adopt().unwrap();
+    assert_eq!(titles(&machine.target()), ["wanted"]);
+
+    // Adopted, then emptied: neither answer changes that any more.
+    let adopted = read_record(&machine.dir()).unwrap();
+    delete(&machine.target(), "wanted");
+    decline();
+    take_back_decline(&machine.target()).unwrap();
+    assert_eq!(read_record(&machine.dir()).unwrap(), adopted);
+
+    // Nor does one with a board of its own, or a record that cannot be read.
+    let machine = Machine::new();
+    board(&machine.gitpulse(), &["theirs"]);
+    board(&machine.target(), &["mine"]);
+    machine.adopt().unwrap();
+    take_back_decline(&machine.target()).unwrap();
+    assert!(decided(&machine.dir()).unwrap());
+    fs::write(machine.dir().join(RECORD), "not json").unwrap();
+    take_back_decline(&machine.target()).unwrap();
+    assert!(decided(&machine.dir()).unwrap());
+
+    take_back_decline(&Machine::new().target()).unwrap();
 }

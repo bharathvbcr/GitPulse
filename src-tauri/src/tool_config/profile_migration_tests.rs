@@ -53,7 +53,7 @@ impl Machine {
         reached: &dyn Fn(&str) -> Result<(), String>,
     ) -> Result<ProfileMigrationOutcome, String> {
         let new = self.new_profile();
-        migrate_profile_with(&self.old(), &new, &new, bring, reached)
+        migrate_profile_with(&self.old(), &new, &new, bring, &|| Ok(()), reached)
     }
     fn settle(
         &self,
@@ -61,7 +61,7 @@ impl Machine {
         ask: impl FnMut(&MigrationProblem) -> MigrationAnswer,
     ) -> Result<(), String> {
         let new = self.new_profile();
-        settle_profile([&self.old(), &new, &new], setting, &|| Ok(()), ask)
+        settle_profile([&self.old(), &new, &new], setting, &|_| Ok(()), ask)
     }
     fn state(&self) -> Option<MigrationState> {
         MigrationRecord::read(&self.new_profile())
@@ -306,7 +306,8 @@ fn a_copy_that_fails_halfway_changes_nothing_and_a_retry_finishes_it() {
     settle_profile(
         [&machine.old(), &new, &new],
         None,
-        &|| {
+        &|bring| {
+            assert!(!bring);
             *declined.borrow_mut() += 1;
             Ok(())
         },
@@ -365,7 +366,9 @@ fn two_starts_at_once_bring_it_over_once() {
         let starts: Vec<_> = (0..2)
             .map(|_| {
                 let (old, new) = (machine.old(), machine.new_profile());
-                scope.spawn(move || migrate_profile_with(&old, &new, &new, None, &|_| Ok(())))
+                scope.spawn(move || {
+                    migrate_profile_with(&old, &new, &new, None, &|| Ok(()), &|_| Ok(()))
+                })
             })
             .collect();
         starts
@@ -405,6 +408,7 @@ fn a_separate_state_folder_counts_as_part_of_the_profile() {
         &machine.new_profile(),
         &state,
         None,
+        &|| Ok(()),
         &|_| Ok(()),
     );
     assert_eq!(outcome, Ok(ProfileMigrationOutcome::TargetAlreadyExists));
@@ -526,13 +530,14 @@ fn going_on_without_the_old_profile_declines_the_board_first() {
     let machine = Machine::with_beta_1();
     let new = machine.new_profile();
     let dirs = [&*machine.old(), &*new, &*new];
-    let crash = || {
+    let crash = |bring: bool| {
+        assert!(!bring);
         assert_eq!(machine.state(), None);
         Err("crash".into())
     };
     settle_profile(dirs, Some("keep"), &crash, never).unwrap_err();
     assert_eq!(machine.state(), None, "still open");
-    settle_profile(dirs, Some("keep"), &|| Ok(()), never).unwrap();
+    settle_profile(dirs, Some("keep"), &|_| Ok(()), never).unwrap();
     assert_eq!(machine.state(), Some(MigrationState::Skipped));
 }
 
@@ -576,4 +581,49 @@ fn each_dialog_says_what_it_costs_and_names_the_choices() {
             assert!(question.message.contains(said), "{}", question.message);
         }
     }
+}
+
+/// Whatever brings the profile over takes back an earlier decline of the board,
+/// before the move counts as done and while no other start can look.
+#[test]
+fn every_finished_move_takes_back_a_decline_and_going_without_makes_one() {
+    use MigrationAnswer::{BringOver, Keep};
+    let settle = |machine: &Machine, setting, answer: Option<MigrationAnswer>| {
+        let new = machine.new_profile();
+        let told = RefCell::new(Vec::new());
+        let board = |bring| {
+            assert!(!MigrationRecord::settled(&new).unwrap());
+            assert_eq!(MigrationLock::is_held(&new), bring);
+            told.borrow_mut().push(bring);
+            Ok(())
+        };
+        settle_profile([&machine.old(), &new, &new], setting, &board, |problem| {
+            answer.unwrap_or_else(|| never(problem))
+        })
+        .unwrap();
+        told.into_inner()
+    };
+    // A start that simply works, or is told to.
+    for setting in [None, Some("bring")] {
+        let machine = Machine::with_beta_1();
+        assert_eq!(settle(&machine, setting, None), [true]);
+        assert!(settle(&machine, Some("bring"), None).is_empty(), "done");
+    }
+    // Asked, and either answer lets the tasks come.
+    for answer in [BringOver, Keep] {
+        let machine = Machine::with_beta_1();
+        put(&machine.new_profile(), "unknown.json", "{}");
+        assert_eq!(settle(&machine, None, Some(answer)), [true], "{answer:?}");
+    }
+    let machine = Machine::with_beta_1();
+    assert_eq!(settle(&machine, Some("keep"), None), [false]);
+    assert!(settle(&machine, Some("bring"), None).is_empty(), "settled");
+
+    // One that cannot be taken back leaves the move open.
+    let machine = Machine::with_beta_1();
+    let new = machine.new_profile();
+    let refuse = || Err("no".to_string());
+    migrate_profile_with(&machine.old(), &new, &new, None, &refuse, &|_| Ok(())).unwrap_err();
+    assert_eq!(machine.state(), Some(MigrationState::Moving));
+    assert_eq!(settle(&machine, None, None), [true]);
 }

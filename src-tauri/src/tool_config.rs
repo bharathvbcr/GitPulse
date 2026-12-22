@@ -3760,13 +3760,16 @@ fn copies_share_blocks(from: &Path, to: &Path) -> bool {
 /// in under the record that a move is going on, which the next start finishes.
 ///
 /// `state_dir` is `target_dir` except on Linux. `bring` is the person's answer
-/// to [`ProfileMigrationOutcome::NeedsAnswer`]. `reached` runs before each
+/// to [`ProfileMigrationOutcome::NeedsAnswer`]. `take_back_decline` runs before
+/// the last record: a person who went on without the old profile, on a start that
+/// then crashed, has the task board brought over after all. `reached` runs before each
 /// entry is moved in and before the last record, where a test stops it.
 fn migrate_profile_with(
     legacy_dir: &Path,
     target_dir: &Path,
     state_dir: &Path,
     bring: Option<bool>,
+    take_back_decline: &dyn Fn() -> Result<(), String>,
     reached: &dyn Fn(&str) -> Result<(), String>,
 ) -> Result<ProfileMigrationOutcome, String> {
     if legacy_dir == target_dir || !legacy_dir.is_dir() {
@@ -3837,6 +3840,7 @@ fn migrate_profile_with(
         }
     });
     if !bring {
+        take_back_decline()?;
         record.state = MigrationState::Done;
         record.write(target_dir)?;
         return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
@@ -3881,6 +3885,7 @@ fn migrate_profile_with(
                 fs::rename(staging.join(&entry), &dest)
                     .map_err(|e| format!("cannot move {entry} to {}: {e}", dest.display()))?;
             }
+            take_back_decline()?;
             reached(MIGRATION_RECORD)?;
             record.state = MigrationState::Done;
             for names in [&mut record.left, &mut record.links] {
@@ -3989,18 +3994,19 @@ pub fn current_bundle_identifier(config_identifier: Option<&str>) -> Option<Stri
 
 /// Migrates, and asks what to do when that could not finish. `Err` ends the
 /// start: Waylode never opens an empty profile because the old one could not be
-/// read, unless the person chose that. `setting` is [`GITPULSE_PROFILE_ENV`].
+/// read, unless the person chose that. `setting` is [`GITPULSE_PROFILE_ENV`];
+/// `settle_board` is told whether the task board may come over.
 fn settle_profile(
     dirs: [&Path; 3],
     setting: Option<&str>,
-    decline_board: &dyn Fn() -> Result<(), String>,
+    settle_board: &dyn Fn(bool) -> Result<(), String>,
     mut ask: impl FnMut(&MigrationProblem) -> MigrationAnswer,
 ) -> Result<(), String> {
     let [legacy, target, state] = dirs;
     // The board first: stopped in between, the next start asks again, and the
     // tasks do not come over against the answer.
     let skip = || {
-        decline_board()?;
+        settle_board(false)?;
         skip_profile_migration(legacy, target)
     };
     if setting == Some("keep") && legacy.is_dir() && !MigrationRecord::settled(target)? {
@@ -4008,7 +4014,14 @@ fn settle_profile(
     }
     let mut bring = (setting == Some("bring")).then_some(true);
     loop {
-        let outcome = migrate_profile_with(legacy, target, state, bring, &|_| Ok(()));
+        let outcome = migrate_profile_with(
+            legacy,
+            target,
+            state,
+            bring,
+            &|| settle_board(true),
+            &|_| Ok(()),
+        );
         let problem = match outcome {
             Ok(ProfileMigrationOutcome::BlockedByLiveProcess(reason)) => {
                 MigrationProblem::Blocked(reason)
@@ -4079,7 +4092,7 @@ pub fn migrate_profile_dir(
     settle_profile(
         [&legacy, &target, &state],
         std::env::var(GITPULSE_PROFILE_ENV).ok().as_deref(),
-        &crate::workbench::board_adoption::decline_gitpulse_board,
+        &crate::workbench::board_adoption::settle_gitpulse_board,
         ask,
     )
 }
@@ -8602,7 +8615,7 @@ mod model_setting_tests {
     }
 
     fn migrate_profile_in(legacy: &Path, target: &Path) -> Result<ProfileMigrationOutcome, String> {
-        migrate_profile_with(legacy, target, target, None, &|_| Ok(()))
+        migrate_profile_with(legacy, target, target, None, &|| Ok(()), &|_| Ok(()))
     }
 
     #[test]
@@ -8859,7 +8872,7 @@ mod model_setting_tests {
         // User chooses Quit -> returns Err so Waylode never boots into an empty
         // Waylode/ profile that would permanently trigger TargetAlreadyExists.
         let mut prompted = Vec::new();
-        let aborted = settle_profile([&legacy, &target, &target], None, &|| Ok(()), |problem| {
+        let aborted = settle_profile([&legacy, &target, &target], None, &|_| Ok(()), |problem| {
             prompted.push(format!("{problem:?}"));
             MigrationAnswer::Quit
         });
@@ -8869,7 +8882,7 @@ mod model_setting_tests {
         assert!(!target.exists());
 
         // User stops gitpulsed and clicks Retry -> migration succeeds cleanly.
-        settle_profile([&legacy, &target, &target], None, &|| Ok(()), |_| {
+        settle_profile([&legacy, &target, &target], None, &|_| Ok(()), |_| {
             drop(held.take());
             MigrationAnswer::Retry
         })
