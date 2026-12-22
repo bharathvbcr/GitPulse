@@ -388,3 +388,27 @@ fn looking_at_what_is_held_changes_nothing() {
     assert_eq!(redactor.held_len(), 5);
     assert_eq!(redactor.push(b"1mls\r\n"), b"$ \x1b[31mls\r\n");
 }
+
+#[test]
+fn names_that_aws_prints_are_known_in_every_casing() {
+    let aws = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    for name in [
+        "SecretAccessKey",
+        "secretAccessKey",
+        "secret_access_key",
+        "SECRET_ACCESS_KEY",
+        "aws_secret_access_key",
+        "AWS_SECRET_ACCESS_KEY",
+        "secret-access-key",
+        "SessionToken",
+    ] {
+        for text in [
+            format!("        \"{name}\": \"{aws}\",\r\n"),
+            format!("{{\"AccessKeyId\":\"AKIAIOSFODNN7EXAMPLE\",\"{name}\":\"{aws}\"}}\r\n"),
+            format!("{name}={aws}\r\n"),
+        ] {
+            let out = whole(&text);
+            assert!(!out.contains(&aws[4..]), "{text} gave {out}");
+        }
+    }
+}

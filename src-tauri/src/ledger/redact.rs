@@ -433,7 +433,7 @@ fn normalized_cli_flag(value: &str) -> Option<String> {
 /// Mirrored by `SECRET_FIELD_NAMES` in `src/lib/diagnostics/diagnostics.ts`,
 /// and bound to it by `scripts/diagnostics-contract.test.ts` so the two cannot
 /// drift apart unnoticed.
-pub(crate) const SECRET_FIELD_NAMES: [&str; 19] = [
+pub(crate) const SECRET_FIELD_NAMES: [&str; 20] = [
     "password",
     "passwd",
     "api_key",
@@ -447,6 +447,7 @@ pub(crate) const SECRET_FIELD_NAMES: [&str; 19] = [
     "oauth_token",
     "oauth2_bearer",
     "aws_secret_access_key",
+    "secret_access_key",
     "aws_session_token",
     "aws_access_key_id",
     "authorization",
@@ -462,13 +463,14 @@ pub(crate) const SECRET_FIELD_NAMES: [&str; 19] = [
 /// half of that race. Deliberately excludes the bare word `key`, which would
 /// swallow `public_key`, `cache_key` and `primary_key` and gut the diagnostic
 /// value of the report to redact nothing that is actually secret.
-pub(crate) const SECRET_FIELD_SUFFIXES: [&str; 8] = [
+pub(crate) const SECRET_FIELD_SUFFIXES: [&str; 9] = [
     "password",
     "passwd",
     "secret",
     "token",
     "api_key",
     "apikey",
+    "secret_access_key",
     "credential",
     "credentials",
 ];
