@@ -666,7 +666,7 @@
       const omitted = Math.max(0, fileCount - 5);
       const confirmed = await askConfirm({
         title: "Quit with Unsaved Edits?",
-        message: `${fileCount} unsaved editor ${fileCount === 1 ? "draft" : "drafts"} across ${drafts.length} ${drafts.length === 1 ? "repository" : "repositories"}:\n${preview}${omitted > 0 ? `\n…and ${omitted} more` : ""}\nConflict drafts are retained for recovery when local storage is available. Other editor drafts will be discarded.`,
+        message: `${fileCount} unsaved editor ${fileCount === 1 ? "draft" : "drafts"} across ${drafts.length} ${drafts.length === 1 ? "repository" : "repositories"}:\n${preview}${omitted > 0 ? `\n…and ${omitted} more` : ""}\nConflict drafts are retained for recovery when local storage is available. Other editor drafts, including proposal edits, will be discarded.`,
         confirmLabel: "Quit Without Saving",
         cancelLabel: "Keep Editing",
       });

@@ -27,6 +27,7 @@
 //!   held resolutions (e.g. dual-model disagreement) NEVER auto-land even when
 //!   verified.
 
+use crate::diff::conflict_session::refuse_conflict_markers;
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_spawn_quarantined_streaming, git_text,
     resolve_git_common_dir, without_lazy_fetch,
@@ -2034,6 +2035,9 @@ pub(crate) fn materialize_resolved_tree_in_quarantine(
     if resolved_files.is_empty() {
         return Ok(base_merged_tree_oid.to_string());
     }
+    for file in resolved_files {
+        refuse_conflict_markers(repo, &file.path, &file.mode, &file.bytes)?;
+    }
 
     #[derive(Default)]
     struct TreePatch {
@@ -2261,996 +2265,17 @@ pub fn extract_conflict_keys(
     Ok(inspection.conflicts.into_iter().map(|c| c.key).collect())
 }
 
-// ── Deterministic Mechanical Pre-Resolver ────────────────────────────────────
+// ── Resolved File Validation ────────────────────────────────────
 
-/// Deterministic, fail-closed mechanical pre-resolver for routine conflict classes
-/// (additive import blocks and supported lockfiles).
-///
-/// Uses only local Git stage blobs and deterministic parsers. Never mutates the
-/// working tree or `.git/index`, never invokes external models or network calls,
-/// and validates every resolved buffer with [`ConflictResolver::validate_marker_free`].
-pub(crate) mod mechanical_resolver {
-    use super::{
-        git_captured, is_full_lowercase_oid, without_lazy_fetch, ExtractedConflictFile,
-        MAX_PROPOSAL_FILE_BYTES,
-    };
-    use crate::diff::conflict::ConflictResolver;
-    use crate::diff::conflict_session::conflict_marker_size;
-    use serde_json::{Map as JsonMap, Value as JsonValue};
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::path::Path;
-
-    /// Validated marker-free output from the deterministic mechanical pre-resolver.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct MechanicalResolution {
-        pub mode: String,
-        pub bytes: Vec<u8>,
-        pub rule: &'static str,
+/// Validates that a candidate resolved byte buffer is within size limits,
+/// non-binary UTF-8, and free of conflict markers for the repository's
+/// configured `conflict-marker-size`.
+pub(crate) fn validate_resolved_bytes(repo: &Path, path: &str, bytes: &[u8]) -> Option<()> {
+    if bytes.len() > MAX_PROPOSAL_FILE_BYTES || bytes.contains(&0) {
+        return None;
     }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum LineEnding {
-        Lf,
-        Crlf,
-    }
-
-    impl LineEnding {
-        fn as_str(self) -> &'static str {
-            match self {
-                Self::Lf => "\n",
-                Self::Crlf => "\r\n",
-            }
-        }
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum ImportLang {
-        JsTs,
-        Rust,
-        Python,
-        Go,
-    }
-
-    /// Attempts to mechanically resolve a single conflicted file from its 3-way
-    /// Git stage blobs `(base, ours, theirs)`.
-    ///
-    /// Returns `None` (fail-closed) for symlinks, mode mismatches, missing stages,
-    /// binary or oversized files, parse ambiguity, edits outside supported rules,
-    /// or if the output fails [`ConflictResolver::validate_marker_free`].
-    pub(crate) fn try_resolve_mechanical_conflict(
-        repo: &Path,
-        conflict: &ExtractedConflictFile,
-    ) -> Option<MechanicalResolution> {
-        let key = &conflict.key;
-
-        // Require identical regular-file modes across all 3 stages (rejects symlinks 120000,
-        // submodules 160000, mode conflicts, and add/delete or add/add missing stages).
-        if !matches!(key.ours_mode.as_str(), "100644" | "100755")
-            || key.base_mode != key.ours_mode
-            || key.theirs_mode != key.ours_mode
-        {
-            return None;
-        }
-        if !is_full_lowercase_oid(&key.base_oid)
-            || !is_full_lowercase_oid(&key.ours_oid)
-            || !is_full_lowercase_oid(&key.theirs_oid)
-        {
-            return None;
-        }
-
-        // Fast-path skip for files that cannot match any mechanical rule.
-        if !is_candidate_path(&key.path) {
-            return None;
-        }
-
-        let base = read_stage_blob(repo, &key.base_oid)?;
-        let ours = read_stage_blob(repo, &key.ours_oid)?;
-        let theirs = read_stage_blob(repo, &key.theirs_oid)?;
-
-        let (rule, bytes) = resolve_mechanical_stages(&key.path, &base, &ours, &theirs)?;
-        validate_resolved_bytes(repo, &key.path, &bytes)?;
-
-        Some(MechanicalResolution {
-            mode: key.ours_mode.clone(),
-            bytes,
-            rule,
-        })
-    }
-
-    /// Validates that a candidate resolved byte buffer is within size limits,
-    /// non-binary UTF-8, and free of conflict markers for the repository's
-    /// configured `conflict-marker-size`.
-    pub(crate) fn validate_resolved_bytes(repo: &Path, path: &str, bytes: &[u8]) -> Option<()> {
-        if bytes.len() > MAX_PROPOSAL_FILE_BYTES || bytes.contains(&0) {
-            return None;
-        }
-        let text = std::str::from_utf8(bytes).ok()?;
-        let marker_size = conflict_marker_size(repo, path).unwrap_or(7);
-        ConflictResolver::validate_marker_free(text, marker_size).ok()?;
-        Some(())
-    }
-
-    fn read_stage_blob(repo: &Path, oid: &str) -> Option<Vec<u8>> {
-        let run = without_lazy_fetch(|| git_captured(repo, &["cat-file", "blob", oid]))
-            .ok()?
-            .require_complete("git cat-file blob")
-            .ok()?;
-        if !run.success || run.stdout.len() > MAX_PROPOSAL_FILE_BYTES || run.stdout.contains(&0) {
-            return None;
-        }
-        Some(run.stdout)
-    }
-
-    fn is_candidate_path(path: &str) -> bool {
-        is_package_lock_path(path)
-            || is_cargo_lock_path(path)
-            || import_lang_for_path(path).is_some()
-    }
-
-    fn is_package_lock_path(path: &str) -> bool {
-        matches!(
-            Path::new(path).file_name().and_then(|n| n.to_str()),
-            Some("package-lock.json" | "npm-shrinkwrap.json")
-        )
-    }
-
-    fn is_cargo_lock_path(path: &str) -> bool {
-        matches!(
-            Path::new(path).file_name().and_then(|n| n.to_str()),
-            Some("Cargo.lock")
-        )
-    }
-
-    fn import_lang_for_path(path: &str) -> Option<ImportLang> {
-        let ext = Path::new(path).extension()?.to_str()?;
-        match ext.to_ascii_lowercase().as_str() {
-            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(ImportLang::JsTs),
-            "rs" => Some(ImportLang::Rust),
-            "py" | "pyi" => Some(ImportLang::Python),
-            "go" => Some(ImportLang::Go),
-            _ => None,
-        }
-    }
-
-    /// Pure deterministic 3-way mechanical resolver operating on stage byte slices.
-    pub(crate) fn resolve_mechanical_stages(
-        path: &str,
-        base: &[u8],
-        ours: &[u8],
-        theirs: &[u8],
-    ) -> Option<(&'static str, Vec<u8>)> {
-        if base.len() > MAX_PROPOSAL_FILE_BYTES
-            || ours.len() > MAX_PROPOSAL_FILE_BYTES
-            || theirs.len() > MAX_PROPOSAL_FILE_BYTES
-        {
-            return None;
-        }
-        if base.contains(&0) || ours.contains(&0) || theirs.contains(&0) {
-            return None;
-        }
-        let base_str = std::str::from_utf8(base).ok()?;
-        let ours_str = std::str::from_utf8(ours).ok()?;
-        let theirs_str = std::str::from_utf8(theirs).ok()?;
-
-        let eol = detect_consistent_eol(base_str, ours_str, theirs_str)?;
-
-        let result = if is_package_lock_path(path) {
-            resolve_package_lock_json(base_str, ours_str, theirs_str, eol)
-                .map(|bytes| ("lockfile:package-lock.json", bytes))
-        } else if is_cargo_lock_path(path) {
-            resolve_cargo_lock(base_str, ours_str, theirs_str, eol)
-                .map(|bytes| ("lockfile:Cargo.lock", bytes))
-        } else if let Some(lang) = import_lang_for_path(path) {
-            resolve_import_block(lang, base_str, ours_str, theirs_str, eol)
-                .map(|bytes| ("imports", bytes))
-        } else {
-            None
-        }?;
-
-        if result.1.len() > MAX_PROPOSAL_FILE_BYTES || result.1.contains(&0) {
-            return None;
-        }
-        Some(result)
-    }
-
-    fn detect_single_eol(s: &str) -> Option<Option<LineEnding>> {
-        let mut saw_lf = false;
-        let mut saw_crlf = false;
-        let bytes = s.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\r' => {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                        saw_crlf = true;
-                        i += 2;
-                        continue;
-                    }
-                    // Bare CR is ambiguous; fail closed.
-                    return None;
-                }
-                b'\n' => {
-                    saw_lf = true;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        if saw_lf && saw_crlf {
-            return None;
-        }
-        if saw_crlf {
-            Some(Some(LineEnding::Crlf))
-        } else if saw_lf {
-            Some(Some(LineEnding::Lf))
-        } else {
-            Some(None)
-        }
-    }
-
-    fn detect_consistent_eol(base: &str, ours: &str, theirs: &str) -> Option<LineEnding> {
-        let mut chosen: Option<LineEnding> = None;
-        for s in [base, ours, theirs] {
-            if let Some(eol) = detect_single_eol(s)? {
-                if let Some(prev) = chosen {
-                    if prev != eol {
-                        return None;
-                    }
-                } else {
-                    chosen = Some(eol);
-                }
-            }
-        }
-        Some(chosen.unwrap_or(LineEnding::Lf))
-    }
-
-    fn split_lines_normalized(s: &str) -> (Vec<&str>, bool) {
-        let trailing_newline = s.ends_with('\n');
-        let trimmed = s
-            .strip_suffix("\r\n")
-            .or_else(|| s.strip_suffix('\n'))
-            .unwrap_or(s);
-        if trimmed.is_empty() && !trailing_newline {
-            return (Vec::new(), false);
-        }
-        let lines = trimmed
-            .split('\n')
-            .map(|line| line.strip_suffix('\r').unwrap_or(line))
-            .collect();
-        (lines, trailing_newline)
-    }
-
-    // ── Import Block Rule ────────────────────────────────────────────────────
-
-    fn resolve_import_block(
-        lang: ImportLang,
-        base: &str,
-        ours: &str,
-        theirs: &str,
-        eol: LineEnding,
-    ) -> Option<Vec<u8>> {
-        let (base_lines, base_trailing) = split_lines_normalized(base);
-        let (ours_lines, ours_trailing) = split_lines_normalized(ours);
-        let (theirs_lines, theirs_trailing) = split_lines_normalized(theirs);
-
-        // Compute longest common prefix across all three stages.
-        let min_len = base_lines
-            .len()
-            .min(ours_lines.len())
-            .min(theirs_lines.len());
-        let mut prefix_len = 0;
-        while prefix_len < min_len
-            && base_lines[prefix_len] == ours_lines[prefix_len]
-            && base_lines[prefix_len] == theirs_lines[prefix_len]
-        {
-            prefix_len += 1;
-        }
-
-        // Compute longest common suffix across all three stages without overlapping prefix.
-        let max_suffix = (base_lines.len() - prefix_len)
-            .min(ours_lines.len() - prefix_len)
-            .min(theirs_lines.len() - prefix_len);
-        let mut suffix_len = 0;
-        while suffix_len < max_suffix
-            && base_lines[base_lines.len() - 1 - suffix_len]
-                == ours_lines[ours_lines.len() - 1 - suffix_len]
-            && base_lines[base_lines.len() - 1 - suffix_len]
-                == theirs_lines[theirs_lines.len() - 1 - suffix_len]
-        {
-            suffix_len += 1;
-        }
-
-        // Line counts, not byte offsets; `max_suffix` keeps each past the prefix.
-        let base_end = base_lines.len() - suffix_len;
-        let ours_end = ours_lines.len() - suffix_len;
-        let theirs_end = theirs_lines.len() - suffix_len;
-        let base_mid = &base_lines[prefix_len..base_end];
-        let ours_mid = &ours_lines[prefix_len..ours_end];
-        let theirs_mid = &theirs_lines[prefix_len..theirs_end];
-
-        // Require a genuine two-sided change.
-        if ours_mid == base_mid || theirs_mid == base_mid {
-            return None;
-        }
-
-        // Determine whether this is a Go parenthesized `import (...)` block context.
-        let in_go_block = lang == ImportLang::Go
-            && is_inside_go_import_block(&base_lines[..prefix_len], &base_lines[base_end..]);
-
-        // Every line in the changed region across all three stages must be a valid
-        // single-line sortable import statement. Any edit outside imports fails closed.
-        let is_valid = |line: &str| is_sortable_import_line(lang, line, in_go_block);
-        if !base_mid.iter().all(|l| is_valid(l))
-            || !ours_mid.iter().all(|l| is_valid(l))
-            || !theirs_mid.iter().all(|l| is_valid(l))
-        {
-            return None;
-        }
-
-        // Require consistent leading indentation across the changed import lines.
-        let sample_line = ours_mid.first().or_else(|| theirs_mid.first())?;
-        let indent = leading_whitespace(sample_line);
-        if !base_mid.iter().all(|l| leading_whitespace(l) == indent)
-            || !ours_mid.iter().all(|l| leading_whitespace(l) == indent)
-            || !theirs_mid.iter().all(|l| leading_whitespace(l) == indent)
-        {
-            return None;
-        }
-
-        // Strictly additive: every line present in base_mid must remain in both ours_mid
-        // and theirs_mid (no deletions or in-place edits of existing imports).
-        let ours_set: BTreeSet<&str> = ours_mid.iter().copied().collect();
-        let theirs_set: BTreeSet<&str> = theirs_mid.iter().copied().collect();
-        if !base_mid
-            .iter()
-            .all(|l| ours_set.contains(l) && theirs_set.contains(l))
-        {
-            return None;
-        }
-
-        // Expand across immediately contiguous sortable imports of matching indentation
-        // so the merged import block is canonically sorted and deduplicated.
-        let mut block_start = prefix_len;
-        while block_start > 0 {
-            let candidate = base_lines[block_start - 1];
-            if is_valid(candidate) && leading_whitespace(candidate) == indent {
-                block_start -= 1;
-            } else {
-                break;
-            }
-        }
-        let mut block_end_from_end = suffix_len;
-        while block_end_from_end > 0 {
-            let candidate = base_lines[base_lines.len() - block_end_from_end];
-            if is_valid(candidate) && leading_whitespace(candidate) == indent {
-                block_end_from_end -= 1;
-            } else {
-                break;
-            }
-        }
-
-        let mut merged_imports: BTreeSet<&str> = BTreeSet::new();
-        for &line in &base_lines[block_start..prefix_len] {
-            merged_imports.insert(line);
-        }
-        for &line in ours_mid {
-            merged_imports.insert(line);
-        }
-        for &line in theirs_mid {
-            merged_imports.insert(line);
-        }
-        let block_end = base_lines.len() - block_end_from_end;
-        for &line in &base_lines[base_end..block_end] {
-            merged_imports.insert(line);
-        }
-
-        let mut out_lines: Vec<&str> =
-            Vec::with_capacity(block_start + merged_imports.len() + block_end_from_end);
-        out_lines.extend_from_slice(&base_lines[..block_start]);
-        out_lines.extend(merged_imports);
-        out_lines.extend_from_slice(&base_lines[block_end..]);
-
-        let mut output = out_lines.join(eol.as_str());
-        if base_trailing || ours_trailing || theirs_trailing {
-            output.push_str(eol.as_str());
-        }
-        Some(output.into_bytes())
-    }
-
-    fn leading_whitespace(line: &str) -> &str {
-        let end = line.find(|c| !matches!(c, ' ' | '\t'));
-        &line[..end.unwrap_or(line.len())]
-    }
-
-    fn is_inside_go_import_block(prefix: &[&str], suffix: &[&str]) -> bool {
-        let has_open = prefix.iter().rev().any(|line| {
-            let t = line.trim();
-            t == "import ("
-        }) && !prefix
-            .iter()
-            .rev()
-            .take_while(|line| line.trim() != "import (")
-            .any(|line| line.trim() == ")");
-        let has_close = suffix.iter().any(|line| line.trim() == ")");
-        has_open && has_close
-    }
-
-    fn has_balanced_braces(s: &str) -> bool {
-        let mut depth: i32 = 0;
-        for ch in s.chars() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth < 0 {
-                        return false;
-                    }
-                }
-                _ => {}
-            }
-        }
-        depth == 0
-    }
-
-    fn is_sortable_import_line(lang: ImportLang, line: &str, in_go_block: bool) -> bool {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        match lang {
-            ImportLang::JsTs => {
-                // Reject comments and multi-statement lines.
-                if trimmed.contains("//") || trimmed.contains("/*") || trimmed.contains("*/") {
-                    return false;
-                }
-                if !trimmed.starts_with("import ") {
-                    return false;
-                }
-                // Exclude bare side-effect imports (`import './polyfill';`) which are order-sensitive.
-                if !trimmed.contains(" from ") {
-                    return false;
-                }
-                if !has_balanced_braces(trimmed) {
-                    return false;
-                }
-                let semi_count = trimmed.bytes().filter(|&b| b == b';').count();
-                if semi_count > 1 || (semi_count == 1 && !trimmed.ends_with(';')) {
-                    return false;
-                }
-                let without_semi = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
-                without_semi.ends_with('\'') || without_semi.ends_with('"')
-            }
-            ImportLang::Rust => {
-                if trimmed.contains("//") || trimmed.contains("/*") || trimmed.contains("*/") {
-                    return false;
-                }
-                if !trimmed.starts_with("use ") || !trimmed.ends_with(';') {
-                    return false;
-                }
-                let semi_count = trimmed.bytes().filter(|&b| b == b';').count();
-                if semi_count != 1 {
-                    return false;
-                }
-                has_balanced_braces(trimmed)
-            }
-            ImportLang::Python => {
-                if trimmed.contains('#')
-                    || trimmed.contains(';')
-                    || trimmed.contains('(')
-                    || trimmed.contains(')')
-                    || trimmed.ends_with('\\')
-                {
-                    return false;
-                }
-                if let Some(rest) = trimmed.strip_prefix("import ") {
-                    !rest.trim().is_empty()
-                } else if let Some(rest) = trimmed.strip_prefix("from ") {
-                    rest.contains(" import ") && !rest.trim_end().ends_with(" import")
-                } else {
-                    false
-                }
-            }
-            ImportLang::Go => {
-                if trimmed.contains("//") || trimmed.contains("/*") || trimmed.contains("*/") {
-                    return false;
-                }
-                if in_go_block {
-                    is_go_import_spec(trimmed)
-                } else if let Some(rest) = trimmed.strip_prefix("import ") {
-                    is_go_import_spec(rest.trim())
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    /// What is between the double quotes around `text`, if it has both.
-    fn unquoted(text: &str) -> Option<&str> {
-        text.strip_prefix('"')?.strip_suffix('"')
-    }
-
-    fn is_go_import_spec(spec: &str) -> bool {
-        if spec.is_empty() || spec == "(" || spec == ")" {
-            return false;
-        }
-        // Exclude side-effect `_ "pkg"` and dot `. "pkg"` imports.
-        if spec.starts_with("_ ") || spec.starts_with(". ") {
-            return false;
-        }
-        if let Some(path) = unquoted(spec) {
-            return !path.contains('"');
-        }
-        if let Some((alias, path)) = spec.split_once(' ') {
-            !alias.is_empty()
-                && alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && unquoted(path.trim()).is_some_and(|path| !path.contains('"'))
-        } else {
-            false
-        }
-    }
-
-    // ── Lockfile Rule: package-lock.json / npm-shrinkwrap.json ──────────────
-
-    fn resolve_package_lock_json(
-        base: &str,
-        ours: &str,
-        theirs: &str,
-        eol: LineEnding,
-    ) -> Option<Vec<u8>> {
-        let base_val: JsonValue = serde_json::from_str(base).ok()?;
-        let ours_val: JsonValue = serde_json::from_str(ours).ok()?;
-        let theirs_val: JsonValue = serde_json::from_str(theirs).ok()?;
-
-        let base_obj = base_val.as_object()?;
-        let ours_obj = ours_val.as_object()?;
-        let theirs_obj = theirs_val.as_object()?;
-
-        // Require matching lockfileVersion across all three stages.
-        if base_obj.get("lockfileVersion") != ours_obj.get("lockfileVersion")
-            || base_obj.get("lockfileVersion") != theirs_obj.get("lockfileVersion")
-        {
-            return None;
-        }
-
-        let merged = merge_package_lock_root(base_obj, ours_obj, theirs_obj)?;
-        let merged_val = JsonValue::Object(merged);
-        let mut rendered = serde_json::to_string_pretty(&merged_val).ok()?;
-        if eol == LineEnding::Crlf {
-            rendered = rendered.replace('\n', "\r\n");
-        }
-        if base.ends_with('\n') || ours.ends_with('\n') || theirs.ends_with('\n') {
-            rendered.push_str(eol.as_str());
-        }
-        // Re-parse to guarantee structural validity.
-        let _: JsonValue = serde_json::from_str(&rendered).ok()?;
-        Some(rendered.into_bytes())
-    }
-
-    fn merge_package_lock_root(
-        base: &JsonMap<String, JsonValue>,
-        ours: &JsonMap<String, JsonValue>,
-        theirs: &JsonMap<String, JsonValue>,
-    ) -> Option<JsonMap<String, JsonValue>> {
-        let mut all_keys: BTreeSet<&str> = BTreeSet::new();
-        all_keys.extend(base.keys().map(String::as_str));
-        all_keys.extend(ours.keys().map(String::as_str));
-        all_keys.extend(theirs.keys().map(String::as_str));
-
-        let mut out = JsonMap::new();
-        for key in all_keys {
-            let b = base.get(key);
-            let o = ours.get(key);
-            let t = theirs.get(key);
-            let merged_val = match (b, o, t) {
-                (Some(bv), Some(ov), Some(tv)) => {
-                    if ov == tv {
-                        ov.clone()
-                    } else if ov == bv {
-                        tv.clone()
-                    } else if tv == bv {
-                        ov.clone()
-                    } else if key == "packages" {
-                        JsonValue::Object(merge_packages_map(
-                            bv.as_object()?,
-                            ov.as_object()?,
-                            tv.as_object()?,
-                        )?)
-                    } else if key == "dependencies" {
-                        JsonValue::Object(merge_additive_json_map(
-                            bv.as_object()?,
-                            ov.as_object()?,
-                            tv.as_object()?,
-                        )?)
-                    } else {
-                        return None;
-                    }
-                }
-                (None, Some(ov), None) => ov.clone(),
-                (None, None, Some(tv)) => tv.clone(),
-                (None, Some(ov), Some(tv)) => {
-                    if ov == tv {
-                        ov.clone()
-                    } else if key == "packages" {
-                        let empty = JsonMap::new();
-                        JsonValue::Object(merge_packages_map(
-                            &empty,
-                            ov.as_object()?,
-                            tv.as_object()?,
-                        )?)
-                    } else if key == "dependencies" {
-                        let empty = JsonMap::new();
-                        JsonValue::Object(merge_additive_json_map(
-                            &empty,
-                            ov.as_object()?,
-                            tv.as_object()?,
-                        )?)
-                    } else {
-                        return None;
-                    }
-                }
-                // Deletions of top-level keys fail closed.
-                _ => return None,
-            };
-            out.insert(key.to_string(), merged_val);
-        }
-        Some(out)
-    }
-
-    fn merge_packages_map(
-        base: &JsonMap<String, JsonValue>,
-        ours: &JsonMap<String, JsonValue>,
-        theirs: &JsonMap<String, JsonValue>,
-    ) -> Option<JsonMap<String, JsonValue>> {
-        let mut all_keys: BTreeSet<&str> = BTreeSet::new();
-        all_keys.extend(base.keys().map(String::as_str));
-        all_keys.extend(ours.keys().map(String::as_str));
-        all_keys.extend(theirs.keys().map(String::as_str));
-
-        let mut out = JsonMap::new();
-        for key in all_keys {
-            let b = base.get(key);
-            let o = ours.get(key);
-            let t = theirs.get(key);
-            let merged_val = match (b, o, t) {
-                (Some(bv), Some(ov), Some(tv)) => {
-                    if ov == tv {
-                        ov.clone()
-                    } else if ov == bv {
-                        // Only theirs changed this existing entry; allow only if additive
-                        // on root package `""`, otherwise fail closed on existing package edits.
-                        if key.is_empty() {
-                            JsonValue::Object(merge_root_package_entry(
-                                bv.as_object()?,
-                                ov.as_object()?,
-                                tv.as_object()?,
-                            )?)
-                        } else {
-                            return None;
-                        }
-                    } else if tv == bv {
-                        if key.is_empty() {
-                            JsonValue::Object(merge_root_package_entry(
-                                bv.as_object()?,
-                                ov.as_object()?,
-                                tv.as_object()?,
-                            )?)
-                        } else {
-                            return None;
-                        }
-                    } else if key.is_empty() {
-                        JsonValue::Object(merge_root_package_entry(
-                            bv.as_object()?,
-                            ov.as_object()?,
-                            tv.as_object()?,
-                        )?)
-                    } else {
-                        return None;
-                    }
-                }
-                (None, Some(ov), None) => ov.clone(),
-                (None, None, Some(tv)) => tv.clone(),
-                (None, Some(ov), Some(tv)) if ov == tv => ov.clone(),
-                // Deletions or conflicting additions fail closed.
-                _ => return None,
-            };
-            out.insert(key.to_string(), merged_val);
-        }
-        Some(out)
-    }
-
-    fn is_dep_map_key(key: &str) -> bool {
-        matches!(
-            key,
-            "dependencies"
-                | "devDependencies"
-                | "optionalDependencies"
-                | "peerDependencies"
-                | "peerDependenciesMeta"
-        )
-    }
-
-    fn merge_root_package_entry(
-        base: &JsonMap<String, JsonValue>,
-        ours: &JsonMap<String, JsonValue>,
-        theirs: &JsonMap<String, JsonValue>,
-    ) -> Option<JsonMap<String, JsonValue>> {
-        let mut all_keys: BTreeSet<&str> = BTreeSet::new();
-        all_keys.extend(base.keys().map(String::as_str));
-        all_keys.extend(ours.keys().map(String::as_str));
-        all_keys.extend(theirs.keys().map(String::as_str));
-
-        let mut out = JsonMap::new();
-        for key in all_keys {
-            let b = base.get(key);
-            let o = ours.get(key);
-            let t = theirs.get(key);
-            let merged_val = match (b, o, t) {
-                (Some(bv), Some(ov), Some(tv)) => {
-                    if ov == tv {
-                        ov.clone()
-                    } else if is_dep_map_key(key) {
-                        JsonValue::Object(merge_additive_json_map(
-                            bv.as_object()?,
-                            ov.as_object()?,
-                            tv.as_object()?,
-                        )?)
-                    } else {
-                        return None;
-                    }
-                }
-                (None, Some(ov), None) if is_dep_map_key(key) => ov.clone(),
-                (None, None, Some(tv)) if is_dep_map_key(key) => tv.clone(),
-                (None, Some(ov), Some(tv)) if is_dep_map_key(key) => {
-                    if ov == tv {
-                        ov.clone()
-                    } else {
-                        let empty = JsonMap::new();
-                        JsonValue::Object(merge_additive_json_map(
-                            &empty,
-                            ov.as_object()?,
-                            tv.as_object()?,
-                        )?)
-                    }
-                }
-                _ => return None,
-            };
-            out.insert(key.to_string(), merged_val);
-        }
-        Some(out)
-    }
-
-    /// Strictly additive 3-way merge of a JSON object map:
-    /// - Existing keys from `base` must remain unchanged in both `ours` and `theirs`.
-    /// - New keys added by `ours` or `theirs` are included; if added by both sides,
-    ///   their values must be identical.
-    fn merge_additive_json_map(
-        base: &JsonMap<String, JsonValue>,
-        ours: &JsonMap<String, JsonValue>,
-        theirs: &JsonMap<String, JsonValue>,
-    ) -> Option<JsonMap<String, JsonValue>> {
-        let mut all_keys: BTreeSet<&str> = BTreeSet::new();
-        all_keys.extend(base.keys().map(String::as_str));
-        all_keys.extend(ours.keys().map(String::as_str));
-        all_keys.extend(theirs.keys().map(String::as_str));
-
-        let mut out = JsonMap::new();
-        for key in all_keys {
-            let merged_val = match (base.get(key), ours.get(key), theirs.get(key)) {
-                (Some(bv), Some(ov), Some(tv)) if ov == bv && tv == bv => bv.clone(),
-                (None, Some(ov), None) => ov.clone(),
-                (None, None, Some(tv)) => tv.clone(),
-                (None, Some(ov), Some(tv)) if ov == tv => ov.clone(),
-                _ => return None,
-            };
-            out.insert(key.to_string(), merged_val);
-        }
-        Some(out)
-    }
-
-    // ── Lockfile Rule: Cargo.lock ────────────────────────────────────────────
-
-    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-    struct CargoPackageKey {
-        name: String,
-        version: String,
-        source: Option<String>,
-    }
-
-    struct ParsedCargoLock {
-        header: String,
-        packages: BTreeMap<CargoPackageKey, String>,
-    }
-
-    fn parse_cargo_lock(content: &str) -> Option<ParsedCargoLock> {
-        let (lines, _) = split_lines_normalized(content);
-        let first_pkg = lines.iter().position(|l| l.trim() == "[[package]]")?;
-        let header = lines[..first_pkg]
-            .join("\n")
-            .trim_end_matches('\n')
-            .to_string();
-
-        let mut packages: BTreeMap<CargoPackageKey, String> = BTreeMap::new();
-        let mut i = first_pkg;
-        while i < lines.len() {
-            if lines[i].trim().is_empty() {
-                i += 1;
-                continue;
-            }
-            if lines[i].trim() != "[[package]]" {
-                // Unknown section (e.g. `[metadata]`) -> fail closed.
-                return None;
-            }
-            let start = i;
-            i += 1;
-            while i < lines.len() && !lines[i].trim().starts_with('[') {
-                i += 1;
-            }
-            let mut end = i;
-            while end > start && lines[end - 1].trim().is_empty() {
-                end -= 1;
-            }
-            let stanza_lines = &lines[start..end];
-            let key = parse_cargo_package_key(stanza_lines)?;
-            let stanza = stanza_lines.join("\n");
-            if packages.insert(key, stanza).is_some() {
-                // Duplicate package key in the same file -> fail closed.
-                return None;
-            }
-        }
-        if packages.is_empty() {
-            return None;
-        }
-        Some(ParsedCargoLock { header, packages })
-    }
-
-    fn parse_cargo_package_key(stanza: &[&str]) -> Option<CargoPackageKey> {
-        let mut name = None;
-        let mut version = None;
-        let mut source = None;
-        for &line in stanza.iter().skip(1) {
-            let trimmed = line.trim();
-            if let Some(val) = trimmed.strip_prefix("name = ") {
-                name = Some(parse_toml_quoted_string(val)?);
-            } else if let Some(val) = trimmed.strip_prefix("version = ") {
-                version = Some(parse_toml_quoted_string(val)?);
-            } else if let Some(val) = trimmed.strip_prefix("source = ") {
-                source = Some(parse_toml_quoted_string(val)?);
-            }
-        }
-        Some(CargoPackageKey {
-            name: name?,
-            version: version?,
-            source,
-        })
-    }
-
-    fn parse_toml_quoted_string(raw: &str) -> Option<String> {
-        let inner = unquoted(raw.trim())?;
-        if inner.contains('"') {
-            return None;
-        }
-        Some(inner.to_string())
-    }
-
-    fn resolve_cargo_lock(
-        base: &str,
-        ours: &str,
-        theirs: &str,
-        eol: LineEnding,
-    ) -> Option<Vec<u8>> {
-        let b = parse_cargo_lock(base)?;
-        let o = parse_cargo_lock(ours)?;
-        let t = parse_cargo_lock(theirs)?;
-
-        if b.header != o.header || b.header != t.header {
-            return None;
-        }
-
-        let mut all_keys: BTreeSet<&CargoPackageKey> = BTreeSet::new();
-        all_keys.extend(b.packages.keys());
-        all_keys.extend(o.packages.keys());
-        all_keys.extend(t.packages.keys());
-
-        let mut merged_stanzas: Vec<String> = Vec::with_capacity(all_keys.len());
-        for key in all_keys {
-            let stanza = match (
-                b.packages.get(key),
-                o.packages.get(key),
-                t.packages.get(key),
-            ) {
-                (Some(bs), Some(os), Some(ts)) => {
-                    if os == ts {
-                        os.clone()
-                    } else {
-                        merge_cargo_stanza_dependencies(bs, os, ts)?
-                    }
-                }
-                (None, Some(os), None) => os.clone(),
-                (None, None, Some(ts)) => ts.clone(),
-                (None, Some(os), Some(ts)) if os == ts => os.clone(),
-                // Deletions or conflicting additions fail closed.
-                _ => return None,
-            };
-            merged_stanzas.push(stanza);
-        }
-
-        let sep = eol.as_str();
-        let mut out = String::new();
-        if !b.header.is_empty() {
-            out.push_str(&b.header.replace('\n', sep));
-            out.push_str(sep);
-            out.push_str(sep);
-        }
-        for (idx, stanza) in merged_stanzas.iter().enumerate() {
-            if idx > 0 {
-                out.push_str(sep);
-            }
-            out.push_str(&stanza.replace('\n', sep));
-            out.push_str(sep);
-        }
-        Some(out.into_bytes())
-    }
-
-    /// Reconciles an existing `Cargo.lock` `[[package]]` stanza when all fields
-    /// outside `dependencies = [...]` are identical and both sides only added
-    /// entries to `dependencies = [...]`.
-    fn merge_cargo_stanza_dependencies(base: &str, ours: &str, theirs: &str) -> Option<String> {
-        let (b_pre, b_deps, b_post) = split_cargo_stanza_deps(base)?;
-        let (o_pre, o_deps, o_post) = split_cargo_stanza_deps(ours)?;
-        let (t_pre, t_deps, t_post) = split_cargo_stanza_deps(theirs)?;
-
-        if b_pre != o_pre || b_pre != t_pre || b_post != o_post || b_post != t_post {
-            return None;
-        }
-        // Strictly additive: every base dependency must remain in both ours and theirs.
-        if !b_deps
-            .iter()
-            .all(|d| o_deps.contains(d) && t_deps.contains(d))
-        {
-            return None;
-        }
-        let mut merged: BTreeSet<&str> = BTreeSet::new();
-        merged.extend(b_deps.iter().map(String::as_str));
-        merged.extend(o_deps.iter().map(String::as_str));
-        merged.extend(t_deps.iter().map(String::as_str));
-
-        let mut lines: Vec<String> = Vec::new();
-        if !b_pre.is_empty() {
-            lines.push(b_pre);
-        }
-        lines.push("dependencies = [".to_string());
-        for dep in merged {
-            lines.push(format!(" \"{dep}\","));
-        }
-        lines.push("]".to_string());
-        if !b_post.is_empty() {
-            lines.push(b_post);
-        }
-        Some(lines.join("\n"))
-    }
-
-    fn split_cargo_stanza_deps(stanza: &str) -> Option<(String, BTreeSet<String>, String)> {
-        let lines: Vec<&str> = stanza.lines().collect();
-        let dep_start = lines.iter().position(|l| l.trim() == "dependencies = [");
-        let Some(start) = dep_start else {
-            return Some((stanza.to_string(), BTreeSet::new(), String::new()));
-        };
-        let end = lines[start + 1..]
-            .iter()
-            .position(|l| l.trim() == "]")
-            .map(|rel| start + 1 + rel)?;
-
-        let mut deps = BTreeSet::new();
-        for &line in &lines[start + 1..end] {
-            let trimmed = line.trim().trim_end_matches(',');
-            let parsed = parse_toml_quoted_string(trimmed)?;
-            deps.insert(parsed);
-        }
-        let pre = lines[..start].join("\n");
-        let post = lines[end + 1..].join("\n");
-        Some((pre, deps, post))
-    }
+    std::str::from_utf8(bytes).ok()?;
+    refuse_conflict_markers(repo, path, "100644", bytes).ok()
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -3258,6 +2283,9 @@ pub(crate) mod mechanical_resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::conflict_resolver::{
+        resolve_conflict_file_within, DevMapFallbackBudget, ResolutionTier,
+    };
     use std::fs;
 
     fn init_test_repo() -> (tempfile::TempDir, PathBuf) {
@@ -3697,20 +2725,53 @@ mod tests {
         assert!(!d.allowed);
     }
 
+    /// The resolver a parked proposal goes through, with no `devmap` to fall back
+    /// to, so what is not a Tier 1 file class stays unresolved.
+    fn resolve_stages_at(
+        mode: &str,
+        path: &str,
+        base: &[u8],
+        ours: &[u8],
+        theirs: &[u8],
+    ) -> Option<(ResolutionTier, Vec<u8>)> {
+        let key = ConflictFileKey::new(
+            path,
+            "a".repeat(40),
+            "b".repeat(40),
+            "c".repeat(40),
+            mode,
+            mode,
+            mode,
+        );
+        let out = resolve_conflict_file_within(
+            Path::new("/nonexistent"),
+            &key,
+            Some(base),
+            Some(ours),
+            Some(theirs),
+            &mut DevMapFallbackBudget::exhausted(),
+        );
+        Some((out.tier?, out.verdict.resolved_bytes?))
+    }
+
+    fn resolve_stages(
+        path: &str,
+        base: &[u8],
+        ours: &[u8],
+        theirs: &[u8],
+    ) -> Option<(ResolutionTier, Vec<u8>)> {
+        resolve_stages_at("100644", path, base, ours, theirs)
+    }
+
     #[test]
     fn mechanical_resolver_merges_additive_imports_for_ts_rust_python_go() {
         // TypeScript additive imports (sorted & deduplicated)
         let ts_base = b"import { alpha } from './alpha';\n\nexport const v = 1;\n";
         let ts_ours = b"import { alpha } from './alpha';\nimport { zebra } from './zebra';\nimport { common } from './common';\n\nexport const v = 1;\n";
         let ts_theirs = b"import { alpha } from './alpha';\nimport { beta } from './beta';\nimport { common } from './common';\n\nexport const v = 1;\n";
-        let (rule, out) = mechanical_resolver::resolve_mechanical_stages(
-            "src/index.ts",
-            ts_base,
-            ts_ours,
-            ts_theirs,
-        )
-        .expect("TS additive imports should resolve");
-        assert_eq!(rule, "imports");
+        let (tier, out) = resolve_stages("src/index.ts", ts_base, ts_ours, ts_theirs)
+            .expect("TS additive imports should resolve");
+        assert_eq!(tier, ResolutionTier::Tier1Imports);
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "import { alpha } from './alpha';\nimport { beta } from './beta';\nimport { common } from './common';\nimport { zebra } from './zebra';\n\nexport const v = 1;\n"
@@ -3720,14 +2781,9 @@ mod tests {
         let rs_base = b"use std::path::Path;\n\nfn main() {}\n";
         let rs_ours = b"use std::path::Path;\nuse std::sync::Mutex;\n\nfn main() {}\n";
         let rs_theirs = b"use std::path::Path;\nuse std::collections::HashMap;\n\nfn main() {}\n";
-        let (rule, out) = mechanical_resolver::resolve_mechanical_stages(
-            "src/lib.rs",
-            rs_base,
-            rs_ours,
-            rs_theirs,
-        )
-        .expect("Rust additive imports should resolve");
-        assert_eq!(rule, "imports");
+        let (tier, out) = resolve_stages("src/lib.rs", rs_base, rs_ours, rs_theirs)
+            .expect("Rust additive imports should resolve");
+        assert_eq!(tier, ResolutionTier::Tier1Imports);
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "use std::collections::HashMap;\nuse std::path::Path;\nuse std::sync::Mutex;\n\nfn main() {}\n"
@@ -3737,13 +2793,8 @@ mod tests {
         let py_base = b"import os\n\ndef run():\n    pass\n";
         let py_ours = b"import os\nimport sys\n\ndef run():\n    pass\n";
         let py_theirs = b"import os\nfrom pathlib import Path\n\ndef run():\n    pass\n";
-        let (_, out) = mechanical_resolver::resolve_mechanical_stages(
-            "app/main.py",
-            py_base,
-            py_ours,
-            py_theirs,
-        )
-        .expect("Python additive imports should resolve");
+        let (_, out) = resolve_stages("app/main.py", py_base, py_ours, py_theirs)
+            .expect("Python additive imports should resolve");
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "from pathlib import Path\nimport os\nimport sys\n\ndef run():\n    pass\n"
@@ -3754,13 +2805,8 @@ mod tests {
         let go_ours = b"package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {}\n";
         let go_theirs =
             b"package main\n\nimport (\n\t\"fmt\"\n\t\"context\"\n)\n\nfunc main() {}\n";
-        let (_, out) = mechanical_resolver::resolve_mechanical_stages(
-            "cmd/main.go",
-            go_base,
-            go_ours,
-            go_theirs,
-        )
-        .expect("Go additive import block should resolve");
+        let (_, out) = resolve_stages("cmd/main.go", go_base, go_ours, go_theirs)
+            .expect("Go additive import block should resolve");
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {}\n"
@@ -3773,10 +2819,7 @@ mod tests {
         let base = b"import { a } from './a';\n\nexport const x = 1;\n";
         let ours = b"import { a } from './a';\nimport { b } from './b';\n\nexport const x = 2;\n";
         let theirs = b"import { a } from './a';\nimport { c } from './c';\n\nexport const x = 3;\n";
-        assert!(
-            mechanical_resolver::resolve_mechanical_stages("src/index.ts", base, ours, theirs)
-                .is_none()
-        );
+        assert!(resolve_stages("src/index.ts", base, ours, theirs).is_none());
 
         // Deleting an existing base import -> fail closed
         let del_base =
@@ -3784,40 +2827,22 @@ mod tests {
         let del_ours =
             b"import { a } from './a';\nimport { b } from './b';\n\nexport const x = 1;\n";
         let del_theirs = b"import { a } from './a';\nimport { keep } from './keep';\nimport { c } from './c';\n\nexport const x = 1;\n";
-        assert!(mechanical_resolver::resolve_mechanical_stages(
-            "src/index.ts",
-            del_base,
-            del_ours,
-            del_theirs
-        )
-        .is_none());
+        assert!(resolve_stages("src/index.ts", del_base, del_ours, del_theirs).is_none());
 
         // Side-effect import (`import './polyfill';`) -> fail closed
         let se_base = b"import { a } from './a';\n";
         let se_ours = b"import { a } from './a';\nimport './polyfill';\n";
         let se_theirs = b"import { a } from './a';\nimport { b } from './b';\n";
-        assert!(mechanical_resolver::resolve_mechanical_stages(
-            "src/index.ts",
-            se_base,
-            se_ours,
-            se_theirs
-        )
-        .is_none());
+        assert!(resolve_stages("src/index.ts", se_base, se_ours, se_theirs).is_none());
 
         // Multi-line import -> fail closed
         let ml_base = b"import { a } from './a';\n";
         let ml_ours = b"import { a } from './a';\nimport {\n  b,\n} from './b';\n";
         let ml_theirs = b"import { a } from './a';\nimport { c } from './c';\n";
-        assert!(mechanical_resolver::resolve_mechanical_stages(
-            "src/index.ts",
-            ml_base,
-            ml_ours,
-            ml_theirs
-        )
-        .is_none());
+        assert!(resolve_stages("src/index.ts", ml_base, ml_ours, ml_theirs).is_none());
 
         // Binary content (NUL byte) -> fail closed
-        assert!(mechanical_resolver::resolve_mechanical_stages(
+        assert!(resolve_stages(
             "src/index.ts",
             b"import { a } from './a';\0\n",
             b"import { a } from './a';\nimport { b } from './b';\n",
@@ -3894,10 +2919,9 @@ mod tests {
 }
 "#;
 
-        let (rule, bytes) =
-            mechanical_resolver::resolve_mechanical_stages("package-lock.json", base, ours, theirs)
-                .expect("additive non-overlapping package-lock.json should resolve");
-        assert_eq!(rule, "lockfile:package-lock.json");
+        let (tier, bytes) = resolve_stages("package-lock.json", base, ours, theirs)
+            .expect("additive non-overlapping package-lock.json should resolve");
+        assert_eq!(tier, ResolutionTier::Tier1Lockfile);
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
         assert_eq!(parsed["packages"][""]["dependencies"]["base-pkg"], "^1.0.0");
         assert_eq!(parsed["packages"][""]["dependencies"]["ours-pkg"], "^2.0.0");
@@ -3938,22 +2962,10 @@ mod tests {
   }
 }
 "#;
-        assert!(mechanical_resolver::resolve_mechanical_stages(
-            "package-lock.json",
-            base,
-            ours,
-            conflict_theirs
-        )
-        .is_none());
+        assert!(resolve_stages("package-lock.json", base, ours, conflict_theirs).is_none());
 
         // Malformed JSON -> fail closed
-        assert!(mechanical_resolver::resolve_mechanical_stages(
-            "package-lock.json",
-            base,
-            b"{invalid json",
-            theirs
-        )
-        .is_none());
+        assert!(resolve_stages("package-lock.json", base, b"{invalid json", theirs).is_none());
     }
 
     #[test]
@@ -3962,10 +2974,9 @@ mod tests {
         let ours = b"# This file is automatically @generated by Cargo.\nversion = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"alpha\",\n \"gamma\",\n]\n\n[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"gamma\"\nversion = \"0.3.0\"\n";
         let theirs = b"# This file is automatically @generated by Cargo.\nversion = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"alpha\",\n \"beta\",\n]\n\n[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"beta\"\nversion = \"0.2.0\"\n";
 
-        let (rule, bytes) =
-            mechanical_resolver::resolve_mechanical_stages("Cargo.lock", base, ours, theirs)
-                .expect("additive Cargo.lock should resolve");
-        assert_eq!(rule, "lockfile:Cargo.lock");
+        let (tier, bytes) = resolve_stages("Cargo.lock", base, ours, theirs)
+            .expect("additive Cargo.lock should resolve");
+        assert_eq!(tier, ResolutionTier::Tier1Lockfile);
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains(" \"alpha\",\n \"beta\",\n \"gamma\",\n"));
         assert!(text.contains("name = \"beta\"\nversion = \"0.2.0\""));
@@ -3973,50 +2984,57 @@ mod tests {
 
         // Conflicting stanza body for the same package key -> fail closed
         let conflict_theirs = b"# This file is automatically @generated by Cargo.\nversion = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"alpha\",\n \"gamma\",\n]\n\n[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"gamma\"\nversion = \"0.3.0\"\nchecksum = \"different\"\n";
-        assert!(mechanical_resolver::resolve_mechanical_stages(
-            "Cargo.lock",
-            base,
-            ours,
-            conflict_theirs
-        )
-        .is_none());
+        assert!(resolve_stages("Cargo.lock", base, ours, conflict_theirs).is_none());
     }
 
     #[test]
     fn mechanical_resolver_rejects_symlinks_and_marker_contaminated_output() {
         let (_dir, repo) = init_test_repo();
-        let symlink_conflict = ExtractedConflictFile {
-            key: ConflictFileKey::new(
-                "src/index.ts",
-                "a".repeat(40),
-                "b".repeat(40),
-                "c".repeat(40),
-                "120000",
-                "120000",
-                "120000",
-            ),
-            stages: Vec::new(),
-            conflict_blob_bytes: None,
-            conflict_blob_mode: Some("120000".to_string()),
-        };
-        assert!(
-            mechanical_resolver::try_resolve_mechanical_conflict(&repo, &symlink_conflict)
-                .is_none()
-        );
+        let base = b"import { a } from './a';\n";
+        let ours = b"import { a } from './a';\nimport { b } from './b';\n";
+        let theirs = b"import { a } from './a';\nimport { c } from './c';\n";
+        assert!(resolve_stages_at("120000", "src/index.ts", base, ours, theirs).is_none());
+        assert!(resolve_stages("src/index.ts", base, ours, theirs).is_some());
 
         // validate_resolved_bytes rejects buffers containing conflict markers
-        assert!(mechanical_resolver::validate_resolved_bytes(
+        assert!(validate_resolved_bytes(
             &repo,
             "src/index.ts",
             b"<<<<<<< ours\nimport { a } from './a';\n=======\nimport { b } from './b';\n>>>>>>> theirs\n"
         )
         .is_none());
-        assert!(mechanical_resolver::validate_resolved_bytes(
+        assert!(validate_resolved_bytes(
             &repo,
             "src/index.ts",
             b"import { a } from './a';\nimport { b } from './b';\n"
         )
         .is_some());
+    }
+
+    #[test]
+    fn materialize_resolved_tree_in_quarantine_refuses_a_conflict_marker() {
+        let (_dir, repo) = init_test_repo();
+        commit_file(&repo, "a.txt", "a\n", "base");
+        let tree = git_text(&repo, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        let quarantine = ObjectQuarantine::new(&repo).unwrap();
+        let alternates = quarantine_alternates(&repo).unwrap();
+        let land = |bytes: &[u8]| {
+            let file = ProposedFileInput {
+                path: "a.txt".into(),
+                mode: "100644".into(),
+                bytes: bytes.to_vec(),
+            };
+            materialize_resolved_tree_in_quarantine(
+                &repo,
+                &quarantine,
+                &alternates,
+                tree.trim(),
+                &[file],
+            )
+        };
+        assert!(land(b"caf\xe9\n").is_ok());
+        let error = land(b"caf\xe9\n<<<<<<< ours\n").unwrap_err().into_message();
+        assert!(error.contains("conflict markers"), "{error}");
     }
 
     #[test]

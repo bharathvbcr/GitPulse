@@ -191,6 +191,210 @@ fn cmd_land_resolved_proposal_verifies_and_lands_end_to_end() {
     );
 }
 
+/// `main` and `feat` conflict in `shared.txt`, with a parked proposal and a CI
+/// step that passes. Returns the proposal and `main`'s tip.
+fn parked_proposal(
+    repo: &std::path::Path,
+    ci_step: &str,
+) -> (crate::engine::land_proposals::ProposalSummary, String) {
+    use crate::engine::land_proposals::{
+        create_proposal, CreateProposalRequest, ProposedFileInput,
+    };
+    let git = |args: &[&str]| crate::test_support::git_in(repo, args);
+    let head = || {
+        crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    git(&["init", "-b", "main", "."]);
+    git(&["config", "user.name", "Tester"]);
+    git(&["config", "user.email", "test@example.com"]);
+    std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+    std::fs::write(repo.join(".waylode/ci.toml"), ci_step).unwrap();
+    std::fs::write(
+        repo.join("Makefile"),
+        "check:\n\tgit status --porcelain\n\tgit log -1 --oneline\n\tgit rev-parse 'HEAD^{tree}'\n\tgit describe --always\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+    git(&["checkout", "-b", "feat"]);
+    std::fs::write(repo.join("shared.txt"), "theirs\n").unwrap();
+    git(&["commit", "-am", "feat"]);
+    let feat = head();
+    git(&["checkout", "main"]);
+    std::fs::write(repo.join("shared.txt"), "ours\n").unwrap();
+    git(&["commit", "-am", "main"]);
+    let tip = head();
+    crate::test_support::trust_repo(repo);
+    let summary = create_proposal(
+        repo,
+        &CreateProposalRequest {
+            branch: "main".to_string(),
+            tip_oid: tip.clone(),
+            source_commit_oid: feat,
+            resolver: "test-model".to_string(),
+            requested_by: "tester".to_string(),
+            files: vec![ProposedFileInput {
+                path: "shared.txt".to_string(),
+                mode: "100644".to_string(),
+                bytes: b"merged-by-proposal\n".to_vec(),
+            }],
+            expected_old_oid: None,
+        },
+    )
+    .expect("create_proposal");
+    (summary, tip)
+}
+
+const PASSING_CI_STEP: &str =
+    "[[step]]\nname = \"check\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n";
+
+fn land_shared_txt(
+    repo: &std::path::Path,
+    summary: &crate::engine::land_proposals::ProposalSummary,
+    tree_oid: Option<String>,
+    choice: Option<ProposalResolutionChoiceInput>,
+) -> Result<crate::engine::land_queue::ResolvedProposalLandOutcome, IpcError> {
+    tauri::async_runtime::block_on(cmd_land_resolved_proposal(
+        repo.to_str().unwrap().to_string(),
+        LandResolvedProposalInput {
+            proposal_ref: summary.ref_name.clone(),
+            target_branch: "main".to_string(),
+            expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+            expected_target_tip_oid: None,
+            tree_oid,
+            resolutions: choice
+                .into_iter()
+                .map(|choice| ProposalFileResolutionInput {
+                    file_path: "shared.txt".to_string(),
+                    revision: None,
+                    choice,
+                })
+                .collect(),
+            resolver: None,
+            requested_by: None,
+            commit_message: None,
+            session: None,
+            resolver_session: None,
+        },
+    ))
+}
+
+#[test]
+fn a_landing_refuses_a_tree_its_resolutions_do_not_build() {
+    use crate::engine::git_cli::git_text;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    let (summary, tip) = parked_proposal(repo, PASSING_CI_STEP);
+    let main = || {
+        git_text(repo, &["rev-parse", "refs/heads/main"])
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let tree_for = |choice| {
+        tauri::async_runtime::block_on(cmd_build_resolved_proposal_tree(
+            repo.to_str().unwrap().to_string(),
+            BuildProposalTreeInput {
+                proposal_ref: summary.ref_name.clone(),
+                expected_proposal_commit_oid: None,
+                target_tip_oid: None,
+                resolutions: vec![ProposalFileResolutionInput {
+                    file_path: "shared.txt".to_string(),
+                    revision: None,
+                    choice,
+                }],
+            },
+        ))
+        .expect("build tree")
+        .tree_oid
+    };
+    let ours = || {
+        ProposalResolutionChoiceInput::SessionChoice(
+            crate::diff::conflict_session::ConflictFileChoice::Ours,
+        )
+    };
+    let stale = tree_for(ProposalResolutionChoiceInput::AcceptProposal);
+
+    // Built from an earlier choice, from no choice at all, and never built.
+    for (tree, choice) in [
+        (stale.clone(), Some(ours())),
+        (stale.clone(), None),
+        ("0".repeat(40), Some(ours())),
+    ] {
+        let landed = land_shared_txt(repo, &summary, Some(tree), choice);
+        assert!(landed.is_err(), "landed {:?}", landed.unwrap().tree_oid);
+        assert_eq!(main(), tip, "a refused landing must not move main");
+    }
+    assert!(git_text(repo, &["rev-parse", "--verify", &summary.ref_name]).is_ok());
+
+    let current = tree_for(ours());
+    let landed = land_shared_txt(repo, &summary, Some(current.clone()), Some(ours()))
+        .expect("the tree the resolutions build still lands");
+    assert_eq!(landed.tree_oid, current);
+}
+
+/// Steps run by a landing get no object-directory override, so the commit they
+/// test has to be in the repository. The run's own verification note is read
+/// back the same way. Unix only, for the quoting in its Makefile; the note
+/// itself is checked on every platform by the next test.
+#[cfg(unix)]
+#[test]
+fn a_ci_step_that_runs_git_passes_and_the_landed_commit_keeps_its_verification_note() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    let (summary, _tip) = parked_proposal(
+        repo,
+        "[[step]]\nname = \"git in scratch\"\nprogram = \"make\"\nargs = [\"check\"]\n",
+    );
+    let landed = land_shared_txt(
+        repo,
+        &summary,
+        None,
+        Some(ProposalResolutionChoiceInput::AcceptProposal),
+    )
+    .expect("a step that runs git in the scratch checkout must pass");
+    let note = crate::engine::git_cli::git_text(
+        repo,
+        &[
+            "notes",
+            "--ref=refs/notes/gitpulse/verification",
+            "show",
+            &landed.landed_oid,
+        ],
+    )
+    .expect("the landed commit must keep its verification note");
+    assert!(note.contains("git in scratch=passed"), "{note}");
+}
+
+#[test]
+fn a_landing_records_its_verification_note_even_when_no_step_runs_git() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    let (summary, _tip) = parked_proposal(repo, PASSING_CI_STEP);
+    let landed = land_shared_txt(
+        repo,
+        &summary,
+        None,
+        Some(ProposalResolutionChoiceInput::AcceptProposal),
+    )
+    .expect("land");
+    let noted = crate::engine::git_cli::git_text(
+        repo,
+        &[
+            "notes",
+            "--ref=refs/notes/gitpulse/verification",
+            "show",
+            &landed.landed_oid,
+        ],
+    );
+    assert!(noted.is_ok(), "no verification note on the landed commit");
+}
+
 fn seed_conflict_test_devmap(
     repo: &std::path::Path,
     head_sha: &str,
