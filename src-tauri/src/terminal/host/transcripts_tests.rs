@@ -236,12 +236,14 @@ fn a_file_with_wider_permissions_is_narrowed_before_anything_is_written() {
     assert_eq!(mode, 0o600);
 }
 
-/// The bytes of `text` that are output, and the bytes its gap markers say were
-/// dropped.
+/// The bytes of `text`, lines of [`line_of`] 300, that are output, and the bytes
+/// its gap markers say were dropped. Each line is one word, and the first after a
+/// gap is taken out in case it is the rest of a secret.
 fn accounted(text: &str) -> (u64, u64) {
+    let text = text.replace(crate::ledger::redact::REDACTED, &"x".repeat(299));
     let mut recorded = 0u64;
     let mut dropped = 0u64;
-    let mut rest = text;
+    let mut rest = text.as_str();
     while let Some(at) = rest.find("\r\n[gitpulse: ") {
         recorded += rest[..at].len() as u64;
         let after = &rest[at + "\r\n[gitpulse: ".len()..];
@@ -1334,6 +1336,28 @@ fn a_live_read_includes_the_unfinished_line_and_counts_what_was_printed() {
     let (got, ended) = tail(store.read("term-1-1", 4096, false, None));
     assert!(got.ends_with(b"\r\n$ ls\r\n"), "{got:?}");
     assert_eq!(ended.total_bytes, printed.len() as u64 + 4);
+}
+
+/// Output is dropped part-way through a secret: what comes after the marker is
+/// the rest of it.
+#[test]
+fn the_rest_of_a_secret_after_a_gap_is_redacted() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    let tap = store.arm("term-1-1", None).unwrap();
+    let (first, rest) = SECRET.split_at(14);
+    tap.chunk(format!("pushing with {first}").as_bytes());
+    lock(&store.inner.queue).gaps.insert("term-1-1".into(), 3);
+    tap.chunk(format!("{rest} now\r\n").as_bytes());
+    drop(tap);
+    let (got, read) = tail(store.read("term-1-1", 4096, false, None));
+    let got = String::from_utf8(got).unwrap();
+    assert_eq!(read.gap_markers, 1);
+    assert!(
+        !got.contains(&rest[..8]) && got.ends_with(" now\r\n"),
+        "{got}"
+    );
+    assert!(!got.contains(&first[4..]), "{got}");
 }
 
 // -- encrypted at rest --------------------------------------------------------

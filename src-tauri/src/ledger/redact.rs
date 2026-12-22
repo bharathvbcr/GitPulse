@@ -858,6 +858,91 @@ pub(crate) struct SecretSpan {
     pub whole: Range<usize>,
 }
 
+/// A value that opened with a bracket after a credential's name, part-way
+/// through: `"credentials": {"user": ...`.
+///
+/// It is read for its brackets alone, outside its strings, and is a secret from
+/// the first to the one that closes it, whatever is in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Nested {
+    depth: usize,
+    /// The string it is in: the quote, and how many backslashes are before it.
+    quote: Option<(u8, usize)>,
+    /// How many are before the quotes of its strings: more than none when the
+    /// whole is itself in a string.
+    level: Option<usize>,
+}
+
+impl Nested {
+    /// Before its opening bracket.
+    fn new() -> Self {
+        Self {
+            depth: 0,
+            quote: None,
+            level: None,
+        }
+    }
+
+    /// A string does not go on past the end of its line.
+    pub(crate) fn next_line(&mut self) {
+        self.quote = None;
+    }
+
+    /// Reads on through `text`: where the value ends in it, or `None`.
+    pub(crate) fn end_in(&mut self, text: &str) -> Option<usize> {
+        let mut slashes = 0;
+        for (at, byte) in text.bytes().enumerate() {
+            let before = std::mem::take(&mut slashes);
+            match (byte, self.quote) {
+                (b'\\', _) => slashes = before + 1,
+                (_, Some((quote, level))) if byte == quote => {
+                    // Fewer than its own strings have: what it is in has ended.
+                    if before < level {
+                        return Some(at);
+                    }
+                    // One written into the string has an odd number of
+                    // backslashes more, each as long as this level writes them.
+                    if (before - level) / (level + 1) % 2 == 0 {
+                        self.quote = None;
+                    }
+                }
+                (_, Some(_)) => {}
+                (b'"' | b'\'', None) => {
+                    if self.level.is_some_and(|level| before < level) {
+                        return Some(at);
+                    }
+                    self.level = self.level.or(Some(before));
+                    self.quote = Some((byte, before));
+                }
+                (b'{' | b'[', None) => self.depth += 1,
+                (b'}' | b']', None) => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        return Some(at + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// What would be a secret of the text that came next, if a text went on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GoesOn {
+    /// Nothing that is known.
+    Nothing,
+    /// To the end of the word, or the next one after a name.
+    Word,
+    /// To the closing quote, with as many backslashes before it.
+    Quote(u8, usize),
+    /// To the end of the line.
+    Line,
+    /// To the closing bracket.
+    Nested(Nested),
+}
+
 /// What a taken-out secret is replaced with.
 pub(crate) const REDACTED: &str = "<redacted>";
 
@@ -975,9 +1060,13 @@ fn may_be_token(word: &str) -> bool {
 /// Found by the same patterns and the same token rules, on the text as it is;
 /// then again on what is left once those are out, until nothing more is found,
 /// because one secret can hide another.
+///
+/// Two kinds go further than `text`, whose rules want a value's end: one in
+/// brackets goes to the bracket that closes it, and one in quotes that are not
+/// closed goes to the end.
 pub(crate) fn secret_spans(value: &str) -> Vec<SecretSpan> {
     const PASSES: usize = 4;
-    let mut spans = Vec::new();
+    let mut spans = merged(open_values(value).0);
     let (mut masked, mut pieces) = with_spans_masked(value, &spans);
     for _ in 0..PASSES {
         let found = token_spans(&masked, contextual_spans(&masked));
@@ -1006,6 +1095,139 @@ pub(crate) fn secret_spans(value: &str) -> Vec<SecretSpan> {
         spans = merged(spans);
     }
     spans
+}
+
+/// The values in brackets after a credential's name, and the last one in quotes
+/// when nothing closes them; and which of them is still open at the end.
+fn open_values(value: &str) -> (Vec<SecretSpan>, Option<GoesOn>) {
+    static OPENING: OnceLock<Regex> = OnceLock::new();
+    let opening = OPENING.get_or_init(|| {
+        let names = credential_name_alternation();
+        let names = format!("{names}|authorization|(?:set[_. -]?)?cookie");
+        let flags = r"--[a-z0-9-]*(?:password|passwd|secret|token|key|bearer)";
+        Regex::new(&format!(
+            r#"(?i)(?:(?:{names})\\*["']?\s*[:=]\s*|{flags}(?:\s+|=))(?:([\[{{])|(\\*)(["']))"#
+        ))
+        .expect("static credential regex must compile")
+    });
+    let mut spans = Vec::new();
+    let mut from = 0;
+    // Whether the next single quote, and the next double one, closes a string.
+    let (mut closes, mut counted) = ([false; 2], 0);
+    while let Some(found) = opening.captures_at(value, from) {
+        let whole = found.get(0).map_or(0..0, |whole| whole.range());
+        if let Some(bracket) = found.get(1) {
+            let mut nested = Nested::new();
+            let end = nested.end_in(&value[bracket.start()..]);
+            let to = end.map_or(value.len(), |end| bracket.start() + end);
+            spans.push(SecretSpan {
+                secret: bracket.start()..to,
+                whole: whole.start..to,
+            });
+            if end.is_none() {
+                return (spans, Some(GoesOn::Nested(nested)));
+            }
+            from = to;
+            continue;
+        }
+        let level = found.get(2).map_or(0, |slashes| slashes.len());
+        let quote = found
+            .get(3)
+            .map_or(b'"', |quote| quote.as_str().as_bytes()[0]);
+        // In `echo "token=" >> file` it closes the string the name is in.
+        for byte in &value.as_bytes()[counted..whole.end - 1] {
+            closes[0] ^= *byte == b'\'';
+            closes[1] ^= *byte == b'"';
+        }
+        counted = whole.end - 1;
+        if closes[usize::from(quote == b'"')] {
+            from = whole.end;
+            continue;
+        }
+        match quote_end(&value[whole.end..], quote, level) {
+            Some(end) => from = whole.end + end,
+            None => {
+                spans.push(SecretSpan {
+                    secret: whole.end..value.len(),
+                    whole: whole.start..value.len(),
+                });
+                return (spans, Some(GoesOn::Quote(quote, level)));
+            }
+        }
+    }
+    (spans, None)
+}
+
+/// Where in `text`, which starts inside a string, the string's closing quote is.
+pub(crate) fn quote_end(text: &str, quote: u8, level: usize) -> Option<usize> {
+    let mut string = Nested {
+        depth: 1,
+        quote: Some((quote, level)),
+        level: Some(level),
+    };
+    let mut from = 0;
+    for (at, _) in text.match_indices(char::from(quote)) {
+        if string.end_in(&text[from..=at]).is_some() || string.quote.is_none() {
+            return Some(at - level.min(at));
+        }
+        from = at + 1;
+    }
+    None
+}
+
+/// What of a secret would go on, if `value` did.
+pub(crate) fn goes_on(value: &str) -> GoesOn {
+    static HEADER: OnceLock<Regex> = OnceLock::new();
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    if !may_hold_secret(value.as_bytes()) {
+        return GoesOn::Nothing;
+    }
+    if let Some(open) = open_values(value).1 {
+        return open;
+    }
+    let header = HEADER.get_or_init(|| {
+        Regex::new(r#"(?i)(?:authorization|cookie)["']?\s*[:=][^"'\r\n]*$"#)
+            .expect("static credential regex must compile")
+    });
+    if header.is_match(value) {
+        return GoesOn::Line;
+    }
+    let name = NAME.get_or_init(|| {
+        let names = credential_name_alternation();
+        let flags = r"--[a-z0-9-]*(?:password|passwd|secret|token|key|bearer|user)|\s-u";
+        Regex::new(&format!(
+            r#"(?i)(?:(?:{names})\\*["']?\s*[:=]|(?:{flags})(?:\s|=))\s*$"#
+        ))
+        .expect("static credential regex must compile")
+    });
+    let last = vendor_words(value)
+        .last()
+        .filter(|word| word.end == value.len());
+    let word = last.is_some_and(|word| {
+        may_be_token(&value[word.clone()])
+            || secret_spans(value)
+                .last()
+                .is_some_and(|span| span.secret.end == value.len())
+    });
+    if word || name.is_match(value) {
+        GoesOn::Word
+    } else {
+        GoesOn::Nothing
+    }
+}
+
+/// The last word of `value` after the prefix that says it is a token, when it is
+/// too short to be a whole one.
+pub(crate) fn unfinished_token(value: &str) -> Option<Range<usize>> {
+    let word = vendor_words(value)
+        .last()
+        .filter(|word| word.end == value.len())?;
+    let text = &value[word.clone()];
+    let lead = TOKEN_LEADS
+        .iter()
+        .filter_map(|lead| Some(text.find(lead)? + lead.len()))
+        .min()?;
+    (lead < text.len()).then_some(word.start + lead..word.end)
 }
 
 fn contextual_spans(value: &str) -> Vec<SecretSpan> {
@@ -1127,6 +1349,9 @@ pub(crate) fn merged(mut spans: Vec<SecretSpan>) -> Vec<SecretSpan> {
 
 /// `value` with each span replaced by [`REDACTED`], and where each piece kept
 /// is: its start in the result, its start in `value`, and its length.
+///
+/// A value in brackets is replaced by a string, which leaves the JSON around it
+/// JSON: `text` reads the rest by its structure.
 fn with_spans_masked(value: &str, spans: &[SecretSpan]) -> (String, Vec<(usize, usize, usize)>) {
     let mut out = String::with_capacity(value.len());
     let mut pieces = Vec::with_capacity(spans.len() + 1);
@@ -1134,7 +1359,16 @@ fn with_spans_masked(value: &str, spans: &[SecretSpan]) -> (String, Vec<(usize, 
     for span in spans {
         pieces.push((out.len(), at, span.secret.start - at));
         out.push_str(&value[at..span.secret.start]);
-        out.push_str(REDACTED);
+        let secret = value[span.secret.clone()].as_bytes();
+        if matches!(secret, [b'{', .., b'}'] | [b'[', .., b']'])
+            && value[span.whole.clone()].contains('"')
+        {
+            out.push('"');
+            out.push_str(REDACTED);
+            out.push('"');
+        } else {
+            out.push_str(REDACTED);
+        }
         at = span.secret.end;
     }
     pieces.push((out.len(), at, value.len() - at));

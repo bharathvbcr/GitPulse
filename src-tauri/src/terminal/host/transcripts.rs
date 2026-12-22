@@ -717,7 +717,7 @@ impl Inner {
                 };
                 let held = lock(&self.redactors)
                     .get_mut(&session)
-                    .map(StreamRedactor::flush);
+                    .map(StreamRedactor::gap);
                 self.append(&session, &held.unwrap_or_default());
                 let marker = gap_marker(dropped);
                 self.append(&session, marker.as_bytes());

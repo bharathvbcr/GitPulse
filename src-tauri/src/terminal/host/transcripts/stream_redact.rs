@@ -15,15 +15,22 @@
 //! a line's end, a cursor move, an erase. A rule sees one segment at a time, so a
 //! value ends there too and one secret never takes the rest of a screen with it.
 //!
-//! **What this misses**, because it reads the bytes and not the screen they
-//! draw: a secret, or a name and its value, drawn in parts with cursor moves
-//! between them (some full-screen programs, a line being edited key by key),
-//! one wrapped onto a second line by the program, one encoded in some other form
-//! (base64, an image), a private key's lines without its first line, and any
-//! secret with no name beside it and no known shape.
+//! **Values over more than one line.** A private key's lines are hidden for as
+//! long as lines like them follow its first. A value that opens a bracket after
+//! a credential's name is hidden to the bracket that closes it, or for
+//! [`NESTED_MAX`] bytes.
+//!
+//! **What this misses**, because it reads one line at a time and not the screen:
+//! a secret, or a name and its value, drawn in parts in different places (some
+//! full-screen programs), one wrapped onto another line, one
+//! encoded in some other form (base64, an image), a private key's lines without
+//! its first line, and any secret with no name beside it and no known shape.
 
 use super::key_marker;
-use crate::ledger::redact::{may_hold_secret, merged, secret_spans, SecretSpan, REDACTED};
+use crate::ledger::redact::{
+    goes_on, may_hold_secret, merged, quote_end, secret_spans, unfinished_token, GoesOn, Nested,
+    SecretSpan, REDACTED,
+};
 use crate::terminal::orchestrate::session_token_spans;
 use std::ops::Range;
 
@@ -37,11 +44,14 @@ const OVERLAP: usize = 4 * 1024;
 const CUT_MIN: usize = HELD_MAX / 4;
 /// Longest control sequence read as one; a longer one is not a sequence.
 const SEQUENCE_MAX: usize = 256;
-/// The least base64 at a line's end that is taken for a line of a private key,
-/// and how many other lines in a row end the key.
-const KEY_LINE_MIN: usize = 16;
+/// The least base64 in a row that is taken for a private key's, and the least
+/// that is by its length alone, not its mix of letters and digits.
+const KEY_RUN_MIN: usize = 16;
+const KEY_RUN_SURE: usize = 40;
+/// How many other lines in a row end the key.
 const KEY_GAP_MAX: u8 = 4;
-
+/// How much is hidden of a value in brackets that nothing closes.
+const NESTED_MAX: usize = 16 * 1024;
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 enum State {
     /// Printing.
@@ -58,17 +68,24 @@ enum State {
     TextEscape { text: usize, osc: bool },
 }
 
-/// What of a secret goes on past a piece already saved.
+/// What of a secret goes on past what is already saved.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 enum Carry {
     #[default]
     Nothing,
     /// To the end of the word.
     Word,
+    /// The next word, wherever it is: output was lost before it.
+    Next,
+    /// To the closing quote, or the end of the line.
+    Quote(u8, usize),
+    /// To the end of the line.
+    Line,
     /// To the private key's last line.
     Key,
 }
 
+/// A private key whose first line has been printed.
 #[derive(Debug, Clone, Copy, Default)]
 struct KeyLines {
     /// Lines in a row that were not the key's.
@@ -88,6 +105,9 @@ pub(super) struct StreamRedactor {
     /// Where each finished segment ends: in `raw`, past what ended it, and in
     /// `view`, past its line feed.
     ends: Vec<(usize, usize)>,
+    /// Text in `view` that is a secret though no rule says so, each piece with
+    /// whether it is a secret's first.
+    drawn: Vec<(Range<usize>, bool)>,
     /// The text of each finished string, in `raw`.
     strings: Vec<Range<usize>>,
     state: State,
@@ -97,7 +117,11 @@ pub(super) struct StreamRedactor {
     /// The unfinished string is one a secret was found in when a piece of it
     /// was saved. The rest of it goes too.
     string_hidden: bool,
+    /// Where in `view` no value in brackets goes on: a prompt, another screen.
+    fresh: Vec<usize>,
     key: Option<KeyLines>,
+    /// A value in brackets, and how much more of it is hidden at most.
+    nested: Option<(Nested, usize)>,
 }
 
 impl StreamRedactor {
@@ -123,13 +147,37 @@ impl StreamRedactor {
         out
     }
 
-    /// Lets go of what is held, redacted, because something else is about to be
-    /// written after it (a gap marker).
-    pub(super) fn flush(&mut self) -> Vec<u8> {
+    /// Lets go of what is held, redacted: the output is over.
+    fn flush(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         self.end_text();
         self.end_segment();
         self.save_finished(&mut out);
+        out
+    }
+
+    /// The same because output was lost here. What comes next may be the rest of
+    /// a word whose start is gone, or the value of a name that is, so its first
+    /// word is taken out; and what is held may be the start of a secret that is
+    /// not one yet.
+    pub(super) fn gap(&mut self) -> Vec<u8> {
+        let from = self.ends.last().map_or(0, |(_, view)| *view);
+        let held = one_byte_each(&self.view[from..]);
+        if let Some(token) = unfinished_token(&held) {
+            self.drawn
+                .push((from + token.start..from + token.end, true));
+        }
+        let goes = goes_on(&held);
+        let out = self.flush();
+        self.carry = match goes {
+            GoesOn::Quote(quote, level) => Carry::Quote(quote, level),
+            GoesOn::Line => Carry::Line,
+            GoesOn::Nested(nested) => {
+                self.nested = Some((nested, NESTED_MAX));
+                Carry::Nothing
+            }
+            GoesOn::Word | GoesOn::Nothing => Carry::Next,
+        };
         out
     }
 
@@ -263,26 +311,44 @@ impl StreamRedactor {
         let body = &self.raw[start + 2..];
         let (parameters, last) = body.split_at(body.len() - 1);
         let private = matches!(parameters.first(), Some(b'<'..=b'?'));
-        let whole_screen = || {
-            parameters[1..]
+        let number = |index: usize, missing: usize| {
+            parameters
                 .split(|b| *b == b';')
-                .any(|mode| matches!(mode, b"47" | b"1047" | b"1049"))
+                .nth(index)
+                .and_then(|text| std::str::from_utf8(text).ok()?.parse::<usize>().ok())
+                .filter(|number| *number > 0)
+                .unwrap_or(missing)
         };
-        let moves = match last[0] {
-            b'm' => {
-                self.coloured = Some(self.raw.len());
-                return;
-            }
+        let mode = |of: &[&[u8]]| {
+            private
+                && parameters[1..]
+                    .split(|b| *b == b';')
+                    .any(|mode| of.contains(&mode))
+        };
+        match last[0] {
+            b'm' => self.coloured = Some(self.raw.len()),
             // `grep` and `gcc` erase the rest of the line after every colour.
             // The next character is printed right after the last one.
-            b'K' if matches!(parameters, b"" | b"0") => self.coloured != Some(start),
-            b'h' | b'l' => private && whole_screen(),
-            b'c' | b'g' | b'n' | b'p' | b'q' | b't' => false,
-            b'u' => !private,
-            _ => true,
-        };
-        if moves {
-            self.end_segment();
+            b'K' if matches!(parameters, b"" | b"0") && self.coloured == Some(start) => {}
+            b'h' | b'l' if mode(&[b"47", b"1047", b"1049"]) => {
+                self.end_segment();
+                self.fresh.push(self.view.len());
+            }
+            // A shell takes a line: its prompt is there, or comes next.
+            b'h' if mode(&[b"2004"]) => {
+                self.end_segment();
+                self.fresh.push(self.view.len());
+            }
+            b'J' => {
+                let whole = number(0, 0) >= 2;
+                self.end_segment();
+                if whole {
+                    self.fresh.push(self.view.len());
+                }
+            }
+            b'h' | b'l' | b'c' | b'g' | b'n' | b'p' | b'q' | b't' => {}
+            b'u' if private => {}
+            _ => self.end_segment(),
         }
     }
 
@@ -308,6 +374,8 @@ impl StreamRedactor {
         self.state = State::Ground;
     }
 
+    /// The next character is printed somewhere else: the text since the last
+    /// such move is a segment.
     fn end_segment(&mut self) {
         self.view.push(b'\n');
         self.ends.push((self.raw.len(), self.view.len()));
@@ -322,7 +390,9 @@ impl StreamRedactor {
             return;
         };
         let clean = self.key.is_none()
+            && self.nested.is_none()
             && self.carry == Carry::Nothing
+            && self.drawn.is_empty()
             && !self.string_hidden
             && !may_hold_secret(&self.view[..view_end])
             && self
@@ -334,10 +404,13 @@ impl StreamRedactor {
         } else {
             let mut from = 0;
             let mut secrets = Vec::new();
-            for (_, end) in std::mem::take(&mut self.ends) {
+            for index in 0..self.ends.len() {
+                let end = self.ends[index].1;
                 // Without the line feed that ends it.
-                secrets.extend(self.segment_secrets(from..end - 1).0);
-                self.carry = Carry::Nothing;
+                secrets.extend(self.segment_secrets(from..end - 1, true).0);
+                if self.fresh.contains(&end) {
+                    self.nested = None;
+                }
                 from = end;
             }
             self.save(raw_end, &secrets, out);
@@ -361,7 +434,7 @@ impl StreamRedactor {
                 });
                 let hidden = self.string_hidden || secret.is_some();
                 self.strings.push(text..target);
-                let (secrets, _) = self.segment_secrets(0..self.view.len());
+                let (secrets, _) = self.segment_secrets(0..self.view.len(), false);
                 self.save(target, &secrets, out);
                 self.string_hidden = hidden;
                 self.drop_first(target, self.view.len());
@@ -372,7 +445,8 @@ impl StreamRedactor {
                 return;
             }
         }
-        let (secrets, wholes) = self.segment_secrets(0..self.view.len());
+        let key = self.key;
+        let (secrets, wholes) = self.segment_secrets(0..self.view.len(), false);
         // Where the unfinished sequence starts, which is never cut.
         let sequence = match self.state {
             State::Ground => raw_len,
@@ -383,34 +457,33 @@ impl StreamRedactor {
         while cut > 0 && self.view.get(cut).is_some_and(|b| b & 0xc0 == 0x80) {
             cut -= 1;
         }
-        let mut carried = Carry::Nothing;
+        let mut inside = false;
         if let Some(whole) = wholes.iter().find(|w| w.start < cut && cut < w.end) {
             if self.raw_offset(whole.start) >= CUT_MIN {
                 cut = whole.start;
             } else {
                 cut = whole.end;
-                if cut == self.view.len() {
-                    let lower = String::from_utf8_lossy(&self.view).to_ascii_lowercase();
-                    let open = self.carry == Carry::Key && key_marker(&lower, "-----end").is_none();
-                    carried = if open || opens_key(&lower) {
-                        Carry::Key
-                    } else {
-                        Carry::Word
-                    };
-                }
+                inside = cut == self.view.len();
             }
         }
         let raw_cut = if cut == self.view.len() || self.raw_offset(cut) < CUT_MIN {
+            cut = self.view.len();
             sequence
         } else {
             self.raw_offset(cut)
         };
         self.save(raw_cut, &secrets, out);
         let rest = self.raw.split_off(raw_cut);
-        let key = self.key;
         *self = Self {
-            carry: carried,
-            key,
+            // The first part's own have ended where it does, unless the cut is
+            // inside one: a later one is seen again in the rest.
+            carry: if inside {
+                self.inside()
+            } else {
+                Carry::Nothing
+            },
+            key: if inside { self.key } else { key },
+            nested: self.nested.filter(|_| inside),
             ..Self::default()
         };
         self.read(&rest);
@@ -423,42 +496,93 @@ impl StreamRedactor {
         }
     }
 
-    /// The secrets in one segment of `view`, and in each what it was known by.
-    fn segment_secrets(&mut self, segment: Range<usize>) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
-        // One byte of text for each byte of output, so offsets agree.
-        let mut text = String::with_capacity(segment.len());
-        for chunk in self.view[segment.clone()].utf8_chunks() {
-            text.push_str(chunk.valid());
-            text.extend(chunk.invalid().iter().map(|_| '?'));
+    /// What goes on past the end of `view`, which is inside a secret.
+    fn inside(&self) -> Carry {
+        if self.carry != Carry::Nothing {
+            return self.carry;
         }
+        let text = one_byte_each(&self.view);
+        if opens_key(&text.to_ascii_lowercase()) {
+            return Carry::Key;
+        }
+        match goes_on(&text) {
+            GoesOn::Quote(quote, level) => Carry::Quote(quote, level),
+            GoesOn::Line => Carry::Line,
+            GoesOn::Nested(_) => Carry::Nothing,
+            GoesOn::Word | GoesOn::Nothing if self.nested.is_some() => Carry::Nothing,
+            GoesOn::Word | GoesOn::Nothing => Carry::Word,
+        }
+    }
+
+    /// The secrets in one segment of `view`, and in each what it was known by.
+    /// It is all there is of the segment when it has `ended`.
+    fn segment_secrets(
+        &mut self,
+        segment: Range<usize>,
+        ended: bool,
+    ) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+        let text = one_byte_each(&self.view[segment.clone()]);
         let mut found = Vec::new();
-        let mut from = 0;
         let mask = |range: Range<usize>| SecretSpan {
             secret: range.clone(),
             whole: range,
         };
-        match self.carry {
-            Carry::Nothing => {}
-            Carry::Word => {
-                from = text
-                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ','))
-                    .unwrap_or(text.len());
-                found.push(mask(0..from));
-            }
-            Carry::Key => {
-                from = match key_marker(&text.to_ascii_lowercase(), "-----end") {
-                    Some((_, end)) => {
-                        self.key = None;
-                        end
+        let word_end = |from: usize| {
+            text[from..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ','))
+                .map_or(text.len(), |end| from + end)
+        };
+        let carry = std::mem::take(&mut self.carry);
+        let (start, mut from) = match carry {
+            Carry::Nothing => (0, 0),
+            Carry::Word => (0, word_end(0)),
+            Carry::Next => {
+                match text.find(|c: char| !c.is_whitespace() && !matches!(c, '"' | '\'' | ',')) {
+                    Some(start) => (start, word_end(start)),
+                    None => {
+                        self.carry = Carry::Next;
+                        (0, 0)
                     }
-                    None => text.len(),
-                };
-                found.push(mask(0..from));
+                }
             }
+            Carry::Quote(quote, level) => (0, quote_end(&text, quote, level).unwrap_or(text.len())),
+            Carry::Line => (0, text.len()),
+            Carry::Key => match key_marker(&text.to_ascii_lowercase(), "-----end") {
+                Some((_, end)) => {
+                    self.key = None;
+                    (0, end)
+                }
+                None => (0, text.len()),
+            },
+        };
+        found.push(mask(start..from));
+        if !ended && from == text.len() && from > start {
+            self.carry = if carry == Carry::Next {
+                Carry::Word
+            } else {
+                carry
+            };
         }
-        if let Some(line) = self.key_line(&text[from..]) {
+        if let Some((mut nested, left)) = self.nested.take() {
+            let end = nested.end_in(&text[from..]).map(|end| from + end);
+            let shown = &text[from..end.unwrap_or(text.len())];
+            let inner = |c: char| c.is_ascii_graphic() && c != '|';
+            if let (Some(first), Some(last)) = (shown.find(inner), shown.rfind(inner)) {
+                // To the very end when it goes on, so no cut falls before it.
+                let last = if ended { last + 1 } else { shown.len() };
+                found.push(mask(from + first..from + last));
+            }
+            if end.is_none() {
+                if ended {
+                    nested.next_line();
+                }
+                let left = left.saturating_sub(shown.len() + 1);
+                self.nested = (left > 0 || !ended).then_some((nested, left));
+            }
+            from = end.unwrap_or(text.len());
+        }
+        for line in self.key_line(&text[from..]) {
             found.push(mask(from + line.start..from + line.end));
-            from += line.end;
         }
         let rest = &text[from..];
         if may_hold_secret(rest.as_bytes()) {
@@ -475,6 +599,14 @@ impl StreamRedactor {
             if self.key.is_none() && opens_key(&rest.to_ascii_lowercase()) {
                 self.key = Some(KeyLines::default());
             }
+            if let GoesOn::Nested(mut nested) = goes_on(rest) {
+                if ended {
+                    nested.next_line();
+                }
+                if !ended || opens_block(rest) {
+                    self.nested = Some((nested, NESTED_MAX));
+                }
+            }
         }
         let place = |range: Range<usize>| segment.start + range.start..segment.start + range.end;
         merged(found)
@@ -483,24 +615,25 @@ impl StreamRedactor {
             .unzip()
     }
 
-    /// The part of `text` that belongs to the private key being printed, if one
+    /// The parts of `text` that belong to the private key being printed, if one
     /// is. The key ends with its last line, or once other lines follow.
-    fn key_line(&mut self, text: &str) -> Option<Range<usize>> {
-        let mut key = self.key?;
-        if text.trim().is_empty() {
-            return None;
+    fn key_line(&mut self, text: &str) -> Vec<Range<usize>> {
+        let Some(mut key) = self.key else {
+            return Vec::new();
+        };
+        if !text.contains(|c: char| c.is_ascii_alphanumeric()) {
+            return Vec::new();
         }
-        let marker = key_marker(&text.to_ascii_lowercase(), "-----end");
-        let body = &text[..marker.map_or(text.len(), |(start, _)| start)];
-        let line = key_body(body, key.after_line);
-        if let Some((start, end)) = marker {
+        if let Some((marker, end)) = key_marker(&text.to_ascii_lowercase(), "-----end") {
             self.key = None;
-            return Some(line.map_or(start, |line| line.start)..end);
+            let runs = key_runs(&text[..marker], key.after_line).0;
+            return vec![runs.first().map_or(marker, |run| run.start)..end];
         }
-        key.after_line = line.as_ref().is_some_and(|l| l.len() >= KEY_LINE_MIN);
-        key.others = if line.is_some() { 0 } else { key.others + 1 };
+        let (runs, sure) = key_runs(text, key.after_line);
+        key.after_line = sure;
+        key.others = if sure { 0 } else { key.others + 1 };
         self.key = (key.others < KEY_GAP_MAX).then_some(key);
-        line
+        runs
     }
 
     /// Writes the first `raw_end` bytes held to `out` without the secrets,
@@ -518,19 +651,43 @@ impl StreamRedactor {
                 at = end;
             }
         }
+        // The same can be found in a segment and in the line as it is drawn.
+        cuts.extend(self.drawn.iter().flat_map(|(piece, first)| {
+            let mut first = *first;
+            let mut at = piece.start;
+            std::iter::from_fn(move || {
+                let run = self.runs.partition_point(|(view, _)| *view <= at);
+                let (view, raw) = *self.runs.get(run.checked_sub(1)?)?;
+                let next = self.runs.get(run).map_or(usize::MAX, |(view, _)| *view);
+                let end = piece.end.min(next);
+                (at < end).then(|| {
+                    let cut = (
+                        raw + at - view..raw + end - view,
+                        std::mem::take(&mut first),
+                    );
+                    at = end;
+                    cut
+                })
+            })
+        }));
         for text in &self.strings {
             self.string_cuts(text, |secret| {
                 cuts.push((text.start + secret.start..text.start + secret.end, true));
             });
         }
-        cuts.sort_by_key(|(range, _)| range.start);
+        cuts.sort_by_key(|(range, first)| (range.start, !first));
         let mut at = 0;
         for (range, first) in cuts {
             if range.start >= raw_end {
                 break;
             }
+            // Part of the one before, or all of it.
+            if range.start < at {
+                at = at.max(range.end.min(raw_end));
+                continue;
+            }
             out.extend_from_slice(&self.raw[at..range.start]);
-            if first {
+            if first && !(range.start == at && out.ends_with(REDACTED.as_bytes())) {
                 out.extend_from_slice(REDACTED.as_bytes());
             }
             at = range.end.min(raw_end);
@@ -542,12 +699,24 @@ impl StreamRedactor {
     fn drop_first(&mut self, raw: usize, view: usize) {
         self.raw.drain(..raw);
         self.view.drain(..view);
-        self.ends.clear();
+        self.ends.retain(|(_, end)| *end > view);
+        for (in_raw, in_view) in &mut self.ends {
+            *in_raw -= raw;
+            *in_view -= view;
+        }
+        self.drawn.retain(|(piece, _)| piece.start >= view);
+        for (piece, _) in &mut self.drawn {
+            *piece = piece.start - view..piece.end - view;
+        }
+        self.fresh.retain(|at| *at > view);
+        for at in &mut self.fresh {
+            *at -= view;
+        }
         self.strings.retain(|text| text.start >= raw);
         for text in &mut self.strings {
             *text = text.start - raw..text.end - raw;
         }
-        // What is left is less than one segment: its runs all start after.
+        // What is left starts a segment: its runs all start after.
         self.runs.retain(|(run, _)| *run >= view);
         for (in_view, in_raw) in &mut self.runs {
             *in_view -= view;
@@ -609,15 +778,7 @@ fn string_secrets(text: &[u8], mut found: impl FnMut(Range<usize>)) {
     }
     let mut start = 0;
     for line in text.split(|b| matches!(b, b'\n' | b'\r')) {
-        let clean: String = line
-            .utf8_chunks()
-            .flat_map(|chunk| {
-                chunk
-                    .valid()
-                    .chars()
-                    .chain(chunk.invalid().iter().map(|_| '?'))
-            })
-            .collect();
+        let clean = one_byte_each(line);
         let spans = secret_spans(&clean);
         let spans = spans.into_iter().map(|span| span.secret);
         for secret in spans.chain(session_token_spans(&clean)) {
@@ -640,37 +801,56 @@ fn opens_key(lower: &str) -> bool {
     false
 }
 
-/// The base64 at the end of a private key's line, after whatever numbers it or
-/// says which file it is from. `last` also takes a short one that is all there
-/// is on its line.
-fn key_body(text: &str, last: bool) -> Option<Range<usize>> {
-    let mut end = text.len();
-    loop {
-        let line = text[..end].trim_end_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '\\')
-        });
-        // A line break written out, as in a JSON string.
-        let line = line
-            .strip_suffix("\\n")
-            .or_else(|| line.strip_suffix("\\r"))
-            .unwrap_or(line);
-        // A string joined to the next.
-        let line = line
-            .strip_suffix('+')
-            .filter(|rest| rest.ends_with([' ', '"', '\'']))
-            .unwrap_or(line);
-        if line.len() == end {
-            break;
+/// The private key's own characters in one of its lines, whatever numbers or
+/// frames it: every long run of base64 in it, and after a line of the key a
+/// short one that is all there is, which is its last. And whether they are
+/// surely that: long, or as mixed as base64 is and words are not.
+fn key_runs(text: &str, last: bool) -> (Vec<Range<usize>>, bool) {
+    let mut runs = Vec::new();
+    let mut words = Vec::new();
+    let mut sure = false;
+    let mut start = 0;
+    let base64 = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
+    for run in text.as_bytes().split(|b| !base64(b)) {
+        let range = start..start + run.len();
+        start = range.end + 1;
+        if run.iter().all(u8::is_ascii_digit) {
+            continue;
         }
-        end = line.len();
+        let has = |of: fn(&u8) -> bool| run.iter().any(of);
+        if run.len() >= KEY_RUN_MIN && has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase) {
+            sure |= run.len() >= KEY_RUN_SURE || has(u8::is_ascii_digit);
+            runs.push(range.clone());
+        }
+        words.push(range);
     }
-    let start = text[..end]
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')))
-        .map_or(0, |at| {
-            at + text[at..].chars().next().map_or(1, char::len_utf8)
-        });
-    let alone = text[..start].trim().is_empty();
-    (end - start >= KEY_LINE_MIN || (last && alone && end > start)).then_some(start..end)
+    if last && words.len() == 1 {
+        runs = words;
+    }
+    (runs, sure)
+}
+
+/// Whether what is last in `text` leaves a value in brackets to go on in the
+/// next line, as JSON printed over several does.
+fn opens_block(text: &str) -> bool {
+    text.trim_end_matches(|c: char| {
+        !(c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '{' | '}' | '[' | ']' | '(' | ')' | '"' | '\'' | ',' | ':' | ';'
+            ))
+    })
+    .ends_with(['{', '[', ','])
+}
+
+/// `bytes` as text of the same length: a byte that is not text is a `?`.
+fn one_byte_each(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(chunk.invalid().iter().map(|_| '?'));
+    }
+    text
 }
 
 #[cfg(test)]

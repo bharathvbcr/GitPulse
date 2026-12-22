@@ -389,6 +389,154 @@ fn looking_at_what_is_held_changes_nothing() {
     assert_eq!(redactor.push(b"1mls\r\n"), b"$ \x1b[31mls\r\n");
 }
 
+const VALUE: &str = "hunter2secretvalue";
+
+/// Eight lines like a private key's, of 64 characters.
+fn random_key() -> Vec<String> {
+    let base64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    (0..8)
+        .map(|_| {
+            (0..64)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    char::from(base64[(seed >> 20) as usize % 64])
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_private_key_is_hidden_whatever_is_drawn_around_its_lines() {
+    let lines = random_key();
+    let frames: [(&str, fn(&str) -> String); 14] = [
+        ("cat -e", |l| format!("{l}$")),
+        ("a box", |l| format!("\u{2502} {l} \u{2502}")),
+        ("an ascii box", |l| format!("| {l} |")),
+        ("side by side", |l| format!("  3 {l}  \u{2502}  3 {l}")),
+        ("less, CRLF", |l| format!("{l}\x1b[7m^M\x1b[27m")),
+        ("word diff", |l| format!("\x1b[32m{{+{l}+}}\x1b[m")),
+        ("diff", |l| format!("\x1b[32m+\x1b[m\x1b[32m{l}\x1b[m")),
+        ("a comment", |l| format!("{l} .")),
+        ("html", |l| format!("{l}<br>")),
+        ("quoted", |l| format!("  \"{l}\\n\" +")),
+        ("grep", |l| format!("dir/id_rsa:12:{l}")),
+        ("a log", |l| {
+            format!("2026-12-21T17:02:03Z INFO app: {l} (stdin)")
+        }),
+        ("numbered", |l| format!("    12\t{l}")),
+        ("wrapped at 32", |l| {
+            let (first, rest) = l.split_at(l.len().min(32));
+            format!("{first}\r\n{rest}")
+        }),
+    ];
+    for (what, frame) in frames {
+        let all = ["-----BEGIN PRIVATE KEY-----"]
+            .into_iter()
+            .chain(lines.iter().map(String::as_str))
+            .chain(["-----END PRIVATE KEY-----"]);
+        let key: String = all.map(|line| frame(line) + "\r\n").collect();
+        for cut in (0..key.len()).step_by(17) {
+            let out = through((key.clone() + "after\r\n").as_bytes(), &[cut]);
+            for line in &lines {
+                for part in [&line[..12], &line[20..32], &line[40..]] {
+                    assert!(!out.contains(part), "{what}, cut at {cut}: {out}");
+                }
+            }
+            assert!(out.ends_with("after\r\n"), "{what}: {out}");
+        }
+    }
+}
+
+/// The first line alone, before output that has long words in it too.
+#[test]
+fn a_keys_first_line_alone_hides_little_of_what_looks_like_nothing() {
+    let text = "    Compiling app v0.1.0 (/Users/dev/Code/app)\r\n\
+        test host::transcripts::tests::a_case_that_holds ... ok\r\n\
+        let redactor = StreamRedactorOptions::default();\r\n"
+        .repeat(50);
+    let out = whole(&format!("-----BEGIN PRIVATE KEY-----\r\n{text}"));
+    let shown = out.lines().filter(|line| text.contains(*line)).count();
+    assert!(shown >= 147, "{shown} of 150 lines");
+}
+
+#[test]
+fn a_value_in_brackets_is_hidden_to_the_bracket_that_closes_it() {
+    for (text, expected) in [
+        (
+            format!("{{\"secret\":[\"{VALUE}\",\"b\"]}}\r\n"),
+            "{\"secret\":<redacted>}\r\n",
+        ),
+        (
+            format!("{{\"token\": {{\"value\": \"{VALUE}\"}}}}\r\n"),
+            "{\"token\": <redacted>}\r\n",
+        ),
+        (
+            format!("{{\"credentials\":{{\"user\":\"bob\",\"pw\":\"{VALUE}\"}},\"n\":[1]}} ok\r\n"),
+            "{\"credentials\":<redacted>,\"n\":[1]} ok\r\n",
+        ),
+        // Brackets and quotes in its strings are not its own.
+        (
+            format!("{{\"token\":{{\"a\":\"}}]\",\"b\":\"\\\"}}\",\"c\":\"\\\\\",\"d\":\"{VALUE}\"}},\"n\":1}}\n"),
+            "{\"token\":<redacted>,\"n\":1}\n",
+        ),
+        // JSON in a string of JSON, a Python dict, YAML, a colour.
+        (
+            format!("{{\"body\":\"{{\\\"token\\\":{{\\\"v\\\":\\\"{VALUE}\\\"}},\\\"n\\\":1}}\",\"m\":2}}\n"),
+            "{\"body\":\"{\\\"token\\\":<redacted>,\\\"n\\\":1}\",\"m\":2}\n",
+        ),
+        (
+            format!("{{'secret': ['{VALUE}', 'b'], 'n': 1}}\n"),
+            "{'secret': <redacted>, 'n': 1}\n",
+        ),
+        (
+            format!("api_key: [{VALUE}, other] # two\n"),
+            "api_key: <redacted> # two\n",
+        ),
+        (
+            format!("\x1b[34;1m\"secret\"\x1b[0m:\x1b[1;39m[\x1b[0;32m\"{VALUE}\"\x1b[0m\x1b[1;39m]\x1b[0m\r\n"),
+            "\x1b[34;1m\"secret\"\x1b[0m:\x1b[1;39m<redacted>\x1b[0;32m\x1b[0m\x1b[1;39m\x1b[0m\r\n",
+        ),
+        // Never closed: to the end of the line, and no further.
+        (
+            format!("token={{{VALUE} and more\r\nnext\r\n"),
+            "token=<redacted>\r\nnext\r\n",
+        ),
+    ] {
+        assert_eq!(however_cut(&text), expected, "{text}");
+    }
+}
+
+#[test]
+fn a_value_in_brackets_over_several_lines_is_hidden_and_what_follows_is_not() {
+    let json = format!(
+        "{{\r\n  \"credentials\": {{\r\n    \"user\": \"bob\",\r\n    \"list\": [\r\n      \"{VALUE}\"\r\n    ],\r\n    \"it's\": 1\r\n  }},\r\n  \"kept\": \"yes\"\r\n}}\r\n"
+    );
+    let hidden = "{\r\n  \"credentials\": <redacted>\r\n    <redacted>\r\n    <redacted>\r\n      <redacted>\r\n    <redacted>\r\n    <redacted>\r\n  <redacted>,\r\n  \"kept\": \"yes\"\r\n}\r\n";
+    assert_eq!(however_cut(&json), hidden);
+    let boxed: String = json
+        .lines()
+        .map(|line| format!("\u{2502} {line:40} \u{2502}\r\n"))
+        .collect();
+    let out = whole(&boxed);
+    assert!(!out.contains("bob") && !out.contains(VALUE), "{out}");
+    assert!(out.contains("\"kept\": \"yes\""), "{out}");
+    // Cut off, as `head` does: hidden for as long as it may go on, but not past
+    // the next prompt, another screen, or its bound.
+    let open = format!("  \"credentials\": {{\r\n    \"pw\": \"{VALUE}\",\r\n");
+    for end in ["\x1b[?2004h$ ls\r\n", "\x1b[?1049hls\r\n", "\x1b[2Jls\r\n"] {
+        let out = whole(&format!("{open}{end}"));
+        assert!(!out.contains(VALUE), "{out}");
+        assert!(out.ends_with("ls\r\n"), "{out}");
+    }
+    let out = whole(&format!("{open}{}", "\"x\": 1,\r\n".repeat(4000)));
+    let shown = out.matches("\"x\": 1").count();
+    assert!((1500..3000).contains(&shown), "{shown} of 4000");
+}
+
 #[test]
 fn names_that_aws_prints_are_known_in_every_casing() {
     let aws = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
@@ -409,6 +557,102 @@ fn names_that_aws_prints_are_known_in_every_casing() {
         ] {
             let out = whole(&text);
             assert!(!out.contains(&aws[4..]), "{text} gave {out}");
+        }
+    }
+}
+
+// -- output lost to a full queue --------------------------------------------------
+
+#[test]
+fn what_follows_a_gap_in_a_secret_is_hidden() {
+    for (before, after, kept) in [
+        (
+            "push ghp_0123456789",
+            "abcdefghijklmnopqrstuvwxyzA now\r\n",
+            " now\r\n",
+        ),
+        ("password=", "hunter2secretvalue now\r\n", " now\r\n"),
+        ("password=hunt", "hunter2secretvalue now\r\n", " now\r\n"),
+        (
+            "password=",
+            "\x1b[1m  hunter2secretvalue\x1b[0m now\r\n",
+            " now\r\n",
+        ),
+        (
+            "password=\"a b ",
+            "c hunter2secretvalue\" now\r\n",
+            "\" now\r\n",
+        ),
+        (
+            "Cookie: a=b; ",
+            "c=hunter2secretvalue; d=e\r\nnow\r\n",
+            "\r\nnow\r\n",
+        ),
+        (
+            "{\"token\": {\"a\": 1, ",
+            "\"b\": \"hunter2secretvalue\"} now\r\n",
+            " now\r\n",
+        ),
+        // The name itself is in what was lost.
+        ("ready", "hunter2secretvalue now\r\n", " now\r\n"),
+        ("ready\r\n", "hunter2secretvalue now\r\n", " now\r\n"),
+    ] {
+        let mut redactor = StreamRedactor::default();
+        let mut out = redactor.push(before.as_bytes());
+        out.extend(redactor.gap());
+        let earlier = String::from_utf8(out).unwrap();
+        assert!(!earlier.contains("0123456789"), "{earlier}");
+        let mut out = redactor.push(after.as_bytes());
+        out.extend(redactor.finish());
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            !out.contains("hunter2") && !out.contains("mnopqrstuv"),
+            "{before:?}: {out:?}"
+        );
+        assert!(out.ends_with(kept), "{before:?}: {out:?}");
+    }
+}
+
+// -- values longer than what is held ------------------------------------------------
+
+#[test]
+fn a_long_value_with_spaces_is_hidden_to_its_own_end() {
+    let words = format!("word {VALUE} ").repeat(1500);
+    let pairs = format!("a={VALUE}; ").repeat(1500);
+    for (text, end) in [
+        (format!("password=\"{words}\" after\r\n"), "\" after\r\n"),
+        (format!("password='{words}' after\r\n"), "' after\r\n"),
+        (
+            format!("{} password=\"{words}\" after\r\n", "x ".repeat(6000)),
+            "\" after\r\n",
+        ),
+        (
+            format!("{{\"password\":\"{words}\",\"x\":1}}\r\n"),
+            "\",\"x\":1}\r\n",
+        ),
+        (
+            format!("{{\"token\":{{\"a\":\"{words}\"}},\"x\":1}}\r\n"),
+            ",\"x\":1}\r\n",
+        ),
+        (format!("Cookie: {pairs}\r\nafter\r\n"), "\r\nafter\r\n"),
+        (
+            format!("Authorization: Digest {pairs}\r\nafter\r\n"),
+            "\r\nafter\r\n",
+        ),
+        (
+            format!("password=\"{}", words.replace("word", "\x1b[1mword\x1b[0m")),
+            "\x1b[0m",
+        ),
+    ] {
+        for size in [1024, 40_000] {
+            let cuts: Vec<usize> = (1..text.len()).step_by(size).collect();
+            let out = through(text.as_bytes(), &cuts);
+            assert!(!out.contains(VALUE), "{:?}", &text[..30]);
+            assert!(
+                out.trim_end_matches(' ').ends_with(end),
+                "{:?}",
+                &text[..30]
+            );
         }
     }
 }

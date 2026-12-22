@@ -294,14 +294,24 @@ it does not make one safe to share.
   cursor move and erase, and a rule sees one piece at a time, so a mask cannot
   take the rest of a screen with it. (An erase to the end of the line directly
   after a colour is not a cut: `grep` prints one inside every match.)
+* **A value in brackets** after a credential's name (`"credentials": {…}`,
+  `"token": […]`) is taken out to the bracket that closes it, over several lines
+  too. If nothing closes it, that ends at the next shell prompt, at another screen
+  or a cleared one, or with the line on which it reaches 16 KiB.
+* **After a gap marker** the first word is taken out, because what was lost may be
+  the name or the start of a secret; after an open quote, header or bracket, the
+  rest of that value.
 * **An unfinished piece is held in memory** until it ends, the session closes, a
   gap marker is due or the host stops, because a program's writes can cut a secret
   anywhere. A read of a running session includes it, redacted. A host that is
   killed loses it. A piece over 16 KiB is saved in parts, cut so that nothing the
-  rules match is split; a secret longer than that is taken out to its end.
-* **A private key** is taken out from its first line on, for as long as lines that
-  end in 16 or more characters of base64 follow, up to its last line. Four other
-  lines in a row end it, so a first line printed alone hides nothing after it.
+  rules match is split. A secret longer than that is taken out to its end: a word,
+  a quoted value to its closing quote, a `Cookie` or `Authorization` header to the
+  end of its line.
+* **A private key** is taken out from its first line on, for as long as lines with
+  16 or more characters of base64 in a row follow, up to its last line, whatever
+  numbers or frames those lines (`cat -e`, a box, a diff, two columns). Four other
+  lines in a row end it, so a first line printed alone hides little after it.
 * **Titles, links and the clipboard.** The text of a title or link sequence is
   redacted on its own. What a program puts on the clipboard (OSC 52) is taken out
   whole.
@@ -313,12 +323,17 @@ What it can miss, because it does not know the screen the bytes draw:
 
 * a secret, or a name and its value, drawn in parts with cursor moves between
   them: some full-screen programs, and a line edited key by key;
-* a secret a program wraps onto another line itself;
+* a secret wrapped onto another line, by the program or at the terminal's edge, or
+  whose value starts on the line after its name (YAML);
+* a token run into the word before it (`okghp_…`), an unquoted value after its
+  first word (`password: correct horse`), and names the rules do not know, such as
+  `passphrase` or `mysql -p…`;
 * a secret in another form (base64, a picture), or a private key's lines printed
   without its first line;
 * a secret with no telling name beside it and no shape the rules know.
 
-It can also take out text that is not secret, such as a word after `token:`.
+It can also take out text that is not secret, such as a word after `token:`, the
+first one after a gap, or a block of source code after `credentials: {`.
 Transcripts an older host wrote are not rewritten: they stay as printed until
 they age out. A masking read applies the same rules to them.
 
@@ -372,8 +387,11 @@ and the reason in `.log.err` are not encrypted.
   output is not saved, and a read is `unreadable` with the reason. Nothing is
   written in the clear instead. The host tries again for the next session.
 * **Older transcripts.** Segments written before this, in the clear and not
-  redacted, still read. They are not converted; they go by age and size like any
-  other.
+  redacted, still read. They are not converted or encrypted. Each stays as it is
+  until it has not been written for 14 days and a host then starts or ends a
+  session, or until the size limit reaches it first (*Bounds*, below). To be rid of
+  them sooner, delete the files in `<host dir>/transcripts` that do not begin with
+  `WLDTLOG1`, with Waylode closed.
 * **Older builds.** An older Waylode does not know the format. It shows an
   encrypted transcript as unreadable characters, usually with the note that the
   host did not close it, and deletes it by age and size as usual. After going back
