@@ -1885,6 +1885,8 @@ pub(super) fn extract_c_family_call(
         callee_name,
         receiver_expr,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span,
     });
 }
@@ -1952,6 +1954,8 @@ fn extract_c_stack_constructors(
             callee_name: callee_name.clone(),
             receiver_expr: receiver_expr.clone(),
             receiver_chain: None,
+            receiver_kind: None,
+            receiver_dom_type: None,
             span: node_span(decl),
         });
     }
@@ -2291,6 +2295,8 @@ pub(super) fn extract_c_macro_body_calls(
             callee_name: callee,
             receiver_expr: receiver,
             receiver_chain: None,
+            receiver_kind: None,
+            receiver_dom_type: None,
             span: span.clone(),
         });
     }

@@ -1065,6 +1065,8 @@ fn take_expression(
             callee_name: name.clone(),
             receiver_expr: None,
             receiver_chain: None,
+            receiver_kind: None,
+            receiver_dom_type: None,
             span: span.clone(),
         });
         extraction.references.push(ExtractedReference {
@@ -1467,6 +1469,7 @@ fn apply_template_scope(inner: &mut Extraction, scopes: &Scopes, at: usize) {
                     held_by: None,
                     element_of,
                     lambda_param_of: None,
+                    dom_type: None,
                 }),
         );
 }

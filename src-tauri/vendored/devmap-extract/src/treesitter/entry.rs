@@ -1389,6 +1389,10 @@ pub(super) fn extract_treesitter_before_deadline(
                     &imports,
                     &site_nodes,
                 );
+                drop(binding_calls);
+                if matches!(effective_lang, "typescript" | "tsx" | "javascript") {
+                    stamp_js_dom_receiver_types(root, source, &imports, &site_nodes, &mut calls);
+                }
                 // Python modules loaded by file path (`spec_from_file_location`
                 // and friends) — see `pyload`. Before the gate below, so the
                 // walk's deadline bounds it like every other stage.

@@ -159,7 +159,9 @@ pub use federate::{
     WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_INTRA_REPO_EXPANSION_NODES,
     MAX_INTRA_REPO_HOPS, MAX_REEXPORT_HOPS,
 };
-pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
+pub use honesty::{
+    HonestyCategory, HonestyCaveat, HonestyEnvelope, HonestySeverity, HonestySummary,
+};
 pub use hybrid::{
     fuse_calibrated, lexical_stale_caveat, lexical_unavailable_caveat, FusionConfig, ScoredPath,
     CALIBRATED_FUSION_K, CALIBRATED_MAX_SYMMETRIC_DEPTH, CALIBRATED_MIN_SYMMETRIC_DEPTH,

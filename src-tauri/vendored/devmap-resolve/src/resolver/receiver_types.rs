@@ -1243,19 +1243,44 @@ impl Resolver {
     pub(super) const RUST_DEREF_HOPS: usize = 4;
 
     /// The one method a Rust blanket impl declares under `method`, for a
-    /// receiver whose own type (and every type it derefs to) declares none.
+    /// receiver whose own type (and every type it derefs to) declares none,
+    /// gated to blanket impls whose target crate is the caller's crate or a
+    /// declared Cargo dependency and whose blanket trait is in scope at the
+    /// call site.
     ///
     /// The impl's bound is not checked — that needs the trait solver — so two
-    /// blanket impls declaring the name abstain rather than pick one. One is
-    /// bound as `UniqueGlobal` (HIGH), not `ReceiverType`: nothing about the
-    /// receiver's type names it, only being the one blanket declaration of the
-    /// name in the family. It does not see a method the standard library
+    /// in-scope blanket impls declaring the name abstain rather than pick one.
+    /// One is bound as `UniqueGlobal` (HIGH), not `ReceiverType`: nothing about
+    /// the receiver's type names it, only being the one in-scope blanket
+    /// declaration of the name. It does not see a method the standard library
     /// supplies under the same name.
-    pub(super) fn rust_blanket_method(&self, method: &str) -> Option<&(String, String)> {
-        match self.rust_blanket_methods.get(method)?.as_slice() {
-            [one] => Some(one),
-            _ => None,
+    pub(super) fn rust_blanket_method(
+        &self,
+        caller_file: &str,
+        site_pos: Option<usize>,
+        scope: Option<&str>,
+        method: &str,
+    ) -> Option<&(String, String)> {
+        let mut eligible =
+            self.rust_blanket_methods
+                .get(method)?
+                .iter()
+                .filter(|(target_file, target_symbol)| {
+                    self.rust_blanket_target_in_crate_scope(caller_file, target_file)
+                        && self.rust_blanket_trait_in_scope(
+                            caller_file,
+                            site_pos,
+                            scope,
+                            target_file,
+                            target_symbol,
+                            method,
+                        )
+                });
+        let first = eligible.next()?;
+        if eligible.next().is_some() {
+            return None;
         }
+        Some(first)
     }
 
     /// `x` for the guard chains `x.borrow`, `x.borrow_mut`, `x.lock.unwrap`,
@@ -1599,7 +1624,7 @@ impl Resolver {
             }
         }
         let (callee_file, callee, owner_name) = callee_hit.or_else(|| {
-            let (target_file, target_sym) = self.rust_blanket_method(method)?;
+            let (target_file, target_sym) = self.rust_blanket_method(file, None, scope, method)?;
             Some((
                 target_file.clone(),
                 target_sym.clone(),
@@ -2660,7 +2685,7 @@ impl Resolver {
         {
             (found_file, found)
         } else if family == LangFamily::Rust {
-            let (target_file, target_sym) = self.rust_blanket_method(method)?;
+            let (target_file, target_sym) = self.rust_blanket_method(file, None, scope, method)?;
             (target_file.clone(), target_sym.clone())
         } else {
             return None;

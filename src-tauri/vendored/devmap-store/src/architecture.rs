@@ -8,7 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use devmap_analyze::model::AnalysisSummary;
-use devmap_extract::model::{Extraction, WiringKind};
+use devmap_extract::model::{EdgeKind, Extraction, WiringKind};
+use devmap_resolve::interned::ResolutionView;
 use devmap_resolve::model::ResolutionResult;
 use serde::{Deserialize, Serialize};
 
@@ -183,6 +184,17 @@ pub fn derive_generation_architecture(
     resolution: &ResolutionResult,
     analysis: &AnalysisSummary,
 ) -> StoredArchitecture {
+    derive_generation_architecture_view(generation_id, extractions, resolution, analysis)
+}
+
+/// Derive all normalized architecture table rows for a generation from any
+/// [`ResolutionView`].
+pub fn derive_generation_architecture_view<R: ResolutionView>(
+    generation_id: u32,
+    extractions: &[Extraction],
+    resolution: &R,
+    analysis: &AnalysisSummary,
+) -> StoredArchitecture {
     // Map file_path -> (subsystem_id, symbol_count, is_entry_point)
     let mut sub_files: BTreeMap<String, Vec<&Extraction>> = BTreeMap::new();
     let mut file_to_subsystem: BTreeMap<String, String> = BTreeMap::new();
@@ -299,11 +311,11 @@ pub fn derive_generation_architecture(
 
     // Cross-subsystem edges from resolved edges.
     let mut edge_counts: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
-    for edge in &resolution.edges {
-        let Some(src_sub) = file_to_subsystem.get(&edge.source_file) else {
+    for edge in resolution.edges_iter() {
+        let Some(src_sub) = file_to_subsystem.get(edge.source_file) else {
             continue;
         };
-        let Some(dst_sub) = file_to_subsystem.get(&edge.target_file) else {
+        let Some(dst_sub) = file_to_subsystem.get(edge.target_file) else {
             continue;
         };
         if src_sub == dst_sub {
@@ -341,21 +353,23 @@ pub fn derive_generation_architecture(
     }
 }
 
-/// Incrementally update a cached [`StoredArchitecture`] for `affected_files ∪ deleted_files`
-/// when community cohesion has not shifted across the workspace.
+/// Attempt to incrementally update a cached [`StoredArchitecture`] using ONLY
+/// affected-file `prev_extractions`/`new_extractions` and affected-file
+/// resolution slices (`prev_resolution`/`new_resolution`) plus `total_files`.
 ///
-/// Falls back to [`derive_generation_architecture`] whenever `communities_changed`
-/// is `true`, a file was added or deleted across many subsystems, or cross-subsystem
-/// edges changed in a way that requires full recomputation. When incremental,
-/// produces results identical to [`derive_generation_architecture`].
+/// Returns `None` when full recomputation via [`derive_generation_architecture`]
+/// is required (communities changed, files added/deleted, too many affected
+/// files, missing prior/new extraction for an affected path, or cross-subsystem
+/// edges changed). When `Some`, produces results identical to
+/// [`derive_generation_architecture`].
 #[allow(clippy::too_many_arguments)]
-pub fn derive_generation_architecture_incremental(
+pub fn derive_generation_architecture_incremental_view<R: ResolutionView>(
     generation_id: u32,
     prev_arch: &StoredArchitecture,
     prev_extractions: &[Extraction],
     new_extractions: &[Extraction],
     prev_resolution: &ResolutionResult,
-    new_resolution: &ResolutionResult,
+    new_resolution: &R,
     analysis: &AnalysisSummary,
     affected_files: &BTreeSet<String>,
     deleted_files: &BTreeSet<String>,
@@ -367,7 +381,7 @@ pub fn derive_generation_architecture_incremental(
         || prev_arch.files.len() != new_extractions.len()
         || affected_files.len() > (new_extractions.len() / 4).max(32)
     {
-        return derive_generation_architecture(
+        return derive_generation_architecture_view(
             generation_id,
             new_extractions,
             new_resolution,
@@ -398,20 +412,19 @@ pub fn derive_generation_architecture_incremental(
         .collect();
     prev_cross_edges.sort_unstable();
     let mut new_cross_edges: Vec<(&str, &str)> = new_resolution
-        .edges
-        .iter()
+        .edges_iter()
         .filter(|e| {
-            affected_files.contains(&e.source_file) || affected_files.contains(&e.target_file)
+            affected_files.contains(e.source_file) || affected_files.contains(e.target_file)
         })
-        .filter(|e| subsystem_id_for_path(&e.source_file) != subsystem_id_for_path(&e.target_file))
-        .map(|e| (e.source_file.as_str(), e.target_file.as_str()))
+        .filter(|e| subsystem_id_for_path(e.source_file) != subsystem_id_for_path(e.target_file))
+        .map(|e| (e.source_file, e.target_file))
         .collect();
     new_cross_edges.sort_unstable();
 
     if prev_cross_edges != new_cross_edges {
         // Cross-subsystem handoff edges changed; derive cleanly so sample_edges
         // and edge_count match full derivation byte-for-byte.
-        return derive_generation_architecture(
+        return derive_generation_architecture_view(
             generation_id,
             new_extractions,
             new_resolution,
@@ -535,11 +548,209 @@ pub fn derive_generation_architecture_incremental(
 
     StoredArchitecture {
         generation_id,
-        layers,
         subsystems,
+        layers,
         files,
         edges: prev_arch.edges.clone(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_derive_generation_architecture_incremental(
+    generation_id: u32,
+    prev_arch: &StoredArchitecture,
+    prev_extractions: &[Extraction],
+    new_extractions: &[Extraction],
+    prev_resolution: &ResolutionResult,
+    new_resolution: &ResolutionResult,
+    total_files: usize,
+    affected_files: &BTreeSet<String>,
+    deleted_files: &BTreeSet<String>,
+    communities_changed: bool,
+) -> Option<StoredArchitecture> {
+    if communities_changed
+        || !deleted_files.is_empty()
+        || prev_arch.files.len() != total_files
+        || affected_files.len() > (total_files / 4).max(32)
+    {
+        return None;
+    }
+
+    if affected_files.is_empty() {
+        let mut out = prev_arch.clone();
+        out.generation_id = generation_id;
+        return Some(out);
+    }
+
+    // Check if any cross-subsystem edge incident to affected_files (or any
+    // WiredTo cross-subsystem edge) changed.
+    let mut prev_cross_edges: Vec<(&str, &str)> = prev_resolution
+        .edges
+        .iter()
+        .filter(|e| {
+            e.edge_kind == EdgeKind::WiredTo
+                || affected_files.contains(&e.source_file)
+                || affected_files.contains(&e.target_file)
+        })
+        .filter(|e| subsystem_id_for_path(&e.source_file) != subsystem_id_for_path(&e.target_file))
+        .map(|e| (e.source_file.as_str(), e.target_file.as_str()))
+        .collect();
+    prev_cross_edges.sort_unstable();
+    let mut new_cross_edges: Vec<(&str, &str)> = new_resolution
+        .edges
+        .iter()
+        .filter(|e| {
+            e.edge_kind == EdgeKind::WiredTo
+                || affected_files.contains(&e.source_file)
+                || affected_files.contains(&e.target_file)
+        })
+        .filter(|e| subsystem_id_for_path(&e.source_file) != subsystem_id_for_path(&e.target_file))
+        .map(|e| (e.source_file.as_str(), e.target_file.as_str()))
+        .collect();
+    new_cross_edges.sort_unstable();
+
+    if prev_cross_edges != new_cross_edges {
+        // Cross-subsystem handoff edges changed; derive cleanly so sample_edges
+        // and edge_count match full derivation byte-for-byte.
+        return None;
+    }
+
+    let prev_ext_by_path: BTreeMap<&str, &Extraction> = prev_extractions
+        .iter()
+        .filter(|e| affected_files.contains(&e.file_path))
+        .map(|e| (e.file_path.as_str(), e))
+        .collect();
+    let new_ext_by_path: BTreeMap<&str, &Extraction> = new_extractions
+        .iter()
+        .filter(|e| affected_files.contains(&e.file_path))
+        .map(|e| (e.file_path.as_str(), e))
+        .collect();
+
+    if affected_files.iter().any(|p| {
+        !prev_ext_by_path.contains_key(p.as_str()) || !new_ext_by_path.contains_key(p.as_str())
+    }) {
+        return None;
+    }
+
+    // Group affected files by subsystem so we can delta-adjust `symbol_count`
+    // and `entry_points` without touching unaffected files in those subsystems.
+    let mut affected_by_sub: BTreeMap<String, Vec<(&Extraction, &Extraction)>> = BTreeMap::new();
+    for path in affected_files {
+        let old_ext = prev_ext_by_path[path.as_str()];
+        let new_ext = new_ext_by_path[path.as_str()];
+        let sub_id = subsystem_id_for_path(path);
+        affected_by_sub
+            .entry(sub_id)
+            .or_default()
+            .push((old_ext, new_ext));
+    }
+
+    let mut updated_subsystems: BTreeMap<String, StoredSubsystem> = prev_arch
+        .subsystems
+        .iter()
+        .cloned()
+        .map(|s| (s.subsystem_id.clone(), s))
+        .collect();
+    let mut updated_files_by_path: BTreeMap<String, StoredFileSubsystem> = BTreeMap::new();
+
+    for (sub_id, pairs) in &affected_by_sub {
+        let sub = updated_subsystems.get_mut(sub_id)?;
+        let mut old_syms = 0u32;
+        let mut new_syms = 0u32;
+        let mut sub_affected_paths: BTreeSet<&str> = BTreeSet::new();
+        for &(old_ext, new_ext) in pairs {
+            old_syms = old_syms.saturating_add(old_ext.symbols.len() as u32);
+            new_syms = new_syms.saturating_add(new_ext.symbols.len() as u32);
+            sub_affected_paths.insert(new_ext.file_path.as_str());
+        }
+        sub.symbol_count = sub
+            .symbol_count
+            .saturating_sub(old_syms)
+            .saturating_add(new_syms);
+        sub.entry_points
+            .retain(|p| !sub_affected_paths.contains(p.as_str()));
+        for &(_, new_ext) in pairs {
+            let is_entry = is_entry_point_extraction(new_ext);
+            if is_entry {
+                sub.entry_points.push(new_ext.file_path.clone());
+            }
+            updated_files_by_path.insert(
+                new_ext.file_path.clone(),
+                StoredFileSubsystem {
+                    file_path: new_ext.file_path.clone(),
+                    subsystem_id: sub_id.clone(),
+                    layer_name: sub.layer_name.clone(),
+                    is_entry_point: is_entry,
+                },
+            );
+        }
+        sub.entry_points.sort();
+        sub.entry_points.dedup();
+        sub.summary = build_subsystem_summary(
+            sub_id,
+            &sub.layer_name,
+            sub.file_count,
+            sub.symbol_count,
+            &sub.entry_points,
+        );
+    }
+
+    let subsystems: Vec<StoredSubsystem> = updated_subsystems.into_values().collect();
+
+    let mut files = prev_arch.files.clone();
+    for file in &mut files {
+        if let Some(replacement) = updated_files_by_path.remove(&file.file_path) {
+            *file = replacement;
+        }
+    }
+    if !updated_files_by_path.is_empty() {
+        return None;
+    }
+
+    Some(StoredArchitecture {
+        generation_id,
+        layers: prev_arch.layers.clone(),
+        subsystems,
+        files,
+        edges: prev_arch.edges.clone(),
+    })
+}
+
+/// Incrementally update a cached [`StoredArchitecture`] for `affected_files ∪ deleted_files`
+/// when community cohesion has not shifted across the workspace.
+///
+/// Falls back to [`derive_generation_architecture`] whenever `communities_changed`
+/// is `true`, a file was added or deleted across many subsystems, or cross-subsystem
+/// edges changed in a way that requires full recomputation. When incremental,
+/// produces results identical to [`derive_generation_architecture`].
+#[allow(clippy::too_many_arguments)]
+pub fn derive_generation_architecture_incremental(
+    generation_id: u32,
+    prev_arch: &StoredArchitecture,
+    prev_extractions: &[Extraction],
+    new_extractions: &[Extraction],
+    prev_resolution: &ResolutionResult,
+    new_resolution: &ResolutionResult,
+    analysis: &AnalysisSummary,
+    affected_files: &BTreeSet<String>,
+    deleted_files: &BTreeSet<String>,
+    communities_changed: bool,
+) -> StoredArchitecture {
+    try_derive_generation_architecture_incremental(
+        generation_id,
+        prev_arch,
+        prev_extractions,
+        new_extractions,
+        prev_resolution,
+        new_resolution,
+        new_extractions.len(),
+        affected_files,
+        deleted_files,
+        communities_changed,
+    )
+    .unwrap_or_else(|| {
+        derive_generation_architecture(generation_id, new_extractions, new_resolution, analysis)
+    })
 }
 
 #[cfg(all(test, feature = "parse"))]

@@ -225,7 +225,15 @@ use super::*;
 /// exclusion for derived `Clone::clone`/`clone_from` and external crate types
 /// inherited via `use super::*` or Cargo external roots; stored Rust edges and
 /// unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "39";
+/// 40: Rust `UniqueGlobal` scope guards: `rust_blanket_method` requires the
+/// target crate to be the caller's crate or a declared Cargo dependency and the
+/// blanket trait to be in scope; `rust_call_unique_rung_declines` declines
+/// `RustOrigin::Absent` on bare calls (except unowned `include!` fragments);
+/// and `rust_unique_rung_declines` / `rust_type_unique_rung_declines` /
+/// `rust_call_unique_rung_declines` decline `RustOrigin::Glob` when no in-repo
+/// glob import in scope resolves to `target_file`. Stored Rust edges and
+/// unresolved rows are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "40";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -829,6 +837,12 @@ type FileResolution = (
     Vec<(u64, u64)>,
 );
 
+struct StreamPassConfig {
+    limits: ResolutionLimits,
+    degrade: bool,
+    chunk_size: usize,
+}
+
 impl Resolver {
     pub fn resolve_all(
         &self,
@@ -877,14 +891,327 @@ impl Resolver {
         sink: &mut dyn ResolutionChunkSink,
     ) -> Result<StreamedResolutionSummary, StreamedResolutionError> {
         let bounded_chunk = chunk_size.max(1);
-        match self.resolve_streaming_pass(extractions, limits, false, reused, bounded_chunk, sink) {
+        match self.resolve_streaming_pass(
+            extractions,
+            StreamPassConfig {
+                limits,
+                degrade: false,
+                chunk_size: bounded_chunk,
+            },
+            reused,
+            None::<&mut dyn FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String>>,
+            sink,
+        ) {
             Err(StreamedResolutionError::Limit(_)) if limits.on_exceed == LimitPolicy::Degrade => {
                 sink.reset_for_retry()
                     .map_err(StreamedResolutionError::Sink)?;
-                self.resolve_streaming_pass(extractions, limits, true, reused, bounded_chunk, sink)
+                self.resolve_streaming_pass(
+                    extractions,
+                    StreamPassConfig {
+                        limits,
+                        degrade: true,
+                        chunk_size: bounded_chunk,
+                    },
+                    reused,
+                    None::<
+                        &mut dyn FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String>,
+                    >,
+                    sink,
+                )
             }
             outcome => outcome,
         }
+    }
+
+    /// Stream-resolve a corpus whose full per-file [`Extraction`]s were spilled
+    /// to a Stage 1 sidecar. `slim_extractions` supplies corpus-level seam
+    /// metadata while `load_chunk` materializes one bounded chunk of full
+    /// extractions at a time for parallel resolution and contract matching.
+    pub fn resolve_all_streaming_with_loader<F>(
+        &self,
+        slim_extractions: &[Extraction],
+        limits: ResolutionLimits,
+        reused: &BTreeMap<String, ReusedFileResolution>,
+        chunk_size: usize,
+        mut load_chunk: F,
+        sink: &mut dyn ResolutionChunkSink,
+    ) -> Result<StreamedResolutionSummary, StreamedResolutionError>
+    where
+        F: FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String>,
+    {
+        let bounded_chunk = chunk_size.max(1);
+        match self.resolve_streaming_pass(
+            slim_extractions,
+            StreamPassConfig {
+                limits,
+                degrade: false,
+                chunk_size: bounded_chunk,
+            },
+            reused,
+            Some(&mut load_chunk),
+            sink,
+        ) {
+            Err(StreamedResolutionError::Limit(_)) if limits.on_exceed == LimitPolicy::Degrade => {
+                sink.reset_for_retry()
+                    .map_err(StreamedResolutionError::Sink)?;
+                self.resolve_streaming_pass(
+                    slim_extractions,
+                    StreamPassConfig {
+                        limits,
+                        degrade: true,
+                        chunk_size: bounded_chunk,
+                    },
+                    reused,
+                    Some(&mut load_chunk),
+                    sink,
+                )
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// Resolve `total_files` extractions loaded in bounded chunks via
+    /// `load_chunk(start_index, chunk_size)` without requiring the full corpus
+    /// of [`Extraction`] structs to be held in memory at once.
+    ///
+    /// Uses pre-collected [`SeamIndexState`] for cross-language seam edges and
+    /// emits per-file contract edges while each chunk is resident.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_all_streaming_from_chunks_with_limits_reusing<F>(
+        &self,
+        total_files: usize,
+        seam_state: &SeamIndexState,
+        limits: ResolutionLimits,
+        reused: &BTreeMap<String, ReusedFileResolution>,
+        chunk_size: usize,
+        mut load_chunk: F,
+        sink: &mut dyn ResolutionChunkSink,
+    ) -> Result<StreamedResolutionSummary, StreamedResolutionError>
+    where
+        F: FnMut(usize, usize) -> Result<Vec<Extraction>, String>,
+    {
+        let bounded_chunk = chunk_size.max(1);
+        match self.resolve_streaming_pass_from_chunks(
+            total_files,
+            seam_state,
+            limits,
+            false,
+            reused,
+            bounded_chunk,
+            &mut load_chunk,
+            sink,
+        ) {
+            Err(StreamedResolutionError::Limit(_)) if limits.on_exceed == LimitPolicy::Degrade => {
+                sink.reset_for_retry()
+                    .map_err(StreamedResolutionError::Sink)?;
+                self.resolve_streaming_pass_from_chunks(
+                    total_files,
+                    seam_state,
+                    limits,
+                    true,
+                    reused,
+                    bounded_chunk,
+                    &mut load_chunk,
+                    sink,
+                )
+            }
+            outcome => outcome,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_streaming_pass_from_chunks<F>(
+        &self,
+        total_files: usize,
+        seam_state: &SeamIndexState,
+        limits: ResolutionLimits,
+        degrade: bool,
+        reused: &BTreeMap<String, ReusedFileResolution>,
+        chunk_size: usize,
+        load_chunk: &mut F,
+        sink: &mut dyn ResolutionChunkSink,
+    ) -> Result<StreamedResolutionSummary, StreamedResolutionError>
+    where
+        F: FnMut(usize, usize) -> Result<Vec<Extraction>, String>,
+    {
+        let global_candidates = Mutex::new(GlobalCandidateCache {
+            degrade,
+            ..Default::default()
+        });
+
+        let mut package_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut files_resolved = 0usize;
+        let mut chunks_processed = 0usize;
+        let mut max_chunk_files = 0usize;
+        let mut total_edges_streamed = 0usize;
+        let mut total_unresolved_streamed = 0usize;
+        let mut has_budget_gaps = false;
+        let mut contract_edges: Vec<ResolvedEdge> = Vec::new();
+        self.emit_contract_edges(&[], &mut contract_edges);
+
+        let mut offset = 0usize;
+        while offset < total_files {
+            let count = (total_files - offset).min(chunk_size);
+            let chunk_exts = load_chunk(offset, count).map_err(StreamedResolutionError::Sink)?;
+            if chunk_exts.is_empty() {
+                break;
+            }
+            offset += chunk_exts.len();
+
+            self.emit_contract_edges_for_files(&chunk_exts, &mut contract_edges);
+
+            let resolve_one =
+                |ext: &Extraction| -> Result<Option<FileResolution>, ResolutionLimitError> {
+                    if let Some(cached) = reused.get(&ext.file_path) {
+                        if cached.content_hash == ext.content_hash
+                            && self.dependencies_match(&cached.index_deps)
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    self.resolve_single_file(ext, limits, &global_candidates)
+                        .map(Some)
+                };
+            let chunk_res: Vec<Option<FileResolution>> = if degrade {
+                chunk_exts
+                    .iter()
+                    .map(resolve_one)
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                chunk_exts
+                    .par_iter()
+                    .map(resolve_one)
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
+            chunks_processed += 1;
+            max_chunk_files = max_chunk_files.max(chunk_exts.len());
+
+            let mut chunk_outputs: Vec<ChunkFileOutput<'_>> = Vec::with_capacity(chunk_exts.len());
+            for (ext, per) in chunk_exts.iter().zip(chunk_res) {
+                match per {
+                    None => {
+                        if let Some(cached) = reused.get(&ext.file_path) {
+                            if !has_budget_gaps
+                                && cached.unresolved.iter().any(|u| {
+                                    matches!(u.resolution.as_ref(), Resolution::CappedGlobal { .. })
+                                })
+                            {
+                                has_budget_gaps = true;
+                            }
+                            for (package, files) in &cached.package_groups {
+                                package_groups
+                                    .entry(package.clone())
+                                    .or_default()
+                                    .extend(files.iter().cloned());
+                            }
+                            total_edges_streamed += cached.edges.len();
+                            total_unresolved_streamed += cached.unresolved.len();
+                            chunk_outputs.push(ChunkFileOutput {
+                                file_path: ext.file_path.as_str(),
+                                content_hash: ext.content_hash,
+                                reused: true,
+                                edges: cached.edges.clone(),
+                                unresolved: cached.unresolved.clone(),
+                                package_groups: cached.package_groups.clone(),
+                                index_deps: cached.index_deps.clone(),
+                            });
+                        }
+                    }
+                    Some((file_edges, file_unresolved, file_packages, index_deps)) => {
+                        debug_assert!(
+                            self.dangling_swift_targets(&file_edges).is_empty(),
+                            "an edge targets a spelling that is no indexed symbol: {:?}",
+                            self.dangling_swift_targets(&file_edges)
+                        );
+                        files_resolved += 1;
+                        if !has_budget_gaps
+                            && file_unresolved.iter().any(|u| {
+                                matches!(u.resolution.as_ref(), Resolution::CappedGlobal { .. })
+                            })
+                        {
+                            has_budget_gaps = true;
+                        }
+                        for (package, files) in &file_packages {
+                            package_groups
+                                .entry(package.clone())
+                                .or_default()
+                                .extend(files.iter().cloned());
+                        }
+                        total_edges_streamed += file_edges.len();
+                        total_unresolved_streamed += file_unresolved.len();
+                        chunk_outputs.push(ChunkFileOutput {
+                            file_path: ext.file_path.as_str(),
+                            content_hash: ext.content_hash,
+                            reused: false,
+                            edges: file_edges,
+                            unresolved: file_unresolved,
+                            package_groups: file_packages,
+                            index_deps,
+                        });
+                    }
+                }
+            }
+
+            sink.accept_chunk(chunk_outputs)
+                .map_err(StreamedResolutionError::Sink)?;
+        }
+
+        let budget = {
+            let cache = global_candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ResolutionBudgetUsage {
+                visits: cache.visits,
+                retained_bytes: cache.retained_bytes,
+                evidence_bytes: cache.evidence_bytes,
+            }
+        };
+
+        let mut post_pass_edges: Vec<ResolvedEdge> = Vec::new();
+        for (pkg_node, files) in package_groups {
+            let reason = if pkg_node.starts_with("module:") {
+                "Swift module star topology"
+            } else {
+                "Go package star topology"
+            };
+            for file in files {
+                post_pass_edges.push(ResolvedEdge::resolved(
+                    file.clone(),
+                    pkg_node.clone(),
+                    file,
+                    pkg_node.clone(),
+                    EdgeKind::MemberOf,
+                    Arc::new(Resolution::Structural {
+                        target_symbol: pkg_node.clone(),
+                        target_file: pkg_node.clone(),
+                    }),
+                    Some(reason.to_string()),
+                ));
+            }
+        }
+        post_pass_edges.extend(contract_edges);
+        post_pass_edges.extend(self.resolve_cross_language_seams_from_state(seam_state));
+
+        debug_assert!(
+            self.dangling_swift_targets(&post_pass_edges).is_empty(),
+            "a post-pass edge targets a spelling that is no indexed symbol: {:?}",
+            self.dangling_swift_targets(&post_pass_edges)
+        );
+
+        Ok(StreamedResolutionSummary {
+            files_resolved,
+            chunks_processed,
+            max_chunk_files,
+            total_edges_streamed,
+            total_unresolved_streamed,
+            has_budget_gaps,
+            budget,
+            post_pass_edges,
+            inert_values: self.inert_values.as_untracked().clone(),
+            receiver_types: self.receiver_types.as_untracked().clone(),
+            reexport_chains: self.reexport_chains.as_untracked().clone(),
+        })
     }
 
     /// Resolve `extractions`, returning a cached file unchanged when `reused`
@@ -927,15 +1254,22 @@ impl Resolver {
         })
     }
 
-    fn resolve_streaming_pass(
+    fn resolve_streaming_pass<F>(
         &self,
         extractions: &[Extraction],
-        limits: ResolutionLimits,
-        degrade: bool,
+        config: StreamPassConfig,
         reused: &BTreeMap<String, ReusedFileResolution>,
-        chunk_size: usize,
+        mut load_chunk: Option<&mut F>,
         sink: &mut dyn ResolutionChunkSink,
-    ) -> Result<StreamedResolutionSummary, StreamedResolutionError> {
+    ) -> Result<StreamedResolutionSummary, StreamedResolutionError>
+    where
+        F: FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String> + ?Sized,
+    {
+        let StreamPassConfig {
+            limits,
+            degrade,
+            chunk_size,
+        } = config;
         let global_candidates = Mutex::new(GlobalCandidateCache {
             degrade,
             ..Default::default()
@@ -948,6 +1282,17 @@ impl Resolver {
         let mut total_edges_streamed = 0usize;
         let mut total_unresolved_streamed = 0usize;
         let mut has_budget_gaps = false;
+        let contract_matcher = if load_chunk.is_some() {
+            Some(self.contract_matcher())
+        } else {
+            None
+        };
+        let mut streamed_contract_edges: Vec<ResolvedEdge> = Vec::new();
+        if let Some(ref matcher) = contract_matcher {
+            if !matcher.is_empty() {
+                matcher.emit_synthetic_nodes(&mut streamed_contract_edges);
+            }
+        }
 
         // Per-file resolution runs in parallel within each bounded chunk.
         //
@@ -959,7 +1304,21 @@ impl Resolver {
         // ordering across chunks. Under `LimitPolicy::Degrade` serial retry,
         // the caller installs a 1-thread Rayon pool so `global_candidates` is
         // charged in exact deterministic file order regardless of `chunk_size`.
-        for chunk_exts in extractions.chunks(chunk_size) {
+        for start in (0..extractions.len()).step_by(chunk_size) {
+            let end = (start + chunk_size).min(extractions.len());
+            let loaded_chunk: Option<Vec<Extraction>> = match load_chunk.as_deref_mut() {
+                Some(loader) => Some(loader(start..end).map_err(StreamedResolutionError::Sink)?),
+                None => None,
+            };
+            let chunk_exts: &[Extraction] =
+                loaded_chunk.as_deref().unwrap_or(&extractions[start..end]);
+            if let Some(ref matcher) = contract_matcher {
+                if !matcher.is_empty() {
+                    for ext in chunk_exts {
+                        matcher.emit_for_file(ext, &mut streamed_contract_edges);
+                    }
+                }
+            }
             let resolve_one =
                 |ext: &Extraction| -> Result<Option<FileResolution>, ResolutionLimitError> {
                     if let Some(cached) = reused.get(&ext.file_path) {
@@ -1098,7 +1457,11 @@ impl Resolver {
 
         // Synthetic shared protocol/schema contract boundary nodes and
         // deterministic source/test `DependsOn` edges.
-        self.emit_contract_edges(extractions, &mut post_pass_edges);
+        if contract_matcher.is_some() {
+            post_pass_edges.extend(streamed_contract_edges);
+        } else {
+            self.emit_contract_edges(extractions, &mut post_pass_edges);
+        }
 
         // Post-resolution cross-language seam pass (process spawns, embedded
         // asset bundles, and static HTTP client-to-route links).
@@ -2119,7 +2482,14 @@ impl Resolver {
                         && own.is_none()
                         && inherited.is_none()
                         && !self.type_methods.contains_key(&key))
-                    .then(|| self.rust_blanket_method(&call.callee_name))
+                    .then(|| {
+                        self.rust_blanket_method(
+                            &ext.file_path,
+                            Some(call.span.start_byte),
+                            call.caller_symbol.as_deref(),
+                            &call.callee_name,
+                        )
+                    })
                     .flatten();
                     // The type is known and declares nothing by that
                     // name: a miss about the member, not the receiver.
@@ -2347,9 +2717,12 @@ impl Resolver {
                         // No impl for the primitive itself: a blanket
                         // impl (`impl<T: Display> Describe for T`) is
                         // the one that can supply it.
-                        if let Some((target_f, target_symbol)) =
-                            self.rust_blanket_method(&call.callee_name)
-                        {
+                        if let Some((target_f, target_symbol)) = self.rust_blanket_method(
+                            &ext.file_path,
+                            Some(call.span.start_byte),
+                            call.caller_symbol.as_deref(),
+                            &call.callee_name,
+                        ) {
                             resolution = Some(Arc::new(Resolution::UniqueGlobal {
                                 target_symbol: target_symbol.clone(),
                                 target_file: target_f.clone(),
@@ -3912,26 +4285,72 @@ impl Resolver {
                     }
                     Resolution::Dispatch {
                         candidates,
+                        via_file,
                         via_symbol,
-                        ..
                     } => {
                         // One edge per implementing method, each carrying
                         // the interface method it was reached through. Past
-                        // the cap: no edges, and one ledger row holding the
-                        // whole candidate list — the interface method's own
-                        // direct edge stays.
+                        // the cap: partition Go `*_test.go` stubs behind
+                        // production implementers so mock-heavy test suites
+                        // do not drop production dispatch edges. When
+                        // production candidates alone exceed the cap, keep
+                        // the zero-edge ledger row; otherwise emit all
+                        // production edges plus remaining-budget stubs and
+                        // record an explicit ledger row for omitted stubs.
                         let via = via_symbol.rsplit("::").next().unwrap_or(via_symbol);
                         if candidates.len() > DISPATCH_FANOUT_CAP {
-                            unresolved.push(UnresolvedReference {
-                                source_file: ext.file_path.clone(),
-                                source_symbol: caller_sym.clone(),
-                                callee_name: call.callee_name.clone(),
-                                kind: UnresolvedKind::Call,
-                                resolution: Arc::clone(resolution),
-                                class: UnresolvedClass::Unresolved,
-                                receiver: call.receiver_expr.clone(),
-                                site: Some(SiteBytes::of(&call.span)),
-                            });
+                            let (prod, test_stubs): (Vec<_>, Vec<_>) = candidates
+                                .iter()
+                                .partition(|(target_f, _)| !target_f.ends_with("_test.go"));
+                            if prod.len() > DISPATCH_FANOUT_CAP {
+                                unresolved.push(UnresolvedReference {
+                                    source_file: ext.file_path.clone(),
+                                    source_symbol: caller_sym.clone(),
+                                    callee_name: call.callee_name.clone(),
+                                    kind: UnresolvedKind::Call,
+                                    resolution: Arc::clone(resolution),
+                                    class: UnresolvedClass::Unresolved,
+                                    receiver: call.receiver_expr.clone(),
+                                    site: Some(SiteBytes::of(&call.span)),
+                                });
+                            } else {
+                                let remaining = DISPATCH_FANOUT_CAP - prod.len();
+                                let (kept_stubs, omitted_stubs) =
+                                    test_stubs.split_at(remaining.min(test_stubs.len()));
+                                for (target_f, target_sym) in
+                                    prod.into_iter().chain(kept_stubs.iter().copied())
+                                {
+                                    edges.push(ResolvedEdge::resolved(
+                                        ext.file_path.clone(),
+                                        target_f.clone(),
+                                        caller_sym.clone(),
+                                        self.qualified_for(target_f, target_sym),
+                                        EdgeKind::Calls,
+                                        Arc::clone(resolution),
+                                        Some(format!("via {via}")),
+                                    ));
+                                }
+                                if !omitted_stubs.is_empty() {
+                                    let omitted: Arc<[(String, String)]> = omitted_stubs
+                                        .iter()
+                                        .map(|(f, s)| (f.clone(), s.clone()))
+                                        .collect();
+                                    unresolved.push(UnresolvedReference {
+                                        source_file: ext.file_path.clone(),
+                                        source_symbol: caller_sym.clone(),
+                                        callee_name: call.callee_name.clone(),
+                                        kind: UnresolvedKind::Call,
+                                        resolution: Arc::new(Resolution::Dispatch {
+                                            candidates: omitted,
+                                            via_file: via_file.clone(),
+                                            via_symbol: via_symbol.clone(),
+                                        }),
+                                        class: UnresolvedClass::Unresolved,
+                                        receiver: call.receiver_expr.clone(),
+                                        site: Some(SiteBytes::of(&call.span)),
+                                    });
+                                }
+                            }
                         } else {
                             for (target_f, target_sym) in candidates.iter() {
                                 edges.push(ResolvedEdge::resolved(
@@ -3993,11 +4412,7 @@ impl Resolver {
                                 &call.callee_name,
                                 call.receiver_expr.as_deref(),
                                 &caller_sym,
-                                UsePosition::value_at(
-                                    ext,
-                                    call.span.start_byte,
-                                    call.receiver_expr.as_deref(),
-                                ),
+                                UsePosition::call_at(ext, call),
                             ) {
                                 // The receiver was typed; only the member was
                                 // not found. A class that explains the miss
@@ -4871,8 +5286,13 @@ pub(super) fn sort_edges(edges: &mut [ResolvedEdge]) {
 
 /// Sorts `resolve_pass`'s unresolved ledger into emission order; see
 /// [`sort_edges`].
-pub(super) fn sort_unresolved(unresolved: &mut [UnresolvedReference]) {
+pub fn sort_unresolved(unresolved: &mut [UnresolvedReference]) {
     unresolved.par_sort_by(unresolved_order);
+}
+
+/// Stably sorts a single file's unresolved references into canonical emission order.
+pub fn sort_file_unresolved(unresolved: &mut [UnresolvedReference]) {
+    unresolved.sort_by(unresolved_order);
 }
 
 /// The emission order of `resolve_pass`'s edges (R4).

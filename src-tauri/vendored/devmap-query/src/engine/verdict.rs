@@ -151,6 +151,7 @@ impl StoreVerdict for CloneReport {
 
 impl StoreVerdict for crate::model::BloatReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
+        self.completeness.source_freshness = verdict.clone();
         self.oversized_symbols.stamp(verdict);
         self.god_files.stamp(verdict);
     }
@@ -169,6 +170,7 @@ impl StoreVerdict for crate::model::BloatReport {
 
 impl StoreVerdict for crate::model::GraphIntelReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
+        self.completeness.source_freshness = verdict.clone();
         self.god_nodes.stamp(verdict);
         self.circular_imports.stamp(verdict);
         self.hotspots.stamp(verdict);

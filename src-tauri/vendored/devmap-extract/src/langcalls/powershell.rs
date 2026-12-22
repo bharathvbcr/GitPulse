@@ -81,6 +81,8 @@ fn extract_command_call(
         callee_name: callee_name.to_string(),
         receiver_expr: None,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(node),
     });
 }
@@ -126,6 +128,8 @@ fn extract_method_invocation(
         callee_name: callee_name.to_string(),
         receiver_expr,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(node),
     });
 }

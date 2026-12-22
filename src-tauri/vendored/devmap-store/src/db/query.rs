@@ -941,6 +941,8 @@ impl Store {
                 .collect();
             let decoded = decoded?;
             super::record_extraction_json_decodes(decoded.len());
+            self.latest_extractions_rows_decoded
+                .fetch_add(decoded.len() as u64, std::sync::atomic::Ordering::Relaxed);
             extractions.extend(decoded);
         }
         Ok(Some(extractions))
@@ -2660,6 +2662,48 @@ impl Store {
     /// One owner because two readers of the same column would eventually
     /// disagree about which arrays to strip, and the caller that strips less
     /// pulls 10 MB per query without anything saying so.
+    /// Lightweight [`AnalysisDisclosure`] for the latest generation, stripping
+    /// the unbounded `dead_symbols` and `communities` arrays inside SQLite so
+    /// callers checking corpus honesty pay ~200 bytes instead of decoding the
+    /// full `AnalysisSummary`.
+    pub fn latest_analysis_disclosure(&self) -> Result<Option<AnalysisDisclosure>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        Self::analysis_disclosure_in(&snapshot, generation)
+    }
+
+    /// Count of `(pattern_recovered, parse_failed)` files in the latest
+    /// generation. Reads only `generation_coverage_gaps`, never touching
+    /// `file_payloads`.
+    pub fn latest_ast_gap_counts(&self) -> Result<(usize, usize)> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok((0, 0));
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT gap, COUNT(*) FROM generation_coverage_gaps
+             WHERE generation_id = ?1 AND gap IN ('pattern_recovered', 'parse_failed')
+             GROUP BY gap",
+        )?;
+        let mut pattern_recovered = 0usize;
+        let mut parse_failed = 0usize;
+        let rows = stmt.query_map(params![generation], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (gap, count) = row?;
+            let n = usize::try_from(count).unwrap_or(0);
+            match gap.as_str() {
+                "pattern_recovered" => pattern_recovered = n,
+                "parse_failed" => parse_failed = n,
+                _ => {}
+            }
+        }
+        Ok((pattern_recovered, parse_failed))
+    }
+
     fn analysis_disclosure_in(
         snapshot: &Connection,
         generation: u32,

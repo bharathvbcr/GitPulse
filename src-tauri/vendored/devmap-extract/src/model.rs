@@ -1221,6 +1221,10 @@ fn deserialize_swift_type_aliases<'de, D>(deserializer: D) -> Result<Vec<SwiftTy
 where
     D: serde::Deserializer<'de>,
 {
+    if !deserializer.is_human_readable() {
+        return Vec::<SwiftTypeAlias>::deserialize(deserializer);
+    }
+
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Entry {
@@ -1348,6 +1352,84 @@ impl ReceiverChain {
     }
 }
 
+/// Structural kind of a call's receiver expression, recorded directly from the
+/// syntax tree before structural receiver reduction strips call parentheses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ReceiverKind {
+    /// String or template literal (`"a"`, `'b'`, `` `c` ``).
+    StringLiteral,
+    /// Regular expression literal (`/foo/gi`).
+    RegexLiteral,
+    /// Array literal (`[1, 2]`, `[...items]`).
+    ArrayLiteral,
+    /// Pure identifier or dotted property-access path with no intermediate call
+    /// (`process`, `process.env`, `process.env.PWD`, `window.location`).
+    PropertyPath,
+    /// Receiver rooted in or passing through a call or constructor expression
+    /// (`document.querySelector(...)`, `JSON.stringify(x)`, `getEl().style`).
+    CallResult,
+}
+
+/// Lightweight DOM type hint propagated from unshadowed `document` query or
+/// creation APIs and DOM property/method chains in JS, TS, Svelte, and HTML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum DomType {
+    Element,
+    HTMLElement,
+    NodeList,
+    DOMTokenList,
+    CSSStyleDeclaration,
+    DOMStringMap,
+    HTMLCollection,
+    DocumentFragment,
+    DOMRect,
+    ShadowRoot,
+}
+
+impl DomType {
+    /// Canonical Web IDL type name matching `JS_PRELUDE_VALUE_TYPES`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Element => "Element",
+            Self::HTMLElement => "HTMLElement",
+            Self::NodeList => "NodeList",
+            Self::DOMTokenList => "DOMTokenList",
+            Self::CSSStyleDeclaration => "CSSStyleDeclaration",
+            Self::DOMStringMap => "DOMStringMap",
+            Self::HTMLCollection => "HTMLCollection",
+            Self::DocumentFragment => "DocumentFragment",
+            Self::DOMRect => "DOMRect",
+            Self::ShadowRoot => "ShadowRoot",
+        }
+    }
+
+    /// Whether this DOM type supports element-level query/style/classList APIs.
+    pub const fn is_element_like(self) -> bool {
+        matches!(
+            self,
+            Self::Element | Self::HTMLElement | Self::DocumentFragment | Self::ShadowRoot
+        )
+    }
+
+    /// Map an explicit TypeScript/DOM type name to a lightweight [`DomType`].
+    pub fn from_type_name(name: &str) -> Option<Self> {
+        match name {
+            "Element" | "SVGElement" | "SVGSVGElement" => Some(Self::Element),
+            "HTMLElement" => Some(Self::HTMLElement),
+            s if s.starts_with("HTML") && s.ends_with("Element") => Some(Self::HTMLElement),
+            "NodeList" | "NodeListOf" => Some(Self::NodeList),
+            "DOMTokenList" => Some(Self::DOMTokenList),
+            "CSSStyleDeclaration" => Some(Self::CSSStyleDeclaration),
+            "DOMStringMap" => Some(Self::DOMStringMap),
+            "HTMLCollection" => Some(Self::HTMLCollection),
+            "DocumentFragment" => Some(Self::DocumentFragment),
+            "DOMRect" => Some(Self::DOMRect),
+            "ShadowRoot" => Some(Self::ShadowRoot),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedCall {
     pub caller_symbol: Option<String>,
@@ -1355,6 +1437,16 @@ pub struct ExtractedCall {
     pub receiver_expr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiver_chain: Option<ReceiverChain>,
+    /// Structural kind of `receiver_expr`, populated from the AST for JS/TS
+    /// (including embedded Svelte and HTML scripts) so the resolver can
+    /// distinguish literal receivers, pure property paths, and call-result
+    /// chains without text-parsing reduced receiver strings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_kind: Option<ReceiverKind>,
+    /// Lightweight DOM type hint for direct DOM call or property-chain
+    /// receivers (e.g. `document.querySelector(...).click()`, `el.classList.add(...)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_dom_type: Option<DomType>,
     pub span: Span,
 }
 
@@ -3614,9 +3706,165 @@ pub struct LocalBinding {
     /// parameter typed by the callee's function-type parameter (`kg.Z2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lambda_param_of: Option<(String, usize)>,
+    /// JS/TS/Svelte/HTML: lightweight DOM type propagated from an unshadowed
+    /// `document` query/creation API or DOM property accessor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dom_type: Option<DomType>,
 }
 
 impl Extraction {
+    /// Drop payload-only fields (`clone_blocks`, and optionally `source_code`)
+    /// once the Stage 1 extraction payload has been spilled to its temporary
+    /// sidecar and before Stage 2 `Resolver` allocates.
+    ///
+    /// `literals` is retained until [`Self::shed_post_resolution_fields`]
+    /// because Stage 2 Python typing and contract resolution inspect it.
+    pub fn shed_pre_resolution_payload_fields(&mut self, keep_source_code: bool) {
+        let _ = std::mem::take(&mut self.clone_blocks);
+        if !keep_source_code && !(self.language == "go" && self.go_package.is_none()) {
+            self.source_code = None;
+        }
+    }
+
+    /// Drop heavy per-file arrays (`calls`, non-heritage `references`,
+    /// `local_bindings`, `literals`, `clone_blocks`, `rust_implicit_calls`,
+    /// `rust_try_conversions`, and `source_code`) immediately after a Stage 1
+    /// chunk is spilled to its temporary zstd sidecar.
+    ///
+    /// Retains all corpus-level metadata (`symbols`, `imports`, `exports`,
+    /// `routes`, `wiring`, `diagnostics`, `scope_locals`, `rust_scope_facts`,
+    /// `structural_shapes`, Go/JVM/Swift/C++/C#/PHP package tables, seam facts,
+    /// heritage references, and Go references) while reducing in-memory
+    /// `Extraction` size by ~90% so all full extractions never coexist in RAM.
+    /// Stage 2 reloads full per-file extractions in bounded chunks from the
+    /// Stage 1 sidecar during `index_extractions_streaming` and
+    /// `resolve_all_streaming_with_loader`.
+    pub fn shed_stage1_streamed_fields(&mut self) {
+        let _ = std::mem::take(&mut self.calls);
+        let _ = std::mem::take(&mut self.local_bindings);
+        let _ = std::mem::take(&mut self.literals);
+        let _ = std::mem::take(&mut self.clone_blocks);
+        let _ = std::mem::take(&mut self.rust_implicit_calls);
+        let _ = std::mem::take(&mut self.rust_try_conversions);
+        if self.language != "go" {
+            self.references.retain(|r| {
+                matches!(
+                    r.kind,
+                    ReferenceKind::Heritage | ReferenceKind::HeritageInterface
+                )
+            });
+            self.references.shrink_to_fit();
+        }
+        if !(self.language == "go" && self.go_package.is_none()) {
+            self.source_code = None;
+        }
+        // `liveness.rs` only inspects diagnostics starting with `"calls dropped"`.
+        self.diagnostics
+            .retain(|line| line.starts_with("calls dropped"));
+        self.diagnostics.shrink_to_fit();
+        // `liveness.rs` only checks file-level `scope_locals` where `scope == file_path`;
+        // Stage 2 `index_file_pass1` reloads full `Extraction`s from the Stage 1 sidecar.
+        let file_path = self.file_path.as_str();
+        self.scope_locals.retain(|(scope, _)| scope == file_path);
+        self.scope_locals.shrink_to_fit();
+        // Per-file typing tables only read in Pass 1 / Pass 2 / resolve_single_file
+        // (all of which receive the reloaded full Extraction from the Stage 1 sidecar).
+        let _ = std::mem::take(&mut self.scope_receivers);
+        let _ = std::mem::take(&mut self.kotlin_lambda_spans);
+        let _ = std::mem::take(&mut self.kotlin_fn_facts);
+        let _ = std::mem::take(&mut self.kotlin_call_type_args);
+        let _ = std::mem::take(&mut self.cpp_template_fn_facts);
+        let _ = std::mem::take(&mut self.cpp_call_type_args);
+        let _ = std::mem::take(&mut self.svelte_store_payloads);
+        let _ = std::mem::take(&mut self.swift_type_aliases);
+        let _ = std::mem::take(&mut self.go_method_params);
+        self.go_member_names = None;
+        self.go_facts = None;
+        let _ = std::mem::take(&mut self.js_objects);
+        let _ = std::mem::take(&mut self.jvm_decls);
+        let _ = std::mem::take(&mut self.package_scopes);
+        let _ = std::mem::take(&mut self.local_extents);
+        let _ = std::mem::take(&mut self.decl_gaps);
+        let _ = std::mem::take(&mut self.recovered_decl_ranges);
+        let _ = std::mem::take(&mut self.dynamic_dispatch);
+        let _ = std::mem::take(&mut self.tu_private_statics);
+        self.java_facts = None;
+        self.py_facts = None;
+        self.symbols.shrink_to_fit();
+        self.imports.shrink_to_fit();
+        self.exports.shrink_to_fit();
+    }
+
+    /// Drop heavy payload-only and Stage 2 resolution-only fields after Stage 2
+    /// resolution and `SeamIndexState::from_extractions` complete, freeing
+    /// their heap allocations before Stage 3 analysis and Stage 4 persistence.
+    ///
+    /// Retains fields still read by Stage 3 (`liveness`, `clustering`,
+    /// `dead_clusters`, `resolution_rate`, `clone_coverage`, `architecture`)
+    /// and Stage 4 (`symbols`, `wiring`, `routes`, `parse_outcome`, `engine`,
+    /// `content_hash`, `language`, `file_path`, `imports`, `exports`,
+    /// `references`, `go_package`, `jvm_package`, `go_build_constrained`,
+    /// `go_interface_methods`, plus only `calls dropped` diagnostics and
+    /// file-scoped `scope_locals`).
+    pub fn shed_post_resolution_fields(&mut self) {
+        let _ = std::mem::take(&mut self.calls);
+        let _ = std::mem::take(&mut self.literals);
+        let _ = std::mem::take(&mut self.clone_blocks);
+        self.source_code = None;
+
+        // `liveness.rs` only inspects diagnostics starting with `"calls dropped"`.
+        self.diagnostics
+            .retain(|line| line.starts_with("calls dropped"));
+        self.diagnostics.shrink_to_fit();
+
+        // `liveness.rs` only checks file-level `scope_locals` where `scope == file_path`.
+        let file_path = self.file_path.as_str();
+        self.scope_locals.retain(|(scope, _)| scope == file_path);
+        self.scope_locals.shrink_to_fit();
+
+        // Language-specific typing and resolution-only side tables.
+        let _ = std::mem::take(&mut self.scope_receivers);
+        let _ = std::mem::take(&mut self.kotlin_lambda_spans);
+        let _ = std::mem::take(&mut self.kotlin_fn_facts);
+        let _ = std::mem::take(&mut self.kotlin_call_type_args);
+        let _ = std::mem::take(&mut self.cpp_template_fn_facts);
+        let _ = std::mem::take(&mut self.cpp_call_type_args);
+        let _ = std::mem::take(&mut self.svelte_store_payloads);
+        let _ = std::mem::take(&mut self.swift_type_aliases);
+        let _ = std::mem::take(&mut self.go_method_params);
+        self.go_member_names = None;
+        self.go_facts = None;
+        let _ = std::mem::take(&mut self.rust_inline_modules);
+        self.rust_scope_facts = None;
+        let _ = std::mem::take(&mut self.rust_deref_targets);
+        let _ = std::mem::take(&mut self.rust_blanket_impl_params);
+        let _ = std::mem::take(&mut self.rust_implicit_calls);
+        let _ = std::mem::take(&mut self.rust_try_conversions);
+        let _ = std::mem::take(&mut self.local_bindings);
+        let _ = std::mem::take(&mut self.js_objects);
+        let _ = std::mem::take(&mut self.structural_shapes);
+        let _ = std::mem::take(&mut self.jvm_decls);
+        let _ = std::mem::take(&mut self.package_scopes);
+        let _ = std::mem::take(&mut self.local_extents);
+        let _ = std::mem::take(&mut self.decl_gaps);
+        let _ = std::mem::take(&mut self.recovered_decl_ranges);
+        let _ = std::mem::take(&mut self.dynamic_dispatch);
+        let _ = std::mem::take(&mut self.tu_private_statics);
+        self.java_facts = None;
+        let _ = std::mem::take(&mut self.cpp_usings);
+        let _ = std::mem::take(&mut self.cpp_namespace_scopes);
+        let _ = std::mem::take(&mut self.csharp_usings);
+        let _ = std::mem::take(&mut self.csharp_namespace_scopes);
+        self.csharp_project_root = None;
+        self.py_facts = None;
+        let _ = std::mem::take(&mut self.php_uses);
+        let _ = std::mem::take(&mut self.php_namespace_scopes);
+        let _ = std::mem::take(&mut self.process_invocations);
+        let _ = std::mem::take(&mut self.go_binary_hints);
+        let _ = std::mem::take(&mut self.embedded_assets);
+        let _ = std::mem::take(&mut self.http_client_calls);
+    }
+
     /// Whether `byte` falls inside any Kotlin `lambda_literal` span in this file.
     pub fn in_kotlin_lambda(&self, byte: usize) -> bool {
         self.kotlin_lambda_spans
@@ -4073,6 +4321,29 @@ impl Extraction {
             embedded_assets: Vec::new(),
             http_client_calls: Vec::new(),
         }
+    }
+
+    /// Strip heavy payload fields not read by `Resolver::index_extractions`
+    /// (`source_code`, `literals`, `diagnostics`, `routes`, `clone_blocks`,
+    /// seam-only fields, and symbol docstrings/body signatures/declaration
+    /// hashes) after the full `Extraction` has been staged to SQLite and
+    /// ingested into `SeamIndexState`.
+    pub fn into_index_projection(mut self) -> Self {
+        self.source_code = None;
+        self.literals = Vec::new();
+        self.diagnostics = Vec::new();
+        self.routes = Vec::new();
+        self.clone_blocks = Vec::new();
+        self.process_invocations = Vec::new();
+        self.go_binary_hints = Vec::new();
+        self.embedded_assets = Vec::new();
+        self.http_client_calls = Vec::new();
+        for sym in &mut self.symbols {
+            sym.docstring = None;
+            sym.body_signature = None;
+            sym.declaration_hash = None;
+        }
+        self
     }
 }
 
@@ -4746,6 +5017,8 @@ mod go_interface_exemption_tests {
             callee_name: "beta".to_string(),
             receiver_expr: None,
             receiver_chain: None,
+            receiver_kind: None,
+            receiver_dom_type: None,
             span: Span {
                 start_byte: 0,
                 end_byte: 4,

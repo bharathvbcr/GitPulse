@@ -392,6 +392,9 @@ impl Store {
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
+            scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
+            delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
+            latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -410,6 +413,27 @@ impl Store {
     pub fn set_trust_affected_resolution_scope(&self, trust: bool) {
         self.trust_affected_resolution_scope
             .store(trust, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Hint to the next `save_generation_*` call that `resolution` contains
+    /// only the affected-file slice (plus all `WiredTo` edges) rather than the
+    /// full corpus. Consumed and reset automatically by `save_generation_*`.
+    pub fn set_scoped_resolution_slice(&self, scoped: bool) {
+        self.scoped_resolution_slice
+            .store(scoped, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Number of `delta_file_state` rows decoded on this handle.
+    pub fn delta_file_state_rows_decoded(&self) -> u64 {
+        self.delta_file_state_rows_decoded
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Number of `file_payloads.extraction_json` rows decoded via full-corpus
+    /// `latest_extractions_until` on this handle.
+    pub fn latest_extractions_rows_decoded(&self) -> u64 {
+        self.latest_extractions_rows_decoded
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The file path this store was opened from, or `None` for an in-memory store.
@@ -637,6 +661,9 @@ impl Store {
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
+            scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
+            delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
+            latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1553,6 +1580,9 @@ impl Store {
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
+            scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
+            delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
+            latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1587,6 +1617,9 @@ impl Store {
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
+            scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
+            delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
+            latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }

@@ -136,6 +136,7 @@ impl KindTable {
                 "identifier"
                 | "shorthand_property_identifier"
                 | "property_identifier"
+                | "private_property_identifier"
                 | "field_identifier"
                 | "simple_identifier" => {
                     f |= flag::NAME_REF_NAME;

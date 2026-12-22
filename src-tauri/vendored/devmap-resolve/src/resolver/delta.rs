@@ -685,6 +685,7 @@ impl Resolver {
             return DeltaIndexOutcome::Applied {
                 mutated_buckets: BTreeSet::new(),
                 inert_values_changed: false,
+                resolver_mutated: false,
             };
         }
 
@@ -707,6 +708,7 @@ impl Resolver {
         // Pre-flight validation before mutating ANY table.
         let mut new_hashes: Vec<(u64, u64)> = Vec::with_capacity(changed.len());
         let mut prior_exts: Vec<&Extraction> = Vec::with_capacity(changed.len());
+        let mut surface_digests_changed = false;
         for ext in changed {
             let Some(old_digest) = self.file_surface_digests.get(&ext.file_path) else {
                 return DeltaIndexOutcome::FallbackRequired(format!(
@@ -755,13 +757,14 @@ impl Resolver {
                 ));
             }
             let new_exported_hash = compute_exported_names_hash(ext);
-            if new_exported_hash != old_digest.exported_names_hash
-                && self.is_glob_reexport_target(&ext.file_path)
-            {
-                return DeltaIndexOutcome::FallbackRequired(format!(
-                    "glob re-export target mutated: {}",
-                    ext.file_path
-                ));
+            if new_exported_hash != old_digest.exported_names_hash {
+                if self.is_glob_reexport_target(&ext.file_path) {
+                    return DeltaIndexOutcome::FallbackRequired(format!(
+                        "glob re-export target mutated: {}",
+                        ext.file_path
+                    ));
+                }
+                surface_digests_changed = true;
             }
             new_hashes.push((new_global_hash, new_exported_hash));
             prior_exts.push(prior_ext);
@@ -1450,9 +1453,13 @@ impl Resolver {
             &mut mutated,
         );
 
+        let mutated_buckets = Self::into_sorted_buckets(mutated);
+        let resolver_mutated =
+            !mutated_buckets.is_empty() || inert_values_changed || surface_digests_changed;
         DeltaIndexOutcome::Applied {
-            mutated_buckets: Self::into_sorted_buckets(mutated),
+            mutated_buckets,
             inert_values_changed,
+            resolver_mutated,
         }
     }
 }

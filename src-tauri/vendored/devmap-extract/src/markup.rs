@@ -272,6 +272,8 @@ impl<'a> Collector<'a> {
             callee_name: callee.to_string(),
             receiver_expr: None,
             receiver_chain: None,
+            receiver_kind: None,
+            receiver_dom_type: None,
             span,
         });
     }

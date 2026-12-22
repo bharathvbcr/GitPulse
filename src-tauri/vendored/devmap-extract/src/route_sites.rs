@@ -52,7 +52,7 @@ fn patterns() -> &'static SitePatterns {
 
 /// One indexed HTTP client call site row (or unreadable-shape marker row when
 /// `url` is empty and `unreadable_count > 0`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScannedRouteSiteRow {
     /// 1-indexed line number in the file.
     pub line: usize,
@@ -70,7 +70,7 @@ pub struct ScannedRouteSiteRow {
 }
 
 /// All HTTP client call site rows extracted from a single source file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScannedRouteSites {
     /// Byte length of the scanned source text.
     pub source_bytes: u64,

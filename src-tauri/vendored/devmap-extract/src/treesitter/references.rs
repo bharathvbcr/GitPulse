@@ -29,6 +29,7 @@ pub(super) fn maybe_push_name_reference(
         "identifier"
         | "shorthand_property_identifier"
         | "property_identifier"
+        | "private_property_identifier"
         | "field_identifier"
         | "simple_identifier" => ReferenceKind::Name,
         _ => return,
@@ -195,7 +196,12 @@ fn maybe_push_name_reference_inner(
     // `is_user_ident` stays ASCII: other languages, and the test that pins
     // it, reject non-ASCII text. Rust identifiers are Unicode letters, so
     // `self::帮助` was dropped here and the binder never saw a Name reference.
-    if !is_user_ident(&name) && !rust_reference_ident(lang, &name) {
+    // JS/TS ES2022 private class fields (`#field`) start with `#` and are
+    // admitted only for JavaScript/TypeScript/TSX via `js_private_property_ident`.
+    if !is_user_ident(&name)
+        && !rust_reference_ident(lang, &name)
+        && !js_private_property_ident(lang, &name)
+    {
         return;
     }
     // X40. `_` in **type position** is the inferred-type placeholder — Rust's
@@ -656,6 +662,28 @@ pub(crate) fn rust_reference_ident(lang: &str, name: &str) -> bool {
         && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
 }
 
+/// Whether `name` is an ES2022 private class field/method identifier (`#foo`)
+/// that [`is_user_ident`] refused because of its leading `#`.
+///
+/// Scoped to JavaScript, TypeScript, and TSX so non-JS languages stay on the
+/// ASCII [`is_user_ident`] predicate. The suffix after `#` must itself satisfy
+/// [`is_user_ident`] (rejecting bare `#`, `##foo`, `#9foo`, `#foo-bar`, etc.).
+pub(crate) fn js_private_property_ident(lang: &str, name: &str) -> bool {
+    matches!(lang, "javascript" | "typescript" | "tsx")
+        && name.strip_prefix('#').is_some_and(is_user_ident)
+}
+
+/// Whether `kind` is a JS/TS class or member property identifier syntax node
+/// (`property_identifier` or ES2022 `private_property_identifier`).
+pub(crate) fn is_js_property_ident_kind(kind: &str) -> bool {
+    matches!(kind, "property_identifier" | "private_property_identifier")
+}
+
+/// Whether `name` is a valid JS/TS class property name (ordinary or `#private`).
+pub(crate) fn is_js_property_ident(name: &str) -> bool {
+    is_user_ident(name) || name.strip_prefix('#').is_some_and(is_user_ident)
+}
+
 /// Whether `needle` lies inside the first child of `parent` on `field`.
 ///
 /// Deliberately the *first*, not all of them. Several grammars put more than one
@@ -1114,6 +1142,7 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
             || field_contains(parent, "alias", node)
             || field_contains(parent, "parameter", node)
             || field_contains(parent, "pattern", node)
+            || (parent.kind() == "field_definition" && field_contains(parent, "property", node))
         {
             return true;
         }

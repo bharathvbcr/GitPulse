@@ -94,6 +94,8 @@ pub fn extract_shell_call(
         // with member access, which this is not.
         receiver_expr,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(node),
     });
 }

@@ -59,20 +59,12 @@ impl Resolver {
         self.emit_contract_edges_inner(extractions, false, edges);
     }
 
-    fn emit_contract_edges_inner(
-        &self,
-        extractions: &[Extraction],
-        emit_synthetic_nodes: bool,
-        edges: &mut Vec<ResolvedEdge>,
-    ) {
-        if self.contracts.is_empty() {
-            return;
-        }
-
+    pub(super) fn contract_matcher(&self) -> ContractMatcher<'_> {
         let mut contract_by_path: BTreeMap<&str, String> = BTreeMap::new();
         let mut contract_filenames: BTreeSet<&str> = BTreeSet::new();
         let mut id_counts: BTreeMap<&str, usize> = BTreeMap::new();
         let mut id_target: BTreeMap<&str, String> = BTreeMap::new();
+        let mut synthetic_nodes: Vec<String> = Vec::with_capacity(self.contracts.len());
 
         for contract in &self.contracts {
             let node_id = contract_node_id(&contract.path);
@@ -86,111 +78,148 @@ impl Resolver {
                 *id_counts.entry(id.as_str()).or_insert(0) += 1;
                 id_target.insert(id.as_str(), node_id.clone());
             }
-
-            // Materialize the synthetic structural contract node so every
-            // indexed contract artifact is present in `code_graph.json` even
-            // when no consumer references it yet.
-            if emit_synthetic_nodes {
-                edges.push(ResolvedEdge::resolved(
-                    node_id.clone(),
-                    node_id.clone(),
-                    node_id.clone(),
-                    node_id.clone(),
-                    EdgeKind::Defines,
-                    Arc::new(Resolution::Structural {
-                        target_symbol: node_id.clone(),
-                        target_file: node_id,
-                    }),
-                    Some("Shared protocol/schema contract boundary node".to_string()),
-                ));
-            }
+            synthetic_nodes.push(node_id);
         }
 
-        // Only bind by contract ID when it uniquely identifies one contract.
         let contract_by_unique_id: BTreeMap<&str, String> = id_target
             .into_iter()
             .filter(|(id, _)| id_counts.get(id).copied() == Some(1))
             .collect();
 
+        ContractMatcher {
+            contract_by_path,
+            contract_filenames,
+            contract_by_unique_id,
+            synthetic_nodes,
+        }
+    }
+
+    fn emit_contract_edges_inner(
+        &self,
+        extractions: &[Extraction],
+        emit_synthetic_nodes: bool,
+        edges: &mut Vec<ResolvedEdge>,
+    ) {
+        if self.contracts.is_empty() {
+            return;
+        }
+        let matcher = self.contract_matcher();
+        if emit_synthetic_nodes {
+            matcher.emit_synthetic_nodes(edges);
+        }
         for ext in extractions {
-            if ext.literals.is_empty() {
+            matcher.emit_for_file(ext, edges);
+        }
+    }
+}
+
+pub(super) struct ContractMatcher<'a> {
+    contract_by_path: BTreeMap<&'a str, String>,
+    contract_filenames: BTreeSet<&'a str>,
+    contract_by_unique_id: BTreeMap<&'a str, String>,
+    synthetic_nodes: Vec<String>,
+}
+
+impl<'a> ContractMatcher<'a> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.synthetic_nodes.is_empty()
+    }
+
+    pub(super) fn emit_synthetic_nodes(&self, edges: &mut Vec<ResolvedEdge>) {
+        for node_id in &self.synthetic_nodes {
+            edges.push(ResolvedEdge::resolved(
+                node_id.clone(),
+                node_id.clone(),
+                node_id.clone(),
+                node_id.clone(),
+                EdgeKind::Defines,
+                Arc::new(Resolution::Structural {
+                    target_symbol: node_id.clone(),
+                    target_file: node_id.clone(),
+                }),
+                Some("Shared protocol/schema contract boundary node".to_string()),
+            ));
+        }
+    }
+
+    pub(super) fn emit_for_file(&self, ext: &Extraction, edges: &mut Vec<ResolvedEdge>) {
+        if self.synthetic_nodes.is_empty() || ext.literals.is_empty() {
+            return;
+        }
+        let mut matched_contracts: BTreeSet<String> = BTreeSet::new();
+        let mut by_line: BTreeMap<u32, Vec<(usize, &str)>> = BTreeMap::new();
+
+        for lit in &ext.literals {
+            if lit.in_cfg_test {
                 continue;
             }
-            let mut matched_contracts: BTreeSet<String> = BTreeSet::new();
-            let mut by_line: BTreeMap<u32, Vec<(usize, &str)>> = BTreeMap::new();
-
-            for lit in &ext.literals {
-                if lit.in_cfg_test {
-                    continue;
-                }
-                let value = lit.value.as_str();
-                if let Some(node_id) = contract_by_unique_id.get(value) {
-                    matched_contracts.insert(node_id.clone());
-                } else if let Some(node_id) =
-                    resolve_path_literal(&ext.file_path, value, &contract_by_path)
-                {
-                    matched_contracts.insert(node_id);
-                }
-                by_line
-                    .entry(lit.line)
-                    .or_default()
-                    .push((lit.start_byte, value));
+            let value = lit.value.as_str();
+            if let Some(node_id) = self.contract_by_unique_id.get(value) {
+                matched_contracts.insert(node_id.clone());
+            } else if let Some(node_id) =
+                resolve_path_literal(&ext.file_path, value, &self.contract_by_path)
+            {
+                matched_contracts.insert(node_id);
             }
+            by_line
+                .entry(lit.line)
+                .or_default()
+                .push((lit.start_byte, value));
+        }
 
-            // Recognize multi-segment path joins on the same line, such as
-            // Go `filepath.Join("..", "..", "protocols", "devmap", "stdio.v1.json")`.
-            for mut line_literals in by_line.into_values() {
-                if line_literals.len() < 2 {
+        // Recognize multi-segment path joins on the same line, such as
+        // Go `filepath.Join("..", "..", "protocols", "devmap", "stdio.v1.json")`.
+        for mut line_literals in by_line.into_values() {
+            if line_literals.len() < 2 {
+                continue;
+            }
+            if !line_literals
+                .iter()
+                .any(|(_, val)| self.contract_filenames.contains(*val))
+            {
+                continue;
+            }
+            line_literals.sort_by_key(|(start_byte, _)| *start_byte);
+            for end in 0..line_literals.len() {
+                if !self.contract_filenames.contains(line_literals[end].1) {
                     continue;
                 }
-                if !line_literals
-                    .iter()
-                    .any(|(_, val)| contract_filenames.contains(*val))
-                {
-                    continue;
-                }
-                line_literals.sort_by_key(|(start_byte, _)| *start_byte);
-                for end in 0..line_literals.len() {
-                    if !contract_filenames.contains(line_literals[end].1) {
-                        continue;
+                let earliest = end.saturating_sub(MAX_PATH_JOIN_SEGMENTS - 1);
+                for start in (earliest..end).rev() {
+                    if !is_path_join_segment(line_literals[start].1) {
+                        break;
                     }
-                    let earliest = end.saturating_sub(MAX_PATH_JOIN_SEGMENTS - 1);
-                    for start in (earliest..end).rev() {
-                        if !is_path_join_segment(line_literals[start].1) {
-                            break;
-                        }
-                        let joined: String = line_literals[start..=end]
-                            .iter()
-                            .map(|(_, seg)| *seg)
-                            .collect::<Vec<_>>()
-                            .join("/");
-                        if let Some(node_id) =
-                            resolve_path_literal(&ext.file_path, &joined, &contract_by_path)
-                        {
-                            matched_contracts.insert(node_id);
-                            break;
-                        }
+                    let joined: String = line_literals[start..=end]
+                        .iter()
+                        .map(|(_, seg)| *seg)
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if let Some(node_id) =
+                        resolve_path_literal(&ext.file_path, &joined, &self.contract_by_path)
+                    {
+                        matched_contracts.insert(node_id);
+                        break;
                     }
                 }
             }
+        }
 
-            for contract_node in matched_contracts {
-                let contract_path = contract_node
-                    .strip_prefix(CONTRACT_NODE_PREFIX)
-                    .unwrap_or(&contract_node);
-                edges.push(ResolvedEdge::resolved(
-                    ext.file_path.clone(),
-                    contract_node.clone(),
-                    ext.file_path.clone(),
-                    contract_node.clone(),
-                    EdgeKind::DependsOn,
-                    Arc::new(Resolution::Structural {
-                        target_symbol: contract_node.clone(),
-                        target_file: contract_node.clone(),
-                    }),
-                    Some(format!("Contract reference: {contract_path}")),
-                ));
-            }
+        for contract_node in matched_contracts {
+            let contract_path = contract_node
+                .strip_prefix(CONTRACT_NODE_PREFIX)
+                .unwrap_or(&contract_node);
+            edges.push(ResolvedEdge::resolved(
+                ext.file_path.clone(),
+                contract_node.clone(),
+                ext.file_path.clone(),
+                contract_node.clone(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract_node.clone(),
+                    target_file: contract_node.clone(),
+                }),
+                Some(format!("Contract reference: {contract_path}")),
+            ));
         }
     }
 }

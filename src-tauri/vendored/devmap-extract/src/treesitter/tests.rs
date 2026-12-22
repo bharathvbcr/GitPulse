@@ -4685,3 +4685,175 @@ pub fn sibling_concrete(x: T) -> T {
         );
     }
 }
+
+#[test]
+fn es_private_fields_emit_name_refs_and_receiver_bindings() {
+    let ts_src = r#"
+class Cache {
+    clear(): void {}
+}
+
+export class Store {
+    #started = false;
+    #buffer = new Map<string, number>();
+    #cache: Cache;
+    #items = [];
+    #unused = 0;
+
+    constructor() {
+        this.#cache = new Cache();
+    }
+
+    run(): boolean {
+        this.#started = true;
+        this.#buffer.set("k", 1);
+        this.#cache.clear();
+        this.#items.push(1);
+        return this.#started;
+    }
+}
+"#;
+    let ext = extract_treesitter("src/store.ts", "typescript", ts_src);
+
+    // Used #private fields must emit Name references with receiver `this`.
+    for used in ["#started", "#buffer", "#cache", "#items"] {
+        assert!(
+            ext.references.iter().any(|r| {
+                r.kind == ReferenceKind::Name
+                    && r.name == used
+                    && r.receiver_expr.as_deref() == Some("this")
+            }),
+            "expected Name reference for {used} with receiver `this`: {:?}",
+            ext.references
+        );
+    }
+
+    // Read vs write access modes are distinguished on `#started`.
+    assert!(
+        ext.references.iter().any(|r| {
+            r.kind == ReferenceKind::Name
+                && r.name == "#started"
+                && r.access_mode == Some(AccessMode::Write)
+        }),
+        "expected Write access mode on `this.#started = true`: {:?}",
+        ext.references
+    );
+    assert!(
+        ext.references.iter().any(|r| {
+            r.kind == ReferenceKind::Name
+                && r.name == "#started"
+                && r.access_mode == Some(AccessMode::Read)
+        }),
+        "expected Read access mode on `return this.#started`: {:?}",
+        ext.references
+    );
+
+    // Unused #private field must NOT emit a self-reference from its declaration.
+    assert!(
+        !ext.references
+            .iter()
+            .any(|r| r.kind == ReferenceKind::Name && r.name == "#unused"),
+        "unused #private field declaration must not self-reference: {:?}",
+        ext.references
+    );
+
+    // Receiver type / initializer bindings for `this.#<field>`.
+    assert!(
+        ext.references.iter().any(|r| {
+            r.kind == ReferenceKind::Constructor
+                && r.name == "Map"
+                && r.assigned_to.as_deref() == Some("this.#buffer")
+        }),
+        "expected Constructor binding for `this.#buffer = new Map(...)`: {:?}",
+        ext.references
+    );
+    assert!(
+        ext.references.iter().any(|r| {
+            r.kind == ReferenceKind::Type
+                && r.name == "Cache"
+                && r.assigned_to.as_deref() == Some("this.#cache")
+        }),
+        "expected Type binding for `#cache: Cache`: {:?}",
+        ext.references
+    );
+    assert!(
+        ext.references.iter().any(|r| {
+            r.kind == ReferenceKind::Constructor
+                && r.name == "Cache"
+                && r.assigned_to.as_deref() == Some("this.#cache")
+        }),
+        "expected Constructor assignment binding for `this.#cache = new Cache()`: {:?}",
+        ext.references
+    );
+    assert!(
+        ext.references.iter().any(|r| {
+            r.kind == ReferenceKind::Type
+                && r.name == "Array"
+                && r.assigned_to
+                    .as_deref()
+                    .is_some_and(|slot| slot.starts_with("this.#items"))
+        }),
+        "expected literal Array binding for `#items = []`: {:?}",
+        ext.references
+    );
+
+    // JavaScript `field_definition` uses the `property` field name instead of `name`.
+    let js_src = r#"
+export class Counter {
+    #count = 0;
+    #unusedJs = 1;
+    inc() {
+        this.#count += 1;
+        return this.#count;
+    }
+}
+"#;
+    let js_ext = extract_treesitter("src/counter.js", "javascript", js_src);
+    assert!(
+        js_ext.references.iter().any(|r| {
+            r.kind == ReferenceKind::Name
+                && r.name == "#count"
+                && r.receiver_expr.as_deref() == Some("this")
+        }),
+        "expected JS Name reference for `#count`: {:?}",
+        js_ext.references
+    );
+    assert!(
+        !js_ext
+            .references
+            .iter()
+            .any(|r| r.kind == ReferenceKind::Name && r.name == "#unusedJs"),
+        "unused JS #private field declaration must not self-reference: {:?}",
+        js_ext.references
+    );
+}
+
+#[test]
+fn js_private_property_ident_is_js_ts_scoped_and_preserves_is_user_ident() {
+    for valid in ["#started", "#_hidden", "#$slot", "#buffer2"] {
+        assert!(
+            !is_user_ident(valid),
+            "is_user_ident must stay ASCII-without-# for {valid:?}"
+        );
+        for lang in ["javascript", "typescript", "tsx"] {
+            assert!(
+                js_private_property_ident(lang, valid),
+                "expected {valid:?} accepted for {lang}"
+            );
+        }
+        for other in ["rust", "python", "go", "java", "swift", "c", "cpp"] {
+            assert!(
+                !js_private_property_ident(other, valid),
+                "expected {valid:?} rejected for non-JS language {other}"
+            );
+        }
+    }
+    for invalid in [
+        "", "#", "##double", "#9digit", "#a-b", "#a b", "plain", "#帮助",
+    ] {
+        assert!(
+            !js_private_property_ident("typescript", invalid),
+            "expected {invalid:?} rejected by js_private_property_ident"
+        );
+    }
+}
