@@ -32,7 +32,7 @@ import { MergeTeardownFailure, readMergeTeardownError } from "../branches/mergeT
 import { MERGE_MODES } from "../branches/mergeSelection";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
-import { parseSubmoduleList } from "../repos/submodules";
+import { submoduleLossNote } from "../repos/submodules";
 import { formatError } from "../ui/formatError";
 import { plural } from "../format";
 import { isAttemptWorktree } from "./taskSessions";
@@ -131,17 +131,6 @@ function failureOf(outcome: MutationOutcome): unknown {
 function changesClause(dirty: number | null): string {
   if (dirty === null) return "Its uncommitted changes couldn't be counted, so only a clean removal is tried.";
   return dirty > 0 ? `${plural(dirty, "uncommitted file")} in it will be lost.` : "It has no uncommitted changes.";
-}
-
-/**
- * What a forced removal also deletes and the count of files does not say. Said
- * too when the submodules could not be listed: Git fails on a repository that
- * was committed without being set up as a submodule.
- */
-async function submoduleClause(path: string): Promise<string> {
-  const listed = await invoke<unknown>("cmd_list_submodules", { repoPath: path }).then(parseSubmoduleList, () => null);
-  if (listed && !listed.failed && !listed.truncated && listed.submodules.length === 0) return "";
-  return " Commits in its submodules are deleted too, so push the ones you need first.";
 }
 
 async function closeStranded(path: string): Promise<void> {
@@ -731,10 +720,10 @@ export async function discardAttemptWorktree(run: AttemptRef): Promise<WorktreeA
   const { own } = await listingFor(root, run.cwd);
   const dirty = own.dirty_files;
   const force = dirty !== null && dirty > 0;
-  const submodules = force ? await submoduleClause(run.cwd) : "";
+  const submodules = force ? await submoduleLossNote(run.cwd) : null;
   const approved = await askConfirm({
     title: "Discard this worktree?",
-    message: `Removes the worktree at ${run.cwd}. ${changesClause(dirty)}${submodules}${own.branch ? ` Its branch ${own.branch} is deleted only if it has no unmerged commits.` : ""}`,
+    message: `Removes the worktree at ${run.cwd}. ${changesClause(dirty)}${submodules ? ` ${submodules}` : ""}${own.branch ? ` Its branch ${own.branch} is deleted only if it has no unmerged commits.` : ""}`,
     confirmLabel: force ? `Discard ${plural(dirty, "file")}` : "Discard worktree",
     destructive: true,
   });
