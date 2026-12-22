@@ -198,13 +198,13 @@ pub(crate) mod test_seam {
     }
 
     /// A recursive watch on `root` for as long as the guard lives.
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     pub(crate) struct Armed {
         root: PathBuf,
         pub(crate) filter: Arc<EventFilter>,
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     impl Drop for Armed {
         fn drop(&mut self) {
             self.filter.skip().end();
@@ -215,7 +215,7 @@ pub(crate) mod test_seam {
         }
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     pub(crate) fn arm(root: &Path) -> Armed {
         let root = root.canonicalize().expect("an armed root exists");
         let filter = EventFilter::new(Some(&root), Vec::new(), notify::RecursiveMode::Recursive);

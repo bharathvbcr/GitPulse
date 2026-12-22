@@ -13,6 +13,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
+#[cfg(unix)]
 use waylode_lib::engine::worktree::{list_worktrees_lite, WorktreeInfo};
 use waylode_lib::insights::merge_conflicts::{
     committed_divergence_for_path, committed_divergence_for_repo,
@@ -33,6 +34,7 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 struct CliWorktree {
     path: String,
@@ -44,6 +46,7 @@ struct CliWorktree {
     is_prunable: bool,
 }
 
+#[cfg(unix)]
 fn cli_worktrees(repo: &Path) -> Vec<CliWorktree> {
     let raw = git_stdout(repo, &["worktree", "list", "--porcelain", "-z"]);
     let mut out = Vec::new();
@@ -91,6 +94,7 @@ fn cli_worktrees(repo: &Path) -> Vec<CliWorktree> {
     out
 }
 
+#[cfg(unix)]
 fn project(list: &[WorktreeInfo]) -> Vec<CliWorktree> {
     list.iter()
         .map(|w| CliWorktree {

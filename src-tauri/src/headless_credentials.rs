@@ -22,6 +22,7 @@
 use crate::secitem::GenericPasswords;
 use base64::Engine;
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
@@ -533,14 +534,14 @@ pub fn read_forge_token(service: &str, account: &str) -> Result<Option<Zeroizing
     Ok(None)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn reset_fd_secrets_for_test() {
     if let Ok(mut guard) = fd_store().write() {
         guard.clear();
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn seed_fd_secrets_for_test(entries: &[(&str, &str)]) {
     if let Ok(mut guard) = fd_store().write() {
         guard.clear();

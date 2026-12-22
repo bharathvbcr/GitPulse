@@ -2109,7 +2109,6 @@ pub fn format_outcome_text(outcome: &PluginOutcome) -> String {
 mod tests {
     use super::*;
     use crate::agent_connect::CliRun;
-    use crate::procguard::LockedSpawn;
     use std::cell::RefCell;
 
     #[derive(Clone, Debug)]
@@ -2845,6 +2844,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cursor_hooks_rewrites_waylode_hook_path_and_runs_without_path() {
+        use crate::procguard::LockedSpawn as _;
         use std::os::unix::fs::PermissionsExt as _;
         use std::process::Command;
 

@@ -3957,7 +3957,7 @@ mod diff_stamp {
         evict_all()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct DiffStampStats {
         pub len: usize,
@@ -3967,7 +3967,7 @@ mod diff_stamp {
         pub evictions: u64,
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn stats() -> DiffStampStats {
         let state = table().lock().unwrap_or_else(PoisonError::into_inner);
         DiffStampStats {
@@ -3979,7 +3979,7 @@ mod diff_stamp {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn reset_for_tests() {
         let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
         state.entries.clear();
@@ -3990,7 +3990,7 @@ mod diff_stamp {
         ACTIVE_WORKTREES.store(DIFF_STAMP_FLOOR, std::sync::atomic::Ordering::Relaxed);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn contains_worktree(dir: &Path) -> bool {
         let k = key(dir);
         table()

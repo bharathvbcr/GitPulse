@@ -62,6 +62,7 @@ fn bridge_receipt_writes_0600_preserves_config_is_replay_safe_and_refuses_symlin
     );
 
     let receipt_path = config_dir.join(MIGRATION_STATE_FILE);
+    assert!(receipt_path.is_file(), "the receipt must be on disk");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

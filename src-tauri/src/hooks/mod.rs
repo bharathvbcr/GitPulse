@@ -1588,7 +1588,7 @@ fn format_cross_worktree_holder(holder: &CrossWorktreeClaimHolder) -> String {
 /// Safety invariant: NEVER returns `post_bypass_deny` on `owner_unknown`, a
 /// degraded/unreadable claim store, a dead session, or an expired (`>= 5 min`)
 /// claim — always fails open to `Ask` or notice.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn shared_checkout_guard_decision(
     facts: &CollisionFacts,
     claims: &ClaimNotices,

@@ -12,9 +12,8 @@
 
 use super::error::{Code, RunnerRefusal};
 use super::registry::Tools;
-use super::ssh::{self, SshEnv};
+use super::ssh::SshEnv;
 use super::transport;
-use std::sync::Arc;
 
 /// Which remote session transport a runner uses, derived from its recorded [`Tools`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +64,7 @@ pub fn select_transport(tools: &Tools) -> Result<SessionTransport<'_>, RunnerRef
 
 #[cfg(unix)]
 mod unix_client {
+    use super::super::ssh;
     use super::*;
     use crate::terminal::host::proto::{
         self, Envelope, Hello, HostFrame, Request, SpawnReply, PROTOCOL,
@@ -78,7 +78,7 @@ mod unix_client {
     use std::io::{BufReader, Read, Write};
     use std::process::{Child, ChildStdin};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{mpsc, Mutex, PoisonError};
+    use std::sync::{mpsc, Arc, Mutex, PoisonError};
     use std::thread;
     use std::time::Duration;
 
