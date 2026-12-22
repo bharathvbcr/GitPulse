@@ -1314,7 +1314,18 @@ fn acquire_bus_file_lock(
     let lock_path = lanes_dir.join(BUS_LOCK_FILE);
     let file = match open_lock_file(&lock_path, create_dir) {
         Ok(f) => f,
-        Err(e) if !create_dir && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if !create_dir && e.kind() == std::io::ErrorKind::NotFound => {
+            // Windows says "not found" below a regular file, too, where Unix says "not a
+            // directory": that state cannot be read, which is not state never written.
+            if let Some(blocker) = crate::insights::claims::file_in_the_way(&lock_path) {
+                return Err(CommandError::from(format!(
+                    "cannot open coordination lock {}: {} is not a directory",
+                    lock_path.display(),
+                    blocker.display()
+                )));
+            }
+            return Ok(None);
+        }
         Err(e) => {
             return Err(CommandError::from(format!(
                 "cannot open coordination lock {}: {e}",
