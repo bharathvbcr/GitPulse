@@ -238,6 +238,25 @@ impl Fixture {
         crate::desktop::updater::load_channel_from(&self.context.channel_path).unwrap()
     }
 
+    async fn check(
+        &self,
+        channel: Option<ReleaseChannel>,
+        manual: bool,
+    ) -> (UpdateCheck, UpdaterSessionState) {
+        let session = UpdaterSessionState::new();
+        let check = check_in(
+            &self.context,
+            &session,
+            |_| {},
+            channel,
+            manual,
+            false,
+            NO_ENTITLEMENT,
+        )
+        .await;
+        (check, session)
+    }
+
     async fn download(&self, channel: ReleaseChannel, url: String) -> UpdaterError {
         let target = VerifiedUpdaterTarget {
             version: "99.0.0".into(),
@@ -286,7 +305,7 @@ async fn an_oss_check_and_download_send_no_token_and_never_reach_the_broker() {
         policy(|p| p.custom_update_base_url = Some(format!("{}/", mirror.base_url))),
     );
     for channel in [None, Some(ReleaseChannel::OssBeta)] {
-        check_in(&install.context, channel, true, false, NO_ENTITLEMENT).await;
+        install.check(channel, true).await;
     }
     let payload = format!("{}/payload", mirror.base_url);
     let refused = install.download(ReleaseChannel::OssStable, payload).await;
@@ -315,9 +334,14 @@ async fn a_policy_that_disables_updates_sends_nothing_on_any_channel() {
                 matches!(set, Err(UpdaterError::UpdatesDisabledByPolicy(_))),
                 "{set:?}"
             );
-            let check =
-                check_in(&install.context, Some(channel), true, false, NO_ENTITLEMENT).await;
-            assert!(!check.checked, "{check:?}");
+            // A manual check, then the background one startup makes.
+            for manual in [true, false] {
+                let (check, session) = install.check(Some(channel), manual).await;
+                assert!(!check.checked, "{check:?}");
+                assert!(session.cached_verified_target().is_none());
+                let status = session.last_status().expect("the refusal is reported");
+                assert_eq!(status.phase, UpdaterSessionPhase::Error);
+            }
             let url = format!("{}/v1/updates/download/payload", broker.base_url);
             let download = install.download(channel, url).await;
             assert!(
@@ -345,7 +369,7 @@ async fn a_labs_channel_sends_the_token_to_the_broker_once_per_question() {
     assert_eq!(broker.seen().requests, [authorized("/v1/entitlement")]);
 
     // On Labs a check asks again, then fetches the manifest from the broker.
-    check_in(&install.context, None, true, false, NO_ENTITLEMENT).await;
+    install.check(None, true).await;
     assert_eq!(
         broker.seen().requests[1..],
         [
@@ -385,7 +409,7 @@ async fn leaving_labs_asks_the_broker_so_a_revoked_account_can_go_back() {
         policy(|p| p.custom_update_base_url = Some(format!("{}/", mirror.base_url))),
     );
     let oss = Some(ReleaseChannel::OssStable);
-    check_in(&install.context, oss, true, false, NO_ENTITLEMENT).await;
+    install.check(oss, true).await;
     assert_eq!(broker.seen().requests, [authorized("/v1/entitlement")]);
     let mirrored = mirror.seen().requests;
     assert_eq!(mirrored.len(), 1, "{mirrored:?}");

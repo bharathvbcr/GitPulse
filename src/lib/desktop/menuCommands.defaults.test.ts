@@ -174,4 +174,59 @@ describe("Check for Updates from the menu", () => {
     await checkUpdatesFromMenu();
     expect(success).toHaveBeenCalledTimes(1);
   });
+
+  it("opens Settings Updates directly when self_swap_supported is true", async () => {
+    const action = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
+    const dispatchSpy = vi.fn();
+    vi.stubGlobal("window", { dispatchEvent: dispatchSpy });
+    invokeMock.mockResolvedValueOnce({
+      current_version: "1.0.0",
+      channel: "oss-stable",
+      track: "oss",
+      config_path: "/tmp/channel.json",
+      ptyd_preserves_terminals: true,
+      install_kind: "mac_os_app_bundle",
+      self_swap_supported: true,
+    });
+    checkMock.mockResolvedValue(result());
+
+    try {
+      await checkUpdatesFromMenu();
+
+      expect(invokeMock).toHaveBeenCalledWith("cmd_updater_channel_status");
+      expect(action).toHaveBeenCalledTimes(1);
+      const [, label, onClick] = action.mock.calls[0]!;
+      expect(label).toBe("Open Updates");
+      (onClick as () => void)();
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "waylode:open-settings",
+          detail: { section: "updates" },
+        }),
+      );
+      expect(openMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("falls back to View release when self_swap_supported is false", async () => {
+    const action = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
+    invokeMock.mockResolvedValueOnce({
+      current_version: "1.0.0",
+      channel: "oss-stable",
+      track: "oss",
+      config_path: "/tmp/channel.json",
+      ptyd_preserves_terminals: true,
+      install_kind: "package_managed_deb",
+      self_swap_supported: false,
+    });
+    checkMock.mockResolvedValue(result());
+
+    await checkUpdatesFromMenu();
+
+    expect(action).toHaveBeenCalledTimes(1);
+    const [, label] = action.mock.calls[0]!;
+    expect(label).toBe("View release");
+  });
 });

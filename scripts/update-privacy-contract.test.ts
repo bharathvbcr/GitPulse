@@ -109,7 +109,7 @@ const crate = Object.fromEntries(
 describe("update check privacy contract", () => {
   // The one function that fetches a channel manifest; the other entry points
   // delegate to it.
-  const fetchBody = bodyOf(updater, "pub async fn check_channel_manifest_under_policy_async(");
+  const fetchBody = bodyOf(updater, "pub async fn check_channel_manifest_under_policy_with_target_async(");
   const urlBody = bodyOf(updater, "pub fn validate_updater_url(");
   const clientBody = bodyOf(updater, "pub fn updater_http_client(");
   const curlHeadBody = bodyOf(release, "fn curl_head_args_with_timeout(");

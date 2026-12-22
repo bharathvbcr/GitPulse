@@ -110,22 +110,7 @@ export const ORPHAN_ALLOWLIST = Object.freeze({});
  * non-empty justification; any command that becomes reachable or is deleted
  * immediately fails as a stale allowlist entry.
  */
-export const UNREACHABLE_WRAPPER_ALLOWLIST = Object.freeze({
-  cmd_updater_apply:
-    "Tracked under self-updater UI wiring; wrapper in src/lib/updates/updaterClient.ts is staged ahead of UI controls.",
-  cmd_updater_channel_status:
-    "Tracked under self-updater UI wiring; wrapper in src/lib/updates/updaterClient.ts is staged ahead of UI controls.",
-  cmd_updater_check:
-    "Tracked under self-updater UI wiring; wrapper in src/lib/updates/updaterClient.ts is staged ahead of UI controls.",
-  cmd_updater_download_and_stage:
-    "Tracked under self-updater UI wiring; wrapper in src/lib/updates/updaterClient.ts is staged ahead of UI controls.",
-  cmd_updater_readiness:
-    "Tracked under self-updater UI wiring; wrapper in src/lib/updates/updaterClient.ts is staged ahead of UI controls.",
-  cmd_updater_rollback:
-    "Tracked under self-updater UI wiring; wrapper in src/lib/updates/updaterClient.ts is staged ahead of UI controls.",
-  cmd_updater_set_channel:
-    "Tracked under self-updater UI wiring; wrapper in src/lib/updates/updaterClient.ts is staged ahead of UI controls.",
-});
+export const UNREACHABLE_WRAPPER_ALLOWLIST = Object.freeze({});
 
 // "coverage" is deliberately absent: src/lib/coverage holds production invoke
 // sites, while vitest's coverage/ output lives at the repo root, which is

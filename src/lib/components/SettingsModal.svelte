@@ -61,6 +61,7 @@
   import { copyText } from "../desktop/clipboard";
   import { APP_VERSION } from "../diagnostics/diagnostics";
   import {
+    RELEASES_URL,
     checkForAppUpdate,
     describeInstallGuidance,
     describeUpdateCheck,
@@ -68,10 +69,25 @@
     isBetaVersion,
     isDismissed,
     lastUpdateCheck,
+    updateChannelMatches,
     updateCheckInFlight,
     type UpdateCheck,
     type UpdateStatus,
   } from "../updates/updateCheck";
+  import {
+    OSS_RELEASE_CHANNELS,
+    applyStagedUpdate,
+    getUpdaterChannelStatus,
+    getUpdaterReadiness,
+    onUpdaterStatusChanged,
+    rollbackLastUpdateSwap,
+    setUpdaterChannel,
+    stageVerifiedUpdate,
+    updaterStatusEvent,
+    type OssReleaseChannel,
+    type UpdaterChannelStatus,
+    type UpdateReadiness,
+  } from "../updates/updaterClient";
   import { openExternal } from "../desktop/openExternal";
   import { formatError } from "../ui/formatError";
   import { askConfirm } from "../stores/modalStore";
@@ -709,7 +725,7 @@
   let displayedUpdate = $derived.by(() => {
     const candidate = manualUpdateResult ?? $lastUpdateCheck;
     if (!candidate) return null;
-    if (candidate.channel && candidate.channel !== activeUpdateChannel) return null;
+    if (!updateChannelMatches(candidate.channel, activeUpdateChannel)) return null;
     return candidate;
   });
   let updateStatus = $derived<UpdateStatus | null>(
@@ -732,6 +748,30 @@
     $interfaceStore.lastUpdateCheckAt > 0
       ? new Date($interfaceStore.lastUpdateCheckAt).toLocaleString()
       : "Never",
+  );
+  let updaterChannelInfo = $state<UpdaterChannelStatus | null>(null);
+  let updaterReadiness = $state<UpdateReadiness | null>(null);
+  let updaterActionBusy = $state(false);
+  let updaterActionMessage = $state<string | null>(null);
+  let updaterActionError = $state<string | null>(null);
+  let activeOssChannel = $derived<OssReleaseChannel>(
+    updaterChannelInfo?.channel === "oss-beta"
+      ? "oss-beta"
+      : updaterChannelInfo?.channel === "oss-stable"
+        ? "oss-stable"
+        : activeUpdateChannel === "beta"
+          ? "oss-beta"
+          : "oss-stable",
+  );
+  let selfSwapUnsupported = $derived(updaterChannelInfo?.self_swap_supported === false);
+  let applyStagedDisabled = $derived(
+    updaterActionBusy ||
+      selfSwapUnsupported ||
+      !updaterChannelInfo?.staged_version ||
+      updaterReadiness?.ready_to_restart === false,
+  );
+  let ptydPreservationNote = $derived(
+    updaterReadiness?.ptyd_note || "waylode-ptyd preserves terminal sessions across restart.",
   );
   let mcpInfo = $state<McpInfo | null>(null);
   let mcpError = $state<string | null>(null);
@@ -792,18 +832,142 @@
     return `${JSON.stringify({ mcpServers: { waylode: { type: "stdio", command: binaryPath } } }, null, 2)}\n`;
   }
 
+  $effect(() => {
+    if (!isOpen || activeSection !== "updates") return;
+    void refreshUpdaterChannelInfo();
+  });
+
+  $effect(() => {
+    if (!isOpen) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void onUpdaterStatusChanged((ev) => {
+      if (disposed) return;
+      if (ev.phase === "staged" || ev.phase === "applied" || ev.phase === "rolled_back") {
+        void refreshUpdaterChannelInfo();
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  });
+
+  async function refreshUpdaterChannelInfo() {
+    try {
+      const info = await getUpdaterChannelStatus();
+      updaterChannelInfo = info;
+      if (info.staged_version) {
+        try {
+          updaterReadiness = await getUpdaterReadiness();
+        } catch {
+          // Readiness remains inspectable on demand if initial probe fails.
+        }
+      }
+    } catch {
+      // Non-Tauri or test environments without the updater IPC bridge.
+    }
+  }
+
+  async function switchUpdaterChannel(channel: OssReleaseChannel) {
+    if (updaterActionBusy) return;
+    updaterActionBusy = true;
+    updaterActionError = null;
+    updaterActionMessage = null;
+    try {
+      updaterChannelInfo = await setUpdaterChannel(channel);
+      updaterReadiness = null;
+      interfaceStore.setIncludeBetaUpdates(channel === "oss-beta");
+      updaterActionMessage = `Switched release channel to ${updaterChannelInfo.channel}.`;
+    } catch (error) {
+      updaterActionError = formatError(error);
+    } finally {
+      updaterActionBusy = false;
+    }
+  }
+
+  async function runStageVerifiedUpdate() {
+    if (updaterActionBusy || selfSwapUnsupported) return;
+    updaterActionBusy = true;
+    updaterActionError = null;
+    updaterActionMessage = null;
+    try {
+      const staged = await stageVerifiedUpdate();
+      updaterActionMessage = `Verified and staged Waylode ${staged.version} (${staged.channel}).`;
+      await refreshUpdaterChannelInfo();
+      updaterReadiness = await getUpdaterReadiness();
+    } catch (error) {
+      updaterActionError = formatError(error);
+    } finally {
+      updaterActionBusy = false;
+    }
+  }
+
+  async function runCheckUpdaterReadiness() {
+    if (updaterActionBusy) return;
+    updaterActionBusy = true;
+    updaterActionError = null;
+    try {
+      updaterReadiness = await getUpdaterReadiness();
+    } catch (error) {
+      updaterActionError = formatError(error);
+    } finally {
+      updaterActionBusy = false;
+    }
+  }
+
+  async function runApplyStagedUpdate() {
+    if (applyStagedDisabled) return;
+    updaterActionBusy = true;
+    updaterActionError = null;
+    updaterActionMessage = null;
+    try {
+      const outcome = await applyStagedUpdate();
+      updaterActionMessage = outcome.applied
+        ? `Applied Waylode ${outcome.version}. Restart to launch the updated build.`
+        : `Update swap did not complete (rolled back: ${outcome.rolled_back}).`;
+      await refreshUpdaterChannelInfo();
+    } catch (error) {
+      updaterActionError = formatError(error);
+    } finally {
+      updaterActionBusy = false;
+    }
+  }
+
+  async function runRollbackLastSwap() {
+    if (updaterActionBusy || selfSwapUnsupported) return;
+    updaterActionBusy = true;
+    updaterActionError = null;
+    updaterActionMessage = null;
+    try {
+      const outcome = await rollbackLastUpdateSwap();
+      updaterActionMessage = `Restored Waylode ${outcome.restored_version}.`;
+      updaterReadiness = null;
+      await refreshUpdaterChannelInfo();
+    } catch (error) {
+      updaterActionError = formatError(error);
+    } finally {
+      updaterActionBusy = false;
+    }
+  }
+
   async function runManualUpdateCheck() {
     if (updateBusy) return;
     const expectedChannel = activeUpdateChannel;
     checkingUpdate = true;
     manualUpdateResult = null;
     updateOpenError = null;
+    updaterActionError = null;
     try {
       const result = await checkForAppUpdate({ manual: true });
       if (activeUpdateChannel !== expectedChannel) return;
       manualUpdateResult = result;
       if (result.checked) {
         interfaceStore.markUpdateChecked(Date.now());
+        void refreshUpdaterChannelInfo();
       }
     } finally {
       checkingUpdate = false;
@@ -2368,6 +2532,143 @@
                       {updateOpenError}
                     </div>
                   {/if}
+
+                  <div
+                    class="mt-1 rounded-xl border border-edge bg-background/60 p-3.5 flex flex-col gap-3 text-micro"
+                    data-updater-panel="oss"
+                  >
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <h4 class="text-meta font-semibold text-textPrimary">Signed in-app updater</h4>
+                      <span class="font-mono text-textMuted" data-updater-channel-status>
+                        {activeOssChannel}{#if updaterChannelInfo?.staged_version}{" · "}staged v{updaterChannelInfo.staged_version}{/if}
+                      </span>
+                    </div>
+
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                      <span class="text-textMuted">Release channel</span>
+                      <div
+                        role="group"
+                        aria-label="OSS release channel"
+                        class="inline-flex p-0.5 rounded-lg bg-surface border border-edge"
+                      >
+                        {#each OSS_RELEASE_CHANNELS as ch}
+                          <button
+                            type="button"
+                            disabled={updaterActionBusy}
+                            aria-pressed={activeOssChannel === ch}
+                            onclick={() => switchUpdaterChannel(ch)}
+                            data-updater-channel={ch}
+                            class="px-2.5 py-1 rounded-md font-mono text-micro transition-colors {activeOssChannel === ch
+                              ? 'bg-surfaceHover text-textPrimary font-medium'
+                              : 'text-textMuted hover:text-textPrimary'}"
+                          >
+                            {ch}
+                          </button>
+                        {/each}
+                      </div>
+                    </div>
+
+                    <div
+                      class="flex flex-wrap items-center justify-between gap-2 py-2 px-3 rounded-lg bg-surface border border-edge"
+                      role="status"
+                      data-updater-readiness
+                    >
+                      {#if selfSwapUnsupported}
+                        <div class="flex items-center gap-2 text-warn font-medium">
+                          <span class="w-2 h-2 rounded-full bg-warn shrink-0" aria-hidden="true"></span>
+                          <span>In-app apply unavailable for {updaterChannelInfo?.install_kind ?? "this install"}</span>
+                        </div>
+                        <span class="text-textMuted">Use the manual upgrade guidance and SHA-256 verification below.</span>
+                      {:else if updaterReadiness && !updaterReadiness.ready_to_restart}
+                        <div class="flex items-center gap-2 text-warn font-medium">
+                          <span class="w-2 h-2 rounded-full bg-warn shrink-0" aria-hidden="true"></span>
+                          <span>Restart deferred: {updaterReadiness.defer_reasons.join(", ") || updaterReadiness.status}</span>
+                        </div>
+                        <span class="text-textMuted">{ptydPreservationNote}</span>
+                      {:else if updaterReadiness?.ready_to_restart}
+                        <div class="flex items-center gap-2 text-textPrimary font-medium">
+                          <span class="w-2 h-2 rounded-full bg-accent shrink-0" aria-hidden="true"></span>
+                          <span>Ready to restart</span>
+                        </div>
+                        <span class="text-textMuted">{ptydPreservationNote}</span>
+                      {:else}
+                        <div class="flex items-center gap-2 text-textPrimary font-medium">
+                          <span class="w-2 h-2 rounded-full bg-accent shrink-0" aria-hidden="true"></span>
+                          <span>Minisign verified in-app updates</span>
+                        </div>
+                        <span class="text-textMuted">{ptydPreservationNote}</span>
+                      {/if}
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={updaterActionBusy || !displayedUpdate?.updateAvailable || selfSwapUnsupported}
+                        onclick={runStageVerifiedUpdate}
+                        class="gp-btn"
+                        data-size="sm"
+                        data-updater-action="stage"
+                      >
+                        Download &amp; stage
+                      </button>
+                      <button
+                        type="button"
+                        disabled={updaterActionBusy}
+                        onclick={runCheckUpdaterReadiness}
+                        class="gp-btn"
+                        data-size="sm"
+                        data-updater-action="readiness"
+                      >
+                        Check readiness
+                      </button>
+                      <button
+                        type="button"
+                        disabled={applyStagedDisabled}
+                        onclick={runApplyStagedUpdate}
+                        class="gp-btn-primary"
+                        data-size="sm"
+                        data-updater-action="apply"
+                      >
+                        Apply staged update
+                      </button>
+                      <button
+                        type="button"
+                        disabled={updaterActionBusy || selfSwapUnsupported}
+                        onclick={runRollbackLastSwap}
+                        class="gp-btn"
+                        data-size="sm"
+                        data-updater-action="rollback"
+                      >
+                        Rollback last swap
+                      </button>
+                    </div>
+
+                    {#if $updaterStatusEvent && $updaterStatusEvent.phase !== "idle"}
+                      <div class="text-textMuted" role="status" data-updater-phase={$updaterStatusEvent.phase}>
+                        Phase: <span class="font-mono text-textPrimary">{$updaterStatusEvent.phase}</span>
+                        {#if $updaterStatusEvent.message}
+                          — {$updaterStatusEvent.message}
+                        {/if}
+                      </div>
+                    {/if}
+
+                    {#if updaterActionMessage}
+                      <div class="text-textMuted" role="status">{updaterActionMessage}</div>
+                    {/if}
+
+                    {#if updaterActionError}
+                      <div class="text-danger flex flex-wrap items-center gap-1.5" role="alert">
+                        <span>{updaterActionError}</span>
+                        <button
+                          type="button"
+                          onclick={() => openExternalUrl(updateUrl || RELEASES_URL)}
+                          class="underline underline-offset-2 text-textPrimary hover:text-accent"
+                        >
+                          Open GitHub Releases
+                        </button>
+                      </div>
+                    {/if}
+                  </div>
 
                   {#if installGuidance && displayedUpdate}
                     <div class="mt-1 rounded-lg border border-edge bg-background/60 p-3 flex flex-col gap-2 text-micro">
