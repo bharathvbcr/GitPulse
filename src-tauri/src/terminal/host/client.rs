@@ -1624,11 +1624,12 @@ impl Inner {
                 }
             } else {
                 self.note_trouble(format!(
-                    "The terminal host from Waylode {} (pid {}) is still running {} active session(s); this app is {}. It will refresh once those sessions end.",
+                    "The terminal host from Waylode {} (pid {}) is still running {} active session(s); this app is {}. It will refresh once those sessions end.{}",
                     hello.build,
                     hello.pid,
                     hello.sessions,
-                    crate::updates::CURRENT_VERSION
+                    crate::updates::CURRENT_VERSION,
+                    saves_plain_text(&hello.build)
                 ));
             }
         }
@@ -2663,6 +2664,25 @@ pub(crate) fn try_retire_idle_socket(path: &std::path::Path) -> bool {
         .is_ok_and(|retired| retired.retired)
 }
 
+/// What to add of a host of another `build` that keeps its sessions: before
+/// 0.2.0-beta.2 a host saved their output as printed. The versions from before
+/// the count went back to 0 started with 1, so those are older too.
+fn saves_plain_text(build: &str) -> &'static str {
+    const ENCRYPTS: crate::updates::Version = crate::updates::Version {
+        major: 0,
+        minor: 2,
+        patch: 0,
+        beta: Some(2),
+    };
+    let encrypts = crate::updates::parse_version(build)
+        .is_some_and(|version| version.major == 0 && version >= ENCRYPTS);
+    if encrypts {
+        ""
+    } else {
+        " Until then it may save what they print on this computer unencrypted, passwords and tokens included."
+    }
+}
+
 fn skew(
     current: u32,
     protocol: u32,
@@ -2674,13 +2694,14 @@ fn skew(
     let head = format!(
         "A terminal host from another Waylode version (protocol {protocol}, build {build}, pid {pid}) is still running {sessions} session(s). This version speaks protocol {current}"
     );
+    let plain = saves_plain_text(build);
     if listed {
         format!(
-            "{head}: they are listed under Sessions, where they can be stopped or their output read, but cannot be typed into or shown in a tab. They keep running until they end or you stop them."
+            "{head}: they are listed under Sessions, where they can be stopped or their output read, but cannot be typed into or shown in a tab. They keep running until they end or you stop them.{plain}"
         )
     } else {
         format!(
-            "{head} and could not list them, so they cannot be shown; they keep running until they end or that host is stopped."
+            "{head} and could not list them, so they cannot be shown; they keep running until they end or that host is stopped.{plain}"
         )
     }
 }

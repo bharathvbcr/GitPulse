@@ -126,6 +126,38 @@ fn legacy_discover_all_includes_same_protocol_sockets_in_legacy_profile_dir() {
     ));
 }
 
+/// An older host keeps its sessions through an update, and one from before
+/// output was encrypted keeps saving theirs in the clear: the notice says so.
+#[test]
+fn the_notice_of_an_older_host_says_when_it_saves_plain_text() {
+    for (build, plain) in [
+        ("0.2.0-beta.1", true),
+        ("1.4.0", true),
+        ("not a version", true),
+        ("0.2.0-beta.3", false),
+        ("0.2.0", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join(super::super::socket_name(PROTOCOL));
+        let _host = spawn_mock_host(socket, build, 2, Arc::new(AtomicBool::new(false)));
+        let client = HostClient::new(HostConfig {
+            dir: dir.path().to_path_buf(),
+            binary: Some("/nonexistent/waylode-ptyd".into()),
+            idle_exit: None,
+            log_dir: None,
+        });
+        client.connect().unwrap();
+        let notices = client.trouble();
+        let notice = notices
+            .iter()
+            .find(|notice| notice.contains("still running 2 active session(s)"))
+            .unwrap_or_else(|| panic!("{build}: {notices:?}"));
+        assert_eq!(notice.contains("unencrypted"), plain, "{notice}");
+        let other = skew(PROTOCOL, 4, build, 1, 2, true);
+        assert_eq!(other.contains("unencrypted"), plain, "{other}");
+    }
+}
+
 /// The defect: a retiring host closes its socket before it writes out its
 /// transcripts and releases its lock. The replacement was started as soon as
 /// the socket went, found the lock still held and exited, and the app was left
