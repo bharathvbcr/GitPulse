@@ -449,24 +449,6 @@ export function cancelBestOfNRace(
   });
 }
 
-export function recordBestOfNCandidateRun(
-  repoPath: string,
-  raceId: string,
-  candidateId: string,
-  durationMs: number,
-  costUsd: number,
-  error: string | null = null,
-): Promise<BestOfNRaceView> {
-  return invoke<BestOfNRaceView>("cmd_best_of_n_record_run", {
-    repoPath,
-    raceId,
-    candidateId,
-    durationMs,
-    costUsd,
-    error,
-  });
-}
-
 export function getBestOfNCandidateCompareFiles(
   repoPath: string,
   from: string,

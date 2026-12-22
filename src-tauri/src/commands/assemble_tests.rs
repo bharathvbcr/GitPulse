@@ -349,8 +349,6 @@ fn ledger_commands_refuse_a_missing_repo_without_creating_it() {
     let root = tempfile::tempdir().expect("temporary parent");
     let missing = root.path().join("removed-repository");
 
-    let status_result =
-        tauri::async_runtime::block_on(cmd_ledger_status(missing.to_string_lossy().into_owned()));
     let tail_result = tauri::async_runtime::block_on(cmd_ledger_tail(
         missing.to_string_lossy().into_owned(),
         0,
@@ -383,7 +381,6 @@ fn ledger_commands_refuse_a_missing_repo_without_creating_it() {
         Some(10),
     ));
 
-    assert!(status_result.is_err(), "ledger status must reject it");
     assert!(tail_result.is_err(), "ledger tail must reject it");
     assert!(sync_result.is_err(), "ledger sync must reject it");
     assert!(catch_up_result.is_err(), "catch-up must reject it");
@@ -448,12 +445,15 @@ fn ledger_commands_resolve_a_linked_worktree_to_the_family_anchor() {
     })
     .expect("family row");
 
-    let status = tauri::async_runtime::block_on(cmd_ledger_status(
+    let sync = tauri::async_runtime::block_on(cmd_ledger_sync(
         linked_path.to_string_lossy().into_owned(),
+        0,
+        100,
+        Some(true),
     ))
-    .expect("status from linked worktree");
+    .expect("sync from linked worktree");
     assert_eq!(
-        status.path,
+        sync.status.path,
         main_path
             .join(".devcouncil/ledger.sqlite")
             .display()
