@@ -6535,60 +6535,44 @@ fn resolve_orchestrate_context_by(
 fn ask_app_to_orchestrate(
     call: crate::terminal::orchestrate::OrchestrateCall,
 ) -> Result<Value, String> {
-    #[cfg(target_os = "macos")]
+    static NEXT_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let profile =
+        crate::browser::profile_dir().ok_or("Waylode's profile directory is unknown (no HOME)")?;
+    if let Some(owner) =
+        crate::desktop::instance::reach_owner(&profile, std::time::Duration::from_secs(2))
     {
-        static NEXT_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let profile = crate::browser::profile_dir()
-            .ok_or("Waylode's profile directory is unknown (no HOME)")?;
-        if let Some(owner) =
-            crate::desktop::instance::reach_owner(&profile, std::time::Duration::from_secs(2))
-        {
-            let seq = NEXT_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let req_id = format!("mcp-{}-{seq}", std::process::id());
-            return owner.orchestrate(&req_id, call);
-        }
-        #[cfg(not(test))]
-        {
-            if matches!(
-                call,
-                crate::terminal::orchestrate::OrchestrateCall::OpenFile { .. }
-            ) {
-                return Err(
-                    "Waylode desktop window is not running, so the split-pane file viewer cannot open"
-                        .to_string(),
-                );
-            }
-            static HEADLESS_SESSIONS: std::sync::OnceLock<
-                Result<crate::terminal::TerminalSessions, String>,
-            > = std::sync::OnceLock::new();
-            let sessions = HEADLESS_SESSIONS.get_or_init(|| {
-                let s = crate::terminal::TerminalSessions::from_settings();
-                s.connect_host()?;
-                Ok(s)
-            });
-            let state = sessions.as_ref().map_err(Clone::clone)?;
-            let ui = crate::terminal::orchestrate::HeadlessOrchestrateUiSink;
-            let allow_shell_reads = crate::tool_config::agent_defaults().allows_agent_shell_reads();
-            crate::terminal::orchestrate::execute_with_shell_reads(
-                state,
-                &ui,
-                call,
-                allow_shell_reads,
-            )
-        }
-        #[cfg(test)]
-        {
-            let _ = call;
-            Err("Waylode is not running, so there is no terminal orchestrator to reach".to_string())
-        }
+        let seq = NEXT_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let req_id = format!("mcp-{}-{seq}", std::process::id());
+        return owner.orchestrate(&req_id, call);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(test))]
+    {
+        if matches!(
+            call,
+            crate::terminal::orchestrate::OrchestrateCall::OpenFile { .. }
+        ) {
+            return Err(
+                "Waylode desktop window is not running, so the split-pane file viewer cannot open"
+                    .to_string(),
+            );
+        }
+        static HEADLESS_SESSIONS: std::sync::OnceLock<
+            Result<crate::terminal::TerminalSessions, String>,
+        > = std::sync::OnceLock::new();
+        let sessions = HEADLESS_SESSIONS.get_or_init(|| {
+            let s = crate::terminal::TerminalSessions::from_settings();
+            s.connect_host()?;
+            Ok(s)
+        });
+        let state = sessions.as_ref().map_err(Clone::clone)?;
+        let ui = crate::terminal::orchestrate::HeadlessOrchestrateUiSink;
+        let allow_shell_reads = crate::tool_config::agent_defaults().allows_agent_shell_reads();
+        crate::terminal::orchestrate::execute_with_shell_reads(state, &ui, call, allow_shell_reads)
+    }
+    #[cfg(test)]
     {
         let _ = call;
-        Err(
-            "Terminal orchestration over the desktop mailbox is available on macOS only for now"
-                .to_string(),
-        )
+        Err("Waylode is not running, so there is no terminal orchestrator to reach".to_string())
     }
 }
 
@@ -7760,12 +7744,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
             if a.allow_repo_session.unwrap_or(false) {
-                if !cfg!(target_os = "macos") {
-                    return Err(
-                        "Terminal orchestration over the desktop mailbox is available on macOS only for now"
-                            .to_string(),
-                    );
-                }
                 let op = if a.force_busy.unwrap_or(false) {
                     "teardown:terminal:force"
                 } else {
@@ -12430,63 +12408,18 @@ mod tests {
         ("devmap_preview", "one preview verdict, no list"),
     ];
 
-    /// Tools whose payload exists only where the desktop mailbox carries
-    /// terminal orchestration (macOS): elsewhere they answer "available on
-    /// macOS only for now", so there is no list to probe. On macOS they are
-    /// probed like any other, and off it the test checks that they do refuse.
-    const PROBED_ON_MACOS_ONLY: &[(&str, &str)] = &[
-        (
-            "waylode_terminal_list",
-            "terminal orchestration is macOS only for now, so off macOS there is no children list",
-        ),
-        (
-            "waylode_terminal_adopt_pool",
-            "terminal orchestration is macOS only for now, so off macOS there is no adopted_session_ids list",
-        ),
-    ];
+    /// Tools whose array-bearing payload exists only on macOS (currently none:
+    /// terminal orchestration runs cross-platform over `desktop::instance`).
+    const PROBED_ON_MACOS_ONLY: &[(&str, &str)] = &[];
 
-    /// Tools whose every answer is the desktop app's, reached over its mailbox,
-    /// which carries browser sessions and terminal orchestration on macOS only
-    /// (`crate::browser::SUPPORTED`, `ask_app_to_orchestrate`). Elsewhere each
-    /// refuses with "available on macOS only for now", so there is no result to
-    /// validate. On macOS they are validated like any other; off it the test
-    /// calls each with arguments that parse and a trusted repository, and checks
-    /// it refuses for want of the platform and for nothing else.
-    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 11] {
+    /// Tools whose every answer is macOS-only (`crate::browser::SUPPORTED` and
+    /// host Keep Awake session control). Elsewhere each refuses with
+    /// "available on macOS only for now", so there is no result to validate.
+    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 2] {
         [
             (
                 "waylode_browser_open",
                 json!({ "repo_path": repo, "url": "http://localhost:5173/" }),
-            ),
-            ("waylode_terminal_spawn", json!({ "repo_path": repo })),
-            (
-                "waylode_terminal_exec",
-                json!({ "repo_path": repo, "command": "true" }),
-            ),
-            (
-                "waylode_terminal_open_file",
-                json!({ "repo_path": repo, "path": "README.md" }),
-            ),
-            ("waylode_terminal_list", json!({ "repo_path": repo })),
-            (
-                "waylode_terminal_wait",
-                json!({ "repo_path": repo, "child_session_id": "term-1-1" }),
-            ),
-            (
-                "waylode_terminal_read",
-                json!({ "repo_path": repo, "child_session_id": "term-1-1" }),
-            ),
-            (
-                "waylode_terminal_send",
-                json!({ "repo_path": repo, "child_session_id": "term-1-1", "input": "x" }),
-            ),
-            (
-                "waylode_terminal_close",
-                json!({ "repo_path": repo, "child_session_id": "term-1-1" }),
-            ),
-            (
-                "waylode_terminal_adopt_pool",
-                json!({ "repo_path": repo, "pool_id": "pool-1", "pool_token": "tok_0123456789abcdef" }),
             ),
             ("waylode_awake_session", json!({ "action": "end" })),
         ]
@@ -12992,9 +12925,8 @@ mod tests {
         // its hermetic profile (HOME is rewritten per process, never the
         // developer's), so the tool's success result is validated too, and
         // what the app receives is checked.
-        #[cfg(target_os = "macos")]
         {
-            use crate::desktop::instance::{claim, Claim, Request};
+            use crate::desktop::instance::{claim, Claim};
             // A short temp profile of the test's own: never the developer's,
             // and short enough for the mailbox's socket path.
             let profile = tempfile::Builder::new()
@@ -13008,41 +12940,46 @@ mod tests {
                 _ => panic!("the test owns its profile's mailbox"),
             };
             assert_eq!(owner.mailbox_error(), None, "the mailbox is bound");
-            let (sent, received) = std::sync::mpsc::channel();
-            let sent = std::sync::Mutex::new(sent);
-            owner.attach(move |request| {
-                let _ = sent.lock().unwrap().send(request);
-            });
-            let arguments = json!({ "repo_path": wt_repo, "url": " http://localhost:5173/app " });
-            if let Err(error) = handle_tool_call("waylode_browser_open", &arguments) {
-                panic!("waylode_browser_open failed against the test's own mailbox: {error}");
-            }
-            // Drain the probe call's delivery before the validated one.
-            let _ = received.recv_timeout(std::time::Duration::from_secs(5));
-            let receipt = call_writer("waylode_browser_open", arguments, &mut validated);
-            assert_eq!(
-                receipt.as_ref().map(|r| r["url"].clone()),
-                Some(json!("http://localhost:5173/app")),
-                "{receipt:?}"
-            );
-            match received.recv_timeout(std::time::Duration::from_secs(5)) {
-                Ok(Request::Browse { repo, url }) => {
-                    assert_eq!(url, "http://localhost:5173/app");
-                    assert_eq!(
-                        Some(repo.as_str()),
-                        receipt.as_ref().and_then(|r| r["repo_path"].as_str())
-                    );
+            #[cfg(target_os = "macos")]
+            {
+                use crate::desktop::instance::Request;
+                let (sent, received) = std::sync::mpsc::channel();
+                let sent = std::sync::Mutex::new(sent);
+                owner.attach(move |request| {
+                    let _ = sent.lock().unwrap().send(request);
+                });
+                let arguments =
+                    json!({ "repo_path": wt_repo, "url": " http://localhost:5173/app " });
+                if let Err(error) = handle_tool_call("waylode_browser_open", &arguments) {
+                    panic!("waylode_browser_open failed against the test's own mailbox: {error}");
                 }
-                other => panic!("the app received {other:?}"),
+                // Drain the probe call's delivery before the validated one.
+                let _ = received.recv_timeout(std::time::Duration::from_secs(5));
+                let receipt = call_writer("waylode_browser_open", arguments, &mut validated);
+                assert_eq!(
+                    receipt.as_ref().map(|r| r["url"].clone()),
+                    Some(json!("http://localhost:5173/app")),
+                    "{receipt:?}"
+                );
+                match received.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(Request::Browse { repo, url }) => {
+                        assert_eq!(url, "http://localhost:5173/app");
+                        assert_eq!(
+                            Some(repo.as_str()),
+                            receipt.as_ref().and_then(|r| r["repo_path"].as_str())
+                        );
+                    }
+                    other => panic!("the app received {other:?}"),
+                }
+                let remote = handle_tool_call(
+                    "waylode_browser_open",
+                    &json!({ "repo_path": wt_repo, "url": "https://example.com/" }),
+                );
+                assert!(
+                    remote.as_ref().is_err_and(|e| e.contains("loopback")),
+                    "a remote URL is refused: {remote:?}"
+                );
             }
-            let remote = handle_tool_call(
-                "waylode_browser_open",
-                &json!({ "repo_path": wt_repo, "url": "https://example.com/" }),
-            );
-            assert!(
-                remote.as_ref().is_err_and(|e| e.contains("loopback")),
-                "a remote URL is refused: {remote:?}"
-            );
 
             // Attach an in-process terminal orchestrator to the same hermetic
             // mailbox so all 6 `gitpulse_terminal_*` tools (3 writers + 3 readers,
@@ -13092,12 +13029,16 @@ mod tests {
                 }),
                 &mut validated,
             );
+            #[cfg(windows)]
+            let send_cmd = "echo MCP_SCHEMA_READY_77";
+            #[cfg(not(windows))]
+            let send_cmd = "printf 'MCP_SCHEMA_READY_77\\n'";
             call_writer(
                 "waylode_terminal_send",
                 json!({
                     "repo_path": wt_repo,
                     "child_session_id": child_id,
-                    "input": "printf 'MCP_SCHEMA_READY_77\\n'",
+                    "input": send_cmd,
                     "append_newline": true,
                     "caller_session_id": parent_id,
                     "caller_token": parent_token,
@@ -13137,11 +13078,15 @@ mod tests {
                 }),
                 &mut validated,
             );
+            #[cfg(windows)]
+            let exec_cmd = "echo MCP_EXEC_READY_88";
+            #[cfg(not(windows))]
+            let exec_cmd = "printf 'MCP_EXEC_READY_88\\n'";
             let exec_out = call_writer(
                 "waylode_terminal_exec",
                 json!({
                     "repo_path": wt_repo,
-                    "command": "printf 'MCP_EXEC_READY_88\\n'",
+                    "command": exec_cmd,
                     "timeout_ms": 8000,
                     "keep_open": false,
                     "split": false,
@@ -13221,23 +13166,26 @@ mod tests {
                 &pooled_child_id,
                 crate::terminal::KillOrigin::Unspecified,
             );
-            owner.attach_awake_status(std::sync::Arc::new(|| {
-                serde_json::to_value(crate::desktop::awake::status_from_disk())
-                    .map_err(|e| e.to_string())
-            }));
-            owner.attach_awake_session(std::sync::Arc::new(|_| {
-                serde_json::to_value(crate::desktop::awake::status_from_disk())
-                    .map_err(|e| e.to_string())
-            }));
-            // The `awake` family starts off; this probe validates the answer
-            // the tool gives once it is on.
-            with_awake_family_on(|| {
-                call_writer(
-                    "waylode_awake_session",
-                    json!({ "action": "end" }),
-                    &mut validated,
-                )
-            });
+            #[cfg(target_os = "macos")]
+            {
+                owner.attach_awake_status(std::sync::Arc::new(|| {
+                    serde_json::to_value(crate::desktop::awake::status_from_disk())
+                        .map_err(|e| e.to_string())
+                }));
+                owner.attach_awake_session(std::sync::Arc::new(|_| {
+                    serde_json::to_value(crate::desktop::awake::status_from_disk())
+                        .map_err(|e| e.to_string())
+                }));
+                // The `awake` family starts off; this probe validates the answer
+                // the tool gives once it is on.
+                with_awake_family_on(|| {
+                    call_writer(
+                        "waylode_awake_session",
+                        json!({ "action": "end" }),
+                        &mut validated,
+                    )
+                });
+            }
             drop(owner);
             crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
         }
