@@ -51,7 +51,14 @@ const ALLOWED: &[(&str, usize, &str)] = &[
 /// read and none is both unguarded and reachable with untrusted input.
 const VENDORED_ALLOWED: &[(&str, usize, &str)] = &[
     ("dc-glob/src/lib.rs", 1, "upstream DevCouncil: slice of a Vec of chunks (`chunks[k - 1][..len - 1]`), not a str"),
-    ("dc-redact/src/lib.rs", 1, "upstream DevCouncil: guarded, `head` ends in a matched ASCII quote char so `len - 1` is a boundary"),
+    ("dc-redact/src/lib.rs", 2, "upstream DevCouncil: both guarded. `v_trimmed[1..len - 1]` runs only after len >= 2 and the same ASCII quote at both ends; `head` ends in a matched ASCII quote char so `len - 1` is a boundary"),
+    ("devmap-extract/src/csproj.rs", 1, "upstream DevCouncil: slice of a &[u8] (`file_name.as_bytes()`), not a str, after `len > \".csproj\".len()`"),
+    ("devmap-extract/src/embedded.rs", 2, "upstream DevCouncil: `each_collection_shape` cuts `[1..len - 1]` only when `top_level` (char_indices, so byte offsets) found exactly two brackets, an ASCII one at 0 and an ASCII one at len - 1; two entries mean two offsets, so len >= 2"),
+    ("devmap-extract/src/pyfacts.rs", 1, "upstream DevCouncil: guarded, len >= 2 * delim.len() and `body` starts and ends with `delim`, which is all ASCII quotes, so both cuts are boundaries and in order"),
+    ("devmap-extract/src/seams.rs", 2, "upstream DevCouncil: the first is guarded (len >= 2, the same ASCII quote at both ends). The second is a DEFECT to fix there: in `unquote_string_literal` one quote can satisfy both `starts_with('\"')` and `ends_with(&suffix)`, so an unfinished raw string (only its prefix and one quote) gives a range that ends before it starts, and that panics. It needs `after_hashes.len() > suffix.len()`. Vendored files are not edited here"),
+    ("devmap-query/src/engine/workspace.rs", 1, "upstream DevCouncil: guarded, `inline` starts with '[' and, past the early return, ends with ']': two different ASCII bytes, so len >= 2 and both cuts are boundaries"),
+    ("devmap-query/src/merge_queue.rs", 1, "upstream DevCouncil: slice of a &[u8] (git's stdout), not a str, after the empty output returned"),
+    ("devmap-resolve/src/resolver/receiver_types.rs", 1, "upstream DevCouncil: guarded, `s.ends_with('>')` and `lt` is the offset of a '<' before it, both ASCII, so `lt + 1 <= len - 1` and both cuts are boundaries"),
     ("devmap-extract/src/kotlinsemi.rs", 3, "upstream DevCouncil: all three cut a &[u8], not a str (`last_char` decodes the tail itself); `saturating_sub(4)`, `len - 1` after `last_char` returned Some, and `stem.len() - 1` after `stem.last()` matched"),
     ("devmap-extract/src/frameworks.rs", 2,"upstream DevCouncil: guarded, `[1..len - 1]` after the first char is an ASCII quote and ends_with(open); and a slice of a Vec<(usize, &str)>"),
     ("devmap-extract/src/languages.rs", 2, "upstream DevCouncil: both slice a &[&str] of path segments (`segments`, `directories`) with `saturating_sub(1)`, not a str"),

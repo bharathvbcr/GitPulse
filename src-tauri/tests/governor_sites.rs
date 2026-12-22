@@ -99,11 +99,14 @@ fn admit_is_asked_only_where_a_launch_starts() {
             // backend holds the PTY, because the governor's "Admit anyway"
             // override lives in the app (docs/TERMINAL_HOST.md, row 9).
             "src/terminal/mod.rs:spawn_at_with_isolation",
-            // The helper, and its two launch steps: before the checkout
-            // probes, and before the capacity check and worktree build.
+            // The helper, and its three launch steps: before the preflight,
+            // whose probes are child processes too; before the checkout probes;
+            // and before the capacity check and worktree build. An attempt the
+            // store already committed is answered before the first of them.
             "src/workbench/terminal_launch.rs:admit_launch",
             "src/workbench/terminal_launch.rs:ensure_room",
             "src/workbench/terminal_launch.rs:prepare_in",
+            "src/workbench/terminal_launch.rs:prepare_kind",
         ],
         "an admit call moved, or a new one was added: the never-gated set (stop, kill, \
          cancel, save, commit, release, reconcile) must stay outside it"
