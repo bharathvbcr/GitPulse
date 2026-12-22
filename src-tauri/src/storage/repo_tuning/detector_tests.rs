@@ -261,6 +261,27 @@ fn a_linked_worktree_also_examines_the_main_worktrees_index() {
     assert_eq!(report.family.split_index_in.len(), 1, "{:?}", report.family);
 }
 
+/// `git worktree add --relative-paths` records the checkout relative to the
+/// worktree's private directory.
+#[test]
+fn a_sibling_recorded_by_a_relative_path_is_named_by_its_checkout() {
+    use super::index_file_tests::index_with;
+    let main = Repo::new();
+    let private = main.git().join("worktrees/w");
+    let checkout = main.git().join("rel-checkout");
+    fs::create_dir_all(&private).unwrap();
+    fs::create_dir_all(&checkout).unwrap();
+    fs::write(private.join("gitdir"), "../../rel-checkout/.git\n").unwrap();
+    fs::write(
+        private.join("index"),
+        index_with(2, 3, &[(b"link", vec![0; 24])], &[1; 20]),
+    )
+    .unwrap();
+    let family = main.report(&[]).family;
+    let named = crate::engine::process::canonicalize_plain(&checkout).unwrap();
+    assert_eq!(family.split_index_in, [named.to_str().unwrap()]);
+}
+
 #[test]
 fn split_index_and_sparse_index_make_the_count_inexact() {
     let repo = Repo::new();

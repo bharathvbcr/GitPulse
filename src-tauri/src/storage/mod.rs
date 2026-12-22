@@ -2117,7 +2117,9 @@ fn orphaned_worktree_admin(git_dir: &Path, budget: &mut WalkBudget) -> Vec<(Stri
                     budget.note_unread();
                     false
                 }
-                Some(target) => match fs::metadata(&target) {
+                // A relative target (`worktree add --relative-paths`) is
+                // relative to the admin directory, not to this process.
+                Some(target) => match fs::metadata(admin.join(target)) {
                     Ok(_) => false,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => true,
                     Err(e) => {
@@ -4570,10 +4572,22 @@ mod tests {
             std::fs::create_dir_all(&admin).unwrap();
             std::fs::write(admin.join("gitdir"), target.to_str().unwrap()).unwrap();
         }
+        // `git worktree add --relative-paths` writes these.
+        for (name, target) in [
+            ("live-rel", "../../../live-checkout"),
+            ("gone-rel", "../../../gone"),
+        ] {
+            let admin = git_dir.join("worktrees").join(name);
+            std::fs::create_dir_all(&admin).unwrap();
+            std::fs::write(admin.join("gitdir"), format!("{target}\n")).unwrap();
+        }
         let mut budget = WalkBudget::new();
-        let found = orphaned_worktree_admin(&git_dir, &mut budget);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0, "gone");
+        let mut found: Vec<String> = orphaned_worktree_admin(&git_dir, &mut budget)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        found.sort();
+        assert_eq!(found, ["gone", "gone-rel"]);
         assert!(!budget.truncated);
     }
 

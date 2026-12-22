@@ -382,8 +382,12 @@ fn read_index(
 /// its `.git` file). `None` when it cannot be read.
 fn checkout_of(private: &Path) -> Option<String> {
     let text = fs::read_to_string(private.join("gitdir")).ok()?;
-    let git_file = Path::new(text.trim());
-    Some(git_file.parent()?.to_string_lossy().into_owned())
+    // A relative path (`worktree add --relative-paths`) is relative to `private`.
+    let git_file = private.join(text.trim());
+    let checkout = git_file.parent()?;
+    let checkout = crate::engine::process::canonicalize_plain(checkout)
+        .unwrap_or_else(|_| checkout.to_path_buf());
+    Some(checkout.to_string_lossy().into_owned())
 }
 
 /// A path as shown in a message: control characters stripped, bounded.

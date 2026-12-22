@@ -711,7 +711,9 @@ fn registered_gitdir(target: &Path, common: &Path) -> Option<PathBuf> {
         return None;
     }
     let back = std::fs::read_to_string(gitdir.join("gitdir")).ok()?;
-    let back = plain(Path::new(back.trim()).parent()?)?;
+    // Relative (`worktree add --relative-paths`, which Waylode passes) means
+    // relative to the registry entry; joining an absolute one leaves it alone.
+    let back = plain(gitdir.join(back.trim()).parent()?)?;
     (back == canonical).then_some(gitdir)
 }
 
