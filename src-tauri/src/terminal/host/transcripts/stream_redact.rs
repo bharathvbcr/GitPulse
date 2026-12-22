@@ -34,8 +34,8 @@
 
 use super::key_marker;
 use crate::ledger::redact::{
-    goes_on, may_hold_secret, merged, quote_end, secret_spans, unfinished_token, GoesOn, Nested,
-    SecretSpan, REDACTED,
+    goes_on, may_hold_secret, merged, open_nested, quote_end, secret_spans, unfinished_token,
+    GoesOn, Nested, SecretSpan, REDACTED,
 };
 use crate::terminal::orchestrate::session_token_spans;
 use std::ops::Range;
@@ -764,7 +764,7 @@ impl StreamRedactor {
         self.look();
         if !self.line.cells.is_empty() {
             let text = self.drawn_text().0;
-            if let (GoesOn::Nested(nested), true) = (goes_on(&text), opens_block(&text)) {
+            if let (Some(nested), true) = (open_nested(&text), opens_block(&text)) {
                 self.drawn_open.push((self.view.len(), nested));
             }
         }
@@ -1100,7 +1100,7 @@ impl StreamRedactor {
             if self.key.is_none() && opens_key(&rest.to_ascii_lowercase()) {
                 self.key = Some(KeyLines::default());
             }
-            if let GoesOn::Nested(mut nested) = goes_on(rest) {
+            if let Some(mut nested) = open_nested(rest) {
                 if ended {
                     nested.next_line();
                 }
