@@ -51,6 +51,7 @@
     type ComparisonRow,
     type ReplayBundleExport,
   } from "../../campaigns/client";
+  import { canCancelRace, confirmCancelRace, savedLaneNotes } from "../../campaigns/retiredLanes";
   import type { CompareFiles } from "../../diff/compareTypes";
   import { createListenerTracker } from "../../dom/listenerTracker";
   import { isTauri } from "../../platform";
@@ -416,11 +417,15 @@
     }
   }
 
-  async function handleCancelRace(raceId: string) {
+  async function handleCancelRace(race: BestOfNRaceView) {
     const repo = $currentRepoPath;
     if (!repo) return;
+    const raceId = race.id;
+    if (!(await confirmCancelRace(repo, race))) return;
+    if ($currentRepoPath !== repo) return;
     cancellingRaceId = raceId;
     error = null;
+    warning = null;
     notice = null;
     try {
       const updated = await cancelBestOfNRace(repo, raceId);
@@ -429,7 +434,10 @@
       if (inspectedRaceId === raceId) {
         closeDiffInspector();
       }
-      notice = `Cancelled race "${updated.title}" and retired all candidate worktrees.`;
+      notice =
+        updated.status === "promoted"
+          ? `Removed the remaining lanes of race "${updated.title}".`
+          : `Cancelled race "${updated.title}" and retired all candidate worktrees.`;
     } catch (err) {
       if ($currentRepoPath === repo) {
         error = formatError(err);
@@ -851,22 +859,42 @@
                   <Scale size={11} />
                   <span>{comparingRaceId === race.id ? "Comparing…" : "Compare Matrix"}</span>
                 </button>
-                {#if race.status !== "promoted" && race.status !== "cancelled"}
+                {#if canCancelRace(race)}
                   <button
                     type="button"
                     class="gp-btn"
                     data-variant="danger"
                     data-size="sm"
                     disabled={busy || cancellingRaceId === race.id}
-                    onclick={() => void handleCancelRace(race.id)}
+                    onclick={() => void handleCancelRace(race)}
                     data-testid="cancel-race-btn"
                   >
                     <XCircle size={11} />
-                    <span>{cancellingRaceId === race.id ? "Cancelling…" : "Cancel Race"}</span>
+                    <span>
+                      {#if race.status === "promoted"}
+                        {cancellingRaceId === race.id ? "Removing…" : "Remove remaining lanes"}
+                      {:else}
+                        {cancellingRaceId === race.id ? "Cancelling…" : "Cancel Race"}
+                      {/if}
+                    </span>
                   </button>
                 {/if}
               </div>
             </div>
+            {#each savedLaneNotes(race) as note (note.candidateId)}
+              <div class="gp-notice text-micro flex flex-col! items-start! gap-1" data-tone="ok" data-testid="saved-lane-note">
+                <span>{note.text}</span>
+                {#each note.commands as command (command)}
+                  <div class="flex items-center gap-2">
+                    <code class="font-mono break-all select-text">{command}</code>
+                    <button type="button" class="gp-btn" data-size="sm" onclick={() => void copyText(command)}>
+                      <Copy size={11} />
+                      <span>Copy</span>
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/each}
             {#if matrix?.tie_break_rule}
               <p class="text-micro text-textMuted" data-testid="matrix-tie-break-rule">
                 Ranking rule: {matrix.tie_break_rule}

@@ -89,6 +89,10 @@ export interface BestOfNCandidateResult {
   duration_ms: number;
   cost_usd: number;
   score: number;
+  /** Refs that keep the lane's work after it was retired, oldest first. */
+  saved_refs?: string[];
+  /** Uncommitted and untracked files those refs hold. */
+  saved_files?: number;
 }
 
 export interface BestOfNRaceView {
@@ -134,6 +138,8 @@ export interface RetiredCandidateOutcome {
   worktree_removed: boolean;
   branch_deleted: boolean;
   error: string | null;
+  saved_refs?: string[];
+  saved_files?: number;
 }
 
 /** Mirrors Rust engine::best_of_n::PromotionReport. */
@@ -155,7 +161,8 @@ export interface BestOfNPromoteResponse {
 /**
  * Formats a [`PromotionReport`] into a user-facing status notice (with
  * `commits_merged` and target branch) plus an optional warning when
- * `removal_error` or `branch_error` indicates incomplete teardown.
+ * `removal_error` or `branch_error` indicates incomplete teardown, or a losing
+ * lane could not be retired.
  */
 export function formatPromotionOutcome(
   raceTitle: string,
@@ -172,6 +179,11 @@ export function formatPromotionOutcome(
   const branchError = report.merge.branch_error?.trim();
   if (branchError) {
     warnings.push(`Branch cleanup warning: ${branchError}`);
+  }
+  for (const lane of report.retired) {
+    if (lane.error) {
+      warnings.push(`${lane.candidate_id}: ${lane.error}`);
+    }
   }
   const warning = warnings.length > 0 ? warnings.join(" ") : null;
   return { notice, warning };
@@ -204,6 +216,8 @@ export interface ComparisonRow {
   insertions: number;
   deletions: number;
   dirty_files?: number;
+  /** The lane's files could not all be looked at, so `dirty_files` may be too low. */
+  dirty_unknown?: boolean;
   duration_ms: number;
   cost_usd: number;
   score: number;

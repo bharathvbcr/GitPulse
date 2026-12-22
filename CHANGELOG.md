@@ -65,6 +65,16 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **The work of lanes that lose a best-of-N race is kept.** Promoting a winner or
+  cancelling a race removed the other lanes with their commits and uncommitted files.
+  Waylode now saves both first, under `refs/waylode/retired/<race>/<candidate>/<n>` in
+  the same repository, and shows the `git branch` command that brings them back. A lane
+  that cannot be saved stays, with the reason: a file that looks like a secret, more
+  than 2,048 changed files, more than 256 MiB of them, a repository inside the lane, or
+  a Git hook or policy that refuses the ref. Cancelling asks first and names how many
+  lanes have uncommitted files. Files that Git ignores are not saved. The refs are never
+  pushed or cleaned up by Waylode.
+
 - **A handoff no longer blocks its own launch.** After a claim was transferred to the
   agent being kicked off, `waylode_kickoff_agent` refused the launch because of that
   same claim, held as `run:<agent>`. The target's own claim no longer counts; any
