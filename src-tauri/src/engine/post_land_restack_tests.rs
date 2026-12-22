@@ -820,21 +820,87 @@ fn an_ignored_file_that_appears_while_the_gate_is_asked_is_not_overwritten() {
     assert_eq!(kept, "mine, ignored\n");
 }
 
-/// A removal that is refused is part of a normal landing: tried once, told, and
-/// in nobody's way. The kept worktree still has its branch checked out.
 #[test]
 fn a_worktree_that_must_be_kept_stops_neither_the_landing_nor_the_restack() {
+    // Git refuses to remove a locked worktree without force.
+    land_beside_a_kept_worktree(|repo, kept| {
+        repo.git(&["worktree", "lock", kept.to_str().unwrap()]);
+    });
+}
+
+/// Git shows no change in this worktree, and a removal would lose the edit.
+#[test]
+fn a_landed_worktree_with_an_edit_git_does_not_show_is_kept() {
+    for mark in ["--assume-unchanged", "--skip-worktree"] {
+        let (_repo, kept, why) = land_beside_a_kept_worktree(|_, kept| {
+            git_text(kept, &["update-index", mark, "parent.txt"]).unwrap();
+            std::fs::write(kept.join("parent.txt"), "mine, hidden\n").unwrap();
+        });
+        assert!(why.contains("parent.txt"), "{mark}: {why}");
+        assert_eq!(
+            std::fs::read_to_string(kept.join("parent.txt")).unwrap(),
+            "mine, hidden\n",
+            "{mark}"
+        );
+    }
+}
+
+/// The commit in the submodule is nowhere else. Its worktree shows no change.
+#[test]
+fn a_landed_worktree_whose_submodule_holds_a_commit_is_kept() {
+    for registered in [true, false] {
+        let library = crate::test_support::git_repo();
+        let from = library.path().to_str().unwrap();
+        git_text(library.path(), &["config", "user.name", "T"]).unwrap();
+        git_text(library.path(), &["config", "user.email", "t@example.com"]).unwrap();
+        git_text(
+            library.path(),
+            &["commit", "-q", "--allow-empty", "-m", "library"],
+        )
+        .unwrap();
+        let (_repo, kept, why) = land_beside_a_kept_worktree(|_, kept| {
+            let sub = kept.join("lib");
+            let to = sub.to_str().unwrap();
+            let file_url = ["-c", "protocol.file.allow=always"];
+            if registered {
+                let add = ["submodule", "add", "-q", from, "lib"];
+                git_text(kept, &[&file_url[..], &add[..]].concat()).unwrap();
+            } else {
+                // A repository somebody put there and committed as a link.
+                let clone = ["clone", "-q", from, to];
+                git_text(kept, &[&file_url[..], &clone[..]].concat()).unwrap();
+            }
+            let identity = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+            let commit = ["commit", "-q", "--allow-empty", "-m", "only here"];
+            git_text(&sub, &[&identity[..], &commit[..]].concat()).unwrap();
+            git_text(kept, &["add", "-A"]).unwrap();
+            git_text(kept, &["commit", "-q", "-m", "feat/parent: lib"]).unwrap();
+        });
+        assert!(why.contains("submodule"), "registered {registered}: {why}");
+        assert_eq!(
+            git_text(&kept.join("lib"), &["log", "-1", "--format=%s"])
+                .unwrap()
+                .trim(),
+            "only here",
+            "registered {registered}"
+        );
+    }
+}
+
+/// A removal that is refused is part of a normal landing: tried once, told, and
+/// in nobody's way. The kept worktree still has its branch checked out. Answers
+/// with the repository, the kept worktree and the reason that was given.
+fn land_beside_a_kept_worktree(make_it_stay: impl Fn(&Repo, &Path)) -> (Repo, PathBuf, String) {
     let repo = Repo::new();
+    let kept = repo.worktree("feat/parent");
+    make_it_stay(&repo, &kept);
     repo.child("feat/child", "feat/parent");
     repo.child("feat/other", "main");
-    let kept = repo.worktree("feat/parent");
     let other = repo.worktree("feat/other");
     repo.commit("main", "later.txt", "later\n");
     for at in [&kept, &other] {
         crate::test_support::trust_repo(at);
     }
-    // Git refuses to remove a locked worktree without force.
-    repo.git(&["worktree", "lock", kept.to_str().unwrap()]);
     let parent = repo.tip("feat/parent");
     let lane = |branch: &str, at: &Path| crate::commands::WorktreeMergeBatchLane {
         worktree_path: Some(at.to_str().unwrap().to_string()),
@@ -869,7 +935,7 @@ fn a_worktree_that_must_be_kept_stops_neither_the_landing_nor_the_restack() {
         "{parent_lane:?}"
     );
     assert!(!parent_lane.worktree_removed && !parent_lane.branch_deleted);
-    assert!(parent_lane.removal_error.is_some(), "{parent_lane:?}");
+    let why = parent_lane.removal_error.clone().expect("a reason");
     let other_lane = outcome("feat/other");
     assert!(
         other_lane.ok && other_lane.worktree_removed,
@@ -904,6 +970,7 @@ fn a_worktree_that_must_be_kept_stops_neither_the_landing_nor_the_restack() {
         std::fs::canonicalize(holder.expect("still checked out")).unwrap(),
         std::fs::canonicalize(&kept).unwrap()
     );
+    (repo, kept, why)
 }
 
 /// Everything at once, through the command the app runs, on real repositories:
