@@ -764,6 +764,15 @@ fn a_request_during_the_copy_is_told_and_a_failed_copy_can_be_retried() {
     fs::write(&old, good).unwrap();
     assert_eq!(list().unwrap_err().code, "board_not_adopted");
     host.request("board.retry", "{}").unwrap();
+    // A thread that cannot be started is a failure like any other.
+    let refused = crate::workbench::intake::adopted_profile_path_on(None, &|_| {
+        Err(std::io::Error::other("no thread"))
+    })
+    .unwrap_err();
+    assert_eq!(refused.code, "board_not_adopted");
+    assert!(refused.message.contains("no thread"));
+    assert_eq!(list().unwrap_err().code, "board_not_adopted");
+    host.request("board.retry", "{}").unwrap();
     assert!(settled().unwrap().to_string().contains("mine"));
 }
 
@@ -796,4 +805,119 @@ fn labs_copies_nothing_and_says_where_the_shared_tasks_are() {
     let labs = machine.profile().join("labs/workbench.sqlite");
     adopt(&labs, &machine.sources(), Edition::Labs).unwrap();
     assert_eq!(notice_in(&labs, Edition::Labs), None);
+}
+
+/// The profile migration of a development build copied the GitPulse board; then
+/// the tasks were deleted in Waylode.
+#[test]
+fn tasks_deleted_in_the_newer_board_do_not_come_back_from_the_older_one() {
+    let machine = Machine::new();
+    board(&machine.gitpulse(), &["a", "b"]);
+    fs::create_dir_all(machine.profile()).unwrap();
+    fs::copy(machine.gitpulse(), machine.waylode()).unwrap();
+    delete(&machine.waylode(), "a");
+    delete(&machine.waylode(), "b");
+    assert_eq!(inspect(&machine.waylode()).unwrap(), Held::OnlyDeleted);
+    machine.adopt().unwrap();
+    assert_eq!(held_by(&machine.target()).unwrap(), Held::OnlyDeleted);
+    let record = read_record(&machine.dir()).unwrap().unwrap();
+    assert_eq!(record.source, Some(machine.waylode()));
+    assert_eq!(notice(&machine.target()), None);
+
+    // The same when the board already in place is the one that knows.
+    let machine = Machine::new();
+    board(&machine.gitpulse(), &["a"]);
+    fs::create_dir_all(machine.dir()).unwrap();
+    fs::copy(machine.gitpulse(), machine.target()).unwrap();
+    delete(&machine.target(), "a");
+    machine.pending().unwrap();
+    machine.adopt().unwrap();
+    assert_eq!(held_by(&machine.target()).unwrap(), Held::OnlyDeleted);
+
+    // One the newer board never saw is not lost in silence: its board is named.
+    let machine = Machine::new();
+    board(&machine.gitpulse(), &["a"]);
+    fs::create_dir_all(machine.profile()).unwrap();
+    fs::copy(machine.gitpulse(), machine.waylode()).unwrap();
+    delete(&machine.waylode(), "a");
+    add(&Store::open(machine.gitpulse()).unwrap(), &["c"]);
+    machine.adopt().unwrap();
+    assert_eq!(held_by(&machine.target()).unwrap(), Held::OnlyDeleted);
+    let said = notice(&machine.target()).expect("the older board is named");
+    assert!(
+        said.contains(&machine.gitpulse().display().to_string()),
+        "{said}"
+    );
+
+    // A task changed in the older board after that copy is not the deleted one.
+    let machine = Machine::new();
+    board(&machine.gitpulse(), &["a"]);
+    fs::create_dir_all(machine.profile()).unwrap();
+    fs::copy(machine.gitpulse(), machine.waylode()).unwrap();
+    delete(&machine.waylode(), "a");
+    Connection::open(machine.gitpulse())
+        .unwrap()
+        .execute_batch("UPDATE work_items SET revision=9,body=json_set(body,'$.revision',9)")
+        .unwrap();
+    machine.adopt().unwrap();
+    assert_eq!(held_by(&machine.target()).unwrap(), Held::Live);
+}
+
+/// An agent that is told nothing but "try again" does so forever.
+#[test]
+fn a_waiting_process_is_told_what_it_waits_for() {
+    let machine = Machine::new();
+    board(&machine.waylode(), &["a"]);
+    let said = || machine.pending().unwrap_err();
+    assert!(said().contains("Open the Waylode app once"), "{}", said());
+
+    let copying =
+        crate::tool_config::MigrationLock::for_profile(&machine.profile(), BUSY_WAIT).unwrap();
+    assert!(said().contains("is bringing over"), "{}", said());
+    assert!(!said().contains("Open the Waylode app"), "{}", said());
+    drop(copying);
+
+    board(&machine.target(), &[]);
+    let other = Store::open(machine.target()).unwrap();
+    other.ensure_local_repository().unwrap();
+    let why = machine.adopt().unwrap_err();
+    assert!(said().contains("does not help"), "{}", said());
+    assert!(said().contains(&why), "{}", said());
+    assert!(!said().contains("app once"), "{}", said());
+    drop(other);
+    machine.adopt().unwrap();
+    machine.pending().unwrap();
+    assert!(!machine.files().iter().any(|name| name == FAILURE));
+}
+
+#[test]
+fn an_empty_waylode_board_does_not_undo_the_decline() {
+    for tasks in [&[][..], &["gone"][..]] {
+        let machine = Machine::new();
+        board(&machine.gitpulse(), &["declined"]);
+        board(&machine.waylode(), tasks);
+        for id in tasks {
+            delete(&machine.waylode(), id);
+        }
+        decline(
+            &machine.target(),
+            &machine.sources(),
+            Some(&machine.gitpulse()),
+        )
+        .unwrap();
+        machine.adopt().unwrap();
+        assert!(!machine.target().exists());
+    }
+    // One with tasks is still brought over, and only that one.
+    let machine = Machine::new();
+    board(&machine.gitpulse(), &["declined"]);
+    board(&machine.waylode(), &["mine"]);
+    decline(
+        &machine.target(),
+        &machine.sources(),
+        Some(&machine.gitpulse()),
+    )
+    .unwrap();
+    machine.adopt().unwrap();
+    assert_eq!(titles(&machine.target()), ["mine"]);
 }

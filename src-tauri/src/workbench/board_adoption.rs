@@ -36,6 +36,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const RECORD: &str = "board-adoption.json";
+/// Why the last try failed, for the processes that can only wait. Beside the
+/// record, which stays open.
+const FAILURE: &str = "board-adoption.failed.txt";
 /// How long a second host waits for the first one. A large board can take
 /// longer to copy; that host then says another process is bringing it over.
 const LOCK_WAIT: Duration = Duration::from_secs(60);
@@ -195,15 +198,22 @@ pub(super) fn adopt(target: &Path, sources: &[PathBuf], edition: Edition) -> Res
 /// is named, not adopted. A Waylode board of an earlier build still is.
 pub(crate) fn decline_gitpulse_board() -> Result<(), String> {
     let target = super::intake::board_path().map_err(|error| error.message)?;
-    let sources = earlier_boards();
     let gitpulse = crate::tool_config::legacy_config_dir().map(|dir| dir.join("workbench.sqlite"));
-    if sources
-        .iter()
-        .any(|board| Some(board) != gitpulse.as_ref() && board.exists())
-    {
+    decline(&target, &earlier_boards(), gitpulse.as_deref())
+}
+
+fn decline(target: &Path, sources: &[PathBuf], declined: Option<&Path>) -> Result<(), String> {
+    // One with live tasks is adopted before the declined one is looked at, and
+    // one that cannot be read stops the adoption with a message.
+    let own = sources.iter().any(|board| {
+        Some(board.as_path()) != declined
+            && board.exists()
+            && !matches!(inspect(board), Ok(Held::Nothing | Held::OnlyDeleted))
+    });
+    if own {
         return Ok(());
     }
-    adopt_with(&target, &sources, true, &|_| Ok(()))
+    adopt_with(target, sources, true, &|_| Ok(()))
 }
 
 /// The free space adopting `legacy`'s board into `profile` will take, or zero
@@ -267,15 +277,14 @@ fn adopt_with(
     if decided(dir)? {
         return Ok(());
     }
+    let _ = fs::remove_file(dir.join(FAILURE));
 
-    let held = held_by(target)?;
-    let source = if leave || held == Held::Live {
-        None
-    } else {
-        match worth_most(&present)? {
-            None => return Ok(()),
-            found => found.filter(|(_, theirs)| held.gives_way_to(*theirs)),
-        }
+    let source = match choose(target, &present) {
+        _ if leave => None,
+        Ok(Choice::Nothing) => return Ok(()),
+        Ok(Choice::KeepTarget) => None,
+        Ok(Choice::Adopt(source, theirs)) => Some((source, theirs)),
+        Err(error) => return Err(note_failure(dir, error)),
     };
     let Some((source, theirs)) = source else {
         // An interrupted run had finished the swap if the board is its copy.
@@ -305,7 +314,7 @@ fn adopt_with(
             reached(Step::Copied)?;
             let mut record = Record {
                 state: State::Adopting,
-                source: Some(source.clone()),
+                source: Some(source.to_path_buf()),
                 older: older_boards(&present, source),
                 board: board_id(&copy),
                 seen: Some(seen),
@@ -331,7 +340,7 @@ fn adopt_with(
         // What could not be removed now is removed by the next run.
         Err(_) => drop(remove_leftovers(dir)),
     }
-    result.map(drop)
+    result.map(drop).map_err(|error| note_failure(dir, error))
 }
 
 /// Why this board must not be opened yet, for a process that does not own the
@@ -350,18 +359,39 @@ pub(super) fn pending(target: &Path, sources: &[PathBuf], edition: Edition) -> R
     if present.is_empty() {
         return Ok(());
     }
-    let held = held_by(target)?;
-    if held == Held::Live {
+    let Choice::Adopt(source, _) = choose(target, &present)? else {
         return Ok(());
+    };
+    let source = source.display();
+    if dir
+        .parent()
+        .is_some_and(crate::tool_config::MigrationLock::is_held)
+    {
+        return Err(format!(
+            "Waylode is bringing over the task board of an earlier version now, from {source}. A \
+             large one takes minutes. Do not repeat this call at once; try again in a few minutes."
+        ));
     }
-    match worth_most(&present)?.filter(|(_, theirs)| held.gives_way_to(*theirs)) {
-        None => Ok(()),
-        Some((source, _)) => Err(format!(
-            "The task board of an earlier version has not been brought over yet: {}. Open the \
-             Waylode app once to bring it over, then try again.",
-            source.display()
-        )),
+    Err(match fs::read_to_string(dir.join(FAILURE)) {
+        Ok(why) => format!(
+            "The task board is not available: the Waylode app could not bring it over. Trying again \
+             here does not help. The person has to open Waylode, which says why and offers to try \
+             again. What it said: {why}"
+        ),
+        Err(_) => format!(
+            "The task board of an earlier version has not been brought over yet: {source}. Open the \
+             Waylode app once to bring it over, then try again."
+        ),
+    })
+}
+
+fn note_failure(dir: &Path, error: String) -> String {
+    let path = dir.join(FAILURE);
+    let noted = fs::write(&path, &error).and_then(|()| restrict(&path));
+    if let Err(error) = noted {
+        log::warn!(target: "workbench", "cannot write {}: {error}", path.display());
     }
+    error
 }
 
 fn present(sources: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
@@ -651,19 +681,63 @@ fn inspect(path: &Path) -> rusqlite::Result<Held> {
     holds(&open_read_only(path)?)
 }
 
-/// The first board with anything live in it, or else the first with anything.
-fn worth_most(present: &[PathBuf]) -> Result<Option<(&PathBuf, Held)>, String> {
-    let mut best: Option<(&PathBuf, Held)> = None;
+/// What to do about the boards of earlier builds.
+enum Choice<'a> {
+    /// None of them holds anything.
+    Nothing,
+    KeepTarget,
+    Adopt(&'a Path, Held),
+}
+
+/// The first of `present`, newest first, that holds anything live, or else the
+/// first that holds anything. A board that remembers deleting a live task of an
+/// older one is the later state of it and comes before it, `target` included:
+/// deleted tasks do not come back.
+fn choose<'a>(target: &Path, present: &'a [PathBuf]) -> Result<Choice<'a>, String> {
+    let held = held_by(target)?;
+    if held == Held::Live {
+        return Ok(Choice::KeepTarget);
+    }
+    let mut best: Option<(&Path, Held)> = None;
     for source in present {
-        let held = inspect(source).map_err(|error| not_adopted(source, &error.to_string()))?;
-        if held > best.map_or(Held::Nothing, |(_, best)| best) {
-            best = Some((source, held));
+        let unreadable = |error: rusqlite::Error| not_adopted(source, &error.to_string());
+        let theirs = inspect(source).map_err(unreadable)?;
+        if theirs <= best.map_or(Held::Nothing, |(_, best)| best) {
+            continue;
         }
-        if held == Held::Live {
+        let successor = best.map(|(newer, _)| newer);
+        if let (Held::Live, Some(newer)) = (theirs, successor) {
+            if deleted_a_task_of(newer, source).map_err(unreadable)? {
+                break;
+            }
+        }
+        best = Some((source, theirs));
+        if theirs == Held::Live {
             break;
         }
     }
-    Ok(best)
+    Ok(match best {
+        None => Choice::Nothing,
+        Some((source, theirs))
+            if held.gives_way_to(theirs)
+                && !(held == Held::OnlyDeleted
+                    && deleted_a_task_of(target, source)
+                        .map_err(|error| not_adopted(source, &error.to_string()))?) =>
+        {
+            Choice::Adopt(source, theirs)
+        }
+        Some(_) => Choice::KeepTarget,
+    })
+}
+
+/// Whether `newer` holds, as deleted, a task that is live in `older` at the
+/// same or an earlier revision.
+fn deleted_a_task_of(newer: &Path, older: &Path) -> rusqlite::Result<bool> {
+    let deleted = revisions(newer, " WHERE deleted<>0")?;
+    Ok(!deleted.is_empty()
+        && revisions(older, " WHERE deleted=0")?
+            .iter()
+            .any(|(id, revision)| deleted.get(id).is_some_and(|gone| gone >= revision)))
 }
 
 /// The boards of `present` that hold a live task `board` does not, or a later version

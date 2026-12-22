@@ -115,12 +115,26 @@ pub(crate) fn retry_adoption() {
 }
 
 fn adopted_profile_path(patience: Option<Duration>) -> Result<PathBuf, WorkbenchError> {
+    adopted_profile_path_on(patience, &|work| {
+        std::thread::Builder::new()
+            .name("board-adoption".into())
+            .spawn(work)
+            .map(drop)
+    })
+}
+
+pub(super) type StartThread<'a> = &'a dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+pub(super) fn adopted_profile_path_on(
+    patience: Option<Duration>,
+    start: StartThread<'_>,
+) -> Result<PathBuf, WorkbenchError> {
     let path = board_path()?;
     let mut asked = crate::supervisor::lock_or_recover(&ADOPTION);
     if asked.as_ref().is_none_or(|(of, _)| *of != path) {
         *asked = Some((path.clone(), None));
         let (target, sources) = (path.clone(), super::board_adoption::earlier_boards());
-        std::thread::spawn(move || {
+        let started = start(Box::new(move || {
             let ended = std::panic::catch_unwind(|| {
                 super::board_adoption::adopt(
                     &target,
@@ -141,7 +155,14 @@ fn adopted_profile_path(patience: Option<Duration>) -> Result<PathBuf, Workbench
                 *state = Some(ended);
             }
             ADOPTION_ENDED.notify_all();
-        });
+        }));
+        if let Err(error) = started {
+            let error = format!(
+                "The task board of an earlier version was not brought over: {error}. Try again."
+            );
+            crate::supervisor::note_degraded(ADOPTION_NOTE, &error);
+            *asked = Some((path.clone(), Some(Err(error))));
+        }
     }
     let started = Instant::now();
     loop {

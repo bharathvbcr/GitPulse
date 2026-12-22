@@ -3345,6 +3345,16 @@ fn profile_use(dirs: &[&Path]) -> Result<ProfileUse, String> {
 pub(crate) struct MigrationLock(File);
 
 impl MigrationLock {
+    /// Whether a process holds the lock of `profile` now. Creates nothing.
+    pub(crate) fn is_held(profile: &Path) -> bool {
+        let Some(name) = profile.file_name() else {
+            return false;
+        };
+        let path = profile.with_file_name(format!(".{}.migrate.lock", name.to_string_lossy()));
+        File::open(path)
+            .is_ok_and(|file| matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+    }
+
     /// The lock of the profile folder `profile`, for work inside it that must
     /// not run while the folder itself is being migrated.
     pub(crate) fn for_profile(profile: &Path, wait: std::time::Duration) -> Result<Self, String> {
