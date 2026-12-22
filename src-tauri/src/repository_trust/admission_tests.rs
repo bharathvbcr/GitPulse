@@ -1250,10 +1250,20 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     // because it is Git reads plus one bounded plain file read (see
     // `stack_info_answers_for_an_inert_repository_and_runs_nothing_a_hostile_one_names`).
     // Only it moved; its write sibling `waylode_stack_restack` stays refused.
+    //
+    // The four pull request reads run `gh` against the remote the repository's
+    // own configuration names, with the person's GitHub sign-in. They take the
+    // full trust check (`github::list_pull_requests_for_repo`,
+    // `view_pull_request`, `discover_github_remote`), and the owner decided on
+    // 2026-12-22 that they stay refused in an inert repository.
     const NEEDS_APPROVAL: &[&str] = &[
         "waylode_agent_peek",
         "waylode_agent_peers",
         "waylode_agent_status",
+        "waylode_pr_checks",
+        "waylode_pr_list",
+        "waylode_pr_order",
+        "waylode_pr_view",
     ];
 
     let inert = repo();
