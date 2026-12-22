@@ -100,5 +100,5 @@ Use when spawning custom worker slices (implementer, adversarial tester, reviewe
 
 When running competitive Best-of-N candidate races headlessly via `wayloded --listen`:
 - Inspect active races with `waylode_best_of_n_list` and compare candidates (including ephemeral dirty-worktree snapshots) with `waylode_best_of_n_compare`.
-- Start consented races (`claude` / `codex`) with `waylode_best_of_n_start`, record external run metrics with `waylode_best_of_n_record_run`, and re-verify candidates with `waylode_best_of_n_verify`.
+- Start consented races (`claude` / `codex`) with `waylode_best_of_n_start`, record finished external runs (`succeeded`, `failed` or `cancelled`) with `waylode_best_of_n_record_run`, and re-verify candidates with `waylode_best_of_n_verify`. Verification is the repository's own; a race starts from the current HEAD.
 - Promote the winner with `waylode_best_of_n_promote` or cancel / retry losing-lane cleanup with `waylode_best_of_n_cancel` (both require explicit user approval).

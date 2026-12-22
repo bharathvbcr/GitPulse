@@ -195,4 +195,4 @@ It serves no MCP requests (that is `waylode-mcp`'s job) and never takes a lease.
 - `waylode_best_of_n_verify`: Run or re-run the verification command for a race candidate under policy guards.
 - `waylode_best_of_n_promote`: Promote a winning candidate onto the target branch and retire losing candidate worktrees.
 - `waylode_best_of_n_cancel`: Cancel an active race or retry cleanup of unretired losing candidate worktrees.
-- `waylode_best_of_n_record_run`: Record or update an external/managed run result for a candidate.
+- `waylode_best_of_n_record_run`: Record or update a finished external/managed run result for a candidate.
