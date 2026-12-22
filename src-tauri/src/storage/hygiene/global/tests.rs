@@ -4716,3 +4716,158 @@ fn oversized_unstacked_devcouncil_in_worktree_is_reported() {
     assert!(issues[0].contains("lane-a"), "{issues:?}");
     assert!(issues[0].contains("devmap build --stacked"), "{issues:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn build_cache_inventory_and_prune_respects_lock_and_inflight_files() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, SystemTime};
+
+    let (_temp, cleaner, root) = fixture();
+    let repo_dir = repo(&root, "app");
+
+    let cache_dir = crate::build_cache::resolve_repo_build_cache_dir(&repo_dir).unwrap();
+    let shard = cache_dir.join("blobs").join("aa");
+    fs::create_dir_all(&shard).unwrap();
+
+    // Two sparse blobs totalling 5 GiB (> DEFAULT_MAX_CACHE_BYTES = 4 GiB)
+    // plus an in-flight dot-prefixed temp file that must be ignored and kept.
+    let old_blob = shard.join("1111old");
+    let old_size = 3 * 1024 * 1024 * 1024u64;
+    let f_old = File::create(&old_blob).unwrap();
+    f_old.set_len(old_size).unwrap();
+    f_old
+        .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(3600)))
+        .unwrap();
+
+    let new_blob = shard.join("2222new");
+    let new_size = 2 * 1024 * 1024 * 1024u64;
+    let f_new = File::create(&new_blob).unwrap();
+    f_new.set_len(new_size).unwrap();
+
+    let inflight = shard.join(".gp-tmp-99999");
+    fs::write(&inflight, b"in-flight-rustc-artifact").unwrap();
+
+    let cfg = config(&cleaner, &root);
+    let saved = cleaner.save(cfg).unwrap().config;
+    cleaner
+        .cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 1. Inspect must report the per-repo build-cache candidate with exact blob bytes.
+    let inv = cleaner.inspect(&saved, saved.scopes, true).unwrap();
+    let cache_candidates: Vec<_> = inv
+        .candidates
+        .iter()
+        .filter(|c| c.scope == "build-cache")
+        .collect();
+    assert_eq!(
+        cache_candidates.len(),
+        1,
+        "expected one build-cache candidate, got: {:?}",
+        inv.candidates
+    );
+    assert_eq!(cache_candidates[0].path, cache_dir.to_string_lossy());
+    assert_eq!(cache_candidates[0].bytes, old_size + new_size);
+
+    // 2. While .stats.lock is held by a concurrent rustc, pruning must skip safely.
+    let lock_path = cache_dir.join(".stats.lock");
+    fs::write(&lock_path, "999999").unwrap();
+    let mut locked_run = journaled_run(&cleaner, "build-cache-locked");
+    {
+        let _run_lock = cleaner.lock("run.lock").unwrap();
+        cleaner
+            .perform_with_gate(&saved, &mut locked_run, |_, _, _| Ok(()))
+            .unwrap();
+    }
+    assert!(old_blob.exists(), "locked prune must not delete old_blob");
+    assert!(new_blob.exists(), "locked prune must not delete new_blob");
+    assert!(inflight.exists(), "locked prune must not delete inflight");
+    let locked_item = locked_run
+        .items
+        .iter()
+        .find(|i| i.path == cache_dir.to_string_lossy())
+        .expect("locked run should record build-cache item");
+    assert_eq!(locked_item.status, "skipped", "{locked_item:?}");
+    fs::remove_file(&lock_path).unwrap();
+
+    // 3. Once unlocked, pruning evicts old_blob to stay under DEFAULT_MAX_CACHE_BYTES
+    //    while preserving new_blob and the in-flight dot-prefixed artifact.
+    let mut run = journaled_run(&cleaner, "build-cache-prune");
+    {
+        let _run_lock = cleaner.lock("run.lock").unwrap();
+        cleaner
+            .perform_with_gate(&saved, &mut run, |_, _, _| Ok(()))
+            .unwrap();
+    }
+    let item = run
+        .items
+        .iter()
+        .find(|i| i.path == cache_dir.to_string_lossy())
+        .expect("prune run should record build-cache item");
+    assert_eq!(item.status, "completed", "{item:?}");
+    assert_eq!(item.bytes_before, old_size + new_size);
+    assert_eq!(item.bytes_after, Some(new_size));
+    assert!(!old_blob.exists(), "oldest blob should be pruned");
+    assert!(new_blob.exists(), "newer blob under cap should remain");
+    assert!(
+        inflight.exists(),
+        "in-flight temp file must never be deleted"
+    );
+}
+
+#[test]
+fn build_cache_prune_respects_user_configured_cap() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, SystemTime};
+
+    let (_temp, cleaner, root) = fixture();
+    let repo_dir = repo(&root, "custom-cap");
+
+    let cache_dir = crate::build_cache::resolve_repo_build_cache_dir(&repo_dir).unwrap();
+    let shard = cache_dir.join("blobs").join("bb");
+    fs::create_dir_all(&shard).unwrap();
+
+    let old_blob = shard.join("aaaaold");
+    fs::write(&old_blob, vec![1u8; 2048]).unwrap();
+    File::options()
+        .write(true)
+        .open(&old_blob)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(600)))
+        .unwrap();
+
+    let new_blob = shard.join("bbbbnew");
+    fs::write(&new_blob, vec![2u8; 1024]).unwrap();
+
+    let mut cfg = config(&cleaner, &root);
+    cfg.max_build_cache_bytes = Some(1500);
+    let saved = cleaner.save(cfg).unwrap().config;
+    cleaner
+        .cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let mut run = journaled_run(&cleaner, "build-cache-custom-cap");
+    {
+        let _run_lock = cleaner.lock("run.lock").unwrap();
+        cleaner
+            .perform_with_gate(&saved, &mut run, |_, _, _| Ok(()))
+            .unwrap();
+    }
+    let item = run
+        .items
+        .iter()
+        .find(|i| i.path == cache_dir.to_string_lossy())
+        .expect("prune run should record build-cache item");
+    assert_eq!(item.status, "completed", "{item:?}");
+    assert_eq!(item.bytes_before, 3072);
+    assert_eq!(item.bytes_after, Some(1024));
+    assert!(
+        !old_blob.exists(),
+        "oldest blob should be pruned under custom cap"
+    );
+    assert!(
+        new_blob.exists(),
+        "newest blob should stay under custom cap"
+    );
+}

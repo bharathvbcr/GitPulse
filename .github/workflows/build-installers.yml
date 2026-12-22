@@ -176,7 +176,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features \
-            --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd \
+            --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd --bin waylode-rustc \
             --target-dir src-tauri/target-headless
           node --input-type=module - <<'NODE'
           import { execFileSync } from "node:child_process";

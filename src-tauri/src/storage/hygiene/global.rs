@@ -101,6 +101,12 @@ pub struct CleanerConfig {
     /// cleanup opt-out.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub auto_worktree_caches: bool,
+    /// Maximum per-repository `<git-common-dir>/gitpulse/build-cache` size in
+    /// bytes before Storage Hygiene prunes oldest blobs. When `None`, uses
+    /// [`crate::build_cache::DEFAULT_MAX_CACHE_BYTES`]. Omitted from saved
+    /// state while `None` for backwards compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_build_cache_bytes: Option<u64>,
 }
 
 /// Opt-in reclaim scopes. Each one widens what the cleaner may delete.
@@ -319,6 +325,7 @@ impl Default for CleanerConfig {
             clone_budget: CloneBudget::default(),
             long_lived_paths: vec![],
             auto_worktree_caches: true,
+            max_build_cache_bytes: None,
         }
     }
 }
@@ -395,6 +402,11 @@ impl CleanerConfig {
         {
             return Err("Clone budget is outside its supported bounds".into());
         }
+        if let Some(cap) = self.max_build_cache_bytes {
+            if cap > 1024u64.pow(5) {
+                return Err("Build cache byte cap is outside its supported bounds".into());
+            }
+        }
         if self.enabled && (self.roots.is_empty() || self.next_run_at == 0) {
             return Err("A schedule needs selected roots and a next run time".into());
         }
@@ -430,6 +442,7 @@ pub struct CleanerCandidate {
 const SCOPE_REPOSITORY: &str = "repository";
 const SCOPE_WORKTREE_CACHE: &str = "worktree-cache";
 const SCOPE_PRUNE_WORKTREE: &str = "prune-worktree";
+const SCOPE_BUILD_CACHE: &str = "build-cache";
 fn repository_scope() -> String {
     SCOPE_REPOSITORY.into()
 }
@@ -789,6 +802,11 @@ impl Cleaner {
             // fresh judgement the delete step makes (live session, process
             // use, producer evidence, age), which has no state to read here.
             super::agent::SCOPE_SESSION => Ok(()),
+            // Shared rustc build-cache pruning is lock-guarded by `.stats.lock`
+            // inside `<git-common-dir>/gitpulse/build-cache`, only removes
+            // oldest completed blobs above the configured cap, and never
+            // touches worktree files or dot-prefixed in-flight temp artifacts.
+            SCOPE_BUILD_CACHE => Ok(()),
             // Scratch output is ignored by git, so a dirty tree elsewhere is
             // no reason to keep it; an active task lease is.
             super::agent::SCOPE_REPOSITORY | super::agent::SCOPE_CLAUDE => {
@@ -1379,6 +1397,7 @@ impl Cleaner {
         };
         let start = Instant::now();
         let discovered: BTreeSet<PathBuf> = found.repos.clone();
+        let mut seen_build_caches: BTreeSet<PathBuf> = BTreeSet::new();
         // The agent scratch scope reads the process table and the agent
         // detectors once for the whole inspection; a check that cannot run
         // keeps what it guards, so a failure here only costs candidates.
@@ -1518,6 +1537,52 @@ impl Cleaner {
                         result
                             .issues
                             .push(format!("{repo_path}: {e}", e = e.message()));
+                    }
+                }
+            }
+            // Inventory `<git-common-dir>/gitpulse/build-cache` once per common
+            // Git directory so Storage Hygiene reports its size and prunes stale
+            // blobs above the configured cap.
+            if let Ok(cache_dir) = crate::build_cache::resolve_repo_build_cache_dir(&repo) {
+                if cache_dir.is_dir() {
+                    let canon =
+                        crate::engine::process::canonicalize_plain(&cache_dir).unwrap_or(cache_dir);
+                    if !excludes.iter().any(|e| canon.starts_with(e))
+                        && seen_build_caches.insert(canon.clone())
+                    {
+                        match crate::build_cache::inspect_or_prune_cache(&canon, false, None) {
+                            Ok(report) if report.total_blob_bytes > 0 => {
+                                if result.candidates.len() >= 512 {
+                                    result.partial = true;
+                                } else {
+                                    let cap = config
+                                        .max_build_cache_bytes
+                                        .unwrap_or(crate::build_cache::DEFAULT_MAX_CACHE_BYTES);
+                                    let excess = report.total_blob_bytes.saturating_sub(cap);
+                                    result.candidates.push(CleanerCandidate {
+                                        repo_path: repo_path.into(),
+                                        path: canon.to_string_lossy().into_owned(),
+                                        provider: "Waylode rustc build cache".into(),
+                                        bytes: report.total_blob_bytes,
+                                        scope: SCOPE_BUILD_CACHE.into(),
+                                        private_bytes: Some(excess),
+                                        branch: None,
+                                        evidence: vec![format!(
+                                            "{} blobs, {} manifests (cap {} bytes)",
+                                            report.blob_count, report.manifest_count, cap
+                                        )],
+                                    });
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                result.partial = true;
+                                push_issue(
+                                    &mut result.issues,
+                                    format!("{repo_path}: build cache could not be inspected: {e}"),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -2129,6 +2194,58 @@ impl Cleaner {
                         refused_repos.insert(veto_key.clone(), error.message().to_string());
                     }
                     return Err(error);
+                }
+                if candidate.scope == SCOPE_BUILD_CACHE {
+                    let cap = config
+                        .max_build_cache_bytes
+                        .unwrap_or(crate::build_cache::DEFAULT_MAX_CACHE_BYTES);
+                    let remaining = config.max_run_bytes.saturating_sub(attempted);
+                    let charge = candidate
+                        .private_bytes
+                        .unwrap_or_else(|| candidate.bytes.saturating_sub(cap));
+                    if charge > remaining {
+                        return Err("Candidate exceeds the remaining byte budget".into());
+                    }
+                    attempted_targets += 1;
+                    row.status = "running".into();
+                    run.items.push(row.clone());
+                    if let Err(error) = self.record(run) {
+                        journal_failed = true;
+                        return Err(error);
+                    }
+                    let _mutation_lock = self.lock("mutation.lock")?;
+                    self.still_authorized(config, &run.id)?;
+                    self.quiet_tree(&candidate, scopes)?;
+                    if discovery::roots(&config.exclusions, true)?
+                        .iter()
+                        .any(|p| Path::new(&candidate.path).starts_with(p))
+                    {
+                        return Err("Target is excluded".into());
+                    }
+                    gate(&candidate.repo_path, None, &candidate.path)?;
+                    self.still_authorized(config, &run.id)?;
+                    let report = crate::build_cache::inspect_or_prune_cache(
+                        Path::new(&candidate.path),
+                        true,
+                        Some(cap),
+                    )
+                    .map_err(CommandError::from)?;
+                    attempted = attempted.saturating_add(report.pruned_bytes);
+                    row.status = "completed".into();
+                    row.bytes_before = report.total_blob_bytes.saturating_add(report.pruned_bytes);
+                    row.bytes_after = Some(report.total_blob_bytes);
+                    row.message = if report.pruned_blobs > 0 {
+                        format!(
+                            "Pruned {} build-cache blob(s) and {} manifest(s) ({} bytes freed; cap {} bytes).",
+                            report.pruned_blobs, report.pruned_manifests, report.pruned_bytes, cap
+                        )
+                    } else {
+                        format!(
+                            "Build cache is within its configured byte cap ({} / {} bytes).",
+                            report.total_blob_bytes, cap
+                        )
+                    };
+                    return Ok(());
                 }
                 if candidate.scope == SCOPE_PRUNE_WORKTREE {
                     let missing = !Path::new(&candidate.path).is_dir();
@@ -2750,6 +2867,7 @@ pub(crate) fn quiet_worktree(worktree: &str, branch: Option<&str>) -> Result<(),
 fn veto_key(candidate: &CleanerCandidate, scopes: ReclaimScopes) -> String {
     match candidate.scope.as_str() {
         SCOPE_PRUNE_WORKTREE => candidate.path.clone(),
+        SCOPE_BUILD_CACHE => candidate.path.clone(),
         super::agent::SCOPE_SESSION => candidate.path.clone(),
         super::agent::SCOPE_REPOSITORY | super::agent::SCOPE_CLAUDE => candidate.repo_path.clone(),
         SCOPE_REPOSITORY if scopes.per_tree_vetoes => format!(

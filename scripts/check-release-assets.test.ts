@@ -443,20 +443,21 @@ describe("declared binaries", () => {
     expect(declaredBinaryNames('[dependencies]\nbin = "1"\n[[bin]]\nname = "alpha"\n')).toEqual(["alpha"]);
   });
 
-  it("finds the six executables this crate builds, so a seventh would be required automatically", () => {
+  it("finds the seven executables this crate builds, so an eighth would be required automatically", () => {
     const cargo = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
-    expect(declaredBinaryNames(cargo).sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"]);
+    expect(declaredBinaryNames(cargo).sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "waylode-rustc", "wayloded", "wl"]);
   });
 });
 
 describe("headless suite archives", () => {
-  it("pins all 14 suite binaries and 6 cross-platform suite archive targets", () => {
+  it("pins all 15 suite binaries and 6 cross-platform suite archive targets", () => {
     expect(SUITE_BINARIES).toEqual([
       "wl",
       "wayloded",
       "waylode-mcp",
       "waylode-hook",
       "waylode-ptyd",
+      "waylode-rustc",
       "devcouncil",
       "devmap",
       "dcstore",
@@ -493,7 +494,7 @@ describe("headless suite archives", () => {
 
 /** Builders for the installer layouts the bundle check opens. */
 const VERSION = "1.2.3";
-const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"];
+const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "waylode-rustc", "wayloded", "wl"];
 const ARM64 = 0x0100000c;
 const X86_64 = 0x01000007;
 
@@ -1714,6 +1715,7 @@ describe("headless Linux bundle manifest and inspection", () => {
   }
 
   it("names both Linux headless bundles and excludes them from updater signing", () => {
+    expect(HEADLESS_BINARIES).toContain("waylode-rustc");
     expect(expectedHeadlessBundleNames("0.2.6")).toEqual([
       "Waylode_0.2.6_linux_aarch64_headless.tar.gz",
       "Waylode_0.2.6_linux_x86_64_headless.tar.gz",

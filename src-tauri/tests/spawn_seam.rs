@@ -160,6 +160,14 @@ const ALLOWED: &[(&str, &str)] = &[
          1 MiB cap; it was `child.output()`, unbounded",
     ),
     (
+        "src/build_cache.rs",
+        "`waylode-rustc` `RUSTC_WRAPPER`: invokes the underlying `rustc` binary \
+         directly on compiler probes (`-vV`), passthroughs, and cache misses via \
+         `procguard::LockedSpawn`. Holding a git descriptor-gate permit or \
+         imposing a short command timeout/output cap would break long Cargo \
+         compilations",
+    ),
+    (
         "src/secrets/run.rs",
         "the kingfisher secret scanner: `scrubbed_command` builds a `Command` \
          with `env_clear()` and a scrubbed environment, which the git seam's \

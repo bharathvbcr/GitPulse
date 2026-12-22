@@ -23,8 +23,10 @@ export interface CleanerConfig {
   long_lived_paths?: string[];
   /** Whether safe repository-scoped `worktree_caches` may be reclaimed automatically without a prior desktop preview (defaults to true; set false for manual-only cleanup). Omitted from the wire while true. */
   auto_worktree_caches?: boolean;
+  /** Maximum per-repository `<git-common-dir>/gitpulse/build-cache` size in bytes before Storage Hygiene prunes oldest blobs. Omitted from the wire while using the default cap. */
+  max_build_cache_bytes?: number;
 }
-/** `scope` is "repository", "worktree-cache", "prune-worktree", "agent-session-scratch", "agent-repo-scratch" or "agent-claude-target"; for the last three `path` is absolute. `evidence` says who made an agent scratch build and why it is believed idle. */
+/** `scope` is "repository", "worktree-cache", "prune-worktree", "build-cache", "agent-session-scratch", "agent-repo-scratch" or "agent-claude-target"; for "build-cache" and the last three `path` is absolute. `evidence` says who made an agent scratch build and why it is believed idle, or summarizes build-cache counts and cap. */
 export interface CleanerCandidate { repo_path: string; path: string; provider: string; bytes: number; scope: string; private_bytes?: number; evidence?: string[]; }
 /** An agent scratch folder the preview left alone, and why. */
 export interface KeptItem { path: string; scope: string; reason: string; }

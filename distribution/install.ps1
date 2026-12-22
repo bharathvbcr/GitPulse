@@ -141,7 +141,7 @@ $WorkflowUri = "https://github.com/$WorkflowPath@refs/tags/$Version"
 $BinDir = Join-Path $InstallDir "bin"
 
 $SuiteBinaries = @(
-    "wl", "wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd",
+    "wl", "wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "waylode-rustc",
     "devcouncil", "devmap", "dcstore", "dcverify", "dcgrep", "dcredact", "dc-compat",
     "manvi", "manvi-desktop", "anthropic-account"
 )

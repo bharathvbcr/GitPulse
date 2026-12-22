@@ -814,3 +814,52 @@ fn a_partial_removal_says_entries_were_already_removed() {
     assert!(!dir.join("b").exists(), "b was removed before the stop");
     assert!(error.contains("already removed"), "{error}");
 }
+
+#[test]
+fn repo_build_cache_entries_reports_usage_and_deduplicates_worktrees() {
+    let (_temp, repo) = fixture();
+    let wt_parent = tempfile::tempdir().unwrap();
+    let wt_dir = wt_parent.path().join("linked-wt");
+    crate::engine::git_cli::git_global(&[
+        "-C",
+        repo.to_str().unwrap(),
+        "commit",
+        "--allow-empty",
+        "-m",
+        "init",
+    ])
+    .unwrap();
+    crate::engine::git_cli::git_global(&[
+        "-C",
+        repo.to_str().unwrap(),
+        "worktree",
+        "add",
+        "-q",
+        wt_dir.to_str().unwrap(),
+        "-b",
+        "wt-cache-test",
+    ])
+    .unwrap();
+
+    let cache_dir = crate::build_cache::resolve_repo_build_cache_dir(&repo).unwrap();
+    let shard = cache_dir.join("blobs").join("ab");
+    fs::create_dir_all(&shard).unwrap();
+    fs::write(shard.join("deadbeef"), vec![0u8; 4096]).unwrap();
+
+    let entries = super::repo_build_cache_entries(&[repo.clone(), wt_dir]);
+    assert_eq!(
+        entries.len(),
+        1,
+        "linked worktree must deduplicate to one cache entry"
+    );
+    assert_eq!(entries[0].bytes, Some(4096));
+    assert!(entries[0].error.is_none(), "{:?}", entries[0].error);
+    assert!(
+        entries[0]
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("gitpulse/build-cache")),
+        "{:?}",
+        entries[0].path
+    );
+}

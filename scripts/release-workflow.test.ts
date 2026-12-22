@@ -536,7 +536,7 @@ function boundedCallsInFinalize(): number {
   try {
     const result = runReleaseStage({
       stage: "finalize", repo: "owner/repo", tag: "v1.2.3", commit, releaseId: "42", notes: "notes", downloadDir,
-      binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"],
+      binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "waylode-rustc", "wayloded", "wl"],
       fetchAsset: ({asset, dest}) => writeFileSync(dest, stubBytes(asset.name)),
       inspect: ({files}) => ({ok: true, invalid: false, violations: [], opened: Object.keys(files), coverage: "opened 7 of 12 installers"}),
     }, run);
@@ -787,7 +787,7 @@ it("builds, verifies, and stages the headless Linux bundle on Linux legs without
   const build = buildJob("build");
   expect(build).toContain("Build and Verify Headless Linux Bundle");
   expect(build).toContain("--no-default-features");
-  expect(build).toContain("--bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd");
+  expect(build).toContain("--bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd --bin waylode-rustc");
   expect(build).toContain("--target-dir src-tauri/target-headless");
   expect(build).toContain('"--headless-bundle"');
   expect(build).toContain('endsWith("_headless.tar.gz")');

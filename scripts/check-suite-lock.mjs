@@ -33,6 +33,7 @@ export const SUITE_BINARIES = [
   "waylode-mcp",
   "waylode-hook",
   "waylode-ptyd",
+  "waylode-rustc",
   "devcouncil",
   "devmap",
   "dcstore",

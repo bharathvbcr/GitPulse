@@ -27,6 +27,9 @@
 //!    rewrite `.d` paths for the current worktree, and rewrite JSON `"artifact"`
 //!    notifications on stderr so Cargo's pipelined compilation stays coherent.
 
+use crate::engine::cow_clone::reflink_copy_file;
+use crate::engine::process::capture_command;
+use crate::procguard::LockedSpawn;
 use devmap_query::{blake3_hash, write_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,8 +40,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use waylode_lib::engine::cow_clone::reflink_copy_file;
-use waylode_lib::engine::process::capture_command;
 
 /// Environment variable overriding `<git-common-dir>/gitpulse/build-cache`.
 pub const ENV_BUILD_CACHE_DIR: &str = "WAYLODE_BUILD_CACHE_DIR";
@@ -248,7 +249,7 @@ fn unique_temp_path(target: &Path) -> PathBuf {
 /// Resolves `<git-common-dir>/gitpulse/build-cache` for a repository or worktree.
 pub fn resolve_build_cache_dir(repo_or_worktree: &Path) -> Result<PathBuf, String> {
     if let Some(explicit) =
-        waylode_lib::env_compat::var_compat(ENV_BUILD_CACHE_DIR, LEGACY_ENV_BUILD_CACHE_DIR)
+        crate::env_compat::var_compat(ENV_BUILD_CACHE_DIR, LEGACY_ENV_BUILD_CACHE_DIR)
     {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
@@ -394,6 +395,9 @@ pub fn inspect_or_prune_cache(
     max_bytes: Option<u64>,
 ) -> Result<BuildCacheReport, String> {
     let _guard = acquire_stats_lock(cache_dir);
+    if prune && _guard.is_none() {
+        return Err("build cache stats lock is busy; skipping prune".to_string());
+    }
     // A corrupt or oversize stats file is an error, never an all-zero report: zero
     // counters would read as "an empty cache that never hit".
     let counters: BuildCacheCounters = read_json_bounded(&cache_dir.join(STATS_FILE))?;
@@ -668,7 +672,7 @@ fn compiler_identity_digest(cache_dir: &Path, rustc: &Path) -> Result<String, St
 
     let out = Command::new(&canon)
         .arg("-vV")
-        .output()
+        .output_locked()
         .map_err(|e| format!("failed to run rustc -vV: {e}"))?;
     if !out.status.success() {
         return Err("rustc -vV exited non-zero".to_string());
@@ -2680,9 +2684,7 @@ fn collect_emitted_artifacts(
 /// (and macOS `/var/folders` vs `/private/var/folders` aliases) match cleanly in both
 /// Stage 1 normalization and `.d` / stderr path rewriting.
 fn detect_worktree_roots(cwd: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
-    if let Some(raw) =
-        waylode_lib::env_compat::var_compat(ENV_WORKTREE_ROOT, LEGACY_ENV_WORKTREE_ROOT)
-    {
+    if let Some(raw) = crate::env_compat::var_compat(ENV_WORKTREE_ROOT, LEGACY_ENV_WORKTREE_ROOT) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
@@ -2717,7 +2719,7 @@ fn detect_worktree_roots(cwd: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
 }
 
 fn passthrough_rustc(rustc: &Path, args: &[String]) -> i32 {
-    match Command::new(rustc).args(args).status() {
+    match Command::new(rustc).args(args).status_locked() {
         Ok(status) => status.code().unwrap_or(1),
         Err(e) => {
             let _ = writeln!(
@@ -2835,7 +2837,7 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
     // Cache miss: execute real `rustc` while capturing stdout/stderr so we can both
     // replay output verbatim and persist stderr diagnostics/artifact lines on success.
     let compile_started = SystemTime::now();
-    let output = match Command::new(rustc).args(rustc_args).output() {
+    let output = match Command::new(rustc).args(rustc_args).output_locked() {
         Ok(o) => o,
         Err(e) => {
             let _ = writeln!(
@@ -3220,8 +3222,7 @@ fn store_successful_compile(
 /// Resolves the path to the sibling `waylode-rustc` binary next to `waylode-worktree`
 /// (or via `WAYLODE_RUSTC_BIN` / `GITPULSE_RUSTC_BIN` / sibling fallback).
 pub fn resolve_waylode_rustc_bin() -> Result<PathBuf, String> {
-    if let Some(explicit) =
-        waylode_lib::env_compat::var_compat("WAYLODE_RUSTC_BIN", "GITPULSE_RUSTC_BIN")
+    if let Some(explicit) = crate::env_compat::var_compat("WAYLODE_RUSTC_BIN", "GITPULSE_RUSTC_BIN")
     {
         let p = PathBuf::from(explicit.trim());
         if p.is_file() {

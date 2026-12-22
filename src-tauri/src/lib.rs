@@ -23,6 +23,7 @@ pub mod ai;
 pub mod alerts;
 pub mod analyzer;
 pub mod browser;
+pub mod build_cache;
 pub mod campaigns;
 pub mod ci_local;
 pub mod cli;

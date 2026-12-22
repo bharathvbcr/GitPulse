@@ -476,7 +476,7 @@ jobs:
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           fi
           cargo build --manifest-path src-tauri/Cargo.toml --locked --release --no-default-features --target "$TARGET" \
-            --bin wl --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd
+            --bin wl --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-rustc
 
       - name: Package Headless CLI Archive
         shell: bash
@@ -494,7 +494,7 @@ jobs:
           if [[ "$ARCHIVE" == "zip" ]]; then
             EXE=".exe"
           fi
-          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd; do
+          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc; do
             cp "src-tauri/target/${TARGET}/release/${bin}${EXE}" "${STAGE_DIR}/${bin}${EXE}"
           done
           ASSET="waylode-cli-${VERSION}-${TARGET}.${ARCHIVE}"
@@ -502,7 +502,7 @@ jobs:
             powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\*' -DestinationPath '${OUT_DIR}\${ASSET}' -Force"
           else
             chmod +x "${STAGE_DIR}"/*
-            COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" wl wayloded waylode-mcp waylode-hook waylode-ptyd
+            COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc
           fi
           echo "Staged headless CLI archive: ${ASSET}"
 
@@ -710,7 +710,7 @@ jobs:
           rm -rf "$STAGE_DIR" "$OUT_DIR"
           mkdir -p "$STAGE_DIR" "$OUT_DIR"
 
-          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd; do
+          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc; do
             cp "src-tauri/target/${TARGET}/release/${bin}${EXT}" "${STAGE_DIR}/${bin}${EXT}"
           done
           for bin in devmap dcstore dcverify dcgrep dcredact dc-compat; do
@@ -724,7 +724,7 @@ jobs:
             cp "${RUNNER_TEMP}/manvi-proxy-bridge" "${STAGE_DIR}/manvi-proxy-bridge"
           fi
 
-          expected=(wl wayloded waylode-mcp waylode-hook waylode-ptyd devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat manvi manvi-desktop anthropic-account)
+          expected=(wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat manvi manvi-desktop anthropic-account)
           if [ "$GOOS" = "linux" ]; then
             expected+=(manvi-proxy-bridge)
           fi

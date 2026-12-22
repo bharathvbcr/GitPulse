@@ -378,10 +378,77 @@ pub fn cache_inventory() -> Result<CacheInventory, CommandError> {
     }
     let profile = profile_path();
     entries.extend(profile_backup::entries(profile.as_deref()));
+    if started.elapsed() <= Duration::from_secs(45) {
+        if let Ok(cleaner) = global::service() {
+            if let Ok(state) = cleaner.state() {
+                if !state.config.roots.is_empty() {
+                    if let (Ok(roots), Ok(excludes)) = (
+                        discovery::roots(&state.config.roots, false),
+                        discovery::roots(&state.config.exclusions, true),
+                    ) {
+                        let found = discovery::discover(&roots, &excludes, &AtomicBool::new(false));
+                        let repos: Vec<PathBuf> = found.repos.into_iter().collect();
+                        entries.extend(repo_build_cache_entries(&repos));
+                    }
+                }
+            }
+        }
+    }
     Ok(CacheInventory {
         entries,
         measured_at: now(),
     })
+}
+
+/// Inventories per-repository `<git-common-dir>/gitpulse/build-cache` directories
+/// for the given repositories/worktrees, deduplicating linked worktrees that share
+/// the same common Git directory.
+pub(crate) fn repo_build_cache_entries(repos: &[PathBuf]) -> Vec<CacheEntry> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut entries = Vec::new();
+    for repo in repos {
+        let Ok(cache_dir) = crate::build_cache::resolve_repo_build_cache_dir(repo) else {
+            continue;
+        };
+        if !cache_dir.is_dir() {
+            continue;
+        }
+        let canon = crate::engine::process::canonicalize_plain(&cache_dir).unwrap_or(cache_dir);
+        if !seen.insert(canon.clone()) {
+            continue;
+        }
+        let repo_name = repo
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("repository");
+        let path_str = canon.to_string_lossy().into_owned();
+        let mut item = CacheEntry {
+            id: format!("build-cache:{path_str}"),
+            label: format!("Waylode build cache ({repo_name})"),
+            path: Some(path_str),
+            bytes: None,
+            action: None,
+            note: "Shared rustc build cache under <git-common-dir>/gitpulse/build-cache. Pruned automatically by Storage Hygiene.".into(),
+            error: None,
+            modified_at: None,
+            confirm_only: false,
+        };
+        match crate::build_cache::inspect_or_prune_cache(&canon, false, None) {
+            Ok(report) => {
+                item.bytes = Some(report.total_blob_bytes);
+                item.note = format!(
+                    "Shared rustc build cache ({} blobs, {} manifests). Pruned automatically by Storage Hygiene.",
+                    report.blob_count, report.manifest_count
+                );
+            }
+            Err(err) => {
+                item.error = Some(err);
+            }
+        }
+        entries.push(item);
+    }
+    entries
 }
 
 fn local_checks(repo: &Path, relative: &str) -> Result<PathBuf, CommandError> {

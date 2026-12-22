@@ -7,5 +7,5 @@
 //! used by both the `waylode-rustc` `RUSTC_WRAPPER` binary and the
 //! `waylode-worktree build` / `cache-stats` subcommands.
 
-pub mod build_cache;
+pub use waylode_lib::build_cache;
 pub mod campaign_formal;
