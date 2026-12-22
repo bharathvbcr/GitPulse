@@ -145,6 +145,34 @@ fn read_one(reader: &mut impl Read, buf: &mut [u8; 1]) -> io::Result<bool> {
     }
 }
 
+/// The direction from our input to the host, on a thread of its own, and how it
+/// ended. A panic in it is recorded by the supervisor and is an error here.
+struct Copying {
+    thread: std::thread::JoinHandle<()>,
+    ended: std::sync::mpsc::Receiver<io::Result<()>>,
+}
+
+impl Copying {
+    fn start(copy: impl FnOnce() -> io::Result<()> + Send + 'static) -> io::Result<Self> {
+        let (tell, ended) = std::sync::mpsc::sync_channel(1);
+        let thread = crate::supervisor::spawn_one_of_many(
+            "ptyd-bridge-input",
+            "terminal host bridge",
+            move || {
+                let _ = tell.send(copy());
+            },
+        )?;
+        Ok(Self { thread, ended })
+    }
+
+    fn join(self) -> io::Result<()> {
+        let _ = self.thread.join();
+        self.ended
+            .try_recv()
+            .unwrap_or_else(|_| Err(io::Error::other("stdin bridge thread panicked")))
+    }
+}
+
 fn bridge_binary<R, W>(mut stdin: R, mut stdout: W, stream: UnixStream) -> io::Result<()>
 where
     R: Read + Send + 'static,
@@ -153,7 +181,7 @@ where
     let mut sock_write = stream.try_clone()?;
     let mut sock_read = stream;
 
-    let to_sock = std::thread::spawn(move || -> io::Result<()> {
+    let to_sock = Copying::start(move || {
         let mut buf = [0u8; COPY_BUF_BYTES];
         loop {
             match stdin.read(&mut buf) {
@@ -168,7 +196,7 @@ where
         }
         let _ = sock_write.shutdown(Shutdown::Write);
         Ok(())
-    });
+    })?;
 
     let mut out_err: io::Result<()> = Ok(());
     let mut buf = [0u8; COPY_BUF_BYTES];
@@ -189,9 +217,7 @@ where
         }
     }
     let _ = sock_read.shutdown(Shutdown::Both);
-    let in_res = to_sock
-        .join()
-        .unwrap_or_else(|_| Err(io::Error::other("stdin bridge thread panicked")));
+    let in_res = to_sock.join();
     out_err?;
     in_res
 }
@@ -204,7 +230,7 @@ where
     let mut sock_write = stream.try_clone()?;
     let mut sock_read = BufReader::new(stream);
 
-    let to_sock = std::thread::spawn(move || -> io::Result<()> {
+    let to_sock = Copying::start(move || {
         let mut reader = BufReader::new(stdin);
         let mut line = String::new();
         loop {
@@ -240,7 +266,7 @@ where
         }
         let _ = sock_write.shutdown(Shutdown::Write);
         Ok(())
-    });
+    })?;
 
     let mut out_err: io::Result<()> = Ok(());
     loop {
@@ -281,9 +307,7 @@ where
         }
     }
     let _ = sock_read.get_ref().shutdown(Shutdown::Both);
-    let in_res = to_sock
-        .join()
-        .unwrap_or_else(|_| Err(io::Error::other("ndjson stdin bridge thread panicked")));
+    let in_res = to_sock.join();
     out_err?;
     in_res
 }
