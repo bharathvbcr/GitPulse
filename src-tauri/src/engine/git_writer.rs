@@ -3212,6 +3212,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         branch_name: &str,
         force: bool,
     ) -> Result<String, CommandError> {
+        Self::delete_branch_confirmed(repo_path, branch_name, force).map(|(tip, _)| tip)
+    }
+
+    /// [`Self::delete_branch`], also saying whether the returned commit is the
+    /// one Git said it deleted. `false` means that could not be read, and the
+    /// commit is only where the branch was just before.
+    pub(crate) fn delete_branch_confirmed(
+        repo_path: &str,
+        branch_name: &str,
+        force: bool,
+    ) -> Result<(String, bool), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -3246,7 +3257,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .trim()
             .to_string();
         validate_oid(&tip)?;
-        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        let said = git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        // A commit made between that read and the deletion went with the ref.
+        let deleted = deleted_branch_tip(&repo, &said);
+        let confirmed = deleted.is_some();
+        let tip = deleted.unwrap_or(tip);
         if validate_short_ref_name(branch_name).is_ok() {
             Self::clear_stack_metadata(&repo, branch_name)?;
         }
@@ -3270,7 +3285,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // Journal only after a successful delete so a refused `-d` never claims
         // the branch is gone. The tip itself was resolved before the ref left.
         record_deleted_branch_tip(repo_path, branch_name, &tip, &argv);
-        Ok(tip)
+        Ok((tip, confirmed))
     }
 
     pub fn rename_branch(
@@ -6014,6 +6029,21 @@ fn resolve_clone_destination(dest: &Path) -> Result<PathBuf, CommandError> {
         )
         .into()),
     }
+}
+
+/// The commit a branch was at when `git branch -d|-D` deleted it, as a full id,
+/// read from what Git said ("Deleted branch x (was 1a2b3c4)."). `None` when it
+/// says no such thing or the id no longer names one commit.
+pub(crate) fn deleted_branch_tip(repo: &Path, said: &str) -> Option<String> {
+    let (_, rest) = said.rsplit_once("(was ")?;
+    let (short, _) = rest.split_once(')')?;
+    validate_oid(short).ok()?;
+    let full = git_text(
+        repo,
+        &["rev-parse", "--verify", &format!("{short}^{{commit}}")],
+    )
+    .ok()?;
+    is_full_oid(full.trim()).then(|| full.trim().to_string())
 }
 
 /// Journals the tip SHA of a branch [`GitWriter::delete_branch`] just deleted.

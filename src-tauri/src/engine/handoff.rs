@@ -405,6 +405,20 @@ impl PrivateIndex {
             .map_err(crate::ipc_error::CommandError::into_message)
     }
 
+    /// Runs a command that reads NUL-separated `paths` from its standard input.
+    fn git_on_paths(&self, repo: &Path, args: &[&str], paths: &[String]) -> Result<(), String> {
+        let mut full: Vec<&str> = STAGING_FLAGS.to_vec();
+        full.extend_from_slice(args);
+        let mut names = Vec::new();
+        for path in paths {
+            names.extend_from_slice(path.as_bytes());
+            names.push(0);
+        }
+        git_with_index(repo, &self.0, &full, &names)
+            .map(drop)
+            .map_err(crate::ipc_error::CommandError::into_message)
+    }
+
     /// Writes what is staged here as a tree and removes the index.
     fn into_tree(self, repo: &Path) -> Result<String, String> {
         let tree_out = self.git(repo, &["write-tree"])?;
@@ -636,7 +650,7 @@ pub fn snapshot_work(
 
 /// Commits `tree` as a child of `base` under Waylode's own identity, so it needs no `user.name`,
 /// signs nothing and runs no commit hook. No ref holds the commit yet.
-fn commit_snapshot_tree(
+pub(crate) fn commit_snapshot_tree(
     repo: &Path,
     tree: &str,
     base: &str,
@@ -670,43 +684,52 @@ pub(crate) fn create_ref_argv(reference: &str, commit: &str) -> HostCommand {
         .oid(absent_oid_for_len(commit.len()))
 }
 
-/// A snapshot commit that no ref holds yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LooseSnapshot {
-    pub tree_oid: String,
-    pub work_oid: String,
+/// Which paths of a worktree [`tree_of_paths`] takes, and how.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PathsToTake {
+    /// Files on the disk, taken as they are there.
+    pub present: Vec<String>,
+    /// Paths that are no file on the disk any more. One that `base` does not
+    /// have either is left out, which is not an error.
+    pub absent: Vec<String>,
+    /// The worktree has a sparse checkout, so a file can be outside of it.
+    pub sparse: bool,
 }
 
-/// Commits the worktree's current state of `paths` on top of `base`, its `HEAD`, without touching
-/// the worktree, its index or its branch. Unlike [`snapshot_work`] it takes exactly the paths it
-/// is given, deleted ones included, and vets nothing: the caller has. A path Git ignores is taken
-/// too, so name only paths `git status` listed. A path Git cannot find fails the whole snapshot.
-pub(crate) fn commit_named_paths(
+/// Writes `base` with the worktree's current state of `paths` as a tree, without touching the
+/// worktree, its index or its branch. Unlike [`snapshot_work`] it takes exactly the paths it is
+/// given and vets nothing: the caller has. A path Git ignores is taken too, so name only paths
+/// `git status` listed. A present path Git cannot find fails the whole tree.
+pub(crate) fn tree_of_paths(
     worktree: &Path,
     base: &str,
-    paths: &[String],
-    message: &str,
-) -> Result<LooseSnapshot, String> {
+    paths: &PathsToTake,
+) -> Result<String, String> {
     let index = PrivateIndex::new(worktree)?;
-    index.git(worktree, &["read-tree", "HEAD"])?;
-    let mut names = Vec::new();
-    for path in paths {
-        names.extend_from_slice(path.as_bytes());
-        names.push(0);
+    index.git(worktree, &["read-tree", base])?;
+    // First, so that a file which took the place of a folder can go in.
+    if !paths.absent.is_empty() {
+        let remove = ["update-index", "--force-remove", "-z", "--stdin"];
+        index.git_on_paths(worktree, &remove, &paths.absent)?;
     }
-    let mut add: Vec<&str> = STAGING_FLAGS.to_vec();
-    add.extend([
-        "--literal-pathspecs",
-        "add",
-        "--force",
-        "--pathspec-from-file=-",
-        "--pathspec-file-nul",
-    ]);
-    git_with_index(worktree, &index.0, &add, &names)
-        .map_err(crate::ipc_error::CommandError::into_message)?;
-    let tree_oid = index.into_tree(worktree)?;
-    let work_oid = commit_snapshot_tree(worktree, &tree_oid, base, message)?;
-    Ok(LooseSnapshot { tree_oid, work_oid })
+    if !paths.present.is_empty() {
+        let mut add = vec!["--literal-pathspecs", "add", "--force"];
+        // Git before 2.34 does not know the option, and does not need it.
+        if paths.sparse {
+            add.push("--sparse");
+        }
+        add.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+        index.git_on_paths(worktree, &add, &paths.present)?;
+    }
+    index.into_tree(worktree)
+}
+
+/// Writes what the index file `index` holds as a tree, through a copy, so the index itself is
+/// not touched. Unresolved conflicts have no tree and are an error.
+pub(crate) fn tree_of_index(repo: &Path, index: &Path) -> Result<String, String> {
+    let copy = PrivateIndex::new(repo)?;
+    std::fs::copy(index, &copy.0).map_err(|e| format!("could not read the index: {e}"))?;
+    copy.into_tree(repo)
 }
 
 /// Drops a handoff ref after a failed post, so no snapshot is kept for a handoff nobody received.

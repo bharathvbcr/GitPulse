@@ -884,7 +884,8 @@
             {#each savedLaneNotes(race) as note (note.candidateId)}
               <div class="gp-notice text-micro flex flex-col! items-start! gap-1" data-tone="ok" data-testid="saved-lane-note">
                 <span>{note.text}</span>
-                {#each note.commands as command (command)}
+                {#each note.states as { label, command } (command)}
+                  <span class="text-textMuted">{label}:</span>
                   <div class="flex items-center gap-2">
                     <code class="font-mono break-all select-text">{command}</code>
                     <button type="button" class="gp-btn" data-size="sm" onclick={() => void copyText(command)}>
