@@ -7434,7 +7434,10 @@ fn worktree_records(repo: &Path) -> Result<Vec<(PathBuf, PathBuf)>, CommandError
             continue;
         }
         let pointer = String::from_utf8_lossy(&pointer);
-        found.push((record, PathBuf::from(pointer.trim())));
+        // Relative (`worktree add --relative-paths`, which Waylode passes) means
+        // relative to the record itself; joining an absolute one leaves it alone.
+        let pointer = record.join(pointer.trim());
+        found.push((record, pointer));
     }
     Ok(found)
 }
@@ -14284,6 +14287,45 @@ some-future-field whatever
         .unwrap();
         assert!(waits.is_empty(), "a vanished directory was waited for");
         assert_eq!(list_worktrees(repo.to_str().unwrap()).unwrap().len(), 1);
+    }
+
+    /// The defect: the record of a worktree made with `--relative-paths` was
+    /// looked for under the process's own directory, so it was never found and a
+    /// lane whose directory had vanished could not be unregistered.
+    #[test]
+    fn a_record_with_a_relative_or_absolute_pointer_names_its_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(&repo, &["commit", "--allow-empty", "-m", "base"]);
+        for id in ["relative", "absolute"] {
+            let lane = dir.path().join(id);
+            crate::test_support::git_in(
+                &repo,
+                &["worktree", "add", "--detach", lane.to_str().unwrap()],
+            );
+            let record = repo.join(".git/worktrees").join(id);
+            // Written here, so the test does not depend on the git version or
+            // on which form it defaults to.
+            let pointer = match id {
+                "relative" => PathBuf::from("../../../..").join(id).join(".git"),
+                _ => dir.path().canonicalize().unwrap().join(id).join(".git"),
+            };
+            std::fs::write(record.join("gitdir"), format!("{}\n", pointer.display())).unwrap();
+            std::fs::remove_dir_all(&lane).unwrap();
+            let found = find_own_worktree_record(&repo, lane.to_str().unwrap()).unwrap();
+            assert_eq!(
+                found.map(|r| r.canonicalize().unwrap()),
+                Some(record.canonicalize().unwrap()),
+                "{id}"
+            );
+        }
+        let stranger = dir.path().join("stranger");
+        assert_eq!(
+            find_own_worktree_record(&repo, stranger.to_str().unwrap()).unwrap(),
+            None
+        );
     }
 
     #[test]
