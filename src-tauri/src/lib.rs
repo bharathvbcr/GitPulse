@@ -169,6 +169,34 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
+/// Emits [`engine::land_queue::LAND_QUEUE_TRAIN_EVENT`] updates from the
+/// global [`engine::land_queue::LandQueueRegistry`] onto the Tauri event bus.
+#[cfg(feature = "gui")]
+struct TauriTrainEventSink<R: tauri::Runtime> {
+    app: tauri::AppHandle<R>,
+}
+
+#[cfg(feature = "gui")]
+impl<R: tauri::Runtime> engine::land_queue::TrainEventSink for TauriTrainEventSink<R> {
+    fn emit(&self, event: engine::land_queue::LandQueueTrainEvent) {
+        use tauri::Emitter as _;
+        if let Err(error) = self
+            .app
+            .emit(engine::land_queue::LAND_QUEUE_TRAIN_EVENT, event)
+        {
+            log::debug!(target: "land_queue", "land-queue-train-event not delivered: {error}");
+        }
+    }
+}
+
+/// Attaches the desktop Tauri event sink to the global Land Queue registry.
+#[cfg(feature = "gui")]
+fn attach_land_queue_event_sink<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    engine::land_queue::global_land_queue().set_event_sink(Some(std::sync::Arc::new(
+        TauriTrainEventSink { app: app.clone() },
+    )));
+}
+
 /// Starts the app's host-load sampler, emitting each tick's pulse as
 /// `host-load-pulse`. A platform with no sensor, or no config directory,
 /// logs why and runs without one; Health then reports the sensor dead.
@@ -683,6 +711,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             // by it, and after the notification worker it may need exists.
             #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
+            attach_land_queue_event_sink(app.handle());
             #[cfg(all(unix, not(target_os = "macos")))]
             {
                 if let Some(dir) = path_layout::runtime_dir() {
@@ -931,6 +960,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_worktree_merge_teardown,
             cmd_worktree_merge_batch,
             cmd_worktree_merge_queue_plan,
+            cmd_land_queue_status,
             cmd_worktree_cow_sync,
             cmd_worktree_routes,
             cmd_worktree_ai_summary,

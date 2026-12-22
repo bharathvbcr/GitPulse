@@ -352,6 +352,7 @@ pub struct DeclarativeLandQueueConfig {
     pub speculative_train_enabled: Option<bool>,
     pub speculative_train_depth: Option<usize>,
     pub speculative_lookahead: Option<bool>,
+    pub post_land_restack: Option<crate::engine::land_queue::PostLandRestackMode>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -847,6 +848,20 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
                         _ => {
                             return Err(format!(
                                 "Expected boolean for [land_queue].speculative_lookahead on line {} of .waylode/ci.toml",
+                                line_no + 1
+                            )
+                            .into())
+                        }
+                    });
+                } else if key == "post_land_restack" {
+                    let raw = parse_toml_string(val)?;
+                    lq.post_land_restack = Some(match raw.as_str() {
+                        "off" => crate::engine::land_queue::PostLandRestackMode::Off,
+                        "suggest" => crate::engine::land_queue::PostLandRestackMode::Suggest,
+                        "auto" => crate::engine::land_queue::PostLandRestackMode::Auto,
+                        other => {
+                            return Err(format!(
+                                "Invalid [land_queue].post_land_restack `{other}` on line {} of .waylode/ci.toml (expected \"off\", \"suggest\", or \"auto\")",
                                 line_no + 1
                             )
                             .into())
