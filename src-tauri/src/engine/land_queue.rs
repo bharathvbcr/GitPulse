@@ -7593,7 +7593,9 @@ fn resolve_ident_field(
     email_env_fallback: Option<&str>,
     config: &GitChildConfig,
 ) -> Option<String> {
-    if let Ok(val) = std::env::var(env_key) {
+    if let Some(val) = std::env::var_os(env_key) {
+        // Git writes the variable's bytes; one that is not Unicode is left to it.
+        let val = val.into_string().ok()?;
         let trimmed = val.trim();
         return if is_clean_git_ident_part(trimmed) {
             Some(trimmed.to_string())
@@ -18130,6 +18132,34 @@ qa = "require_full_suite"
         assert!(
             differ.is_empty(),
             "differs from git commit-tree: {differ:?}"
+        );
+    }
+
+    /// An identity variable that is not Unicode is still set: git writes its
+    /// bytes, so the commit goes to git and does not take the config's name.
+    #[cfg(unix)]
+    #[test]
+    fn an_identity_variable_that_is_not_unicode_is_left_to_git() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .set("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .set(
+                "GIT_AUTHOR_NAME",
+                std::ffi::OsStr::from_bytes(b"Andr\xe9 Test"),
+            );
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let tree = git(repo, &["rev-parse", "refs/heads/main^{tree}"]);
+        let mut session =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(!session.uses_gix_commit_write());
+        let expected = git(repo, &["commit-tree", &tree, "-p", &base, "-m", "bytes"]);
+        assert_eq!(
+            session.commit_tree(&tree, &base, None, "bytes").unwrap(),
+            expected
         );
     }
 
