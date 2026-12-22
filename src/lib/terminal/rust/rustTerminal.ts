@@ -31,7 +31,9 @@ export interface RustTerminalOptions {
   macOptionIsMeta: boolean;
   smooth: boolean;
   mac: boolean;
-  /** A link the program marked itself (OSC 8) was clicked. Only web addresses get here. */
+  /** A link the program marked itself (OSC 8) is under the pointer, or no more. Its text can say anything. */
+  hoverLink: (link: { uri: string; range: LinkRange } | null) => void;
+  /** Such a link was clicked. Only web addresses get here. */
   openLink(event: MouseEvent, uri: string): void;
 }
 
@@ -187,9 +189,9 @@ export class RustTerminal {
     return { typed: all.reduce((sum, one) => sum + one.typed, 0), pastes: all.filter((one) => one.paste).length };
   }
 
-  /** Resolves once everything the person sent so far, or meanwhile, is on its way to the program; at the latest after `ms`. */
+  /** Resolves once everything the person sent so far, or meanwhile, is on its way to the program, or will never be; at the latest after `ms`. */
   async inputSent(ms: number): Promise<void> {
-    if (this.sending.size === 0) return;
+    if (this.sending.size === 0 || this.failed !== null) return;
     let done = () => {};
     const timer = await new Promise<ReturnType<typeof setTimeout>>((resolve) => {
       const timer = setTimeout(() => resolve(timer), ms);
@@ -691,7 +693,8 @@ export class RustTerminal {
         if (marked) {
           const { uri } = marked;
           const place = { start: { x: marked.from + 1, y: line + 1 }, end: { x: marked.to, y: line + 1 } };
-          take({ range: place, text: uri, activate: (clicked) => this.settings.openLink(clicked, uri) });
+          const { openLink, hoverLink } = this.settings;
+          take({ range: place, text: uri, activate: (clicked) => openLink(clicked, uri), hover: () => hoverLink({ uri, range: place }), leave: () => hoverLink(null) });
           continue;
         }
         this.links?.provideLinks(line + 1, (links) => take(links?.find((one) => inRange(one.range, line + 1, col))));

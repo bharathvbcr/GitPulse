@@ -244,7 +244,7 @@ async function openRust(host: HTMLElement, scrollback: number): Promise<Subject>
   const term = new RustTerminal(terminalPort, {
     fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
     fontSize: 13, lineHeight: 1.15, scrollback, theme: { background: "#141a29", foreground: "#e9edf8" },
-    macOptionIsMeta: false, smooth: true, mac: true, openLink: () => {},
+    macOptionIsMeta: false, smooth: true, mac: true, openLink: () => {}, hoverLink: () => {},
   }, { cols: COLS, rows: ROWS });
   let failure = "";
   term.onFailure((reason) => { failure = reason; });

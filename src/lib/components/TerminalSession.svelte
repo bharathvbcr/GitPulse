@@ -1363,6 +1363,13 @@
     });
   }
 
+  /** The status row says where the link under the pointer goes; null: there is none. */
+  function hoverLink(target: string | null, range: LinkRange | null = null) {
+    hoveredLinkRaw = target;
+    hoveredLinkRange = range;
+    hoveredLink = target === null ? null : linkTitle(target);
+  }
+
   function pointerTerminalCell(event: MouseEvent): { row1: number; col1: number } | null {
     const current = term;
     const hostEl = container;
@@ -1467,6 +1474,7 @@
       macOptionIsMeta: macOptionOptions(os, prefs.terminalOptionAsMeta).macOptionIsMeta,
       smooth: prefs.terminalSmoothWheel && !prefersReducedMotion(), mac: os === "macos",
       openLink: (event, uri) => { void activateLink(uri, event); },
+      hoverLink: (link) => hoverLink(link?.uri ?? null, link?.range),
     });
     created.onSlow((slow) => { engineSilent = slow; });
     created.onFailure((reason) => { void fallBackToXterm(reason); });
@@ -1586,6 +1594,8 @@
        */
       linkHandler: {
         activate: (event, text) => { void activateLink(text, event); },
+        hover: (_event, text, range) => hoverLink(text, range),
+        leave: () => hoverLink(null),
         allowNonHttpProtocols: false,
       },
     });
@@ -1638,8 +1648,8 @@
             range: link.range,
             text: link.text,
             activate: (event, text) => { void activateLink(text, event); },
-            hover: () => { hoveredLinkRaw = link.text; hoveredLinkRange = link.range; hoveredLink = linkTitle(link.text); },
-            leave: () => { hoveredLinkRaw = null; hoveredLinkRange = null; hoveredLink = null; },
+            hover: () => hoverLink(link.text, link.range),
+            leave: () => hoverLink(null),
           })) : undefined);
         } catch {
           // A buffer read that races a reset must not break linkification for
@@ -1682,6 +1692,8 @@
     // pacing from inside the session. The answer goes back as the terminal's
     // own reply, not as typing; see diagnostics/frameProbe.ts.
     created.parser.registerOscHandler(FRAME_PROBE_OSC, (payload) => {
+      // Asked before this view: the program that did is not waiting, and the answer would be typed into another.
+      if (replaying) return true;
       const reply = handleFrameProbeCommand(frameProbe, payload);
       if (reply) created.input(reply, false);
       return true;
@@ -3934,11 +3946,7 @@
     if (active) reveal();
     // A hover label left over from before the switch names a link the pointer
     // is no longer on, in a tab that may not even be visible.
-    else {
-      hoveredLink = null;
-      hoveredLinkRaw = null;
-      hoveredLinkRange = null;
-    }
+    else hoverLink(null);
   });
 
   $effect(() => {

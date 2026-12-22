@@ -4,7 +4,7 @@
 use waylode_term_core::grid::TermGrid;
 use waylode_term_vt::Mods;
 
-use crate::pane::{Notice, Options, Pane, Pointer, ScrollTo};
+use crate::pane::{Notice, Options, Pane, Pointer, SEARCHED, ScrollTo};
 
 const CELL_W: f64 = 10.0;
 const CELL_H: f64 = 20.0;
@@ -518,4 +518,35 @@ fn long_work_is_done_in_steps_and_ends_the_same() {
         6000
     );
     assert_eq!(pane.term.serialize(), plain.serialize());
+}
+
+#[test]
+fn many_updates_are_searched_for_their_end_once() {
+    // Each is closed in a way that is not looked for, so the only end there is stands at the very end.
+    let mut bytes = b"\x1b[?2026h\x1b[?2026;1l".repeat(6000);
+    bytes.extend(b"\x1b[?2026l");
+    assert!(bytes.len() < 128 * 1024);
+    let mut pane = pane();
+    SEARCHED.set(0);
+    pane.feed(&bytes, 0.0);
+    while pane.is_busy() {
+        pane.go_on();
+    }
+    assert!(SEARCHED.get() <= bytes.len(), "{}", SEARCHED.get());
+}
+
+#[test]
+fn the_work_of_many_updates_counts_as_one() {
+    // One of these is just short of a step's work.
+    let update = format!("\x1b[?2026h{}\x1b[?2026l", "\x1b#8".repeat(34));
+    let mut pane = Pane::new(300, 100, 0);
+    pane.feed(update.as_bytes(), 0.0);
+    assert!(!pane.is_busy());
+    pane.feed(update.repeat(20).as_bytes(), 0.0);
+    let mut steps = 1;
+    while pane.is_busy() {
+        pane.go_on();
+        steps += 1;
+    }
+    assert!((15..=25).contains(&steps), "{steps}");
 }

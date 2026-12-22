@@ -384,8 +384,10 @@ opens near the end rather than refusing. The request is dropped if nothing
 collects it within 30 seconds, so it cannot fire later when the same file is
 opened for an unrelated reason.
 
-Hyperlinks a program embeds itself (OSC 8) obey the same allowlist, checked
-against the escape sequence's target rather than its display text.
+The status row names where the link under the pointer goes. Hyperlinks a program
+embeds itself (OSC 8), whose text can say anything, are named there too. They obey
+the same allowlist, checked against the escape sequence's target rather than its
+display text.
 
 ## Checking how the wheel is read
 
@@ -473,11 +475,11 @@ is not detached: it stays connected and what it prints next is shown. The progra
 is not told, and nothing is typed at it. A note in the terminal says that the engine
 stopped, and how many keystrokes and pastes may not have reached the program:
 every one is numbered and answered, and none is sent a second time. Clipboard writes
-(OSC 52) in replayed output, here and after a reload, are not done again, except
-in the Rust engine in an update the replay ends in the middle of. A trap in the
-WebAssembly module gives up every Rust terminal of the window, because the
-module's stack is not unwound by one. Windows that are open stay on xterm.js until
-they are reloaded.
+(OSC 52) and frame probes (OSC 7700) in replayed output, here and after a reload,
+are not done again, except in the Rust engine in an update the replay ends in the
+middle of. A trap in the WebAssembly module gives up every Rust terminal of the
+window, because the module's stack is not unwound by one. Windows that are open stay
+on xterm.js until they are reloaded.
 
 **What one terminal may cost the others.** They share the worker and the module's
 memory. Output that asks for much work, such as a character repeated over the whole
@@ -488,6 +490,18 @@ longer one is printed without the link. Rows are read in answers of about 4 MiB,
 address once. Of a terminal handed over at most 32 MiB are kept, 8 MiB of it links;
 the oldest rows, and before them the oldest links, are left out. The rows on screen
 are always kept: their number is the window's, not the program's.
+
+Not yet bounded, or not yet told (known limits):
+
+- Scrolling by many rows at once (`ESC[99S`), inserting and deleting lines, and line
+  feeds on a coloured background do not count as much work. By reading the code, 64 KiB
+  of them take about 0.1 s in one step.
+- Resizing, finding and restarting a terminal wait until the output that arrived
+  before them is taken.
+- A prompt of one line from the composer is not followed like a paste: if the engine
+  dies in that moment, Return may reach the program without the text.
+- If you switch the engine yourself and the old one does not hand over its screen
+  within 3 seconds, older output may be gone without a note that says so.
 
 **A paste is planned for what the page knows** about the program's bracketed-paste
 mode, and the worker may have read on since. The paste carries what was assumed; if
@@ -621,7 +635,8 @@ A dropped frame is one longer than 1.5× `period`, or 1.5× the run's median
 when no period is given. `scripts/tui-redraw-bench.mjs` uses the probe. It
 reveals the page's frame timing only, stops itself after 120 s, and its
 sequences draw nothing. The answer is classed as a terminal reply, so it
-never counts as the reader answering an agent.
+never counts as the reader answering an agent. A probe in replayed output is not
+answered.
 
 ## Screen reader support
 

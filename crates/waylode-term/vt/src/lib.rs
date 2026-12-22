@@ -69,6 +69,7 @@ impl Terminal {
     /// Takes program output. It may be cut anywhere, inside a character or a sequence too.
     pub fn feed(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
+            self.rest();
             bytes = &bytes[self.feed_to_update(bytes)..];
         }
     }
@@ -77,20 +78,25 @@ impl Terminal {
     /// the bytes used. The rows are then the finished picture from before the update, and
     /// [`is_torn`](waylode_term_core::grid::TermGrid::is_torn) says so until more is fed.
     ///
-    /// It also stops after a sequence once those so far asked for much work, a few milliseconds of it:
-    /// a few bytes can fill a screen, and other terminals wait. Then [`is_tired`](Self::is_tired).
+    /// It also stops after a sequence once those since [`rest`](Self::rest) asked for much work, a few
+    /// milliseconds of it: a few bytes can fill a screen, and other terminals wait. Then
+    /// [`is_tired`](Self::is_tired).
     pub fn feed_to_update(&mut self, bytes: &[u8]) -> usize {
         if bytes.is_empty() {
             return 0;
         }
         self.screen.update_untouched = false;
-        self.screen.work = 0;
         let used = self.parser.feed(&mut self.screen, bytes);
         self.screen.revision += 1;
         used
     }
 
-    /// Whether the last call of [`feed_to_update`](Self::feed_to_update) ended for the work it had done.
+    /// Begins a step: the work so far no longer counts.
+    pub fn rest(&mut self) {
+        self.screen.work = 0;
+    }
+
+    /// Whether [`feed_to_update`](Self::feed_to_update) stops for the work done since [`rest`](Self::rest).
     pub fn is_tired(&self) -> bool {
         self.screen.is_tired()
     }

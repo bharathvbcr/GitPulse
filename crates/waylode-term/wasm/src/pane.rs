@@ -320,12 +320,21 @@ impl Pane {
     /// Returns how many are dealt with: not all when the work is long.
     fn take(&mut self, bytes: &[u8], mut seen: usize, hold: bool) -> usize {
         let mut at = 0;
+        // Where an update ends next. Looked for again only once that is behind: output can open
+        // thousands of updates before the one end it has.
+        let mut end = None;
+        self.term.rest();
         while at < bytes.len() {
             let left = &bytes[at..];
             let opened = hold && self.term.open_update().is_some() && !self.term.is_torn();
-            if opened && left.len() <= HELD_MAX && !contains(&left[seen..], UPDATE_END) {
-                self.held.extend_from_slice(left);
-                break;
+            if opened && left.len() <= HELD_MAX {
+                if end.is_none_or(|end| end < at) {
+                    end = find(&left[seen..], UPDATE_END).map(|found| at + seen + found);
+                }
+                if end.is_none() {
+                    self.held.extend_from_slice(left);
+                    break;
+                }
             }
             seen = 0;
             at += self.term.feed_to_update(left);
@@ -952,8 +961,17 @@ impl Pane {
     }
 }
 
-fn contains(bytes: &[u8], what: &[u8]) -> bool {
-    bytes.windows(what.len()).any(|at| at == what)
+fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
+    let found = bytes.windows(what.len()).position(|at| at == what);
+    #[cfg(test)]
+    SEARCHED.with(|all| all.set(all.get() + found.unwrap_or(bytes.len())));
+    found
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes gone through in search of the end of an update.
+    pub(crate) static SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn range((row, col, end_row, end_col): (usize, usize, usize, usize)) -> Range {

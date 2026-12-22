@@ -211,8 +211,8 @@ pub(crate) struct Screen {
     /// That update was opened by the last sequence handled: the rows are still the finished picture before it.
     pub(crate) update_untouched: bool,
     pub(crate) updates: u64,
-    /// Cells written since the last [`feed_to_update`](crate::Terminal::feed_to_update) began by
-    /// sequences that write many, about 3 ns each.
+    /// Cells written since the last [`rest`](crate::Terminal::rest) by sequences that write many,
+    /// about 3 ns each.
     pub(crate) work: usize,
     pub(crate) links: Links,
     pub(crate) anchors: Anchors,

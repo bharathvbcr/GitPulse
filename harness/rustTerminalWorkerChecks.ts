@@ -27,7 +27,7 @@ async function until(ready: () => boolean) {
 function open(host: HTMLElement, cols = COLS, rows = ROWS) {
   const term = new RustTerminal(terminalPort, {
     fontFamily: "Menlo, monospace", fontSize: 13, lineHeight: 1.15, scrollback: HISTORY, theme: { background: "#141a29", foreground: "#e9edf8" },
-    macOptionIsMeta: false, smooth: true, mac: true, openLink: () => {},
+    macOptionIsMeta: false, smooth: true, mac: true, openLink: () => {}, hoverLink: () => {},
   }, { cols, rows });
   const failures: string[] = [];
   const sent: string[] = [];
@@ -320,6 +320,16 @@ export async function workerChecks(host: HTMLElement, report: Check) {
     await term.inputSent(2_000);
     check("what is typed while the screen is handed over reaches the program", () => waiting === 5 && term.unsentInput.typed === 0 && sent.join("") === "onetyped!", () => ({ waiting, sent }));
     await kept;
+    term.dispose();
+  }
+
+  {
+    const { term, sent } = open(host);
+    await written(term, " ");
+    void written(term, "\x1b[?2026h\x1b[6n");
+    let answered = 0;
+    await term.serialize().then(() => { answered = sent.length; });
+    check("a question in an update that is still held is answered before the screen is handed over", () => answered === 1 && /^\x1b\[\d+;\d+R$/.test(sent[0]), () => ({ answered, sent }));
     term.dispose();
   }
 
