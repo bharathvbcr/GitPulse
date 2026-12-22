@@ -21,6 +21,7 @@ pub(crate) mod gix_pool;
 pub(crate) mod gix_refs;
 pub mod gix_status;
 pub mod handoff;
+pub(crate) mod index_notes;
 pub mod land_proposals;
 pub mod land_queue;
 pub mod lfs;
@@ -46,6 +47,7 @@ pub mod research_semantic_collision;
 pub mod research_task_routing;
 #[cfg(feature = "research-watchdog")]
 pub mod research_watchdog;
+pub mod retired_lane;
 pub mod scope_inference;
 pub mod sqlite_wal;
 pub mod stash;
@@ -58,6 +60,7 @@ pub mod worktree;
 mod worktree_family_adversarial_tests;
 mod worktree_family_disk;
 pub mod worktree_hooks;
+pub(crate) mod worktree_undo;
 
 pub use agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,

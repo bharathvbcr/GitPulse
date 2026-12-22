@@ -35,6 +35,20 @@ const FLEET_ACCEL: &str = "CmdOrCtrl+Shift+F";
 /// claim it, and it sits beside Fleet rather than on a reserved chord.
 const AGENTS_ACCEL: &str = "CmdOrCtrl+Shift+A";
 
+/// Push. Bound on macOS only: see [`macos_only_accel`]. The owner's assignment
+/// (2026-12-07): ⌘⇧U pushes, and Next Urgent Agent is ⌘⇧J in the webview keymap.
+const PUSH_ACCEL: &str = "CmdOrCtrl+Shift+U";
+
+/// A chord that is a native accelerator on macOS only.
+///
+/// Off macOS `CmdOrCtrl` is Control, and a native accelerator takes its key
+/// before the webview does: Ctrl+Shift+U starts Unicode entry under IBus. There
+/// Push carries no accelerator and stays reachable from the menu, the palette
+/// and the webview keymap.
+fn macos_only_accel(accel: &'static str, macos: bool) -> Option<&'static str> {
+    macos.then_some(accel)
+}
+
 /// File-menu digit shortcuts: ⌘1–⌘8 select repository tab 1–8 and ⌘9 the last
 /// one, as a browser does. The same on every OS, and a native accelerator so it
 /// works while focus is in the terminal or an editor. The views must not reuse
@@ -446,6 +460,7 @@ pub fn build_native_menu<R: Runtime>(
         .collect();
     let go_menu = Submenu::with_items(app, "Go", true, &section_refs)?;
 
+    let push_accel = macos_only_accel(PUSH_ACCEL, cfg!(target_os = "macos"));
     let repo_menu = Submenu::with_items(
         app,
         "Repository",
@@ -453,7 +468,7 @@ pub fn build_native_menu<R: Runtime>(
         &[
             &item(app, actions::FETCH, "Fetch", Some("CmdOrCtrl+Shift+K"))?,
             &item(app, actions::PULL, "Pull", Some("CmdOrCtrl+Shift+P"))?,
-            &item(app, actions::PUSH, "Push", Some("CmdOrCtrl+Shift+U"))?,
+            &item(app, actions::PUSH, "Push", push_accel)?,
             &PredefinedMenuItem::separator(app)?,
             &item(app, actions::STASH, "Stash Working Tree", None)?,
             &item(app, actions::STASH_POP, "Pop Stash", None)?,
@@ -759,6 +774,10 @@ mod tests {
         .map(|(owner, accel)| (owner.to_string(), resolved(accel, macos)))
         .collect();
         all.extend(
+            macos_only_accel(PUSH_ACCEL, macos)
+                .map(|accel| ("push".to_string(), resolved(accel, macos))),
+        );
+        all.extend(
             REPO_TAB_BINDINGS
                 .iter()
                 .map(|(id, _, accel)| ((*id).to_string(), resolved(accel, macos))),
@@ -786,6 +805,7 @@ mod tests {
             SETTINGS_ACCEL,
             FLEET_ACCEL,
             AGENTS_ACCEL,
+            PUSH_ACCEL,
         ] {
             assert!(
                 !accel.eq_ignore_ascii_case("Shift+F10"),
@@ -825,6 +845,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn push_has_its_chord_on_macos_and_none_elsewhere() {
+        let push = |macos| {
+            bound_accelerators(macos)
+                .into_iter()
+                .find(|(owner, _)| owner == "push")
+                .map(|(_, chord)| chord)
+        };
+        assert_eq!(push(true).as_deref(), Some("cmd+shift+U"));
+        assert_eq!(push(false), None);
     }
 
     #[test]

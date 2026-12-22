@@ -56,11 +56,11 @@ describe("RebaseModal range loading and modal states", () => {
     expect(source).not.toContain("planSignature");
   });
 
-  it("wires the Onto input to a branch datalist from $repoStore.branches with debounced reload and dirty-plan guard", () => {
+  it("wires the Onto input to a branch datalist from repoStore.branches with debounced reload and dirty-plan guard", () => {
     expect(source).toContain('id="rebase-onto"');
     expect(source).toContain('list="rebase-onto-branches"');
     expect(source).toContain('<datalist id="rebase-onto-branches">');
-    expect(source).toContain("$repoStore.branches");
+    expect(source).toContain("const branchesStore = repoStore.branches;");
     expect(source).toContain("oninput={handleOntoInput}");
     expect(source).toContain("setTimeout(");
     expect(source).toContain('data-testid="rebase-dirty-confirm"');

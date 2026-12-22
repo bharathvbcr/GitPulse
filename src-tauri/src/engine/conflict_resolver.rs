@@ -52,7 +52,8 @@ thread_local! {
 }
 
 /// Shortens the extraction deadline on this thread, for tests outside this module.
-#[cfg(test)]
+/// The one that uses it runs a shell script as `devmap`.
+#[cfg(all(test, unix))]
 pub(crate) fn set_test_fallback_deadline(deadline: Option<Duration>) {
     TEST_FALLBACK_DEADLINE.with(|slot| slot.set(deadline));
 }
@@ -4189,7 +4190,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let slow_script = dir.path().join("slow-devmap.sh");
-        std::fs::write(&slow_script, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 60\n").unwrap();
         let mut perms = std::fs::metadata(&slow_script).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&slow_script, perms).unwrap();
@@ -4213,7 +4214,7 @@ mod tests {
             "timed-out CLI fallback must fail closed with DevMapCliFailed, got {tree:?}"
         );
         assert!(
-            elapsed < Duration::from_secs(3),
+            elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(3)),
             "fallback must enforce strict timeout, elapsed={elapsed:?}"
         );
         assert_eq!(
@@ -4329,7 +4330,9 @@ serde = { version = \"1.0\", features = [\"derive\"] }
 
         // REUSE-IgnoreStart
         assert!(merged.contains("# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram"));
-        assert!(merged.contains("# SPDX-License-Identifier: MIT OR Apache-2.0"));
+        // In two parts, because the licence check reads the rest of such a line as a licence.
+        let license = concat!("# SPDX-License-", "Identifier: MIT OR Apache-2.0");
+        assert!(merged.contains(license));
         // REUSE-IgnoreEnd
         assert!(merged.contains("name = \"demo\" # package name comment"));
         assert!(merged.contains("notes = \"\"\"\nmulti-line\ndescription\n\"\"\""));
@@ -4668,7 +4671,7 @@ impl Service {
         // 2) Timeout exceeding fallback deadline.
         let dir = tempfile::tempdir().unwrap();
         let slow_script = dir.path().join("slow-devmap.sh");
-        std::fs::write(&slow_script, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 60\n").unwrap();
         let mut perms = std::fs::metadata(&slow_script).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&slow_script, perms).unwrap();

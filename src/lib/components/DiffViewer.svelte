@@ -1439,11 +1439,12 @@
   /** Last commit this effect asked for. A plain `let`, never $state. */
   let fetchedFor: string | null = null;
   let filesGuard: AsyncGuard | null = null;
+  const selectedCommitParentIndex = $derived($repoStore.selectedCommitParentIndex);
 
   $effect(() => {
     const repo = $currentRepoPath;
     const commitId = currentCommitId;
-    const parentIndex = $repoStore.selectedCommitParentIndex;
+    const parentIndex = selectedCommitParentIndex;
     const fetchKey = commitId ? `${commitId}:${parentIndex ?? 1}` : null;
     void filesRetry;
     // Nothing to fetch when there is no commit, when the graph store's

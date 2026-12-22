@@ -92,11 +92,11 @@ use std::time::Duration;
 use super::HookInput;
 use crate::engine::cow_clone::CacheSelection;
 use crate::engine::worktree::{
-    add_worktree_argv, add_worktree_with_devmap, remove_worktree, remove_worktree_argv, DevmapMode,
+    add_worktree_argv, make_worktree, remove_worktree, remove_worktree_argv, DevmapMode, TargetDir,
 };
+use crate::engine::worktree_undo::{undo_new_worktree, MadeWorktree};
 use crate::engine::GitWriter;
-use crate::harness::GateArgv;
-use crate::harness::PolicyVerdict;
+use crate::harness::{GateArgv, HostCommand, PolicyVerdict};
 
 /// The subcommand registered for `WorktreeCreate`.
 pub const CREATE: &str = "worktree-create";
@@ -408,7 +408,8 @@ pub(crate) fn create(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
         return Finished::failed(notes, format!("GitPulse failure: {}", error.into_message()));
     }
     let selection = CacheSelection::for_new_worktree();
-    let created = match add_worktree_with_devmap(
+    let mut made = None;
+    let created = match make_worktree(
         &root_text,
         &target,
         Some(&plan.branch),
@@ -423,13 +424,15 @@ pub(crate) fn create(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
         // fallback if stacked provisioning is skipped or unsupported by the
         // anchor (skipped, and said, under low disk).
         DevmapMode::Stacked,
+        TargetDir::New,
+        &mut made,
     ) {
         Ok(created) => created,
         Err(error) => {
-            if is_ready(&plan.target, &plan.common) {
+            if let Some(made) = &made {
                 // Git made it and a GitPulse step after that refused: not a
                 // worktree set up the way the repository says it should be.
-                let undo = discard(&plan, gate);
+                let undo = discard(&plan, made, gate);
                 return Finished::failed(
                     notes,
                     format!(
@@ -712,29 +715,33 @@ fn registered_gitdir(target: &Path, common: &Path) -> Option<PathBuf> {
         return None;
     }
     let back = std::fs::read_to_string(gitdir.join("gitdir")).ok()?;
-    let back = plain(Path::new(back.trim()).parent()?)?;
+    // Relative (`worktree add --relative-paths`, which Waylode passes) means
+    // relative to the registry entry; joining an absolute one leaves it alone.
+    let back = plain(gitdir.join(back.trim()).parent()?)?;
     (back == canonical).then_some(gitdir)
 }
 
 /// Takes away a worktree this run made and could not set up: the directory,
-/// then the branch it created (which has no commits of its own yet). Each
+/// then the branch it created, unless somebody has worked in either. Each
 /// write is judged; whatever could not be undone is said.
-fn discard(plan: &CreatePlan, gate: Gate<'_>) -> String {
-    let (Some(root), Some(target)) = (plan.root.to_str(), plan.target.to_str()) else {
+fn discard(plan: &CreatePlan, made: &MadeWorktree, gate: Gate<'_>) -> String {
+    let Some(root) = plan.root.to_str() else {
         return "it could not be removed (its path is not UTF-8)".into();
     };
-    let argv = remove_worktree_argv(target, true);
-    if let Some(refused) = refusal(gate(root, &argv.line())) {
+    let mut judge =
+        |command: &HostCommand| refusal(gate(root, &command.line())).map_or(Ok(()), Err);
+    if let Err(why) = undo_new_worktree(root, made, &mut judge) {
         return format!(
-            "it is left at {target} on {}: removing it was refused: {refused}",
-            plan.branch
+            "it is left at {} on {}: {}",
+            made.path,
+            plan.branch,
+            why.into_message()
         );
     }
-    if let Err(error) = remove_worktree(root, target, true) {
+    if let Err(why) = made.branch_unmoved(&plan.root, &plan.branch) {
         return format!(
-            "it is left at {target} on {}: removing it failed: {}",
-            plan.branch,
-            error.into_message()
+            "the worktree was removed; branch {} is kept: {why}",
+            plan.branch
         );
     }
     match GitWriter::delete_branch_argv(&plan.branch, true) {

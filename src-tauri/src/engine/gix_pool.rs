@@ -204,7 +204,7 @@ pub(crate) fn open_repo(
         }
     }
 
-    let Ok(repo) = gix::open(dir) else {
+    let Ok(repo) = gix::open_opts(dir, open_options()) else {
         return Ok(None);
     };
     let common_dir = canonical_key(repo.common_dir());
@@ -248,6 +248,23 @@ pub(crate) fn open_repo(
         },
     );
     Ok(Some(local))
+}
+
+/// How a repository is opened in this process: with the configuration a git
+/// child of ours would read, so the two cannot answer differently. A child is
+/// started without the `GIT_*` names that name a configuration, a directory or
+/// an object store (`pin_git_environment`), so none of them counts here either.
+fn open_options() -> gix::open::Options {
+    let mut permissions = gix::open::Permissions::default();
+    permissions.env.git_prefix = gix::sec::Permission::Deny;
+    permissions.env.objects = gix::sec::Permission::Deny;
+    permissions.config.env = false;
+    // The one name of this kind a child does keep.
+    permissions.config.system = !std::env::var("GIT_CONFIG_NOSYSTEM").is_ok_and(|value| {
+        let value = value.to_ascii_lowercase();
+        !matches!(value.as_str(), "" | "0" | "false" | "no" | "off")
+    });
+    gix::open::Options::default().permissions(permissions)
 }
 
 /// Evicts every pooled handle belonging to the repository family rooted at
@@ -445,7 +462,17 @@ pub(crate) fn ahead_behind_revs(
         return Ok(None);
     };
     let mut cache = CommitGraphCache::default();
-    Ok(ahead_behind(&repo, tip, base, &mut cache))
+    let counts = ahead_behind(&repo, tip, base, &mut cache);
+    #[cfg(test)]
+    if counts.is_some() {
+        use crate::engine::worktree::read_log;
+        read_log::record(
+            read_log::Kind::AheadBehind,
+            repo_path,
+            read_log::Route::InProcess,
+        );
+    }
+    Ok(counts)
 }
 
 /// Returns the subset of `tips` that can reach at least one commit in `targets`
@@ -794,6 +821,70 @@ mod tests {
         ACTIVE_WORKTREES_HIGHWATER.store(prev_high, Ordering::Relaxed);
     }
 
+    /// `git worktree add --relative-paths` leaves the repository at format
+    /// version 1 with `extensions.relativeWorktrees` set and relative links in
+    /// the worktree. gix opens it from both checkouts, so such a repository
+    /// keeps the in-process reads. Written by hand, so any git runs this.
+    #[test]
+    fn a_repository_with_relative_worktrees_opens_from_every_checkout() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical");
+        let (repo, linked) = (root.join("repo"), root.join("linked"));
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "lane",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        crate::test_support::trust_repo(&repo);
+        std::fs::write(
+            linked.join(".git"),
+            "gitdir: ../repo/.git/worktrees/linked\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".git/worktrees/linked/gitdir"),
+            "../../../../linked/.git\n",
+        )
+        .unwrap();
+        let config = repo.join(".git/config");
+        let v0 = std::fs::read_to_string(&config).unwrap();
+        assert!(v0.contains("repositoryformatversion = 0"), "{v0}");
+        let extension = "[extensions]\n\trelativeWorktrees = true\n";
+        let v1 = v0.replace("repositoryformatversion = 0", "repositoryformatversion = 1");
+        std::fs::write(&config, format!("{v1}{extension}")).unwrap();
+
+        for checkout in [&repo, &linked] {
+            let opened = open_repo(checkout, "test relative worktrees")
+                .expect("admitted")
+                .unwrap_or_else(|| panic!("gix did not open {}", checkout.display()));
+            assert_eq!(opened.head_id().expect("HEAD").to_string(), head);
+            assert_eq!(
+                opened.workdir().and_then(|dir| dir.canonicalize().ok()),
+                Some(checkout.clone())
+            );
+            let snapshot = opened.config_snapshot();
+            assert_eq!(snapshot.boolean("extensions.relativeWorktrees"), Some(true));
+            assert_eq!(snapshot.integer("core.repositoryformatversion"), Some(1));
+        }
+
+        // The control: gix does read the pair. The extension without format
+        // version 1 is refused, and the caller falls back to git.
+        std::fs::write(&config, format!("{v0}{extension}")).unwrap();
+        assert!(open_repo(&repo, "test control")
+            .expect("admitted")
+            .is_none());
+    }
+
     #[test]
     fn inprocess_ancestry_ahead_behind_and_config_snapshot_work_and_trim_idle_clears() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -832,6 +923,41 @@ mod tests {
         assert!(contains_worktree(&repo));
         assert!(trim_idle() >= 1);
         assert!(!contains_worktree(&repo));
+    }
+
+    /// A configuration the environment names reaches neither git nor the reads
+    /// made in this process; the person's own `~/.gitconfig` reaches both.
+    #[test]
+    fn a_configuration_named_by_the_environment_is_not_read_here_either() {
+        use crate::test_support::env::{bind_env, env_serial, write_git_config};
+        let serial = env_serial();
+        reset_for_tests();
+        let home = tempfile::tempdir().expect("tempdir");
+        let repo = home.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(&repo);
+        let named = home.path().join("named.gitconfig");
+        write_git_config(&named, "[probe]\n\tnamed = yes\n").unwrap();
+        write_git_config(&home.path().join(".gitconfig"), "[probe]\n\tmine = yes\n").unwrap();
+        let _env = bind_env(&serial)
+            .set("HOME", home.path())
+            .set("GIT_CONFIG_GLOBAL", &named)
+            .set("GIT_CONFIG_COUNT", "1")
+            .set("GIT_CONFIG_KEY_0", "probe.counted")
+            .set("GIT_CONFIG_VALUE_0", "yes");
+        let here = config_snapshot(&repo).unwrap().expect("opened in process");
+        let child = crate::engine::git_reader::config_snapshot_fresh(&repo).unwrap();
+        for (config, from) in [(&here, "in process"), (&child, "git")] {
+            assert_eq!(
+                config.get("probe.mine").map(String::as_str),
+                Some("yes"),
+                "{from}"
+            );
+            assert_eq!(config.get("probe.named"), None, "{from}");
+            assert_eq!(config.get("probe.counted"), None, "{from}");
+        }
+        reset_for_tests();
     }
 
     #[test]

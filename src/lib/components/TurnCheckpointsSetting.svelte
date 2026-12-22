@@ -10,15 +10,16 @@
   import SettingToggle from "./SettingToggle.svelte";
   import { explainError } from "../workbench/client";
   import { loadOnce } from "../settings/loadOnce";
+  import { TURN_CHECKPOINT_CAPTURE_UNSUPPORTED } from "../ui/platformCopy";
   import {
     getTurnCheckpointSettings,
     saveTurnCheckpointSettings,
-    type TurnCheckpointSettings,
+    type TurnCheckpointSettingsView,
   } from "../diff/turnCheckpoints";
 
   let { active = true }: { active?: boolean } = $props();
 
-  let settings = $state<TurnCheckpointSettings>({ enabled: false, supported: true });
+  let settings = $state<TurnCheckpointSettingsView>({ enabled: false, supported: true });
   let busy = $state(false);
   let error = $state("");
 
@@ -64,7 +65,7 @@
   />
   {#if !settings.supported}
     <p class="text-textMuted text-micro leading-snug" data-testid="turn-checkpoints-platform-note">
-      Automatic turn checkpoint capture is currently available on macOS only. Existing checkpoints in a repository can still be browsed and restored from the Diff toolbar.
+      {TURN_CHECKPOINT_CAPTURE_UNSUPPORTED} Existing checkpoints in a repository can still be browsed and restored from the Diff toolbar.
     </p>
   {/if}
   {#if error}

@@ -443,12 +443,12 @@ fn branch_matches_pattern(branch: &str, pattern: &str) -> bool {
         rest = &rest[first.len()..];
     }
     if let Some(last) = parts.last() {
-        if !rest.ends_with(last) {
+        let Some(before) = rest.strip_suffix(last) else {
             return false;
-        }
-        rest = &rest[..rest.len() - last.len()];
+        };
+        rest = before;
     }
-    for mid in &parts[1..parts.len().saturating_sub(1)] {
+    for mid in parts.iter().skip(1).take(parts.len().saturating_sub(2)) {
         if let Some(idx) = rest.find(mid) {
             rest = &rest[idx + mid.len()..];
         } else {
@@ -1770,6 +1770,16 @@ impl LandQueueRegistry {
         let message =
             apply_provenance_trailers(&req.repo, &raw_message, effective_session.as_ref());
 
+        // The commit below runs no hook, so like any other landing it is refused
+        // where one is set up. The proposal stays.
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(&req.repo, args);
+        let hooks = active_commit_hooks(&req.repo, &mut gate).map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?;
+        if !hooks.is_empty() {
+            return Err(LandError::CommitHooks { hooks });
+        }
+
         let mut quarantine = QuarantineSession::open(&req.repo, Instant::now() + DEFAULT_TIMEOUT)?;
         if !quarantine.commit_exists(&pkg.summary.source_commit_oid)? {
             return Err(LandError::InvalidArgument {
@@ -2315,11 +2325,9 @@ impl LandQueueRegistry {
         let worker_lane = Arc::clone(lane);
         let worker_job = Arc::clone(&job);
         let thread_name = format!("land-speculate-{}", lane.key.target_branch);
-        match std::thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || {
-                worker_registry.run_speculative_prefix(&worker_lane, &worker_job, snapshot);
-            }) {
+        match crate::supervisor::spawn_one_of_many(thread_name, "land speculation", move || {
+            worker_registry.run_speculative_prefix(&worker_lane, &worker_job, snapshot);
+        }) {
             Ok(handle) => {
                 let mut slot = job
                     .handle
@@ -3110,7 +3118,8 @@ impl LandQueueRegistry {
         let mut spawned_spec: Option<(
             Arc<AtomicBool>,
             String,
-            std::thread::JoinHandle<Option<SpeculativePrepared>>,
+            std::thread::JoinHandle<()>,
+            std::sync::mpsc::Receiver<Option<SpeculativePrepared>>,
         )> = None;
         #[cfg(feature = "research-speculative-train")]
         let mut front_succeeded_cleanly = false;
@@ -3459,15 +3468,23 @@ impl LandQueueRegistry {
                     let spec_tip_for_thread = spec_tip.clone();
                     let reg_clone = reg_ref.clone();
                     let lane_clone = Arc::clone(lane);
-                    let handle = std::thread::spawn(move || {
-                        reg_clone.run_speculative_slot(
+                    let (slot_tx, slot_rx) = std::sync::mpsc::sync_channel(1);
+                    let run_slot = move || {
+                        let _ = slot_tx.send(reg_clone.run_speculative_slot(
                             &lane_clone,
                             &spec_tip_for_thread,
                             1,
                             &stop_clone,
-                        )
-                    });
-                    spawned_spec = Some((stop_flag, spec_tip, handle));
+                        ));
+                    };
+                    // Speculation is optional: without a thread the batch just verifies.
+                    spawned_spec = crate::supervisor::spawn_one_of_many(
+                        "land-train-slot",
+                        "land speculation",
+                        run_slot,
+                    )
+                    .ok()
+                    .map(|handle| (stop_flag, spec_tip, handle, slot_rx));
                 }
 
                 // verify_in_scratch runs the scratch verifier (CI:local by default)
@@ -3955,7 +3972,7 @@ impl LandQueueRegistry {
         // Reconcile any spawned speculative train slot against the front
         // batch's real outcome.
         #[cfg(feature = "research-speculative-train")]
-        if let Some((stop_flag, spec_tip, handle)) = spawned_spec {
+        if let Some((stop_flag, spec_tip, handle, slot_rx)) = spawned_spec {
             stop_flag.store(true, Ordering::Release);
             {
                 let _q = lane
@@ -3964,7 +3981,8 @@ impl LandQueueRegistry {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 lane.cv.notify_all();
             }
-            if let Ok(Some(spec)) = handle.join() {
+            let _ = handle.join();
+            if let Ok(Some(spec)) = slot_rx.try_recv() {
                 let mut detail = std::collections::BTreeMap::new();
                 detail.insert("batch_len".to_string(), serde_json::json!(spec.batch.len()));
                 detail.insert(
@@ -8403,10 +8421,11 @@ fn enqueue_entry(
     if spawn_worker {
         let worker_registry = registry.clone();
         let worker_lane = Arc::clone(&lane);
-        if let Err(e) = std::thread::Builder::new()
-            .name(format!("land-queue-{}", key.target_branch))
-            .spawn(move || LandQueueRegistry::run_lane(worker_registry, worker_lane))
-        {
+        if let Err(e) = crate::supervisor::spawn_one_of_many(
+            format!("land-queue-{}", key.target_branch),
+            "land queue",
+            move || LandQueueRegistry::run_lane(worker_registry, worker_lane),
+        ) {
             inner.lanes.remove(&key);
             if let Some(ks) = prev_key_state {
                 inner.key_states.insert(key.clone(), ks);
@@ -10775,6 +10794,63 @@ main = "require_full_suite"
         let body = git(repo, &["show", "-s", "--format=%B", &outcome.landed_oid]);
         assert!(body.contains("Resolver: test-model"), "{body}");
         assert!(body.contains("Requested-By: tester"), "{body}");
+    }
+
+    /// A resolved proposal is committed without running hooks, so it is refused
+    /// where a commit hook is set up, and nothing is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_resolved_proposal_does_not_land_past_a_commit_hook() {
+        use crate::engine::land_proposals::{FileResolutionVerdict, LandAnswer};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = init_repo();
+        let repo = dir.path();
+        let (main_oid, _feat_oid, summary, built) = setup_conflict_proposal_fixture(repo);
+        let hook = repo.join(".git/hooks/commit-msg");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let registry = LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_scratch, _candidate| Ok(())),
+        );
+        let refused = registry
+            .land_resolved_proposal(ResolvedProposalLandRequest {
+                repo: repo.to_path_buf(),
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                expected_target_tip_oid: main_oid.clone(),
+                tree_oid: built.tree_oid.clone(),
+                answer: LandAnswer {
+                    files: built
+                        .keys
+                        .iter()
+                        .cloned()
+                        .map(|k| FileResolutionVerdict::proposed_by_model(k, None, None))
+                        .collect(),
+                },
+                resolver: "test-model".to_string(),
+                requested_by: "tester".to_string(),
+                commit_message: None,
+                session: None,
+                resolver_session: None,
+                cancel: None,
+            })
+            .unwrap_err();
+
+        assert!(
+            matches!(&refused, LandError::CommitHooks { hooks } if hooks.iter().any(|h| h.contains("commit-msg"))),
+            "{refused:?}"
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), main_oid);
+        assert_eq!(
+            git(repo, &["rev-parse", &summary.ref_name]),
+            summary.proposal_commit_oid,
+            "the proposal stays"
+        );
     }
 
     #[test]

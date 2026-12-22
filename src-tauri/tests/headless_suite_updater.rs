@@ -175,9 +175,17 @@ fn build_headless_manifest(
 
 #[test]
 fn wl_help_status_and_doctor_document_update_and_report_install_method() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let wl_bin = env!("CARGO_BIN_EXE_wl");
 
-    let help = Command::new(wl_bin).arg("--help").output_locked().unwrap();
+    let help = Command::new(wl_bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
+        .arg("--help")
+        .output_locked()
+        .unwrap();
     assert!(help.status.success());
     let help_text = String::from_utf8_lossy(&help.stdout);
     assert!(
@@ -186,6 +194,10 @@ fn wl_help_status_and_doctor_document_update_and_report_install_method() {
     );
 
     let status_out = Command::new(wl_bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
         .args(["status", "--json"])
         .output_locked()
         .unwrap();
@@ -199,6 +211,10 @@ fn wl_help_status_and_doctor_document_update_and_report_install_method() {
     assert_ne!(status_json["install_method"], "linux_rpm");
 
     let doctor_out = Command::new(wl_bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
         .args(["doctor", "--json"])
         .output_locked()
         .unwrap();
@@ -232,9 +248,14 @@ const OVERRIDE_FORMS: [&[&str]; 10] = [
 #[cfg(not(debug_assertions))]
 #[test]
 fn release_wl_update_refuses_test_only_overrides_fail_closed() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let wl_bin = env!("CARGO_BIN_EXE_wl");
     for form in OVERRIDE_FORMS {
         let out = Command::new(wl_bin)
+            .env(
+                waylode_lib::logging::LOG_DIR_ENV,
+                hermetic_env::hermetic::root().join("logs"),
+            )
             .arg("update")
             .args(form)
             .arg("--json")
@@ -255,6 +276,7 @@ fn release_wl_update_refuses_test_only_overrides_fail_closed() {
 #[cfg(debug_assertions)]
 #[test]
 fn wl_update_check_verifies_signed_manifest_and_rejects_tampered_fail_closed() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let wl_bin = env!("CARGO_BIN_EXE_wl");
     let tmp = tempfile::tempdir().unwrap();
     let (sk, key_id, pubkey) = test_minisign_keypair();
@@ -278,6 +300,10 @@ fn wl_update_check_verifies_signed_manifest_and_rejects_tampered_fail_closed() {
 
     // 1. Valid signed manifest succeeds.
     let ok_out = Command::new(wl_bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
         .args([
             "update",
             "check",
@@ -312,6 +338,10 @@ fn wl_update_check_verifies_signed_manifest_and_rejects_tampered_fail_closed() {
     )
     .unwrap();
     let bad_out = Command::new(wl_bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
         .args([
             "update",
             "check",
@@ -342,6 +372,10 @@ fn wl_update_check_verifies_signed_manifest_and_rejects_tampered_fail_closed() {
     )
     .unwrap();
     let unsigned_out = Command::new(wl_bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
         .args([
             "update",
             "check",
@@ -367,6 +401,7 @@ fn wl_update_check_verifies_signed_manifest_and_rejects_tampered_fail_closed() {
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn wl_update_apply_atomically_swaps_suite_and_rolls_back_on_health_check_failure() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     use std::os::unix::fs::PermissionsExt;
 
     let wl_bin = env!("CARGO_BIN_EXE_wl");
@@ -420,6 +455,10 @@ fn wl_update_apply_atomically_swaps_suite_and_rolls_back_on_health_check_failure
     std::fs::write(&bad_archive_path, &bad_archive).unwrap();
 
     let fail_out = Command::new(wl_bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
         .args([
             "update",
             "apply",
@@ -484,6 +523,10 @@ fn wl_update_apply_atomically_swaps_suite_and_rolls_back_on_health_check_failure
     std::fs::write(&good_archive_path, &good_archive).unwrap();
 
     let ok_out = Command::new(wl_bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            hermetic_env::hermetic::root().join("logs"),
+        )
         .args([
             "update",
             "apply",
@@ -525,6 +568,7 @@ fn wl_update_apply_atomically_swaps_suite_and_rolls_back_on_health_check_failure
 
 #[test]
 fn api_headless_suite_swap_and_manual_rollback_restore_previous_binaries() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let tmp = tempfile::tempdir().unwrap();
     let staging_dir = tmp.path().join("staging");
     let bin_dir = tmp.path().join("suite-bin");
@@ -645,6 +689,7 @@ fn api_headless_suite_swap_and_manual_rollback_restore_previous_binaries() {
 
 #[test]
 fn install_method_detection_and_manifest_target_resolution_matrix() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     use std::path::Path;
 
     let home = Some(Path::new("/home/alice"));
@@ -779,6 +824,7 @@ fn install_method_detection_and_manifest_target_resolution_matrix() {
 
 #[test]
 fn archive_extraction_and_suite_lockfile_reject_unsafe_inputs() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let tmp = tempfile::tempdir().unwrap();
 
     // Path traversal entry in tar.gz is rejected.
@@ -817,7 +863,8 @@ fn archive_extraction_and_suite_lockfile_reject_unsafe_inputs() {
         "expected SymlinkRefused, got: {sym_err}"
     );
 
-    // Non-HTTPS URL in suite-lock.json is rejected fail-closed.
+    // Non-HTTPS URL in suite-lock.json is rejected fail-closed. The schema
+    // numbers are fixed on purpose: only their agreement inside the file counts.
     let bad_lock = r#"{
         "schema_version": 1,
         "suite_version": "0.3.0",

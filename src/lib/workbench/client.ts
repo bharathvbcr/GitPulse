@@ -131,7 +131,7 @@ export type Scope = { kind: "global" } | { kind: "workspace" | "repository"; id:
  * it is the host watcher's alone: `WorkbenchState::request` refuses it from here with `host_only`, because a CI
  * result is the host's observation of GitHub or of a local run and a renderer must not be able to write one.
  */
-export type WorkbenchMethod ="decisions.get" | "decisions.list" | "decisions.decide" | "notifications.settings.get" | "notifications.settings.put" | "notifications.delivery.get" | "notifications.ack" | "notifications.native.pending" | "notifications.native.status" | "notifications.native.authorize" | "attention.list" | "attention.get" | "attention.update" | "signals.record" | EnhancementMutation | "runs.prepare_managed" | "runs.launch_managed" | "runs.stop_managed" | "runs.prepare_terminal" | "runs.bind_thread" | "runs.bind_terminal_thread" | "runs.get" | "runs.list" | "runs.cancel" | "runs.release" | "runs.conversation" | "runs.send_to_agent" | "runs.checkout_identity" | "workspaces.list" | "workspaces.get" | "workspaces.put" | "workspaces.delete" | "repositories.list" | "repositories.get" | "repositories.put" | "items.list" | "items.get" | "items.brief.get" | "items.put" | "items.delete" | "items.restore" | "items.merge" | "items.lineage" | "items.history" | "events.list" | "enhancements.complete" | "verifications.status" | "verifications.run" | "verifications.board" | "enhancements.get" | "enhancements.list" | "enhancements.configuration" | "enhancements.wake" | "enhancements.worker" | "automation.get" | "automation.put" | "automation.list" | "tasks.suggest" | "tasks.organize";
+export type WorkbenchMethod ="board.retry" | "decisions.get" | "decisions.list" | "decisions.decide" | "notifications.settings.get" | "notifications.settings.put" | "notifications.delivery.get" | "notifications.ack" | "notifications.native.pending" | "notifications.native.status" | "notifications.native.authorize" | "attention.list" | "attention.get" | "attention.update" | "signals.record" | EnhancementMutation | "runs.prepare_managed" | "runs.launch_managed" | "runs.stop_managed" | "runs.prepare_terminal" | "runs.bind_thread" | "runs.bind_terminal_thread" | "runs.get" | "runs.list" | "runs.cancel" | "runs.release" | "runs.conversation" | "runs.send_to_agent" | "runs.checkout_identity" | "workspaces.list" | "workspaces.get" | "workspaces.put" | "workspaces.delete" | "repositories.list" | "repositories.get" | "repositories.put" | "items.list" | "items.get" | "items.brief.get" | "items.put" | "items.delete" | "items.restore" | "items.merge" | "items.lineage" | "items.history" | "events.list" | "enhancements.complete" | "verifications.status" | "verifications.run" | "verifications.board" | "enhancements.get" | "enhancements.list" | "enhancements.configuration" | "enhancements.wake" | "enhancements.worker" | "automation.get" | "automation.put" | "automation.list" | "tasks.suggest" | "tasks.organize";
 
 export const ATTENTION_TITLES = {
   run_exited: "Coding agent exited", run_failed: "Coding agent couldn't start",
@@ -764,19 +764,20 @@ async function holdingRuns(scope: { repository_id: string } | { task_id: string 
     workingComplete: pages.every((result, index) => states[index] === "prepared" || !result.has_more),
   };
 }
-export interface RunRelease { released: boolean; reason: string; run: TaskRun }
+export interface RunRelease { released: boolean; uncertain?: true; reason: string; run: TaskRun }
 /**
  * Asks the host to release an attempt that holds its checkout. The host
  * releases only on proof that the owner and agent process are gone; otherwise
  * `released` is false and `reason` says what it found ("still running as pid
- * N", "could not check …").
+ * N", "could not check …"). `uncertain` marks the one refusal a person may
+ * overrule, once told `reason`: ask again with `acknowledgeUncertain`.
  */
-export async function releaseTaskRun(id: string): Promise<RunRelease> {
-  const raw = object(await request("runs.release", { id }));
+export async function releaseTaskRun(id: string, acknowledgeUncertain = false): Promise<RunRelease> {
+  const raw = object(await request("runs.release", { id, ...(acknowledgeUncertain ? { acknowledge_uncertain: true } : {}) }));
   if (raw.ok !== true || typeof raw.released !== "boolean") return invalid();
   const run = taskRun(raw.item);
   if (run.id !== id || (raw.released && (run.state !== "exited" || !run.outcome_uncertain))) return invalid();
-  return { released: raw.released, reason: text(raw.reason), run };
+  return { released: raw.released, ...(!raw.released && raw.uncertain === true ? { uncertain: true as const } : {}), reason: text(raw.reason), run };
 }
 export const RESUMABLE_PROVIDERS = ["claude", "agy"] as const;
 export type ResumableProvider = (typeof RESUMABLE_PROVIDERS)[number];

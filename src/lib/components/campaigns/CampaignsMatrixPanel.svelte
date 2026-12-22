@@ -41,6 +41,7 @@
     promoteBestOfNWinner,
     startBestOfNRace,
     syncMatrixWithRaceUpdate,
+    uncommittedLabel,
     verifyBestOfNCandidate,
     type BestOfNCandidateSpec,
     type BestOfNRaceView,
@@ -51,6 +52,7 @@
     type ComparisonRow,
     type ReplayBundleExport,
   } from "../../campaigns/client";
+  import { canCancelRace, confirmCancelRace, savedLaneNotes } from "../../campaigns/retiredLanes";
   import type { CompareFiles } from "../../diff/compareTypes";
   import { createListenerTracker } from "../../dom/listenerTracker";
   import { isTauri } from "../../platform";
@@ -358,6 +360,8 @@
             files_changed: row.files_changed,
             insertions: row.insertions,
             deletions: row.deletions,
+            dirty_files: row.dirty_files,
+            dirty_unknown: row.dirty_unknown,
             duration_ms: row.duration_ms,
             cost_usd: row.cost_usd,
             score: row.score,
@@ -416,11 +420,15 @@
     }
   }
 
-  async function handleCancelRace(raceId: string) {
+  async function handleCancelRace(race: BestOfNRaceView) {
     const repo = $currentRepoPath;
     if (!repo) return;
+    const raceId = race.id;
+    if (!(await confirmCancelRace(repo, race))) return;
+    if ($currentRepoPath !== repo) return;
     cancellingRaceId = raceId;
     error = null;
+    warning = null;
     notice = null;
     try {
       const updated = await cancelBestOfNRace(repo, raceId);
@@ -429,7 +437,10 @@
       if (inspectedRaceId === raceId) {
         closeDiffInspector();
       }
-      notice = `Cancelled race "${updated.title}" and retired all candidate worktrees.`;
+      notice =
+        updated.status === "promoted"
+          ? `Removed the remaining worktrees of race "${updated.title}".`
+          : `Cancelled race "${updated.title}" and retired all candidate worktrees.`;
     } catch (err) {
       if ($currentRepoPath === repo) {
         error = formatError(err);
@@ -552,6 +563,7 @@
       insertions: c.insertions,
       deletions: c.deletions,
       dirty_files: c.dirty_files ?? 0,
+      dirty_unknown: c.dirty_unknown ?? false,
       duration_ms: c.duration_ms,
       cost_usd: c.cost_usd,
       score: c.score,
@@ -851,22 +863,43 @@
                   <Scale size={11} />
                   <span>{comparingRaceId === race.id ? "Comparing…" : "Compare Matrix"}</span>
                 </button>
-                {#if race.status !== "promoted" && race.status !== "cancelled"}
+                {#if canCancelRace(race)}
                   <button
                     type="button"
                     class="gp-btn"
                     data-variant="danger"
                     data-size="sm"
                     disabled={busy || cancellingRaceId === race.id}
-                    onclick={() => void handleCancelRace(race.id)}
+                    onclick={() => void handleCancelRace(race)}
                     data-testid="cancel-race-btn"
                   >
                     <XCircle size={11} />
-                    <span>{cancellingRaceId === race.id ? "Cancelling…" : "Cancel Race"}</span>
+                    <span>
+                      {#if race.status === "promoted"}
+                        {cancellingRaceId === race.id ? "Removing…" : "Remove remaining worktrees"}
+                      {:else}
+                        {cancellingRaceId === race.id ? "Cancelling…" : "Cancel Race"}
+                      {/if}
+                    </span>
                   </button>
                 {/if}
               </div>
             </div>
+            {#each savedLaneNotes(race) as note (note.candidateId)}
+              <div class="gp-notice text-micro flex flex-col! items-start! gap-1" data-tone="ok" data-testid="saved-lane-note">
+                <span>{note.text}</span>
+                {#each note.states as { label, command } (command)}
+                  <span class="text-textMuted">{label}:</span>
+                  <div class="flex items-center gap-2">
+                    <code class="font-mono break-all select-text">{command}</code>
+                    <button type="button" class="gp-btn" data-size="sm" onclick={() => void copyText(command)}>
+                      <Copy size={11} />
+                      <span>Copy</span>
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/each}
             {#if matrix?.tie_break_rule}
               <p class="text-micro text-textMuted" data-testid="matrix-tie-break-rule">
                 Ranking rule: {matrix.tie_break_rule}
@@ -890,6 +923,7 @@
                   {#each rows as c (c.candidate_id)}
                     {@const isVerifying = verifyingKey === `${race.id}:${c.candidate_id}`}
                     {@const isRecommended = matrix?.recommended_winner_id === c.candidate_id}
+                    {@const uncommitted = uncommittedLabel(c)}
                     {@const isClosed = race.status === "promoted" || race.status === "cancelled"}
                     <tr class="hover:bg-surfaceHover/40" data-testid="best-of-n-candidate">
                       <td class="py-1.5 pr-3 font-mono text-micro">
@@ -926,9 +960,9 @@
                           <span>
                             {c.files_changed}f · <span class="text-ok">+{c.insertions}</span> <span class="text-danger">-{c.deletions}</span>
                           </span>
-                          {#if (c.dirty_files ?? 0) > 0}
+                          {#if uncommitted}
                             <span class="gp-chip" data-tone="warn" data-testid="candidate-dirty-badge">
-                              {c.dirty_files} uncommitted
+                              {uncommitted}
                             </span>
                           {/if}
                         </div>

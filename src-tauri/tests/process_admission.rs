@@ -125,27 +125,28 @@ fn every_shipped_binary_opts_into_the_shared_spawn_budget() {
 fn a_process_that_opts_in_draws_from_the_per_user_spawn_budget() {
     let serial = env::env_serial();
     let home = tempfile::tempdir().unwrap();
-    let _env = env::bind_env(&serial)
-        .set("HOME", home.path())
-        .set("XDG_CONFIG_HOME", home.path().join(".config"))
-        .set("APPDATA", home.path().join("AppData"));
-    let config = waylode_lib::tool_config::default_config_dir().expect("config dir");
+    let mut env = env::bind_env(&serial).remove("XDG_RUNTIME_DIR");
+    for (name, value) in env::profile_vars(home.path()) {
+        env = env.set(name, value);
+    }
+    let folder = waylode_lib::path_layout::runtime_dir().expect("runtime folder");
     assert!(
-        config.starts_with(home.path()),
+        folder.starts_with(home.path()),
         "the premise failed: the record would not land in the temp home ({})",
-        config.display()
+        folder.display()
     );
     run_process_with_shared_spawn_budget();
     waylode_lib::engine::git_cli::git_global(&["--version"]).expect("git runs");
-    let record = std::fs::read_dir(&config)
+    let record = std::fs::read_dir(&folder)
         .map(|entries| entries.count())
         .unwrap_or(0);
     assert_eq!(
         record,
         1,
         "an opted-in process did not open the per-user record under {}",
-        config.display()
+        folder.display()
     );
+    drop(env);
 }
 
 /// The unlimited-rate switch exists for integration-test processes. A shipped

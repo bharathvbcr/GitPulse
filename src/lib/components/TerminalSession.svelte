@@ -894,12 +894,15 @@
     );
   }
 
+  // A new font family changes the cell size without changing the box, which no
+  // resize observer reports, so it asks for the refit itself.
   function applyTheme() {
     if (!term) return;
     const nextFont = resolvedTermFontFamily();
     const fontChanged = term.options.fontFamily !== nextFont;
     if (fontChanged) {
       term.options.fontFamily = nextFont;
+      refitAfterMetricsChange("font");
     }
     const next = termTheme();
     if (sameTheme(appliedTheme, next)) {
@@ -1710,6 +1713,14 @@
       if (handleViewChord(event)) return false;
       return !onChord(event);
     });
+    // Fired for the keys xterm writes to the PTY. In screen reader mode it
+    // leaves the keydown uncancelled, so Shift+Tab would also move focus out of
+    // the terminal and every written key would reach the window shortcuts.
+    created.onKey(({ domEvent }) => {
+      if (created.options.screenReaderMode !== true) return;
+      domEvent.stopPropagation();
+      if (domEvent.key === "Tab") domEvent.preventDefault();
+    });
     created.onSelectionChange(() => {
       hasActiveSelection = created.hasSelection();
       selectToCopy.onSelectionChange();
@@ -2096,6 +2107,10 @@
             cfg.args = decided.args;
             hostedId = decided.sessionId;
             spawnResume = decided.resume;
+            // Only for the reopen the person confirmed, not a later restart.
+            if (spawnResume && reopenRowId && resume?.acknowledgeUncertain) {
+              spawnResume = { ...spawnResume, acknowledge_uncertain: true };
+            }
           }
           if (attachTo) {
             return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId: attachTo, rows, cols, onOutput }));

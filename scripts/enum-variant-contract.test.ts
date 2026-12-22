@@ -395,6 +395,70 @@ const NO_TS_MIRROR = new Map<string, string>([
     "PrPlanActionKind",
     "the PR orchestration plan (src-tauri/src/github/orchestrate.rs) is served to local Rust/CLI/MCP callers only; no frontend module reads a plan action",
   ],
+  [
+    "LabsEntitlementState",
+    "internally tagged enum (`state`) parsed from the entitlement broker's reply and the stored entitlement (desktop/updater.rs, desktop/labs_entitlement.rs); no command returns it, and a denial reaches the frontend as the message in UpdateCheck's error",
+  ],
+  [
+    "DowngradeReason",
+    "carried only inside DowngradePolicy, which cmd_updater_check builds in Rust from its confirm_labs_to_oss_downgrade flag; it never crosses IPC",
+  ],
+  [
+    "DowngradePolicy",
+    "an argument between Rust functions in desktop/updater.rs; the frontend sends the boolean confirm_labs_to_oss_downgrade and never this enum",
+  ],
+  [
+    "DevmapAstCheckKind",
+    "which `devmap` CLI check a research study runs (engine/research_semantic_collision); feature-gated study code with no IPC command",
+  ],
+  [
+    "SemanticCollisionError",
+    "the refusal of the research-semantic-collision study when its runtime flag is off; feature-gated study code with no IPC command",
+  ],
+  [
+    "BreakingRisk",
+    "a field of the research-semantic-collision study's own report; feature-gated study code with no IPC command",
+  ],
+  [
+    "ComplexityTier",
+    "a field of the research-task-routing study's fan-out recommendation; feature-gated study code with no IPC command",
+  ],
+  [
+    "TaskRoutingError",
+    "the refusal of the research-task-routing study when its runtime flag is off; feature-gated study code with no IPC command",
+  ],
+  [
+    "AstMatchKind",
+    "the pairwise result inside github/ast_dedup.rs; orchestrate.rs matches on it to build PrAdvisoryCluster, whose match_kind the frontend reads, and never sends this enum",
+  ],
+  [
+    "RadarCheckTarget",
+    "which GitHub endpoint the CI collision radar publishes to; it rides in the CLI's own RadarPublishOutcome and no IPC command returns it",
+  ],
+  [
+    "SigningFormat",
+    "read from git config and the signing helper's request inside isolation/git_signing_broker.rs; it never crosses the Tauri IPC boundary",
+  ],
+  [
+    "GitObjectKind",
+    "the kind of object the host signing broker was asked to sign (isolation/git_signing_broker.rs); it never crosses the Tauri IPC boundary",
+  ],
+  [
+    "SigningDecision",
+    "a field of the host signing broker's in-memory audit log (isolation/git_signing_broker.rs), which no IPC command returns",
+  ],
+  [
+    "RunnerTransport",
+    "how Rust reaches a runner, stored in the runner registry file (runner/registry.rs); the RunnerView the frontend gets has no transport field",
+  ],
+  [
+    "AssetFormat",
+    "archive format of a companion-tool release asset, read from the shipped dist manifest (tool_install/release.rs); it never crosses the Tauri IPC boundary",
+  ],
+  [
+    "StoreKind",
+    "which store an entry of a workspace migration archive holds (workspace/migrate.rs); written to and read from the archive's manifest by the `workspace` CLI, never sent over IPC",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */

@@ -372,6 +372,9 @@ const MAX_INDEX_PATH_BYTES: usize = 4 * 1024 * 1024;
 /// Leave room for Git's executable and quoting within Windows' command limit.
 const MAX_INDEX_ARGV_BYTES: usize = 12 * 1024;
 const MAX_INDEX_CHUNK_PATHS: usize = 128;
+/// The most paths Manvi's gate reads on one `git checkout` or `git rm` line. It
+/// refuses a longer one whole, so a bigger selection is judged in several lines.
+pub(crate) const MAX_GATED_DISCARD_PATHS: usize = 64;
 /// ASCII files staged by one `git add` in [`GitWriter::stage_files_attributed`];
 /// the bound on its stdin (about 150 KiB at typical note paths). Non-ASCII
 /// names in a batch cost further processes, in chunks of
@@ -1295,7 +1298,16 @@ impl GitWriter {
     }
 
     /// Stages many files in a bounded number of git processes and reports each
-    /// file's own outcome, in the order given.
+    /// file's own outcome, in the order given, judging every planned
+    /// `git add -- :(literal)<path>...` chunk through `judge` before running
+    /// git.
+    ///
+    /// Why this takes `judge`: callers that stage user- or agent-supplied paths
+    /// must route the full literal-pathspec argv through the policy gate before
+    /// any `git add` process runs. A policy refusal from `judge` fails the
+    /// batch closed immediately — it never triggers `.gitignore` filtering or
+    /// binary-halving retries that could stage allowed siblings or re-invoke
+    /// staging on sub-batches — and aborts any remaining batches.
     ///
     /// One `git add` (paths on stdin, literal pathspecs) per
     /// [`STAGE_BATCH_PATHS`] files (plus one per 128 files whose names are not
@@ -1319,19 +1331,43 @@ impl GitWriter {
     /// applied when a later one fails; the error says so. A lock held by
     /// someone else is not a per-file fault, so it is never halved: the whole
     /// group reports it after one bounded retry.
+    pub fn stage_files_attributed_with<J, V>(
+        repo_path: &str,
+        files: &[String],
+        mut judge: J,
+    ) -> Vec<Result<(), CommandError>>
+    where
+        J: FnMut(&[&str]) -> Result<V, CommandError>,
+    {
+        let mut outcomes: Vec<Result<(), CommandError>> = vec![Ok(()); files.len()];
+        let mut split_budget = STAGE_SPLIT_BUDGET;
+        let mut offset = 0;
+        while offset < files.len() {
+            let end = (offset + STAGE_BATCH_PATHS).min(files.len());
+            if let Some(denial) = Self::stage_group(
+                repo_path,
+                &files[offset..end],
+                &mut outcomes[offset..end],
+                &mut split_budget,
+                &mut judge,
+            ) {
+                for outcome in &mut outcomes[end..] {
+                    *outcome = Err(denial.clone());
+                }
+                break;
+            }
+            offset = end;
+        }
+        outcomes
+    }
+
+    /// Test-only ungated wrapper around [`Self::stage_files_attributed_with`].
+    #[cfg(test)]
     pub fn stage_files_attributed(
         repo_path: &str,
         files: &[String],
     ) -> Vec<Result<(), CommandError>> {
-        let mut outcomes: Vec<Result<(), CommandError>> = vec![Ok(()); files.len()];
-        let mut split_budget = STAGE_SPLIT_BUDGET;
-        for (batch, slots) in files
-            .chunks(STAGE_BATCH_PATHS)
-            .zip(outcomes.chunks_mut(STAGE_BATCH_PATHS))
-        {
-            Self::stage_group(repo_path, batch, slots, &mut split_budget);
-        }
-        outcomes
+        Self::stage_files_attributed_with(repo_path, files, |_| Ok(()))
     }
 
     /// Which of `files` git would refuse to add because a `.gitignore` rule
@@ -1356,20 +1392,39 @@ impl GitWriter {
         }
     }
 
-    fn stage_group(
+    fn stage_group<J, V>(
         repo_path: &str,
         files: &[String],
         outcomes: &mut [Result<(), CommandError>],
         split_budget: &mut usize,
-    ) {
+        judge: &mut J,
+    ) -> Option<CommandError>
+    where
+        J: FnMut(&[&str]) -> Result<V, CommandError>,
+    {
         if files.is_empty() {
-            return;
+            return None;
         }
-        let error = match Self::change_index_with(repo_path, files, IndexAction::Stage, |_| Ok(()))
-        {
-            Ok(_) => return,
-            Err(error) => error,
-        };
+        let mut gate_denied = false;
+        let error =
+            match Self::change_index_with(repo_path, files, IndexAction::Stage, |argv| match judge(
+                argv,
+            ) {
+                Ok(verdict) => Ok(verdict),
+                Err(err) => {
+                    gate_denied = true;
+                    Err(err)
+                }
+            }) {
+                Ok(_) => return None,
+                Err(error) => error,
+            };
+        if gate_denied {
+            for outcome in outcomes {
+                *outcome = Err(error.clone());
+            }
+            return Some(error);
+        }
         // `git add` exits 1 for an ignored path yet stages every other path in
         // the set, so a batch that failed is not always untouched. Ignored
         // paths are named exactly, outside the halving budget, and the rest are
@@ -1391,20 +1446,27 @@ impl GitWriter {
                     }
                 }
                 let mut rest_outcomes = vec![Ok(()); rest.len()];
-                Self::stage_group(repo_path, &rest, &mut rest_outcomes, split_budget);
+                let denial =
+                    Self::stage_group(repo_path, &rest, &mut rest_outcomes, split_budget, judge);
                 for (slot, outcome) in rest_slots.into_iter().zip(rest_outcomes) {
                     outcomes[slot] = outcome;
                 }
-                return;
+                return denial;
             }
         }
         if files.len() > 1 && !is_transient_git_lock_error(error.message()) && *split_budget > 0 {
             *split_budget -= 1;
             let (left_files, right_files) = files.split_at(files.len() / 2);
             let (left, right) = outcomes.split_at_mut(left_files.len());
-            Self::stage_group(repo_path, left_files, left, split_budget);
-            Self::stage_group(repo_path, right_files, right, split_budget);
-            return;
+            if let Some(denial) =
+                Self::stage_group(repo_path, left_files, left, split_budget, judge)
+            {
+                for outcome in right {
+                    *outcome = Err(denial.clone());
+                }
+                return Some(denial);
+            }
+            return Self::stage_group(repo_path, right_files, right, split_budget, judge);
         }
         let error = if files.len() > 1 {
             error.wrap(|error| {
@@ -1419,6 +1481,7 @@ impl GitWriter {
         for outcome in outcomes {
             *outcome = Err(error.clone());
         }
+        None
     }
 
     pub fn unstage_file(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
@@ -3149,6 +3212,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         branch_name: &str,
         force: bool,
     ) -> Result<String, CommandError> {
+        Self::delete_branch_confirmed(repo_path, branch_name, force).map(|(tip, _)| tip)
+    }
+
+    /// [`Self::delete_branch`], also saying whether the returned commit is the
+    /// one Git said it deleted. `false` means that could not be read, and the
+    /// commit is only where the branch was just before.
+    pub(crate) fn delete_branch_confirmed(
+        repo_path: &str,
+        branch_name: &str,
+        force: bool,
+    ) -> Result<(String, bool), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -3183,7 +3257,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .trim()
             .to_string();
         validate_oid(&tip)?;
-        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        let said = git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        // A commit made between that read and the deletion went with the ref.
+        let deleted = deleted_branch_tip(&repo, &said);
+        let confirmed = deleted.is_some();
+        let tip = deleted.unwrap_or(tip);
         if validate_short_ref_name(branch_name).is_ok() {
             Self::clear_stack_metadata(&repo, branch_name)?;
         }
@@ -3207,7 +3285,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // Journal only after a successful delete so a refused `-d` never claims
         // the branch is gone. The tip itself was resolved before the ref left.
         record_deleted_branch_tip(repo_path, branch_name, &tip, &argv);
-        Ok(tip)
+        Ok((tip, confirmed))
     }
 
     pub fn rename_branch(
@@ -4100,12 +4178,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         argv
     }
 
-    pub fn pull(
+    /// The argv (after `git`) a pull of `branch` runs, resolved once so the gate
+    /// judges exactly what [`Self::pull_planned`] executes.
+    ///
+    /// `git pull` only ever updates the branch HEAD is on. Naming another branch
+    /// without a remote therefore fast-forwards that branch from its own upstream
+    /// with a non-forced fetch refspec, and leaves HEAD and the working tree alone.
+    /// Everything else is [`Self::pull_argv`].
+    pub fn plan_pull(
         repo_path: &str,
         remote: Option<&str>,
         branch: Option<&str>,
         rebase: Option<bool>,
-    ) -> Result<String, CommandError> {
+    ) -> Result<Vec<String>, CommandError> {
         let repo = validate_repo(repo_path)?;
         if let Some(remote) = remote {
             crate::engine::remotes::require_configured(&repo, remote)?;
@@ -4113,6 +4198,32 @@ Unset the local override with `git config --local --unset-all user.name` and \
         for name in remote.into_iter().chain(branch) {
             validate_agent_ref_name(name)?;
         }
+        if let (None, Some(name)) = (remote, branch) {
+            if read_head_branch(&repo)?.as_deref() != Some(name) {
+                return plan_branch_fast_forward(&repo, name);
+            }
+        }
+        Ok(Self::pull_argv(remote, branch, rebase)
+            .into_iter()
+            .map(String::from)
+            .collect())
+    }
+
+    pub fn pull(
+        repo_path: &str,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        rebase: Option<bool>,
+    ) -> Result<String, CommandError> {
+        Self::pull_planned(
+            repo_path,
+            &Self::plan_pull(repo_path, remote, branch, rebase)?,
+        )
+    }
+
+    /// Runs an argv [`Self::plan_pull`] made.
+    pub fn pull_planned(repo_path: &str, args: &[String]) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
         // Canonical lock order: per-worktree lock before common-directory lock.
         let _wt_lock = worktree_mutation_lock(&repo);
         let _wt_guard = _wt_lock
@@ -4122,10 +4233,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A pull that does not fast-forward records a merge or replays local
-        // commits, and either one writes the configured identity.
-        Self::refuse_fixture_identity(&repo, false)?;
-        git_text_network(&repo, &Self::pull_argv(remote, branch, rebase))
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if args.first() == Some(&"pull") {
+            // A pull that does not fast-forward records a merge or replays local
+            // commits, and either one writes the configured identity.
+            Self::refuse_fixture_identity(&repo, false)?;
+        }
+        git_text_network(&repo, &args)
     }
 
     /// `pull.rebase` as configured for `repo` (`true`, `false`, `merges`,
@@ -4369,7 +4483,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
             Err(BoundedRead::TooLarge | BoundedRead::Grew) => {
                 return Err(format!(
-                    "{} exceeds {} byte limit; edit it outside GitPulse to avoid truncation",
+                    "{} exceeds {} byte limit; edit it outside Waylode to avoid truncation",
                     exclude.display(),
                     Self::GIT_EXCLUDE_CAP
                 )
@@ -4387,7 +4501,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         };
         String::from_utf8(buf).map_err(|_| {
             CommandError::from(format!(
-                "{} is not valid UTF-8; edit it outside GitPulse to avoid corrupting it",
+                "{} is not valid UTF-8; edit it outside Waylode to avoid corrupting it",
                 exclude.display()
             ))
         })
@@ -5917,6 +6031,21 @@ fn resolve_clone_destination(dest: &Path) -> Result<PathBuf, CommandError> {
     }
 }
 
+/// The commit a branch was at when `git branch -d|-D` deleted it, as a full id,
+/// read from what Git said ("Deleted branch x (was 1a2b3c4)."). `None` when it
+/// says no such thing or the id no longer names one commit.
+pub(crate) fn deleted_branch_tip(repo: &Path, said: &str) -> Option<String> {
+    let (_, rest) = said.rsplit_once("(was ")?;
+    let (short, _) = rest.split_once(')')?;
+    validate_oid(short).ok()?;
+    let full = git_text(
+        repo,
+        &["rev-parse", "--verify", &format!("{short}^{{commit}}")],
+    )
+    .ok()?;
+    is_full_oid(full.trim()).then(|| full.trim().to_string())
+}
+
 /// Journals the tip SHA of a branch [`GitWriter::delete_branch`] just deleted.
 ///
 /// Gate rows authorise the request; this row is the restore record. `before_ref`
@@ -6281,10 +6410,15 @@ impl GitWriter {
     /// Records one pre-operation undo snapshot before mutating any file, handles delete/modify
     /// conflicts via stage inspection (`git rm -f` when the chosen side deleted the path), and
     /// collects per-file successes and failures without aborting valid paths.
-    pub fn bulk_resolve_conflicts(
+    ///
+    /// The caller has judged the checkout line. `gate` judges the add and removal lines, which
+    /// depend on the index, for the whole selection before the first write, so a refusal leaves
+    /// the index, the files and the op log as they were.
+    pub(crate) fn bulk_resolve_conflicts_with_gate(
         repo_path: &str,
         paths: &[String],
         side: BulkResolveSide,
+        gate: crate::engine::worktree::GitWriteGate<'_>,
     ) -> Result<BulkResolveConflictsOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let literal = literal_paths(&repo, paths)?;
@@ -6300,20 +6434,18 @@ impl GitWriter {
             BulkResolveSide::Theirs => ("--theirs", 3u8, "theirs"),
         };
 
-        let op_snapshot = Self::record_op_snapshot(
-            repo_path,
-            &format!("bulk-resolve-conflicts ({side_label})"),
-            None,
-            None,
-            &OpAsk::default(),
-        )?;
-
         let ls_raw = git_text(&repo, &["ls-files", "-u", "-z"])?;
         let stages_by_path = parse_unmerged_stages(&ls_raw);
 
-        let mut resolved = Vec::new();
         let mut failed = Vec::new();
-
+        // A side that has the path is checked out and staged; a side that
+        // deleted it removes the file. Which one runs is known only from the
+        // index, so it is decided here, under the lock, before anything is
+        // judged: a removal must never pass the gate as a checkout.
+        let mut keep: Vec<String> = Vec::new();
+        let mut remove: Vec<String> = Vec::new();
+        // (literal path, whether the chosen side has it), in the order asked for.
+        let mut plan: Vec<(&str, bool)> = Vec::new();
         for literal_path in &literal {
             let raw_path = literal_path
                 .strip_prefix(":(literal)")
@@ -6326,11 +6458,60 @@ impl GitWriter {
                 continue;
             };
 
-            let step_result = if stages.contains(&target_stage) {
-                git_text(&repo, &["checkout", side_flag, "--", literal_path])
-                    .and_then(|_| git_text(&repo, &["add", "--", literal_path]))
+            let kept = stages.contains(&target_stage);
+            plan.push((literal_path, kept));
+            if kept { &mut keep } else { &mut remove }.push(raw_path.to_string());
+        }
+        if plan.is_empty() {
+            return Err("None of the selected files is in a conflicted (unmerged) state".into());
+        }
+
+        let checkout = ["checkout", side_flag, "--"];
+        let add = ["add", "--"];
+        let rm = ["rm", "-f", "--"];
+        // git runs once per path, so one path's failure is that path's alone.
+        // The gate judges the same subcommand and flags over the same files,
+        // in bounded lines, and every line before the first write. It is given
+        // plain paths, as the checkout line is: it reads a removal's operand as
+        // a file name and refuses the colon in `:(literal)`. The prefix only
+        // stops git from reading `*` as a pattern, so git never touches more
+        // than the line that was judged.
+        for (verb, selected, most) in [
+            (&add[..], &keep, MAX_INDEX_CHUNK_PATHS),
+            (&rm[..], &remove, MAX_GATED_DISCARD_PATHS),
+        ] {
+            let prefix: Vec<String> = std::iter::once("git")
+                .chain(verb.iter().copied())
+                .map(String::from)
+                .collect();
+            for part in selected.chunks(most) {
+                for line in index_chunks(&prefix, part) {
+                    gate(&GateArgv::plain_line(&Self::argv_refs(&line)))?;
+                }
+            }
+        }
+
+        let op_snapshot = Self::record_op_snapshot(
+            repo_path,
+            &format!("bulk-resolve-conflicts ({side_label})"),
+            None,
+            None,
+            &OpAsk::default(),
+        )?;
+
+        let run = |verb: &[&str], path: &str| {
+            let args: Vec<&str> = verb.iter().copied().chain(std::iter::once(path)).collect();
+            git_text(&repo, &args)
+        };
+        let mut resolved = Vec::new();
+        for (literal_path, kept) in plan {
+            let raw_path = literal_path
+                .strip_prefix(":(literal)")
+                .unwrap_or(literal_path);
+            let step_result = if kept {
+                run(&checkout, literal_path).and_then(|_| run(&add, literal_path))
             } else {
-                git_text(&repo, &["rm", "-f", "--", literal_path])
+                run(&rm, literal_path)
             };
 
             match step_result {
@@ -6544,7 +6725,7 @@ fn plan_push_argv(
             // would turn any caller-supplied word into a push target. The
             // remote is resolved explicitly, from a configured name.
             validate_push_branch(branch)?;
-            let remote = implicit_push_remote(repo)?;
+            let remote = implicit_push_remote(repo, branch)?;
             validate_agent_ref_name(&remote)?;
             args.push(remote);
             args.push(branch.to_string());
@@ -6553,21 +6734,43 @@ fn plan_push_argv(
     Ok(args)
 }
 
-/// The configured remote a push with no named remote goes to: the current
-/// branch's own `branch.<name>.remote` when it names a configured remote,
-/// else the same choice an unpublished branch makes.
-fn implicit_push_remote(repo: &Path) -> Result<String, CommandError> {
+/// The configured remote a push of `branch` with no named remote goes to: that
+/// branch's own `branch.<name>.remote` when it names a configured remote, then
+/// the checked-out branch's, else the same choice an unpublished branch makes.
+fn implicit_push_remote(repo: &Path, branch: &str) -> Result<String, CommandError> {
     // Detached HEAD is an answer (no branch, so no branch remote); a HEAD or
     // config read that failed is not, and must not fall through to a default.
-    if let Some(branch) = read_head_branch(repo)? {
-        let key = format!("branch.{branch}.remote");
-        if let Some(configured) = config_get_exact(repo, &key)? {
+    let head = read_head_branch(repo)?;
+    for name in std::iter::once(branch).chain(head.as_deref()) {
+        if let Some(configured) = config_get_exact(repo, &format!("branch.{name}.remote"))? {
             if crate::engine::remotes::list_names(repo)?.contains(&configured) {
                 return Ok(configured);
             }
         }
     }
     unpublished_push_remote(repo)
+}
+
+/// The fetch that fast-forwards local `branch`, which HEAD is not on, from the
+/// upstream its own configuration names. No leading `+`, so git refuses a branch
+/// that has diverged; git also refuses one checked out in another worktree.
+fn plan_branch_fast_forward(repo: &Path, branch: &str) -> Result<Vec<String>, CommandError> {
+    validate_push_branch(branch)?;
+    let read = |key: &str| config_get_exact(repo, &format!("branch.{branch}.{key}"));
+    let (Some(remote), Some(merge)) = (read("remote")?, read("merge")?) else {
+        return Err(format!("`{branch}` has no upstream branch to pull from.").into());
+    };
+    crate::engine::remotes::require_configured(repo, &remote)?;
+    validate_agent_ref_name(&remote)?;
+    let Some(upstream) = merge.strip_prefix("refs/heads/") else {
+        return Err(format!("The upstream of `{branch}` ({merge}) is not a branch.").into());
+    };
+    validate_push_branch(upstream)?;
+    Ok(vec![
+        "fetch".to_string(),
+        remote,
+        format!("refs/heads/{upstream}:refs/heads/{branch}"),
+    ])
 }
 
 /// The one validator for a branch, tag, remote or revision name that reaches a
@@ -12189,6 +12392,12 @@ mod tests {
         git_in(repo.path(), &["config", "--unset", "branch.main.remote"]);
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
         assert_eq!(argv, vec!["push", "origin", "feat"]);
+
+        // The pushed branch's own remote outranks the checked-out branch's.
+        git_in(repo.path(), &["config", "branch.main.remote", "origin"]);
+        git_in(repo.path(), &["config", "branch.feat.remote", "team"]);
+        let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
+        assert_eq!(argv, vec!["push", "team", "feat"]);
     }
 
     #[test]
@@ -13319,6 +13528,75 @@ mod tests {
         (local, origin)
     }
 
+    /// Pull on a branch that is not checked out used to run a bare `git pull`,
+    /// which merged HEAD's upstream into HEAD and left the named branch behind.
+    #[test]
+    fn pulling_another_branch_fast_forwards_it_and_leaves_head_alone() {
+        let (local, _origin) = diverged_clone();
+        let path = repo_path(&local);
+        let trunk = git_text(local.path(), &["branch", "--show-current"]).unwrap();
+        let trunk = trunk.trim();
+        git_ok(local.path(), &["branch", "mine-kept"]);
+        git_ok(local.path(), &["checkout", "-q", "-b", "work"]);
+        git_ok(local.path(), &["branch", "-f", trunk, "HEAD~1"]);
+        let head = git_text(local.path(), &["rev-parse", "HEAD"]).unwrap();
+
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, Some(trunk), None).unwrap(),
+            [
+                "fetch".to_string(),
+                "origin".to_string(),
+                format!("refs/heads/{trunk}:refs/heads/{trunk}"),
+            ]
+        );
+        GitWriter::pull(&path, None, Some(trunk), None).unwrap();
+        let rev = |name: &str| git_text(local.path(), &["rev-parse", name]).unwrap();
+        assert_eq!(rev(trunk), rev(&format!("refs/remotes/origin/{trunk}")));
+        assert_eq!(rev("HEAD"), head, "HEAD must not move");
+        assert!(!local.path().join("theirs.txt").exists());
+
+        // Diverged: refused, not forced. No upstream: refused, not guessed.
+        git_ok(local.path(), &["branch", "-f", trunk, "mine-kept"]);
+        assert!(GitWriter::pull(&path, None, Some(trunk), None).is_err());
+        assert_eq!(rev(trunk), rev("mine-kept"));
+        let err = GitWriter::plan_pull(&path, None, Some("mine-kept"), None).unwrap_err();
+        assert!(err.message().contains("no upstream"), "{}", err.message());
+
+        // The checked-out branch still takes git's own pull.
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, Some("work"), None).unwrap(),
+            ["pull"]
+        );
+    }
+
+    /// Moving a branch another worktree has checked out would leave that worktree
+    /// showing the update as changes to undo.
+    #[test]
+    fn pulling_a_branch_another_worktree_has_checked_out_is_refused() {
+        let (local, _origin) = diverged_clone();
+        let path = repo_path(&local);
+        let trunk = git_text(local.path(), &["branch", "--show-current"]).unwrap();
+        let trunk = trunk.trim();
+        git_ok(local.path(), &["checkout", "-q", "-b", "work"]);
+        git_ok(local.path(), &["branch", "-f", trunk, "HEAD~1"]);
+        let parent = tempfile::tempdir().unwrap();
+        let other = parent.path().join("other");
+        git_ok(
+            local.path(),
+            &["worktree", "add", "-q", other.to_str().unwrap(), trunk],
+        );
+        let before = git_text(&other, &["rev-parse", "HEAD"]).unwrap();
+
+        let err = GitWriter::pull(&path, None, Some(trunk), None).unwrap_err();
+        assert!(err.message().contains("checked out"), "{}", err.message());
+        assert_eq!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
+        assert_eq!(git_text(&other, &["status", "--porcelain"]).unwrap(), "");
+
+        // There it is an ordinary pull.
+        GitWriter::pull(other.to_str().unwrap(), None, Some(trunk), None).unwrap();
+        assert_ne!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
+    }
+
     #[test]
     fn pull_with_rebase_replays_local_commits_without_a_merge() {
         let (local, _origin) = diverged_clone();
@@ -13910,6 +14188,61 @@ mod tests {
         assert_outcomes_match_index(&dir, &files, &outcomes);
         assert!(outcomes[2].is_err() && outcomes[4].is_err(), "{outcomes:?}");
         assert_eq!(outcomes.iter().filter(|o| o.is_ok()).count(), 5);
+    }
+
+    /// A policy refusal from `judge` must fail closed before running `git add`
+    /// and must never halve the batch to stage allowed siblings.
+    #[test]
+    fn stage_files_attributed_with_fails_closed_on_gate_denial_without_halving() {
+        let dir = init_repo_with_commit();
+        let path = repo_path(&dir);
+        std::fs::write(dir.path().join("allowed.txt"), "ok\n").unwrap();
+        std::fs::write(dir.path().join("restricted.txt"), "secret\n").unwrap();
+        let files = vec!["allowed.txt".to_string(), "restricted.txt".to_string()];
+
+        let mut seen_argvs: Vec<Vec<String>> = Vec::new();
+        let (outcomes, labels) = crate::engine::process::spawn_labels_during(|| {
+            GitWriter::stage_files_attributed_with(&path, &files, |argv| {
+                seen_argvs.push(argv.iter().map(|s| (*s).to_string()).collect());
+                if argv.iter().any(|arg| arg.contains("restricted.txt")) {
+                    return Err(CommandError::from("policy denied: restricted.txt"));
+                }
+                Ok(())
+            })
+        });
+
+        assert_eq!(
+            seen_argvs.len(),
+            1,
+            "gate denial must not halve/retry sub-batches: {seen_argvs:?}"
+        );
+        assert_eq!(
+            seen_argvs[0],
+            vec![
+                "git",
+                "add",
+                "--",
+                ":(literal)allowed.txt",
+                ":(literal)restricted.txt"
+            ]
+        );
+        assert_eq!(
+            adds(&labels),
+            0,
+            "no git add process may spawn after gate denial: {labels:?}"
+        );
+        assert!(
+            outcomes.iter().all(|o| {
+                o.as_ref()
+                    .is_err_and(|e| e.message().contains("policy denied: restricted.txt"))
+            }),
+            "every slot must carry the gate denial: {outcomes:?}"
+        );
+        assert!(
+            staged_names(&dir).is_empty(),
+            "neither allowed nor restricted file may be staged: {:?}",
+            staged_names(&dir)
+        );
     }
 
     /// An error from a mixed selection says what was applied: the plain paths
@@ -15699,7 +16032,7 @@ mod move_path_leftovers {
     }
 
     #[test]
-    fn repo_config_and_exclude_warm_read_latency_is_under_50ms() {
+    fn repo_config_and_exclude_reads_start_at_most_one_git_process() {
         use crate::procguard::LockedSpawn;
         let dir = init_config_test_repo();
         let path = dir.path().to_str().unwrap();
@@ -15707,13 +16040,13 @@ mod move_path_leftovers {
         GitWriter::write_git_exclude(path, "*.tmp\n.env.local\n").unwrap();
 
         let host = tempfile::TempDir::new().unwrap();
-        let linked = host.path().join("timing-wt");
+        let linked = host.path().join("reads-wt");
         let out = std::process::Command::new("git")
             .args([
                 "worktree",
                 "add",
                 "-b",
-                "timing-branch",
+                "reads-branch",
                 linked.to_str().unwrap(),
             ])
             .current_dir(dir.path())
@@ -15723,41 +16056,27 @@ mod move_path_leftovers {
         crate::test_support::trust_repo(&linked);
         let linked_path = linked.to_str().unwrap();
 
-        // Warm-up reads.
-        let _ = GitWriter::list_repo_config(path).unwrap();
-        let _ = GitWriter::read_git_exclude(path).unwrap();
-        let _ = GitWriter::list_repo_config(linked_path).unwrap();
-        let _ = GitWriter::read_git_exclude(linked_path).unwrap();
-
-        let measure = |label: &str, f: &dyn Fn()| {
-            let mut samples_us = Vec::with_capacity(10);
-            for _ in 0..10 {
-                let start = Instant::now();
-                f();
-                samples_us.push(start.elapsed().as_micros());
+        // The settings panel reads both on every open: the config costs one git process
+        // and the exclude file none, however slow this machine is to start one.
+        for repo in [path, linked_path] {
+            let spawned_by = |read: &dyn Fn()| {
+                let cwd = Path::new(repo).canonicalize().unwrap();
+                let before = crate::engine::process::spawn_log::spawns_in(&cwd).len();
+                read();
+                crate::engine::process::spawn_log::spawns_in(&cwd).split_off(before)
+            };
+            for _ in 0..3 {
+                let config = spawned_by(&|| {
+                    GitWriter::list_repo_config(repo).unwrap();
+                });
+                assert_eq!(config.len(), 1, "{repo}: {config:?}");
+                assert!(config[0].iter().any(|arg| arg == "config"), "{config:?}");
+                let exclude = spawned_by(&|| {
+                    GitWriter::read_git_exclude(repo).unwrap();
+                });
+                assert!(exclude.is_empty(), "{repo}: {exclude:?}");
             }
-            samples_us.sort_unstable();
-            let median_ms = samples_us[5] as f64 / 1000.0;
-            let p95_ms = samples_us[9] as f64 / 1000.0;
-            eprintln!("[timing] {label}: median={median_ms:.2}ms p95={p95_ms:.2}ms");
-            assert!(
-                p95_ms < 50.0,
-                "{label} warm p95 latency {p95_ms:.2}ms exceeded 50ms budget"
-            );
-        };
-
-        measure("list_repo_config (standard)", &|| {
-            let _ = GitWriter::list_repo_config(path).unwrap();
-        });
-        measure("read_git_exclude (standard)", &|| {
-            let _ = GitWriter::read_git_exclude(path).unwrap();
-        });
-        measure("list_repo_config (worktree)", &|| {
-            let _ = GitWriter::list_repo_config(linked_path).unwrap();
-        });
-        measure("read_git_exclude (worktree)", &|| {
-            let _ = GitWriter::read_git_exclude(linked_path).unwrap();
-        });
+        }
 
         let _ = std::process::Command::new("git")
             .args(["worktree", "remove", "--force", linked.to_str().unwrap()])

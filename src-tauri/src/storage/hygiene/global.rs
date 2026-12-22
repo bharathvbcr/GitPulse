@@ -266,10 +266,9 @@ pub struct CloneBudget {
     /// without one and its report says why.
     #[serde(default = "default_max_target_clones")]
     pub max_target_clones: u32,
-    /// Maximum total clone-private bytes across linked worktrees of a
-    /// repository; 0 is no limit. Enforced at worktree creation via LRU
-    /// eviction of idle worktree `target/` directories backed by a
-    /// lightweight per-repository metadata cache.
+    /// Advisory total of clone-private bytes the Storage panel compares the
+    /// linked worktrees' sizes against; 0 is no limit. Never enforced at
+    /// creation: measuring it there would walk every worktree.
     #[serde(default = "default_max_private_bytes")]
     pub max_private_bytes: u64,
 }
@@ -278,9 +277,8 @@ pub struct CloneBudget {
 /// cold held 26.7 GB. Refusing the clone makes the next build cold, so a count
 /// limit costs disk rather than saving it; it stays available as a setting.
 pub(crate) const DEFAULT_MAX_TARGET_CLONES: u32 = 0;
-/// Default total private-byte cap for linked worktrees: 50 GiB, about two
-/// cold Cargo builds of this size. Enforced at worktree creation via LRU
-/// eviction of idle worktree `target/` directories.
+/// The advisory total for linked worktrees' private bytes: 50 GiB, about two
+/// cold Cargo builds of this size. A warning in Storage, never enforced.
 pub(crate) const DEFAULT_MAX_WORKTREE_PRIVATE_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 fn default_max_target_clones() -> u32 {
     DEFAULT_MAX_TARGET_CLONES
@@ -527,6 +525,8 @@ pub struct CleanerRun {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unexamined: u32,
 }
+/// The cleaner's folder inside a profile.
+const POLICY_DIR: &str = "hygiene";
 fn is_zero(value: &u32) -> bool {
     *value == 0
 }
@@ -605,6 +605,9 @@ type QuietCheck = fn(&str) -> Result<(), CommandError>;
 
 pub struct Cleaner {
     dir: PathBuf,
+    /// Where earlier builds kept what is now in `dir`, newest first. Their
+    /// settings apply until this build saves its own.
+    earlier: Vec<PathBuf>,
     cancel: AtomicBool,
     active: AtomicBool,
     scanning: AtomicBool,
@@ -671,9 +674,14 @@ impl Drop for Reset<'_> {
 }
 
 impl Cleaner {
+    #[cfg(test)]
     fn new(dir: PathBuf) -> Self {
+        Self::with_earlier(dir, Vec::new())
+    }
+    fn with_earlier(dir: PathBuf, earlier: Vec<PathBuf>) -> Self {
         Self {
             dir,
+            earlier,
             cancel: AtomicBool::new(false),
             active: AtomicBool::new(false),
             scanning: AtomicBool::new(false),
@@ -982,10 +990,20 @@ impl Cleaner {
             .map_err(|e| format!("Cleaner is busy or its lock is unavailable: {e}"))?;
         Ok(CleanerLock(file))
     }
+    /// The saved state. Before this build has saved any, that is what an earlier
+    /// one saved; [`Cleaner::update`] then writes it here with the first change.
+    /// The defaults apply only when no build saved anything.
     fn read(&self) -> Result<Saved, CommandError> {
         let path = self.dir.join("state.json");
         match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Saved::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                for dir in &self.earlier {
+                    if let Some(saved) = earlier_policy(dir)? {
+                        return Ok(saved);
+                    }
+                }
+                return Ok(Saved::default());
+            }
             Err(e) => return Err(e.to_string().into()),
             Ok(m) if !m.is_file() || m.len() > MAX_STATE_BYTES => {
                 return Err("Cleaner state is not a bounded regular file".into());
@@ -2489,7 +2507,7 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, CommandError> {
 
 /// Decodes and validates saved cleaner state: the version gate, the version 1
 /// migration, deserialization, `validate` and the history bounds. The one
-/// check both `Cleaner::read` and the legacy-profile adoption apply.
+/// check applied to `Cleaner`'s own file and to an earlier build's.
 fn parse_saved(bytes: &[u8]) -> Result<Saved, CommandError> {
     let mut value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
@@ -2532,75 +2550,61 @@ fn parse_saved(bytes: &[u8]) -> Result<Saved, CommandError> {
     Ok(saved)
 }
 
-/// Adopts the pre-rename GitPulse cleaner policy into the Waylode profile once.
+/// The settings an earlier build saved in `dir`, or `None` when it has none.
 ///
-/// `migrate_profile_dir` copies the legacy profile only when the Waylode one
-/// does not exist yet, so a machine whose Waylode directory predated the
-/// rename kept its policy in `GitPulse/hygiene/state.json`. When
-/// `target_dir/state.json` is absent and `legacy_dir/state.json` exists and
-/// passes the same checks `Cleaner::read` applies, its bytes are copied
-/// (never moved: an older build may still read the legacy file), atomically,
-/// under the `state.lock` that `update` takes. An existing target file is
-/// never overwritten; an invalid or too-new legacy file is left alone and the
-/// cleaner starts with defaults. One file, no recursion.
-fn adopt_legacy_policy(legacy_dir: &Path, target_dir: &Path) -> Result<bool, CommandError> {
-    let legacy = legacy_dir.join("state.json");
-    let target = target_dir.join("state.json");
-    match fs::symlink_metadata(&legacy) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.to_string().into()),
-        Ok(m) if !m.is_file() || m.len() > MAX_STATE_BYTES => {
-            return Err("Legacy cleaner state is not a bounded regular file".into());
+/// A file that is there but cannot be used is an error, never "none": the
+/// person set limits in it (excluded folders, a schedule switched off), and a
+/// cleaner on the defaults would not keep to them. The checks are the ones
+/// [`Cleaner::read`] applies to its own file, the symlink check included: a
+/// symlinked folder is not the profile it claims to be.
+fn earlier_policy(dir: &Path) -> Result<Option<Saved>, CommandError> {
+    let path = dir.join("state.json");
+    let read = || -> Result<Option<Saved>, CommandError> {
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string().into()),
+            Ok(m) if !m.is_file() || m.len() > MAX_STATE_BYTES => {
+                return Err("it is not a bounded regular file".into());
+            }
+            Ok(_) => {}
         }
-        Ok(_) => {}
-    }
-    // The same ancestor check `Cleaner::read` makes: a symlinked legacy
-    // directory is not the profile it claims to be.
-    tree::no_symlinks(&legacy)?;
-    let cleaner = Cleaner::new(target_dir.to_path_buf());
-    let _lock = cleaner.lock("state.lock")?;
-    // Checked under the lock: another process may have adopted or saved first.
-    if fs::symlink_metadata(&target).is_ok() {
-        return Ok(false);
-    }
-    let bytes = read_bounded(&legacy)?;
-    parse_saved(&bytes)?;
-    devmap_query::write_atomic(&target, &bytes).map_err(|e| e.to_string())?;
-    Ok(true)
+        tree::no_symlinks(&path)?;
+        parse_saved(&read_bounded(&path)?).map(Some)
+    };
+    read().map_err(|error| {
+        error.wrap(|error| {
+            format!(
+                "The cleanup settings an earlier version saved in {} cannot be read, so nothing is \
+                 cleaned up: {error}. Repair that file, or move it away to start with new settings.",
+                path.display()
+            )
+        })
+    })
 }
 
-/// Runs `adopt_legacy_policy` for the real profile, unless the tool-config
-/// override names a custom profile (the rule `migrate_profile_dir` follows),
-/// so tests and custom profiles never touch the real home.
-fn adopt_legacy_policy_for_profile(target_dir: &Path) {
+/// Where earlier builds kept the settings now in `current`, newest first:
+/// Waylode's own configuration folder (Linux, before its state folder was
+/// separate) and the folder from before the rename. The old files are only
+/// read, so an older build still finds them. None when the tool-config
+/// override names a custom profile, so tests never read the real home.
+fn earlier_policy_dirs(current: &Path) -> Vec<PathBuf> {
     if crate::env_compat::var_os_compat(
         crate::tool_config::TOOL_CONFIG_ENV,
         crate::tool_config::LEGACY_TOOL_CONFIG_ENV,
     )
     .is_some()
     {
-        return;
+        return Vec::new();
     }
-    let Some(legacy) = crate::tool_config::legacy_config_dir().map(|d| d.join("hygiene")) else {
-        return;
-    };
-    if legacy == target_dir {
-        return;
-    }
-    match adopt_legacy_policy(&legacy, target_dir) {
-        Ok(true) => log::info!(
-            target: "setup",
-            "adopted cleaner policy from {}",
-            legacy.join("state.json").display()
-        ),
-        Ok(false) => {}
-        Err(error) => log::warn!(
-            target: "setup",
-            "did not adopt cleaner policy from {}: {}",
-            legacy.join("state.json").display(),
-            error.message()
-        ),
-    }
+    [
+        crate::path_layout::config_dir(),
+        crate::tool_config::legacy_config_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|dir| dir.join(POLICY_DIR))
+    .filter(|dir| dir != current)
+    .collect()
 }
 
 /// Reads a version 1 file's omitted fields in its recorded preview as they
@@ -2784,21 +2788,6 @@ pub fn clone_budget() -> CloneBudget {
     }
 }
 
-/// User-configured long-lived paths from the cleaner policy, read without a
-/// lock. Worktree LRU eviction never touches any path listed here.
-pub fn long_lived_paths() -> Vec<String> {
-    match service().and_then(|cleaner| cleaner.read()) {
-        Ok(saved) => saved.config.long_lived_paths,
-        Err(error) => {
-            log::warn!(
-                "Long-lived paths unreadable, assuming empty: {}",
-                error.message()
-            );
-            Vec::new()
-        }
-    }
-}
-
 pub fn current_time() -> u64 {
     super::now()
 }
@@ -2806,13 +2795,13 @@ pub fn current_time() -> u64 {
 pub fn service() -> Result<&'static Arc<Cleaner>, CommandError> {
     let dir = crate::path_layout::state_dir()
         .ok_or("Application config directory unavailable")?
-        .join("hygiene");
+        .join(POLICY_DIR);
     if !dir.is_absolute() {
         return Err("Application config path is not absolute".into());
     }
     Ok(SERVICE.get_or_init(|| {
-        adopt_legacy_policy_for_profile(&dir);
-        Arc::new(Cleaner::new(dir))
+        let earlier = earlier_policy_dirs(&dir);
+        Arc::new(Cleaner::with_earlier(dir, earlier))
     }))
 }
 

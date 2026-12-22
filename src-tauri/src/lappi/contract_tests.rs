@@ -15,9 +15,11 @@ use super::client::{
     self, NotAskedReason, Outcome, UnavailableReason, MAX_PAYLOAD_BYTES, SCHEMA_VERSION,
     SOCKET_ENV, SOCKET_RELATIVE_TO_HOME,
 };
+#[cfg(unix)]
+use super::record::{self, Appended};
 use super::record::{
-    self, Appended, Store, ADMISSION_NOT_ADMITTED, MAX_DAY_FILE_BYTES, MAX_RECORD_BYTES,
-    MAX_STORE_BYTES, RECORD, RECORD_VERSION, STORE_RELATIVE_TO_HOME,
+    Store, ADMISSION_NOT_ADMITTED, MAX_DAY_FILE_BYTES, MAX_RECORD_BYTES, MAX_STORE_BYTES, RECORD,
+    RECORD_VERSION, STORE_RELATIVE_TO_HOME,
 };
 
 const WIRE_SCHEMA_JSON: &str = include_str!("../../../contracts/lappi.wire.schema.json");
@@ -84,10 +86,12 @@ struct NotAskedVector {
 
 #[derive(Deserialize)]
 struct RecordOverCap {
+    #[cfg(unix)]
     line_bytes: usize,
     max_record_bytes: usize,
 }
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 struct FileCap {
     existing_bytes: u64,
@@ -103,7 +107,9 @@ struct HeldOutPathCase {
 #[derive(Deserialize)]
 struct CapErrorVectors {
     record_over_cap: RecordOverCap,
+    #[cfg(unix)]
     day_file_over_cap: FileCap,
+    #[cfg(unix)]
     store_over_cap: FileCap,
     held_out_path_cases: Vec<HeldOutPathCase>,
 }
@@ -163,7 +169,9 @@ struct PrTriageReplyVector {
 
 #[derive(Deserialize)]
 struct PrTriageCallerRecordVector {
+    #[cfg(unix)]
     name: String,
+    #[cfg(unix)]
     record: serde_json::Value,
 }
 

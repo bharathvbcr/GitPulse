@@ -104,7 +104,7 @@ export function ungrantedCommands(capabilitiesPath, registered, invoked) {
  */
 export const ORPHAN_ALLOWLIST = Object.freeze({
   cmd_ledger_status:
-    "Kept registered for external callers; the UI hot path moved to combined cmd_ledger_sync.",
+    "Kept registered, granted to no window; the UI reads the ledger's state through the combined cmd_ledger_sync.",
 });
 
 // "coverage" is deliberately absent: src/lib/coverage holds production invoke

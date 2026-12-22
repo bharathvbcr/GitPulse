@@ -310,7 +310,11 @@ mod tests {
         let cfg_file = cfg_root.join("tools.json");
         fs::write(
             &cfg_file,
-            serde_json::json!({ "devmap_bin": saved_bin.to_string_lossy() }).to_string(),
+            serde_json::json!({
+                "version": crate::tool_config::CONFIG_VERSION,
+                "devmap": { "binary": saved_bin.to_string_lossy() },
+            })
+            .to_string(),
         )
         .expect("write tools.json");
 

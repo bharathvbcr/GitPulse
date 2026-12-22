@@ -62,12 +62,10 @@ fi
 echo "stop $TAG" >> "$LOG"
 "#;
 
-fn config_dir(home: &Path) -> PathBuf {
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/Waylode")
-    } else {
-        home.join(".config").join("waylode")
-    }
+/// Where the app, the hook and a build lease of this `HOME` meet: the snapshot,
+/// the slots and the links.
+fn state_dir(home: &Path) -> PathBuf {
+    hermetic_env::in_profile(home, waylode_lib::path_layout::state_dir).expect("a state folder")
 }
 
 struct World {
@@ -98,7 +96,7 @@ impl World {
         for dir in [&home, &tmp, &bin] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::create_dir_all(config_dir(&home)).unwrap();
+        std::fs::create_dir_all(state_dir(&home)).unwrap();
         let cargo = bin.join("cargo");
         std::fs::write(&cargo, FAKE_CARGO).unwrap();
         std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -124,7 +122,7 @@ impl World {
     }
 
     fn lease_dir(&self) -> PathBuf {
-        config_dir(&self.home).join("leases")
+        state_dir(&self.home).join("leases")
     }
 
     fn queued(&self) -> usize {
@@ -143,9 +141,8 @@ impl World {
             .args(["lease", "--", "cargo"])
             .args(args)
             .env_clear()
-            .env("HOME", &self.home)
+            .envs(hermetic_env::profile_vars(&self.home))
             .env("TMPDIR", &self.tmp)
-            .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
             .env("GITPULSE_TOOL_CONFIG", &self.tools)
             .env(waylode_lib::logging::LOG_DIR_ENV, self.home.join("logs"))
@@ -717,7 +714,7 @@ fn a_severe_verdict_holds_the_build_back_and_it_gives_up_without_building() {
         shed_background: true,
         shed_reactive: true,
     });
-    let mut writer = SnapshotWriter::elect(&config_dir(&world.home))
+    let mut writer = SnapshotWriter::elect(&state_dir(&world.home))
         .unwrap()
         .expect("the election is free in a fresh home");
     writer.publish(&snapshot).unwrap();
@@ -820,9 +817,8 @@ fn shell_build(world: &World, path: &std::ffi::OsStr, tag: &str) -> std::process
         .args(["-c", "cargo build"])
         .env_clear()
         .env("PATH", path)
-        .env("HOME", &world.home)
+        .envs(hermetic_env::profile_vars(&world.home))
         .env("TMPDIR", &world.tmp)
-        .env("XDG_CONFIG_HOME", world.home.join(".config"))
         .env("GITPULSE_TOOL_CONFIG", &world.tools)
         .env(waylode_lib::logging::LOG_DIR_ENV, world.home.join("logs"))
         .env("LOG", &world.log)
@@ -841,7 +837,7 @@ fn a_stale_hook_behind_the_links_never_passes_a_build_it_did_not_run() {
     use std::ffi::OsStr;
     use waylode_lib::sysload::lease;
     let world = World::new(r#"{"slots":2}"#);
-    let config = config_dir(&world.home);
+    let config = state_dir(&world.home);
     let app = world.home.join("App");
     std::fs::create_dir_all(&app).unwrap();
     let hook = app.join("waylode-hook");
@@ -902,7 +898,7 @@ fn a_link_whose_target_went_stale_is_reported_and_not_routed() {
     use std::ffi::OsStr;
     use waylode_lib::sysload::lease;
     let world = World::new(r#"{"slots":2}"#);
-    let config = config_dir(&world.home);
+    let config = state_dir(&world.home);
     let bin = lease::bin_dir(&config);
     std::fs::create_dir_all(&bin).unwrap();
     // Links the app made earlier, to a binary that is now a stale hook, a
@@ -1060,7 +1056,7 @@ fn steward_slowdown_gates_builds_when_leases_off_and_honors_gitpulse_tool_config
     let here = std::env::current_dir().unwrap();
     let covered = waylode_lib::harness::steward::canonical_common_dir(here.to_str().unwrap())
         .expect("the test runs inside a Git checkout");
-    let steward_dir = config_dir(&world.home).join("steward");
+    let steward_dir = state_dir(&world.home).join("steward");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -1136,7 +1132,7 @@ fn steward_slowdown_gates_builds_when_leases_off_and_honors_gitpulse_tool_config
     assert_eq!(world.finish(), [Some(0)]);
 
     // 2. Re-publish `active.json`, then disable `manvi_steward` in `GITPULSE_TOOL_CONFIG`
-    //    (outside `config_dir(&world.home)`). The hook subprocess must honor
+    //    (outside `state_dir(&world.home)`). The hook subprocess must honor
     //    `GITPULSE_TOOL_CONFIG` and pass straight through without queueing.
     write_active(&active_path);
     std::fs::write(

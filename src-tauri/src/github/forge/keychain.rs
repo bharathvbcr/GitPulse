@@ -30,7 +30,6 @@ pub(crate) fn load_non_interactive(
     validate_keychain_field(service)?;
     validate_keychain_field(account)?;
 
-    #[cfg(unix)]
     if crate::cred_broker::is_configured() {
         if !crate::cred_broker::is_authorized_reader() {
             return Err("Forge token broker access is not authorized for this binary".to_string());
@@ -241,10 +240,11 @@ mod tests {
 
     #[test]
     fn load_non_interactive_reads_headless_fd_and_0600_sealed_file_and_rejects_0644() {
-        let _guard = crate::test_support::env::env_serial();
+        let serial = crate::test_support::env::env_serial();
         crate::headless_credentials::reset_fd_secrets_for_test();
-        std::env::remove_var(crate::headless_credentials::FORGE_CREDENTIALS_FILE_ENV);
-        std::env::remove_var(crate::headless_credentials::CREDENTIALS_FILE_ENV);
+        let _unset = crate::test_support::env::bind_env(&serial)
+            .remove(crate::headless_credentials::FORGE_CREDENTIALS_FILE_ENV)
+            .remove(crate::headless_credentials::CREDENTIALS_FILE_ENV);
 
         // 1. FD-backed forge token works without secret-tool.
         crate::headless_credentials::seed_fd_secrets_for_test(&[(
@@ -268,7 +268,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::env::set_var(
+        let _env = crate::test_support::env::bind_env(&serial).set(
             crate::headless_credentials::FORGE_CREDENTIALS_FILE_ENV,
             &path,
         );
@@ -283,7 +283,6 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(load_non_interactive("dev.vbcr.waylode.forge", "gitlab").is_err());
 
-        std::env::remove_var(crate::headless_credentials::FORGE_CREDENTIALS_FILE_ENV);
         crate::headless_credentials::reset_fd_secrets_for_test();
     }
 }

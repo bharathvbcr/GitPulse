@@ -869,6 +869,17 @@ fn is_pooled_worktree_valid(common: &Path, checkout_dir: &Path) -> bool {
     !git_dir.join("index.lock").exists()
 }
 
+fn forget_pooled_record(repo: &Path, checkout_dir: &str) {
+    if let Err(error) =
+        crate::engine::worktree::remove_own_worktree_record(repo, &plain_path_text(checkout_dir))
+    {
+        log::info!(
+            "Pooled verify worktree record not cleared: {}",
+            error.message()
+        );
+    }
+}
+
 /// Returns `Ok(true)` if the pooled worktree is ready at `candidate`, `Ok(false)`
 /// if pooled setup failed non-fatally and the caller should fall back to
 /// `temp_dir()`, or `Err` on a `gate` refusal.
@@ -889,10 +900,12 @@ fn prepare_pooled_worktree(
         if checkout_dir.exists() {
             let _ = std::fs::remove_dir_all(checkout_dir);
         }
-        let _ = git_text(repo, &["worktree", "prune"]);
         let Some(path_str) = checkout_dir.to_str() else {
             return Ok(false);
         };
+        // Its own stale record, which would stop the add. Never a prune, which
+        // deletes the record of every worktree whose directory is away.
+        forget_pooled_record(repo, path_str);
         let add = HostCommand::git(["worktree", "add", "--detach"])
             .path(path_str)
             .revision(candidate);
@@ -904,7 +917,7 @@ fn prepare_pooled_worktree(
                 err.message()
             );
             let _ = std::fs::remove_dir_all(checkout_dir);
-            let _ = git_text(repo, &["worktree", "prune"]);
+            forget_pooled_record(repo, path_str);
             return Ok(false);
         }
     }
@@ -1963,11 +1976,6 @@ mod cache_policy_tests {
         }
 
         let sel = CacheSelection::for_new_worktree().with_free_space(stub_free);
-        assert_eq!(
-            sel.max_private_bytes,
-            crate::storage::hygiene::global::DEFAULT_MAX_WORKTREE_PRIVATE_BYTES
-        );
-        assert!(sel.evict_lru, "pooled worktree must keep LRU eviction on");
         assert_eq!(
             (sel.free_space)(Path::new(".")),
             crate::sysload::Reading::Value(128 * 1024 * 1024 * 1024)

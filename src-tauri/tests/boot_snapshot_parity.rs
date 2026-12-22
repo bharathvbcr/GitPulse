@@ -23,6 +23,7 @@ use waylode_lib::workbench::WorkbenchState;
 
 #[test]
 fn boot_snapshot_matches_individual_command_builders() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let desktop = DesktopState::default();
     let expected_safe_mode = safe_mode_status();
     let expected_pending_open = take_pending_open_from_state(&desktop);
@@ -102,6 +103,7 @@ fn boot_snapshot_matches_individual_command_builders() {
 
 #[test]
 fn boot_snapshot_isolates_per_section_errors() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let desktop = DesktopState::default();
     let idle_memory = desktop.hibernation.status();
 
@@ -181,6 +183,7 @@ fn boot_snapshot_isolates_per_section_errors() {
 
 #[test]
 fn mods_state_deferred_avoids_sync_disk_load_until_warmed() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let dir = tempfile::tempdir().expect("tempdir for mods state test");
     let state = ModsState::empty_at(dir.path().to_path_buf());
     let loader = state.loader();
@@ -198,6 +201,7 @@ fn mods_state_deferred_avoids_sync_disk_load_until_warmed() {
 
 #[test]
 fn startup_ordering_defers_mods_agy_and_trust_migration_until_post_window() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let lib_rs = include_str!("../src/lib.rs");
     let startup_rs = include_str!("../src/startup.rs");
 
@@ -257,6 +261,7 @@ fn startup_ordering_defers_mods_agy_and_trust_migration_until_post_window() {
 
 #[test]
 fn boot_user_config_degrades_independently_when_workbench_store_fails() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let dir = tempfile::tempdir().expect("tempdir for corrupt workbench test");
     let corrupt_path = dir.path().join("corrupt.sqlite");
     std::fs::write(&corrupt_path, b"not a sqlite database").expect("write corrupt file");
@@ -291,6 +296,7 @@ fn boot_user_config_degrades_independently_when_workbench_store_fails() {
 
 #[test]
 fn resolve_repo_paths_batch_preserves_order_and_classifies_failures() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let dir = tempfile::tempdir().expect("tempdir for batch resolve test");
     let repo_a = dir.path().join("alpha");
     let repo_b = dir.path().join("beta");
@@ -306,9 +312,16 @@ fn resolve_repo_paths_batch_preserves_order_and_classifies_failures() {
         assert!(status.success(), "git init succeeded");
     }
 
+    // Only Unix can tell that a repository is inert, so elsewhere alpha is approved.
+    if !cfg!(unix) {
+        use waylode_lib::repository_trust::{grant, inspect};
+        let alpha = repo_a.to_str().unwrap();
+        grant(alpha, &inspect(alpha).unwrap().identity, false).unwrap();
+    }
+
     // Add a non-inert git config hook to repo_b so trust refusal is exercised.
     let status = std::process::Command::new("git")
-        .args(["config", "core.fsmonitor", "/bin/true"])
+        .args(["config", "core.fsmonitor", "/evil/hook"])
         .current_dir(&repo_b)
         .status_locked()
         .expect("git config core.fsmonitor");
@@ -322,7 +335,11 @@ fn resolve_repo_paths_batch_preserves_order_and_classifies_failures() {
     let results = resolve_repo_paths_batch(inputs.clone());
     assert_eq!(results.len(), 3);
     assert_eq!(results[0].input_path, inputs[0]);
-    assert!(results[0].ok, "inert repo resolves: {:?}", results[0].error);
+    assert!(
+        results[0].ok,
+        "an admitted repo resolves: {:?}",
+        results[0].error
+    );
     assert!(results[0].resolved.is_some());
     assert_eq!(results[0].error_kind, None);
 

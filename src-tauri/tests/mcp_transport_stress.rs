@@ -440,11 +440,13 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
     process_trust::approve(&repo, &home);
     let home_text = home.to_str().unwrap();
     let config = home.join(".config");
+    let state = home.join(".local").join("state");
     let appdata = home.join("AppData");
     let (mut server, stdout) = Server::start_undrained(&[
         ("GITPULSE_MCP_CALL_TIMEOUT_MS", "400"),
         ("HOME", home_text),
         ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+        ("XDG_STATE_HOME", state.to_str().unwrap()),
         ("APPDATA", appdata.to_str().unwrap()),
         ("PATH", wrapped_path_str),
     ]);

@@ -1300,10 +1300,12 @@ mod tests {
         }
 
         // Shared host budget = 12:
-        // - common_dir needs 5 descriptors (.git + refs + heads + a + b); all 32
-        //   object shards + worktrees/logs/hooks/info/modules are pruned.
-        // - wt1 needs 2 descriptors (wt-1 + src) -> combined 7 <= 12.
-        // - wt2 needs 9 descriptors (wt-2 + 8 pkg dirs) -> 7 + 9 > 12 -> degrades!
+        // - common_dir needs 8 descriptors: .git + refs + heads + a + b, and
+        //   worktrees + worktrees/wt-1 + its logs, because HEAD and the index of
+        //   a linked worktree are in there. All 32 object shards and
+        //   logs/hooks/info/modules are pruned.
+        // - wt1 needs 2 descriptors (wt-1 + src) -> combined 10 <= 12.
+        // - wt2 needs 9 descriptors (wt-2 + 8 pkg dirs) -> 10 + 9 > 12 -> degrades!
         let shared_budget = Arc::new(LinuxInotifyBudget::new(12));
         let hub = Arc::new(CommonDirHub::with_budget(Arc::clone(&shared_budget)));
         let mux = WorktreeWatchMultiplexer::with_budget(hub, Arc::clone(&shared_budget), true);
@@ -1315,10 +1317,10 @@ mod tests {
             assert!(filter1.recursive(), "wt1 + common_dir fit in shared budget");
             assert_eq!(
                 shared_budget.used(),
-                7,
-                "combined descriptors = 5 (common_dir) + 2 (wt1)"
+                10,
+                "combined descriptors = 8 (common_dir) + 2 (wt1)"
             );
-            assert_eq!(mux.linux_descriptors_used(), 7);
+            assert_eq!(mux.linux_descriptors_used(), 10);
             assert!(mux.diagnostics().iter().all(|d| d.degraded.is_none()));
         }
 

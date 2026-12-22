@@ -48,6 +48,18 @@ export interface Trial extends Arm {
   dispatchMs: number[];
   /** Rows the viewport moved at each of those frames (absolute). */
   steps: number[];
+  /**
+   * Where the rows on screen were at each frame, in CSS px from the top of the
+   * scrollback: the row last DRAWN at the top (`onRender`, not `viewportY`,
+   * which moves up to a frame earlier) times the cell height, less the shift
+   * applied to the row layer. This is what an eye sees; `steps` is not.
+   */
+  shownPx: number[];
+  /** Where the scroll position asked for the rows to be at the same moment. */
+  wantedPx: number[];
+  /** Height of the strip at the pane's edge that no row covers, px. */
+  gapPx: number[];
+  cellPx: number;
   startY: number;
   finalY: number;
   /** `buffer.active.baseY` at the end: the bottom of the scrollback. */
@@ -99,7 +111,7 @@ interface Opened {
   close(): void;
 }
 
-function openTerminal(host: HTMLElement, options: { smooth: number; sens: number }): Opened {
+function openTerminal(host: HTMLElement, options: { smooth: number; sens: number }, scrollback = SCROLLBACK): Opened {
   const term = new Terminal({
     cols: COLS,
     rows: ROWS,
@@ -108,7 +120,7 @@ function openTerminal(host: HTMLElement, options: { smooth: number; sens: number
     lineHeight: 1.15,
     allowProposedApi: true,
     allowTransparency: true,
-    scrollback: SCROLLBACK,
+    scrollback,
     smoothScrollDuration: options.smooth,
     scrollSensitivity: options.sens,
     theme: { background: "#141a29", foreground: "#e9edf8" },
@@ -136,6 +148,52 @@ function openTerminal(host: HTMLElement, options: { smooth: number; sens: number
     refresh: () => term.refresh(0, term.rows - 1),
   });
   return { term, gpu, close: () => { gpu.dispose(); term.dispose(); host.replaceChildren(); } };
+}
+
+/** The terminal without its internals: `scrollFeel.ts` then guards and glides but cannot shift by a fraction, as before it could. */
+function withoutCore(term: Terminal): Parameters<typeof attachScrollGuard>[0] {
+  return {
+    element: term.element,
+    options: term.options,
+    buffer: term.buffer,
+    modes: term.modes,
+    scrollLines: (amount) => term.scrollLines(amount),
+  };
+}
+
+interface ScrollCore {
+  _viewport?: { _scrollableElement?: { getScrollPosition(): { scrollTop: number } } };
+  _renderService?: { dimensions: { css: { cell: { height: number } } } };
+}
+
+/** Reads where the rows are on screen, from what was drawn and how the layer is shifted. */
+function shownPosition(term: Terminal) {
+  const core = Reflect.get(term, "_core") as ScrollCore;
+  const cellPx = () => core._renderService?.dimensions.css.cell.height ?? 0;
+  const scrollTop = () => core._viewport?._scrollableElement?.getScrollPosition().scrollTop;
+  // A field xterm renamed must stop the run: read as 0 it once made the shift look measured when it never ran.
+  if (scrollTop() === undefined || cellPx() <= 0) throw new Error("xterm's scroll position is not where scrollBench reads it");
+  const screen = term.element?.querySelector<HTMLElement>(".xterm-screen") ?? null;
+  // A renderer that draws the fraction itself says where its last frame put row 0.
+  const native = () => {
+    const value: unknown = Reflect.get(term, "__shownScrollTop");
+    return typeof value === "number" ? value : null;
+  };
+  let drawnRow = term.buffer.active.viewportY;
+  const sub = term.onRender(() => { drawnRow = term.buffer.active.viewportY; });
+  return {
+    cellPx,
+    read() {
+      const drawn = native();
+      const shift = screen ? new DOMMatrixReadOnly(getComputedStyle(screen).transform).m42 : 0;
+      return {
+        shown: drawn ?? drawnRow * cellPx() - shift,
+        wanted: scrollTop() ?? Number.NaN,
+        gap: drawn === null ? Math.abs(shift) : 0,
+      };
+    },
+    dispose: () => sub.dispose(),
+  };
 }
 
 /** Fills the terminal with `FILL_ROWS` rows and lets it draw. */
@@ -187,9 +245,11 @@ export async function measureOptionCost(host: HTMLElement, renderer: Renderer, p
   }
 }
 
-export async function runTrial(host: HTMLElement, arm: Arm, round: number): Promise<Trial> {
-  const { term, gpu, close } = openTerminal(host, arm);
-  const detachGuard = arm.guard ? attachScrollGuard(term) : () => {};
+/** `streamLines`: rows written every `STREAM_INTERVAL_MS` in a streaming arm. */
+export async function runTrial(host: HTMLElement, arm: Arm, round: number, streamLines = STREAM_LINES): Promise<Trial> {
+  // Room for the whole stream, so that it never trims the buffer.
+  const { term, gpu, close } = openTerminal(host, arm, SCROLLBACK + streamLines * 1_000);
+  const detachGuard = arm.guard ? attachScrollGuard(arm.subrow === "off" ? withoutCore(term) : term) : () => {};
   let streamTimer: ReturnType<typeof setInterval> | undefined;
   try {
     if (arm.renderer === "webgl" && gpu.sync(true) !== "webgl") throw new Error(`no WebGL context (${gpu.state()})`);
@@ -211,14 +271,19 @@ export async function runTrial(host: HTMLElement, arm: Arm, round: number): Prom
     if (arm.stream) {
       const streamNext = rng(23);
       streamTimer = setInterval(() => {
-        term.write(STREAM_CHUNK(streamNext, FILL_ROWS + linesStreamed));
-        linesStreamed += STREAM_LINES;
+        term.write(STREAM_CHUNK(streamNext, FILL_ROWS + linesStreamed, streamLines));
+        linesStreamed += streamLines;
       }, STREAM_INTERVAL_MS);
     }
 
     const target = term.element?.querySelector(".xterm-screen");
     if (!target) throw new Error("no .xterm-screen to dispatch wheel input on");
     const script = gesture(arm.input);
+    const shown = shownPosition(term);
+    const shownPx: number[] = [];
+    const wantedPx: number[] = [];
+    const gapPx: number[] = [];
+    const between = new MessageChannel();
     const frameMs: number[] = [];
     const dispatchMs: number[] = [];
     const steps: number[] = [];
@@ -241,17 +306,30 @@ export async function runTrial(host: HTMLElement, arm: Arm, round: number): Prom
         let due = 0;
         let any = false;
         while (cursor < script.length && script[cursor][0] <= elapsed) { due += script[cursor][1]; cursor += 1; any = true; }
-        if (any) {
-          const began = performance.now();
-          target.dispatchEvent(wheelEvent(due, arm.input.startsWith("wheel") ? 1.2 : 3));
-          dispatchMs.push(performance.now() - began);
-        }
+        // A platform wheel event is its own task, between frames, never inside
+        // an animation-frame callback: dispatched here it would put xterm's
+        // redraw one frame later than a real event does.
+        between.port1.onmessage = () => {
+          // This frame has been painted and nothing has moved since: what is on
+          // screen. Read in the frame's own callback, a shift made between
+          // frames showed one frame earlier than the draw it goes with.
+          const at = shown.read();
+          shownPx.push(at.shown); wantedPx.push(at.wanted); gapPx.push(at.gap);
+          if (any) {
+            const began = performance.now();
+            target.dispatchEvent(wheelEvent(due, arm.input.startsWith("wheel") ? 1.2 : 3));
+            dispatchMs.push(performance.now() - began);
+          }
+        };
+        between.port2.postMessage(0);
         if (elapsed > lastAt + SETTLE_MS) resolve(); else requestAnimationFrame(tick);
       };
       requestAnimationFrame(tick);
     });
+    between.port1.close();
+    shown.dispose();
     return {
-      kind: "trial", ...arm, round, frameMs, dispatchMs, steps, startY,
+      kind: "trial", ...arm, round, frameMs, dispatchMs, steps, shownPx, wantedPx, gapPx, cellPx: shown.cellPx(), startY,
       finalY: term.buffer.active.viewportY, endBaseY: term.buffer.active.baseY,
       scrollEvents, handlerMs, linesStreamed, state: gpu.state(),
       wheelSample: sampleWheel(),
@@ -263,11 +341,12 @@ export async function runTrial(host: HTMLElement, arm: Arm, round: number): Prom
   }
 }
 
-export async function run(host: HTMLElement, arms: Arm[], rounds: number): Promise<Array<Trial | OptionCost>> {
+/** `from` is the first round's number: a run split over pages keeps rotating the order. */
+export async function run(host: HTMLElement, arms: Arm[], rounds: number, streamLines = STREAM_LINES, from = 0): Promise<Array<Trial | OptionCost>> {
   const rows: Array<Trial | OptionCost> = [];
-  for (let round = 0; round < rounds; round += 1) {
+  for (let round = from; round < from + rounds; round += 1) {
     for (const arm of roundOrder(arms, round)) {
-      rows.push(await runTrial(host, arm, round));
+      rows.push(await runTrial(host, arm, round, streamLines));
       await sleep(50);
     }
   }

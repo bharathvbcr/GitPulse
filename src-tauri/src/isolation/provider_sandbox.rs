@@ -92,17 +92,24 @@ fn collect_deny_write(
     repo_root: &Path,
     git_common_dir: Option<&Path>,
     policy: &IsolationPolicy,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
+    let writable: Vec<PathBuf> = collect_allow_write(repo_root, policy)
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    let included = crate::isolation::git_guard::named_by_settings(repo_root, &writable)?;
     let mut deny_write: Vec<String> = expand_protected_git_paths(repo_root, git_common_dir)
         .into_iter()
+        .chain(included.files)
+        .chain(included.hooks)
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     deny_write.extend(policy.deny_write.iter().cloned());
     dedup_strings(&mut deny_write);
-    deny_write
+    Ok(deny_write)
 }
 
-fn collect_allow_write(repo_root: &Path, policy: &IsolationPolicy) -> Vec<String> {
+pub(crate) fn collect_allow_write(repo_root: &Path, policy: &IsolationPolicy) -> Vec<String> {
     let mut allow_write = vec![repo_root.to_string_lossy().into_owned()];
     allow_write.extend(policy.writable_roots.iter().cloned());
     dedup_strings(&mut allow_write);
@@ -119,7 +126,7 @@ pub fn build_claude_sandbox_settings(
     policy: &IsolationPolicy,
     home_dir: Option<&Path>,
 ) -> Result<Value, String> {
-    let sandbox_value = build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir);
+    let sandbox_value = build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir)?;
     let permissions_value =
         build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir)?;
     Ok(json!({
@@ -134,9 +141,9 @@ pub fn build_claude_sandbox_value(
     git_common_dir: Option<&Path>,
     policy: &IsolationPolicy,
     home_dir: Option<&Path>,
-) -> Value {
+) -> Result<Value, String> {
     let deny_read = collect_deny_read(policy, home_dir);
-    let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+    let deny_write = collect_deny_write(repo_root, git_common_dir, policy)?;
     let allow_write = collect_allow_write(repo_root, policy);
 
     let allowed_domains: Vec<String> = match policy.egress.mode {
@@ -151,7 +158,7 @@ pub fn build_claude_sandbox_value(
         }
     };
 
-    json!({
+    Ok(json!({
         "enabled": true,
         "failIfUnavailable": true,
         "allowUnsandboxedCommands": false,
@@ -163,7 +170,7 @@ pub fn build_claude_sandbox_value(
         "network": {
             "allowedDomains": allowed_domains,
         }
-    })
+    }))
 }
 
 fn claude_permission_path_pattern(path: &str) -> String {
@@ -301,7 +308,7 @@ pub fn build_claude_permissions_value(
         )
     };
     let deny_read = collect_deny_read(policy, home_dir);
-    let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+    let deny_write = collect_deny_write(repo_root, git_common_dir, policy)?;
     let mut deny_rules = Vec::new();
 
     for path in &deny_read {
@@ -366,7 +373,6 @@ pub fn reject_bypass_args(args: &[String]) -> Result<(), String> {
                 | "--dangerously-skip-permissions"
                 | "--yolo"
                 | "--permission-mode=bypasspermissions"
-                | "--sandbox=danger-full-access"
         ) {
             return Err(format!(
                 "Refusing bypass flag '{trimmed}' under isolated posture."
@@ -382,18 +388,38 @@ pub fn reject_bypass_args(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        if lower == "--sandbox" {
+        if lower == "--sandbox" || lower == "-s" {
             if let Some(next) = iter.peek() {
-                if next.trim().eq_ignore_ascii_case("danger-full-access") {
-                    return Err(
-                        "Refusing '--sandbox danger-full-access' under isolated posture.".into(),
-                    );
+                if is_danger_full_access_value(next) {
+                    return Err(format!(
+                        "Refusing '{trimmed} {}' under isolated posture.",
+                        next.trim()
+                    ));
                 }
             }
         }
         if let Some(rest) = lower
+            .strip_prefix("--sandbox=")
+            .or_else(|| {
+                lower
+                    .strip_prefix("-s")
+                    .map(|r| r.strip_prefix('=').unwrap_or(r))
+            })
+            .filter(|r| !r.is_empty())
+        {
+            if is_danger_full_access_value(rest) {
+                return Err(format!(
+                    "Refusing bypass flag '{trimmed}' under isolated posture."
+                ));
+            }
+        }
+        if let Some(rest) = lower
             .strip_prefix("--config=")
-            .or_else(|| lower.strip_prefix("-c"))
+            .or_else(|| {
+                lower
+                    .strip_prefix("-c")
+                    .map(|r| r.strip_prefix('=').unwrap_or(r))
+            })
             .filter(|r| !r.is_empty())
         {
             if is_danger_full_access_config(rest) {
@@ -414,6 +440,13 @@ pub fn reject_bypass_args(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn is_danger_full_access_value(val: &str) -> bool {
+    val.trim()
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .trim()
+        .eq_ignore_ascii_case("danger-full-access")
 }
 
 fn is_danger_full_access_config(expr: &str) -> bool {
@@ -552,10 +585,10 @@ pub fn resolve_contained_strategy(
         }
         name if is_claude_provider(name, cfg!(windows)) => {
             let deny_read = collect_deny_read(policy, home_dir);
-            let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+            let deny_write = collect_deny_write(repo_root, git_common_dir, policy)?;
             let allow_write = collect_allow_write(repo_root, policy);
             let sandbox_value =
-                build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir);
+                build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir)?;
             let permissions_value =
                 build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir)?;
             let settings_obj = json!({
@@ -598,7 +631,7 @@ pub fn resolve_contained_strategy(
         // `grok` and raw login shells have no provider-owned Bash sandbox -> Waylode OS sandbox.
         _ => {
             let deny_read = collect_deny_read(policy, home_dir);
-            let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+            let deny_write = collect_deny_write(repo_root, git_common_dir, policy)?;
             let allow_write = collect_allow_write(repo_root, policy);
             let os_owner = platform_os_sandbox_owner()?;
             Ok(ContainedStrategy {
@@ -1248,10 +1281,19 @@ mod tests {
             vec!["--permission-mode=bypassPermissions".to_owned()],
             vec!["--sandbox".to_owned(), "danger-full-access".to_owned()],
             vec!["--sandbox=danger-full-access".to_owned()],
+            vec!["-s".to_owned(), "danger-full-access".to_owned()],
+            vec!["-s=danger-full-access".to_owned()],
+            vec!["-sdanger-full-access".to_owned()],
+            vec!["--sandbox=\"danger-full-access\"".to_owned()],
+            vec!["--sandbox".to_owned(), "'danger-full-access'".to_owned()],
+            vec!["-s".to_owned(), "DANGER-FULL-ACCESS".to_owned()],
+            vec!["-s=\"danger-full-access\"".to_owned()],
             vec![
                 "-c".to_owned(),
                 "sandbox_mode=danger-full-access".to_owned(),
             ],
+            vec!["-c=sandbox_mode=danger-full-access".to_owned()],
+            vec!["-c=sandbox_mode=\"danger-full-access\"".to_owned()],
             vec![
                 "--config".to_owned(),
                 "sandbox_mode=\"danger-full-access\"".to_owned(),
@@ -1265,5 +1307,14 @@ mod tests {
             );
         }
         assert!(reject_bypass_args(&["--permission-mode".into(), "acceptEdits".into()]).is_ok());
+        assert!(reject_bypass_args(&["-s".into(), "workspace-write".into()]).is_ok());
+        assert!(reject_bypass_args(&["--sandbox=\"read-only\"".into()]).is_ok());
+        assert!(reject_bypass_args(&["-s".into(), "workspace-write".into()]).is_ok());
+        assert!(reject_bypass_args(&["-s=read-only".into()]).is_ok());
+        assert!(reject_bypass_args(&["--settings".into(), "foo".into()]).is_ok());
+        assert!(reject_bypass_args(&["--ask-for-approval".into(), "never".into()]).is_ok());
+        assert!(
+            reject_bypass_args(&["--".into(), "-s".into(), "danger-full-access".into()]).is_ok()
+        );
     }
 }

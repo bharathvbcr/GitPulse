@@ -226,7 +226,7 @@ pub async fn cmd_claude_key_status() -> Result<ClaudeCredentialStatus, IpcError>
             Detection::Found { account, .. } => (Some(account), None),
             Detection::Broken(why) => (None, Some(why)),
         };
-        let key_saved = crate::harness::claude_key::Keychain::system()?.present()?;
+        let key_saved = crate::harness::claude_key::Keychain::system()?.item_exists()?;
         Ok(ClaudeCredentialStatus {
             key_saved,
             account,
@@ -374,29 +374,36 @@ mod policy_command_tests {
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         let repo = dir.path().to_str().unwrap();
 
-        let created = crate::grants::create_grant(
-            repo,
-            crate::grants::CreateGrantRequest {
-                ttl_secs: 300,
-                path_globs: vec!["src/**".into()],
-                argv_prefixes: vec!["cargo check".into()],
-                reason: "verify build".into(),
-                granted_by: Some("ui-operator".into()),
-            },
-        )
-        .unwrap();
+        let create = |glob: &str, prefix: &str| {
+            crate::grants::create_grant(
+                repo,
+                crate::grants::CreateGrantRequest {
+                    ttl_secs: 300,
+                    path_globs: vec![glob.into()],
+                    argv_prefixes: vec![prefix.into()],
+                    reason: "verify build".into(),
+                    granted_by: Some("ui-operator".into()),
+                },
+            )
+        };
+        // A build writes where it likes, so a grant cannot hold it to a folder, and says so.
+        let refused = create("src/**", "cargo check").unwrap_err();
+        assert!(refused.contains("without a path glob"), "{refused}");
+        assert!(crate::grants::list_active_grants(repo).unwrap().is_empty());
+
+        let created = create("src/**", "touch").unwrap();
 
         let listed = crate::grants::list_active_grants(repo).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, created.id);
 
         // Outside `src/**` working_dir, the path-scoped grant does not match.
-        let dry_root = crate::harness::policy::evaluate_policy_dry_run(repo, "cargo check", None);
+        let dry_root = crate::harness::policy::evaluate_policy_dry_run(repo, "touch a.rs", None);
         assert!(dry_root.active_grant.is_none());
 
-        // Inside `src`, both `src/**` and `cargo check` match.
+        // Inside `src`, both `src/**` and `touch` match.
         let dry_src =
-            crate::harness::policy::evaluate_policy_dry_run(repo, "cargo check", Some("src"));
+            crate::harness::policy::evaluate_policy_dry_run(repo, "touch a.rs", Some("src"));
         assert_eq!(
             dry_src.active_grant.as_ref().map(|g| g.grant_id.as_str()),
             Some(created.id.as_str())

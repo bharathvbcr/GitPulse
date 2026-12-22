@@ -198,7 +198,7 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(tier1).not.toMatch(/GITPULSE_BENCH_COMPETITOR_CMD/);
     expect(tier1).not.toMatch(/bench-fleet-competitor\.mjs/);
 
-    // Dedicated baseline exists, covers all 33 benches, and has time_gated: true rows.
+    // Dedicated baseline exists, covers all 34 benches, and has time_gated: true rows.
     const dedicatedPath = path.join(REPO_ROOT, "src-tauri/benches/baselines/dedicated-macos-aarch64.json");
     expect(existsSync(dedicatedPath), "dedicated-macos-aarch64.json must be committed").toBe(true);
     const dedicated = JSON.parse(readFileSync(dedicatedPath, "utf8"));

@@ -12,7 +12,7 @@ import type { ResetPreview } from "./types";
 
 const state = {
   currentPath: "/r/a" as string | null,
-  status: [] as Array<{ path: string }>,
+  statuses: [] as Array<{ path: string }>,
   branches: [
     { name: "main", is_current: true, is_remote: false },
     { name: "feat/old", is_current: false, is_remote: false },
@@ -93,7 +93,7 @@ const TARGET = "b".repeat(40);
 
 beforeEach(() => {
   state.currentPath = "/r/a";
-  state.status = [];
+  state.statuses = [];
   state.branches = [
     { name: "main", is_current: true, is_remote: false },
     { name: "feat/old", is_current: false, is_remote: false },
@@ -232,7 +232,7 @@ describe("restoreFileFromCommitAction", () => {
   });
 
   it("prompts before overwriting a dirty file and holds the captured target across confirm", async () => {
-    state.status = [{ path: "src/app.ts" }];
+    state.statuses = [{ path: "src/app.ts" }];
     expect(await restoreFileFromCommitAction(OID, "src/app.ts", true)).toBe(true);
     expect(order).toEqual(["capture", "askConfirm"]);
     const confirm = askConfirm.mock.calls[0]![0] as { message: string; destructive: boolean };
@@ -247,7 +247,7 @@ describe("restoreFileFromCommitAction", () => {
   });
 
   it("aborts without invoking restore when dirty-file confirmation is declined", async () => {
-    state.status = [{ path: "src/app.ts" }];
+    state.statuses = [{ path: "src/app.ts" }];
     confirmAnswer = false;
     expect(await restoreFileFromCommitAction(OID, "src/app.ts", false)).toBe(false);
     expect(askConfirm).toHaveBeenCalledTimes(1);

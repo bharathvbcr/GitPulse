@@ -41,6 +41,7 @@ function report(overrides: Partial<SuiteReport> = {}): SuiteReport {
       missing_binary_warning: null,
       stray_state_warning: null,
       extra_warnings: [],
+      // Display input only; nothing compares it with the vendored schema.
       expected_schema_version: 20,
       code_graph_schema_version: 2,
       linked_grammar_count: 33,

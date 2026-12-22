@@ -31,13 +31,13 @@ flowchart TB
     subgraph IPC["Tauri 2 IPC Seam (snake_case ↔ camelCase)"]
         direction TB
         Invoke["<code>invoke('cmd_*', args)</code>"]
-        ContractCheck["480 Handlers Enforced by <code>check:ipc</code>"]
+        ContractCheck["533 Handlers Enforced by <code>check:ipc</code>"]
         Invoke -.-> ContractCheck
     end
 
     subgraph Backend["Rust Backend (Tauri 2 / Rayon)"]
         direction TB
-        CmdRegistry["Command Registry (480 Handlers)<br/><code>src-tauri/src/commands/</code>"]
+        CmdRegistry["Command Registry (533 Handlers)<br/><code>src-tauri/src/commands/</code>"]
         
         subgraph Subsystems["Core Subsystems & In-Process Modules"]
             GitEngine["Git Engine & Sandbox<br/><code>src-tauri/src/engine/</code>"]
@@ -205,7 +205,7 @@ On the backend, a DevMap live refresh never holds its IPC command on the `devmap
 ```mermaid
 classDiagram
     class CommandRegistry {
-        480 Registered Handlers
+        533 Registered Handlers
         +Checked by scripts/check-ipc-contract.mjs
     }
     class GitEngine {
@@ -484,7 +484,7 @@ Waylode enforces compile-time and pre-commit contract safety across the Rust/Typ
 | Contract Tool | Command | Description |
 | --- | --- | --- |
 | **IPC Checker** | `bun run check:ipc` | Verifies all 487 Rust `cmd_*` handlers match frontend `invoke()` calls with zero untracked orphans. |
-| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 3595 data fields, over 502 structs, in 186 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
+| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 3881 data fields, over 543 structs, in 206 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
 | **Release Version Gate** | `bun run check:release` | Validates that `package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock`, and every discovered plugin manifest agree. Plugin manifests are found under `plugins/<name>/` rather than hardcoded, because one package ships a manifest per agent client and the newest one is the likeliest to be missed. |
 | **MCP Install Doctor** | `bun run mcp:doctor` | Handshakes the `waylode-mcp` (or legacy `gitpulse-mcp`) on PATH — the binary the plugin manifests spawn — and asserts both its version and its manifest's store schema match this tree, then asks what source both binaries were built from against the digest `mcp:install` (a source-checkout command) recorded. Version is the release identity and cannot see a fix that landed between releases; the digest can. Missing schema identity is unresponsive, never a pass, and an unrecorded install is *unverifiable*, never an OK. Reports *absent*, *unresponsive*, *stale*, and *unverifiable* as distinct failures. |
 
@@ -920,7 +920,10 @@ releases attempts whose owner can no longer report, through the store's
 `process_birth::{probe, running_since}`, which separate "no such process" from
 "could not check": a recorded agent process must be gone by its creation
 identity, and an attempt with no recorded process needs the launching Waylode
-gone (or this process, after it already wrote `unresolved`). A run whose PTY
+gone (or this process, after it already wrote `unresolved`) and no terminal host of
+an earlier version listing it. Where such a host cannot be asked, only
+`runs.release` with `acknowledge_uncertain`, which the renderer sends once the
+person confirmed, releases it. A run whose PTY
 this process still holds is never touched. The sweep runs at startup and once
 before a `checkout_busy`/`capacity_reached` refusal is returned, and the run
 history's **Release checkout** asks for one run and shows the host's reason when

@@ -133,7 +133,7 @@
   import { sessionCountLabel, sessionIsLive, sessionListCommand, sessionListNotice, sessionStatusLabel } from "../terminal/sessionList";
   import { forgetEndedTail } from "../terminal/endedBuffer";
   import { panelTabCounts } from "../terminal/panelTabCounts";
-  import { activityAttentionLabel, activityToAgentStatus, sessionActivity } from "../terminal/sessionActivity";
+  import { activityAttentionLabel, activityToAgentStatus, sessionActivity, isTerminalReplyOnly } from "../terminal/sessionActivity";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
   import { hasRenderedBox } from "../terminal/viewControls";
@@ -898,7 +898,9 @@
   });
 
   function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
-    if (!broadcastInput || !splitRoot) return;
+    // xterm's own focus, cursor, attribute and mouse reports answer the program
+    // in this pane; typed into another pane's program they are stray input.
+    if (!broadcastInput || !splitRoot || binary || isTerminalReplyOnly(data)) return;
     for (const targetId of broadcastTargets) {
       if (targetId === sourceTabId) continue;
       sessions[targetId]?.sendRawInput(data, binary);
@@ -1249,6 +1251,13 @@
           for (const entry of plan.tabs) {
             const id = built.idMap.get(entry.oldId);
             if (id) next = applyPersistedLeafMeta(next, id, entry.meta);
+          }
+          // A tab that is shown at once takes its session over at once. The record
+          // that kept it listed goes first: it hears the session too, and would
+          // swallow the output the host replays, which it neither shows nor repays.
+          for (const entry of plan.tabs) {
+            const id = built.idMap.get(entry.oldId);
+            if (id && entry.meta.backendSessionId && !built.deferred.has(id)) reclaimAdoptedSession(entry.meta.backendSessionId);
           }
           // Tabs opened while the host was being listed (a request's, the fallback
           // shell) stay, after these; a request's tab keeps focus, the saved tab has it otherwise.
@@ -3842,10 +3851,11 @@
     });
     if (!formatted) return false;
     selectTab(tab.id);
-    const inserted = sessions[tab.id]?.insertText(formatted, { focus: true }) ?? false;
-    if (!inserted) {
-      sessionError = "This terminal session is no longer running.";
-    }
+    const session = sessions[tab.id];
+    const refusal = session
+      ? session.insertChecked(formatted, { focus: true })
+      : "This terminal session is no longer running.";
+    if (refusal !== null) sessionError = refusal;
     return true;
   }
 
@@ -4210,7 +4220,8 @@
     });
     if (!formatted) return;
     selectTab(preferred.id);
-    sessions[preferred.id]?.insertText(formatted, { focus: true });
+    const refusal = sessions[preferred.id]?.insertChecked(formatted, { focus: true }) ?? null;
+    if (refusal !== null) sessionError = refusal;
   }
 
   /** Brings a tab's session forward: the terminal's grid, the browser's page, or the file viewer. */
@@ -7556,7 +7567,7 @@
                   {/if}
                 </div>
                 <div class="flex items-center gap-1 shrink-0">
-                  {#if offer.resumable}
+                  {#if offer.resumable || offer.unverified}
                     <button
                       type="button"
                       class="gp-btn"

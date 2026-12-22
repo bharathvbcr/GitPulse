@@ -81,6 +81,8 @@
           cmd_branch_stats: () => ({ updates: [], capped: false, compute_failures: 0, compared_to: "main" }),
           cmd_task_view: () => ({ available: scenario === "task", store_path: "", leases: [], error: "" }),
           cmd_list_worktrees: () => worktrees,
+          // The view's local facets arrive in one call, assembled from the per-facet fixtures here.
+          cmd_work_snapshot: async (a) => (await import("./workSnapshotFixture.ts")).workSnapshotFixture(fixtures, a),
           cmd_list_capability_grants: () => [],
           cmd_github_context: () => ({ available: scenario !== "unavailable", cli_present: true,
             owner: "example", repo: "repo", pull_requests: ["empty", "stress", "bare", "bare_probe_failed"].includes(scenario) ? [] : [

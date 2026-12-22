@@ -54,6 +54,8 @@ export interface DaemonStatus {
   app_version: string;
   /** A daemon is running and is not this build. */
   mismatch: boolean;
+  /** It is `gitpulsed`, from before the rename; `wayloded` won't start while it runs. */
+  legacy: boolean;
   /** Set when the lock could not be examined, which is not "not running". */
   error: string | null;
 }

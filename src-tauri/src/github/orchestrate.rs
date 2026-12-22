@@ -2000,9 +2000,7 @@ pub fn compute_plan_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::procguard::LockedSpawn;
     use std::fs;
-    use std::process::Command;
     use tempfile::TempDir;
 
     /// Snapshot of every file under `<repo>/.git/objects` so tests can prove
@@ -2028,22 +2026,9 @@ mod tests {
     }
 
     fn run_git(repo: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(repo)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output_locked()
-            .expect("git spawn");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
+        crate::test_support::git_stdout(repo, args)
+            .trim()
+            .to_string()
     }
 
     fn init_repo() -> TempDir {
@@ -2597,18 +2582,8 @@ mod tests {
 }
 "#;
         std::fs::write(dir.path().join("lib.rs"), base_rs).expect("write base");
-        assert!(Command::new("git")
-            .args(["add", "lib.rs"])
-            .current_dir(dir.path())
-            .status_locked()
-            .unwrap()
-            .success());
-        assert!(Command::new("git")
-            .args(["commit", "-m", "add lib.rs"])
-            .current_dir(dir.path())
-            .status_locked()
-            .unwrap()
-            .success());
+        run_git(dir.path(), &["add", "lib.rs"]);
+        run_git(dir.path(), &["commit", "-m", "add lib.rs"]);
 
         let pr20_rs = r#"pub fn compute_score(items: &[i64], factor: i64) -> i64 {
     let mut total: i64 = 1;
@@ -2771,18 +2746,8 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
 "#;
         std::fs::write(dir.path().join("lib.rs"), base_rs).expect("write base");
         std::fs::write(dir.path().join("config.json"), "{\"limit\":1000}\n").expect("write cfg");
-        assert!(Command::new("git")
-            .args(["add", "lib.rs", "config.json"])
-            .current_dir(dir.path())
-            .status_locked()
-            .unwrap()
-            .success());
-        assert!(Command::new("git")
-            .args(["commit", "-m", "add lib.rs and config.json"])
-            .current_dir(dir.path())
-            .status_locked()
-            .unwrap()
-            .success());
+        run_git(dir.path(), &["add", "lib.rs", "config.json"]);
+        run_git(dir.path(), &["commit", "-m", "add lib.rs and config.json"]);
 
         let edited_rs = base_rs.replace("1000", "2000");
         let commented_rs = format!("// comment only\n{edited_rs}");
@@ -2790,49 +2755,17 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
         // PR 30: edited_rs + config.json {"limit":2000}
         let make_two_file_pr = |pr_num: u64, rs: &str, cfg: &str| {
             let branch = format!("pr-{pr_num}");
-            assert!(Command::new("git")
-                .args(["checkout", "-B", &branch, "main"])
-                .current_dir(dir.path())
-                .status_locked()
-                .unwrap()
-                .success());
+            run_git(dir.path(), &["checkout", "-B", &branch, "main"]);
             std::fs::write(dir.path().join("lib.rs"), rs).unwrap();
             std::fs::write(dir.path().join("config.json"), cfg).unwrap();
-            assert!(Command::new("git")
-                .args(["add", "lib.rs", "config.json"])
-                .current_dir(dir.path())
-                .status_locked()
-                .unwrap()
-                .success());
-            assert!(Command::new("git")
-                .args(["commit", "-m", &format!("PR {pr_num}")])
-                .current_dir(dir.path())
-                .status_locked()
-                .unwrap()
-                .success());
-            let sha = String::from_utf8(
-                Command::new("git")
-                    .args(["rev-parse", "HEAD"])
-                    .current_dir(dir.path())
-                    .output_locked()
-                    .unwrap()
-                    .stdout,
-            )
-            .unwrap()
-            .trim()
-            .to_string();
-            assert!(Command::new("git")
-                .args(["update-ref", &format!("{PR_REF_PREFIX}{pr_num}/head"), &sha])
-                .current_dir(dir.path())
-                .status_locked()
-                .unwrap()
-                .success());
-            assert!(Command::new("git")
-                .args(["checkout", "main"])
-                .current_dir(dir.path())
-                .status_locked()
-                .unwrap()
-                .success());
+            run_git(dir.path(), &["add", "lib.rs", "config.json"]);
+            run_git(dir.path(), &["commit", "-m", &format!("PR {pr_num}")]);
+            let sha = run_git(dir.path(), &["rev-parse", "HEAD"]);
+            run_git(
+                dir.path(),
+                &["update-ref", &format!("{PR_REF_PREFIX}{pr_num}/head"), &sha],
+            );
+            run_git(dir.path(), &["checkout", "main"]);
         };
 
         make_two_file_pr(30, &edited_rs, "{\"limit\":2000}\n");
