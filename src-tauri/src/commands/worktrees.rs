@@ -553,7 +553,7 @@ pub struct WorktreeMergeBatchResult {
     pub post_land_restack_mode: String,
     /// What became of each branch stacked on a landed one, nearest first.
     #[serde(default)]
-    pub restack_steps: Vec<crate::engine::post_land_restack::RestackStep>,
+    pub restack_steps: Vec<crate::engine::post_land_restack::PostLandRestackStep>,
     /// The restack that can be undone, when branches were rewritten.
     #[serde(default)]
     pub restack_id: Option<String>,
@@ -1655,7 +1655,7 @@ pub async fn cmd_claim_transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::post_land_restack::{RestackStatus, RestackStep};
+    use crate::engine::post_land_restack::{RestackStatus, PostLandRestackStep};
     use std::cell::RefCell;
 
     #[test]
@@ -2962,7 +2962,7 @@ mod tests {
             "landed parent change must remain on main"
         );
 
-        let by_branch: std::collections::HashMap<&str, &RestackStep> = res
+        let by_branch: std::collections::HashMap<&str, &PostLandRestackStep> = res
             .restack_steps
             .iter()
             .map(|o| (o.branch.as_str(), o))

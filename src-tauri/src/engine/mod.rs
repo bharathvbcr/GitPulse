@@ -49,6 +49,7 @@ pub mod research_task_routing;
 pub mod research_watchdog;
 pub mod scope_inference;
 pub mod sqlite_wal;
+pub mod stack_restack;
 pub mod stash;
 pub mod submodules;
 pub mod text_shape;

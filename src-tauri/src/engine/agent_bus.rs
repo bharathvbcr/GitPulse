@@ -8500,7 +8500,7 @@ fn canonical_path_key(path: &str) -> String {
         .unwrap_or_else(|| crate::engine::process::plain_path_text(path))
 }
 
-fn same_worktree_path(a: &str, b: &str) -> bool {
+pub(crate) fn same_worktree_path(a: &str, b: &str) -> bool {
     a == b || canonical_path_key(a) == canonical_path_key(b)
 }
 

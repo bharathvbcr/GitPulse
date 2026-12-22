@@ -23,12 +23,12 @@ fn between(hook: impl FnMut(&str) + 'static) {
 }
 
 /// `main`, and `feat/parent` cut from it at one commit.
-struct Repo {
-    dir: tempfile::TempDir,
+pub(in crate::engine) struct Repo {
+    pub dir: tempfile::TempDir,
 }
 
 impl Repo {
-    fn new() -> Self {
+    pub(in crate::engine) fn new() -> Self {
         let dir = crate::test_support::git_repo();
         let repo = Self { dir };
         repo.git(&["config", "user.name", "T"]);
@@ -47,27 +47,27 @@ impl Repo {
         repo
     }
 
-    fn path(&self) -> &Path {
+    pub(in crate::engine) fn path(&self) -> &Path {
         self.dir.path()
     }
 
-    fn arg(&self) -> &str {
+    pub(in crate::engine) fn arg(&self) -> &str {
         self.path().to_str().unwrap()
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    pub(in crate::engine) fn git(&self, args: &[&str]) -> String {
         git_text(self.path(), args)
             .unwrap_or_else(|e| panic!("git {args:?}: {}", e.message()))
             .trim()
             .to_string()
     }
 
-    fn cut(&self, branch: &str, from: &str) {
+    pub(in crate::engine) fn cut(&self, branch: &str, from: &str) {
         self.git(&["branch", "-q", branch, from]);
     }
 
     /// Commits to `branch` wherever it is checked out, or in passing.
-    fn commit(&self, branch: &str, file: &str, content: &str) -> String {
+    pub(in crate::engine) fn commit(&self, branch: &str, file: &str, content: &str) -> String {
         let held = crate::engine::worktree::read_worktree_entries(self.path())
             .unwrap()
             .into_iter()
@@ -88,24 +88,24 @@ impl Repo {
     }
 
     /// Cuts `branch` from `from` with one commit that adds a file of its own.
-    fn child(&self, branch: &str, from: &str) -> String {
+    pub(in crate::engine) fn child(&self, branch: &str, from: &str) -> String {
         self.cut(branch, from);
         self.commit(branch, &format!("{}.txt", branch.replace('/', "-")), branch)
     }
 
-    fn worktree(&self, branch: &str) -> PathBuf {
+    pub(in crate::engine) fn worktree(&self, branch: &str) -> PathBuf {
         let at = self.path().join("wts").join(branch.replace('/', "-"));
         std::fs::write(self.path().join(".git/info/exclude"), "wts/\n").unwrap();
         self.git(&["worktree", "add", "-q", at.to_str().unwrap(), branch]);
         at
     }
 
-    fn tip(&self, branch: &str) -> String {
+    pub(in crate::engine) fn tip(&self, branch: &str) -> String {
         branch_tip(self.path(), branch).unwrap()
     }
 
     /// Every file of `branch` with its content.
-    fn files(&self, branch: &str) -> BTreeMap<String, String> {
+    pub(in crate::engine) fn files(&self, branch: &str) -> BTreeMap<String, String> {
         self.git(&["ls-tree", "-r", "--name-only", branch])
             .lines()
             .map(|file| {
@@ -115,7 +115,7 @@ impl Repo {
             .collect()
     }
 
-    fn stack(&self) -> Vec<StackedBranchNode> {
+    pub(in crate::engine) fn stack(&self) -> Vec<StackedBranchNode> {
         crate::commands::stack_hierarchy_for_repo(self.arg())
             .unwrap()
             .nodes
@@ -123,19 +123,23 @@ impl Repo {
 
     /// Lands `feat/parent` as one squashed commit, the way that makes a plain
     /// `git rebase` of its children conflict with their parent's own commits.
-    fn land_parent(&self) -> Vec<StackedBranchNode> {
+    pub(in crate::engine) fn land_parent(&self) -> Vec<StackedBranchNode> {
         let stack = self.stack();
         self.git(&["merge", "-q", "--squash", "feat/parent"]);
         self.git(&["commit", "-q", "-m", "feat/parent (squashed)"]);
         stack
     }
 
-    fn after(&self, mode: PostLandRestackMode, checks: &Checks<'_>) -> AfterLanding {
+    pub(in crate::engine) fn after(
+        &self,
+        mode: PostLandRestackMode,
+        checks: &Checks<'_>,
+    ) -> AfterLanding {
         let stack = self.land_parent();
         self.after_with(mode, Ok(stack), checks)
     }
 
-    fn after_with(
+    pub(in crate::engine) fn after_with(
         &self,
         mode: PostLandRestackMode,
         stack: Result<Vec<StackedBranchNode>, CommandError>,
@@ -153,13 +157,13 @@ impl Repo {
         )
     }
 
-    fn plan(&self) -> Vec<Step> {
+    pub(in crate::engine) fn plan(&self) -> Vec<Step> {
         let landed = HashSet::from(["feat/parent".to_string()]);
         plan(self.path(), &self.stack(), &landed, "main").unwrap()
     }
 }
 
-const FREE: Checks<'static> = Checks {
+pub(in crate::engine) const FREE: Checks<'static> = Checks {
     gate: &|_| Ok(()),
     worktree_free: &|_| Ok(()),
 };
@@ -420,7 +424,7 @@ fn an_agent_that_starts_between_the_check_and_the_rewrite_is_refused_or_seen() {
 }
 
 /// The line with every value replaced by its kind: what a gate's closed list has.
-fn form(command: &HostCommand) -> String {
+pub(in crate::engine) fn form(command: &HostCommand) -> String {
     let is_oid = |word: &str| word.len() >= 40 && word.bytes().all(|b| b.is_ascii_hexdigit());
     let shown: Vec<String> = command
         .iter()
@@ -496,7 +500,7 @@ fn a_gate_that_refuses_any_one_command_leaves_everything_as_it_was() {
 
 /// A `git` first on the path that runs `script` and then the real one.
 #[cfg(unix)]
-fn wrapped_git(script: &str) -> (tempfile::TempDir, std::ffi::OsString) {
+pub(in crate::engine) fn wrapped_git(script: &str) -> (tempfile::TempDir, std::ffi::OsString) {
     use std::os::unix::fs::PermissionsExt;
     let path = std::env::var_os("PATH").unwrap();
     let real = std::env::split_paths(&path)
@@ -980,7 +984,7 @@ fn an_interrupted_restack_is_reported_and_never_continued() {
         repo.child(branch, from);
     }
     let steps = repo.plan();
-    let mut record = Record::begin("main", "refs/gitpulse/ops/1".into(), &steps);
+    let mut record = RestackRecord::begin("main", "refs/gitpulse/ops/1".into(), &steps);
     let elsewhere = repo.tip("main");
     record.steps[0].status = RestackStatus::Restacked;
     record.steps[0].new_tip = Some(repo.tip("feat/one"));

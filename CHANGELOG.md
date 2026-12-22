@@ -13,12 +13,35 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Branches stacked on a landed one are looked after.** After a landing from the
+  Worktrees panel, Waylode finds the branches that were stacked on it and remembers
+  where each was cut, so a restack does not repeat the landed commits. By default it
+  only suggests: each branch has a Restack button. "Automatic" is a setting of your
+  own that a repository can lower but not raise, and turning it on asks in a system
+  dialog, because it rewrites branches. It leaves alone branches that are in use,
+  have uncommitted changes or a merge commit, are checked out in the main checkout,
+  are already on a remote, or are protected, locked or under `archive/`. A conflict
+  stops that branch and the ones on top of it, not the others. Every automatic
+  restack can be undone, and one that a crash cut short is reported, not continued.
+  It needs a Git with `git replay --ref-action`. Landings through MCP or the command
+  line do not do any of this yet.
+- **The merge train is shown live** in the Worktrees panel. The events go to every
+  open window.
 - **Homebrew cask.** Publishing a stable or beta release runs `publish-homebrew.yml`,
   which checks that the DMG and the app are notarized and then opens a pull request
   for `Casks/waylode.rb`. This repository is the tap. It replaces the package-manifest step of
   `channel-manifests.yml`, which called a script that was never in this repository.
 
 ### Changed
+
+- **Restacking a branch that contains a merge commit is refused.** It used to be
+  flattened without a word, and anything resolved or added in the merge could be
+  lost. The message names the merge and what to run instead.
+- **Restacking a stack moves its own branches only.** The lower branches still move
+  along, but a locked or `archive/` branch, or a backup that marks the same commit, now
+  stays where it is; it used to be rewritten too. The answer names both kinds. A lower
+  branch that is in use or has uncommitted changes stops the restack instead of being
+  left behind, and Manvi is shown each command that really runs.
 
 - **The release workflow compiles the two macOS architectures side by side.** The
   macOS build was one job that compiled arm64 and then x86_64: 189m05s in the

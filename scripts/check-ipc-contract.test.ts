@@ -436,8 +436,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 524 with cmd_resolve_repo_paths_batch (the boot coordinator's one-call path resolution).
     // 525 with cmd_research_runtime_status (unified research runtime status snapshot).
     // 525 with cmd_set_task_planned_symbols (structured dc-store planned_symbols write endpoint).
+    // 533 on main when the post-land restack branched off, though this line still said 526.
+    // 538 with cmd_land_queue_status, cmd_post_land_restacks, cmd_undo_post_land_restack,
+    // cmd_acknowledge_post_land_restack and cmd_set_post_land_restack.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(526);
+    expect(found.size).toBe(538);
     expect(found.has("cmd_research_runtime_status")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);

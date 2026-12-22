@@ -1,0 +1,322 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use super::super::post_land_restack::tests::{form, Repo, FREE};
+use super::*;
+use std::cell::RefCell;
+
+/// `feat/a` and `feat/b` on `main`, which has moved on, with an archive, a
+/// locked branch and a backup pointing into the same commits.
+fn stacked() -> (Repo, String) {
+    let repo = Repo::new();
+    let base = repo.tip("main");
+    repo.child("feat/a", "main");
+    repo.cut("archive/a-old", "feat/a");
+    repo.cut("kept/a", "feat/a");
+    repo.git(&["config", "--add", "waylode.lockedBranch", "kept/*"]);
+    repo.child("feat/b", "feat/a");
+    repo.cut("feat/b-backup", "feat/b");
+    repo.commit("main", "later.txt", "later\n");
+    (repo, base)
+}
+
+fn left_out(branches: &[LeftOutBranch]) -> Vec<&str> {
+    branches.iter().map(|b| b.branch.as_str()).collect()
+}
+
+/// `git replay --contained` moved all five.
+#[test]
+fn only_the_branches_of_the_stack_move_and_the_answer_names_both_kinds() {
+    let (repo, base) = stacked();
+    let kept = ["archive/a-old", "kept/a", "feat/b-backup"];
+    let before: Vec<String> = kept.iter().map(|b| repo.tip(b)).collect();
+    let old = [repo.tip("feat/a"), repo.tip("feat/b")];
+    let (files_a, files_b) = (repo.files("feat/a"), repo.files("feat/b"));
+
+    let plan = plan(repo.path(), "feat/b", "main", &base).unwrap();
+    assert_eq!(repo.tip("feat/b"), old[1], "planning changes nothing");
+    let done = apply(repo.arg(), repo.path(), &plan, &FREE).unwrap();
+
+    let moved: Vec<&str> = done.moved.iter().map(|m| m.branch.as_str()).collect();
+    assert_eq!(moved, ["feat/a", "feat/b"]);
+    assert_eq!(left_out(&done.left_out), kept);
+    assert!(done.left_out[2]
+        .why
+        .contains("marks the same commit as 'feat/b'"));
+    for (branch, before) in kept.iter().zip(&before) {
+        assert_eq!(&repo.tip(branch), before, "{branch}");
+    }
+    assert_eq!(repo.git(&["rev-parse", "feat/a^"]), repo.tip("main"));
+    assert_eq!(repo.git(&["rev-parse", "feat/b^"]), repo.tip("feat/a"));
+    for (branch, mut files) in [("feat/a", files_a), ("feat/b", files_b)] {
+        files.insert("later.txt".to_string(), "later".to_string());
+        assert_eq!(repo.files(branch), files, "{branch}");
+    }
+    // Both old tips were kept before either branch moved.
+    let kept_by = repo.git(&["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops"]);
+    let snapshot = kept_by.lines().last().expect("an undo snapshot");
+    for tip in &old {
+        assert!(is_ancestor(repo.path(), tip, snapshot).unwrap());
+    }
+}
+
+/// Every command is shown before it runs, as the value that runs, and none
+/// carries `--contained`. A refusal at any of them leaves both branches alone.
+#[test]
+fn the_gate_sees_every_command_and_can_stop_each() {
+    let forms = [
+        "git replay --ref-action=print --onto <oid> <oid>..<head>",
+        "git replay --ref-action=print --onto <oid> <oid>..<head>",
+        "git update-ref --stdin",
+        "git update-index -q --refresh",
+        "git read-tree -m -u <oid> <oid>",
+        "git read-tree -m -u <oid> <oid>",
+    ];
+    for refuse in 0..=forms.len() {
+        let (repo, base) = stacked();
+        repo.worktree("feat/a");
+        let before = (repo.tip("feat/a"), repo.tip("feat/b"));
+        let plan = plan(repo.path(), "feat/b", "main", &base).unwrap();
+        let asked = RefCell::new(Vec::new());
+        let result = apply(
+            repo.arg(),
+            repo.path(),
+            &plan,
+            &Checks {
+                gate: &|command| {
+                    assert!(command.vouched(), "{command:?}");
+                    asked.borrow_mut().push(form(command));
+                    match asked.borrow().len() == refuse + 1 {
+                        true => Err("not allowed here".to_string()),
+                        false => Ok(()),
+                    }
+                },
+                worktree_free: &|_| Ok(()),
+            },
+        );
+        if refuse == forms.len() {
+            result.unwrap();
+            assert_eq!(asked.into_inner(), forms);
+        } else {
+            assert_eq!(result.unwrap_err().message(), "not allowed here");
+            assert_eq!((repo.tip("feat/a"), repo.tip("feat/b")), before);
+        }
+    }
+}
+
+/// A lower branch that may not move stops the whole restack, and is named.
+#[test]
+fn a_lower_branch_that_cannot_move_refuses_the_restack_by_name() {
+    type Arrange = fn(&Repo);
+    let cases: [(&str, Arrange); 3] = [
+        ("uncommitted changes", |repo| {
+            let at = repo.worktree("feat/a");
+            std::fs::write(at.join("notes.txt"), "mine").unwrap();
+        }),
+        ("claude:busy", |repo| {
+            crate::engine::agent_bus::register_or_update_lane(
+                repo.arg(),
+                "claude:busy",
+                "feat/a",
+                None,
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        }),
+        ("conflict", |repo| {
+            let name = "feat-a.txt";
+            repo.commit("main", name, "something else\n");
+        }),
+    ];
+    for (why, arrange) in cases {
+        let (repo, base) = stacked();
+        arrange(&repo);
+        let before = (repo.tip("feat/a"), repo.tip("feat/b"));
+        let plan = plan(repo.path(), "feat/b", "main", &base).unwrap();
+        let refused = apply(repo.arg(), repo.path(), &plan, &FREE).unwrap_err();
+        for told in ["feat/a", why, "nothing was changed"] {
+            assert!(refused.message().contains(told), "{told}: {refused:?}");
+        }
+        assert_eq!((repo.tip("feat/a"), repo.tip("feat/b")), before, "{why}");
+    }
+}
+
+#[test]
+fn a_merge_commit_in_a_lower_branch_refuses_with_that_branchs_name() {
+    let repo = Repo::new();
+    let base = repo.tip("main");
+    repo.child("side", "main");
+    repo.child("feat/a", "main");
+    let at = repo.worktree("feat/a");
+    git_text(&at, &["merge", "-q", "--no-ff", "-m", "merge side", "side"]).unwrap();
+    repo.child("feat/b", "feat/a");
+    repo.commit("main", "later.txt", "later\n");
+    let refused = plan(repo.path(), "feat/b", "main", &base).unwrap_err();
+    for told in ["'feat/a' contains the merge commit", "--rebase-merges"] {
+        assert!(refused.message().contains(told), "{told}: {refused:?}");
+    }
+}
+
+/// A plan goes stale when a branch moves between showing and applying it.
+#[test]
+fn a_stale_plan_is_refused() {
+    let (repo, base) = stacked();
+    let plan = plan(repo.path(), "feat/b", "main", &base).unwrap();
+    let moved = repo.commit("feat/a", "more.txt", "more\n");
+    let refused = apply(repo.arg(), repo.path(), &plan, &FREE).unwrap_err();
+    assert!(
+        refused.message().contains("'feat/a' moved meanwhile"),
+        "{refused:?}"
+    );
+    assert_eq!(repo.tip("feat/a"), moved);
+}
+
+/// The way of an older Git. It is only taken when no branch has to be checked
+/// out for it and no work is in its way.
+#[cfg(unix)]
+mod without_replay {
+    use super::super::super::post_land_restack::tests::wrapped_git;
+    use super::*;
+
+    const NO_REPLAY: &str = r#"case " $* " in *" replay "*) echo "git: 'replay' is not a git command." >&2; exit 1;; esac
+case " $* " in *" rebase "*) echo "$*" >> "$here/ran";; esac"#;
+
+    /// `feat/a` alone on `main`, with an archive inside its range, and
+    /// `rebase.updateRefs` on.
+    fn single() -> (Repo, String) {
+        let repo = Repo::new();
+        let base = repo.tip("main");
+        repo.child("feat/a", "main");
+        repo.cut("archive/a-old", "feat/a");
+        repo.commit("feat/a", "second.txt", "second\n");
+        repo.commit("main", "later.txt", "later\n");
+        repo.git(&["config", "rebase.updateRefs", "true"]);
+        (repo, base)
+    }
+
+    fn restack(
+        repo: &Repo,
+        base: &str,
+        judged: &RefCell<Vec<String>>,
+    ) -> (Result<StackRestack, CommandError>, String) {
+        let (dir, path) = wrapped_git(NO_REPLAY);
+        let result = crate::engine::git_cli::with_test_git_path(&path, || {
+            let plan = plan(repo.path(), "feat/a", "main", base)?;
+            apply(
+                repo.arg(),
+                repo.path(),
+                &plan,
+                &Checks {
+                    gate: &|command| {
+                        judged.borrow_mut().push(command[1..].join(" "));
+                        Ok(())
+                    },
+                    worktree_free: &|_| Ok(()),
+                },
+            )
+        });
+        let ran = std::fs::read_to_string(dir.path().join("ran")).unwrap_or_default();
+        (result, ran)
+    }
+
+    /// With `rebase.updateRefs=true` a rebase would move the archive too.
+    #[test]
+    fn the_branch_checked_out_here_is_rebased_alone() {
+        let (repo, base) = single();
+        repo.git(&["checkout", "-q", "feat/a"]);
+        let archive = repo.tip("archive/a-old");
+        let judged = RefCell::new(Vec::new());
+        let (result, ran) = restack(&repo, &base, &judged);
+        let done = result.unwrap();
+        assert_eq!(done.moved[0].new_tip, repo.tip("feat/a"));
+        assert_eq!(repo.tip("archive/a-old"), archive);
+        assert!(is_ancestor(repo.path(), "main", "feat/a").unwrap());
+        assert_eq!(repo.git(&["branch", "--show-current"]), "feat/a");
+        let judged = judged.into_inner();
+        assert_eq!(
+            judged,
+            [
+                format!("rebase --onto main {base} feat/a"),
+                "rebase --abort".into()
+            ]
+        );
+        assert_eq!(ran.lines().count(), 1, "{ran}");
+        assert!(ran.trim_end().ends_with(&judged[0]), "{ran}");
+    }
+
+    #[test]
+    fn a_conflict_is_undone_with_a_judged_abort() {
+        let (repo, base) = single();
+        repo.commit("main", "second.txt", "something else\n");
+        repo.git(&["checkout", "-q", "feat/a"]);
+        let before = (repo.tip("feat/a"), repo.tip("archive/a-old"));
+        let judged = RefCell::new(Vec::new());
+        let (result, ran) = restack(&repo, &base, &judged);
+        assert!(result
+            .unwrap_err()
+            .message()
+            .contains("nothing was changed"));
+        assert_eq!((repo.tip("feat/a"), repo.tip("archive/a-old")), before);
+        assert_eq!(repo.git(&["status", "--porcelain"]), "");
+        assert_eq!(repo.git(&["branch", "--show-current"]), "feat/a");
+        for line in ran.lines() {
+            assert!(
+                judged.borrow().iter().any(|j| line.ends_with(j.as_str())),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn it_refuses_before_it_touches_anything() {
+        type Arrange = fn(&Repo);
+        let cases: [(&str, Arrange); 3] = [
+            ("would switch this checkout", |_| {}),
+            ("it is checked out in", |repo| {
+                repo.worktree("feat/a");
+            }),
+            ("uncommitted changes", |repo| {
+                repo.git(&["checkout", "-q", "feat/a"]);
+                std::fs::write(repo.path().join("base.txt"), "mine\n").unwrap();
+            }),
+        ];
+        for (why, arrange) in cases {
+            let (repo, base) = single();
+            arrange(&repo);
+            let read = |args: &[&str]| repo.git(args);
+            let state = || {
+                let head = read(&["branch", "--show-current"]);
+                (
+                    repo.tip("feat/a"),
+                    head,
+                    read(&["status", "--porcelain"]),
+                    read(&["diff"]),
+                )
+            };
+            let before = state();
+            let judged = RefCell::new(Vec::new());
+            let (result, ran) = restack(&repo, &base, &judged);
+            let refused = result.unwrap_err();
+            assert!(refused.message().contains(why), "{why}: {refused:?}");
+            assert_eq!(state(), before, "{why}");
+            assert!(ran.is_empty() && judged.borrow().is_empty(), "{why}: {ran}");
+        }
+    }
+
+    /// It could only leave the lower branches behind.
+    #[test]
+    fn a_stack_is_not_rebased_branch_by_branch() {
+        let (repo, base) = stacked();
+        let (_dir, path) = wrapped_git(NO_REPLAY);
+        let refused = crate::engine::git_cli::with_test_git_path(&path, || {
+            let plan = plan(repo.path(), "feat/b", "main", &base).unwrap();
+            apply(repo.arg(), repo.path(), &plan, &FREE).unwrap_err()
+        });
+        assert!(
+            refused.message().contains("would leave feat/a behind"),
+            "{refused:?}"
+        );
+    }
+}

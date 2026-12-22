@@ -10,7 +10,7 @@
 //! Rules `run` keeps:
 //!
 //! - Every old tip is in an undo snapshot (`refs/gitpulse/ops/<n>`) and in a
-//!   written [`Record`] before the first branch moves.
+//!   written [`RestackRecord`] before the first branch moves.
 //! - A branch is rewritten only as `git replay` plus one ref update that names
 //!   the expected old tip. There is no fallback to `git rebase`: whatever replay
 //!   cannot do is left for the person. So no checkout is ever mid-rebase.
@@ -68,9 +68,9 @@ pub enum RestackStatus {
     Failed,
 }
 
-/// One branch of a [`Record`].
+/// One branch of a [`RestackRecord`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RestackStep {
+pub struct PostLandRestackStep {
     pub branch: String,
     pub onto: String,
     pub fork_point: String,
@@ -80,7 +80,7 @@ pub struct RestackStep {
     pub note: Option<String>,
 }
 
-impl RestackStep {
+impl PostLandRestackStep {
     fn planned(step: &Step) -> Self {
         Self {
             branch: step.branch.clone(),
@@ -97,7 +97,7 @@ impl RestackStep {
 /// The written account of one automatic restack: made before it starts, kept so
 /// it can be undone, and what tells a crash from a finished run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Record {
+pub struct RestackRecord {
     pub id: String,
     pub created_at_ms: u64,
     pub target_branch: String,
@@ -108,13 +108,13 @@ pub struct Record {
     /// Not finished, and the process that ran it is gone. Set when read.
     #[serde(default)]
     pub interrupted: bool,
-    pub steps: Vec<RestackStep>,
+    pub steps: Vec<PostLandRestackStep>,
 }
 
-/// A [`Record`] as written, with the process that is working on it.
+/// A [`RestackRecord`] as written, with the process that is working on it.
 #[derive(Debug, Serialize, Deserialize)]
 struct Stored {
-    record: Record,
+    record: RestackRecord,
     pid: u32,
     pid_start_ns: Option<u64>,
     pid_identity: Option<String>,
@@ -208,7 +208,7 @@ pub(crate) fn plan(
                 queue.push_back((child, onto.clone()));
                 continue;
             }
-            if keeps_its_history(repo, name)? {
+            if history_kept_because(repo, name)?.is_some() {
                 continue;
             }
             let recorded_base = recorded
@@ -257,7 +257,7 @@ fn fork_point(
     }
 }
 
-fn is_ancestor(repo: &Path, ancestor: &str, of: &str) -> Result<bool, CommandError> {
+pub(super) fn is_ancestor(repo: &Path, ancestor: &str, of: &str) -> Result<bool, CommandError> {
     let run = git_captured(repo, &["merge-base", "--is-ancestor", ancestor, of])?;
     match run.status_code {
         0 => Ok(true),
@@ -267,107 +267,22 @@ fn is_ancestor(repo: &Path, ancestor: &str, of: &str) -> Result<bool, CommandErr
     }
 }
 
-/// Whether `branch` is protected or locked, so that nothing rewrites it.
-fn keeps_its_history(repo: &Path, branch: &str) -> Result<bool, CommandError> {
-    Ok(crate::engine::deadbranch::default_protected_branches()
-        .iter()
-        .any(|kept| kept == branch)
-        || crate::engine::worktree::check_branch_locked_in(repo, branch)?.is_some()
-        || crate::engine::land_queue::ci_toml_protected_branch_reason(repo, branch)?.is_some())
-}
-
-/// What became of the branches stacked on the ones that landed.
-#[derive(Debug, Default)]
-pub(crate) struct AfterLanding {
-    pub steps: Vec<RestackStep>,
-    /// The [`Record`] to undo, when branches were rewritten.
-    pub record_id: Option<String>,
-    /// Why nothing, or less than was asked for, was done.
-    pub note: Option<String>,
-    /// Why the landed branches must not be deleted: they are the only trace of
-    /// where a branch on top of them was cut.
-    pub keep_landed: Option<String>,
-}
-
-/// Handles the branches stacked on `landed`, as `mode` says. Never fails: the
-/// landing is done, and nothing that goes wrong here may look like it was not.
-///
-/// `stack` was read before the landing.
-pub(crate) fn after_landing(
-    repo_path: &str,
+/// Why nothing may rewrite `branch`: it is protected or locked.
+pub(super) fn history_kept_because(
     repo: &Path,
-    target: &str,
-    mode: PostLandRestackMode,
-    stack: Result<Vec<StackedBranchNode>, CommandError>,
-    landed: &HashSet<String>,
-    checks: &Checks<'_>,
-) -> AfterLanding {
-    if mode == PostLandRestackMode::Off || landed.is_empty() {
-        return AfterLanding::default();
+    branch: &str,
+) -> Result<Option<String>, CommandError> {
+    let protected = crate::engine::deadbranch::default_protected_branches();
+    if protected.iter().any(|kept| kept == branch) {
+        return Ok(Some("it is a protected branch".to_string()));
     }
-    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let steps = match stack.and_then(|nodes| plan(repo, &nodes, landed, target)) {
-            Ok(steps) => steps,
-            Err(error) => {
-                return AfterLanding::unknown(format!(
-                    "the stack could not be read: {}",
-                    error.message()
-                ))
-            }
-        };
-        let unsaved = suggest(repo, &steps);
-        let mut after = AfterLanding {
-            steps: steps
-                .iter()
-                .map(|step| RestackStep {
-                    status: RestackStatus::Suggested,
-                    note: unsaved
-                        .get(&step.branch)
-                        .map(|why| format!("where it was cut could not be saved: {why}")),
-                    ..RestackStep::planned(step)
-                })
-                .collect(),
-            ..AfterLanding::default()
-        };
-        if let Some((branch, why)) = unsaved.first_key_value() {
-            after.keep_landed = Some(format!(
-                "kept, because where '{branch}' was cut from it could not be saved: {why}"
-            ));
-            return after;
-        }
-        if mode == PostLandRestackMode::Auto && !steps.is_empty() {
-            match run(repo_path, repo, target, &steps, checks) {
-                Ok(record) => {
-                    after.record_id = record
-                        .steps
-                        .iter()
-                        .any(|step| step.new_tip.is_some())
-                        .then(|| record.id.clone());
-                    after.steps = record.steps;
-                }
-                Err(error) => {
-                    after.note = Some(format!(
-                        "nothing was restacked automatically: {}",
-                        error.message()
-                    ));
-                }
-            }
-        }
-        after
-    }));
-    handled.unwrap_or_else(|_| {
-        AfterLanding::unknown("restacking stopped on an internal error".to_string())
-    })
-}
-
-impl AfterLanding {
-    fn unknown(why: String) -> Self {
-        Self {
-            keep_landed: Some(format!("kept, because {why}")),
-            note: Some(why),
-            ..Self::default()
-        }
+    if crate::engine::worktree::check_branch_locked_in(repo, branch)?.is_some() {
+        return Ok(Some("it is locked, or under archive/".to_string()));
     }
+    Ok(
+        crate::engine::land_queue::ci_toml_protected_branch_reason(repo, branch)?
+            .map(|why| format!("it is {why}")),
+    )
 }
 
 /// Records where each branch was cut, so its restack can be done later.
@@ -392,7 +307,7 @@ pub(crate) fn run(
     target: &str,
     steps: &[Step],
     checks: &Checks<'_>,
-) -> Result<Record, CommandError> {
+) -> Result<RestackRecord, CommandError> {
     GitWriter::require_replay(repo)?;
     // Takes the repository lock itself.
     let snapshot = GitWriter::record_op_snapshot(
@@ -408,7 +323,7 @@ pub(crate) fn run(
             error.message()
         ))
     })?;
-    let mut record = Record::begin(target, snapshot.op_ref, steps);
+    let mut record = RestackRecord::begin(target, snapshot.op_ref, steps);
     let store = Store::open(repo)?;
     store.write(&record)?;
 
@@ -459,9 +374,9 @@ pub(crate) fn run(
 }
 
 /// Why one branch was not rewritten.
-struct Stopped {
-    status: RestackStatus,
-    why: String,
+pub(super) struct Stopped {
+    pub status: RestackStatus,
+    pub why: String,
 }
 
 fn skipped(why: impl Into<String>) -> Stopped {
@@ -483,12 +398,12 @@ fn rewrite(
     repo_path: &str,
     repo: &Path,
     store: &Store,
-    record: &mut Record,
+    record: &mut RestackRecord,
     index: usize,
     onto_oid: &str,
     checks: &Checks<'_>,
 ) -> Result<Option<String>, Stopped> {
-    let RestackStep {
+    let PostLandRestackStep {
         branch,
         onto,
         fork_point,
@@ -564,7 +479,7 @@ fn rewrite(
         }
     };
     if new_tip != old_tip {
-        let moves = GitWriter::plan_branch_move(repo, &branch, &old_tip, &new_tip)
+        let moves = GitWriter::plan_moves(repo, &[(&branch, &old_tip, &new_tip)])
             .map_err(failed)?
             .map_err(skipped)?;
         for command in moves.commands() {
@@ -594,7 +509,7 @@ fn rewrite(
 }
 
 /// Leaves a worktree alone that has uncommitted work or an operation under way.
-fn require_clean(path: &str) -> Result<(), Stopped> {
+pub(super) fn require_clean(path: &str) -> Result<(), Stopped> {
     if let Some(parked) = crate::engine::repo_op::detect(Path::new(path)).map_err(unanswered)? {
         return Err(skipped(format!(
             "a {} is in progress in its worktree",
@@ -612,7 +527,7 @@ fn require_clean(path: &str) -> Result<(), Stopped> {
 /// The linked worktree `branch` is checked out in, if any. The main checkout is
 /// the person's, and a branch checked out twice has no single one: neither is
 /// touched.
-fn worktree_of(repo: &Path, branch: &str) -> Result<Option<String>, Stopped> {
+pub(super) fn worktree_of(repo: &Path, branch: &str) -> Result<Option<String>, Stopped> {
     let entries = crate::engine::worktree::read_worktree_entries(repo).map_err(unanswered)?;
     let mut holders = entries
         .iter()
@@ -640,12 +555,12 @@ fn is_on_a_remote(repo: &Path, base: &str, tip: &str) -> Result<bool, CommandErr
     Ok(local_only < all)
 }
 
-fn branch_tip(repo: &Path, branch: &str) -> Result<String, CommandError> {
+pub(super) fn branch_tip(repo: &Path, branch: &str) -> Result<String, CommandError> {
     let spec = format!("refs/heads/{branch}^{{commit}}");
     git_text(repo, &["rev-parse", "--verify", "--quiet", &spec]).map(|out| out.trim().to_string())
 }
 
-fn short(oid: &str) -> &str {
+pub(super) fn short(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
 
@@ -656,7 +571,7 @@ pub(crate) fn undo(
     repo: &Path,
     id: &str,
     checks: &Checks<'_>,
-) -> Result<Record, CommandError> {
+) -> Result<RestackRecord, CommandError> {
     let store = Store::open(repo)?;
     let mut record = store
         .read_all()?
@@ -693,7 +608,7 @@ pub(crate) fn undo(
 fn put_back(
     repo_path: &str,
     repo: &Path,
-    step: &RestackStep,
+    step: &PostLandRestackStep,
     new_tip: &str,
     checks: &Checks<'_>,
 ) -> Result<(), Stopped> {
@@ -709,7 +624,7 @@ fn put_back(
         if tip != new_tip {
             return Err(skipped("it has moved since"));
         }
-        let moves = GitWriter::plan_branch_move(repo, &step.branch, new_tip, &step.old_tip)
+        let moves = GitWriter::plan_moves(repo, &[(&step.branch, new_tip, &step.old_tip)])
             .map_err(unanswered)?
             .map_err(skipped)?;
         for command in moves.commands() {
@@ -742,7 +657,7 @@ pub(crate) fn acknowledge(repo: &Path, id: &str) -> Result<(), CommandError> {
 
 /// The recorded restacks, newest first. One that a crash cut short says for each
 /// branch whether it was done; nothing is ever continued from here.
-pub(crate) fn records(repo: &Path) -> Result<Vec<Record>, CommandError> {
+pub(crate) fn records(repo: &Path) -> Result<Vec<RestackRecord>, CommandError> {
     let mut records = Store::open(repo)?.read_all()?;
     for record in records.iter_mut().filter(|record| record.interrupted) {
         for step in &mut record.steps {
@@ -773,7 +688,7 @@ pub(crate) fn records(repo: &Path) -> Result<Vec<Record>, CommandError> {
     Ok(records)
 }
 
-impl Record {
+impl RestackRecord {
     fn begin(target: &str, snapshot_ref: String, steps: &[Step]) -> Self {
         let created_at_ms = crate::ledger::ids::now_millis();
         let serial = snapshot_ref.rsplit('/').next().unwrap_or("0");
@@ -785,7 +700,7 @@ impl Record {
             finished: false,
             undone: false,
             interrupted: false,
-            steps: steps.iter().map(RestackStep::planned).collect(),
+            steps: steps.iter().map(PostLandRestackStep::planned).collect(),
         }
     }
 }
@@ -802,7 +717,7 @@ impl Store {
         })
     }
 
-    fn write(&self, record: &Record) -> Result<(), CommandError> {
+    fn write(&self, record: &RestackRecord) -> Result<(), CommandError> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
         let pid = std::process::id();
@@ -823,14 +738,14 @@ impl Store {
 
     /// For what has already happened: a record that cannot be brought up to date
     /// still names the new tip, which was written before the ref moved.
-    fn write_or_log(&self, record: &Record) {
+    fn write_or_log(&self, record: &RestackRecord) {
         if let Err(error) = self.write(record) {
             log::warn!(target: "restack", "{}", error.message());
         }
     }
 
     /// Newest first. A record that cannot be read is an error, not a gap.
-    fn read_all(&self) -> Result<Vec<Record>, CommandError> {
+    fn read_all(&self) -> Result<Vec<RestackRecord>, CommandError> {
         let mut records = Vec::new();
         for path in self.files()? {
             let unreadable = |why: String| format!("cannot read {}: {why}", path.display());
@@ -879,4 +794,4 @@ impl Store {
 
 #[cfg(test)]
 #[path = "post_land_restack_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -1799,7 +1799,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo.join(".githooks/pre-commit").is_file()
     }
 
-    fn refuse_fixture_identity(repo: &Path, amend: bool) -> Result<(), CommandError> {
+    pub(crate) fn refuse_fixture_identity(repo: &Path, amend: bool) -> Result<(), CommandError> {
         if !Self::guards_fixture_identity(repo) {
             return Ok(());
         }
@@ -5030,23 +5030,22 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
     }
 
-    /// [`Self::plan_branch_moves`] for one branch.
-    pub(crate) fn plan_branch_move(
+    /// [`Self::plan_branch_moves`] for `(branch, old tip, new tip)`.
+    pub(crate) fn plan_moves(
         repo_canon: &Path,
-        branch: &str,
-        old_tip: &str,
-        new_tip: &str,
+        moves: &[(&str, &str, &str)],
     ) -> Result<Result<BranchMoves, String>, CommandError> {
-        validate_short_ref_name(branch)?;
-        Self::plan_branch_moves(
-            repo_canon,
-            &[ReplayRefUpdate {
+        let mut updates = Vec::with_capacity(moves.len());
+        for (branch, old_tip, new_tip) in moves {
+            validate_short_ref_name(branch)?;
+            updates.push(ReplayRefUpdate {
                 refname: format!("refs/heads/{branch}"),
                 short_name: branch.to_string(),
                 new_oid: new_tip.to_string(),
                 old_oid: old_tip.to_string(),
-            }],
-        )
+            });
+        }
+        Self::plan_branch_moves(repo_canon, &updates)
     }
 
     /// The merge commits among the commits of `tip` since `base`, newest first.
@@ -5180,7 +5179,23 @@ Unset the local override with `git config --local --unset-all user.name` and \
             Err(format!("checkout '{target}' failed"))
         };
 
-        match git_text(repo_canon, &["rebase", "--onto", onto, upstream, branch]) {
+        let rebased = crate::engine::git_cli::git_captured_with_env(
+            repo_canon,
+            &["rebase", "--onto", onto, upstream, branch],
+            crate::engine::stack_restack::REBASE_TIMEOUT,
+            &crate::engine::stack_restack::NO_UPDATE_REFS,
+        )
+        .and_then(|run| {
+            let run = run.require_complete("git rebase")?;
+            if run.success {
+                return Ok(String::from_utf8_lossy(&run.stdout).into_owned());
+            }
+            Err(String::from_utf8_lossy(&run.stderr)
+                .trim()
+                .to_string()
+                .into())
+        });
+        match rebased {
             Ok(output) => {
                 if original_head.as_deref() != Some(branch) {
                     if let Some(ref orig) = original_head {

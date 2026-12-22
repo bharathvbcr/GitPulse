@@ -7,7 +7,7 @@
 use super::policy::{guard_argv, VerdictFold};
 use super::*;
 use crate::engine::land_queue::PostLandRestackMode;
-use crate::engine::post_land_restack::{self, Checks, Record};
+use crate::engine::post_land_restack::{self, Checks, RestackRecord};
 use crate::workbench::WorkbenchState;
 
 /// Why an automatic restack must leave the worktree at `path` alone. Lane claims
@@ -28,7 +28,7 @@ pub(super) fn worktree_free(
 
 /// The recorded automatic restacks, newest first.
 #[tauri::command(async)]
-pub async fn cmd_post_land_restacks(repo_path: String) -> Result<Vec<Record>, IpcError> {
+pub async fn cmd_post_land_restacks(repo_path: String) -> Result<Vec<RestackRecord>, IpcError> {
     off_thread(move || post_land_restack::records(&crate::engine::validate_repo(&repo_path)?)).await
 }
 
@@ -38,7 +38,7 @@ pub async fn cmd_undo_post_land_restack(
     repo_path: String,
     id: String,
     workbench: State<'_, WorkbenchState>,
-) -> Result<Guarded<Record>, IpcError> {
+) -> Result<Guarded<RestackRecord>, IpcError> {
     let workbench = workbench.inner().clone();
     off_thread(move || {
         let repo = crate::engine::validate_repo(&repo_path)?;

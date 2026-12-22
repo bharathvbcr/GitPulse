@@ -44,31 +44,25 @@ describe("CodeStackViewer restack safety", () => {
     expect(source).toMatch(/disabled=\{isLoading \|\| restackingKey !== null\}/);
   });
 
-  it("records the harness verdict and journals the action", () => {
-    // README contract: mutating verdicts are recorded centrally and surface
-    // in the header badge; restack used to bypass both.
-    expect(source).toContain('from "../stores/harnessStore"');
-    expect(source).toContain("harnessStore.recordVerdict(result.policy, repoPath)");
-    expect(source).toMatch(/harnessStore\.recordAction\(\{\s+repoPath,/);
-    expect(source).toContain('kind: "restack"');
+  // The store counts, journals and records the verdict of a mutation, whichever way it settles
+  // and whether or not this view is still current. The view used to do that by hand.
+  it("restacks through repoStore, on the repository the click was made in", () => {
+    const fn = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStep"));
+    const captured = fn.indexOf("repoStore.captureTarget()");
+    expect(captured).toBeGreaterThan(-1);
+    expect(captured).toBeLessThan(fn.indexOf("await "));
+    const body = source.slice(source.indexOf("async function runStep"));
+    const step = body.slice(0, body.indexOf("\n  }"));
+    expect(step).toContain("await repoStore.restackBranch(request, target, true)");
+    expect(step).not.toContain("guard.isLive()");
+    // A failed step still ends the cascade: the error travels up rather than
+    // letting the next branch restack onto a parent that did not move.
+    expect(step).toContain("if (!outcome.ok) throw ");
   });
 
-  it("journals the settled restack before returning stale UI work", () => {
-    // Each rebase settles inside runStep, which journals on both paths and
-    // holds no liveness check of its own — so a superseded cascade cannot
-    // return past a rebase that really ran and leave it out of the journal.
-    const body = source.slice(source.indexOf("async function runStep"), source.lastIndexOf("</script>"));
-    const step = body.slice(0, body.indexOf("\n  }"));
-    expect(step).not.toContain("guard.isLive()");
-    const settled = step.indexOf('await invoke("cmd_restack"');
-    const successJournal = step.indexOf("harnessStore.recordAction", settled);
-    expect(successJournal).toBeGreaterThan(settled);
-    const caught = step.indexOf("} catch", successJournal);
-    const failureJournal = step.indexOf("harnessStore.recordAction", caught);
-    expect(failureJournal).toBeGreaterThan(caught);
-    // A failed step still ends the cascade: the error travels up rather than
-    // letting the next branch rebase onto a parent that did not move.
-    expect(step.slice(failureJournal)).toContain("throw err;");
+  it("names the branches a restack left where they were", () => {
+    expect(source).toContain('data-testid="stack-left-out"');
+    expect(source).toContain("restackLeftOut = describeLeftOut([...leftOut.values()]);");
   });
 
   it("keeps every rejection routed through the diagnostics reporting seam", () => {

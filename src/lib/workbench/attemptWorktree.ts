@@ -21,6 +21,7 @@
  * worktree, while the task sheet is open.
  */
 
+import type { PostLandRestackStep } from "./postLandRestack";
 import { get } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { interfaceStore } from "../stores/interfaceStore";
@@ -435,21 +436,6 @@ export interface LandQueueStatusSnapshot {
   timestamp_ms: number;
 }
 
-export interface PostLandRestackOutcome {
-  branch: string;
-  onto: string;
-  fork_point: string | null;
-  status: string;
-  error: string | null;
-}
-
-export interface PendingRestackStep {
-  branch: string;
-  onto: string;
-  fork_point: string | null;
-  reason: string;
-}
-
 export interface WorktreeMergeBatchOutcome {
   branch: string;
   worktree_path: string | null;
@@ -493,8 +479,11 @@ export interface WorktreeMergeBatchResult {
   effective_speculative_depth?: number;
   governor_clamp_reason?: string | null;
   post_land_restack_mode?: string;
-  restack_outcomes?: PostLandRestackOutcome[];
-  pending_restacks?: PendingRestackStep[];
+  restack_steps?: PostLandRestackStep[];
+  /** The restack that can be undone, when branches were rewritten. */
+  restack_id?: string | null;
+  /** Why nothing, or less than was asked for, was restacked. */
+  restack_note?: string | null;
   outcomes: WorktreeMergeBatchOutcome[];
 }
 
