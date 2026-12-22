@@ -300,19 +300,19 @@ mod tests {
 
     #[test]
     fn parses_valid_bridge_arguments_and_rejects_malformed() {
-        let parsed = parse_bridge_args(&s(&[
-            "--socket",
-            SANDBOX_EGRESS_BRIDGE_SOCKET,
-            "--",
-            "/bin/sh",
-            "-c",
-            "echo ok",
-        ]))
-        .unwrap();
+        // The bridge runs in a Linux sandbox. Its arguments are read everywhere, by what
+        // this platform calls an absolute path.
+        let socket = if cfg!(windows) {
+            r"C:\egress\egress.sock"
+        } else {
+            SANDBOX_EGRESS_BRIDGE_SOCKET
+        };
+        let parsed =
+            parse_bridge_args(&s(&["--socket", socket, "--", "/bin/sh", "-c", "echo ok"])).unwrap();
         assert_eq!(
             parsed,
             BridgeConfig {
-                socket_path: PathBuf::from(SANDBOX_EGRESS_BRIDGE_SOCKET),
+                socket_path: PathBuf::from(socket),
                 program: "/bin/sh".into(),
                 args: s(&["-c", "echo ok"]),
             }
@@ -322,8 +322,8 @@ mod tests {
             &[][..],
             &["--socket"][..],
             &["--socket", "relative.sock", "--", "/bin/sh"][..],
-            &["--socket", "/tmp/a.sock"][..],
-            &["--socket", "/tmp/a.sock", "--"][..],
+            &["--socket", socket][..],
+            &["--socket", socket, "--"][..],
             &["--unknown", "1", "--", "/bin/sh"][..],
         ] {
             assert!(parse_bridge_args(&s(bad)).is_err(), "{bad:?}");

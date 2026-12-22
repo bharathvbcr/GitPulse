@@ -1436,8 +1436,12 @@ mod tests {
             !granted("touch ../.claude/settings.json", Some("src")),
             "protected"
         );
-        let named = root.join("src/a.rs");
-        assert!(granted(&format!("touch {}", named.display()), Some("docs")));
+        // As a shell takes it: an unquoted backslash there escapes what follows.
+        let named = crate::test_support::canonical_slash_path(&root).unwrap();
+        assert!(granted(
+            &format!("touch {}/src/a.rs", named.display()),
+            Some("docs")
+        ));
     }
 
     #[cfg(unix)]

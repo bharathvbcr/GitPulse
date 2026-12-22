@@ -359,6 +359,8 @@ pub struct SessionLedger {
     /// (or may hold) them: terminal id to the reason shown. Rebuilt on every
     /// reconcile, never persisted.
     elsewhere: Mutex<HashMap<String, &'static str>>,
+    /// Sessions that were `running` when the ledger opened: an earlier app's.
+    carried: HashSet<String>,
 }
 
 /// What a close needs to know about a session, from its ledger row.
@@ -387,6 +389,7 @@ impl SessionLedger {
             reconcile_attempts: AtomicU32::new(0),
             reconcile_gate: Mutex::new(()),
             elsewhere: Mutex::default(),
+            carried: HashSet::new(),
         }
     }
 
@@ -424,6 +427,7 @@ impl SessionLedger {
                 (Vec::new(), Some(error))
             }
         };
+        let carried = running_ids(&entries);
         let ledger = Self {
             path: Some(path),
             state: Mutex::new(LedgerState {
@@ -438,6 +442,7 @@ impl SessionLedger {
             reconcile_attempts: AtomicU32::new(0),
             reconcile_gate: Mutex::new(()),
             elsewhere: Mutex::default(),
+            carried,
         };
         // Before anything can deliver an exit: rows an older build recorded
         // as clean for sessions whose outcome it never saw become offers.
@@ -924,7 +929,9 @@ impl SessionLedger {
     }
 
     /// Marks every non-withdrawn `Running` row as [`SessionEndState::AppQuit`]
-    /// synchronously and flushes to disk before teardown sends `SIGHUP`.
+    /// synchronously and flushes to disk before teardown sends `SIGHUP`. A
+    /// session that runs on another host, or may, does not end with this app: its
+    /// row stays `running`, and the next launch asks that host again.
     pub fn mark_app_quit(&self) -> usize {
         let mut guard = self
             .state
@@ -953,9 +960,16 @@ impl SessionLedger {
             settled |= confirm_reopen(&mut guard.entries, &id);
         }
         settled |= settle_reopens(&mut guard.entries, now);
+        let elsewhere = self.elsewhere_ids();
+        let unsettled = self.reconcile_pending();
         for entry in &mut guard.entries {
             let Entry::Valid(row) = entry else { continue };
             if row.withdrawn || row.end_state != SessionEndState::Running {
+                continue;
+            }
+            if row.terminal_id.as_deref().is_some_and(|id| {
+                elsewhere.contains(id) || (unsettled && self.carried.contains(id))
+            }) {
                 continue;
             }
             row.end_state = SessionEndState::AppQuit;
@@ -1174,6 +1188,37 @@ impl SessionLedger {
         live_terminal_ids: &HashSet<String>,
         foreign: &ForeignHolds,
     ) -> usize {
+        self.settle(live_terminal_ids, foreign, None)
+    }
+
+    /// The sessions of rows that are `running` now.
+    pub fn running_terminal_ids(&self) -> HashSet<String> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        running_ids(&guard.entries)
+    }
+
+    /// The sessions the last reconcile left to another host.
+    pub fn elsewhere_ids(&self) -> HashSet<String> {
+        self.elsewhere
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// [`Self::reconcile_startup_with`] for the sessions in `only`, when given:
+    /// a caller names those it knew before it asked for `live_terminal_ids`, so
+    /// one started since is not taken for lost.
+    pub fn settle(
+        &self,
+        live_terminal_ids: &HashSet<String>,
+        foreign: &ForeignHolds,
+        only: Option<&HashSet<String>>,
+    ) -> usize {
         let mut guard = self
             .state
             .lock()
@@ -1190,6 +1235,12 @@ impl SessionLedger {
         for entry in &mut guard.entries {
             let Entry::Valid(row) = entry else { continue };
             if row.withdrawn || row.end_state != SessionEndState::Running {
+                continue;
+            }
+            let named = |ids: &HashSet<String>| {
+                row.terminal_id.as_deref().is_none_or(|id| ids.contains(id))
+            };
+            if !only.is_none_or(named) {
                 continue;
             }
             let still_alive = row
@@ -1640,6 +1691,18 @@ fn settle_reopens(entries: &mut [Entry], now: u64) -> bool {
         }
     }
     changed
+}
+
+fn running_ids(entries: &[Entry]) -> HashSet<String> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Valid(row) if !row.withdrawn && row.end_state == SessionEndState::Running => {
+                row.terminal_id.clone()
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn is_offer_end_state(state: SessionEndState) -> bool {

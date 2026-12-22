@@ -21557,8 +21557,10 @@ mod scan_once_adversarial_tests {
         }
 
         let stale_dotgit = std::fs::read_to_string(old_wt.join(".git")).unwrap();
+        // Read as a path: Git writes `C:/...` on Windows, whatever it was given.
+        let pointer = Path::new(stale_dotgit.trim().trim_start_matches("gitdir: "));
         assert!(
-            stale_dotgit.contains(old_parent.to_str().unwrap()),
+            pointer.is_absolute() && pointer.ends_with("legacy-a/repo/.git/worktrees/wt-legacy"),
             "expected absolute stale pointer, got {stale_dotgit:?}"
         );
 

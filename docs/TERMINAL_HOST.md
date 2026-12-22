@@ -154,8 +154,7 @@ Today `OutputFlow::reserve` blocks the reader until the webview repays the
 * **Single instance per protocol:** the host holds the `daemon_lock` lock on
   `ptyd-v<PROTOCOL>.lock` in that directory for its whole life. On Linux, where
   the socket follows `XDG_RUNTIME_DIR`, the lock is in `<state dir>/run/pty-host`
-  instead, so a start without that variable finds the same one; the folders where
-  earlier versions took it are looked in too. A second host
+  instead, so a start without that variable finds the same one. A second host
   started for the same protocol exits at once and says who holds it.
 * **Start:** the app connects at startup (before it reconciles task runs) and
   on its first terminal call; when nothing answers, it starts `waylode-ptyd`
@@ -204,6 +203,19 @@ host of another protocol by accident.
   build's host is started; with sessions it stays, and a notice says so. A host of
   the same version that does not say it encrypts what it saves is an earlier build
   and is treated the same.
+
+* A host that an earlier version started in another folder (`GitPulse/pty-host`;
+  on Linux also `<config dir>/pty-host`, where 0.2.0-beta.2 has it) is treated as
+  one of another protocol, also when it speaks this one: retired when idle, else
+  listed under Sessions, where its sessions can be read and stopped. It does not
+  hold this version's lock, so new terminals open beside it. The two share no
+  receipts, saved output or key.
+* A host that takes the connection and refuses, or gives no answer in time, is not
+  taken for gone, and neither is a host folder that cannot be read: a notice says
+  so, its sessions stay "could not check" in the session ledger (not offered for
+  reopening, also after a quit), and it is asked again for some nine minutes and
+  whenever Sessions opens. The ledger is settled only after the first round of
+  asking; terminals do not wait for it. A socket nothing listens at is ignored.
 
 ## Durable exit receipts
 

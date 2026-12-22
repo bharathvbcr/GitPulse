@@ -4615,6 +4615,21 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
             &pinned_sha,
             dest_parent.to_str().unwrap(),
         );
+        // The checkout runs Git in the new clone. Only Unix can tell that a repository names
+        // no program to run; elsewhere nobody has approved this clone, so the checkout is
+        // refused, reported as not done, and the clone is not used as a source.
+        if !cfg!(unix) {
+            assert!(!outcome.ok, "{outcome:?}");
+            assert!(
+                outcome
+                    .reason
+                    .as_deref()
+                    .is_some_and(crate::repository_trust::refused),
+                "{outcome:?}"
+            );
+            assert_eq!(tool_config::saved_source_root(ExternalTool::Devmap), None);
+            return;
+        }
         assert!(outcome.ok, "expected pinned clone to succeed: {outcome:?}");
         let cloned_path = PathBuf::from(outcome.path.as_deref().expect("cloned path"));
         let checked_out = git_cli::git_text(&cloned_path, &["rev-parse", "HEAD"])

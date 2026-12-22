@@ -239,10 +239,11 @@ fn in_process_worktree_listing_matches_git_cli_for_all_states_and_special_paths(
 fn batched_committed_divergence_matches_cli_oracle_across_multiple_bases() {
     common::unmetered_spawns();
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().canonicalize().expect("canon");
+    let root = waylode_lib::engine::process::canonicalize_plain(tmp.path()).expect("canon");
     let main = root.join("main");
     std::fs::create_dir(&main).unwrap();
     common::run_git(&main, &["init", "-q", "-b", "main"]);
+    common::trust_repo(&main);
 
     std::fs::write(main.join("shared.txt"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
     std::fs::write(main.join("early.txt"), "v0\n").unwrap();

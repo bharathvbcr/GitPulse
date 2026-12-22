@@ -30,6 +30,8 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// A repository nobody has approved: a test that needs Git to run in it says so with
+/// `common::trust_repo`, because only Unix admits a plain repository unasked.
 fn init_temp_repo() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
     let repo = dir.path().to_path_buf();
@@ -46,6 +48,7 @@ fn init_temp_repo() -> (tempfile::TempDir, PathBuf) {
 fn pr_preflight_detects_ready_and_conflict_without_mutating_repo() {
     common::unmetered_spawns();
     let (_dir, repo) = init_temp_repo();
+    common::trust_repo(&repo);
 
     // Branch 1: clean mergeable commit with ci_local verification note.
     git(&repo, &["checkout", "-b", "feat/clean"]);
@@ -296,6 +299,7 @@ fn mcp_pr_preflight_executes_locally_and_pr_merge_refuses_untrusted_repo() {
 fn mcp_advertises_pr_orchestration_tools_and_runs_local_pipeline() {
     common::unmetered_spawns();
     let (_dir, repo) = init_temp_repo();
+    common::trust_repo(&repo);
 
     // Create PR #10 and identical-patch duplicate PR #11, plus independent PR #12.
     git(&repo, &["checkout", "-b", "pr-10"]);
@@ -634,6 +638,8 @@ fn pr_coordinator_enforce_create_gate_blocks_conflicting_branch_and_allows_overr
     use waylode_lib::github::pr_coordinator::PrCoordinator;
 
     let (_dir, repo) = init_temp_repo();
+    // A repository that is only refused for want of an approval proves nothing below.
+    common::trust_repo(&repo);
     git(&repo, &["checkout", "-b", "feat/conflict-create"]);
     std::fs::write(repo.join("README.md"), "branch version\n").unwrap();
     git(&repo, &["add", "."]);
