@@ -385,7 +385,48 @@ fn vendor_words(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
         .map(|(index, ch)| (index, index + ch.len_utf8()))
         .chain(std::iter::once((text.len(), text.len())))
         .map(move |(end, next)| std::mem::replace(&mut start, next)..end)
+        .map(|word| before_key_marker(text, word))
         .filter(|word| !word.is_empty())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Leaves [`before_key_marker`] out, which the reference redactor does not
+    /// have, for the tests that compare the two.
+    static AS_THE_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `word`, without the start of a private key's marker after a masked value.
+///
+/// A log line is redacted again with its line breaks written out, and then
+/// `key=<redacted>\n<private key redacted>` has `<redacted>\n<private` for one
+/// word, which dc-redact takes for a value nothing has masked yet. What is left
+/// out here is exactly the break and `<private`, and only between those two
+/// markers: anything else after a written-out break may be the rest of the
+/// secret, and stays in the word.
+fn before_key_marker(text: &str, word: Range<usize>) -> Range<usize> {
+    #[cfg(test)]
+    if AS_THE_REFERENCE.get() {
+        return word;
+    }
+    let Some(head) = text[word.clone()].strip_suffix("<private") else {
+        return word;
+    };
+    if !text[word.end..].starts_with(" key redacted>") {
+        return word;
+    }
+    let mut masked = head;
+    while let Some(before) = ["\\n", "\\r", "\\t"]
+        .iter()
+        .find_map(|written| masked.strip_suffix(written))
+    {
+        masked = before;
+    }
+    if masked.len() < head.len() && masked.ends_with(REDACTED) {
+        word.start..word.start + masked.len()
+    } else {
+        word
+    }
 }
 
 /// The output of [`redact_vendor_tokens`] so far: nothing until a segment
@@ -2520,15 +2561,32 @@ mod equivalence_tests {
     const KEY2: &str = "ghp_ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210B";
     const PAT: &str = "q7Zp4Lw9Xv2Rk8Tn5Jm3Hs6Bd1Fg0Ca";
 
-    fn assert_same(input: &str) {
-        let expected = reference_text(input);
+    /// `f` without [`before_key_marker`], the one step meant to differ from the
+    /// reference.
+    fn as_the_reference<T>(f: impl FnOnce() -> T) -> T {
+        AS_THE_REFERENCE.set(true);
+        let out = f();
+        AS_THE_REFERENCE.set(false);
+        out
+    }
+
+    /// Byte for byte the reference without that step; and with it too, but where
+    /// a masked key follows a masked value and a written-out line break, however
+    /// many layers of JSON have escaped the break.
+    pub(super) fn assert_same(input: &str) {
+        let expected = (reference_text(input), reference_carries_secret(input));
+        let without = as_the_reference(|| (text(input), carries_secret(input)));
+        assert_eq!(without, expected, "diverged on {input:?}");
         let actual = text(input);
-        assert_eq!(actual, expected, "text diverged on {input:?}");
-        assert_eq!(
-            carries_secret(input),
-            reference_carries_secret(input),
-            "carries_secret diverged on {input:?}"
-        );
+        if actual != expected.0 {
+            static MARKERS: OnceLock<Regex> = OnceLock::new();
+            let markers = MARKERS.get_or_init(|| {
+                Regex::new(r"<redacted>(?:\\+[nrt])+<private key redacted>").unwrap()
+            });
+            assert!(markers.is_match(&actual), "{input:?} gave {actual:?}");
+        } else {
+            assert_eq!(carries_secret(input), expected.1, "{input:?}");
+        }
     }
 
     fn nested(payload: &str, layers: usize) -> String {
@@ -2960,14 +3018,7 @@ mod equivalence_tests {
 
         #[test]
         fn generated_text_matches_the_reference(input in candidate()) {
-            let expected = reference_text(&input);
-            prop_assert_eq!(text(&input), expected, "text diverged on {:?}", input);
-            prop_assert_eq!(
-                carries_secret(&input),
-                reference_carries_secret(&input),
-                "carries_secret diverged on {:?}",
-                input
-            );
+            assert_same(&input);
         }
 
         /// The identity the vendor-token skip rests on, on the exact inputs it
@@ -3089,7 +3140,7 @@ mod gate_tests {
         #[test]
         fn the_gate_matches_exactly_when_some_chain_pattern_does(input in adversarial_text()) {
             assert_gate_agrees(&input);
-            prop_assert_eq!(text(&input), super::reference::text(&input));
+            super::equivalence_tests::assert_same(&input);
         }
     }
 
@@ -3482,6 +3533,45 @@ mod span_tests {
             .any(|span| span.secret.is_empty());
         if !value.contains('\\') && !empty {
             assert_eq!(text(&out), out, "{value:?}");
+        }
+    }
+
+    /// As a log line is: redacted, its line breaks written out, and redacted
+    /// again when it is read back.
+    #[test]
+    fn a_masked_value_before_a_masked_key_is_left_as_it_is_the_second_time() {
+        let key = "-----BEGIN PRIVATE KEY-----\nopaque-key-body\n-----END PRIVATE KEY-----";
+        for line_break in ["\n", "\r\n"] {
+            let first = text(&format!(
+                "https://a.test/r?api_key=opaque-query-secret{line_break}{key}{line_break}next"
+            ));
+            let line = first.replace('\r', "\\r").replace('\n', "\\n");
+            assert!(
+                line.contains("api_key=<redacted>\\") && line.contains("n<private key redacted>\\"),
+                "{line}"
+            );
+            assert_eq!(text(&line), line);
+            assert_eq!(masked(&line), line);
+        }
+    }
+
+    /// What follows a mask and a written-out break may be the rest of the
+    /// secret: a token wrapped there, or one with a break encoded in it.
+    #[test]
+    fn the_rest_of_a_secret_after_a_mask_and_a_written_out_break_is_not_shown() {
+        const REST: &str = "Xq9vB2mL7pZ4Rt6Kw8Nd3";
+        for line in [
+            format!("api_key=<redacted>\\n{REST}"),
+            format!("api_key=<redacted>\\r\\n{REST} next"),
+            format!("api_key=<redacted>\\n{REST}<private key redacted>"),
+            format!("api_key=<redacted>\\n<private{REST} key redacted>"),
+            format!("api_key=<redacted>{REST}\\n<private key redacted>"),
+            format!("api_key={REST}\\n<private key redacted>"),
+            format!("https://a.test/r?api_key={REST}%0A{REST}"),
+        ] {
+            for out in [text(&line), masked(&line)] {
+                assert!(!out.contains(&REST[8..]), "{line} gave {out}");
+            }
         }
     }
 
