@@ -48,7 +48,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
 
 /// file (relative to `vendored/`) -> (matches, "upstream DevCouncil" verdict).
 /// Vendored code is DevCouncil's and is not edited here; every site below was
-/// read and none is both unguarded and reachable with untrusted input.
+/// read. All are safe but the one whose verdict says DEFECT, which is for DevCouncil
+/// to fix.
 const VENDORED_ALLOWED: &[(&str, usize, &str)] = &[
     ("dc-glob/src/lib.rs", 1, "upstream DevCouncil: slice of a Vec of chunks (`chunks[k - 1][..len - 1]`), not a str"),
     ("dc-redact/src/lib.rs", 2, "upstream DevCouncil: both guarded. `v_trimmed[1..len - 1]` runs only after len >= 2 and the same ASCII quote at both ends; `head` ends in a matched ASCII quote char so `len - 1` is a boundary"),
