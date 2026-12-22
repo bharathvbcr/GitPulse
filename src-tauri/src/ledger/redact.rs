@@ -17,6 +17,7 @@
 use regex::{Captures, Regex, RegexSet, RegexSetBuilder, Replacer};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
@@ -302,11 +303,7 @@ fn redact_contextual_with<'a>(stage: &ContextualStage, value: Cow<'a, str>) -> C
     let out = replaced(&chain[EMBEDDED_COOKIE], out, redacted_embedded_assignment);
     let out = replaced(&chain[COOKIE], out, redacted_assignment);
     let out = replaced(&chain[URL_PASSWORD], out, |caps: &Captures<'_>| {
-        // `host:8443/@scope/pkg` is a port and a path, not a password.
-        let looks_like_port = caps[2]
-            .split_once('/')
-            .is_some_and(|(head, _)| !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()));
-        if looks_like_port {
+        if looks_like_port(&caps[2]) {
             caps[0].to_string()
         } else {
             format!("{}<redacted>@", &caps[1])
@@ -325,6 +322,13 @@ fn redact_contextual_with<'a>(stage: &ContextualStage, value: Cow<'a, str>) -> C
     let out = replaced(&chain[NAMED_SECRET], out, redacted_assignment);
     let out = replaced(&chain[SHELL_SECRET_FLAG], out, redacted_assignment);
     replaced(&chain[SHELL_USERINFO_FLAG], out, redacted_assignment)
+}
+
+/// `host:8443/@scope/pkg` is a port and a path, not a password.
+fn looks_like_port(password: &str) -> bool {
+    password
+        .split_once('/')
+        .is_some_and(|(head, _)| !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A token used as the whole URL userinfo (`https://<token>@host`). Runs after
@@ -361,18 +365,8 @@ fn redact_vendor_tokens(value: Cow<'_, str>) -> Cow<'_, str> {
         out: None,
         copied: 0,
     };
-    let mut start = 0;
-    for (index, ch) in text.char_indices() {
-        if !(ch.is_whitespace() || matches!(ch, '"' | '\'' | ',')) {
-            continue;
-        }
-        if start < index {
-            rewritten.segment(text, start, index);
-        }
-        start = index + ch.len_utf8();
-    }
-    if start < text.len() {
-        rewritten.segment(text, start, text.len());
+    for word in vendor_words(text) {
+        rewritten.segment(text, word.start, word.end);
     }
     match rewritten.out {
         None => value,
@@ -381,6 +375,17 @@ fn redact_vendor_tokens(value: Cow<'_, str>) -> Cow<'_, str> {
             Cow::Owned(out)
         }
     }
+}
+
+/// The parts of `text` between whitespace, quotes and commas.
+fn vendor_words(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut start = 0;
+    text.char_indices()
+        .filter(|(_, ch)| ch.is_whitespace() || matches!(ch, '"' | '\'' | ','))
+        .map(|(index, ch)| (index, index + ch.len_utf8()))
+        .chain(std::iter::once((text.len(), text.len())))
+        .map(move |(end, next)| std::mem::replace(&mut start, next)..end)
+        .filter(|word| !word.is_empty())
 }
 
 /// The output of [`redact_vendor_tokens`] so far: nothing until a segment
@@ -734,6 +739,51 @@ fn json_array_end(value: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// For every byte of `value`, where the innermost array open there, read from
+/// outside a string, is closed: what [`json_array_end`] finds by scanning on
+/// from each `[`, worked out for all of them in one pass from the end. Used
+/// once a scan has run to the end of the text for nothing, because text with
+/// many brackets and no closing ones (colour codes) repeats that scan for each.
+struct ArrayEnds {
+    /// Just after the closing bracket, or [`ArrayEnds::OPEN`]; one entry more
+    /// than there are bytes.
+    outside: Vec<usize>,
+}
+
+impl ArrayEnds {
+    const OPEN: usize = usize::MAX;
+
+    fn new(value: &str) -> Self {
+        let bytes = value.as_bytes();
+        let mut outside = vec![Self::OPEN; bytes.len() + 1];
+        // The same answer read from inside a string, and just after a
+        // backslash in one: only the next byte's is ever needed.
+        let (mut inside, mut escaped) = (Self::OPEN, Self::OPEN);
+        for (at, byte) in bytes.iter().enumerate().rev() {
+            let next = outside[at + 1];
+            let now_inside = match byte {
+                b'\\' => escaped,
+                b'"' => next,
+                _ => inside,
+            };
+            outside[at] = match byte {
+                b'"' => inside,
+                b'[' if next == Self::OPEN => Self::OPEN,
+                b'[' => outside[next],
+                b']' => at + 1,
+                _ => next,
+            };
+            escaped = inside;
+            inside = now_inside;
+        }
+        Self { outside }
+    }
+
+    fn end(&self, start: usize) -> Option<usize> {
+        Some(self.outside[start + 1]).filter(|end| *end != Self::OPEN)
+    }
+}
+
 fn redact_embedded_cli_arrays_at_depth(value: &str, depth: usize) -> Cow<'_, str> {
     // No bracket, no array: the scan below would copy the value unchanged.
     if !value.contains('[') {
@@ -741,9 +791,15 @@ fn redact_embedded_cli_arrays_at_depth(value: &str, depth: usize) -> Cow<'_, str
     }
     let mut out = String::with_capacity(value.len());
     let mut cursor = 0usize;
+    let mut ends: Option<ArrayEnds> = None;
     while let Some(relative_start) = value[cursor..].find('[') {
         let start = cursor + relative_start;
-        let Some(end) = json_array_end(value, start) else {
+        let found = match &ends {
+            Some(ends) => ends.end(start),
+            None => json_array_end(value, start),
+        };
+        let Some(end) = found else {
+            ends.get_or_insert_with(|| ArrayEnds::new(value));
             // A malformed earlier bracket must not blind the scanner to a
             // later complete argv. Copy it and resume at the next byte.
             out.push_str(&value[cursor..=start]);
@@ -788,6 +844,341 @@ fn redact_value_at_depth(value: &str, depth: usize) -> String {
 /// the disk.
 pub fn text(value: &str) -> String {
     redact_value_at_depth(value, 0)
+}
+
+/// Where a secret is in a text, for a caller that must keep the bytes around it
+/// (and, in terminal output, inside it) exactly as they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SecretSpan {
+    /// The bytes to take out.
+    pub secret: Range<usize>,
+    /// Those and what made them a secret: the name before a value, its quotes.
+    pub whole: Range<usize>,
+}
+
+/// What a taken-out secret is replaced with.
+pub(crate) const REDACTED: &str = "<redacted>";
+
+/// How dc-redact's token prefixes begin. Only to rule words out: what is a
+/// token is dc-redact's to say, and a test fails when it knows a prefix that
+/// this does not.
+const TOKEN_LEADS: [&str; 51] = [
+    "key-",
+    "1//",
+    "A3T",
+    "ABIA",
+    "ABSK",
+    "ACCA",
+    "AIza",
+    "AKIA",
+    "AQ.",
+    "ASIA",
+    "ATATT3",
+    "GOCSPX-",
+    "GR1348941",
+    "SG.",
+    "_gitlab_session",
+    "api_org_",
+    "dapi",
+    "doo_v1_",
+    "dop_v1_",
+    "dor_v1_",
+    "dp.st.",
+    "gho_",
+    "ghp_",
+    "ghr_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "glagent-",
+    "glcbt-",
+    "gldt-",
+    "glffct-",
+    "glft-",
+    "glimt-",
+    "gloas-",
+    "glpat-",
+    "glptt-",
+    "glrt",
+    "glsoat-",
+    "glwt-",
+    "gsk_",
+    "hf_",
+    "hooks.slack.com",
+    "hv",
+    "lin_",
+    "npm_",
+    "ntn_",
+    "pscale_tkn_",
+    "pypi-",
+    "r8_",
+    "incoming+",
+    "ya29.",
+];
+
+/// What a token looks like to dc-redact, loosened: its own prefix, a web
+/// token's or a bot's shape, a value given to a name in the same word, a URL's
+/// password, or text it decodes first.
+fn token_like() -> String {
+    let leads: Vec<String> = TOKEN_LEADS.iter().map(|lead| regex::escape(lead)).collect();
+    [
+        &leads.join("|"),
+        r"\bSK[0-9a-fA-F]{6}|(?:sk|rk|xai|xapp|xox[a-z]|shp[a-z]{2}|whsec)[-_.]",
+        r"e[yw][A-Za-z0-9_=-]*\.|[MNO][A-Za-z0-9_-]{23,27}\.[A-Za-z0-9_-]{6}\.|[0-9]{8}:[A-Za-z0-9_-]{30}",
+        r"(?i:passw|passphrase|secret|token|cred|auth|cookie|key)[^\s]*[:=]",
+        r"://[^\s]*@",
+        r"%[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}",
+        // The two letters outside ASCII that a pattern takes for `k` and `s`.
+        r"\xE2\x84\xAA|\xC5\xBF",
+    ]
+    .join("|")
+}
+
+/// [`token_like`], and the names and flags the contextual stage goes by.
+fn secret_like() -> String {
+    let names = r"(?i:passw|passphrase|secret|token|cred|auth|cookie|key|-----)";
+    let userinfo = r#"(?i:-u[\s"']|--userpass|--user\b|--proxy-user)"#;
+    format!("{names}|{userinfo}|{}", token_like())
+}
+
+fn loose(pattern: &str) -> regex::bytes::Regex {
+    regex::bytes::RegexBuilder::new(pattern)
+        .unicode(false)
+        .build()
+        .expect("static credential regex must compile")
+}
+
+/// Whether [`text`] could change `value` or any line of it. A `false` is
+/// certain and takes one pass, which is what lets a whole terminal's output be
+/// looked at; a `true` says nothing.
+pub(crate) fn may_hold_secret(value: &[u8]) -> bool {
+    static MAY_HOLD: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    MAY_HOLD
+        .get_or_init(|| loose(&secret_like()))
+        .is_match(value)
+}
+
+/// Whether dc-redact could find something in `word`: asking it costs
+/// microseconds a word, which a terminal has too many of.
+fn may_be_token(word: &str) -> bool {
+    static MAY_BE: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    MAY_BE
+        .get_or_init(|| loose(&token_like()))
+        .is_match(word.as_bytes())
+}
+
+/// Every secret [`text`] would remove from `value`, as ascending spans that do
+/// not overlap.
+///
+/// Found by the same patterns and the same token rules, on the text as it is;
+/// then again on what is left once those are out, until nothing more is found,
+/// because one secret can hide another.
+pub(crate) fn secret_spans(value: &str) -> Vec<SecretSpan> {
+    const PASSES: usize = 4;
+    let mut spans = Vec::new();
+    let (mut masked, mut pieces) = with_spans_masked(value, &spans);
+    for _ in 0..PASSES {
+        let found = token_spans(&masked, contextual_spans(&masked));
+        if found.iter().all(|span| span.secret.is_empty()) {
+            // `text` reads JSON by its structure, down into strings that hold
+            // more of it. The patterns do not, so there it has the last word.
+            if !(masked.contains(['{', '[']) && masked.contains('"')) {
+                return spans;
+            }
+            break;
+        }
+        spans.extend(found.into_iter().map(|span| SecretSpan {
+            secret: original_range(&pieces, &span.secret),
+            whole: original_range(&pieces, &span.whole),
+        }));
+        spans = merged(spans);
+        (masked, pieces) = with_spans_masked(value, &spans);
+    }
+    // Whatever it would still change is taken out as one span.
+    if let Some(changed) = changed_range(&masked, &text(&masked)) {
+        let changed = original_range(&pieces, &changed);
+        spans.push(SecretSpan {
+            secret: changed.clone(),
+            whole: changed,
+        });
+        spans = merged(spans);
+    }
+    spans
+}
+
+fn contextual_spans(value: &str) -> Vec<SecretSpan> {
+    let mut spans = Vec::new();
+    let chain = CONTEXTUAL.chain();
+    for index in &CONTEXTUAL.gate().matches(value) {
+        let regex = &chain[index];
+        let group = match index {
+            PRIVATE_KEY => 0,
+            QUOTED_AUTHORIZATION
+            | DOUBLE_QUOTED_AUTHORIZATION
+            | EMBEDDED_AUTHORIZATION
+            | AUTHORIZATION => 3,
+            _ => 2,
+        };
+        for captures in regex.captures_iter(value) {
+            let (Some(whole), Some(secret)) = (captures.get(0), captures.get(group)) else {
+                continue;
+            };
+            if (index == URL_PASSWORD && looks_like_port(secret.as_str()))
+                || already_redacted_value(secret.as_str())
+            {
+                continue;
+            }
+            spans.push(SecretSpan {
+                secret: unquoted(value, secret.range()),
+                whole: whole.range(),
+            });
+        }
+    }
+    if value.contains("\"-") {
+        argument_spans(value, &mut spans);
+    }
+    spans
+}
+
+/// `["--token", "x"]`, which [`text`] reads as an argument list.
+fn argument_spans(value: &str, spans: &mut Vec<SecretSpan>) {
+    static ARGUMENTS: OnceLock<Regex> = OnceLock::new();
+    let arguments = ARGUMENTS.get_or_init(|| {
+        Regex::new(r#""(-[^"\\]*)"\s*,\s*"((?:\\.|[^"\\])*)""#)
+            .expect("static credential regex must compile")
+    });
+    for captures in arguments.captures_iter(value) {
+        let (Some(whole), Some(argument)) = (captures.get(0), captures.get(2)) else {
+            continue;
+        };
+        let secret = if is_separate_secret_flag(&captures[1]) {
+            argument.range()
+        } else if is_userinfo_flag(&captures[1]) {
+            match argument.as_str().find(':') {
+                Some(colon) => argument.start() + colon + 1..argument.end(),
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+        if &value[secret.clone()] != REDACTED {
+            spans.push(SecretSpan {
+                secret,
+                whole: whole.range(),
+            });
+        }
+    }
+}
+
+/// Adds the secrets recognised by their own shape.
+fn token_spans(value: &str, mut spans: Vec<SecretSpan>) -> Vec<SecretSpan> {
+    for word in vendor_words(value) {
+        let segment = &value[word.clone()];
+        if !may_be_token(segment) || !dc_redact::contains_secret(segment) {
+            continue;
+        }
+        if let Some(changed) = changed_range(segment, &dc_redact::redact_secrets(segment)) {
+            spans.push(SecretSpan {
+                secret: word.start + changed.start..word.start + changed.end,
+                whole: word,
+            });
+        }
+    }
+    for captures in url_token_userinfo().captures_iter(value) {
+        if let (Some(whole), Some(secret)) = (captures.get(0), captures.get(2)) {
+            if secret.as_str().bytes().any(|b| b.is_ascii_digit()) {
+                spans.push(SecretSpan {
+                    secret: secret.range(),
+                    whole: whole.range(),
+                });
+            }
+        }
+    }
+    spans
+}
+
+/// `span` of `value` without the quotes around it.
+fn unquoted(value: &str, span: Range<usize>) -> Range<usize> {
+    match value[span.clone()].as_bytes() {
+        [first @ (b'"' | b'\''), .., last] if first == last => span.start + 1..span.end - 1,
+        _ => span,
+    }
+}
+
+/// `spans` in order, with those that touch joined.
+pub(crate) fn merged(mut spans: Vec<SecretSpan>) -> Vec<SecretSpan> {
+    spans.retain(|span| !span.secret.is_empty());
+    spans.sort_by_key(|span| (span.secret.start, span.secret.end));
+    let mut out: Vec<SecretSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match out.last_mut() {
+            Some(last) if span.secret.start <= last.secret.end => {
+                last.secret.end = last.secret.end.max(span.secret.end);
+                last.whole.start = last.whole.start.min(span.whole.start);
+                last.whole.end = last.whole.end.max(span.whole.end);
+            }
+            _ => out.push(span),
+        }
+    }
+    out
+}
+
+/// `value` with each span replaced by [`REDACTED`], and where each piece kept
+/// is: its start in the result, its start in `value`, and its length.
+fn with_spans_masked(value: &str, spans: &[SecretSpan]) -> (String, Vec<(usize, usize, usize)>) {
+    let mut out = String::with_capacity(value.len());
+    let mut pieces = Vec::with_capacity(spans.len() + 1);
+    let mut at = 0;
+    for span in spans {
+        pieces.push((out.len(), at, span.secret.start - at));
+        out.push_str(&value[at..span.secret.start]);
+        out.push_str(REDACTED);
+        at = span.secret.end;
+    }
+    pieces.push((out.len(), at, value.len() - at));
+    out.push_str(&value[at..]);
+    (out, pieces)
+}
+
+fn original_range(pieces: &[(usize, usize, usize)], range: &Range<usize>) -> Range<usize> {
+    original_offset(pieces, range.start, false)..original_offset(pieces, range.end, true)
+}
+
+/// Where `offset` of a masked text is in the original: inside a mask, the
+/// secret's start, or its end when `up`.
+fn original_offset(pieces: &[(usize, usize, usize)], offset: usize, up: bool) -> usize {
+    let next = pieces.partition_point(|(start, _, _)| *start <= offset);
+    let (start, original, len) = pieces[next.saturating_sub(1)];
+    let within = offset - start;
+    if within <= len {
+        original + within
+    } else if up {
+        pieces.get(next).map_or(original + len, |piece| piece.1)
+    } else {
+        original + len
+    }
+}
+
+/// The least part of `before` that has to change to give `after`, on character
+/// boundaries: `None` when they are equal.
+fn changed_range(before: &str, after: &str) -> Option<Range<usize>> {
+    if before == after {
+        return None;
+    }
+    let head: usize = before
+        .chars()
+        .zip(after.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    let tail: usize = before[head..]
+        .chars()
+        .rev()
+        .zip(after[head..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    Some(head..before.len() - tail)
 }
 
 /// Whether `text` carries anything the secret gate would stop.
@@ -2415,7 +2806,7 @@ mod gate_tests {
         ]
     }
 
-    fn adversarial_text() -> impl Strategy<Value = String> {
+    pub(super) fn adversarial_text() -> impl Strategy<Value = String> {
         proptest::collection::vec(any_piece(), 0..24).prop_map(|parts| parts.concat())
     }
 
@@ -2809,5 +3200,143 @@ mod deferred_gate_tests {
     #[test]
     fn the_threshold_is_a_small_bounded_count() {
         assert!((1..=1024).contains(&UNGATED_CALLS));
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn masked(value: &str) -> String {
+        with_spans_masked(value, &secret_spans(value)).0
+    }
+
+    /// A line `text` changes and the first pass would skip is a secret saved.
+    fn check(value: &str) {
+        let changed = text(value) != value;
+        assert!(!changed || may_hold_secret(value.as_bytes()), "{value:?}");
+        for word in vendor_words(value) {
+            let word = &value[word];
+            assert!(
+                may_be_token(word) || !dc_redact::contains_secret(word),
+                "{word:?}"
+            );
+        }
+        // An argument's trailing backslash goes with an authorization header.
+        // `text` also puts a mask where a value is empty, and can then take that
+        // mask for the value of something before it.
+        let out = masked(value);
+        let empty = contextual_spans(&out)
+            .iter()
+            .any(|span| span.secret.is_empty());
+        if !value.contains('\\') && !empty {
+            assert_eq!(text(&out), out, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn every_prefix_dc_redact_knows_is_let_through() {
+        let source = include_str!("../../vendored/dc-redact/src/lib.rs");
+        let table = source
+            .split_once("const SECRET_PATTERNS")
+            .and_then(|(_, rest)| rest.split_once("\n];"))
+            .expect("dc-redact's table")
+            .0;
+        let prefixes: Vec<&str> = table
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("prefix: \"")?.strip_suffix("\","))
+            .collect();
+        assert!(prefixes.len() > 80, "{}", prefixes.len());
+        for prefix in prefixes {
+            if prefix.starts_with("-----") {
+                assert!(may_hold_secret(prefix.as_bytes()), "{prefix}");
+                continue;
+            }
+            for body in ["0123456789abcdef0123456789abcdef", "ABCDEF0123456789ABCDEF"] {
+                let token = format!("{prefix}{body}");
+                assert!(may_be_token(&token), "{token}");
+            }
+        }
+    }
+
+    /// Text of every kind that is about secrets, or looks like it is: this
+    /// repository's own sources, dc-redact's fixtures among them.
+    #[test]
+    fn the_quick_look_never_rules_out_a_line_that_text_would_change() {
+        for source in [
+            include_str!("redact.rs"),
+            include_str!("../../vendored/dc-redact/src/lib.rs"),
+            include_str!("../../vendored/dc-redact/src/contextual.rs"),
+            include_str!("../terminal/orchestrate.rs"),
+        ] {
+            for line in source.lines() {
+                check(line);
+                if line.contains('\u{a6}') {
+                    check(&line.replace('\u{a6}', ""));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_span_is_the_value_alone() {
+        for (value, expected) in [
+            ("password=hunter2 rest", "password=<redacted> rest"),
+            (
+                "{\"api_key\": \"abcdef\", \"n\": 1}",
+                "{\"api_key\": \"<redacted>\", \"n\": 1}",
+            ),
+            (
+                "[\"x\", \"--token\", \"abc\", \"y\"]",
+                "[\"x\", \"--token\", \"<redacted>\", \"y\"]",
+            ),
+            (
+                "Authorization: Bearer abc.def",
+                "Authorization: Bearer <redacted>",
+            ),
+            (
+                "https://me:pw@host/ and https://host:80/@a",
+                "https://me:<redacted>@host/ and https://host:80/@a",
+            ),
+            ("nothing here", "nothing here"),
+        ] {
+            assert_eq!(masked(value), expected);
+        }
+        let nested = r#"{"body":"{\"token\":\"abcdef\"}","n":1}"#;
+        assert!(!masked(nested).contains("abcdef"), "{}", masked(nested));
+    }
+
+    #[test]
+    fn a_text_of_open_brackets_takes_time_in_proportion_to_its_length() {
+        let time = |cells: usize| {
+            let value = "\u{1b}[38;5;120mab\u{1b}[0m cd ".repeat(cells);
+            (0..5)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    assert_eq!(redact_embedded_cli_arrays_at_depth(&value, 0), value);
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (short, long) = (time(1000), time(16_000));
+        // Sixteen times the text: 256 times as long when each bracket rescans.
+        assert!(long < short * 64, "{short:?} for 1000, {long:?} for 16000");
+    }
+
+    proptest! {
+        #[test]
+        fn the_ends_of_arrays_are_those_a_scan_finds(value in r#"[\[\]"\\a]{0,40}"#) {
+            let ends = ArrayEnds::new(&value);
+            for (at, _) in value.match_indices('[') {
+                prop_assert_eq!(ends.end(at), json_array_end(&value, at), "{:?} at {}", value, at);
+            }
+        }
+
+        #[test]
+        fn nothing_text_would_remove_is_left_by_the_spans(value in super::gate_tests::adversarial_text()) {
+            check(&value);
+        }
     }
 }

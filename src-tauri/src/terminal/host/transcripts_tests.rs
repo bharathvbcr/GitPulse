@@ -783,6 +783,24 @@ fn a_store_that_stopped_settles_even_when_a_session_ends_afterwards() {
     );
 }
 
+// -- a masking read of output saved in the clear ------------------------------
+
+#[test]
+fn a_masking_read_keeps_the_screen_around_a_secret() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    plant(
+        &dir,
+        "term-1-1.log",
+        format!("\x1b[32m{SECRET}\x1b[0m\x1b[2;1HToken: abc\x1b[3;1Hrow three\r\n").as_bytes(),
+    );
+    let (got, _) = tail(store.read("term-1-1", 4096, true, None));
+    assert_eq!(
+        String::from_utf8(got).unwrap(),
+        "\x1b[32mghp_<redacted>\x1b[0m\x1b[2;1HToken: <redacted>\x1b[3;1Hrow three\r\n"
+    );
+}
+
 // -- redaction needs the context before the window ----------------------------
 
 #[test]
@@ -1283,7 +1301,7 @@ fn a_host_that_stops_mid_secret_saves_what_came_before_it_and_not_the_secret() {
     let (got, _) = tail(later.read("term-1-1", 4096, false, None));
     assert!(got.starts_with(b"pushing with "), "{got:?}");
     let (got, _) = tail(later.read("term-1-2", 4096, false, None));
-    assert_eq!(got, b"cat key\r\n<private key redacted>");
+    assert_eq!(got, b"cat key\r\n<redacted>\r\n<redacted>");
 }
 
 /// A prompt has no newline: a read of a running session shows it all the same,

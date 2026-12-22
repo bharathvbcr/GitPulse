@@ -49,8 +49,9 @@
 //! a token, and a saved copy outlives the terminal it was typed in. Output goes
 //! through the session's [`StreamRedactor`] on its way to the file, so a file
 //! holds what a masking read would show. An unfinished line is held in memory
-//! until it ends (at most 16 KiB a session); a read of a running session
-//! includes it, and a host that is killed loses it. Transcripts an older host
+//! until it ends or the cursor moves (at most 16 KiB a session); a read of a
+//! running session includes it, and a host that is killed loses it. What this can
+//! miss is in `transcripts/stream_redact.rs`. Transcripts an older host
 //! left are not rewritten: they can still hold what it printed.
 //!
 //! **Encrypted at rest.** What a host writes is sealed (`transcripts/seal.rs`)
@@ -1707,38 +1708,37 @@ fn key_marker(lower: &str, tag: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// `text` with a private key's body masked when the text starts inside it: the
-/// first thing in it is the key's closing line, with no opening one before.
-/// The redaction masks a block from its opening line, which this window may
-/// not hold; without this its body would pass as plain text. A body longer
-/// than the lookback, closing line and all outside the window, is not seen.
-fn mask_leading_key_body(text: &str) -> std::borrow::Cow<'_, str> {
+/// Whether `text` starts inside a private key: the first marker of one in it is
+/// a last line's. A body longer than the text is not seen.
+fn starts_inside_key(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    let Some((end_start, end_to)) = key_marker(&lower, "-----end") else {
-        return std::borrow::Cow::Borrowed(text);
-    };
-    if key_marker(&lower, "-----begin").is_some_and(|(begin, _)| begin < end_start) {
-        return std::borrow::Cow::Borrowed(text);
+    let first = |tag| key_marker(&lower, tag).map(|(start, _)| start);
+    match (first("-----end"), first("-----begin")) {
+        (Some(end), Some(begin)) => end < begin,
+        (end, _) => end.is_some(),
     }
-    std::borrow::Cow::Owned(format!("<private key redacted>{}", &text[end_to..]))
 }
 
-/// `bytes` with secrets masked by the ledger's redaction, clipped to its
-/// newest `max` bytes on a character boundary. The flag says it was clipped.
-/// `bytes` should reach back past the `max` it is clipped to (see
-/// [`REDACT_LOOKBACK`]), so what the redaction needs to recognise a secret is
-/// there when the secret is.
+/// `bytes` with secrets masked as they are before output is saved (an older host
+/// saved it without), clipped to its newest `max` bytes on a character boundary.
+/// The flag says it was clipped. `bytes` should reach back past the `max` it is
+/// clipped to (see [`REDACT_LOOKBACK`]), so what the redaction needs to
+/// recognise a secret is there when the secret is.
 fn redacted(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
-    let lossy = String::from_utf8_lossy(bytes);
-    let text = crate::ledger::redact::text(&mask_leading_key_body(&lossy));
-    if text.len() <= max {
-        return (text.into_bytes(), false);
-    }
-    let mut cut = text.len() - max;
-    while !text.is_char_boundary(cut) {
+    let mut redactor = if starts_inside_key(&String::from_utf8_lossy(bytes)) {
+        StreamRedactor::inside_key()
+    } else {
+        StreamRedactor::default()
+    };
+    let mut text = redactor.push(bytes);
+    text.extend(redactor.finish());
+    let Some(mut cut) = text.len().checked_sub(max).filter(|cut| *cut > 0) else {
+        return (text, false);
+    };
+    while text.get(cut).is_some_and(|b| b & 0xc0 == 0x80) {
         cut += 1;
     }
-    (text.as_bytes()[cut..].to_vec(), true)
+    (text.split_off(cut), true)
 }
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -620,29 +621,30 @@ pub(crate) fn scrub_screen_text(raw: &str) -> String {
 
 const MIN_SCRUB_SESSION_TOKEN_HEX: usize = 16;
 
+/// Where each capability token is in `input`.
+pub(crate) fn session_token_spans(input: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    input
+        .match_indices(SESSION_TOKEN_PREFIX)
+        .filter_map(|(start, prefix)| {
+            let body = start + prefix.len();
+            let hex = input.as_bytes()[body..]
+                .iter()
+                .take(HEX_TOKEN_LEN)
+                .take_while(|b| b.is_ascii_hexdigit())
+                .count();
+            (hex >= MIN_SCRUB_SESSION_TOKEN_HEX).then_some(start..body + hex)
+        })
+}
+
 fn scrub_session_tokens(input: &str) -> String {
-    if !input.contains(SESSION_TOKEN_PREFIX) {
-        return input.to_owned();
-    }
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(SESSION_TOKEN_PREFIX) {
-        out.push_str(&rest[..pos]);
-        let after_prefix = &rest[pos + SESSION_TOKEN_PREFIX.len()..];
-        let hex_len = after_prefix
-            .bytes()
-            .take(HEX_TOKEN_LEN)
-            .take_while(u8::is_ascii_hexdigit)
-            .count();
-        if hex_len >= MIN_SCRUB_SESSION_TOKEN_HEX {
-            out.push_str("<redacted>");
-            rest = &after_prefix[hex_len..];
-        } else {
-            out.push_str(SESSION_TOKEN_PREFIX);
-            rest = after_prefix;
-        }
+    let mut copied = 0;
+    for token in session_token_spans(input) {
+        out.push_str(&input[copied..token.start]);
+        out.push_str(crate::ledger::redact::REDACTED);
+        copied = token.end;
     }
-    out.push_str(rest);
+    out.push_str(&input[copied..]);
     out
 }
 
@@ -3399,6 +3401,29 @@ fn settle_screen(state: &TerminalSessions, session_id: &str, budget: Duration) -
     sync
 }
 
+/// The last `printed` bytes a session printed, out of the saved output `raw`:
+/// `None` when they are not its last `printed` bytes, or may not be.
+///
+/// The host counts what was printed and saves it with the secrets taken out, so
+/// the two are the same length only where nothing was. Its gap markers are in the
+/// saved output and its count, and what they stand for is in neither.
+#[cfg(unix)]
+fn as_printed<'a>(
+    tail: &crate::terminal::TranscriptTail,
+    raw: &'a [u8],
+    printed: u64,
+) -> Option<&'a [u8]> {
+    let mask = crate::ledger::redact::REDACTED.as_bytes();
+    if printed == 0 || tail.gap_markers > 0 || tail.unrecorded_bytes > 0 {
+        return None;
+    }
+    // One cut in two by the start of the tail is before all of these bytes.
+    let from = raw.len().checked_sub(usize::try_from(printed).ok()?)?;
+    let masked = raw.windows(mask.len()).any(|bytes| bytes == mask);
+    let whole = tail.total_bytes == raw.len() as u64;
+    (!masked && (from >= mask.len() || whole)).then(|| &raw[from..])
+}
+
 #[cfg(unix)]
 fn refresh_detached_host_screen(state: &TerminalSessions, child_session_id: &str) {
     let host = &state.host;
@@ -3461,68 +3486,83 @@ fn refresh_detached_host_screen(state: &TerminalSessions, child_session_id: &str
         false,
         None,
     ) {
-        let stream_pos = if tail.total_bytes > 0 {
-            tail.total_bytes
-        } else {
-            tail.retained
-        };
-        if stream_pos <= seen_bytes && (seen_bytes > 0 || tail.bytes == 0) && tail.live {
-            let mut inner = state.orchestration.lock();
-            if let Some(rec) = inner.sessions.get_mut(child_session_id) {
-                rec.needs_transcript_refresh = false;
-            }
+        show_saved_output(state, child_session_id, &tail, dims, remote_tel_synced);
+    }
+}
+
+/// Brings the session's screen up to its saved output.
+#[cfg(unix)]
+fn show_saved_output(
+    state: &TerminalSessions,
+    child_session_id: &str,
+    tail: &crate::terminal::TranscriptTail,
+    dims: (u16, u16),
+    remote_tel_synced: bool,
+) {
+    let stream_pos = if tail.total_bytes > 0 {
+        tail.total_bytes
+    } else {
+        tail.retained
+    };
+    if let Some(rec) = state
+        .orchestration
+        .lock()
+        .sessions
+        .get_mut(child_session_id)
+    {
+        let seen = rec.observed_bytes;
+        if stream_pos <= seen && (seen > 0 || tail.bytes == 0) && tail.live {
+            rec.needs_transcript_refresh = false;
             return;
         }
-        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&tail.data_b64) {
-            let mut inner = state.orchestration.lock();
-            if let Some(rec) = inner.sessions.get_mut(child_session_id) {
-                rec.needs_transcript_refresh = false;
-                let current_seen = rec.observed_bytes;
-                if !raw.is_empty() && stream_pos >= current_seen {
-                    let delta = stream_pos - current_seen;
-                    if current_seen > 0
-                        && delta > 0
-                        && delta <= raw.len() as u64
-                        && rec.parser.is_some()
-                    {
-                        let suffix = &raw[raw.len() - delta as usize..];
-                        let cols = rec.cols;
-                        if let Some(parser) = rec.parser.as_mut() {
-                            parser.process(suffix);
-                        }
-                        if let Some(blocks) = rec.blocks.as_mut() {
-                            blocks.feed(suffix, cols);
-                        }
-                        if !remote_tel_synced {
-                            if let Some(scanner) = rec.host_scanner.as_mut() {
-                                apply_scanner_telemetry(scanner, &rec.telemetry, suffix);
-                            }
-                        }
-                    } else if current_seen == 0 || delta > raw.len() as u64 {
-                        // The screen is rebuilt whole from the transcript, which
-                        // covers whatever was still queued for the old one.
-                        state.orchestration.feed.reset(child_session_id);
-                        let mut parser = vt100::Parser::new(
-                            nz_u16(dims.0),
-                            nz_u16(dims.1),
-                            PARSER_SCROLLBACK_ROWS,
-                        );
-                        parser.process(&raw);
-                        rec.parser = Some(parser);
-                        let mut blocks = CommandBlockRecorder::default();
-                        blocks.feed(&raw, dims.1);
-                        rec.blocks = Some(blocks);
-                        if !remote_tel_synced {
-                            let mut scanner = host_scanner();
-                            apply_scanner_telemetry(&mut scanner, &rec.telemetry, &raw);
-                            rec.host_scanner = Some(scanner);
+    }
+    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&tail.data_b64) {
+        let mut inner = state.orchestration.lock();
+        if let Some(rec) = inner.sessions.get_mut(child_session_id) {
+            rec.needs_transcript_refresh = false;
+            let current_seen = rec.observed_bytes;
+            if !raw.is_empty() && stream_pos >= current_seen {
+                let delta = stream_pos - current_seen;
+                let suffix = (current_seen > 0 && rec.parser.is_some())
+                    .then(|| as_printed(tail, &raw, delta))
+                    .flatten();
+                if delta == 0 && current_seen > 0 {
+                    // Nothing was printed that the screen does not show.
+                } else if let Some(suffix) = suffix {
+                    let cols = rec.cols;
+                    if let Some(parser) = rec.parser.as_mut() {
+                        parser.process(suffix);
+                    }
+                    if let Some(blocks) = rec.blocks.as_mut() {
+                        blocks.feed(suffix, cols);
+                    }
+                    if !remote_tel_synced {
+                        if let Some(scanner) = rec.host_scanner.as_mut() {
+                            apply_scanner_telemetry(scanner, &rec.telemetry, suffix);
                         }
                     }
-                    rec.observed_bytes = stream_pos.max(raw.len() as u64);
+                } else {
+                    // The screen is rebuilt whole from the transcript, which
+                    // covers whatever was still queued for the old one.
+                    state.orchestration.feed.reset(child_session_id);
+                    let mut parser =
+                        vt100::Parser::new(nz_u16(dims.0), nz_u16(dims.1), PARSER_SCROLLBACK_ROWS);
+                    parser.process(&raw);
+                    rec.parser = Some(parser);
+                    let mut blocks = CommandBlockRecorder::default();
+                    blocks.feed(&raw, dims.1);
+                    rec.blocks = Some(blocks);
+                    if !remote_tel_synced {
+                        let mut scanner = host_scanner();
+                        apply_scanner_telemetry(&mut scanner, &rec.telemetry, &raw);
+                        rec.host_scanner = Some(scanner);
+                    }
                 }
-                if !tail.live {
-                    rec.ended = true;
-                }
+                // What was printed, not what is saved of it.
+                rec.observed_bytes = stream_pos;
+            }
+            if !tail.live {
+                rec.ended = true;
             }
         }
     }
@@ -9392,6 +9432,85 @@ pub(crate) mod tests {
             seen.windows(2).all(|w| w[1] == w[0] + 1),
             "rows are consecutive, so in order and none lost"
         );
+    }
+
+    /// The host counts what was printed and saves it with secrets taken out. A
+    /// screen that missed some output shows what followed once, whole, however
+    /// much longer or shorter the masks are than what they stand for.
+    #[cfg(unix)]
+    #[test]
+    fn a_screen_brought_up_to_redacted_output_repeats_and_skips_nothing() {
+        const MASK: &str = crate::ledger::redact::REDACTED;
+        let long = "k".repeat(60);
+        let missed = |secret: &str| format!("two\r\npassword={secret}\r\nthree\r\nfour\r\n");
+        for (what, before, printed, saved) in [
+            ("nothing masked", "one\r\n", missed(""), missed("")),
+            (
+                "a mask shorter than its secret",
+                "one\r\n",
+                missed(&long),
+                missed(MASK),
+            ),
+            (
+                "a mask longer than its secret",
+                "one\r\n",
+                missed("abc"),
+                missed(MASK),
+            ),
+            (
+                "many short secrets",
+                "one\r\n",
+                missed("abc").repeat(20),
+                missed(MASK).repeat(20),
+            ),
+            (
+                "bytes that are not text",
+                "one\r\n",
+                "\u{fffd} two\r\n".into(),
+                "\u{fffd} two\r\n".into(),
+            ),
+        ] {
+            let state = TerminalSessions::default();
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().canonicalize().unwrap();
+            let child = "term-204-b";
+            tracked_child(&state, &repo, child);
+            state.orchestration.observe_output(child, before.as_bytes());
+            let patient = crate::test_support::coverage_relaxed(Duration::from_secs(20));
+            assert!(state.orchestration.sync_screen(child, patient).caught_up);
+            let saved = format!("{before}{saved}");
+            let printed = (before.len() + printed.len()) as u64;
+            let mut tail = crate::terminal::TranscriptTail {
+                data_b64: base64::engine::general_purpose::STANDARD.encode(&saved),
+                bytes: saved.len(),
+                retained: saved.len() as u64,
+                total_bytes: printed,
+                truncated: false,
+                rotated: false,
+                clipped: false,
+                gap_markers: 0,
+                unrecorded_bytes: 0,
+                redacted: false,
+                live: true,
+                settled: true,
+                recording_error: None,
+                run_id: None,
+            };
+            let screen = || {
+                let inner = state.orchestration.lock();
+                let rec = inner.sessions.get(child).unwrap();
+                assert_eq!(rec.observed_bytes, printed, "{what}");
+                rec.parser.as_ref().unwrap().screen().contents()
+            };
+            show_saved_output(&state, child, &tail, (24, 80), true);
+            let mut expected = vt100::Parser::new(nz_u16(24), nz_u16(80), PARSER_SCROLLBACK_ROWS);
+            expected.process(saved.as_bytes());
+            assert_eq!(screen(), expected.screen().contents(), "{what}");
+            // The same output again adds nothing.
+            tail.live = false;
+            show_saved_output(&state, child, &tail, (24, 80), true);
+            assert_eq!(screen(), expected.screen().contents(), "{what}, again");
+        }
     }
 
     /// A command in flight when a gap drops bytes still records its block: the
