@@ -9632,7 +9632,7 @@ mod identity_tests {
 
         let before = repo_metrics(&repo);
         let dropped_before = dropped_appends(&repo);
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(10));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(11));
         let mut handles = Vec::with_capacity(10);
         for agent in 0..10usize {
             let repo_clone = repo.clone();
@@ -9664,10 +9664,18 @@ mod identity_tests {
             }));
         }
 
+        // The connection is held until every row is queued. How many batches the rows
+        // make is then the batcher's doing, not a race between ten writers and the disk.
+        let queued = with_conn(&repo, |_| {
+            barrier.wait();
+            Ok(handles.into_iter().map(|h| h.join()).collect::<Vec<_>>())
+        })
+        .expect("hold the ledger connection");
+
         let mut all_pending = Vec::with_capacity(1_000);
         let mut dup_handle = None;
-        for h in handles {
-            let (pending, dup) = h.join().expect("writer thread");
+        for writer in queued {
+            let (pending, dup) = writer.expect("writer thread");
             all_pending.extend(pending);
             if dup.is_some() {
                 dup_handle = dup;
@@ -9702,11 +9710,11 @@ mod identity_tests {
         let inode_stats = after.inode_stats - before.inode_stats;
         assert!(
             wal_txs <= 40,
-            "expected <= 40 WAL transactions for 1,000 batched appends, got {wal_txs}"
+            "expected <= 40 WAL transactions for 1,001 batched appends, got {wal_txs}"
         );
         assert!(
             inode_stats <= 40,
-            "expected <= 40 inode stats for 1,000 batched appends, got {inode_stats}"
+            "expected <= 40 inode stats for 1,001 batched appends, got {inode_stats}"
         );
         assert_eq!(
             dropped_appends(&repo),
