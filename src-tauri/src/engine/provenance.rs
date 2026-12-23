@@ -4753,11 +4753,16 @@ mod batch_tests {
 
         std::thread::scope(|scope| {
             let pass = scope.spawn(|| hydrate_trailer_session_notes(repo.as_str(), None));
-            let scanned = crate::test_support::wait_until(Duration::from_secs(10), || {
+            let scan_ran = || {
                 crate::engine::process::spawn_log::spawns_in(&root)
                     .iter()
                     .any(|argv| argv.iter().any(|arg| arg.starts_with("--grep=^Waylode")))
-            });
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !scan_ran() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let scanned = scan_ran();
             let unwritten = read_session_note(repo.as_str(), &sha).unwrap().is_none();
             drop(held);
             let report = pass.join().unwrap().expect("hydrate");
