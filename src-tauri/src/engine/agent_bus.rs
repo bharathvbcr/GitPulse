@@ -7802,206 +7802,6 @@ fn radar_odb_conflicts(
     (conflicts, mc.truncated, errors)
 }
 
-/// Resolves user-supplied peer Git refs (such as fetched `refs/waylode/pr/<n>/head`
-/// refs in CI) into read-only synthetic `WorktreeInfo` lanes for ODB merge-tree
-/// comparison against local worktrees.
-fn resolve_peer_ref_lanes(
-    anchor_path: &Path,
-    peer_refs: &[String],
-    scan_errors: &mut Vec<RadarScanError>,
-) -> Vec<WorktreeInfo> {
-    let mut seen = HashSet::new();
-    let mut lanes = Vec::new();
-    for raw in peer_refs {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
-            continue;
-        }
-        let valid = !trimmed.starts_with('-')
-            && !trimmed.contains('\0')
-            && !trimmed.chars().any(|c| c.is_control())
-            && (crate::engine::git_writer::is_full_oid(trimmed)
-                || crate::engine::git_writer::validate_ref_name(trimmed).is_ok());
-        if !valid {
-            scan_errors.push(RadarScanError {
-                worktree: trimmed.to_string(),
-                error: format!("invalid peer ref name: {trimmed:?}"),
-            });
-            continue;
-        }
-        let spec = format!("{trimmed}^{{commit}}");
-        match crate::engine::git_cli::git_text(anchor_path, &["rev-parse", "--verify", &spec]) {
-            Ok(out) => {
-                let oid = out.trim();
-                if crate::engine::git_writer::is_full_oid(oid) {
-                    lanes.push(WorktreeInfo {
-                        path: format!("peer-ref:{trimmed}"),
-                        name: trimmed.to_string(),
-                        head: oid.to_string(),
-                        branch: Some(trimmed.to_string()),
-                        is_bare: false,
-                        is_detached: false,
-                        is_main: false,
-                        is_locked: false,
-                        is_prunable: false,
-                        dirty_files: None,
-                        diff_stat: None,
-                        main_divergence: None,
-                        active_routes: Vec::new(),
-                        scan_note: None,
-                        status_read: crate::engine::worktree::StatusRead::NotRead,
-                    });
-                } else {
-                    scan_errors.push(RadarScanError {
-                        worktree: trimmed.to_string(),
-                        error: format!("peer ref {trimmed:?} did not resolve to a commit OID"),
-                    });
-                }
-            }
-            Err(err) => {
-                scan_errors.push(RadarScanError {
-                    worktree: trimmed.to_string(),
-                    error: format!(
-                        "failed to resolve peer ref {trimmed:?}: {}",
-                        err.into_message()
-                    ),
-                });
-            }
-        }
-    }
-    lanes
-}
-
-/// Runs Layer 3 ODB merge conflict checks across local worktrees and optional
-/// supplied peer Git refs via quarantined `git merge-tree --write-tree`.
-///
-/// Local worktrees are compared pairwise via `radar_odb_conflicts`. When
-/// `peer_lanes` is non-empty, each local worktree is also compared against each
-/// peer lane (even when only one local checkout exists, such as a CI runner),
-/// without comparing peer lanes against each other.
-fn radar_odb_conflicts_with_peer_refs(
-    anchor_path: &Path,
-    non_bare: &[&WorktreeInfo],
-    peer_lanes: &[WorktreeInfo],
-    active_paths: &HashSet<String>,
-    max_pairs: usize,
-    odb_budget: Duration,
-) -> (Vec<OdbPairConflict>, bool, Vec<RadarScanError>) {
-    let started = Instant::now();
-    let deadline = started.checked_add(odb_budget).unwrap_or(started);
-
-    let (mut conflicts, mut truncated, mut errors) =
-        radar_odb_conflicts(anchor_path, non_bare, active_paths, max_pairs, odb_budget);
-
-    if peer_lanes.is_empty() || non_bare.is_empty() {
-        return (conflicts, truncated, errors);
-    }
-
-    let remaining_budget = deadline.saturating_duration_since(Instant::now());
-    if remaining_budget.is_zero() {
-        errors.push(RadarScanError {
-            worktree: anchor_path.to_string_lossy().into_owned(),
-            error: "ODB peer-ref merge layer skipped: 25s radar budget exhausted".to_string(),
-        });
-        return (conflicts, true, errors);
-    }
-
-    if let Err(reason) = crate::engine::object_quarantine::refuse_partial_clone(anchor_path) {
-        errors.push(RadarScanError {
-            worktree: anchor_path.to_string_lossy().into_owned(),
-            error: format!(
-                "ODB peer-ref merge layer skipped: {}",
-                reason.into_message()
-            ),
-        });
-        return (conflicts, truncated, errors);
-    }
-
-    // Prioritize the main/anchor worktree first so CI single-checkout and primary
-    // worktree pairs always consume budget before secondary worktrees.
-    let mut ordered_local: Vec<&WorktreeInfo> = non_bare.to_vec();
-    ordered_local.sort_by_key(|w| (!w.is_main, w.path.as_str()));
-
-    let mut stream: Option<Result<crate::engine::object_quarantine::MergeTreeStream, String>> =
-        None;
-    let mut pairs_checked = 0usize;
-    let pair_budget_cap = Duration::from_secs(5);
-
-    'outer: for local in ordered_local {
-        if !crate::engine::git_writer::is_full_oid(&local.head) {
-            continue;
-        }
-        for peer in peer_lanes {
-            if !crate::engine::git_writer::is_full_oid(&peer.head) || local.head == peer.head {
-                continue;
-            }
-            if pairs_checked >= max_pairs {
-                truncated = true;
-                break 'outer;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                truncated = true;
-                errors.push(RadarScanError {
-                    worktree: anchor_path.to_string_lossy().into_owned(),
-                    error: "ODB peer-ref merge layer truncated: 25s radar budget exhausted"
-                        .to_string(),
-                });
-                break 'outer;
-            }
-            pairs_checked += 1;
-            let stream_res = stream.get_or_insert_with(|| {
-                crate::engine::object_quarantine::ObjectQuarantine::open_stream(
-                    anchor_path,
-                    deadline,
-                )
-                .map_err(|err| err.to_string())
-            });
-            let verdict = match stream_res {
-                Ok(active_stream) => {
-                    let pair_deadline = now
-                        .checked_add(pair_budget_cap)
-                        .unwrap_or(deadline)
-                        .min(deadline);
-                    active_stream.merge_candidate_until(&local.head, &peer.head, pair_deadline)
-                }
-                Err(reason) => MergeCandidate::Unknown {
-                    reason: reason.clone(),
-                },
-            };
-            match verdict {
-                MergeCandidate::Clean { .. } => {}
-                MergeCandidate::Conflict { paths, paths_total } => {
-                    conflicts.push(OdbPairConflict {
-                        worktree_a: local.path.clone(),
-                        branch_a: local.branch.clone(),
-                        worktree_b: peer.path.clone(),
-                        branch_b: peer.branch.clone(),
-                        state: "conflict".to_string(),
-                        paths,
-                        paths_total,
-                        reason: None,
-                    });
-                }
-                MergeCandidate::Unknown { reason } => {
-                    conflicts.push(OdbPairConflict {
-                        worktree_a: local.path.clone(),
-                        branch_a: local.branch.clone(),
-                        worktree_b: peer.path.clone(),
-                        branch_b: peer.branch.clone(),
-                        state: "unknown".to_string(),
-                        paths: Vec::new(),
-                        paths_total: 0,
-                        reason: Some(reason),
-                    });
-                }
-            }
-        }
-    }
-
-    (conflicts, truncated, errors)
-}
-
 struct RadarScanInternal {
     report: ParallelAgentRadarReport,
     anchor_path: PathBuf,
@@ -8012,175 +7812,7 @@ struct RadarScanInternal {
     deadline: Instant,
 }
 
-/// Scoped RAII guard that materializes `--peer-ref` commits into temporary
-/// detached worktrees under a private temp directory with Git hooks and
-/// repository-configured filters disabled, and guarantees cleanup on normal
-/// return, timeout, error, or panic.
-struct TempPeerWorktreesGuard {
-    anchor_path: PathBuf,
-    empty_hooks_dir: PathBuf,
-    filter_overrides: Vec<String>,
-    temp_root: PathBuf,
-    worktrees: Vec<PathBuf>,
-}
-
-impl TempPeerWorktreesGuard {
-    fn new(anchor_path: &Path) -> Result<Self, CommandError> {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        let mut temp_root = None;
-        for _ in 0..32 {
-            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let candidate = base.join(format!("waylode-radar-peer-{pid}-{}-{seq}", now_epoch_ms()));
-            match fs::create_dir(&candidate) {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
-                    }
-                    temp_root = Some(candidate);
-                    break;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(CommandError::from(format!(
-                        "failed to create peer worktree temp dir: {err}"
-                    )));
-                }
-            }
-        }
-        let temp_root = temp_root.ok_or_else(|| {
-            CommandError::from("failed to allocate unique peer worktree temp dir")
-        })?;
-        let empty_hooks_dir = temp_root.join("empty-hooks");
-        if let Err(e) = fs::create_dir_all(&empty_hooks_dir) {
-            let _ = fs::remove_dir_all(&temp_root);
-            return Err(CommandError::from(format!(
-                "failed to create empty hooks dir: {e}"
-            )));
-        }
-        let filter_overrides = collect_disabled_filter_overrides(anchor_path);
-        Ok(Self {
-            anchor_path: anchor_path.to_path_buf(),
-            empty_hooks_dir,
-            filter_overrides,
-            temp_root,
-            worktrees: Vec::new(),
-        })
-    }
-
-    fn materialize_peer(
-        &mut self,
-        index: usize,
-        commit_oid: &str,
-        timeout: Duration,
-    ) -> Result<PathBuf, CommandError> {
-        let wt_path = self.temp_root.join(format!("peer-{index}"));
-        let wt_str = wt_path.to_string_lossy().into_owned();
-        let hooks_override = format!("core.hooksPath={}", self.empty_hooks_dir.display());
-        // Record before spawning so Drop always cleans up even if `git worktree add`
-        // fails or times out partway through.
-        self.worktrees.push(wt_path.clone());
-
-        let mut owned_args: Vec<String> = Vec::with_capacity(12 + self.filter_overrides.len() * 2);
-        owned_args.push("-c".to_string());
-        owned_args.push(hooks_override);
-        owned_args.push("-c".to_string());
-        owned_args.push("core.fsmonitor=false".to_string());
-        owned_args.push("-c".to_string());
-        owned_args.push("core.symlinks=false".to_string());
-        for ov in &self.filter_overrides {
-            owned_args.push("-c".to_string());
-            owned_args.push(ov.clone());
-        }
-        owned_args.push("worktree".to_string());
-        owned_args.push("add".to_string());
-        owned_args.push("--detach".to_string());
-        owned_args.push("--quiet".to_string());
-        owned_args.push(wt_str);
-        owned_args.push(commit_oid.to_string());
-
-        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-        crate::engine::git_cli::git_text_with_timeout(&self.anchor_path, &arg_refs, timeout)?;
-        Ok(wt_path)
-    }
-}
-
-impl Drop for TempPeerWorktreesGuard {
-    fn drop(&mut self) {
-        let hooks_override = format!("core.hooksPath={}", self.empty_hooks_dir.display());
-        let cleanup_timeout = Duration::from_secs(5);
-        for wt_path in self.worktrees.drain(..) {
-            let wt_str = wt_path.to_string_lossy().into_owned();
-            let _ = crate::engine::git_cli::git_text_with_timeout(
-                &self.anchor_path,
-                &[
-                    "-c",
-                    &hooks_override,
-                    "-c",
-                    "core.fsmonitor=false",
-                    "worktree",
-                    "remove",
-                    "--force",
-                    &wt_str,
-                ],
-                cleanup_timeout,
-            );
-            if wt_path.exists() {
-                let _ = fs::remove_dir_all(&wt_path);
-            }
-        }
-        let _ = crate::engine::git_cli::git_text_with_timeout(
-            &self.anchor_path,
-            &[
-                "-c",
-                &hooks_override,
-                "-c",
-                "core.fsmonitor=false",
-                "worktree",
-                "prune",
-            ],
-            cleanup_timeout,
-        );
-        let _ = fs::remove_dir_all(&self.temp_root);
-    }
-}
-
-/// Discovers any configured `filter.<driver>.*` keys and returns `-c` overrides
-/// that neutralize `smudge`, `process`, `clean`, and `required` during checkout.
-fn collect_disabled_filter_overrides(anchor_path: &Path) -> Vec<String> {
-    let mut drivers = BTreeSet::new();
-    if let Ok(raw) = crate::engine::git_cli::git_text(
-        anchor_path,
-        &["config", "--name-only", "--get-regexp", r"^filter\."],
-    ) {
-        for line in raw.lines() {
-            let key = line.trim();
-            if let Some(rest) = key.strip_prefix("filter.") {
-                if let Some((driver, _)) = rest.rsplit_once('.') {
-                    if !driver.is_empty() {
-                        drivers.insert(driver.to_string());
-                    }
-                }
-            }
-        }
-    }
-    let mut overrides = Vec::with_capacity(drivers.len() * 4);
-    for driver in drivers {
-        overrides.push(format!("filter.{driver}.smudge="));
-        overrides.push(format!("filter.{driver}.process="));
-        overrides.push(format!("filter.{driver}.clean="));
-        overrides.push(format!("filter.{driver}.required=false"));
-    }
-    overrides
-}
-
-fn scan_parallel_agent_radar_internal(
-    repo_path: &str,
-    peer_refs: &[String],
-) -> Result<RadarScanInternal, CommandError> {
+fn scan_parallel_agent_radar_internal(repo_path: &str) -> Result<RadarScanInternal, CommandError> {
     let radar_started = Instant::now();
     let radar_deadline = radar_started + RADAR_TOTAL_BUDGET;
     let overlay_deadline = radar_started + RADAR_OVERLAY_BUDGET;
@@ -8214,105 +7846,21 @@ fn scan_parallel_agent_radar_internal(
     let csr_opt = open_worktree_or_anchor_csr(&anchor_path);
     let csr_graph_available = csr_opt.is_some();
     let csr_generation = csr_opt.as_ref().map(|(_, g)| *g);
-    let peer_lanes = resolve_peer_ref_lanes(&anchor_path, peer_refs, &mut scan_errors);
 
     let OverlayScan {
-        scanned: mut worktrees_scanned,
-        unscanned: mut worktrees_unscanned,
+        scanned: worktrees_scanned,
+        unscanned: worktrees_unscanned,
         truncated: overlays_truncated,
         errors: overlay_errors,
-        mut overlays,
+        overlays,
     } = scan_worktree_overlays_within(&non_bare, Some(overlay_deadline), |wt| {
         compute_worktree_dirty_nodes_readonly(&wt.path, Some(&anchor_path))
     });
     scan_errors.extend(overlay_errors);
     truncated |= overlays_truncated;
 
-    // Materialize resolved `--peer-ref` commits into temporary detached worktrees
-    // when a CSR graph is available so cross-PR semantic collisions reuse
-    // `compute_worktree_dirty_nodes_readonly` and `compute_semantic_conflicts`.
-    if csr_opt.is_some() && !peer_lanes.is_empty() {
-        match TempPeerWorktreesGuard::new(&anchor_path) {
-            Ok(mut peer_guard) => {
-                let mut deadline_logged = false;
-                for (idx, peer) in peer_lanes.iter().enumerate() {
-                    let remaining = overlay_deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        worktrees_unscanned += 1;
-                        truncated = true;
-                        if !deadline_logged {
-                            deadline_logged = true;
-                            scan_errors.push(RadarScanError {
-                                worktree: peer.path.clone(),
-                                error: "peer-ref overlay scan budget (10s) exhausted".to_string(),
-                            });
-                        }
-                        continue;
-                    }
-                    let peer_timeout = remaining.min(Duration::from_secs(5));
-                    match peer_guard.materialize_peer(idx, &peer.head, peer_timeout) {
-                        Ok(temp_wt_path) => {
-                            let temp_wt_str = temp_wt_path.to_string_lossy().into_owned();
-                            match compute_worktree_dirty_nodes_readonly(
-                                &temp_wt_str,
-                                Some(&anchor_path),
-                            ) {
-                                Ok(found) => {
-                                    worktrees_scanned += 1;
-                                    truncated |= found.truncated;
-                                    if !found.dirty_nodes.is_empty() {
-                                        overlays.push((
-                                            peer.path.clone(),
-                                            peer.branch.clone(),
-                                            found.dirty_nodes,
-                                        ));
-                                    }
-                                }
-                                Err(err) => {
-                                    worktrees_unscanned += 1;
-                                    scan_errors.push(RadarScanError {
-                                        worktree: peer.path.clone(),
-                                        error: err.message().to_string(),
-                                    });
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            worktrees_unscanned += 1;
-                            scan_errors.push(RadarScanError {
-                                worktree: peer.path.clone(),
-                                error: format!(
-                                    "failed to materialize temp peer worktree for {}: {}",
-                                    peer.name,
-                                    err.into_message()
-                                ),
-                            });
-                        }
-                    }
-                }
-                // Explicitly drop before ODB scan so temporary worktrees and
-                // `.git/worktrees/*` metadata are cleaned up immediately.
-                drop(peer_guard);
-            }
-            Err(err) => {
-                worktrees_unscanned += peer_lanes.len();
-                scan_errors.push(RadarScanError {
-                    worktree: anchor_path.to_string_lossy().into_owned(),
-                    error: format!("peer-ref semantic scan skipped: {}", err.into_message()),
-                });
-            }
-        }
-    }
-
     let mut semantic_conflicts = match csr_opt.as_ref() {
-        Some((csr, _)) => compute_semantic_conflicts(&overlays, csr)
-            .into_iter()
-            // Match `radar_odb_conflicts_with_peer_refs`: compare local vs local
-            // and local vs peer, never peer vs peer.
-            .filter(|c| {
-                !(c.worktree_a.starts_with("peer-ref:") && c.worktree_b.starts_with("peer-ref:"))
-            })
-            .collect(),
+        Some((csr, _)) => compute_semantic_conflicts(&overlays, csr),
         None => Vec::new(),
     };
     crate::engine::research_runtime::on_worktree_radar_semantic_scan(
@@ -8332,10 +7880,9 @@ fn scan_parallel_agent_radar_internal(
         }
     }
     let odb_budget = RADAR_ODB_BUDGET.min(radar_deadline.saturating_duration_since(Instant::now()));
-    let (odb_merge_conflicts, odb_truncated, odb_errors) = radar_odb_conflicts_with_peer_refs(
+    let (odb_merge_conflicts, odb_truncated, odb_errors) = radar_odb_conflicts(
         &anchor_path,
         &non_bare,
-        &peer_lanes,
         &active_paths,
         crate::tool_config::fleet_limits().max_odb_radar_pairs,
         odb_budget,
@@ -9054,17 +8601,7 @@ pub mod watchdog {
 pub fn scan_parallel_agent_radar(
     repo_path: &str,
 ) -> Result<ParallelAgentRadarReport, CommandError> {
-    scan_parallel_agent_radar_with_peer_refs(repo_path, &[])
-}
-
-/// Runs the 3-layer parallel agent collision radar across all worktrees,
-/// registered lanes, and additional read-only peer Git refs (for example,
-/// fetched peer pull request head refs on a single-checkout CI runner).
-pub fn scan_parallel_agent_radar_with_peer_refs(
-    repo_path: &str,
-    peer_refs: &[String],
-) -> Result<ParallelAgentRadarReport, CommandError> {
-    Ok(scan_parallel_agent_radar_internal(repo_path, peer_refs)?.report)
+    Ok(scan_parallel_agent_radar_internal(repo_path)?.report)
 }
 
 fn normalize_preflight_rel_path(raw: &str) -> Option<String> {
@@ -9241,7 +8778,7 @@ pub fn evaluate_launch_preflight(
         overlays,
         csr_opt,
         deadline,
-    } = scan_parallel_agent_radar_internal(&req.repo_path, &[])?;
+    } = scan_parallel_agent_radar_internal(&req.repo_path)?;
 
     let non_bare: Vec<&WorktreeInfo> = worktrees.iter().filter(|w| !w.is_bare).collect();
     let mut candidate_file_symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
