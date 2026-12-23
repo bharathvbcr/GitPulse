@@ -7683,7 +7683,16 @@ fn squash_merge_with_message_locked(
             )
         }))
     };
-    let staged = git_text(repo, &["diff", "--cached", "--name-only"]).map_err(staged_note)?;
+    let staged = git_text(
+        repo,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--ignore-submodules=none",
+        ],
+    )
+    .map_err(staged_note)?;
     if staged.trim().is_empty() {
         let squash_msg = resolve_git_dir(repo)
             .map_err(SquashFailure::Commit)?
@@ -9959,10 +9968,11 @@ pub struct SixPointCheckResult {
 /// Verifies whether a branch is fully integrated into a target branch via 6 distinct checks:
 /// 1. SameCommit: branch SHA == target SHA
 /// 2. Ancestor: git merge-base --is-ancestor branch target
-/// 3. NoAddedChanges: git diff target...branch is empty
+/// 3. NoAddedChanges: git diff target...branch is empty, moved submodules included
 /// 4. TreesMatch: branch tree == target tree
 /// 5. MergeAddsNothing: quarantined `git merge-tree --write-tree` matches target tree (squash merges)
-/// 6. PatchIdMatch: `git cherry` confirms every commit on branch has an equivalent patch-id in target (rebases/cherry-picks)
+/// 6. PatchIdMatch: `git cherry` confirms every commit on branch has an equivalent patch-id in target (rebases/cherry-picks),
+///    and none of them moves a submodule, which a patch-id can leave out
 pub fn verify_branch_integration(
     repo: &Path,
     branch: &str,
@@ -9990,7 +10000,12 @@ pub fn verify_branch_integration(
     // Check 3: NoAddedChanges (git diff target...branch --quiet)
     let no_added_changes = crate::engine::git_cli::git_captured(
         repo,
-        &["diff", &format!("{target_sha}...{branch_sha}"), "--quiet"],
+        &[
+            "diff",
+            "--ignore-submodules=none",
+            &format!("{target_sha}...{branch_sha}"),
+            "--quiet",
+        ],
     )
     .map(|run| run.status_code == 0)
     .unwrap_or(false);
@@ -10041,7 +10056,9 @@ pub fn verify_branch_integration(
                         any_unmatched = true;
                     }
                 }
-                saw_equivalent && !any_unmatched
+                saw_equivalent
+                    && !any_unmatched
+                    && matches!(moves_a_submodule(repo, &target_sha, &branch_sha), Ok(false))
             }
             Err(_) => false,
         }
@@ -10065,6 +10082,36 @@ pub fn verify_branch_integration(
         patch_id_match,
         is_integrated,
     })
+}
+
+/// Whether a commit that is on `branch` and not on `target` records a submodule at
+/// another commit. `git cherry` leaves that out of its comparison for a submodule whose
+/// `ignore` setting hides it, and has no option against it.
+fn moves_a_submodule(repo: &Path, target: &str, branch: &str) -> Result<bool, CommandError> {
+    let listed = git_text(
+        repo,
+        &[
+            "log",
+            // A merge counts with what it has from neither side.
+            "-c",
+            "--format=",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "--ignore-submodules=none",
+            &format!("{target}..{branch}"),
+        ],
+    )?;
+    // `:<mode>... <oid>... <status>\t<path>`, with one more colon and mode per parent.
+    Ok(listed
+        .lines()
+        .filter(|line| line.starts_with(':'))
+        .any(|line| {
+            line.trim_start_matches(':')
+                .split(' ')
+                .take_while(|word| word.len() == 6)
+                .any(|mode| mode == "160000")
+        }))
 }
 
 /// Report of process reaping operation in a worktree directory.
@@ -11713,6 +11760,102 @@ mod tests {
         assert!(res_cherry.patch_id_match);
         assert!(res_cherry.merge_adds_nothing);
         assert!(res_cherry.is_integrated);
+    }
+
+    /// How a submodule's moves are kept out of `git diff` and `git status`.
+    #[derive(Debug, Clone, Copy)]
+    enum Hides {
+        /// `ignore = all` in `.gitmodules`.
+        InTheFile,
+        /// The same in the repository's own settings.
+        InTheSettings(&'static str),
+    }
+
+    const HIDES: [Hides; 3] = [
+        Hides::InTheFile,
+        Hides::InTheSettings("submodule.lib.ignore"),
+        Hides::InTheSettings("diff.ignoreSubmodules"),
+    ];
+
+    fn move_the_submodule(repo: &Path, to: &str) {
+        let entry = format!("160000,{},lib", to.repeat(40));
+        crate::test_support::git_in(repo, &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+
+    /// `main` has a submodule at one commit and a change to a file. `moves` has the
+    /// submodule at another commit; `moves-and-edits` has that and the same change.
+    fn hidden_submodule_fixture(hides: Hides) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = crate::test_support::git_in;
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.name", "Test User"]);
+        git(repo, &["config", "user.email", "user@example.com"]);
+        let ignore = match hides {
+            Hides::InTheFile => "\tignore = all\n",
+            Hides::InTheSettings(setting) => {
+                git(repo, &["config", setting, "all"]);
+                ""
+            }
+        };
+        std::fs::write(
+            repo.join(".gitmodules"),
+            format!("[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib\n{ignore}"),
+        )
+        .unwrap();
+        std::fs::write(repo.join("edited.txt"), "before\n").unwrap();
+        std::fs::create_dir(repo.join("lib")).unwrap();
+        git(repo, &["add", ".gitmodules", "edited.txt"]);
+        move_the_submodule(repo, "1");
+        git(repo, &["commit", "-qm", "a submodule"]);
+        git(repo, &["switch", "-qc", "moves"]);
+        move_the_submodule(repo, "2");
+        git(repo, &["commit", "-qm", "move it"]);
+        git(repo, &["switch", "-q", "main"]);
+        git(repo, &["switch", "-qc", "moves-and-edits"]);
+        std::fs::write(repo.join("edited.txt"), "after\n").unwrap();
+        git(repo, &["add", "edited.txt"]);
+        move_the_submodule(repo, "2");
+        git(repo, &["commit", "-qm", "move it and edit"]);
+        git(repo, &["switch", "-q", "main"]);
+        std::fs::write(repo.join("edited.txt"), "after\n").unwrap();
+        git(repo, &["add", "edited.txt"]);
+        git(repo, &["commit", "-qm", "the edit alone"]);
+        crate::test_support::trust_repo(repo);
+        dir
+    }
+
+    #[test]
+    fn a_branch_that_moves_a_hidden_submodule_is_integrated_only_once_it_landed() {
+        for hides in HIDES {
+            let dir = hidden_submodule_fixture(hides);
+            let repo = dir.path();
+            let shown = git_text(repo, &["diff", "--name-only", "main...moves"]).unwrap();
+            assert_eq!(shown, "", "{hides:?}: the setting hides the move");
+            for branch in ["moves", "moves-and-edits"] {
+                let found = verify_branch_integration(repo, branch, "main").unwrap();
+                assert!(!found.is_integrated, "{hides:?}: {found:?}");
+            }
+
+            move_the_submodule(repo, "2");
+            crate::test_support::git_in(repo, &["commit", "-qm", "land the move"]);
+            for branch in ["moves", "moves-and-edits"] {
+                let found = verify_branch_integration(repo, branch, "main").unwrap();
+                assert!(found.is_integrated, "{hides:?}: {found:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_squash_that_only_moves_a_hidden_submodule_is_committed() {
+        for hides in HIDES {
+            let dir = hidden_submodule_fixture(hides);
+            let repo = dir.path();
+            squash_merge_with_message_locked(repo, "moves", "move it", &mut |_| Ok(()))
+                .unwrap_or_else(|_| panic!("{hides:?}: the squash failed"));
+            let on_main = git_text(repo, &["rev-parse", "main:lib"]).unwrap();
+            assert_eq!(on_main.trim(), "2".repeat(40), "{hides:?}");
+        }
     }
 
     /// A lane `feat/lane` with one commit, beside its repository.

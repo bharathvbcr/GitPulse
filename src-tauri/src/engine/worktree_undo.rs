@@ -266,6 +266,7 @@ pub(crate) fn refuse_if_worked_in(path: &Path) -> Result<(), CommandError> {
             "--ignored",
             "--untracked-files=all",
             "--no-renames",
+            "--ignore-submodules=none",
         ],
         MAX_OUTPUT_BYTES,
     )?;
@@ -288,6 +289,30 @@ pub(crate) fn refuse_if_worked_in(path: &Path) -> Result<(), CommandError> {
 mod tests {
     use super::*;
     use crate::test_support::git_in;
+
+    #[test]
+    fn work_in_a_submodule_that_a_setting_hides_was_put_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, lib) = (dir.path(), dir.path().join("lib"));
+        git_in(tree, &["init", "-q"]);
+        std::fs::create_dir(&lib).unwrap();
+        git_in(&lib, &["init", "-q"]);
+        for made in [tree, lib.as_path()] {
+            git_in(made, &["config", "user.name", "Test User"]);
+            git_in(made, &["config", "user.email", "user@example.com"]);
+        }
+        git_in(&lib, &["commit", "-q", "--allow-empty", "-m", "lib"]);
+        let modules = "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib\n\tignore = all\n";
+        std::fs::write(tree.join(".gitmodules"), modules).unwrap();
+        git_in(tree, &["add", ".gitmodules", "lib"]);
+        git_in(tree, &["commit", "-q", "-m", "a submodule"]);
+        crate::test_support::trust_repo(tree);
+        refuse_if_worked_in(tree).expect("nobody worked in it");
+
+        git_in(&lib, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        let held = refuse_if_worked_in(tree).expect_err("the work was not seen");
+        assert!(held.contains("lib"), "{}", held.message());
+    }
 
     /// Everything ignored here is Waylode's as far as the record says, so only
     /// the cut itself can stop the removal.
