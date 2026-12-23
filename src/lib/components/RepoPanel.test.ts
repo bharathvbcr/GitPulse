@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import RepoPanel from "./RepoPanel.svelte";
-import { parseRemoteList } from "../repos/remotes";
+import { MAX_FETCH_DEEPEN, parseFetchDeepen, parseRemoteList } from "../repos/remotes";
 
 const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "RepoPanel.svelte"), "utf8");
 
@@ -181,5 +181,54 @@ describe("RepoPanel repository config and local exclude", () => {
       expect(span.indexOf(`${name}Error ?`)).toBeLessThan(span.indexOf(`${name}Loaded ?`));
       expect(span).toContain("text-danger");
     }
+  });
+});
+
+describe("RepoPanel fetch options bar", () => {
+  it("renders remote selector and all five fetch option controls", () => {
+    const { body } = render(RepoPanel);
+    expect(body).toContain("All remotes");
+    expect(body).toContain("Prune");
+    expect(body).toContain("Tags");
+    expect(body).toContain("Prune tags");
+    expect(body).toContain("Deepen");
+    expect(body).toContain("Unshallow");
+  });
+
+  it("forwards all five fetch options through repoStore.fetch", () => {
+    expect(source).toContain("prune: fetchPruneTags ? true : fetchPrune");
+    expect(source).toContain("tags: fetchTags");
+    expect(source).toContain("prune_tags: fetchPruneTags");
+    expect(source).toContain("deepen: fetchUnshallow ? null : parsedFetchDeepen");
+    expect(source).toContain("unshallow: fetchUnshallow");
+    expect(source).toContain("repoStore.fetch(fetchRemote || undefined, undefined, options)");
+  });
+
+  it("offers Prune tags only for one remote, and starts with it off and disabled", () => {
+    const { body } = render(RepoPanel);
+    expect(body).toContain("Choose one remote to prune tags");
+    expect(source).toContain('const fetchPruneTags = $derived(pruneTagsTicked && fetchRemote !== "")');
+  });
+
+  it("asks before a fetch that deletes tags and says which", () => {
+    const body = source.slice(source.indexOf("async function fetchWithOptions()"));
+    const fetch = body.indexOf("repoStore.fetch(");
+    expect(body.indexOf("await confirmPruneTags()")).toBeLessThan(fetch);
+    expect(body.indexOf("if (confirmed === null) return;")).toBeLessThan(fetch);
+    expect(source).toContain("pruneTagsConsequence(shownPruneTags)");
+    expect(source).toContain('"Confirm fetch and delete tags"');
+  });
+
+  it("validates deepen counts against 1..=MAX_FETCH_DEEPEN", () => {
+    expect(parseFetchDeepen("")).toBeNull();
+    expect(parseFetchDeepen("  ")).toBeNull();
+    expect(parseFetchDeepen(null)).toBeNull();
+    expect(parseFetchDeepen("1")).toBe(1);
+    expect(parseFetchDeepen(String(MAX_FETCH_DEEPEN))).toBe(MAX_FETCH_DEEPEN);
+    expect(parseFetchDeepen("0")).toBe("invalid");
+    expect(parseFetchDeepen("-3")).toBe("invalid");
+    expect(parseFetchDeepen("1.5")).toBe("invalid");
+    expect(parseFetchDeepen(String(MAX_FETCH_DEEPEN + 1))).toBe("invalid");
+    expect(parseFetchDeepen("abc")).toBe("invalid");
   });
 });

@@ -75,12 +75,39 @@ const IDLE_AUTO_AGENTS_TICK: Duration = Duration::from_secs(5);
 const SUDOERS_CACHE_TTL: Duration = Duration::from_secs(60);
 const PRIMARY_WIFI_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
-static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Whether a Keep Awake session is running. The sampler sleeps up to 20 s
+/// when the window is hidden, and nothing else tells it that one started, so
+/// the only way to change this also wakes it.
+struct SessionFlag {
+    active: AtomicBool,
+    wake_sampler: fn(),
+}
+
+impl SessionFlag {
+    const fn new(wake_sampler: fn()) -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            wake_sampler,
+        }
+    }
+
+    fn get(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    fn set(&self, active: bool) {
+        if self.active.swap(active, Ordering::AcqRel) != active {
+            (self.wake_sampler)();
+        }
+    }
+}
+
+static SESSION_ACTIVE: SessionFlag = SessionFlag::new(crate::sysload::sampler::notify_wake);
 static GLOBAL_MANAGER: OnceLock<Arc<AwakeManager>> = OnceLock::new();
 
 /// Lock-free active-session flag queried every tick by `sysload::sampler`.
 pub fn is_session_active() -> bool {
-    SESSION_ACTIVE.load(Ordering::Acquire)
+    SESSION_ACTIVE.get()
 }
 
 /// Returns the process-wide `AwakeManager` singleton.
@@ -335,7 +362,7 @@ impl AwakeManager {
                     .ok()
                     .is_some_and(|live| is_foreign_sleep_disabled(live, None));
                 drop(lock);
-                SESSION_ACTIVE.store(false, Ordering::Release);
+                SESSION_ACTIVE.set(false);
                 if foreign {
                     self.push_warning(
                         "SleepDisabled is already set to 1 outside Waylode; Waylode will not overwrite foreign sleep configuration."
@@ -395,7 +422,7 @@ impl AwakeManager {
                         warnings.push(format!("Could not save partial recovery journal: {err}"));
                     }
                     drop(lock);
-                    SESSION_ACTIVE.store(false, Ordering::Release);
+                    SESSION_ACTIVE.set(false);
                     let mut inner = self.lock_inner();
                     inner.waiting_audio_devices.extend(disconnected_audio);
                     inner.last_end_reason = Some(EndReason::Backstop);
@@ -424,7 +451,7 @@ impl AwakeManager {
                     }
                 }
                 drop(lock);
-                SESSION_ACTIVE.store(false, Ordering::Release);
+                SESSION_ACTIVE.set(false);
                 let mut inner = self.lock_inner();
                 inner.last_end_outcome = Some(if restore_ok {
                     EndOutcome::JournalUnreadable
@@ -438,7 +465,7 @@ impl AwakeManager {
             }
             Err(err) => {
                 drop(lock);
-                SESSION_ACTIVE.store(false, Ordering::Release);
+                SESSION_ACTIVE.set(false);
                 let mut inner = self.lock_inner();
                 inner.last_error = Some(format!("Startup awake state check failed: {err}"));
             }
@@ -769,7 +796,7 @@ impl AwakeManager {
             inner.warnings = start_warnings;
         }
 
-        SESSION_ACTIVE.store(true, Ordering::Release);
+        SESSION_ACTIVE.set(true);
         self.notify_monitor();
         self.publish_summary();
         self.status()
@@ -867,7 +894,7 @@ impl AwakeManager {
             None => match load_state(&dir) {
                 Ok(Some(disk_sess)) => disk_sess,
                 _ => {
-                    SESSION_ACTIVE.store(false, Ordering::Release);
+                    SESSION_ACTIVE.set(false);
                     self.publish_summary();
                     return EndOutcome::Restored;
                 }
@@ -942,7 +969,7 @@ impl AwakeManager {
         }
         drop(lock);
 
-        SESSION_ACTIVE.store(false, Ordering::Release);
+        SESSION_ACTIVE.set(false);
         {
             let mut inner = self.lock_inner();
             inner.waiting_audio_devices.extend(disconnected_audio);
@@ -2618,6 +2645,24 @@ mod tests {
         let parsed_auto = parse_session_cli_args(&auto).unwrap();
         assert_eq!(parsed_auto.auto_agents, Some(true));
         assert_eq!(parsed_auto.screen_awake, Some(true));
+    }
+
+    #[test]
+    fn a_keep_awake_session_that_starts_or_ends_wakes_the_sampler_once() {
+        use std::sync::atomic::AtomicUsize;
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        let flag = SessionFlag::new(|| {
+            WAKES.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(!flag.get());
+        flag.set(true);
+        assert!(flag.get());
+        assert_eq!(WAKES.load(Ordering::SeqCst), 1, "a start must signal");
+        flag.set(true);
+        assert_eq!(WAKES.load(Ordering::SeqCst), 1, "nothing changed");
+        flag.set(false);
+        assert!(!flag.get());
+        assert_eq!(WAKES.load(Ordering::SeqCst), 2);
     }
 
     #[test]

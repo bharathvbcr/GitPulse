@@ -14,6 +14,7 @@ import { ACCENTS } from "../ui/accents";
 import { TAB_WIDTHS } from "../ui/codeDisplay";
 import { VIEW_TABS } from "../repos/persist";
 import { viewNavItemFor } from "../views/viewNav";
+import { interfaceStore } from "../stores/interfaceStore";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 import { MANVI_FOCUS_LIST } from "../ui/manviFocus";
 
@@ -56,6 +57,23 @@ function withoutComments(markup: string): string {
   }
   return markup;
 }
+
+it("shows the saved branch cap as chosen, and saves a choice as a number", () => {
+  const chosen = () => {
+    const group = open().split('aria-label="Branch and remote cap"')[1]!.split("</div>")[0]!;
+    return [...group.matchAll(/aria-pressed="true"[^>]*title="([^"]*)"/g)].map((match) => match[1]);
+  };
+  try {
+    interfaceStore.setGraphRefCap(32);
+    expect(chosen()).toEqual([expect.stringContaining("up to 32")]);
+    interfaceStore.setGraphRefCap("unlimited");
+    expect(chosen()).toEqual([expect.stringContaining("no cap")]);
+  } finally {
+    interfaceStore.setGraphRefCap("auto");
+  }
+  // Clicks don't run in a server render, so the handler is read.
+  expect(source).toMatch(/const cap = parseGraphRefCap\(choice\);\s*if \(cap !== null\) interfaceStore\.setGraphRefCap\(cap\);/);
+});
 
 it("strips a comment whose removal exposes another opener", () => {
   expect(withoutComments('<!<!---->-- <div data-setting="x"> -->')).toBe("");

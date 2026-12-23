@@ -451,6 +451,16 @@ fn run_status_with_interrupt(
     if index.is_sparse() || index.link().is_some() {
         return Ok(GixStatus::Fallback("split_or_sparse_index"));
     }
+    // gix skips every entry flagged skip-worktree. Git clears the flag when the
+    // file is on disk, so an edit outside a sparse cone is one git reports.
+    if repo.config_snapshot().boolean("core.sparseCheckout") == Some(true)
+        || index
+            .entries()
+            .iter()
+            .any(|e| e.flags.contains(gix::index::entry::Flags::SKIP_WORKTREE))
+    {
+        return Ok(GixStatus::Fallback("skip_worktree"));
+    }
     if has_unregistered_gitlink(&repo, &index) {
         return Ok(GixStatus::Fallback("unregistered_gitlink"));
     }

@@ -329,6 +329,30 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
         "HOSTNAME",
         "read-only host name the daemon's status report shows (falling back to /etc/hostname), no state location",
     ),
+    (
+        "GIT_AUTHOR_NAME",
+        "git's own commit identity, which an in-process commit has to take from the same place; a test that needs it absent removes it",
+    ),
+    (
+        "GIT_AUTHOR_EMAIL",
+        "git's own commit identity, which an in-process commit has to take from the same place; a test that needs it absent removes it",
+    ),
+    (
+        "GIT_AUTHOR_DATE",
+        "git's own commit identity, which an in-process commit has to take from the same place; a test that needs it absent removes it",
+    ),
+    (
+        "GIT_COMMITTER_NAME",
+        "git's own commit identity, which an in-process commit has to take from the same place; a test that needs it absent removes it",
+    ),
+    (
+        "GIT_COMMITTER_EMAIL",
+        "git's own commit identity, which an in-process commit has to take from the same place; a test that needs it absent removes it",
+    ),
+    (
+        "GIT_COMMITTER_DATE",
+        "git's own commit identity, which an in-process commit has to take from the same place; a test that needs it absent removes it",
+    ),
 ];
 
 /// Every `const NAME: &str = "literal"` under `src`, by name. A name may be

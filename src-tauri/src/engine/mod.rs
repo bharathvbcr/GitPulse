@@ -46,6 +46,7 @@ pub mod research_semantic_collision;
 pub mod research_task_routing;
 #[cfg(feature = "research-watchdog")]
 pub mod research_watchdog;
+pub mod restore_loss;
 pub mod scope_inference;
 pub mod sqlite_wal;
 pub mod stash;
