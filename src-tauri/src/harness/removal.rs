@@ -47,25 +47,35 @@ impl Absent {
     }
 }
 
-#[cfg(unix)]
-type DirId = (u64, u64);
-#[cfg(not(unix))]
-type DirId = ();
-
-/// Which directory is at `path`, by device and inode where there are any.
-/// `None` for anything else, a link to a directory included.
-fn dir_id(path: &str) -> Option<DirId> {
-    let found = std::fs::symlink_metadata(path).ok()?;
-    if !found.is_dir() {
-        return None;
-    }
+/// Which directory something is, whatever its path says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirId {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some((found.dev(), found.ino()))
-    }
-    #[cfg(not(unix))]
-    Some(())
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    /// Windows has no stable call for a file's number. Another directory put at
+    /// the path has another time.
+    #[cfg(windows)]
+    created: u64,
+}
+
+/// Which directory is at `path`. `None` for anything else, a link to a
+/// directory included.
+fn dir_id(path: &str) -> Option<DirId> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
+    let found = std::fs::symlink_metadata(path).ok()?;
+    found.is_dir().then(|| DirId {
+        #[cfg(unix)]
+        device: found.dev(),
+        #[cfg(unix)]
+        inode: found.ino(),
+        #[cfg(windows)]
+        created: found.creation_time(),
+    })
 }
 
 /// A worktree this call made.

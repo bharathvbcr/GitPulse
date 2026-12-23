@@ -135,15 +135,12 @@ fn a_checkout_that_cannot_follow_puts_the_ref_back() {
     let repo = dir.path();
     let before = git(repo, &["rev-parse", "refs/heads/main"]);
     let lock = repo.join(".git/index.lock");
-    let refused = merge(repo, lane.path(), "main", false, &mut |argv: &GateArgv<
-        '_,
-    >| {
-        if argv.first() == Some(&"read-tree") {
-            std::fs::write(&lock, "").unwrap();
-        }
+    let in_the_way = lock.clone();
+    let _injected = crate::engine::merge_tree::following::inject(move |_| {
+        std::fs::write(&in_the_way, "").unwrap();
         Ok(())
-    })
-    .unwrap_err();
+    });
+    let refused = merge(repo, lane.path(), "main", false, &mut allow_all).unwrap_err();
     std::fs::remove_file(&lock).ok();
     let message = refused.message().to_string();
     assert!(message.contains("nothing was merged"), "{message}");
@@ -1354,4 +1351,115 @@ fn a_link_left_by_the_checked_code_is_not_followed() {
     )
     .unwrap();
     intact();
+}
+
+/// Every command of a landing is asked about before the branch moves, the way
+/// back included, so no answer can come between the branch and its checkout.
+#[test]
+fn a_landing_refused_at_any_question_changes_nothing() {
+    let (dir, _sibling_dir, sibling, _lane_dir, lane) = sibling_fixture();
+    let repo = dir.path();
+    let tip = || git(repo, &["rev-parse", "refs/heads/integ"]);
+    let before = tip();
+    let mut refused_at = 0;
+    loop {
+        let mut asked = 0;
+        let answer = merge(repo, &lane, "integ", false, &mut |_| {
+            asked += 1;
+            if asked == refused_at + 1 {
+                Err("Manvi is gone".into())
+            } else {
+                Ok(())
+            }
+        });
+        let error = match answer {
+            Err(error) => format!("{error:?}"),
+            Ok(_) => break,
+        };
+        assert!(error.contains("Manvi is gone"), "{error}");
+        assert!(!error.contains("integ changed while"), "{error}");
+        assert_eq!(tip(), before, "refused at {refused_at}");
+        assert_eq!(git(&sibling, &["status", "--porcelain"]), "");
+        assert!(lane.exists() && branch_exists(repo, "feature-y"));
+        refused_at += 1;
+    }
+    // The branch and back, then the checkout there and back, two lines each.
+    assert!(refused_at >= 6, "{refused_at}");
+    assert_ne!(tip(), before);
+    assert_eq!(git(&sibling, &["status", "--porcelain"]), "");
+}
+
+/// The gate stops answering as soon as the branch has moved. The landing is
+/// whole all the same, only the lane stays, and the retry takes it away.
+#[test]
+fn a_gate_that_goes_away_after_the_branch_moved_leaves_no_half_landing() {
+    let (dir, _sibling_dir, sibling, _lane_dir, lane) = sibling_fixture();
+    let repo = dir.path();
+    let before = git(repo, &["rev-parse", "refs/heads/integ"]);
+    let landed = merge(repo, &lane, "integ", false, &mut |_| {
+        if git(repo, &["rev-parse", "refs/heads/integ"]) == before {
+            Ok(())
+        } else {
+            Err("Manvi is gone".into())
+        }
+    })
+    .unwrap();
+    assert!(!landed.worktree_removed, "{landed:?}");
+    assert_ne!(git(repo, &["rev-parse", "refs/heads/integ"]), before);
+    assert_eq!(git(&sibling, &["status", "--porcelain"]), "");
+    assert!(sibling.join("y.txt").exists());
+    assert!(lane.exists() && branch_exists(repo, "feature-y"));
+
+    let retried = merge(repo, &lane, "integ", false, &mut allow_all).unwrap();
+    assert!(retried.worktree_removed, "{retried:?}");
+    assert!(!lane.exists() && !branch_exists(repo, "feature-y"));
+}
+
+/// The app died between the branch and its checkout. The next commit there
+/// would take the landing back, so the retry says so and keeps the lane.
+#[test]
+fn a_retry_keeps_the_lane_while_the_checkout_is_behind() {
+    let (dir, _sibling_dir, sibling, _lane_dir, lane) = sibling_fixture();
+    let repo = dir.path();
+    git(
+        repo,
+        &["update-ref", "refs/heads/integ", "refs/heads/feature-y"],
+    );
+
+    let refused = merge(repo, &lane, "integ", false, &mut allow_all).unwrap_err();
+    let MergeTeardownError::Held { path, message, .. } = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(path.unwrap().ends_with("integ"), "{message}");
+    assert!(message.contains("y.txt"), "{message}");
+    assert!(lane.exists() && branch_exists(repo, "feature-y"));
+
+    // As the message says.
+    git(&sibling, &["restore", "--staged", "--worktree", "--", "."]);
+    assert_eq!(git(&sibling, &["status", "--porcelain"]), "");
+    let retried = merge(repo, &lane, "integ", false, &mut allow_all).unwrap();
+    assert!(retried.worktree_removed, "{retried:?}");
+}
+
+/// What a person staged is not mistaken for a checkout that stayed behind.
+#[test]
+fn staged_work_is_not_a_checkout_left_behind() {
+    use crate::engine::left_behind::checkout_left_behind;
+    let (dir, _sibling_dir, sibling, _lane_dir, lane) = sibling_fixture();
+    let repo = dir.path();
+    merge(repo, &lane, "integ", false, &mut allow_all).unwrap();
+    let behind = || {
+        let tip = git(repo, &["rev-parse", "refs/heads/integ"]);
+        checkout_left_behind(repo, "integ", &tip).unwrap()
+    };
+    assert!(behind().is_none());
+    std::fs::write(sibling.join("y.txt"), "mine\n").unwrap();
+    git(&sibling, &["add", "y.txt"]);
+    assert!(behind().is_none(), "an edit of its own");
+    git(&sibling, &["commit", "-q", "-m", "mine"]);
+    git(&sibling, &["reset", "-q", "--soft", "HEAD~1"]);
+    assert!(behind().is_none(), "a commit taken back to edit it");
+    git(&sibling, &["rm", "-q", "-f", "y.txt"]);
+    let behind = behind().expect("as it was before the landing");
+    assert!(behind.message.contains("y.txt"), "{}", behind.message);
 }

@@ -24,6 +24,7 @@ use crate::engine::object_quarantine::{
     parse_merge_tree_output, refuse_partial_clone, MergeOutcome, QuarantineError,
 };
 use crate::engine::process::plain_path_text;
+use crate::harness::host_command::Allowed;
 use crate::harness::removal::Absent;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
@@ -1740,21 +1741,46 @@ fn refuse_unsafe_holders(
     Ok(())
 }
 
-/// Brings one checkout's index and files from `from_tree` to `to_tree`. The
+/// The line that brings a checkout's index and files from one tree to another.
+fn read_tree(from_tree: &str, to_tree: &str) -> HostCommand {
+    HostCommand::git(["read-tree", "-m", "-u"])
+        .oid(from_tree)
+        .oid(to_tree)
+}
+
+/// One checkout's move from one tree to another, allowed and not yet made. The
 /// index is refreshed first, so a file whose bytes are unchanged but whose
 /// mtime moved (an editor save) is not mistaken for a local edit.
-fn advance_checkout(
-    path: &Path,
-    from_tree: &str,
-    to_tree: &str,
-    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
-) -> Result<(), CommandError> {
-    let refresh = HostCommand::git(["update-index", "-q", "--refresh"]);
-    refresh.args().judged_in(path, gate)?.run(git_text)?;
-    let read = HostCommand::git(["read-tree", "-m", "-u"])
-        .oid(from_tree)
-        .oid(to_tree);
-    read.args().judged_in(path, gate)?.run(git_text).map(drop)
+struct Move<'a> {
+    refresh: Allowed<'a>,
+    read: Allowed<'a>,
+}
+
+impl<'a> Move<'a> {
+    fn judged(
+        path: &'a Path,
+        refresh: &'a HostCommand,
+        read: &'a HostCommand,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+    ) -> Result<Self, CommandError> {
+        Ok(Self {
+            refresh: refresh.args().judged_in(path, gate)?,
+            read: read.args().judged_in(path, gate)?,
+        })
+    }
+
+    fn run(self) -> Result<(), CommandError> {
+        self.refresh.run(git_text)?;
+        self.read.run(git_text).map(drop)
+    }
+}
+
+/// A checkout with the target, and its moves: with the target
+/// and back again.
+struct Follower<'a> {
+    holder: &'a CheckoutHolder,
+    ahead: Move<'a>,
+    behind: Move<'a>,
 }
 
 /// SHA-256 of the raw staged index diff against `old_tree` (`git diff-index --cached --raw -z <old_tree>`).
@@ -1772,29 +1798,28 @@ fn cached_index_digest(path: &Path, old_tree: &str) -> Result<[u8; 32], CommandE
     Ok(Sha256::digest(&run.stdout).into())
 }
 
-/// Puts back what a failed [`advance_checkout`] left half done: the
-/// checkouts already advanced move back via reverse `read-tree -m -u` (never
+/// Puts back what a checkout that could not follow left half done: the
+/// checkouts already moved go back via reverse `read-tree -m -u` (never
 /// `--reset`), then the ref returns to `target_sha` (a compare-and-swap from
-/// `candidate`, so a ref somebody else has since moved is left alone), and
+/// the candidate, so a ref somebody else has since moved is left alone), and
 /// `failed` (plus any rolled-back holder) is verified against its
-/// `pre_cached_digest` against `old_tree`.
+/// `pre_cached_digest` against `old_tree`. All of it was allowed before the ref
+/// moved, so nobody is asked here and nobody can refuse.
 #[allow(clippy::too_many_arguments)]
 fn restore_after_failed_advance(
     repo: &Path,
     target: &str,
     target_sha: &str,
-    candidate: &str,
+    back: &HostCommand,
     failed: &CheckoutHolder,
     failed_pre_digest: [u8; 32],
-    advanced: &[(&CheckoutHolder, [u8; 32])],
-    trees: (&str, &str),
+    advanced: Vec<(&CheckoutHolder, Move<'_>, [u8; 32])>,
+    old_tree: &str,
     why: &CommandError,
-    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> String {
-    let (old_tree, new_tree) = trees;
     let mut unresolved: Vec<String> = Vec::new();
-    for (holder, pre_digest) in advanced.iter().rev() {
-        match advance_checkout(&holder.path, new_tree, old_tree, gate) {
+    for (holder, behind, pre_digest) in advanced.into_iter().rev() {
+        match behind.run() {
             Err(error) => {
                 unresolved.push(format!(
                     "{} could not be moved back ({})",
@@ -1803,7 +1828,7 @@ fn restore_after_failed_advance(
                 ));
             }
             Ok(()) => match cached_index_digest(&holder.path, old_tree) {
-                Ok(digest) if digest == *pre_digest => {}
+                Ok(digest) if digest == pre_digest => {}
                 Ok(_) => unresolved.push(format!(
                     "the staged index of {} changed during rollback",
                     holder.path.display()
@@ -1816,14 +1841,9 @@ fn restore_after_failed_advance(
             },
         }
     }
-    let refname = format!("refs/heads/{target}");
-    let back = HostCommand::git(["update-ref"])
-        .reference(&refname)
-        .oid(target_sha)
-        .oid(candidate);
-    if let Err(error) = gate(&back.args()).and_then(|()| git_text(repo, &back.args())) {
+    if let Err(error) = git_text(repo, &back.args()) {
         unresolved.push(format!(
-            "{refname} could not be put back at {target_sha} ({})",
+            "refs/heads/{target} could not be put back at {target_sha} ({})",
             error.message()
         ));
     }
@@ -1902,6 +1922,70 @@ pub(crate) fn checkout_holders_for_target(
     Ok(CheckoutTouch { holders })
 }
 
+/// What happens between the branch's move and a checkout's. Nothing, except in a
+/// test: nobody is asked there any more, so a test has no other way in.
+pub(crate) mod following {
+    use super::CommandError;
+
+    #[cfg(not(test))]
+    pub(super) fn step(_at: usize) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    #[cfg(test)]
+    type Step = Box<dyn FnMut(usize) -> Result<(), CommandError>>;
+
+    #[cfg(test)]
+    thread_local! {
+        static STEP: std::cell::RefCell<Option<Step>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn step(at: usize) -> Result<(), CommandError> {
+        STEP.with(|step| step.borrow_mut().as_mut().map_or(Ok(()), |step| step(at)))
+    }
+
+    /// Ends with the test that asked for it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) struct Injected;
+
+    #[cfg(test)]
+    impl Drop for Injected {
+        fn drop(&mut self) {
+            STEP.with(|step| step.borrow_mut().take());
+        }
+    }
+
+    /// Calls `step` before each checkout of this thread's landings follows, with
+    /// its number. An error is that checkout's.
+    #[cfg(test)]
+    pub(crate) fn inject(
+        step: impl FnMut(usize) -> Result<(), CommandError> + 'static,
+    ) -> Injected {
+        STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+        Injected
+    }
+
+    /// Checkout number `fails` cannot follow.
+    #[cfg(test)]
+    pub(crate) fn fail_at(fails: usize, why: &'static str) -> Injected {
+        inject(move |at| {
+            if at == fails {
+                Err(CommandError::plain(why))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+/// How a landing that lost the race for the target begins. A caller that may
+/// try again goes by it; a refused command is not that.
+pub(crate) fn target_changed(target: &str) -> String {
+    format!("{target} changed while")
+}
+
 /// Moves the target ref, then every checkout that has it.
 ///
 /// Before anything moves, each checkout with the target must pass the
@@ -1911,7 +1995,9 @@ pub(crate) fn checkout_holders_for_target(
 /// files follow with `read-tree -m -u` (not a merge: the CAS has already
 /// refused a target that moved). If one cannot follow, the others and the ref
 /// are put back and the failure says what could not be, so HEAD, index and
-/// files never silently disagree.
+/// files never silently disagree. Every command for that, there and back, is
+/// judged before the first one runs: a gate that stops answering in the middle
+/// cannot leave the target moved and its checkouts behind.
 ///
 /// When `candidate` recently passed [`verify_in_scratch`], best-effort
 /// advances `refs/gitpulse/green/<target>` after landing without ever failing
@@ -1944,15 +2030,74 @@ pub(crate) fn land_verified(
     verified: bool,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<ObjectLanded, IntegrateFailure> {
-    let moving = candidate != target_sha;
+    let refname = format!("refs/heads/{target}");
+    let move_ref = |to: &str, from: &str| {
+        HostCommand::git(["update-ref"])
+            .reference(&refname)
+            .oid(to)
+            .oid(from)
+    };
+    let update = move_ref(candidate, target_sha);
+    let back = move_ref(target_sha, candidate);
+    let refresh = HostCommand::git(["update-index", "-q", "--refresh"]);
     // Read before the ref moves: nothing after the CAS may fail for want of them.
-    let trees = if moving {
-        let old_tree = tree_of(repo, target_sha)?;
-        let new_tree = tree_of(repo, candidate)?;
-        refuse_unsafe_holders(repo, target, &old_tree, &new_tree, checkout)?;
-        let mut pre_digests = Vec::with_capacity(checkout.holders.len());
+    let trees = if candidate == target_sha {
+        None
+    } else {
+        Some((tree_of(repo, target_sha)?, tree_of(repo, candidate)?))
+    };
+    let reads = trees
+        .as_ref()
+        .map(|(old_tree, new_tree)| (read_tree(old_tree, new_tree), read_tree(new_tree, old_tree)));
+    let safe_to_move = || match &trees {
+        Some((old_tree, new_tree)) => {
+            refuse_unsafe_holders(repo, target, old_tree, new_tree, checkout)
+        }
+        None => Ok(()),
+    };
+    safe_to_move()?;
+    if trees.is_none() {
+        // Nothing to move: the target has it. Its checkouts must have it too.
+        let behind = crate::engine::left_behind::checkout_left_behind(repo, target, target_sha)
+            .map_err(refused)?;
+        if let Some(behind) = behind {
+            return Err(IntegrateFailure::Held {
+                reason: HeldReason::CheckoutDirty,
+                message: behind.message,
+                path: Some(behind.path.display().to_string()),
+            });
+        }
+    }
+
+    let not_allowed = |error: CommandError| {
+        refused_text(format!(
+            "{target} was not moved, because a command this landing needs was refused. Nothing \
+             was changed. {}",
+            error.message()
+        ))
+    };
+    gate(&update.args()).map_err(not_allowed)?;
+    let mut followers: Vec<Follower<'_>> = Vec::new();
+    if let Some((ahead, behind)) = &reads {
         for holder in &checkout.holders {
-            let digest = cached_index_digest(&holder.path, &old_tree).map_err(|e| {
+            if followers.is_empty() {
+                gate(&back.args()).map_err(not_allowed)?;
+            }
+            let path = &holder.path;
+            followers.push(Follower {
+                holder,
+                ahead: Move::judged(path, &refresh, ahead, gate).map_err(not_allowed)?,
+                behind: Move::judged(path, &refresh, behind, gate).map_err(not_allowed)?,
+            });
+        }
+    }
+
+    // Asking can take a while, so the checkouts are looked at once more.
+    safe_to_move()?;
+    let mut pre_digests = Vec::with_capacity(followers.len());
+    if let Some((old_tree, _)) = &trees {
+        for Follower { holder, .. } in &followers {
+            let digest = cached_index_digest(&holder.path, old_tree).map_err(|e| {
                 held(
                     HeldReason::CheckoutUnreadable,
                     target,
@@ -1962,41 +2107,30 @@ pub(crate) fn land_verified(
             })?;
             pre_digests.push(digest);
         }
-        Some((old_tree, new_tree, pre_digests))
-    } else {
-        None
-    };
+    }
 
-    let refname = format!("refs/heads/{target}");
-    let update = HostCommand::git(["update-ref"])
-        .reference(&refname)
-        .oid(candidate)
-        .oid(target_sha);
-    if let Err(error) = gate(&update.args()).and_then(|()| git_text(repo, &update.args())) {
+    if let Err(error) = git_text(repo, &update.args()) {
         return Err(refused_text(format!(
-            "{target} changed while {branch} was being integrated, so the update was refused and nothing was written to refs/heads/{target}: {}",
+            "{} {branch} was being integrated, so the update was refused and nothing was written to refs/heads/{target}: {}",
+            target_changed(target),
             error.message()
         )));
     }
 
-    if let Some((old_tree, new_tree, pre_digests)) = &trees {
-        let mut advanced: Vec<(&CheckoutHolder, [u8; 32])> = Vec::new();
-        for (holder, &pre_digest) in checkout.holders.iter().zip(pre_digests.iter()) {
-            if let Err(why) = advance_checkout(&holder.path, old_tree, new_tree, gate) {
+    if let Some((old_tree, _)) = &trees {
+        let mut advanced = Vec::with_capacity(followers.len());
+        for (at, (follower, pre_digest)) in followers.into_iter().zip(pre_digests).enumerate() {
+            let Follower {
+                holder,
+                ahead,
+                behind,
+            } = follower;
+            if let Err(why) = following::step(at).and_then(|()| ahead.run()) {
                 return Err(refused_text(restore_after_failed_advance(
-                    repo,
-                    target,
-                    target_sha,
-                    candidate,
-                    holder,
-                    pre_digest,
-                    &advanced,
-                    (old_tree, new_tree),
-                    &why,
-                    gate,
+                    repo, target, target_sha, &back, holder, pre_digest, advanced, old_tree, &why,
                 )));
             }
-            advanced.push((holder, pre_digest));
+            advanced.push((holder, behind, pre_digest));
         }
     }
 

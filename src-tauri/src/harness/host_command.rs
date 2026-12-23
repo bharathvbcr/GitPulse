@@ -308,7 +308,18 @@ pub(crate) struct Allowed<'a>(GateArgv<'a>, &'a Path);
 impl Allowed<'_> {
     /// Starts the command, in the checkout it was judged for.
     pub(crate) fn run<T>(self, start: impl FnOnce(&Path, &[&str]) -> T) -> T {
-        start(self.1, &self.0)
+        let started = start(self.1, &self.0);
+        #[cfg(test)]
+        std::mem::forget(self);
+        started
+    }
+}
+
+/// One that never ran is allowed no longer.
+#[cfg(test)]
+impl Drop for Allowed<'_> {
+    fn drop(&mut self) {
+        super::same_folder::withdrawn(&self.0, self.1);
     }
 }
 

@@ -24,6 +24,7 @@
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::git_reader::DiffPayload;
 use crate::engine::git_writer::{repo_mutation_lock, validate_oid, worktree_mutation_lock};
+use crate::harness::host_command::Allowed;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
@@ -233,10 +234,9 @@ pub(crate) fn stash_create_with_gate(
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    HostCommand::git(["stash", "create"])
-        .args()
-        .judged_in(&repo, gate)?
-        .run(|repo, _| stash_create_in(repo))
+    let create = HostCommand::git(["stash", "create"]);
+    let allowed = create.args().judged_in(&repo, gate)?;
+    allowed.run(|repo, _| stash_create_in(repo))
 }
 
 /// Applies an anonymous or stack stash commit `oid` into `worktree_path` with
@@ -246,8 +246,10 @@ pub fn apply_oid(worktree_path: &str, oid: &str) -> Result<(), CommandError> {
     apply_oid_with_gate(worktree_path, oid, &mut |_| Ok(())).map_err(Into::into)
 }
 
-/// Gated variant of [`apply_oid`]. Every git write (`stash apply`, and any
-/// conflict rollback `reset --hard HEAD` + `clean -fd`) passes through `gate`.
+/// Gated variant of [`apply_oid`]. Every git write (`stash apply`, and the
+/// conflict rollback `reset --hard HEAD` + `clean -fd`) passes through `gate`
+/// before the first one runs, so a gate that stops answering cannot leave the
+/// worktree half changed.
 pub(crate) fn apply_oid_with_gate(
     worktree_path: &str,
     oid: &str,
@@ -270,10 +272,16 @@ pub(crate) fn apply_oid_with_gate(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let apply = HostCommand::git(["stash", "apply", "--index"]).stash_entry(oid);
-    match apply.args().judged_in(&worktree, gate)?.run(git_text) {
+    let clean = HostCommand::git(["clean", "-fd"]);
+    let allowed = apply.args().judged_in(&worktree, gate)?;
+    let way_back = [
+        GateArgv::plain_args(&["reset", "--hard", "HEAD"]).judged_in(&worktree, gate)?,
+        clean.args().judged_in(&worktree, gate)?,
+    ];
+    match allowed.run(git_text) {
         Ok(_) => Ok(()),
         Err(apply_err) => {
-            let rollback_err = rollback_clean_worktree(&worktree, gate);
+            let rollback_err = rollback_clean_worktree(&worktree, way_back);
             if let Err(rb) = rollback_err {
                 return Err(StashApplyError::RollbackFailed(format!(
                     "Applying stash {oid} failed ({}); resetting the target worktree also failed ({}).",
@@ -289,17 +297,14 @@ pub(crate) fn apply_oid_with_gate(
     }
 }
 
+/// Runs the way back, which was allowed before there was anything to undo.
 fn rollback_clean_worktree(
     worktree: &Path,
-    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+    way_back: [Allowed<'_>; 2],
 ) -> Result<(), CommandError> {
-    GateArgv::plain_args(&["reset", "--hard", "HEAD"])
-        .judged_in(worktree, gate)?
-        .run(git_text)?;
-    HostCommand::git(["clean", "-fd"])
-        .args()
-        .judged_in(worktree, gate)?
-        .run(git_text)?;
+    for command in way_back {
+        command.run(git_text)?;
+    }
     let residual = git_text(
         worktree,
         &["status", "--porcelain", "--untracked-files=normal"],
@@ -1180,7 +1185,14 @@ mod tests {
                 Ok(())
             })
             .expect("clean apply into fork");
-            assert_eq!(gated_apply, vec![vec!["stash", "apply", "--index", &oid]]);
+            assert_eq!(
+                gated_apply,
+                vec![
+                    vec!["stash", "apply", "--index", &oid],
+                    vec!["reset", "--hard", "HEAD"],
+                    vec!["clean", "-fd"],
+                ]
+            );
             assert_eq!(
                 git(&fork_path, &["status", "--porcelain"]),
                 source_porcelain,
@@ -1248,6 +1260,51 @@ mod tests {
             })
             .expect_err("the edits conflict");
             assert_eq!(judged, ["stash", "reset", "clean"]);
+        }
+
+        /// The way back is asked for before there is anything to undo.
+        #[test]
+        fn an_apply_that_conflicts_needs_nobody_to_undo_it() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            let repo = path.to_str().unwrap();
+            std::fs::write(path.join("a.txt"), "carried\n").unwrap();
+            let oid = stash_create(repo).unwrap().unwrap();
+            git(path, &["checkout", "--", "a.txt"]);
+            std::fs::write(path.join("a.txt"), "other\n").unwrap();
+            git(path, &["commit", "-q", "-am", "diverge"]);
+            let content = || std::fs::read_to_string(path.join("a.txt")).unwrap();
+
+            for refused_at in 1..=3 {
+                let mut asked = 0;
+                apply_oid_with_gate(repo, &oid, &mut |_| {
+                    asked += 1;
+                    if asked == refused_at {
+                        Err("Manvi is gone".into())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+                assert_eq!(asked, refused_at);
+                assert_eq!(git(path, &["status", "--porcelain"]), "");
+                assert_eq!(content(), "other\n");
+            }
+
+            // Nobody answers any more once git has written the conflict.
+            let conflict = apply_oid_with_gate(repo, &oid, &mut |_| {
+                if content() == "other\n" {
+                    Ok(())
+                } else {
+                    Err("Manvi is gone".into())
+                }
+            })
+            .unwrap_err();
+            assert!(
+                matches!(conflict, StashApplyError::Conflict(_)),
+                "{conflict:?}"
+            );
+            assert_eq!(git(path, &["status", "--porcelain"]), "");
         }
 
         #[test]

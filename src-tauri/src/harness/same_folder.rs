@@ -117,6 +117,19 @@ pub(crate) fn judged(words: &[&str], root: &str) {
     });
 }
 
+/// `words`, allowed in `root`, will not run after all.
+pub(crate) fn withdrawn(words: &[&str], root: &Path) {
+    let root = top_of(root);
+    JUDGED.with_borrow_mut(|judged| {
+        let at = judged
+            .iter()
+            .rposition(|(kept, at)| *at == root && kept == words);
+        if let Some(at) = at {
+            judged.remove(at);
+        }
+    });
+}
+
 /// Git starts with `args` in `dir`.
 pub(crate) fn started(args: &[&str], dir: &Path) {
     let line = args.join(" ");
@@ -157,6 +170,11 @@ mod tests {
         judged(&args, here.path().to_str().unwrap());
         started(&args, here.path());
         // Spent: the same words started again were not judged again.
+        started(&args, there.path());
+
+        // Asked for in case, and not needed.
+        judged(&args, here.path().to_str().unwrap());
+        withdrawn(&args, here.path());
         started(&args, there.path());
 
         judged(&args, here.path().to_str().unwrap());

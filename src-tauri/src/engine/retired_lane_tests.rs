@@ -229,7 +229,15 @@ fn a_loser_of_a_promotion_comes_back_from_its_ref() {
     fill(loser);
 
     let report = coordinator
-        .promote_winner(&race.id, &winner.id, None, false, false, &mut allow)
+        .promote_winner_on(
+            crate::harness::host_route::app_route_for_tests(),
+            &race.id,
+            &winner.id,
+            None,
+            false,
+            false,
+            &mut allow,
+        )
         .expect("promote");
 
     assert!(report.merge.merged);
@@ -750,7 +758,15 @@ fn a_lane_with_a_broken_index_is_never_taken_for_a_clean_one() {
     }
 
     let error = coordinator
-        .promote_winner(&race.id, &lane.id, None, false, false, &mut allow)
+        .promote_winner_on(
+            crate::harness::host_route::app_route_for_tests(),
+            &race.id,
+            &lane.id,
+            None,
+            false,
+            false,
+            &mut allow,
+        )
         .unwrap_err();
     assert!(
         error.message().contains("could not be checked"),
@@ -782,7 +798,15 @@ fn a_winner_with_a_change_that_git_does_not_show_is_not_merged_without_it() {
     let main = out(&root, &["rev-parse", "main"]);
 
     let error = coordinator
-        .promote_winner(&race.id, &lane.id, None, false, false, &mut allow)
+        .promote_winner_on(
+            crate::harness::host_route::app_route_for_tests(),
+            &race.id,
+            &lane.id,
+            None,
+            false,
+            false,
+            &mut allow,
+        )
         .unwrap_err();
 
     assert!(error.message().contains("lib.rs"), "{error:?}");
@@ -994,7 +1018,15 @@ fn a_winners_commit_after_the_landing_is_saved() {
     };
 
     let report = coordinator
-        .promote_winner(&race.id, &winner.id, None, true, false, &mut gate)
+        .promote_winner_on(
+            crate::harness::host_route::app_route_for_tests(),
+            &race.id,
+            &winner.id,
+            None,
+            true,
+            false,
+            &mut gate,
+        )
         .expect("promote");
 
     assert!(report.merge.worktree_removed && report.merge.branch_deleted);
@@ -1017,7 +1049,15 @@ fn a_winner_with_nothing_after_the_landing_makes_no_ref() {
     commit_all(&at, "winner");
 
     let report = coordinator
-        .promote_winner(&race.id, &winner.id, None, true, false, &mut allow)
+        .promote_winner_on(
+            crate::harness::host_route::app_route_for_tests(),
+            &race.id,
+            &winner.id,
+            None,
+            true,
+            false,
+            &mut allow,
+        )
         .expect("promote");
 
     assert!(report.merge.worktree_removed && report.merge.branch_deleted);

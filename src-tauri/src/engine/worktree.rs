@@ -6772,7 +6772,8 @@ pub(crate) fn merge_and_teardown_configured(
             gate,
             &|| unchanged_since_merge(&repo, true),
             || {
-                remove_worktree_split(&repo, &worktree_text, true, &mut |_| Ok(()), &mut || {
+                let mut nothing_came = |at: &Path| refuse_changes_at(&repo, &worktree_text, at);
+                remove_worktree_split(&repo, &worktree_text, true, &mut nothing_came, &mut || {
                     remove_with_retry(&repo, &worktree_text, sleep)
                 })
             },
@@ -6907,6 +6908,23 @@ struct IntegrateBranchOutcome {
 /// Canonical locked branch integration path backed by `merge_tree`
 /// (`prepare_with_message`, `verify_in_scratch`, `land`) and multi-holder
 /// `checkout_holders`, falling back to `in_checkout_merge` only when allowed.
+/// A landing that finds itself done is done only when the checkouts of `target`
+/// came along; see [`crate::engine::left_behind`].
+fn refuse_checkout_left_behind(
+    repo: &Path,
+    target: &str,
+    tip: &str,
+) -> Result<(), MergeTeardownError> {
+    match crate::engine::left_behind::checkout_left_behind(repo, target, tip)? {
+        None => Ok(()),
+        Some(behind) => Err(MergeTeardownError::Held {
+            reason: crate::engine::merge_tree::HeldReason::CheckoutDirty,
+            message: behind.message,
+            path: Some(behind.path.display().to_string()),
+        }),
+    }
+}
+
 fn integrate_branch_locked<'a>(
     req: IntegrateBranchRequest<'_>,
     repo_lock: &'a crate::engine::git_writer::RepoMutationLock,
@@ -7124,6 +7142,7 @@ fn integrate_branch_locked<'a>(
                 ),
             });
         }
+        refuse_checkout_left_behind(repo, target, &before_oid)?;
         if let Err(err) = crate::engine::land_proposals::drop_proposal(repo, target, &merged_tip) {
             log::warn!(
                 target: "worktree",
@@ -7153,6 +7172,7 @@ fn integrate_branch_locked<'a>(
     if req.check_six_point {
         let check = verify_branch_integration(repo, branch, target)?;
         if check.is_integrated {
+            refuse_checkout_left_behind(repo, target, &before_oid)?;
             return Ok((
                 IntegrateBranchOutcome {
                     before_oid,
@@ -8299,6 +8319,86 @@ fn settled_note(move_: &Undecided, settled: &Settled) -> Option<String> {
     }
 }
 
+/// A line of `git status`, and the size and age of the file it names.
+type Listed = (String, u64, Option<std::time::SystemTime>);
+
+/// What a worktree holds beside its commit, without what Waylode keeps there.
+#[derive(PartialEq)]
+struct Contents {
+    /// Changed and new files.
+    changed: Vec<Listed>,
+    /// Files git ignores, such as `.env`. An ignored directory is one entry,
+    /// and what goes on in it (a build, say) is not looked at.
+    ignored: Vec<Listed>,
+}
+
+/// The [`Contents`] of the worktree with `record`, whose directory is at `at`.
+fn contents_at(repo: &Path, record: &Path, at: &Path) -> Result<Contents, CommandError> {
+    let text = |path: &Path| {
+        path.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| CommandError::plain(format!("{} is not UTF-8", path.display())))
+    };
+    let (record, tree) = (text(record)?, text(at)?);
+    // Named outright: its `.git` file may be relative, and nothing may start a
+    // file watcher on a directory that is on its way out.
+    let listed = git_text(
+        repo,
+        &[
+            "--no-optional-locks",
+            "--git-dir",
+            &record,
+            "--work-tree",
+            &tree,
+            "-c",
+            "core.quotepath=off",
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v1",
+            "-u",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--ignored=matching",
+        ],
+    )?;
+    let (ignored, changed) = listed
+        .split('\0')
+        .filter_map(|line| Some((line, line.get(3..)?)))
+        .filter(|(_, path)| !path.is_empty() && !is_runtime_state_artifact_path(path))
+        .map(|(line, path)| {
+            let found = std::fs::symlink_metadata(at.join(path))
+                .ok()
+                .filter(|found| !found.is_dir());
+            (
+                line.to_string(),
+                found.as_ref().map_or(0, std::fs::Metadata::len),
+                found.and_then(|found| found.modified().ok()),
+            )
+        })
+        .partition(|(line, ..)| line.starts_with("!!"));
+    Ok(Contents { changed, ignored })
+}
+
+/// Keeps a worktree that was clean and has something in it now. `at` is where
+/// its directory is, moved aside or not.
+fn refuse_changes_at(repo: &Path, worktree_text: &str, at: &Path) -> Result<(), CommandError> {
+    let changed = if at == Path::new(worktree_text) {
+        changed_paths_before_removal(worktree_text)?.0.len()
+    } else {
+        let record = find_own_worktree_record(repo, worktree_text)?
+            .ok_or_else(|| CommandError::plain("git no longer lists the worktree"))?;
+        contents_at(repo, &record, at)?.changed.len()
+    };
+    if changed == 0 {
+        return Ok(());
+    }
+    Err(CommandError::plain(format!(
+        "{changed} file change(s) came into the worktree after the merge"
+    )))
+}
+
 /// Asked once, as late as a worktree can still be put back: with the directory
 /// its files are in now, which is no longer the worktree's own path once they
 /// were moved aside, and so no place to run Git in. `Err` keeps the worktree.
@@ -8339,6 +8439,13 @@ fn try_rename_aside_with(
     // A repository in the worktree that was committed as a link shows no change
     // and has none of the traces above. In place, the removal says why it stays.
     if !force && !submodules_may_hold_work(target, &record).is_ok_and(|may| !may) {
+        return Ok(None);
+    }
+    // What is there now is all that may be there once it was moved.
+    let Ok(before) = contents_at(repo, &record, target) else {
+        return Ok(None);
+    };
+    if !force && !before.changed.is_empty() {
         return Ok(None);
     }
     let Ok(common) = resolve_git_common_dir(repo) else {
@@ -8412,8 +8519,16 @@ fn try_rename_aside_with(
             }
         }
     };
-    // Before the sentinel, which would be a file the worktree did not have.
-    if let Err(e) = last_look(&held.path) {
+    // Before the sentinel, which would be a file the worktree did not have. What
+    // still runs in the directory moved with it and can go on writing there.
+    let looked = last_look(&held.path).and_then(|()| {
+        if contents_at(repo, &record, &held.path)? == before {
+            Ok(())
+        } else {
+            Err("files in it changed while it was being removed".into())
+        }
+    });
+    if let Err(e) = looked {
         return Err(e.wrap(|why| put_back(why.to_string())));
     }
     if held.marker.is_some() {
@@ -11815,7 +11930,10 @@ mod tests {
         crate::test_support::trust_repo(&wt_second);
 
         let before = rev(repo, "refs/heads/main");
-        let mut read_trees = 0usize;
+        let _injected = crate::engine::merge_tree::following::fail_at(
+            1,
+            "injected failure on second target holder",
+        );
         let err = merge_worktree_pipeline_with_gate(
             repo.to_str().unwrap(),
             "feat/two-holder",
@@ -11823,17 +11941,7 @@ mod tests {
             false,
             None,
             true,
-            &mut |argv: &GateArgv<'_>| {
-                if argv.first() == Some(&"read-tree") {
-                    read_trees += 1;
-                    if read_trees == 2 {
-                        return Err(CommandError::plain(
-                            "injected failure on second target holder",
-                        ));
-                    }
-                }
-                Ok(())
-            },
+            &mut |_| Ok(()),
         )
         .expect_err("2nd holder failure must roll back atomically");
         assert!(
@@ -14031,6 +14139,26 @@ some-future-field whatever
         );
     }
 
+    /// The lines of one landing with one checkout: the branch, its way back, and
+    /// the same for the checkout, each asked about before the first one runs.
+    fn assert_there_and_back(asked: &[String]) {
+        let swapped = |line: &str| {
+            let mut words: Vec<&str> = line.split(' ').collect();
+            let last = words.len() - 1;
+            words.swap(last - 1, last);
+            words.join(" ")
+        };
+        let [ahead, back, refresh, read, refresh_back, read_back] = asked else {
+            panic!("{asked:?}");
+        };
+        assert!(ahead.starts_with("update-ref refs/heads/main "), "{ahead}");
+        assert_eq!(*back, swapped(ahead));
+        assert_eq!(refresh, "update-index -q --refresh");
+        assert_eq!(refresh_back, refresh);
+        assert!(read.starts_with("read-tree -m -u "), "{read}");
+        assert_eq!(*read_back, swapped(read));
+    }
+
     /// The gate is asked about what runs, in order, with the worktree's own
     /// branch — and a refusal at any step stops there. It was asked once
     /// about `merge --ff-only main`, a command this never ran.
@@ -14054,7 +14182,7 @@ some-future-field whatever
         .unwrap();
         // `git hook list` runs only on a git that has it (2.54+), once per commit hook.
         asked.retain(|a| !a.starts_with("hook list "));
-        assert_eq!(asked.len(), 7, "{asked:?}");
+        assert_eq!(asked.len(), 10, "{asked:?}");
         assert!(
             asked[0].starts_with("merge-tree --write-tree --name-only --no-messages -z "),
             "{asked:?}"
@@ -14069,10 +14197,9 @@ some-future-field whatever
             asked[2].starts_with("update-ref refs/heads/main "),
             "{asked:?}"
         );
-        assert_eq!(asked[3], "update-index -q --refresh");
-        assert!(asked[4].starts_with("read-tree -m -u "), "{asked:?}");
-        assert_eq!(asked[5], format!("worktree remove --force {wt_path}"));
-        assert_eq!(asked[6], "branch -D feature-x");
+        assert_there_and_back(&asked[2..8]);
+        assert_eq!(asked[8], format!("worktree remove --force {wt_path}"));
+        assert_eq!(asked[9], "branch -D feature-x");
         assert_eq!(commit_parents(repo, "HEAD").len(), 1);
 
         let (dir, wt) = teardown_fixture(None);
@@ -15061,7 +15188,7 @@ some-future-field whatever
         .unwrap();
         // `git hook list` runs only on a git that has it (2.54+), once per commit hook.
         asked.retain(|a| !a.starts_with("hook list "));
-        assert_eq!(asked.len(), 7, "{asked:?}");
+        assert_eq!(asked.len(), 10, "{asked:?}");
         assert!(
             asked[0].starts_with("merge-tree --write-tree --name-only --no-messages -z "),
             "{asked:?}"
@@ -15076,10 +15203,9 @@ some-future-field whatever
             asked[2].starts_with("update-ref refs/heads/main "),
             "{asked:?}"
         );
-        assert_eq!(asked[3], "update-index -q --refresh");
-        assert!(asked[4].starts_with("read-tree -m -u "), "{asked:?}");
-        assert_eq!(asked[5], format!("worktree remove --force {wt_path}"));
-        assert_eq!(asked[6], "branch -d feature-x");
+        assert_there_and_back(&asked[2..8]);
+        assert_eq!(asked[8], format!("worktree remove --force {wt_path}"));
+        assert_eq!(asked[9], "branch -d feature-x");
         let parents = commit_parents(repo, "HEAD");
         assert_eq!(parents, vec![result.before_oid.clone(), branch_tip]);
         assert!(result.worktree_removed && result.branch_deleted);
@@ -18116,7 +18242,8 @@ some-future-field whatever
         assert_eq!(said, "ready\n");
         let waiter = std::thread::spawn(move || program.wait().unwrap());
 
-        let merged = merge_worktree_pipeline(
+        let merged = merge_worktree_pipeline_on(
+            merge_tool(),
             repo.to_str().unwrap(),
             "feat/late",
             Some("main"),
@@ -18511,6 +18638,94 @@ some-future-field whatever
             );
             std::fs::remove_dir_all(&beside).unwrap();
         }
+    }
+
+    /// A process whose directory was moved aside goes on writing there. What it
+    /// writes before the record goes puts the worktree back, forced or not.
+    #[test]
+    fn a_file_written_into_a_lane_on_its_way_out_puts_it_back() {
+        for (force, dirty) in [(false, false), (true, false), (true, true)] {
+            let (dir, wt) = teardown_fixture(None);
+            let lane = wt.path().to_str().unwrap().to_string();
+            if dirty {
+                std::fs::write(wt.path().join("known.txt"), "known\n").unwrap();
+            }
+            let kept = try_rename_aside(dir.path(), &lane, force, &mut |aside| {
+                std::fs::write(aside.join("late.txt"), "late\n").unwrap();
+                Ok(())
+            })
+            .err()
+            .expect("the late file was taken away with the lane");
+            assert!(
+                kept.message().contains("was put back"),
+                "{}",
+                kept.message()
+            );
+            assert_eq!(
+                std::fs::read_to_string(wt.path().join("late.txt")).unwrap(),
+                "late\n"
+            );
+            // A second try knows the file; only force takes it.
+            let again = try_rename_aside(dir.path(), &lane, force, &mut |_| Ok(())).unwrap();
+            assert_eq!(again.is_some(), force);
+        }
+    }
+
+    /// Git takes ignored files along without a word. One that came in while the
+    /// lane was being removed is somebody's, and is kept with it.
+    #[test]
+    fn an_ignored_file_written_into_a_lane_on_its_way_out_is_kept() {
+        for force in [false, true] {
+            let (dir, wt) = teardown_fixture(None);
+            let lane = wt.path().to_str().unwrap().to_string();
+            std::fs::write(dir.path().join(".git/info/exclude"), "*.env\nout/\n").unwrap();
+            std::fs::write(wt.path().join("known.env"), "known\n").unwrap();
+            std::fs::create_dir(wt.path().join("out")).unwrap();
+            std::fs::write(wt.path().join("out/a.o"), "a").unwrap();
+            let kept = try_rename_aside(dir.path(), &lane, force, &mut |aside| {
+                std::fs::write(aside.join("late.env"), "late\n").unwrap();
+                Ok(())
+            })
+            .err()
+            .expect("the late file was taken away with the lane");
+            assert!(
+                kept.message().contains("was put back"),
+                "{}",
+                kept.message()
+            );
+            assert_eq!(
+                std::fs::read_to_string(wt.path().join("late.env")).unwrap(),
+                "late\n"
+            );
+            // What was there before goes with the lane, and so does a build's output.
+            let gone = try_rename_aside(dir.path(), &lane, force, &mut |aside| {
+                std::fs::write(aside.join("out/b.o"), "b").unwrap();
+                Ok(())
+            })
+            .unwrap();
+            assert!(gone.is_some());
+        }
+    }
+
+    /// The merge checked an empty list, so a file that came in just before the
+    /// rename is not one a person agreed to lose.
+    #[test]
+    fn a_merged_lane_with_a_new_file_is_not_forced_away() {
+        let (dir, wt) = teardown_fixture(None);
+        let lane = wt.path().to_str().unwrap().to_string();
+        std::fs::write(wt.path().join("late.txt"), "late\n").unwrap();
+        let kept = try_rename_aside(dir.path(), &lane, true, &mut |at| {
+            refuse_changes_at(dir.path(), &lane, at)
+        })
+        .err()
+        .expect("the late file was forced away with the lane");
+        assert!(
+            kept.message().contains("after the merge"),
+            "{}",
+            kept.message()
+        );
+        assert!(wt.path().join("late.txt").exists());
+        refuse_changes_at(dir.path(), &lane, wt.path()).unwrap_err();
     }
 
     /// The put-back that fails after the record is gone (the second step of

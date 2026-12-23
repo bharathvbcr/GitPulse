@@ -435,7 +435,8 @@ mod marked {
             "waylode_worktree_merge_batch",
             &json!({
                 "repo_path": repo, "target_branch": "main",
-                "lanes": [{ "branch": "lane" }], "remove_worktrees": true,
+                "lanes": [{ "branch": "lane", "verify_in_scratch": false }],
+                "remove_worktrees": true,
             }),
         )
         .unwrap();

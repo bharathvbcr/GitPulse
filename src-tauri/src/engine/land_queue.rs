@@ -6479,6 +6479,10 @@ impl LandQueueRegistry {
                     message: e.into_message(),
                 })?
             {
+                if let Some(behind) = left_behind_step(repo, target_branch, tip)? {
+                    steps.push((orig_idx, behind));
+                    continue;
+                }
                 steps.push((
                     orig_idx,
                     StepResult::AlreadyLanded {
@@ -6490,6 +6494,10 @@ impl LandQueueRegistry {
             }
 
             if !req.squash && quarantine.is_ancestor(&req.source_oid, &cur)? {
+                if let Some(behind) = left_behind_step(repo, target_branch, tip)? {
+                    steps.push((orig_idx, behind));
+                    continue;
+                }
                 steps.push((
                     orig_idx,
                     StepResult::AlreadyLanded {
@@ -6848,7 +6856,10 @@ impl LandQueueRegistry {
                     green_ref_note: landed.green_ref_note,
                 }
             }
-            Err(IntegrateFailure::Refused { message }) if message.contains("changed while") => {
+            Err(IntegrateFailure::Refused { message })
+                if message
+                    .starts_with(&crate::engine::merge_tree::target_changed(target_branch)) =>
+            {
                 let _ = abort_land_intent(repo, &invocation_id);
                 PublishOutcome::LostCas(message)
             }
@@ -7213,6 +7224,25 @@ impl AttemptState {
             .unwrap_or(0)
             == 0
     }
+}
+
+/// What a lane that is on `target` already gets instead of "landed" while a
+/// checkout of `target` is behind it; see [`crate::engine::left_behind`].
+fn left_behind_step(repo: &Path, target: &str, tip: &str) -> Result<Option<StepResult>, LandError> {
+    let behind =
+        crate::engine::left_behind::checkout_left_behind(repo, target, tip).map_err(|e| {
+            LandError::Failed {
+                message: e.into_message(),
+            }
+        })?;
+    Ok(behind.map(|behind| StepResult::Fail {
+        err: LandError::Held {
+            reason: HeldReason::CheckoutDirty,
+            message: behind.message,
+            path: Some(behind.path.display().to_string()),
+        },
+        tip_independent: true,
+    }))
 }
 
 enum StepResult {
@@ -10902,9 +10932,15 @@ fn submit_with_plan_inner_with_spawner(
         if spawn_worker {
             let worker_registry = registry.clone();
             let worker_lane = Arc::clone(&lane);
+            #[cfg(test)]
+            let held = crate::harness::sidecar::test_serial_held_here();
             if let Err(e) = spawn_worker_fn(
                 format!("land-queue-{}", key.target_branch),
-                Box::new(move || LandQueueRegistry::run_lane(worker_registry, worker_lane)),
+                Box::new(move || {
+                    #[cfg(test)]
+                    let _lent = crate::harness::sidecar::lend_test_serial(held);
+                    LandQueueRegistry::run_lane(worker_registry, worker_lane)
+                }),
             ) {
                 inner.lanes.remove(&key);
                 if let Some(ks) = prev_key_state {
@@ -11007,10 +11043,17 @@ fn enqueue_entry(
     if spawn_worker {
         let worker_registry = registry.clone();
         let worker_lane = Arc::clone(&lane);
+        // The worker asks the gate for a test that holds the lock and waits.
+        #[cfg(test)]
+        let held = crate::harness::sidecar::test_serial_held_here();
         if let Err(e) = crate::supervisor::spawn_one_of_many(
             format!("land-queue-{}", key.target_branch),
             "land queue",
-            move || LandQueueRegistry::run_lane(worker_registry, worker_lane),
+            move || {
+                #[cfg(test)]
+                let _lent = crate::harness::sidecar::lend_test_serial(held);
+                LandQueueRegistry::run_lane(worker_registry, worker_lane)
+            },
         ) {
             inner.lanes.remove(&key);
             if let Some(ks) = prev_key_state {
@@ -11593,6 +11636,33 @@ mod tests {
         let retry3 = registry.submit(req).unwrap();
         assert!(retry3.already_landed);
         assert_eq!(retry3.reverted_by, None);
+    }
+
+    /// A landing cut off after the branch moved leaves the checkout behind. The
+    /// retry finds the commit on the target and must not call that landed.
+    #[test]
+    fn a_retried_land_is_not_done_while_the_checkout_is_behind() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let source_oid = make_branch_commit(repo, "lane-r", "feature.txt", "feature\n", &base);
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            passing_scratch_verifier(),
+        ));
+        let mut req = app_request(repo, "lane-r", "main", &source_oid);
+        req.squash = true;
+        registry.submit(req.clone()).unwrap();
+        git(repo, &["read-tree", &base]);
+
+        let refused = registry.submit(req.clone()).unwrap_err();
+        let LandError::Held { message, .. } = &refused else {
+            panic!("{refused:?}");
+        };
+        assert!(message.contains("feature.txt"), "{message}");
+
+        git(repo, &["restore", "--staged", "--worktree", "--", "."]);
+        assert!(registry.submit(req).unwrap().already_landed);
     }
 
     /// Required Test 3:
@@ -22839,9 +22909,9 @@ exit 0
                 window: Duration::from_millis(5),
                 ..LandQueueConfig::default()
             }));
-            let mut r1 = LandRequest::new(repo, "sh-1", "integration", &b1);
+            let mut r1 = app_request(repo, "sh-1", "integration", &b1);
             r1.verify_in_scratch = false;
-            let mut r2 = LandRequest::new(repo, "sh-2", "integration", &b2);
+            let mut r2 = app_request(repo, "sh-2", "integration", &b2);
             r2.verify_in_scratch = false;
             let outcomes = registry.submit_batch(vec![r1, r2]);
             assert!(outcomes.iter().all(|o| o.is_ok()), "{outcomes:?}");
@@ -22874,9 +22944,9 @@ exit 0
                 window: Duration::from_millis(5),
                 ..LandQueueConfig::default()
             }));
-            let mut r1 = LandRequest::new(repo, "rp-1", "integration", &b1);
+            let mut r1 = app_request(repo, "rp-1", "integration", &b1);
             r1.verify_in_scratch = false;
-            let mut r2 = LandRequest::new(repo, "rp-2", "integration", &b2);
+            let mut r2 = app_request(repo, "rp-2", "integration", &b2);
             r2.verify_in_scratch = false;
             let outcomes = registry.submit_batch(vec![r1, r2]);
             assert!(outcomes.iter().all(|o| o.is_ok()), "{outcomes:?}");
@@ -22898,9 +22968,9 @@ exit 0
                 window: Duration::from_millis(5),
                 ..LandQueueConfig::default()
             }));
-            let mut r1 = LandRequest::new(repo, "rs-1", "integration", &b1);
+            let mut r1 = app_request(repo, "rs-1", "integration", &b1);
             r1.verify_in_scratch = false;
-            let mut r2 = LandRequest::new(repo, "rs-2", "integration", &b2);
+            let mut r2 = app_request(repo, "rs-2", "integration", &b2);
             r2.verify_in_scratch = false;
             let outcomes = registry.submit_batch(vec![r1, r2]);
             match &outcomes[0] {
@@ -22935,9 +23005,9 @@ exit 0
                 window: Duration::from_millis(5),
                 ..LandQueueConfig::default()
             }));
-            let mut r1 = LandRequest::new(repo, "gp-1", "integration", &b1);
+            let mut r1 = app_request(repo, "gp-1", "integration", &b1);
             r1.verify_in_scratch = false;
-            let mut r2 = LandRequest::new(repo, "gp-2", "integration", &b2);
+            let mut r2 = app_request(repo, "gp-2", "integration", &b2);
             r2.verify_in_scratch = false;
             let outcomes = registry.submit_batch(vec![r1, r2]);
             assert!(outcomes.iter().all(|o| o.is_ok()), "{outcomes:?}");
@@ -23013,7 +23083,7 @@ exit 0
                 assert_eq!(report.hydrated, 1);
             }
 
-            let mut req = LandRequest::new(repo, "feat/claimed", "integration", &source);
+            let mut req = app_request(repo, "feat/claimed", "integration", &source);
             req.verify_in_scratch = false;
             req.squash = true;
             let landed = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()))

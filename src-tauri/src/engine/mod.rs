@@ -24,6 +24,7 @@ pub mod handoff;
 pub(crate) mod index_notes;
 pub mod land_proposals;
 pub mod land_queue;
+pub(crate) mod left_behind;
 pub mod lfs;
 pub mod maintenance;
 pub mod merge_tree;

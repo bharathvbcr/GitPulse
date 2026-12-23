@@ -2406,7 +2406,7 @@ mod tests {
             Some("main"),
             &lanes,
             true,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("worktree_merge_batch_guarded");
 
