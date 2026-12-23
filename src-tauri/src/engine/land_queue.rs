@@ -4035,7 +4035,7 @@ impl LandQueueRegistry {
                                 branches: slot_branches,
                                 state: "published".to_string(),
                                 base_tip: Some(base_tip),
-                                candidate_tip: Some(ready.cur_tip),
+                                candidate_tip: Some(ready.cur_tip.clone()),
                             }],
                             speculative_hits,
                             0,
@@ -22554,7 +22554,7 @@ exit 0
             ),
         ] {
             let lanes = LaneSet::new(3);
-            let asked: Arc<Mutex<Vec<(HostRoute, Vec<String>)>>> = Arc::default();
+            let asked = Arc::new(Mutex::new(Vec::<(HostRoute, Vec<String>)>::new()));
             let record = Arc::clone(&asked);
             let mut reqs = lanes.requests("train").into_iter();
             let mut with_routes = |routes: &[HostRoute]| -> Vec<LandRequest> {
