@@ -2366,6 +2366,7 @@ fn an_interrupted_restack_is_reported_and_never_continued() {
         pid,
         pid_start_ns: Some(1),
         pid_identity: None,
+        stack_before: Vec::new(),
     };
     std::fs::write(
         store.dir.join(format!("{}.json", record.id)),

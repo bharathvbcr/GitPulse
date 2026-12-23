@@ -12281,7 +12281,7 @@ mod tests {
                 "onto": "main",
                 "fork_point": fork_point,
             });
-            handle_stack_restack(serde_json::from_value(args).unwrap())
+            handle_stack_restack(parse("waylode_stack_restack", &args).unwrap())
         };
         let proposed = ask(&base[..10]).unwrap();
         assert_eq!(
@@ -12294,7 +12294,7 @@ mod tests {
         std::fs::write(gitpulse.join("stacks.json"), "not json").unwrap();
         ask(&base).unwrap_err();
         let args = json!({ "repo_path": repo_path });
-        handle_stack_info(serde_json::from_value(args).unwrap()).unwrap_err();
+        handle_stack_info(parse("waylode_stack_info", &args).unwrap()).unwrap_err();
     }
 
     /// A resource `uri` is echoed in the document and in every error about it,
