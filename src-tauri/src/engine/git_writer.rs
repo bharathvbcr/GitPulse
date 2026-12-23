@@ -732,8 +732,9 @@ pub enum AutoFetchOutcome {
 }
 
 /// The argv, program included, of an automatic fetch. No `--prune`: an
-/// unattended run only adds remote-tracking refs, never removes one.
-pub const AUTO_FETCH_ARGV: [&str; 4] = ["git", "fetch", "--all", "--quiet"];
+/// unattended run only adds remote-tracking refs, never removes one. Nor a
+/// tag: see [`GitWriter::fetch_argv`] on `--no-prune-tags`.
+pub const AUTO_FETCH_ARGV: [&str; 5] = ["git", "fetch", "--all", "--no-prune-tags", "--quiet"];
 
 /// An automatic fetch holds the repository's mutation lock while it runs,
 /// so it gets a short deadline: a slow network must not keep a user's
@@ -3882,9 +3883,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if options.tags {
             argv.push("--tags".to_string());
         }
-        if options.prune_tags {
-            argv.push("--prune-tags".to_string());
-        }
+        // Said either way: `fetch.pruneTags` or `remote.<name>.pruneTags` in
+        // someone's git config would otherwise delete never-pushed tags on a
+        // fetch that asked nobody.
+        argv.push(
+            if options.prune_tags {
+                "--prune-tags"
+            } else {
+                "--no-prune-tags"
+            }
+            .to_string(),
+        );
         if let Some(deepen) = options.deepen {
             argv.push("--deepen".to_string());
             argv.push(deepen.to_string());
@@ -13680,6 +13689,29 @@ mod tests {
         );
     }
 
+    /// Git's own settings can ask for tag pruning. No fetch the app runs may
+    /// follow them unasked, the unattended one least of all.
+    #[test]
+    fn a_git_config_that_prunes_tags_deletes_none_on_an_ordinary_fetch() {
+        let (local, _origin) = diverged_clone();
+        let repo = local.path();
+        for key in ["fetch.pruneTags", "remote.origin.pruneTags", "fetch.prune"] {
+            git_text(repo, &["config", key, "true"]).unwrap();
+        }
+        git_text(repo, &["tag", "never-pushed"]).unwrap();
+        let path = repo_path(&local);
+        GitWriter::fetch(&path, Some("origin")).unwrap();
+        GitWriter::fetch(&path, None).unwrap();
+        assert_eq!(
+            GitWriter::auto_fetch(&path).unwrap(),
+            AutoFetchOutcome::Fetched
+        );
+        assert_eq!(
+            git_text(repo, &["tag", "--list"]).unwrap().trim(),
+            "never-pushed"
+        );
+    }
+
     #[test]
     fn fetch_options_validate_rejects_invalid_and_contradictory_flags() {
         assert!(FetchOptions::default().validate().is_ok());
@@ -13727,11 +13759,11 @@ mod tests {
     fn fetch_argv_preserves_defaults_and_maps_all_five_options() {
         assert_eq!(
             GitWriter::fetch_argv(None, &FetchOptions::default()),
-            ["git", "fetch", "--all", "--prune"]
+            ["git", "fetch", "--all", "--prune", "--no-prune-tags"]
         );
         assert_eq!(
             GitWriter::fetch_argv(Some("origin"), &FetchOptions::default()),
-            ["git", "fetch", "origin"]
+            ["git", "fetch", "--no-prune-tags", "origin"]
         );
         assert_eq!(
             GitWriter::fetch_argv(
@@ -13741,7 +13773,7 @@ mod tests {
                     ..FetchOptions::default()
                 },
             ),
-            ["git", "fetch", "--all"]
+            ["git", "fetch", "--all", "--no-prune-tags"]
         );
         // Git ignores --prune-tags unless --prune is also present.
         assert_eq!(
@@ -13787,7 +13819,7 @@ mod tests {
                     ..FetchOptions::default()
                 },
             ),
-            ["git", "fetch", "--unshallow", "origin"]
+            ["git", "fetch", "--no-prune-tags", "--unshallow", "origin"]
         );
     }
 
