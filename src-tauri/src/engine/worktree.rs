@@ -9234,7 +9234,16 @@ pub fn check_branch_locked_in(repo: &Path, branch: &str) -> Result<Option<String
             crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
         )
     };
-    if branch == "archive" || branch.starts_with("archive/") {
+    let ignore_case = crate::engine::land_queue::branch_names_ignore_case(repo);
+    let fold = |name: &str| {
+        if ignore_case {
+            name.to_lowercase()
+        } else {
+            name.to_string()
+        }
+    };
+    let folded = fold(branch);
+    if folded == "archive" || folded.starts_with("archive/") {
         return Ok(Some(locked_reason()));
     }
     let configured = crate::engine::deadbranch::locked_branch_config_values(repo)?;
@@ -9246,9 +9255,15 @@ pub fn check_branch_locked_in(repo: &Path, branch: &str) -> Result<Option<String
         .map(|value| format!("refs/heads/{value}"))
         .collect();
     let mut args = vec!["for-each-ref", "--format=%(refname)"];
+    if ignore_case {
+        args.push("--ignore-case");
+    }
     args.extend(patterns.iter().map(String::as_str));
-    let full_ref = format!("refs/heads/{branch}");
-    if git_text(repo, &args)?.lines().any(|line| line == full_ref) {
+    let full_ref = format!("refs/heads/{folded}");
+    if git_text(repo, &args)?
+        .lines()
+        .any(|line| fold(line) == full_ref)
+    {
         return Ok(Some(locked_reason()));
     }
     Ok(None)
