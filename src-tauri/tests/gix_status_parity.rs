@@ -568,7 +568,6 @@ fn cases() -> Vec<Case> {
         c("submodule_new_commit", submodule_new_commit),
         c("submodule_modified_content", submodule_modified_content),
         c("submodule_untracked_content", submodule_untracked_content),
-        c("sparse_cone", sparse_cone),
         c("case_rename_staged", case_rename_staged),
         c("case_rename_on_disk_only", case_rename_on_disk_only),
         c("crlf_autocrlf_true_clean", crlf_autocrlf_true_clean),
@@ -788,4 +787,45 @@ fn unsupported_features_fall_back_cleanly_through_get_status() {
     let gl_statuses = GitReader::get_status(bare_gl_repo.to_str().expect("utf8"))
         .expect("GitReader::get_status must succeed via fallback on unregistered gitlink");
     assert!(gl_statuses.iter().any(|s| s.path == "sub"));
+}
+
+/// gix skips every entry outside a sparse cone, an edited file that is on disk
+/// there included, so a sparse checkout is read through git.
+#[test]
+fn sparse_checkout_triggers_fallback_and_get_status_succeeds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = sparse_cone(dir.path());
+    write(&repo, "dir/d.txt", &body("edited outside the cone"));
+    assert!(
+        porcelain_v1_z_for_test(&repo)
+            .expect("gix status must not error")
+            .is_none(),
+        "a sparse checkout must trigger Fallback"
+    );
+    let rows = GitReader::get_status(repo.to_str().expect("utf8"))
+        .expect("GitReader::get_status must succeed via fallback on a sparse checkout");
+    for path in ["inside/i.txt", "inside/new.txt", "dir/d.txt"] {
+        assert!(rows.iter().any(|row| row.path == path), "{path}: {rows:?}");
+    }
+}
+
+/// A tracked database is compared by git: gix would open and close it here,
+/// which drops the locks of a program using it.
+#[test]
+fn a_tracked_database_triggers_fallback_and_get_status_succeeds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = init(dir.path());
+    write(&repo, "app.db", "one\n");
+    git(&repo, &["add", "app.db"]);
+    git(&repo, &["commit", "-q", "-m", "database"]);
+    write(&repo, "app.db", "two and more\n");
+    assert!(
+        porcelain_v1_z_for_test(&repo)
+            .expect("gix status must not error")
+            .is_none(),
+        "a tracked database must trigger Fallback"
+    );
+    let rows = GitReader::get_status(repo.to_str().expect("utf8"))
+        .expect("GitReader::get_status must succeed via fallback on a tracked database");
+    assert!(rows.iter().any(|row| row.path == "app.db"), "{rows:?}");
 }
