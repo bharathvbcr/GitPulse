@@ -380,21 +380,23 @@ fn a_restack_by_hand_that_is_killed_is_reported_and_can_be_undone() {
 
 /// The branches have moved, and only then the stack's record cannot be written. That
 /// was an error, and the view put "No branch was moved." behind it.
+#[cfg(unix)]
 #[test]
 fn a_failure_after_the_move_is_a_note_and_not_a_refusal() {
+    use super::super::post_land_restack::tests::wrapped_git;
     let (repo, base) = with_work_in_progress();
     let old = repo.tip("feat/b");
     let shown = plan(repo.path(), "feat/b", "main", &base).unwrap();
-    let damaged = Checks {
-        gate: &|command| {
-            if command.contains(&"update-ref") {
-                std::fs::write(repo.path().join(".git/gitpulse/stacks.json"), "not json").unwrap();
-            }
-            Ok(())
-        },
-        worktree_free: &|_| Ok(()),
-    };
-    let done = apply(repo.arg(), repo.path(), &shown, &damaged).unwrap();
+    // When the checkout follows, the branches have moved. Any earlier, and it is refused:
+    // what the stack knew before is read then, for the undo.
+    let (_dir, path) = wrapped_git(&format!(
+        r#"case " $* " in *" read-tree "*) echo "not json" > '{}';; esac"#,
+        repo.path().join(".git/gitpulse/stacks.json").display()
+    ));
+    let done = crate::engine::git_cli::with_test_git_path(&path, || {
+        apply(repo.arg(), repo.path(), &shown, &FREE)
+    })
+    .unwrap();
     assert_ne!(repo.tip("feat/b"), old);
     assert_eq!(done.moved.len(), 2);
     let note = done.note.expect("it says what is missing");
