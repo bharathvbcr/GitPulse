@@ -81,8 +81,6 @@ const DERIVED_ARGV = Object.freeze({
   cmd_remove_worktree: "worktree argv is built in engine::worktree, not git_writer",
   cmd_lock_worktree: "worktree argv is built in engine::worktree, not git_writer",
   cmd_unlock_worktree: "worktree argv is built in engine::worktree, not git_writer",
-  cmd_move_worktree: "worktree argv is built in engine::worktree, not git_writer",
-  cmd_repair_worktree: "worktree argv is built in engine::worktree, not git_writer",
   cmd_prune_worktree: "worktree argv is built in engine::worktree, not git_writer",
   cmd_worktree_merge_teardown: "worktree merge-teardown argv is built in engine::worktree, not git_writer",
   cmd_deadbranch_clean: "clean_mutation_argv in engine::deadbranch builds each git branch -d/-D and git push --delete; clean_branches_with_gate authorizes every line before the first delete",
