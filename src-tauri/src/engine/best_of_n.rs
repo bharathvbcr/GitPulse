@@ -34,7 +34,6 @@ use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 #[cfg(feature = "gui")]
 use crate::ipc_error::IpcError;
-use crate::procguard::LockedSpawn;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -3314,7 +3313,7 @@ pub fn validate_supported_provider(provider: &str) -> Result<&'static str, Comma
 /// builds (zero GUI/Tauri dependencies).
 ///
 /// Spawns `claude` or `codex` (or a test/operator override binary) inside the
-/// candidate worktree via [`LockedSpawn`], tracks duration and exit status on
+/// candidate worktree via [`crate::procguard::spawn`], tracks duration and exit status on
 /// a background waiter thread, and supports clean cancellation via
 /// [`ActiveCandidateHandle`].
 pub struct CliCandidateLauncher {
@@ -3396,13 +3395,18 @@ impl CandidateLauncher for CliCandidateLauncher {
         }
 
         let started_at = Instant::now();
-        let child = cmd.spawn_locked().map_err(|e| {
+        let (child, registration) = crate::procguard::spawn(
+            &mut cmd,
+            "Best-of-N candidate",
+            crate::procguard::Ownership::Owned,
+        )
+        .map_err(|e| {
             CommandError::plain(format!(
                 "Failed to spawn headless Best-of-N candidate '{program}': {e}"
             ))
         })?;
         let pid = child.id();
-        let child_slot = Arc::new(Mutex::new(Some(child)));
+        let child_slot = Arc::new(Mutex::new(Some((child, registration))));
         let child_for_wait = Arc::clone(&child_slot);
         let child_for_stop = Arc::clone(&child_slot);
         let cand_id = req.candidate_id.clone();
@@ -3416,10 +3420,10 @@ impl CandidateLauncher for CliCandidateLauncher {
                         let mut guard = child_for_wait
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let Some(c) = guard.as_mut() else {
+                        let Some((child, registration)) = guard.as_mut() else {
                             return;
                         };
-                        c.try_wait()
+                        registration.poll(|| child.try_wait())
                     };
                     match poll {
                         Ok(Some(st)) => {
@@ -3453,9 +3457,12 @@ impl CandidateLauncher for CliCandidateLauncher {
                 let mut guard = child_for_stop
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(mut c) = guard.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
+                if let Some((mut child, registration)) = guard.take() {
+                    // The agent's whole process group: its tools must not go on
+                    // writing in a worktree the race has given up.
+                    if let Err(e) = registration.stop_and_reap(&mut child, Duration::ZERO) {
+                        log::warn!("could not stop Best-of-N candidate pid {pid}: {e}");
+                    }
                 }
             },
         ))
@@ -5187,6 +5194,53 @@ mod tests {
         assert!(naming_saved_refs(failed(), &refs)
             .message()
             .contains(&refs[0]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_cli_candidate_ends_what_its_agent_started() {
+        let (_dir, root) = init_repo();
+        let bin = tempfile::tempdir().unwrap();
+        let pids = bin.path().join("pids");
+        let agent = crate::test_support::write_path_stub(
+            bin.path(),
+            "agent",
+            &format!(
+                "#!/bin/sh\nsleep 60 &\necho \"$$ $!\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nwait\n",
+                pids.display()
+            ),
+            "",
+        );
+        let handle = CliCandidateLauncher::with_program_override(agent.to_string_lossy())
+            .launch(
+                CandidateLaunchRequest {
+                    race_id: "race".into(),
+                    candidate_id: "cand-1".into(),
+                    repo_path: root.to_string_lossy().into_owned(),
+                    worktree_path: root.to_string_lossy().into_owned(),
+                    provider: "claude".into(),
+                    model: None,
+                    prompt: "work".into(),
+                    consent: CandidateConsent(()),
+                },
+                Box::new(|_| {}),
+            )
+            .unwrap();
+        let started = crate::test_support::wait_until(Duration::from_secs(10), || pids.exists());
+        let pids: Vec<u32> = std::fs::read_to_string(&pids)
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        handle.terminate();
+        assert!(started, "the agent never started");
+        assert_eq!(pids.len(), 2);
+        for pid in pids {
+            assert!(
+                crate::test_support::wait_gone(pid, Duration::from_secs(5)),
+                "{pid} outlived the candidate it belonged to"
+            );
+        }
     }
 
     #[cfg(unix)]

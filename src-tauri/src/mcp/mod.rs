@@ -17224,7 +17224,7 @@ mod tests {
             ),
             (
                 "waylode_best_of_n_start",
-                best_of_n_start_arguments(repo, "probe"),
+                best_of_n_start_arguments(&repo, "probe"),
             ),
             (
                 "waylode_best_of_n_verify",
