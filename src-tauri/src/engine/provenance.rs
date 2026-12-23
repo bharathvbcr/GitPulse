@@ -685,7 +685,7 @@ fn write_trailer_sessions(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let existing = noted_commits(repo, SESSION_NOTES_REF)?;
-    let committer = git(repo, &["var", "GIT_COMMITTER_IDENT"])?;
+    let committer = crate::engine::git_cli::git_text(repo, &["var", "GIT_COMMITTER_IDENT"])?;
     let words = "Notes added by Waylode from commit trailers\n";
     let mut stream = format!(
         "commit {SESSION_NOTES_REF}\ncommitter {}\ndata {}\n{words}",
