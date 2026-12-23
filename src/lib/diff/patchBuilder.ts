@@ -248,6 +248,9 @@ export function serializeSelectivePatch(filePatch: FilePatch, isStaging: boolean
   patchBuffer.push(unifiedPathHeader("---", "a", filePatch.old_path));
   patchBuffer.push(unifiedPathHeader("+++", "b", filePatch.new_path));
 
+  /** Lines the hunks written so far add to the text being changed, less those they remove. */
+  let shift = 0;
+
   for (const hunk of filePatch.hunks) {
     const rows: Array<{ sign: string; line: UnifiedDiffLine }> = [];
     let oldCount = 0;
@@ -303,7 +306,18 @@ export function serializeSelectivePatch(filePatch: FilePatch, isStaging: boolean
     }
 
     if (rows.length > 0) {
-      patchBuffer.push(`@@ -${hunk.old_start},${oldCount} +${hunk.new_start},${newCount} @@\n`);
+      // Git looks for a hunk first at its "+" start and takes any copy of its
+      // lines it meets. The diff's own "+" start counts every earlier hunk, the
+      // unselected ones too, so it would point at the wrong copy of a repeated
+      // block. Both starts come from the side this patch is applied to: the
+      // diff's old side when staging, its new side when unstaging.
+      const start = isStaging ? hunk.old_start : hunk.new_start;
+      const linesBefore = oldCount > 0 ? Math.max(0, start - 1) : start;
+      const startOf = (before: number, count: number) => (count > 0 ? before + 1 : before);
+      patchBuffer.push(
+        `@@ -${startOf(linesBefore, oldCount)},${oldCount} +${startOf(linesBefore + shift, newCount)},${newCount} @@\n`,
+      );
+      shift += newCount - oldCount;
       patchBuffer.push(renderRows(rows));
     }
   }
