@@ -205,7 +205,6 @@ describe("array operations on $repoStore", () => {
     "lib/components/WorkView.svelte": 1,
     "lib/components/WorkspaceActions.svelte": 1,
     "lib/components/WorktreesPanel.svelte": 3,
-    "lib/components/files/FileTreePanel.svelte": 1,
     "lib/components/pulse/PulseView.svelte": 1,
   };
 

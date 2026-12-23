@@ -1482,6 +1482,48 @@ pub fn require(repo: &Path) -> Result<(), CommandError> {
     require_identified(repo, false).map(|_| ())
 }
 
+/// Proof token that a Git repository checkout root has passed [`require`]
+/// (explicit human approval or trusted folder membership — never inert-only
+/// admission).
+///
+/// Because `TrustedRepoRoot` can only be constructed by
+/// [`TrustedRepoRoot::require`], downstream launch orchestration
+/// ([`crate::preflight_policy::LaunchCoordinator::enforce_launch_gate`]) and
+/// collision-gate shim materialization accept `&TrustedRepoRoot` so missing a
+/// trust check is a compile error rather than a runtime gap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedRepoRoot {
+    root: PathBuf,
+    common_dir: PathBuf,
+}
+
+impl TrustedRepoRoot {
+    /// Verifies repository trust via [`require`] and returns a canonicalized
+    /// admission token for `repo`.
+    pub fn require(repo: &Path) -> Result<Self, CommandError> {
+        let (verified, _scope) = require_identified(repo, false)?;
+        Ok(Self {
+            root: verified.checkout.path,
+            common_dir: verified.common_dir.path,
+        })
+    }
+
+    /// Returns the canonicalized repository checkout root path.
+    pub fn path(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the canonicalized repository checkout root as a UTF-8 string.
+    pub fn path_str(&self) -> std::borrow::Cow<'_, str> {
+        self.root.to_string_lossy()
+    }
+
+    /// Returns the canonicalized common Git directory (`<git-common-dir>`).
+    pub fn common_dir(&self) -> &Path {
+        &self.common_dir
+    }
+}
+
 /// Require enough for Git and Waylode's read tools: a person's approval, or an
 /// inert repository (its own Git files name no program to run).
 ///

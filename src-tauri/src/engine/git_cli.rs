@@ -974,6 +974,14 @@ fn git_command_for_scope(
     cmd
 }
 
+/// The `git` that [`git_command`] starts now, to name it to a person.
+pub(crate) fn git_program() -> String {
+    git_command(None, &[])
+        .get_program()
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn git_command_with_env(
     repo: Option<&Path>,
     args: &[&str],
@@ -1608,18 +1616,14 @@ pub(crate) fn git_spawn_quarantined_streaming(
     super::process::spawn_streaming(&mut command, &label, timeout)
 }
 
-/// Appends `extra` to an optional existing `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+/// Appends `extra` (a single directory or a platform-delimited list of
+/// directories) to an optional existing `GIT_ALTERNATE_OBJECT_DIRECTORIES`
 /// value using the platform path-list separator (`:` on Unix, `;` on Windows)
 /// without overwriting any caller- or parent-provided alternates.
 pub(crate) fn join_alternate_object_dirs(
     existing: Option<&std::ffi::OsStr>,
-    extra: &Path,
+    extra: impl AsRef<std::ffi::OsStr>,
 ) -> Result<std::ffi::OsString, CommandError> {
-    #[cfg(windows)]
-    let plain_extra = extra.to_str().and_then(simplified_windows_path);
-    #[cfg(windows)]
-    let extra = plain_extra.as_deref().map(Path::new).unwrap_or(extra);
-
     let mut dirs: Vec<PathBuf> = existing
         .filter(|v| !v.is_empty())
         .map(std::env::split_paths)
@@ -1627,25 +1631,35 @@ pub(crate) fn join_alternate_object_dirs(
         .flatten()
         .filter(|p| !p.as_os_str().is_empty())
         .collect();
-    dirs.push(extra.to_path_buf());
+    for dir in std::env::split_paths(extra.as_ref()).filter(|p| !p.as_os_str().is_empty()) {
+        #[cfg(windows)]
+        let dir = dir
+            .to_str()
+            .and_then(simplified_windows_path)
+            .map(PathBuf::from)
+            .unwrap_or(dir);
+        dirs.push(dir);
+    }
     std::env::join_paths(dirs)
         .map_err(|e| CommandError::from(format!("invalid GIT_ALTERNATE_OBJECT_DIRECTORIES: {e}")))
 }
 
-/// Runs `git` in `repo` with an optional extra alternate object directory
-/// appended to `GIT_ALTERNATE_OBJECT_DIRECTORIES`, returning the bounded run.
+/// Runs `git` in `repo` with optional extra alternate object directories
+/// (a single directory or a platform-delimited list of chained quarantine
+/// directories) appended to `GIT_ALTERNATE_OBJECT_DIRECTORIES`, returning the
+/// bounded run.
 pub(crate) fn git_captured_with_alternate_objects(
     repo: &Path,
     args: &[&str],
-    alternate_objects: Option<&Path>,
+    alternate_objects: Option<&std::ffi::OsStr>,
 ) -> Result<BoundedRun, CommandError> {
-    let Some(alt_dir) = alternate_objects else {
+    let Some(alt_dirs) = alternate_objects.filter(|v| !v.is_empty()) else {
         return git_captured(repo, args);
     };
     admit(repo, args)?;
     let alternates = join_alternate_object_dirs(
         std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").as_deref(),
-        alt_dir,
+        alt_dirs,
     )?;
     let sub = subcommand(args);
     let label = format!("git {sub}");
@@ -1655,21 +1669,23 @@ pub(crate) fn git_captured_with_alternate_objects(
     run_bounded(command, &label, timeout, None)
 }
 
-/// Like [`git_text`], but when `alternate_objects` is `Some`, appends that
-/// directory to `GIT_ALTERNATE_OBJECT_DIRECTORIES` so Git commands can resolve
-/// quarantined commits without migrating them into `<common>/objects/pack/`.
+/// Like [`git_text`], but when `alternate_objects` is `Some`, appends those
+/// directories (a single directory or a platform-delimited list of chained
+/// quarantine directories) to `GIT_ALTERNATE_OBJECT_DIRECTORIES` so Git
+/// commands can resolve quarantined commits without migrating them into
+/// `<common>/objects/pack/`.
 pub(crate) fn git_text_with_alternate_objects(
     repo: &Path,
     args: &[&str],
-    alternate_objects: Option<&Path>,
+    alternate_objects: Option<&std::ffi::OsStr>,
 ) -> Result<String, CommandError> {
-    let Some(alt_dir) = alternate_objects else {
+    let Some(alt_dirs) = alternate_objects.filter(|v| !v.is_empty()) else {
         return git_text(repo, args);
     };
     let sub = subcommand(args);
     let label = format!("git {sub}");
-    let out =
-        git_captured_with_alternate_objects(repo, args, Some(alt_dir))?.require_complete(&label)?;
+    let out = git_captured_with_alternate_objects(repo, args, Some(alt_dirs))?
+        .require_complete(&label)?;
     if out.success {
         return Ok(text_from_bytes(out.stdout));
     }

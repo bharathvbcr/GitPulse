@@ -9,7 +9,8 @@
 //! entitlement checks:
 //! - `workbench.sqlite` (Manvi/Waylode workbench database, checkpointed via SQLite backup)
 //! - `ledger.sqlite` (Action Ledger, checkpointed via SQLite backup)
-//! - `terminal-sessions.v1.jsonl` (Terminal session ledger, rebound to destination root)
+//! - `terminal-sessions.v1.sqlite` (or legacy `terminal-sessions.v1.jsonl`)
+//!   (Terminal session ledger, checkpointed via SQLite backup and rebound to destination root)
 //! - `devmap.sqlite` (DevMap store, verified via `devmap_store::seed::verify_staged_integrity`
 //!   and rebound via `devmap_store::seed::rebind_staged`)
 //! - `stack_lease.json` + `stack/base.sqlite` (+ optional `base.sqlite.csr`, `delta.sqlite`),
@@ -40,6 +41,7 @@ const MAX_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub enum PackEntryKind {
     WorkbenchSqlite,
     LedgerSqlite,
+    TerminalSessionsSqlite,
     TerminalSessionsJsonl,
     DevmapSqlite,
     StackLeaseJson,
@@ -323,15 +325,30 @@ pub fn pack_workspace(opts: &PackOptions) -> Result<PackReport, String> {
             add_staged(PackEntryKind::LedgerSqlite, "ledger.sqlite", dst)?;
         }
 
-        // 3. Terminal session ledger (`terminal-sessions.v1.jsonl`)
-        let sessions_src = opts.profile_dir.join("terminal-sessions.v1.jsonl");
-        if sessions_src.is_file() {
-            let dst = stage.join("terminal-sessions.v1.jsonl");
-            fs::copy(&sessions_src, &dst)
-                .map_err(|e| format!("cannot copy {}: {e}", sessions_src.display()))?;
+        // 3. Terminal session ledger (`terminal-sessions.v1.sqlite`, falling back to legacy JSONL)
+        let sessions_db_src = opts
+            .profile_dir
+            .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+        let sessions_jsonl_src = opts
+            .profile_dir
+            .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
+        if sessions_db_src.is_file() {
+            let dst = stage.join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+            snapshot_sqlite(&sessions_db_src, &dst)?;
+            verify_sqlite_quick_check(&dst)?;
+            crate::terminal::session_ledger::validate_sqlite_session_ledger(&dst)?;
+            add_staged(
+                PackEntryKind::TerminalSessionsSqlite,
+                crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE,
+                dst,
+            )?;
+        } else if sessions_jsonl_src.is_file() {
+            let dst = stage.join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
+            fs::copy(&sessions_jsonl_src, &dst)
+                .map_err(|e| format!("cannot copy {}: {e}", sessions_jsonl_src.display()))?;
             add_staged(
                 PackEntryKind::TerminalSessionsJsonl,
-                "terminal-sessions.v1.jsonl",
+                crate::terminal::session_ledger::SESSION_LEDGER_FILE,
                 dst,
             )?;
         }
@@ -604,6 +621,10 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                 | PackEntryKind::StackDeltaSqlite => {
                     verify_sqlite_quick_check(path)?;
                 }
+                PackEntryKind::TerminalSessionsSqlite => {
+                    verify_sqlite_quick_check(path)?;
+                    crate::terminal::session_ledger::validate_sqlite_session_ledger(path)?;
+                }
                 PackEntryKind::DevmapSqlite => {
                     devmap_store::seed::verify_staged_integrity(path).map_err(|e| {
                         format!("unpacked devmap.sqlite failed integrity check: {e}")
@@ -679,9 +700,17 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                     &opts.profile_dir,
                     crate::workbench::board_adoption::board_in(&opts.profile_dir),
                 ),
+                PackEntryKind::TerminalSessionsSqlite => (
+                    &opts.profile_dir,
+                    opts.profile_dir
+                        .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE),
+                ),
                 PackEntryKind::TerminalSessionsJsonl => (
                     &opts.profile_dir,
-                    opts.profile_dir.join("terminal-sessions.v1.jsonl"),
+                    // Installed as the database it is converted to: a profile
+                    // that has one never reads the older file again.
+                    opts.profile_dir
+                        .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE),
                 ),
                 PackEntryKind::LedgerSqlite => {
                     (&dest_canon, dest_canon.join(".devcouncil/ledger.sqlite"))
@@ -750,6 +779,18 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                     );
                     restored_entries.push(entry.rel_path.clone());
                 }
+                PackEntryKind::TerminalSessionsSqlite => {
+                    rebound_terminal_rows =
+                        crate::terminal::session_ledger::rebind_sqlite_file_for_repo(
+                            path,
+                            &manifest.repo_id,
+                            Some(&manifest.source_repo_root),
+                            &dest_canon,
+                        )?;
+                    install(folder, path, dest, Some(0o600))?;
+                    remove_sqlite_logs(dest);
+                    restored_entries.push(entry.rel_path.clone());
+                }
                 PackEntryKind::TerminalSessionsJsonl => {
                     rebound_terminal_rows =
                         crate::terminal::session_ledger::rebind_jsonl_file_for_repo(
@@ -758,7 +799,11 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                             Some(&manifest.source_repo_root),
                             &dest_canon,
                         )?;
-                    install(folder, path, dest, None)?;
+                    let converted = path.with_extension("converted.sqlite");
+                    crate::terminal::session_ledger::convert_jsonl_to_sqlite(path, &converted)?;
+                    verify_sqlite_quick_check(&converted)?;
+                    install(folder, &converted, dest, Some(0o600))?;
+                    remove_sqlite_logs(dest);
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::DevmapSqlite => {
@@ -801,6 +846,16 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
 
     let _ = fs::remove_dir_all(&stage);
     result
+}
+
+/// Removes the logs a replaced database left beside it, which must not be
+/// replayed over the one just installed.
+fn remove_sqlite_logs(db_path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(os));
+    }
 }
 
 #[cfg(test)]
@@ -1025,17 +1080,19 @@ mod tests {
         );
 
         // Verify terminal session row was rebound to Repo B.
-        let term_b = fs::read_to_string(profile_b.join("terminal-sessions.v1.jsonl")).unwrap();
-        let parsed_row: serde_json::Value = serde_json::from_str(term_b.trim()).unwrap();
-        assert_eq!(
-            parsed_row["repo_path"].as_str().unwrap(),
-            repo_b_canon.to_string_lossy()
-        );
-        assert!(parsed_row["start_dir"].is_null());
-        assert_eq!(
-            parsed_row["cwd"].as_str().unwrap(),
-            repo_b_canon.join("crates/app").to_string_lossy()
-        );
+        let sessions_b = profile_b.join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+        let (repo_path, start_dir, cwd): (String, Option<String>, String) =
+            Connection::open(&sessions_b)
+                .unwrap()
+                .query_row(
+                    "SELECT repo_path, start_dir, cwd FROM session_ledger_rows",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+        assert_eq!(repo_path, repo_b_canon.to_string_lossy());
+        assert_eq!(start_dir, None);
+        assert_eq!(cwd, repo_b_canon.join("crates/app").to_string_lossy());
 
         // Verify unpacked devmap.sqlite was rebound to Repo B.
         let devmap_b = devmap_extract::paths::store_path(&repo_b_canon);
@@ -1424,5 +1481,83 @@ mod tests {
             );
             assert!(result.is_err(), "{target:?}");
         }
+    }
+
+    #[test]
+    fn pack_and_unpack_roundtrip_with_sqlite_session_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        let profile_a = tmp.path().join("profile-a");
+        let profile_b = tmp.path().join("profile-b");
+        fs::create_dir_all(repo_a.join("crates/app")).unwrap();
+        fs::create_dir_all(repo_b.join("crates/app")).unwrap();
+        fs::create_dir_all(&profile_a).unwrap();
+        fs::create_dir_all(&profile_b).unwrap();
+        let git_a = make_git_dir(&repo_a);
+        let _git_b = make_git_dir(&repo_b);
+        let repo_a_canon = repo_a.canonicalize().unwrap();
+        let repo_b_canon = repo_b.canonicalize().unwrap();
+
+        let portable_id = crate::portable_repo_id::ensure_for_common_dir(&git_a).unwrap();
+
+        // Seed a SQLite WAL session ledger in profile A.
+        let db_a = profile_a.join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+        let ledger_a = crate::terminal::session_ledger::SessionLedger::open(&db_a);
+        let row_id = ledger_a.record_spawn(crate::terminal::session_ledger::NewSessionRow {
+            terminal_id: "term-sql-1".into(),
+            launcher: "claude".into(),
+            native_id: Some("6f0a6d1e-1111-4222-8333-444455556666".into()),
+            repo_path: repo_a_canon.to_string_lossy().into_owned(),
+            start_dir: None,
+            cwd: repo_a_canon
+                .join("crates/app")
+                .to_string_lossy()
+                .into_owned(),
+            mode: None,
+            reopen_row_id: None,
+            parent_row_id: None,
+        });
+        let _ = portable_id;
+        assert_eq!(ledger_a.mark_app_quit(), 1);
+        drop(ledger_a);
+
+        let archive_path = tmp.path().join("sqlite-sessions.waylode-pack");
+        let pack_report = pack_workspace(&PackOptions {
+            repo_path: repo_a_canon.clone(),
+            profile_dir: profile_a,
+            out_path: archive_path.clone(),
+            include_refs: false,
+        })
+        .unwrap();
+        assert!(
+            pack_report
+                .entries
+                .iter()
+                .any(|e| e == crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE),
+            "expected sqlite ledger in pack entries: {:?}",
+            pack_report.entries
+        );
+
+        let unpack_report = unpack_workspace(&UnpackOptions {
+            archive_path,
+            dest_repo_path: repo_b_canon.clone(),
+            profile_dir: profile_b.clone(),
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(unpack_report.rebound_terminal_rows, 1);
+
+        let db_b = profile_b.join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+        assert!(db_b.is_file());
+        let ledger_b = crate::terminal::session_ledger::SessionLedger::open(&db_b);
+        let view = ledger_b.view();
+        let offer = view
+            .offers
+            .iter()
+            .find(|o| o.row_id == row_id)
+            .expect("rebound sqlite session row must be visible");
+        assert_eq!(offer.repo_path, repo_b_canon.to_string_lossy());
+        assert_eq!(offer.cwd, repo_b_canon.join("crates/app").to_string_lossy());
     }
 }

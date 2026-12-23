@@ -64,7 +64,7 @@ describe("Stack merged into Overview", () => {
     // every exit, plan built before the first rewrite.
     expect(stackSource).toContain("let restackingKey = $state<string | null>(null);");
     expect(stackSource).toContain("cascadePlan(stackNodes, node.branch_name)");
-    expect(stackSource).toContain("forkPoint: step.forkPoint");
+    expect(stackSource).toContain("fork_point: step.forkPoint");
   });
 
   it("renders the collapsed card as a disclosure, not a pane", () => {

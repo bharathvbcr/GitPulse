@@ -94,6 +94,7 @@
     isStaleStackError,
     stashActionConsequence,
     stashActionLabel,
+    stashClearConsequence,
     stashSubtitle,
     stashTitle,
     stashEntryKey,
@@ -131,6 +132,7 @@
   let stashMessage = $state("");
   let includeUntracked = $state(true);
   let keepIndex = $state(false);
+  let stagedOnly = $state(false);
   /** Stash only the ticked paths instead of the whole working tree. */
   let stashSelectedOnly = $state(false);
   let stashPaths = $state<string[]>([]);
@@ -147,7 +149,11 @@
   const fetchPruneTags = $derived(pruneTagsTicked && fetchRemote !== "");
   let fetchDeepen = $state("");
   let fetchUnshallow = $state(false);
-  const parsedFetchDeepen = $derived(fetchUnshallow ? null : parseFetchDeepen(fetchDeepen));
+  // `git fetch --all` drops depth options instead of passing them to each remote.
+  const fetchDepthAvailable = $derived(fetchRemote !== "");
+  const parsedFetchDeepen = $derived(
+    fetchUnshallow || !fetchDepthAvailable ? null : parseFetchDeepen(fetchDeepen),
+  );
   const fetchDeepenInvalid = $derived(parsedFetchDeepen === "invalid");
   let autoFetchOn = $state(false);
   let autoFetchMinutes = $state(DEFAULT_AUTO_FETCH_MINUTES);
@@ -166,6 +172,7 @@
    */
   type Armed =
     | { kind: "stash"; key: string; action: StashAction; entryKey: string }
+    | { kind: "stash-clear"; key: string; topOid: string }
     | { kind: "remote"; key: string; change: RemoteChange }
     | { kind: "prune-tags"; key: "fetch-prune-tags"; preview: PruneTagsPreview }
     | { kind: "submodule"; key: string; change: SubmoduleChange };
@@ -211,6 +218,7 @@
     stashMessage = "";
     includeUntracked = true;
     keepIndex = false;
+    stagedOnly = false;
     stashSelectedOnly = false;
     stashPaths = [];
     pullStrategy = "config";
@@ -283,7 +291,10 @@
         return { ok: false, error: "Tick at least one file to stash, or stash the whole working tree." };
       }
       const outcome = await repoStore.stashSave(message.trim() || undefined, {
-        include_untracked: includeUntracked, keep_index: keepIndex, paths,
+        include_untracked: stagedOnly ? false : includeUntracked,
+        keep_index: stagedOnly ? false : keepIndex,
+        staged_only: stagedOnly,
+        paths,
       });
       if (outcome.ok && repoPath === path && stashMessage === message) stashMessage = "";
       if (outcome.ok && repoPath === path) stashPaths = [];
@@ -303,7 +314,7 @@
       tags: fetchTags,
       prune_tags: fetchPruneTags,
       deepen: fetchUnshallow ? null : parsedFetchDeepen,
-      unshallow: fetchUnshallow,
+      unshallow: fetchUnshallow && fetchDepthAvailable,
     };
     if (fetchPruneTags) {
       const confirmed = await confirmPruneTags();
@@ -472,6 +483,18 @@
       return;
     }
     void run(key, () => repoStore.stashAction(action, entry));
+  }
+
+  /** Clearing the entire stash stack is destructive and always arms first. */
+  function activateStashClear() {
+    const top = stashEntries[0];
+    if (!top || stashFailed) return;
+    const key = "stash-clear";
+    if (armed?.kind !== "stash-clear" || armed.key !== key || armed.topOid !== top.oid) {
+      armed = { kind: "stash-clear", key, topOid: top.oid };
+      return;
+    }
+    void run(key, () => repoStore.stashClear(top.oid));
   }
 
   function remoteActionKey(change: RemoteChange): string {
@@ -680,11 +703,12 @@
             disabled={busy !== null || fetchRemote === ""}
             onchange={(next) => {
               pruneTagsTicked = next;
+              if (armed?.kind === "prune-tags") armed = null;
               if (next) fetchPrune = true;
             }}
           />
         </span>
-        <label class="inline-flex items-center gap-1" title="Deepen a shallow repository by N commits (--deepen).">
+        <label class="inline-flex items-center gap-1" title={fetchDepthAvailable ? "Deepen a shallow repository by N commits (--deepen)." : "Choose one remote to deepen its history."}>
           Deepen
           <input
             type="text"
@@ -694,14 +718,14 @@
             aria-label="Deepen commit count"
             aria-invalid={fetchDeepenInvalid ? "true" : undefined}
             bind:value={fetchDeepen}
-            disabled={busy !== null || fetchUnshallow}
+            disabled={busy !== null || !fetchDepthAvailable || fetchUnshallow}
           />
         </label>
-        <span title="Convert a shallow repository into a full clone (--unshallow).">
+        <span title={fetchDepthAvailable ? "Convert a shallow repository into a full clone (--unshallow)." : "Choose one remote to fetch its full history."}>
           <Checkbox
             label="Unshallow"
-            checked={fetchUnshallow}
-            disabled={busy !== null}
+            checked={fetchUnshallow && fetchDepthAvailable}
+            disabled={busy !== null || !fetchDepthAvailable}
             onchange={(next) => {
               fetchUnshallow = next;
               if (next) fetchDeepen = "";
@@ -1156,13 +1180,49 @@
 
     <!-- Stash -->
     <section class="gp-card rounded-2xl p-4">
-      <header class="mb-3 flex items-center gap-2">
+      <header class="mb-3 flex flex-wrap items-center gap-2">
         <Archive size={15} class="shrink-0 text-accent" />
         <h2 class="font-semibold text-textPrimary">Stash</h2>
         <span class="text-meta text-textMuted">
           {stashEntries.length} entr{stashEntries.length === 1 ? "y" : "ies"}
         </span>
+        <div class="ml-auto flex items-center gap-1.5">
+          {#if armed?.kind === "stash-clear" && !stashFailed && stashEntries.length > 0}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-variant="danger"
+              disabled={busy !== null}
+              title={stashClearConsequence(stashEntries.length)}
+              onclick={activateStashClear}
+            >
+              {#if busy === "stash-clear"}<Loader2 size={11} class="animate-spin" />{/if}
+              <span>Confirm: Clear all ({stashEntries.length})</span>
+            </button>
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy !== null} onclick={() => (armed = null)}>
+              Cancel
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={busy !== null || stashFailed || stashEntries.length === 0}
+              title={stashEntries.length > 0 ? "Delete every stash entry without restoring anything." : "No stashed changes to clear."}
+              onclick={activateStashClear}
+            >
+              {#if busy === "stash-clear"}<Loader2 size={11} class="animate-spin" />{/if}
+              <span>Clear all</span>
+            </button>
+          {/if}
+        </div>
       </header>
+      {#if armed?.kind === "stash-clear" && !stashFailed && stashEntries.length > 0}
+        <p class="mb-3 text-meta leading-relaxed text-danger">
+          {stashClearConsequence(stashEntries.length)}
+        </p>
+      {/if}
 
       <form class="mb-3 space-y-2" onsubmit={(event) => { event.preventDefault(); void saveStash(); }}>
         <label class="block text-meta text-textMuted">
@@ -1170,8 +1230,20 @@
           <input class="gp-field mt-1 w-full" bind:value={stashMessage} maxlength={4096} placeholder="What are you setting aside?" disabled={busy !== null} />
         </label>
         <div class="flex flex-wrap gap-3 text-meta text-textMuted">
-          <Checkbox label="Include untracked files" checked={includeUntracked} disabled={busy !== null} onchange={(next) => (includeUntracked = next)} />
-          <Checkbox label="Keep staged changes" checked={keepIndex} disabled={busy !== null} onchange={(next) => (keepIndex = next)} />
+          <Checkbox
+            label="Staged changes only"
+            checked={stagedOnly}
+            disabled={busy !== null}
+            onchange={(next) => {
+              stagedOnly = next;
+              if (next) {
+                includeUntracked = false;
+                keepIndex = false;
+              }
+            }}
+          />
+          <Checkbox label="Include untracked files" checked={includeUntracked} disabled={busy !== null || stagedOnly} onchange={(next) => (includeUntracked = next)} />
+          <Checkbox label="Keep staged changes" checked={keepIndex} disabled={busy !== null || stagedOnly} onchange={(next) => (keepIndex = next)} />
           <Checkbox label="Only selected files" checked={stashSelectedOnly} disabled={busy !== null || changedPaths.length === 0} onchange={(next) => (stashSelectedOnly = next)} />
         </div>
         {#if stashSelectedOnly}
@@ -1193,7 +1265,7 @@
             <p class="text-meta text-textMuted">{stashPaths.length} of {changedPaths.length} selected</p>
           {/if}
         {/if}
-        <p class="text-meta text-textMuted">{keepIndex ? "Staged changes remain ready to commit. " : ""}Ignored files stay in the working tree.</p>
+        <p class="text-meta text-textMuted">{stagedOnly ? "Only staged changes are stashed; unstaged and untracked files stay in the working tree. " : keepIndex ? "Staged changes remain ready to commit. " : ""}Ignored files stay in the working tree.</p>
         <button type="submit" class="gp-btn" disabled={busy !== null || !$repoStore.statuses.length || $repoStore.isBare}>Save stash</button>
       </form>
       {#if $repoStore.stashTruncated}

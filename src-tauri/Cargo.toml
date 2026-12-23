@@ -52,6 +52,18 @@ research-task-routing = []
 # and background train workers in `LandQueue`.
 # Disabled in both default (`gui`) and `--no-default-features` headless builds;
 # adds zero dependencies and requires `WAYLODE_RESEARCH_SPECULATIVE_TRAIN=1` at runtime.
+# Known defect: speculative slots and lookahead verify a candidate whose
+# objects exist only in the object quarantine, reached through
+# `GIT_ALTERNATE_OBJECT_DIRECTORIES`. CI steps run with that variable removed
+# (`engine/process/env.rs`), so a step that runs git in the scratch checkout
+# (`git status`, `git log`, `rev-parse HEAD^{tree}`) exits 128 there. A crash
+# that loses the quarantine would also leave a scratch worktree HEAD naming an
+# object that is gone, which `git gc` reports as a bad object (seen for the
+# same pattern elsewhere, not reproduced on this path). The default build
+# packs before verifying.
+# No CI job builds this feature yet, so its tests run only by hand:
+#   cargo test --manifest-path src-tauri/Cargo.toml --locked \
+#     --features research-speculative-train --lib land_queue
 research-speculative-train = []
 # Convenience umbrella feature enabling all five opt-in research prototypes
 # for multi-study soak trials (still requires each study's `WAYLODE_RESEARCH_*=1`
@@ -234,6 +246,9 @@ dc-glob = { path = "vendored/dc-glob" }
 # workspaces/items use the separate workbench database and its CRUD API. The UI
 # never takes an execution lease.
 dc-store = { path = "vendored/dc-store" }
+# Canonical Lappi Unix-socket client, task request builders, fail-closed
+# `pr.triage.v1` parser, and held-out JSONL caller-record store.
+dc-lappi = { path = "vendored/dc-lappi" }
 
 # Code-graph queries, answered in-process against DevCouncil's persisted map.
 #
@@ -331,10 +346,12 @@ libc = "0.2"
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_Console",
   "Win32_System_JobObjects",
   "Win32_System_LibraryLoader",
+  "Win32_System_Pipes",
   "Win32_System_Threading",
 ] }
 
@@ -879,6 +896,10 @@ required-features = ["gui"]
 
 [[test]]
 name = "custom_updater_e2e"
+required-features = ["gui"]
+
+[[test]]
+name = "desktop_mailbox_parity"
 required-features = ["gui"]
 
 [[test]]

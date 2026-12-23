@@ -33,13 +33,14 @@ use crate::engine::worktree::{
 use crate::ipc_error::CommandError;
 use devmap_query::RoaringBitmap;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod restack_hold;
 pub mod split_groups;
 
 pub const MAX_ACTIVE_LANES: usize = 128;
@@ -122,6 +123,11 @@ pub struct AgentLaneClaim {
     pub sparse_cone: Vec<String>,
     pub claimed_files: Vec<String>,
     pub claimed_symbols: Vec<String>,
+    /// Per-file symbol claims mapping normalized repo-relative path to the
+    /// symbols claimed within that specific file. Absent on legacy records,
+    /// which fall back to `claimed_symbols` only for single-file claims.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_symbols: BTreeMap<String, Vec<String>>,
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
@@ -816,6 +822,51 @@ pub struct RadarScanError {
     pub error: String,
 }
 
+/// Per-layer conflict breakdown inside a [`RadarGateVerdict`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RadarLayerCounts {
+    pub claim: usize,
+    pub semantic: usize,
+    pub odb: usize,
+}
+
+impl RadarLayerCounts {
+    pub fn total(&self) -> usize {
+        self.claim + self.semantic + self.odb
+    }
+}
+
+/// Final gate decision recorded by `waylode-worktree radar` for a configured
+/// `--fail-on` layer policy and `--fail-on-incomplete` flag.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RadarGateDecision {
+    Pass,
+    Fail,
+    Incomplete,
+}
+
+/// Precomputed policy verdict embedded in [`ParallelAgentRadarReport`] so
+/// repo-free publishers (`waylode-worktree radar-publish`) publish the exact
+/// conclusion decided by `waylode-worktree radar` without duplicating `--fail-on`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RadarGateVerdict {
+    pub fail_on: Vec<String>,
+    #[serde(default)]
+    pub fail_on_incomplete: bool,
+    #[serde(default)]
+    pub failed_layers: Vec<String>,
+    pub blocking_conflicts: usize,
+    pub advisory_conflicts: usize,
+    #[serde(default)]
+    pub blocking_by_layer: RadarLayerCounts,
+    #[serde(default)]
+    pub advisory_by_layer: RadarLayerCounts,
+    #[serde(default)]
+    pub incomplete: bool,
+    pub decision: RadarGateDecision,
+}
+
 /// Unified 3-layer parallel agent radar report.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ParallelAgentRadarReport {
@@ -834,6 +885,10 @@ pub struct ParallelAgentRadarReport {
     /// worktree whose directory is missing is unscanned without an entry here.
     #[serde(default)]
     pub scan_errors: Vec<RadarScanError>,
+    /// Optional precomputed gate verdict produced by `waylode-worktree radar`.
+    /// Absent on legacy reports, which fall back to all-layer failure in publishers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_verdict: Option<RadarGateVerdict>,
 }
 
 pub use crate::engine::scope_inference::PreflightScopeSource;
@@ -851,6 +906,10 @@ pub struct LaunchPreflightRequest {
     pub candidate_files: Vec<String>,
     #[serde(default)]
     pub candidate_symbols: Vec<String>,
+    /// Optional per-file symbol map for candidate launch scope. Files omitted
+    /// from this map are treated as unscoped (whole-file) claims.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub candidate_file_symbols: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub scope_source: PreflightScopeSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1471,7 +1530,7 @@ fn write_ephemeral_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Fsynced `0600` atomic write-and-rename for durable coordination state (`handoffs.json`, `receipts.json`).
-fn write_durable_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_durable_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_0600_inner(path, bytes, true)
 }
 
@@ -1993,6 +2052,33 @@ pub fn register_or_update_lane_with_conflicts(
     )
 }
 
+/// [`register_or_update_lane_with_conflicts`] with explicit per-file symbol claims.
+#[allow(clippy::too_many_arguments)]
+pub fn register_or_update_lane_with_file_symbols(
+    repo_path: &str,
+    agent_id: &str,
+    branch: &str,
+    worktree_path: Option<&str>,
+    sparse_cone: &[String],
+    claimed_files: &[String],
+    claimed_symbols: &[String],
+    file_symbols: &BTreeMap<String, Vec<String>>,
+) -> Result<(AgentLaneClaim, Vec<ClaimConflict>), CommandError> {
+    register_or_update_lane_with_owner_and_file_symbols(
+        repo_path,
+        agent_id,
+        branch,
+        worktree_path,
+        sparse_cone,
+        claimed_files,
+        claimed_symbols,
+        file_symbols,
+        None,
+        None,
+        None,
+    )
+}
+
 /// [`register_or_update_lane_with_conflicts`] with explicit owner process/session binding.
 /// Any `None` owner fields fall back to `peers.json` when a matching peer record exists.
 #[allow(clippy::too_many_arguments)]
@@ -2008,6 +2094,35 @@ pub fn register_or_update_lane_with_owner(
     owner_proc_start_ns: Option<u64>,
     session_id: Option<&str>,
 ) -> Result<(AgentLaneClaim, Vec<ClaimConflict>), CommandError> {
+    register_or_update_lane_with_owner_and_file_symbols(
+        repo_path,
+        agent_id,
+        branch,
+        worktree_path,
+        sparse_cone,
+        claimed_files,
+        claimed_symbols,
+        &BTreeMap::new(),
+        owner_pid,
+        owner_proc_start_ns,
+        session_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_or_update_lane_with_owner_and_file_symbols(
+    repo_path: &str,
+    agent_id: &str,
+    branch: &str,
+    worktree_path: Option<&str>,
+    sparse_cone: &[String],
+    claimed_files: &[String],
+    claimed_symbols: &[String],
+    file_symbols: &BTreeMap<String, Vec<String>>,
+    owner_pid: Option<u32>,
+    owner_proc_start_ns: Option<u64>,
+    session_id: Option<&str>,
+) -> Result<(AgentLaneClaim, Vec<ClaimConflict>), CommandError> {
     let agent = sanitize_token("agent_id", agent_id, 128)?;
     require_agent_sender(&agent)?;
     let branch_clean = sanitize_token("branch", branch, 256)?;
@@ -2019,9 +2134,38 @@ pub fn register_or_update_lane_with_owner(
         .filter(|p| p.is_dir())
         .unwrap_or(repo);
     let cone_clean = sanitize_claim_paths_in_root(sparse_cone, "sparse_cone", Some(&claim_root))?;
-    let files_clean =
-        sanitize_claim_paths_in_root(claimed_files, "claimed_files", Some(&claim_root))?;
-    let symbols_clean = sanitize_claim_symbols(claimed_symbols, "claimed_symbols")?;
+    let mut files_set: BTreeSet<String> =
+        sanitize_claim_paths_in_root(claimed_files, "claimed_files", Some(&claim_root))?
+            .into_iter()
+            .collect();
+    let mut symbols_set: BTreeSet<String> =
+        sanitize_claim_symbols(claimed_symbols, "claimed_symbols")?
+            .into_iter()
+            .collect();
+    let mut file_symbols_clean: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (raw_file, raw_syms) in file_symbols {
+        let mut clean_paths = sanitize_claim_paths_in_root(
+            std::slice::from_ref(raw_file),
+            "file_symbols",
+            Some(&claim_root),
+        )?;
+        let Some(clean_path) = clean_paths.pop() else {
+            continue;
+        };
+        files_set.insert(clean_path.clone());
+        let clean_syms = sanitize_claim_symbols(raw_syms, "file_symbols")?;
+        if !clean_syms.is_empty() {
+            symbols_set.extend(clean_syms.iter().cloned());
+            let entry = file_symbols_clean.entry(clean_path).or_default();
+            let merged: BTreeSet<String> = entry.drain(..).chain(clean_syms).collect();
+            *entry = merged.into_iter().collect();
+        }
+    }
+    let files_clean: Vec<String> = files_set.into_iter().collect();
+    let symbols_clean: Vec<String> = symbols_set.into_iter().collect();
+    if file_symbols_clean.is_empty() && files_clean.len() == 1 && !symbols_clean.is_empty() {
+        file_symbols_clean.insert(files_clean[0].clone(), symbols_clean.clone());
+    }
     let explicit_sid = session_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2035,6 +2179,7 @@ pub fn register_or_update_lane_with_owner(
             }
         });
     with_bus_lock(&lanes_dir, true, || {
+        restack_hold::refuse_held(&lanes_dir, Some(&branch_clean), worktree_path)?;
         let claims_path = lanes_dir.join(CLAIMS_FILE);
         let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
         let peers_state: PeersState =
@@ -2061,6 +2206,7 @@ pub fn register_or_update_lane_with_owner(
             sparse_cone: cone_clean,
             claimed_files: files_clean,
             claimed_symbols: symbols_clean,
+            file_symbols: file_symbols_clean,
             updated_at_ms: now,
             expires_at_ms: Some(now.saturating_add(LANE_CLAIM_TTL_MS)),
             owner_pid: bound_pid,
@@ -2581,6 +2727,7 @@ fn transfer_lanes_claims_locked(
         .or_else(|| to_record.and_then(|r| r.branch.clone()))
         .or_else(|| head_branch_from_metadata(Path::new(&to_wt)))
         .unwrap_or_else(|| "main".to_string());
+    restack_hold::refuse_held(lanes_dir, Some(&to_branch), Some(&to_wt))?;
 
     let to_lane = if let Some(idx) = to_idx {
         let lane = &mut state.lanes[idx];
@@ -2628,6 +2775,7 @@ fn transfer_lanes_claims_locked(
             sparse_cone: Vec::new(),
             claimed_files: files_clean.to_vec(),
             claimed_symbols: symbols_clean.to_vec(),
+            file_symbols: BTreeMap::new(),
             updated_at_ms: now,
             expires_at_ms: Some(now.saturating_add(LANE_CLAIM_TTL_MS)),
             owner_pid: to_pid,
@@ -7108,6 +7256,85 @@ pub fn list_inbox_threads_filtered(
     })
 }
 
+fn normalize_claim_path_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    s.trim_matches('/').to_string()
+}
+
+/// Resolves the symbols scoped to `normalized_file` for a lane/request.
+///
+/// When `file_symbols` is non-empty, only symbols explicitly bound to
+/// `normalized_file` apply — other files remain unscoped (whole-file).
+/// For legacy records with empty `file_symbols`, flat `claimed_symbols`
+/// apply only when the claim names that single file exclusively so symbols
+/// never bleed across multiple files.
+pub(crate) fn effective_symbols_for_file(
+    claimed_files: &[String],
+    flat_symbols: &[String],
+    file_symbols: &BTreeMap<String, Vec<String>>,
+    normalized_file: &str,
+) -> Vec<String> {
+    if normalized_file.is_empty() {
+        return Vec::new();
+    }
+    if !file_symbols.is_empty() {
+        let mut syms = BTreeSet::new();
+        for (path_key, values) in file_symbols {
+            if normalize_claim_path_key(path_key) == normalized_file {
+                for sym in values {
+                    let trimmed = sym.trim();
+                    if !trimmed.is_empty() {
+                        syms.insert(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        return syms.into_iter().collect();
+    }
+    if claimed_files.len() == 1 && normalize_claim_path_key(&claimed_files[0]) == normalized_file {
+        let mut syms = BTreeSet::new();
+        for sym in flat_symbols {
+            let trimmed = sym.trim();
+            if !trimmed.is_empty() {
+                syms.insert(trimmed.to_string());
+            }
+        }
+        return syms.into_iter().collect();
+    }
+    Vec::new()
+}
+
+fn shared_symbols_between(a: &[String], b: &[String]) -> Vec<String> {
+    let set_b: BTreeSet<&str> = b
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut hits = BTreeSet::new();
+    for sym in a {
+        let trimmed = sym.trim();
+        if !trimmed.is_empty() && set_b.contains(trimmed) {
+            hits.insert(trimmed.to_string());
+        }
+    }
+    hits.into_iter().collect()
+}
+
+fn is_disjoint_file_symbol_claim(
+    norm_a: &str,
+    norm_b: &str,
+    syms_a: &[String],
+    syms_b: &[String],
+) -> bool {
+    norm_a == norm_b
+        && !syms_a.is_empty()
+        && !syms_b.is_empty()
+        && shared_symbols_between(syms_a, syms_b).is_empty()
+}
+
 fn paths_overlap(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
@@ -7124,21 +7351,40 @@ fn compute_claim_conflicts(lanes: &[AgentLaneClaim]) -> Vec<ClaimConflict> {
                 continue;
             }
             let mut file_hits = BTreeSet::new();
+            let mut sym_hits = BTreeSet::new();
             for fa in &la.claimed_files {
+                let norm_a = normalize_claim_path_key(fa);
                 for fb in &lb.claimed_files {
-                    if paths_overlap(fa, fb) {
+                    let norm_b = normalize_claim_path_key(fb);
+                    if paths_overlap(&norm_a, &norm_b) {
+                        let syms_a = effective_symbols_for_file(
+                            &la.claimed_files,
+                            &la.claimed_symbols,
+                            &la.file_symbols,
+                            &norm_a,
+                        );
+                        let syms_b = effective_symbols_for_file(
+                            &lb.claimed_files,
+                            &lb.claimed_symbols,
+                            &lb.file_symbols,
+                            &norm_b,
+                        );
+                        if is_disjoint_file_symbol_claim(&norm_a, &norm_b, &syms_a, &syms_b) {
+                            continue;
+                        }
+                        if norm_a == norm_b {
+                            for s in shared_symbols_between(&syms_a, &syms_b) {
+                                sym_hits.insert(s);
+                            }
+                        }
                         let narrower = if fa.len() >= fb.len() { fa } else { fb };
                         file_hits.insert(narrower.clone());
                     }
                 }
             }
-            let sym_b: BTreeSet<&str> = lb.claimed_symbols.iter().map(String::as_str).collect();
-            let sym_hits: Vec<String> = la
-                .claimed_symbols
-                .iter()
-                .filter(|s| sym_b.contains(s.as_str()))
-                .cloned()
-                .collect();
+            for s in shared_symbols_between(&la.claimed_symbols, &lb.claimed_symbols) {
+                sym_hits.insert(s);
+            }
 
             if !file_hits.is_empty() || !sym_hits.is_empty() {
                 out.push(ClaimConflict {
@@ -7147,7 +7393,7 @@ fn compute_claim_conflicts(lanes: &[AgentLaneClaim]) -> Vec<ClaimConflict> {
                     agent_b: lb.agent_id.clone(),
                     branch_b: lb.branch.clone(),
                     overlapping_files: file_hits.into_iter().collect(),
-                    overlapping_symbols: sym_hits,
+                    overlapping_symbols: sym_hits.into_iter().collect(),
                 });
             }
         }
@@ -7330,6 +7576,8 @@ fn merge_file_claims_into_radar_holders(
         session_id: Option<String>,
         paths: BTreeSet<String>,
         symbols: BTreeSet<String>,
+        file_symbols: BTreeMap<String, BTreeSet<String>>,
+        unscoped_paths: BTreeSet<String>,
         ts_ms: u64,
     }
 
@@ -7352,14 +7600,53 @@ fn merge_file_claims_into_radar_holders(
                 session_id: fc.session_id.clone(),
                 paths: BTreeSet::new(),
                 symbols: BTreeSet::new(),
+                file_symbols: BTreeMap::new(),
+                unscoped_paths: BTreeSet::new(),
                 ts_ms: fc.ts_ms,
             });
-        entry.paths.insert(fc.path);
-        for raw_symbol in fc.claimed_symbols {
-            let trimmed = raw_symbol.trim();
-            if !trimmed.is_empty() {
-                entry.symbols.insert(trimmed.to_string());
+        let norm_path = normalize_claim_path_key(&fc.path);
+        entry.paths.insert(fc.path.clone());
+        let mut row_syms_for_path: Vec<String> = Vec::new();
+        if !fc.file_symbols.is_empty() {
+            for (k, syms) in &fc.file_symbols {
+                let norm_k = normalize_claim_path_key(k);
+                let mut clean_syms = Vec::new();
+                for raw_symbol in syms {
+                    let trimmed = raw_symbol.trim();
+                    if !trimmed.is_empty() {
+                        entry.symbols.insert(trimmed.to_string());
+                        clean_syms.push(trimmed.to_string());
+                    }
+                }
+                if !clean_syms.is_empty() {
+                    if norm_k == norm_path {
+                        row_syms_for_path.extend(clean_syms.iter().cloned());
+                    }
+                    entry
+                        .file_symbols
+                        .entry(norm_k)
+                        .or_default()
+                        .extend(clean_syms);
+                }
             }
+        } else {
+            for raw_symbol in &fc.claimed_symbols {
+                let trimmed = raw_symbol.trim();
+                if !trimmed.is_empty() {
+                    entry.symbols.insert(trimmed.to_string());
+                    row_syms_for_path.push(trimmed.to_string());
+                }
+            }
+            if !row_syms_for_path.is_empty() {
+                entry
+                    .file_symbols
+                    .entry(norm_path.clone())
+                    .or_default()
+                    .extend(row_syms_for_path.iter().cloned());
+            }
+        }
+        if row_syms_for_path.is_empty() {
+            entry.unscoped_paths.insert(norm_path);
         }
         entry.ts_ms = entry.ts_ms.max(fc.ts_ms);
     }
@@ -7372,8 +7659,18 @@ fn merge_file_claims_into_radar_holders(
             session_id,
             paths,
             symbols,
+            mut file_symbols,
+            unscoped_paths,
             ts_ms,
         } = group;
+        for unscoped in &unscoped_paths {
+            file_symbols.remove(unscoped);
+        }
+        let file_symbols_map: BTreeMap<String, Vec<String>> = file_symbols
+            .into_iter()
+            .filter(|(_, syms)| !syms.is_empty())
+            .map(|(k, syms)| (k, syms.into_iter().collect()))
+            .collect();
         let lane_agent_from_run = holder_id.strip_prefix("run:lane:").map(str::to_string);
         if let Some(existing) = holders.iter_mut().find(|lane| {
             lane.agent_id == holder_id
@@ -7382,6 +7679,17 @@ fn merge_file_claims_into_radar_holders(
                     .is_some_and(|a| lane.agent_id == a)
                 || (session_id.is_some() && lane.session_id == session_id)
         }) {
+            // Preserve any legacy single-file symbol binding on `existing` before
+            // adding additional paths from `file-claims.jsonl`.
+            if existing.file_symbols.is_empty()
+                && existing.claimed_files.len() == 1
+                && !existing.claimed_symbols.is_empty()
+            {
+                let key = normalize_claim_path_key(&existing.claimed_files[0]);
+                existing
+                    .file_symbols
+                    .insert(key, existing.claimed_symbols.clone());
+            }
             let mut merged: BTreeSet<String> = existing.claimed_files.iter().cloned().collect();
             merged.extend(paths);
             existing.claimed_files = merged.into_iter().collect();
@@ -7390,6 +7698,14 @@ fn merge_file_claims_into_radar_holders(
                     existing.claimed_symbols.iter().cloned().collect();
                 merged_symbols.extend(symbols);
                 existing.claimed_symbols = merged_symbols.into_iter().collect();
+            }
+            for (k, syms) in file_symbols_map {
+                let entry = existing.file_symbols.entry(k).or_default();
+                let merged_entry: BTreeSet<String> = entry.drain(..).chain(syms).collect();
+                *entry = merged_entry.into_iter().collect();
+            }
+            for unscoped in &unscoped_paths {
+                existing.file_symbols.remove(unscoped);
             }
             continue;
         }
@@ -7400,6 +7716,7 @@ fn merge_file_claims_into_radar_holders(
             sparse_cone: Vec::new(),
             claimed_files: paths.into_iter().collect(),
             claimed_symbols: symbols.into_iter().collect(),
+            file_symbols: file_symbols_map,
             updated_at_ms: ts_ms,
             expires_at_ms: None,
             owner_pid: None,
@@ -7695,6 +8012,171 @@ struct RadarScanInternal {
     deadline: Instant,
 }
 
+/// Scoped RAII guard that materializes `--peer-ref` commits into temporary
+/// detached worktrees under a private temp directory with Git hooks and
+/// repository-configured filters disabled, and guarantees cleanup on normal
+/// return, timeout, error, or panic.
+struct TempPeerWorktreesGuard {
+    anchor_path: PathBuf,
+    empty_hooks_dir: PathBuf,
+    filter_overrides: Vec<String>,
+    temp_root: PathBuf,
+    worktrees: Vec<PathBuf>,
+}
+
+impl TempPeerWorktreesGuard {
+    fn new(anchor_path: &Path) -> Result<Self, CommandError> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut temp_root = None;
+        for _ in 0..32 {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = base.join(format!("waylode-radar-peer-{pid}-{}-{seq}", now_epoch_ms()));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
+                    }
+                    temp_root = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(CommandError::from(format!(
+                        "failed to create peer worktree temp dir: {err}"
+                    )));
+                }
+            }
+        }
+        let temp_root = temp_root.ok_or_else(|| {
+            CommandError::from("failed to allocate unique peer worktree temp dir")
+        })?;
+        let empty_hooks_dir = temp_root.join("empty-hooks");
+        if let Err(e) = fs::create_dir_all(&empty_hooks_dir) {
+            let _ = fs::remove_dir_all(&temp_root);
+            return Err(CommandError::from(format!(
+                "failed to create empty hooks dir: {e}"
+            )));
+        }
+        let filter_overrides = collect_disabled_filter_overrides(anchor_path);
+        Ok(Self {
+            anchor_path: anchor_path.to_path_buf(),
+            empty_hooks_dir,
+            filter_overrides,
+            temp_root,
+            worktrees: Vec::new(),
+        })
+    }
+
+    fn materialize_peer(
+        &mut self,
+        index: usize,
+        commit_oid: &str,
+        timeout: Duration,
+    ) -> Result<PathBuf, CommandError> {
+        let wt_path = self.temp_root.join(format!("peer-{index}"));
+        let wt_str = wt_path.to_string_lossy().into_owned();
+        let hooks_override = format!("core.hooksPath={}", self.empty_hooks_dir.display());
+        // Record before spawning so Drop always cleans up even if `git worktree add`
+        // fails or times out partway through.
+        self.worktrees.push(wt_path.clone());
+
+        let mut owned_args: Vec<String> = Vec::with_capacity(12 + self.filter_overrides.len() * 2);
+        owned_args.push("-c".to_string());
+        owned_args.push(hooks_override);
+        owned_args.push("-c".to_string());
+        owned_args.push("core.fsmonitor=false".to_string());
+        owned_args.push("-c".to_string());
+        owned_args.push("core.symlinks=false".to_string());
+        for ov in &self.filter_overrides {
+            owned_args.push("-c".to_string());
+            owned_args.push(ov.clone());
+        }
+        owned_args.push("worktree".to_string());
+        owned_args.push("add".to_string());
+        owned_args.push("--detach".to_string());
+        owned_args.push("--quiet".to_string());
+        owned_args.push(wt_str);
+        owned_args.push(commit_oid.to_string());
+
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        crate::engine::git_cli::git_text_with_timeout(&self.anchor_path, &arg_refs, timeout)?;
+        Ok(wt_path)
+    }
+}
+
+impl Drop for TempPeerWorktreesGuard {
+    fn drop(&mut self) {
+        let hooks_override = format!("core.hooksPath={}", self.empty_hooks_dir.display());
+        let cleanup_timeout = Duration::from_secs(5);
+        for wt_path in self.worktrees.drain(..) {
+            let wt_str = wt_path.to_string_lossy().into_owned();
+            let _ = crate::engine::git_cli::git_text_with_timeout(
+                &self.anchor_path,
+                &[
+                    "-c",
+                    &hooks_override,
+                    "-c",
+                    "core.fsmonitor=false",
+                    "worktree",
+                    "remove",
+                    "--force",
+                    &wt_str,
+                ],
+                cleanup_timeout,
+            );
+            if wt_path.exists() {
+                let _ = fs::remove_dir_all(&wt_path);
+            }
+        }
+        let _ = crate::engine::git_cli::git_text_with_timeout(
+            &self.anchor_path,
+            &[
+                "-c",
+                &hooks_override,
+                "-c",
+                "core.fsmonitor=false",
+                "worktree",
+                "prune",
+            ],
+            cleanup_timeout,
+        );
+        let _ = fs::remove_dir_all(&self.temp_root);
+    }
+}
+
+/// Discovers any configured `filter.<driver>.*` keys and returns `-c` overrides
+/// that neutralize `smudge`, `process`, `clean`, and `required` during checkout.
+fn collect_disabled_filter_overrides(anchor_path: &Path) -> Vec<String> {
+    let mut drivers = BTreeSet::new();
+    if let Ok(raw) = crate::engine::git_cli::git_text(
+        anchor_path,
+        &["config", "--name-only", "--get-regexp", r"^filter\."],
+    ) {
+        for line in raw.lines() {
+            let key = line.trim();
+            if let Some(rest) = key.strip_prefix("filter.") {
+                if let Some((driver, _)) = rest.rsplit_once('.') {
+                    if !driver.is_empty() {
+                        drivers.insert(driver.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut overrides = Vec::with_capacity(drivers.len() * 4);
+    for driver in drivers {
+        overrides.push(format!("filter.{driver}.smudge="));
+        overrides.push(format!("filter.{driver}.process="));
+        overrides.push(format!("filter.{driver}.clean="));
+        overrides.push(format!("filter.{driver}.required=false"));
+    }
+    overrides
+}
+
 fn scan_parallel_agent_radar_internal(
     repo_path: &str,
     peer_refs: &[String],
@@ -7732,21 +8214,105 @@ fn scan_parallel_agent_radar_internal(
     let csr_opt = open_worktree_or_anchor_csr(&anchor_path);
     let csr_graph_available = csr_opt.is_some();
     let csr_generation = csr_opt.as_ref().map(|(_, g)| *g);
+    let peer_lanes = resolve_peer_ref_lanes(&anchor_path, peer_refs, &mut scan_errors);
 
     let OverlayScan {
-        scanned: worktrees_scanned,
-        unscanned: worktrees_unscanned,
+        scanned: mut worktrees_scanned,
+        unscanned: mut worktrees_unscanned,
         truncated: overlays_truncated,
         errors: overlay_errors,
-        overlays,
+        mut overlays,
     } = scan_worktree_overlays_within(&non_bare, Some(overlay_deadline), |wt| {
         compute_worktree_dirty_nodes_readonly(&wt.path, Some(&anchor_path))
     });
     scan_errors.extend(overlay_errors);
     truncated |= overlays_truncated;
 
+    // Materialize resolved `--peer-ref` commits into temporary detached worktrees
+    // when a CSR graph is available so cross-PR semantic collisions reuse
+    // `compute_worktree_dirty_nodes_readonly` and `compute_semantic_conflicts`.
+    if csr_opt.is_some() && !peer_lanes.is_empty() {
+        match TempPeerWorktreesGuard::new(&anchor_path) {
+            Ok(mut peer_guard) => {
+                let mut deadline_logged = false;
+                for (idx, peer) in peer_lanes.iter().enumerate() {
+                    let remaining = overlay_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        worktrees_unscanned += 1;
+                        truncated = true;
+                        if !deadline_logged {
+                            deadline_logged = true;
+                            scan_errors.push(RadarScanError {
+                                worktree: peer.path.clone(),
+                                error: "peer-ref overlay scan budget (10s) exhausted".to_string(),
+                            });
+                        }
+                        continue;
+                    }
+                    let peer_timeout = remaining.min(Duration::from_secs(5));
+                    match peer_guard.materialize_peer(idx, &peer.head, peer_timeout) {
+                        Ok(temp_wt_path) => {
+                            let temp_wt_str = temp_wt_path.to_string_lossy().into_owned();
+                            match compute_worktree_dirty_nodes_readonly(
+                                &temp_wt_str,
+                                Some(&anchor_path),
+                            ) {
+                                Ok(found) => {
+                                    worktrees_scanned += 1;
+                                    truncated |= found.truncated;
+                                    if !found.dirty_nodes.is_empty() {
+                                        overlays.push((
+                                            peer.path.clone(),
+                                            peer.branch.clone(),
+                                            found.dirty_nodes,
+                                        ));
+                                    }
+                                }
+                                Err(err) => {
+                                    worktrees_unscanned += 1;
+                                    scan_errors.push(RadarScanError {
+                                        worktree: peer.path.clone(),
+                                        error: err.message().to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            worktrees_unscanned += 1;
+                            scan_errors.push(RadarScanError {
+                                worktree: peer.path.clone(),
+                                error: format!(
+                                    "failed to materialize temp peer worktree for {}: {}",
+                                    peer.name,
+                                    err.into_message()
+                                ),
+                            });
+                        }
+                    }
+                }
+                // Explicitly drop before ODB scan so temporary worktrees and
+                // `.git/worktrees/*` metadata are cleaned up immediately.
+                drop(peer_guard);
+            }
+            Err(err) => {
+                worktrees_unscanned += peer_lanes.len();
+                scan_errors.push(RadarScanError {
+                    worktree: anchor_path.to_string_lossy().into_owned(),
+                    error: format!("peer-ref semantic scan skipped: {}", err.into_message()),
+                });
+            }
+        }
+    }
+
     let mut semantic_conflicts = match csr_opt.as_ref() {
-        Some((csr, _)) => compute_semantic_conflicts(&overlays, csr),
+        Some((csr, _)) => compute_semantic_conflicts(&overlays, csr)
+            .into_iter()
+            // Match `radar_odb_conflicts_with_peer_refs`: compare local vs local
+            // and local vs peer, never peer vs peer.
+            .filter(|c| {
+                !(c.worktree_a.starts_with("peer-ref:") && c.worktree_b.starts_with("peer-ref:"))
+            })
+            .collect(),
         None => Vec::new(),
     };
     crate::engine::research_runtime::on_worktree_radar_semantic_scan(
@@ -7765,7 +8331,6 @@ fn scan_parallel_agent_radar_internal(
             active_paths.insert(wt.clone());
         }
     }
-    let peer_lanes = resolve_peer_ref_lanes(&anchor_path, peer_refs, &mut scan_errors);
     let odb_budget = RADAR_ODB_BUDGET.min(radar_deadline.saturating_duration_since(Instant::now()));
     let (odb_merge_conflicts, odb_truncated, odb_errors) = radar_odb_conflicts_with_peer_refs(
         &anchor_path,
@@ -7789,6 +8354,7 @@ fn scan_parallel_agent_radar_internal(
         odb_merge_conflicts,
         truncated,
         scan_errors,
+        gate_verdict: None,
     };
 
     Ok(RadarScanInternal {
@@ -8517,7 +9083,7 @@ fn canonical_path_key(path: &str) -> String {
         .unwrap_or_else(|| crate::engine::process::plain_path_text(path))
 }
 
-fn same_worktree_path(a: &str, b: &str) -> bool {
+pub(crate) fn same_worktree_path(a: &str, b: &str) -> bool {
     a == b || canonical_path_key(a) == canonical_path_key(b)
 }
 
@@ -8678,25 +9244,39 @@ pub fn evaluate_launch_preflight(
     } = scan_parallel_agent_radar_internal(&req.repo_path, &[])?;
 
     let non_bare: Vec<&WorktreeInfo> = worktrees.iter().filter(|w| !w.is_bare).collect();
-    let candidate_files: Vec<String> = {
-        let mut set = BTreeSet::new();
-        for f in &req.candidate_files {
-            if let Some(norm) = normalize_preflight_rel_path(f) {
-                set.insert(norm);
-            }
+    let mut candidate_file_symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut candidate_files_set: BTreeSet<String> = BTreeSet::new();
+    for f in &req.candidate_files {
+        if let Some(norm) = normalize_preflight_rel_path(f) {
+            candidate_files_set.insert(norm);
         }
-        set.into_iter().collect()
-    };
-    let candidate_symbols: Vec<String> = {
-        let mut set = BTreeSet::new();
-        for s in &req.candidate_symbols {
+    }
+    let mut candidate_symbols_set: BTreeSet<String> = BTreeSet::new();
+    for s in &req.candidate_symbols {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            candidate_symbols_set.insert(trimmed.to_string());
+        }
+    }
+    for (raw_file, raw_syms) in &req.candidate_file_symbols {
+        let Some(norm) = normalize_preflight_rel_path(raw_file) else {
+            continue;
+        };
+        candidate_files_set.insert(norm.clone());
+        let mut syms = BTreeSet::new();
+        for s in raw_syms {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
-                set.insert(trimmed.to_string());
+                syms.insert(trimmed.to_string());
+                candidate_symbols_set.insert(trimmed.to_string());
             }
         }
-        set.into_iter().collect()
-    };
+        if !syms.is_empty() {
+            candidate_file_symbols.insert(norm, syms.into_iter().collect());
+        }
+    }
+    let candidate_files: Vec<String> = candidate_files_set.into_iter().collect();
+    let candidate_symbols: Vec<String> = candidate_symbols_set.into_iter().collect();
     let checkout_ref = req
         .checkout_path
         .as_deref()
@@ -8731,10 +9311,31 @@ pub fn evaluate_launch_preflight(
                 continue;
             }
             let mut file_hits = BTreeSet::new();
+            let mut sym_hits = BTreeSet::new();
             for cf in &candidate_files {
                 for hf in &holder.claimed_files {
                     if let Some(hnorm) = normalize_preflight_rel_path(hf) {
                         if paths_overlap(cf, &hnorm) {
+                            let cand_syms = effective_symbols_for_file(
+                                &candidate_files,
+                                &candidate_symbols,
+                                &candidate_file_symbols,
+                                cf,
+                            );
+                            let holder_syms = effective_symbols_for_file(
+                                &holder.claimed_files,
+                                &holder.claimed_symbols,
+                                &holder.file_symbols,
+                                &hnorm,
+                            );
+                            if is_disjoint_file_symbol_claim(cf, &hnorm, &cand_syms, &holder_syms) {
+                                continue;
+                            }
+                            if cf == &hnorm {
+                                for s in shared_symbols_between(&cand_syms, &holder_syms) {
+                                    sym_hits.insert(s);
+                                }
+                            }
                             let narrower = if cf.len() >= hnorm.len() {
                                 cf.clone()
                             } else {
@@ -8745,19 +9346,15 @@ pub fn evaluate_launch_preflight(
                     }
                 }
             }
-            let sym_set: BTreeSet<&str> =
-                holder.claimed_symbols.iter().map(String::as_str).collect();
-            let sym_hits: Vec<String> = candidate_symbols
-                .iter()
-                .filter(|s| sym_set.contains(s.as_str()))
-                .cloned()
-                .collect();
+            for s in shared_symbols_between(&candidate_symbols, &holder.claimed_symbols) {
+                sym_hits.insert(s);
+            }
             if !file_hits.is_empty() || !sym_hits.is_empty() {
                 claim_hits.push(PreflightClaimHit {
                     holder: holder.agent_id.clone(),
                     branch: holder.branch.clone(),
                     overlapping_files: file_hits.into_iter().collect(),
-                    overlapping_symbols: sym_hits,
+                    overlapping_symbols: sym_hits.into_iter().collect(),
                 });
             }
         }
@@ -15066,6 +15663,7 @@ mod tests {
             target_branch: Some("feat/b".to_string()),
             candidate_files: vec!["src/lib.rs".to_string()],
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: BTreeMap::new(),
             scope_source: PreflightScopeSource::Explicit,
             exclude_agent_id: None,
             exclude_run_id: None,
@@ -15089,6 +15687,7 @@ mod tests {
             target_branch: Some("feat/b".to_string()),
             candidate_files: vec!["other.rs".to_string()],
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: BTreeMap::new(),
             scope_source: PreflightScopeSource::Inferred,
             exclude_agent_id: None,
             exclude_run_id: None,
@@ -15107,6 +15706,7 @@ mod tests {
             target_branch: Some("feat/unscoped".to_string()),
             candidate_files: Vec::new(),
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: BTreeMap::new(),
             scope_source: PreflightScopeSource::Empty,
             exclude_agent_id: None,
             exclude_run_id: None,
@@ -15140,6 +15740,7 @@ mod tests {
             target_branch: None,
             candidate_files: vec!["other.rs".to_string()],
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: BTreeMap::new(),
             scope_source: PreflightScopeSource::Explicit,
             exclude_agent_id: None,
             exclude_run_id: None,
@@ -15211,6 +15812,7 @@ mod tests {
             target_branch: Some("feat/clean".to_string()),
             candidate_files: Vec::new(),
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: BTreeMap::new(),
             scope_source: PreflightScopeSource::Empty,
             exclude_agent_id: None,
             exclude_run_id: None,
@@ -15232,6 +15834,7 @@ mod tests {
             target_branch: Some("feat/next".to_string()),
             candidate_files: Vec::new(),
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: BTreeMap::new(),
             scope_source: PreflightScopeSource::Empty,
             exclude_agent_id: None,
             exclude_run_id: None,
@@ -15817,6 +16420,7 @@ mod tests {
             sparse_cone: Vec::new(),
             claimed_files: vec!["existing.rs".to_string()],
             claimed_symbols: vec!["core::init".to_string()],
+            file_symbols: BTreeMap::new(),
             updated_at_ms: now,
             expires_at_ms: None,
             owner_pid: None,

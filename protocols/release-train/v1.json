@@ -11,7 +11,7 @@
   "schemas": {
     "devmap_store_current": 45,
     "min_reader_schema_version": 30,
-    "extraction_schema_version": "146",
+    "extraction_schema_version": "147",
     "dc_store_schema": 12,
     "workbench_schema": 20,
     "host_contract_version": 4,
@@ -34,17 +34,18 @@
         "devmap-cli-installer.sh",
         "devmap-cli-installer.ps1",
         "release-compat.json",
-        "SHA256SUMS"
+        "SHA256SUMS",
+        "waylode-sidecar-manifest.json"
       ],
-      "required_schemas": {
-        "devmap_store_current": 45,
-        "min_reader_schema_version": 30,
-        "extraction_schema_version": "146",
-        "dc_store_schema": 12,
-        "workbench_schema": 20,
-        "host_contract_version": 4,
-        "dc_verify_schema": 2
-      },
+      "required_schema_keys": [
+        "devmap_store_current",
+        "min_reader_schema_version",
+        "extraction_schema_version",
+        "dc_store_schema",
+        "workbench_schema",
+        "host_contract_version",
+        "dc_verify_schema"
+      ],
       "go_mod": {
         "path": "backend/go_orchestrator/go.mod",
         "has_replace_directives": true,
@@ -67,15 +68,16 @@
         "manvi-{tag}-linux-amd64",
         "manvi-desktop-{tag}-darwin-arm64",
         "PROVENANCE.json",
-        "SHA256SUMS"
+        "SHA256SUMS",
+        "waylode-sidecar-manifest.json"
       ],
-      "required_schemas": {
-        "min_reader_schema_version": 30,
-        "dc_store_schema": 11,
-        "workbench_schema": 19,
-        "host_contract_version": 4,
-        "dc_verify_schema": 2
-      },
+      "required_schema_keys": [
+        "min_reader_schema_version",
+        "dc_store_schema",
+        "workbench_schema",
+        "host_contract_version",
+        "dc_verify_schema"
+      ],
       "go_mod": {
         "path": "manvi/go.mod",
         "has_replace_directives": false,
@@ -108,13 +110,13 @@
         "Waylode_{version}_amd64.AppImage",
         "Waylode_{version}_SHA256SUMS.txt"
       ],
-      "required_schemas": {
-        "devmap_store_current": 45,
-        "min_reader_schema_version": 30,
-        "dc_store_schema": 11,
-        "workbench_schema": 19,
-        "host_contract_version": 4
-      },
+      "required_schema_keys": [
+        "devmap_store_current",
+        "min_reader_schema_version",
+        "dc_store_schema",
+        "workbench_schema",
+        "host_contract_version"
+      ],
       "go_mod": null
     },
     "Jarvis": {
@@ -131,12 +133,12 @@
         "build-verification-linux-amd64.json",
         "SHA256SUMS"
       ],
-      "required_schemas": {
-        "min_reader_schema_version": 30,
-        "dc_store_schema": 11,
-        "workbench_schema": 19,
-        "host_contract_version": 4
-      },
+      "required_schema_keys": [
+        "min_reader_schema_version",
+        "dc_store_schema",
+        "workbench_schema",
+        "host_contract_version"
+      ],
       "go_mod": {
         "path": "go.mod",
         "has_replace_directives": false,

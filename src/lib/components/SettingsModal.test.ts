@@ -844,6 +844,35 @@ describe("SettingsModal Updates panel", () => {
     expect(source).toContain("formatChecksumsCommand");
     expect(source).toContain("SHA256SUMS.txt");
   });
+
+  it("renders Signed in-app updater card with OSS-only channels, ptyd preservation note, and staged controls without Labs channels", () => {
+    expect(updates).toContain('data-updater-panel="oss"');
+    expect(updates).toContain("Signed in-app updater");
+    expect(updates).toContain('data-updater-channel="oss-stable"');
+    expect(updates).toContain('data-updater-channel="oss-beta"');
+    expect(updates).not.toContain("labs-stable");
+    expect(updates).not.toContain("labs-beta");
+    expect(updates).toContain("waylode-ptyd preserves terminal sessions across restart.");
+    expect(updates).toContain('data-updater-action="stage"');
+    expect(updates).toContain('data-updater-action="readiness"');
+    expect(updates).toContain('data-updater-action="apply"');
+    expect(updates).toContain('data-updater-action="rollback"');
+  });
+
+  it("wires all updaterClient operations, self-swap and readiness gating, and GitHub Releases error fallback", () => {
+    expect(source).toContain("getUpdaterChannelStatus");
+    expect(source).toContain("setUpdaterChannel");
+    expect(source).toContain("stageVerifiedUpdate");
+    expect(source).toContain("getUpdaterReadiness");
+    expect(source).toContain("applyStagedUpdate");
+    expect(source).toContain("rollbackLastUpdateSwap");
+    expect(source).toContain("onUpdaterStatusChanged");
+    expect(source).toContain("updateChannelMatches");
+    expect(source).toContain("selfSwapUnsupported");
+    expect(source).toContain("applyStagedDisabled");
+    expect(source).toContain("updaterReadiness?.ready_to_restart === false");
+    expect(source).toContain("Open GitHub Releases");
+  });
 });
 
 describe("SettingsModal Keep Awake panel", () => {

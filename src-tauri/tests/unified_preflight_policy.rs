@@ -221,31 +221,36 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
 
     let cache_dir = tempfile::tempdir().unwrap();
     let coord = LaunchCoordinator::with_cache_dir(repo.clone(), cache_dir.path().to_path_buf());
+    let trusted = waylode_lib::repository_trust::TrustedRepoRoot::require(&repo).unwrap();
 
     // 1. Task text mentions src/auth.rs -> inferred scope triggers Layer 1 conflict block.
     let text_refusal = coord
-        .enforce_launch_gate(LaunchGateRequest {
-            preflight: LaunchPreflightRequest {
-                repo_path: repo_str.into(),
-                checkout_path: Some(repo_str.into()),
-                target_branch: Some("feat/new-auth".into()),
-                candidate_files: Vec::new(),
-                candidate_symbols: Vec::new(),
-                scope_source: PreflightScopeSource::default(),
-                exclude_agent_id: None,
-                exclude_session_id: None,
-                exclude_run_id: None,
-                isolate_worktree: true,
+        .enforce_launch_gate(
+            &trusted,
+            LaunchGateRequest {
+                preflight: LaunchPreflightRequest {
+                    candidate_file_symbols: Default::default(),
+                    repo_path: repo_str.into(),
+                    checkout_path: Some(repo_str.into()),
+                    target_branch: Some("feat/new-auth".into()),
+                    candidate_files: Vec::new(),
+                    candidate_symbols: Vec::new(),
+                    scope_source: PreflightScopeSource::default(),
+                    exclude_agent_id: None,
+                    exclude_session_id: None,
+                    exclude_run_id: None,
+                    isolate_worktree: true,
+                },
+                task_id: None,
+                task_title: Some("Harden src/auth.rs token verification".into()),
+                task_description: Some("Inspect `verify_token`".into()),
+                extra_text: Vec::new(),
+                override_conflicts: false,
+                override_reason: None,
+                caller: "test".into(),
+                target_label: "auth".into(),
             },
-            task_id: None,
-            task_title: Some("Harden src/auth.rs token verification".into()),
-            task_description: Some("Inspect `verify_token`".into()),
-            extra_text: Vec::new(),
-            override_conflicts: false,
-            override_reason: None,
-            caller: "test".into(),
-            target_label: "auth".into(),
-        })
+        )
         .unwrap_err();
     assert_eq!(text_refusal.code, "preflight_conflict");
     assert_eq!(
@@ -265,28 +270,32 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
 
     // 2. Local target branch diff against base infers src/billing.rs and triggers Layer 1 block.
     let branch_refusal = coord
-        .enforce_launch_gate(LaunchGateRequest {
-            preflight: LaunchPreflightRequest {
-                repo_path: repo_str.into(),
-                checkout_path: Some(repo_str.into()),
-                target_branch: Some("feat/billing-fix".into()),
-                candidate_files: Vec::new(),
-                candidate_symbols: Vec::new(),
-                scope_source: PreflightScopeSource::default(),
-                exclude_agent_id: None,
-                exclude_session_id: None,
-                exclude_run_id: None,
-                isolate_worktree: true,
+        .enforce_launch_gate(
+            &trusted,
+            LaunchGateRequest {
+                preflight: LaunchPreflightRequest {
+                    candidate_file_symbols: Default::default(),
+                    repo_path: repo_str.into(),
+                    checkout_path: Some(repo_str.into()),
+                    target_branch: Some("feat/billing-fix".into()),
+                    candidate_files: Vec::new(),
+                    candidate_symbols: Vec::new(),
+                    scope_source: PreflightScopeSource::default(),
+                    exclude_agent_id: None,
+                    exclude_session_id: None,
+                    exclude_run_id: None,
+                    isolate_worktree: true,
+                },
+                task_id: None,
+                task_title: Some("Continue branch".into()),
+                task_description: None,
+                extra_text: Vec::new(),
+                override_conflicts: false,
+                override_reason: None,
+                caller: "test".into(),
+                target_label: "billing".into(),
             },
-            task_id: None,
-            task_title: Some("Continue branch".into()),
-            task_description: None,
-            extra_text: Vec::new(),
-            override_conflicts: false,
-            override_reason: None,
-            caller: "test".into(),
-            target_label: "billing".into(),
-        })
+        )
         .unwrap_err();
     assert_eq!(branch_refusal.code, "preflight_conflict");
     assert_eq!(
@@ -304,28 +313,32 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
 
     // 3. Unscoped isolated launch while sibling lanes hold claims fails closed as conflict.
     let unscoped_refusal = coord
-        .enforce_launch_gate(LaunchGateRequest {
-            preflight: LaunchPreflightRequest {
-                repo_path: repo_str.into(),
-                checkout_path: Some(repo_str.into()),
-                target_branch: Some("feat/unscoped".into()),
-                candidate_files: Vec::new(),
-                candidate_symbols: Vec::new(),
-                scope_source: PreflightScopeSource::default(),
-                exclude_agent_id: None,
-                exclude_session_id: None,
-                exclude_run_id: None,
-                isolate_worktree: true,
+        .enforce_launch_gate(
+            &trusted,
+            LaunchGateRequest {
+                preflight: LaunchPreflightRequest {
+                    candidate_file_symbols: Default::default(),
+                    repo_path: repo_str.into(),
+                    checkout_path: Some(repo_str.into()),
+                    target_branch: Some("feat/unscoped".into()),
+                    candidate_files: Vec::new(),
+                    candidate_symbols: Vec::new(),
+                    scope_source: PreflightScopeSource::default(),
+                    exclude_agent_id: None,
+                    exclude_session_id: None,
+                    exclude_run_id: None,
+                    isolate_worktree: true,
+                },
+                task_id: None,
+                task_title: Some("General cleanup".into()),
+                task_description: Some("No specific files yet".into()),
+                extra_text: Vec::new(),
+                override_conflicts: false,
+                override_reason: None,
+                caller: "test".into(),
+                target_label: "unscoped".into(),
             },
-            task_id: None,
-            task_title: Some("General cleanup".into()),
-            task_description: Some("No specific files yet".into()),
-            extra_text: Vec::new(),
-            override_conflicts: false,
-            override_reason: None,
-            caller: "test".into(),
-            target_label: "unscoped".into(),
-        })
+        )
         .unwrap_err();
     assert_eq!(unscoped_refusal.code, "preflight_conflict");
     assert_eq!(
@@ -342,28 +355,32 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
 
     // 4. Explicit override succeeds and records an audit entry.
     let overridden = coord
-        .enforce_launch_gate(LaunchGateRequest {
-            preflight: LaunchPreflightRequest {
-                repo_path: repo_str.into(),
-                checkout_path: Some(repo_str.into()),
-                target_branch: Some("feat/unscoped".into()),
-                candidate_files: Vec::new(),
-                candidate_symbols: Vec::new(),
-                scope_source: PreflightScopeSource::default(),
-                exclude_agent_id: None,
-                exclude_session_id: None,
-                exclude_run_id: None,
-                isolate_worktree: true,
+        .enforce_launch_gate(
+            &trusted,
+            LaunchGateRequest {
+                preflight: LaunchPreflightRequest {
+                    candidate_file_symbols: Default::default(),
+                    repo_path: repo_str.into(),
+                    checkout_path: Some(repo_str.into()),
+                    target_branch: Some("feat/unscoped".into()),
+                    candidate_files: Vec::new(),
+                    candidate_symbols: Vec::new(),
+                    scope_source: PreflightScopeSource::default(),
+                    exclude_agent_id: None,
+                    exclude_session_id: None,
+                    exclude_run_id: None,
+                    isolate_worktree: true,
+                },
+                task_id: None,
+                task_title: Some("General cleanup".into()),
+                task_description: None,
+                extra_text: Vec::new(),
+                override_conflicts: true,
+                override_reason: Some("Operator confirmed isolated exploration".into()),
+                caller: "test".into(),
+                target_label: "unscoped".into(),
             },
-            task_id: None,
-            task_title: Some("General cleanup".into()),
-            task_description: None,
-            extra_text: Vec::new(),
-            override_conflicts: true,
-            override_reason: Some("Operator confirmed isolated exploration".into()),
-            caller: "test".into(),
-            target_label: "unscoped".into(),
-        })
+        )
         .unwrap();
     assert!(overridden.policy.allowed);
     assert!(overridden.policy.overridden);

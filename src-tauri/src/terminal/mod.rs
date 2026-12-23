@@ -2732,33 +2732,94 @@ fn find_uplifted_waylode_rustc(
     None
 }
 
-/// Locates the `waylode-rustc` compiler wrapper binary via `WAYLODE_RUSTC_BIN`
-/// / `GITPULSE_RUSTC_BIN`, beside the current executable, or on `PATH`.
-pub(crate) fn resolve_waylode_rustc_bin() -> Option<std::path::PathBuf> {
-    if let Some(explicit) = crate::env_compat::var_compat("WAYLODE_RUSTC_BIN", "GITPULSE_RUSTC_BIN")
-    {
-        let p = std::path::PathBuf::from(explicit.trim());
-        if p.is_file() {
-            return Some(p);
+/// Builds the prioritized list of candidate `waylode-rustc` filenames for
+/// `target_triple`, covering both unsuffixed packaged/CLI binaries and Tauri
+/// `externalBin` target-triple sidecar layouts (including macOS universal).
+fn waylode_rustc_candidate_names(target_triple: &str) -> Vec<String> {
+    let is_windows = if target_triple.is_empty() {
+        cfg!(windows)
+    } else {
+        target_triple.contains("windows")
+    };
+    let ext = if is_windows { ".exe" } else { "" };
+    let mut names = vec![
+        format!("waylode-rustc{ext}"),
+        format!("gitpulse-rustc{ext}"),
+    ];
+    if !target_triple.is_empty() {
+        names.push(format!("waylode-rustc-{target_triple}{ext}"));
+        if target_triple.contains("apple-darwin") && target_triple != "universal-apple-darwin" {
+            names.push("waylode-rustc-universal-apple-darwin".to_string());
         }
     }
-    let exe_names: &[&str] = if cfg!(windows) {
-        &["waylode-rustc.exe", "gitpulse-rustc.exe"]
-    } else {
-        &["waylode-rustc", "gitpulse-rustc"]
-    };
-    if let Ok(cur_exe) = std::env::current_exe() {
-        if let Some(dir) = cur_exe.parent() {
-            for exe_name in exe_names {
-                if let Some(found) = find_uplifted_waylode_rustc(dir, exe_name) {
-                    return Some(found);
-                }
+    names
+}
+
+/// Searches Tauri dev/staged `binaries/` directories adjacent to `start` or at
+/// `<crate_root>/binaries/` when `start` lives under `<crate_root>/target/...`.
+fn find_tauri_sidecar_in_binaries_dir(
+    start: &std::path::Path,
+    candidates: &[String],
+) -> Option<std::path::PathBuf> {
+    let direct_binaries = start.join("binaries");
+    if direct_binaries.is_dir() {
+        for name in candidates {
+            let p = direct_binaries.join(name);
+            if p.is_file() {
+                return Some(p);
             }
         }
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for exe_name in exe_names {
+    for ancestor in start.ancestors() {
+        if ancestor.file_name().and_then(|n| n.to_str()) == Some("target") {
+            if let Some(crate_root) = ancestor.parent() {
+                let staged_dir = crate_root.join("binaries");
+                if staged_dir.is_dir() {
+                    for name in candidates {
+                        let p = staged_dir.join(name);
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+    None
+}
+
+/// Pure, testable implementation of [`resolve_waylode_rustc_bin`].
+pub(crate) fn resolve_waylode_rustc_bin_with(
+    explicit_env: Option<&str>,
+    current_exe_dir: Option<&std::path::Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    target_triple: &str,
+) -> Option<std::path::PathBuf> {
+    if let Some(explicit) = explicit_env {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let candidates = waylode_rustc_candidate_names(target_triple);
+    if let Some(dir) = current_exe_dir {
+        for exe_name in &candidates {
+            if let Some(found) = find_uplifted_waylode_rustc(dir, exe_name) {
+                return Some(found);
+            }
+        }
+        if let Some(found) = find_tauri_sidecar_in_binaries_dir(dir, &candidates) {
+            return Some(found);
+        }
+    }
+    if let Some(path_var) = path_var {
+        let path_names = &candidates[..2.min(candidates.len())];
+        for dir in std::env::split_paths(path_var) {
+            for exe_name in path_names {
                 let candidate = dir.join(exe_name);
                 if candidate.is_file() {
                     return Some(candidate);
@@ -2767,6 +2828,22 @@ pub(crate) fn resolve_waylode_rustc_bin() -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+/// Locates the `waylode-rustc` compiler wrapper binary via `WAYLODE_RUSTC_BIN`
+/// / `GITPULSE_RUSTC_BIN`, beside the current executable (unsuffixed or Tauri
+/// sidecar target-triple layout), or on `PATH`.
+pub(crate) fn resolve_waylode_rustc_bin() -> Option<std::path::PathBuf> {
+    let explicit = crate::env_compat::var_compat("WAYLODE_RUSTC_BIN", "GITPULSE_RUSTC_BIN");
+    let cur_exe = std::env::current_exe().ok();
+    let cur_dir = cur_exe.as_deref().and_then(|p| p.parent());
+    let path_var = std::env::var_os("PATH");
+    resolve_waylode_rustc_bin_with(
+        explicit.as_deref(),
+        cur_dir,
+        path_var.as_deref(),
+        option_env!("WAYLODE_TARGET_TRIPLE").unwrap_or(""),
+    )
 }
 
 /// Reports whether automatic `waylode-rustc` shell cache wiring is available on
@@ -4959,11 +5036,8 @@ pub fn list_sessions(state: &TerminalSessions) -> Result<Vec<TerminalListing>, S
             engine_list_sessions(&state.engine)?
         }
     };
+    state.session_ledger().resolve_listing_metadata(&mut listed);
     for item in &mut listed {
-        item.title = state
-            .session_ledger()
-            .resolved_title_for_terminal(&item.id, item.title.as_deref());
-        item.protected = state.session_ledger().is_protected(&item.id);
         if let Some((parent, name, _labels)) = state.orchestration().listing_meta(&item.id) {
             if item.parent_session_id.is_none() {
                 item.parent_session_id = parent;
@@ -6285,8 +6359,19 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     .clone()
                     .unwrap_or_else(|| session_id.clone());
                 let signing_token = crate::terminal::orchestrate::mint_session_token()?;
+                let signing_profile = match effective_spec.host_signing_profile.clone() {
+                    Some(profile) => profile,
+                    None => crate::isolation::effective::effective_isolation_policy()
+                        .map_err(CommandError::plain)?
+                        .host_signing_profile
+                        .ok_or_else(|| {
+                            CommandError::plain(
+                                "Fail-closed: scoped_git_signing is enabled but no host_signing_profile is configured in isolation policy",
+                            )
+                        })?,
+                };
                 let host_signer =
-                    crate::isolation::git_signing_broker::HostSigner::from_host_git_config(&repo)
+                    crate::isolation::git_signing_broker::HostSigner::from_policy(&signing_profile)
                         .map_err(CommandError::plain)?;
                 let helper_bin = resolve_signing_helper_binary().map_err(CommandError::plain)?;
                 let signing_dir = crate::isolation::git_boundary::default_container_lane_root(
@@ -6440,18 +6525,27 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                             let _ = tx.send(());
                         }
                     })?;
-                let host_signer =
-                    match crate::isolation::git_signing_broker::HostSigner::from_host_git_config(
-                        &repo,
-                    ) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            if let Some(tx) = proxy_shutdown {
-                                let _ = tx.send(());
-                            }
-                            return Err(CommandError::plain(err));
+                let signing_profile_res = match spec.host_signing_profile.clone() {
+                    Some(profile) => Ok(profile),
+                    None => crate::isolation::effective::effective_isolation_policy().and_then(
+                        |policy| {
+                            policy.host_signing_profile.ok_or_else(|| {
+                                "Fail-closed: scoped_git_signing is enabled but no host_signing_profile is configured in isolation policy".to_owned()
+                            })
+                        },
+                    ),
+                };
+                let host_signer = match signing_profile_res.and_then(|profile| {
+                    crate::isolation::git_signing_broker::HostSigner::from_policy(&profile)
+                }) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        if let Some(tx) = proxy_shutdown {
+                            let _ = tx.send(());
                         }
-                    };
+                        return Err(CommandError::plain(err));
+                    }
+                };
                 let signing_dir = lane_root.join(CONTAINER_LANE_SIGNING);
                 if let Err(err) = write_container_signing_helper(&signing_dir) {
                     if let Some(tx) = proxy_shutdown {
@@ -10428,6 +10522,7 @@ mod tests {
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
+            host_signing_profile: None,
             signing_broker_endpoint: None,
         }
     }
@@ -16108,6 +16203,21 @@ mod tests {
         (state, ledger, spawned.id)
     }
 
+    /// Who the ledger file, not the memory in front of it, says closed `id`.
+    #[cfg(unix)]
+    fn stored_closer(ledger: &session_ledger::SessionLedger, id: &str) -> Option<String> {
+        ledger.flush_deferred();
+        rusqlite::Connection::open(ledger.path().unwrap())
+            .unwrap()
+            .query_row(
+                "SELECT closed_by FROM session_ledger_rows WHERE terminal_id = ?1 \
+                 ORDER BY seq DESC LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     #[cfg(unix)]
     fn is_listed(state: &TerminalSessions, id: &str) -> bool {
         list_sessions(state)
@@ -16144,10 +16254,10 @@ mod tests {
             assert_eq!(record["origin"], origin.as_str());
             assert_eq!(record["launcher"], "claude");
             assert!(record["repo"].as_str().unwrap().ends_with("repo"));
-            let stored = std::fs::read_to_string(ledger.path().unwrap()).unwrap();
-            assert!(
-                stored.contains(&format!("\"closed_by\":\"{}\"", origin.as_str())),
-                "ledger row lacks closed_by={origin}: {stored}"
+            assert_eq!(
+                stored_closer(&ledger, &id).as_deref(),
+                Some(origin.as_str()),
+                "the ledger row lacks closed_by={origin}"
             );
         }
     }
@@ -16182,10 +16292,9 @@ mod tests {
             .filter(|l| l.contains("kill_skipped_protected"))
             .count();
         assert_eq!(skipped, 4, "every skip is recorded");
-        assert!(
-            !std::fs::read_to_string(ledger.path().unwrap())
-                .unwrap()
-                .contains("closed_by"),
+        assert_eq!(
+            stored_closer(&ledger, &id),
+            None,
             "a skipped close is not the session's closer"
         );
         // A direct close of that one tab still works, and so does quit.
@@ -16310,6 +16419,7 @@ mod tests {
                 degraded_reason: None,
                 slirp4netns_verified: false,
                 scoped_git_signing: false,
+                host_signing_profile: None,
                 signing_broker_endpoint: None,
             };
 
@@ -16433,6 +16543,7 @@ mod tests {
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
+            host_signing_profile: None,
             signing_broker_endpoint: None,
         };
         let cmd = super::prepare_os_sandbox_pty_command(
@@ -16610,6 +16721,7 @@ mod tests {
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
+            host_signing_profile: None,
             signing_broker_endpoint: None,
         };
         let started = super::engine_start_session(
@@ -16770,6 +16882,7 @@ mod tests {
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
+            host_signing_profile: None,
             signing_broker_endpoint: None,
         };
 
@@ -16942,6 +17055,87 @@ mod tests {
         assert!(
             cmd.get_env("UV_CACHE_DIR").is_some(),
             "UV_CACHE_DIR should be wired by default"
+        );
+    }
+
+    #[test]
+    fn resolve_waylode_rustc_bin_handles_unsuffixed_and_tauri_sidecar_layouts() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Packaged macOS .app layout (unsuffixed beside executable).
+        let mac_app = tmp.path().join("Waylode.app/Contents/MacOS");
+        std::fs::create_dir_all(&mac_app).unwrap();
+        let mac_bin = mac_app.join("waylode-rustc");
+        std::fs::write(&mac_bin, b"bin").unwrap();
+        assert_eq!(
+            super::resolve_waylode_rustc_bin_with(
+                None,
+                Some(&mac_app),
+                None,
+                "aarch64-apple-darwin"
+            ),
+            Some(mac_bin)
+        );
+
+        // 2. Tauri target-triple sidecar beside executable (Linux).
+        let linux_dir = tmp.path().join("linux-sidecar");
+        std::fs::create_dir_all(&linux_dir).unwrap();
+        let linux_sidecar = linux_dir.join("waylode-rustc-x86_64-unknown-linux-gnu");
+        std::fs::write(&linux_sidecar, b"bin").unwrap();
+        assert_eq!(
+            super::resolve_waylode_rustc_bin_with(
+                None,
+                Some(&linux_dir),
+                None,
+                "x86_64-unknown-linux-gnu"
+            ),
+            Some(linux_sidecar)
+        );
+
+        // 3. Tauri target-triple sidecar on Windows (.exe).
+        let win_dir = tmp.path().join("win-sidecar");
+        std::fs::create_dir_all(&win_dir).unwrap();
+        let win_sidecar = win_dir.join("waylode-rustc-x86_64-pc-windows-msvc.exe");
+        std::fs::write(&win_sidecar, b"bin").unwrap();
+        assert_eq!(
+            super::resolve_waylode_rustc_bin_with(
+                None,
+                Some(&win_dir),
+                None,
+                "x86_64-pc-windows-msvc"
+            ),
+            Some(win_sidecar)
+        );
+
+        // 4. Dev build layout: executable in src-tauri/target/debug/deps, sidecar in src-tauri/binaries/.
+        let crate_root = tmp.path().join("src-tauri");
+        let deps_dir = crate_root.join("target/debug/deps");
+        let binaries_dir = crate_root.join("binaries");
+        std::fs::create_dir_all(&deps_dir).unwrap();
+        std::fs::create_dir_all(&binaries_dir).unwrap();
+        let dev_sidecar = binaries_dir.join("waylode-rustc-universal-apple-darwin");
+        std::fs::write(&dev_sidecar, b"bin").unwrap();
+        assert_eq!(
+            super::resolve_waylode_rustc_bin_with(
+                None,
+                Some(&deps_dir),
+                None,
+                "aarch64-apple-darwin"
+            ),
+            Some(dev_sidecar)
+        );
+
+        // 5. Explicit WAYLODE_RUSTC_BIN env override activates cache_wiring_status().
+        let explicit = tmp.path().join("explicit-waylode-rustc");
+        std::fs::write(&explicit, b"bin").unwrap();
+        assert_eq!(
+            super::resolve_waylode_rustc_bin_with(
+                Some(explicit.to_str().unwrap()),
+                None,
+                None,
+                "x86_64-unknown-linux-gnu"
+            ),
+            Some(explicit.clone())
         );
     }
 }

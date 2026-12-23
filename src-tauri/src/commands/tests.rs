@@ -210,6 +210,62 @@ fn restore_readme_confirmed(root: &str, commit: &str) -> Result<(), crate::ipc_e
 }
 
 #[test]
+fn preview_clean_untracked_and_batch_discard_commands_work_end_to_end() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    std::fs::write(dir.path().join("README.md"), "# edited\n").unwrap();
+    std::fs::write(dir.path().join("extra 2.txt"), "u2\n").unwrap();
+
+    let preview =
+        tauri::async_runtime::block_on(cmd_preview_clean_untracked(root.clone())).unwrap();
+    assert_eq!(
+        preview,
+        vec!["extra 2.txt".to_string(), "fresh.txt".to_string()]
+    );
+    // Dry-run leaves untracked files intact.
+    assert!(dir.path().join("fresh.txt").exists());
+    assert!(dir.path().join("extra 2.txt").exists());
+
+    let mut batch = vec!["README.md".to_string()];
+    batch.extend(preview);
+    let guarded =
+        tauri::async_runtime::block_on(cmd_discard_changes_batch(root.clone(), batch)).unwrap();
+    assert_eq!(guarded.output, 3);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        "# t\n"
+    );
+    assert!(!dir.path().join("fresh.txt").exists());
+    assert!(!dir.path().join("extra 2.txt").exists());
+}
+
+#[test]
+fn batch_discard_is_never_shed_under_memory_pressure() {
+    use crate::sysload::{GovernorInput, Level};
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    std::fs::write(dir.path().join("README.md"), "# edited\n").unwrap();
+    let _pressed = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
+    let preview =
+        tauri::async_runtime::block_on(cmd_preview_clean_untracked(root.clone())).unwrap();
+    assert_eq!(preview, vec!["fresh.txt".to_string()]);
+    let result = tauri::async_runtime::block_on(cmd_discard_changes_batch(
+        root.clone(),
+        vec!["README.md".to_string(), "fresh.txt".to_string()],
+    ));
+    assert!(
+        result.is_ok(),
+        "batch discard was refused under pressure: {:?}",
+        result.err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        "# t\n"
+    );
+    assert!(!dir.path().join("fresh.txt").exists());
+}
+
+#[test]
 fn restore_file_from_commit_is_never_shed_under_memory_pressure() {
     use crate::sysload::{GovernorInput, Level};
     let dir = repo_with_tracked_and_untracked();

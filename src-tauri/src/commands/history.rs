@@ -91,39 +91,72 @@ pub async fn cmd_merge_branch(
     .await
 }
 
+/// What [`cmd_restack`] would do for each request, one after the other, so that a
+/// person can be asked. Changes nothing. An error says why it is refused.
+#[tauri::command(async)]
+pub async fn cmd_plan_restack(
+    repo_path: String,
+    requests: Vec<crate::engine::stack_restack::RestackRequest>,
+) -> Result<Vec<crate::engine::stack_restack::StackRestackPlan>, IpcError> {
+    off_thread(move || {
+        let repo = validate_repo(&repo_path)?;
+        for request in &requests {
+            validate_ref_name(&request.branch)?;
+            validate_ref_name(&request.onto)?;
+        }
+        crate::engine::stack_restack::plan_each(&repo, &requests)
+    })
+    .await
+}
+
+/// Why nothing can be restacked here at all, or null: the Git that Waylode uses
+/// is too old. For a panel to say before anybody presses a button.
+#[tauri::command(async)]
+pub async fn cmd_restack_unavailable(repo_path: String) -> Result<Option<String>, IpcError> {
+    off_thread(move || {
+        let repo = validate_repo(&repo_path)?;
+        Ok(GitWriter::require_replay(&repo)
+            .err()
+            .map(CommandError::into_message))
+    })
+    .await
+}
+
+/// Restacks `branch` onto `onto`, with the branches below it that belong to the
+/// stack. The answer names the ones that moved and the ones left where they were.
+/// `agreed` is what the person was shown by [`cmd_plan_restack`]: when anything
+/// else would move now, nothing does.
 #[tauri::command(async)]
 pub async fn cmd_restack(
     repo_path: String,
     branch: String,
     onto: String,
     fork_point: Option<String>,
-) -> Result<Guarded<String>, IpcError> {
+    agreed: Vec<crate::engine::stack_restack::PlannedMove>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<Guarded<crate::engine::stack_restack::StackRestack>, IpcError> {
+    let workbench = workbench.inner().clone();
     off_thread(move || {
-        // Plan, judge, and execute under ONE mutation-lock span: the upstream
-        // resolved here is frozen into both the argv the gate judges and the
-        // argv GitWriter executes, so the verdict can no longer describe a
-        // line that did not run (the old plan-then-lock TOCTOU).
         let repo = validate_repo(&repo_path)?;
-        let repo_lock = crate::engine::git_writer::repo_mutation_lock(&repo);
-        let _lock_guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         validate_ref_name(&branch)?;
         validate_ref_name(&onto)?;
         // A cascade supplies the parent tip it read the stack at; every other
         // caller passes none and gets the computed fork point.
         let upstream = GitWriter::prepare_restack(&repo, &branch, &onto, fork_point.as_deref())?;
-        let planned = [
-            "git",
-            "rebase",
-            "--onto",
-            onto.as_str(),
-            upstream.as_str(),
-            branch.as_str(),
-        ];
-        let policy = guard(&repo_path, &planned)?;
-        let output = GitWriter::execute_restack(&repo, &branch, &onto, &upstream)?;
-        Ok(Guarded { policy, output })
+        // Planned without the lock: `apply` checks under it that every branch is
+        // still where the plan found it, and shows the gate each command it runs.
+        let plan = crate::engine::stack_restack::plan(&repo, &branch, &onto, &upstream)?;
+        plan.require_agreed(&agreed)?;
+        let fold = VerdictFold::default();
+        let checks = crate::engine::post_land_restack::Checks {
+            gate: &|argv| guard_argv(&repo_path, &argv.line()).map(|verdict| fold.record(verdict)),
+            worktree_free: &|path| super::restack::worktree_free(&workbench, &repo_path, path),
+        };
+        let output = crate::engine::stack_restack::apply(&repo_path, &repo, &plan, &checks)?;
+        Ok(Guarded {
+            policy: fold.finish().unwrap_or_else(no_git_verdict),
+            output,
+        })
     })
     .await
 }
@@ -136,6 +169,7 @@ pub async fn cmd_stash_save(
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let options = options.unwrap_or_default();
+        options.validate_options()?;
         let argv = options.argv(message.as_deref());
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -183,6 +217,27 @@ pub async fn cmd_stash_action(
             &expected_oid,
             |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
         )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Clears the entire stash stack after re-verifying the top entry under lock.
+///
+/// `expected_top_oid` is the object id of `stash@{0}` when the client listed
+/// the stack. If another worktree, client, or agent pushed or dropped a stash
+/// in the meantime, the engine refuses with `StaleStash` before the write gate
+/// or `git stash clear` runs.
+#[tauri::command(async)]
+pub async fn cmd_stash_clear(
+    repo_path: String,
+    expected_top_oid: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let (policy, output) =
+            crate::engine::stash::clear_with(&repo_path, &expected_top_oid, |argv| {
+                guard(&repo_path, argv).map_err(CommandError::from)
+            })?;
         Ok(Guarded { policy, output })
     })
     .await

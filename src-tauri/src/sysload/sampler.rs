@@ -487,6 +487,32 @@ fn active_agent_terminals_in_ledger(ledger_path: &Path) -> bool {
     active
 }
 
+fn active_agent_terminals_in_sqlite(db_path: &Path) -> Option<bool> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(db_path, flags).ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+    let active: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM session_ledger_rows
+                WHERE entry_kind = 'valid'
+                  AND end_state = 'running'
+                  AND withdrawn = 0
+                  AND launcher IS NOT NULL
+                  AND launcher != ''
+                  AND launcher != 'shell'
+            )",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    Some(active != 0)
+}
+
 fn active_agent_terminals_present(dir: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -515,6 +541,10 @@ fn active_agent_terminals_present(dir: &Path) -> bool {
         if !held.any(|owner| !matches!(owner, Ok(None))) {
             return false;
         }
+    }
+    let db_path = dir.join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+    if let Some(active) = active_agent_terminals_in_sqlite(&db_path) {
+        return active;
     }
     let ledger_path = dir.join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
     active_agent_terminals_in_ledger(&ledger_path)

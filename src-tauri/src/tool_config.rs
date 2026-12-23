@@ -1275,6 +1275,8 @@ pub const FLEET_LIMIT_MIN: usize = 1;
 pub const FLEET_WORKTREE_CAP_MAX: usize = 512;
 /// Upper bound for pairwise ODB merge-tree fleet limits.
 pub const FLEET_PAIR_CAP_MAX: usize = 4096;
+/// Upper bound for `max_merge_pairs`, whose read merges few of its pairs whole.
+pub const FLEET_MERGE_PAIR_CAP_MAX: usize = 32_768;
 
 /// Configurable static ceilings for multi-branch fleet scanning, lane
 /// registration, campaign concurrency, and pairwise ODB merge checks (stored
@@ -1313,7 +1315,7 @@ impl Default for FleetLimits {
             max_merge_worktrees: crate::insights::merge_conflicts::MAX_MERGE_WORKTREES,
             max_dirty_scans: crate::engine::worktree::MAX_DIRTY_SCANS,
             max_odb_radar_pairs: crate::engine::agent_bus::MAX_ODB_RADAR_PAIRS,
-            max_merge_pairs: crate::insights::merge_conflicts::MAX_MERGE_PAIRS,
+            max_merge_pairs: crate::insights::merge_conflicts::DEFAULT_FLEET_MERGE_PAIRS,
         }
     }
 }
@@ -1392,7 +1394,7 @@ impl FleetLimits {
         );
         read_bounded(
             "max_merge_pairs",
-            FLEET_PAIR_CAP_MAX,
+            FLEET_MERGE_PAIR_CAP_MAX,
             &mut limits.max_merge_pairs,
         );
         limits
@@ -2381,6 +2383,10 @@ pub struct LandQueueSettings {
     /// `--features research-speculative-train` and `WAYLODE_RESEARCH_SPECULATIVE_TRAIN=1`.
     #[serde(default)]
     pub speculative_lookahead: bool,
+    /// Post-land stack restack policy (`off`, `suggest`, `auto`). Defaults to `suggest`
+    /// so existing repositories never undergo unexpected automatic history rewrites.
+    #[serde(default)]
+    pub post_land_restack: crate::engine::land_queue::PostLandRestackMode,
     /// Unknown future keys preserved verbatim across save/load round-trips.
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -2396,6 +2402,7 @@ impl Default for LandQueueSettings {
             speculative_train_enabled: false,
             speculative_train_depth: crate::engine::land_queue::DEFAULT_SPECULATIVE_TRAIN_DEPTH,
             speculative_lookahead: false,
+            post_land_restack: crate::engine::land_queue::PostLandRestackMode::Suggest,
             extra: serde_json::Map::new(),
         }
     }
@@ -2416,6 +2423,7 @@ impl LandQueueSettings {
         self.speculative_train_enabled == def.speculative_train_enabled
             && self.speculative_train_depth == def.speculative_train_depth
             && self.speculative_lookahead == def.speculative_lookahead
+            && self.post_land_restack == def.post_land_restack
             && self.extra.is_empty()
     }
 
@@ -2463,10 +2471,14 @@ impl LandQueueSettings {
             "speculative_lookahead",
             &mut settings.speculative_lookahead,
         );
+        field(object, "post_land_restack", &mut settings.post_land_restack);
         for (k, v) in object {
             if !matches!(
                 k.as_str(),
-                "speculative_train_enabled" | "speculative_train_depth" | "speculative_lookahead"
+                "speculative_train_enabled"
+                    | "speculative_train_depth"
+                    | "speculative_lookahead"
+                    | "post_land_restack"
             ) {
                 settings.extra.insert(k.clone(), v.clone());
             }
@@ -4505,7 +4517,7 @@ pub fn mcp_tool_gate(tool_name: &str) -> Option<McpGate> {
     if tool_name.starts_with("waylode_terminal_") {
         return Some(McpGate::Families(TERMINAL));
     }
-    if tool_name.starts_with("waylode_worktree_") {
+    if tool_name.starts_with("waylode_worktree_") || tool_name.starts_with("waylode_best_of_n_") {
         return Some(McpGate::Families(WORKTREES));
     }
     if tool_name.starts_with("waylode_browser_") {
@@ -4886,7 +4898,48 @@ pub fn save_confirmed(
 ) -> Result<PathBuf, String> {
     let current = load().unwrap_or_default();
     confirm_executable_changes(&current, config, confirm)?;
+    if !confirm_automatic_restack(
+        current.land_queue.post_land_restack,
+        config.land_queue.post_land_restack,
+        confirm,
+    ) {
+        return Err("Automatic restacking was not turned on: the change was not confirmed".into());
+    }
     save(config)
+}
+
+/// Asks before automatic restacking is turned on. It rewrites branches, so the
+/// person has to choose it, whichever way the setting is saved.
+fn confirm_automatic_restack(
+    current: crate::engine::land_queue::PostLandRestackMode,
+    next: crate::engine::land_queue::PostLandRestackMode,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> bool {
+    use crate::engine::land_queue::PostLandRestackMode::Auto;
+    next != Auto
+        || current == Auto
+        || confirm(
+            "Restack branches automatically?",
+            "After a branch lands, Waylode will rewrite the branches stacked on it, without asking \
+             each time. Branches that are in use, have uncommitted changes, merge commits or signed \
+             commits, or are already pushed are left alone, and each restack can be undone.\n\n\
+             Only continue if you chose this.",
+        )
+}
+
+/// Saves the person's [`LandQueueSettings::post_land_restack`] and nothing else.
+pub fn save_post_land_restack(
+    mode: crate::engine::land_queue::PostLandRestackMode,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<crate::engine::land_queue::PostLandRestackMode, String> {
+    let current = load().unwrap_or_default().land_queue.post_land_restack;
+    if !confirm_automatic_restack(current, mode, confirm) {
+        return Err("Automatic restacking was not turned on: the change was not confirmed".into());
+    }
+    update(|config| {
+        config.land_queue.post_land_restack = mode;
+        Ok(mode)
+    })
 }
 
 /// Atomically publishes `config` (`devmap_query::write_atomic`: unique
@@ -5097,6 +5150,23 @@ pub fn session_alerts() -> SessionAlertSettings {
         .map(|cfg| cfg.session_alerts)
         .filter(|cfg| cfg.validate().is_ok())
         .unwrap_or_default()
+}
+
+/// What the person chose to happen to stacked branches after a landing.
+///
+/// Automatic rewriting has to be the person's own choice. A `tools.json` that an
+/// environment variable points at may be anyone's, so from there it counts as
+/// "suggest".
+pub(crate) fn personal_post_land_restack() -> crate::engine::land_queue::PostLandRestackMode {
+    use crate::engine::land_queue::PostLandRestackMode;
+    let chosen = land_queue().post_land_restack;
+    let redirected = explicit_config_path(TOOL_CONFIG_ENV).is_some()
+        || explicit_config_path(LEGACY_TOOL_CONFIG_ENV).is_some();
+    if redirected {
+        chosen.min(PostLandRestackMode::Suggest)
+    } else {
+        chosen
+    }
 }
 
 /// Host-level LandQueue speculative merge-train and lookahead settings,
@@ -6257,6 +6327,89 @@ mod tests {
             next.devmap.binary = Some(String::new());
             save_confirmed(&next, &|_, _| panic!("clearing must not prompt")).expect("clear");
         });
+    }
+
+    /// Whichever way the settings are saved, turning on "auto" needs the system
+    /// dialog. Turning it off, or saving something else while it is on, does not.
+    #[test]
+    fn only_turning_automatic_restacking_on_asks_and_a_no_saves_nothing() {
+        use crate::engine::land_queue::PostLandRestackMode::{Auto, Off, Suggest};
+        type Save = fn(
+            crate::engine::land_queue::PostLandRestackMode,
+            &dyn Fn(&str, &str) -> bool,
+        ) -> Result<(), String>;
+        let ways: [Save; 2] = [
+            |mode, confirm| save_post_land_restack(mode, confirm).map(drop),
+            |mode, confirm| {
+                let mut next = load().unwrap();
+                next.land_queue.post_land_restack = mode;
+                save_confirmed(&next, confirm).map(drop)
+            },
+        ];
+        for save in ways {
+            with_temp_config(|_| {
+                let saved = || load().unwrap().land_queue.post_land_restack;
+                let asked = std::cell::RefCell::new(Vec::new());
+                let answer = |yes: bool| {
+                    let asked = &asked;
+                    move |title: &str, body: &str| {
+                        asked.borrow_mut().push(format!("{title} {body}"));
+                        yes
+                    }
+                };
+                assert_eq!(saved(), Suggest);
+                let refused = save(Auto, &answer(false)).expect_err("a no changes nothing");
+                assert!(refused.contains("not confirmed"), "{refused}");
+                assert_eq!(saved(), Suggest);
+                assert!(asked.borrow()[0].contains("will rewrite the branches"));
+
+                save(Off, &answer(false)).expect("needs no question");
+                assert_eq!((saved(), asked.borrow().len()), (Off, 1));
+                save(Auto, &answer(true)).expect("confirmed");
+                assert_eq!((saved(), asked.borrow().len()), (Auto, 2));
+                save(Auto, &answer(false)).expect("it is on already");
+                save(Suggest, &answer(false)).expect("needs no question");
+                assert_eq!((saved(), asked.borrow().len()), (Suggest, 2));
+            });
+        }
+    }
+
+    /// The setting of the person's own file counts. A file that a variable points
+    /// at may be anyone's, and can turn restacking down but not to automatic.
+    #[test]
+    fn a_redirected_settings_file_cannot_turn_automatic_restacking_on() {
+        use crate::engine::land_queue::PostLandRestackMode::{Auto, Off, Suggest};
+        let write = |path: &Path, mode: &str| {
+            write_raw(
+                path,
+                &format!(r#"{{"version":1,"land_queue":{{"post_land_restack":"{mode}"}}}}"#),
+            );
+        };
+        for variable in [TOOL_CONFIG_ENV, LEGACY_TOOL_CONFIG_ENV] {
+            let serial = crate::test_support::env::env_serial();
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("elsewhere.json");
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove(TOOL_CONFIG_ENV)
+                .remove(LEGACY_TOOL_CONFIG_ENV)
+                .set(variable, &path)
+                .invalidating(invalidate_cache);
+            for (chosen, counts) in [("auto", Suggest), ("suggest", Suggest), ("off", Off)] {
+                write(&path, chosen);
+                assert_eq!(personal_post_land_restack(), counts, "{variable}: {chosen}");
+            }
+        }
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove(TOOL_CONFIG_ENV)
+            .remove(LEGACY_TOOL_CONFIG_ENV)
+            .set(crate::path_layout::WAYLODE_CONFIG_DIR_ENV, dir.path())
+            .invalidating(invalidate_cache);
+        let own = config_path().unwrap();
+        assert!(own.starts_with(dir.path()), "{}", own.display());
+        write(&own, "auto");
+        assert_eq!(personal_post_land_restack(), Auto);
     }
 
     #[test]
@@ -9962,7 +10115,7 @@ mod model_setting_tests {
         assert_eq!(defaults.max_merge_worktrees, 128);
         assert_eq!(defaults.max_dirty_scans, 128);
         assert_eq!(defaults.max_odb_radar_pairs, 512);
-        assert_eq!(defaults.max_merge_pairs, 1024);
+        assert_eq!(defaults.max_merge_pairs, 128 * 127 / 2);
         assert!(defaults.is_default());
         assert_eq!(defaults.to_stored(), serde_json::json!({}));
 
@@ -9984,7 +10137,7 @@ mod model_setting_tests {
         assert_eq!(parsed.max_merge_worktrees, 200);
         assert_eq!(parsed.max_dirty_scans, 128);
         assert_eq!(parsed.max_odb_radar_pairs, 256);
-        assert_eq!(parsed.max_merge_pairs, FLEET_PAIR_CAP_MAX);
+        assert_eq!(parsed.max_merge_pairs, FLEET_MERGE_PAIR_CAP_MAX);
 
         // Non-object falls back to defaults.
         assert_eq!(

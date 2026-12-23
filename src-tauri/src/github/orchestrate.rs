@@ -79,6 +79,41 @@ impl PrMergeMethod {
     }
 }
 
+/// Policy controlling which dependency edges block downstream PRs during dry-run
+/// planning and execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PrDependencyPolicy {
+    /// Fail closed: block downstream PRs whenever any upstream dependency (DevMap
+    /// or git-ancestry `stacked_on`) fails simulation, and block PRs participating
+    /// in any dependency cycle.
+    #[default]
+    Strict,
+    /// Opt-in override for false-positive static-analysis edges: block only on
+    /// git-ancestry `stacked_on` parent failures (never bypassing stacked ancestry
+    /// or branch protection gates).
+    StackedOnly,
+}
+
+impl PrDependencyPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::StackedOnly => "stacked_only",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" => Ok(Self::Strict),
+            "stacked_only" | "stacked-only" => Ok(Self::StackedOnly),
+            other => Err(format!(
+                "unsupported dependency policy '{other}'; expected one of: strict, stacked_only"
+            )),
+        }
+    }
+}
+
 /// Action scheduled in a dry-run plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,6 +121,8 @@ pub enum PrPlanActionKind {
     Merge,
     CloseDuplicate,
     SkipConflict,
+    SkipDependency,
+    SkipCycle,
     SkipEmpty,
     SkipUnknown,
 }
@@ -102,6 +139,9 @@ pub enum PrRefusalCode {
     /// A PR the plan would merge or close has no `expected_head_shas` entry:
     /// the same reviewed-head pin a single `waylode_pr_merge` requires.
     UnpinnedHeadSha,
+    /// A scheduled `Merge` action would land out of order with respect to the
+    /// active `PrDependencyPolicy` (e.g. a skipped upstream or dependency cycle).
+    DependencyOrderViolation,
     /// The command gate (`harness::guard_command`) refused a merge or close
     /// command line, or could not judge it.
     CommandGateRefused,
@@ -287,6 +327,9 @@ pub struct PrPlanAction {
     /// True when this PR participates in a dependency cycle.
     #[serde(default)]
     pub in_cycle: bool,
+    /// Upstream PR numbers or cycle peers that blocked this action from merging.
+    #[serde(default)]
+    pub blocked_by: Vec<u64>,
 }
 
 /// Request to build a local dry-run plan.
@@ -301,6 +344,9 @@ pub struct PrPlanRequest {
     pub delete_branch: bool,
     #[serde(default)]
     pub locked_branches: Vec<String>,
+    /// Dependency enforcement policy (`strict` by default; `stacked_only` opt-in).
+    #[serde(default)]
+    pub dependency_policy: PrDependencyPolicy,
 }
 
 /// Deterministic dry-run plan with SHA-256 `plan_hash`.
@@ -311,6 +357,8 @@ pub struct PrDryRunPlan {
     pub base_ref: String,
     pub base_sha: String,
     pub merge_method: PrMergeMethod,
+    #[serde(default)]
+    pub dependency_policy: PrDependencyPolicy,
     pub plan_hash: String,
     pub total_prs: usize,
     pub ready_to_merge: usize,
@@ -356,6 +404,9 @@ pub struct PrExecuteRequest {
     pub delete_branch: bool,
     #[serde(default)]
     pub locked_branches: Vec<String>,
+    /// Dependency enforcement policy that must match the approved dry-run plan (`strict` by default).
+    #[serde(default)]
+    pub dependency_policy: PrDependencyPolicy,
     /// Optional explicit pinned head SHAs (`pr_number -> sha`) to verify in addition to `plan_hash`.
     #[serde(default)]
     pub expected_head_shas: BTreeMap<u64, String>,
@@ -1045,6 +1096,7 @@ fn plan_dry_run_within_options(
         let (entry, patch_id, is_empty_diff, dup_of) = &pr_map[&pr_num];
         let mut has_conflicts = false;
         let mut conflict_files = Vec::new();
+        let mut blocked_by = Vec::new();
 
         let (action, reason) = if *is_empty_diff {
             skipped += 1;
@@ -1058,23 +1110,35 @@ fn plan_dry_run_within_options(
                 PrPlanActionKind::CloseDuplicate,
                 format!("duplicate of #{canonical} (patch-id {patch_id})"),
             )
-        } else if let Some(blocked) =
-            stacked_parent_block_reason(entry.stacked_on, &pr_map, &pr_outcomes, &speculative_tips)
+        } else if req.dependency_policy == PrDependencyPolicy::Strict
+            && cycle_set.contains(&entry.number)
         {
             skipped += 1;
-            match blocked {
-                StackedParentBlock::Conflicted(parent_num) => {
-                    has_conflicts = true;
-                    (
-                        PrPlanActionKind::SkipConflict,
-                        format!("blocked: stacked parent PR #{parent_num} has merge conflicts"),
-                    )
-                }
-                StackedParentBlock::Unknown(parent_num) => (
-                    PrPlanActionKind::SkipUnknown,
-                    format!("blocked: stacked parent PR #{parent_num} could not be verified"),
+            blocked_by = cycle_peers_for(entry.number, &cycles);
+            (
+                PrPlanActionKind::SkipCycle,
+                format!(
+                    "blocked: dependency cycle with {}",
+                    format_pr_list(&blocked_by)
                 ),
-            }
+            )
+        } else if let Some(blockers) = upstream_dependency_blockers(
+            entry,
+            req.dependency_policy,
+            &depends_on_map,
+            &pr_map,
+            &pr_outcomes,
+            &speculative_tips,
+        ) {
+            skipped += 1;
+            blocked_by = blockers;
+            (
+                PrPlanActionKind::SkipDependency,
+                format!(
+                    "blocked: upstream dependency {} skipped",
+                    format_pr_list(&blocked_by)
+                ),
+            )
         } else {
             let sim_base = cumulative_tip.as_str();
             let outcome = without_lazy_fetch(|| {
@@ -1167,10 +1231,17 @@ fn plan_dry_run_within_options(
                 .map(|s| s.iter().copied().collect())
                 .unwrap_or_default(),
             in_cycle: cycle_set.contains(&entry.number),
+            blocked_by,
         });
     }
 
-    let plan_hash = compute_plan_hash(&clustered.base_ref, &base_sha, req.merge_method, &actions);
+    let plan_hash = compute_plan_hash(
+        &clustered.base_ref,
+        &base_sha,
+        req.merge_method,
+        req.dependency_policy,
+        &actions,
+    );
 
     Ok(PrDryRunPlan {
         ok: true,
@@ -1178,6 +1249,7 @@ fn plan_dry_run_within_options(
         base_ref: clustered.base_ref,
         base_sha,
         merge_method: req.merge_method,
+        dependency_policy: req.dependency_policy,
         plan_hash,
         total_prs: actions.len(),
         ready_to_merge,
@@ -1194,45 +1266,197 @@ fn plan_dry_run_within_options(
     })
 }
 
-enum StackedParentBlock {
-    Conflicted(u64),
-    Unknown(u64),
+fn format_pr_list(prs: &[u64]) -> String {
+    prs.iter()
+        .map(|n| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
-fn stacked_parent_block_reason(
-    stacked_on: Option<u64>,
-    pr_map: &BTreeMap<u64, (PrRefEntry, String, bool, Option<u64>)>,
-    pr_outcomes: &HashMap<u64, PrPlanActionKind>,
-    speculative_tips: &HashMap<u64, String>,
-) -> Option<StackedParentBlock> {
-    let parent_num = stacked_on?;
-    if !pr_map.contains_key(&parent_num) {
-        return None;
-    }
-    if speculative_tips.contains_key(&parent_num) {
-        return None;
-    }
-    match pr_outcomes.get(&parent_num).copied() {
-        Some(PrPlanActionKind::Merge | PrPlanActionKind::SkipEmpty) => None,
-        Some(PrPlanActionKind::CloseDuplicate) => {
-            let canonical = pr_map.get(&parent_num).and_then(|(_, _, _, dup)| *dup)?;
-            if speculative_tips.contains_key(&canonical) {
-                None
-            } else {
-                match pr_outcomes.get(&canonical).copied() {
-                    Some(PrPlanActionKind::SkipConflict) => {
-                        Some(StackedParentBlock::Conflicted(parent_num))
-                    }
-                    Some(PrPlanActionKind::SkipUnknown) => {
-                        Some(StackedParentBlock::Unknown(parent_num))
-                    }
-                    _ => None,
+fn cycle_peers_for(pr_num: u64, cycles: &[Vec<u64>]) -> Vec<u64> {
+    let mut peers = BTreeSet::new();
+    for group in cycles {
+        if group.contains(&pr_num) {
+            for &member in group {
+                if member != pr_num {
+                    peers.insert(member);
                 }
             }
         }
-        Some(PrPlanActionKind::SkipConflict) => Some(StackedParentBlock::Conflicted(parent_num)),
-        Some(PrPlanActionKind::SkipUnknown) | None => Some(StackedParentBlock::Unknown(parent_num)),
     }
+    if peers.is_empty() {
+        peers.insert(pr_num);
+    }
+    peers.into_iter().collect()
+}
+
+fn is_upstream_satisfied(
+    upstream: u64,
+    pr_map: &BTreeMap<u64, (PrRefEntry, String, bool, Option<u64>)>,
+    pr_outcomes: &HashMap<u64, PrPlanActionKind>,
+    speculative_tips: &HashMap<u64, String>,
+) -> bool {
+    if !pr_map.contains_key(&upstream) || speculative_tips.contains_key(&upstream) {
+        return true;
+    }
+    match pr_outcomes.get(&upstream).copied() {
+        Some(PrPlanActionKind::Merge | PrPlanActionKind::SkipEmpty) => true,
+        Some(PrPlanActionKind::CloseDuplicate) => {
+            let Some(canonical) = pr_map.get(&upstream).and_then(|(_, _, _, dup)| *dup) else {
+                return false;
+            };
+            speculative_tips.contains_key(&canonical)
+                || matches!(
+                    pr_outcomes.get(&canonical).copied(),
+                    Some(PrPlanActionKind::Merge | PrPlanActionKind::SkipEmpty)
+                )
+        }
+        Some(
+            PrPlanActionKind::SkipConflict
+            | PrPlanActionKind::SkipDependency
+            | PrPlanActionKind::SkipCycle
+            | PrPlanActionKind::SkipUnknown,
+        )
+        | None => false,
+    }
+}
+
+fn upstream_dependency_blockers(
+    entry: &PrRefEntry,
+    policy: PrDependencyPolicy,
+    depends_on_map: &HashMap<u64, BTreeSet<u64>>,
+    pr_map: &BTreeMap<u64, (PrRefEntry, String, bool, Option<u64>)>,
+    pr_outcomes: &HashMap<u64, PrPlanActionKind>,
+    speculative_tips: &HashMap<u64, String>,
+) -> Option<Vec<u64>> {
+    let mut candidates = BTreeSet::new();
+    match policy {
+        PrDependencyPolicy::Strict => {
+            if let Some(deps) = depends_on_map.get(&entry.number) {
+                candidates.extend(deps.iter().copied());
+            }
+            if let Some(parent) = entry.stacked_on {
+                candidates.insert(parent);
+            }
+        }
+        PrDependencyPolicy::StackedOnly => {
+            if let Some(parent) = entry.stacked_on {
+                candidates.insert(parent);
+            }
+        }
+    }
+    candidates.remove(&entry.number);
+
+    let blockers: Vec<u64> = candidates
+        .into_iter()
+        .filter(|&up| {
+            pr_map.contains_key(&up)
+                && !is_upstream_satisfied(up, pr_map, pr_outcomes, speculative_tips)
+        })
+        .collect();
+
+    if blockers.is_empty() {
+        None
+    } else {
+        Some(blockers)
+    }
+}
+
+/// Defense-in-depth invariant check verifying that no `Merge` action in `plan`
+/// violates the active `policy` before any remote mutation runs.
+fn validate_plan_dependency_order(
+    plan: &PrDryRunPlan,
+    policy: PrDependencyPolicy,
+) -> Result<(), PrExecutionRefusal> {
+    let all_prs: HashSet<u64> = plan.actions.iter().map(|a| a.pr_number).collect();
+    let canonical_of: HashMap<u64, u64> = plan
+        .actions
+        .iter()
+        .filter_map(|a| {
+            if a.action == PrPlanActionKind::CloseDuplicate {
+                a.duplicate_of.map(|canonical| (a.pr_number, canonical))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut satisfied_so_far: HashSet<u64> = HashSet::new();
+
+    for action in &plan.actions {
+        match action.action {
+            PrPlanActionKind::Merge => {
+                if policy == PrDependencyPolicy::Strict && action.in_cycle {
+                    return Err(PrExecutionRefusal {
+                        code: PrRefusalCode::DependencyOrderViolation,
+                        message: format!(
+                            "Refused: PR #{} is in a dependency cycle and cannot merge under strict policy.",
+                            action.pr_number
+                        ),
+                        pr_number: Some(action.pr_number),
+                        expected_plan_hash: None,
+                        actual_plan_hash: Some(plan.plan_hash.clone()),
+                    });
+                }
+
+                let mut required = BTreeSet::new();
+                match policy {
+                    PrDependencyPolicy::Strict => {
+                        required.extend(action.depends_on.iter().copied());
+                        if let Some(parent) = action.stacked_on {
+                            required.insert(parent);
+                        }
+                    }
+                    PrDependencyPolicy::StackedOnly => {
+                        if let Some(parent) = action.stacked_on {
+                            required.insert(parent);
+                        }
+                    }
+                }
+                required.remove(&action.pr_number);
+
+                for upstream in required {
+                    if !all_prs.contains(&upstream) {
+                        continue;
+                    }
+                    let satisfied = satisfied_so_far.contains(&upstream)
+                        || canonical_of
+                            .get(&upstream)
+                            .is_some_and(|c| satisfied_so_far.contains(c));
+                    if !satisfied {
+                        return Err(PrExecutionRefusal {
+                            code: PrRefusalCode::DependencyOrderViolation,
+                            message: format!(
+                                "Refused: PR #{} cannot merge because required upstream PR #{upstream} is not satisfied earlier in the plan under {} policy.",
+                                action.pr_number,
+                                policy.as_str()
+                            ),
+                            pr_number: Some(action.pr_number),
+                            expected_plan_hash: None,
+                            actual_plan_hash: Some(plan.plan_hash.clone()),
+                        });
+                    }
+                }
+                satisfied_so_far.insert(action.pr_number);
+            }
+            PrPlanActionKind::SkipEmpty => {
+                satisfied_so_far.insert(action.pr_number);
+            }
+            PrPlanActionKind::CloseDuplicate => {
+                if action
+                    .duplicate_of
+                    .is_some_and(|c| satisfied_so_far.contains(&c))
+                {
+                    satisfied_so_far.insert(action.pr_number);
+                }
+            }
+            PrPlanActionKind::SkipConflict
+            | PrPlanActionKind::SkipDependency
+            | PrPlanActionKind::SkipCycle
+            | PrPlanActionKind::SkipUnknown => {}
+        }
+    }
+
+    Ok(())
 }
 
 /// How many leading hex characters of `plan_hash` an approval receipt must
@@ -1367,6 +1591,7 @@ where
         merge_method: req.merge_method,
         delete_branch: req.delete_branch,
         locked_branches: req.locked_branches.clone(),
+        dependency_policy: req.dependency_policy,
     })?;
 
     // Check explicit pinned head SHAs first so stale-SHA errors are reported specifically.
@@ -1457,6 +1682,11 @@ where
         ));
     }
 
+    if let Err(mut refusal) = validate_plan_dependency_order(&plan, req.dependency_policy) {
+        refusal.expected_plan_hash = Some(supplied_hash.to_string());
+        return Ok(refused_result(repo_str, req, refusal));
+    }
+
     // Every remote mutation, rendered once. The command gate judges each of
     // these, and the executor later runs exactly these.
     let mutations: Vec<(&PrPlanAction, Vec<String>)> = plan
@@ -1481,6 +1711,8 @@ where
                 ),
             )),
             PrPlanActionKind::SkipConflict
+            | PrPlanActionKind::SkipDependency
+            | PrPlanActionKind::SkipCycle
             | PrPlanActionKind::SkipEmpty
             | PrPlanActionKind::SkipUnknown => None,
         })
@@ -1518,6 +1750,8 @@ where
     for action in &plan.actions {
         let status = match action.action {
             PrPlanActionKind::SkipConflict
+            | PrPlanActionKind::SkipDependency
+            | PrPlanActionKind::SkipCycle
             | PrPlanActionKind::SkipEmpty
             | PrPlanActionKind::SkipUnknown => {
                 skipped_count += 1;
@@ -1584,6 +1818,8 @@ where
                         );
                     }
                     PrPlanActionKind::SkipConflict
+                    | PrPlanActionKind::SkipDependency
+                    | PrPlanActionKind::SkipCycle
                     | PrPlanActionKind::SkipEmpty
                     | PrPlanActionKind::SkipUnknown => {}
                 }
@@ -1657,15 +1893,24 @@ fn refused_result(
 pub(crate) fn discover_local_pr_refs(
     repo: &Path,
 ) -> Result<BTreeMap<u64, (String, String)>, CommandError> {
-    let raw = git_text(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname) %(objectname)",
-            PR_REF_PREFIX,
-            LEGACY_PR_REF_PREFIX,
-        ],
-    )?;
+    discover_unmerged_pr_refs(repo, &[])
+}
+
+/// [`discover_local_pr_refs`] without the PRs whose head one of `bases` (commits
+/// or refs that resolve) already contains. A squash-merged PR is not contained
+/// in anything, so it is still listed.
+pub(crate) fn discover_unmerged_pr_refs(
+    repo: &Path,
+    bases: &[&str],
+) -> Result<BTreeMap<u64, (String, String)>, CommandError> {
+    let unmerged: Vec<String> = bases
+        .iter()
+        .map(|base| format!("--no-merged={base}"))
+        .collect();
+    let mut args = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
+    args.extend(unmerged.iter().map(String::as_str));
+    args.extend([PR_REF_PREFIX, LEGACY_PR_REF_PREFIX]);
+    let raw = git_text(repo, &args)?;
 
     let mut refs: BTreeMap<u64, (String, String)> = BTreeMap::new();
     for line in raw.lines() {
@@ -1955,11 +2200,13 @@ fn topological_pr_order(
 }
 
 /// Computes the deterministic SHA-256 hash pinning a dry-run plan's base,
-/// merge method, and ordered per-PR actions (including `SkipUnknown`).
+/// merge method, dependency policy, and ordered per-PR actions (including
+/// `SkipDependency`, `SkipCycle`, `SkipUnknown`, and `blocked_by`).
 pub fn compute_plan_hash(
     base_ref: &str,
     base_sha: &str,
     merge_method: PrMergeMethod,
+    dependency_policy: PrDependencyPolicy,
     actions: &[PrPlanAction],
 ) -> String {
     #[derive(Serialize)]
@@ -1971,6 +2218,7 @@ pub fn compute_plan_hash(
         base_ref: &'a str,
         merge_method: PrMergeMethod,
         delete_branch: bool,
+        blocked_by: &'a [u64],
     }
 
     let canonical: Vec<CanonicalEntry<'_>> = actions
@@ -1983,6 +2231,7 @@ pub fn compute_plan_hash(
             base_ref: &a.base_ref,
             merge_method: a.merge_method,
             delete_branch: a.delete_branch,
+            blocked_by: &a.blocked_by,
         })
         .collect();
 
@@ -1990,6 +2239,7 @@ pub fn compute_plan_hash(
         "base_ref": base_ref,
         "base_sha": base_sha,
         "merge_method": merge_method,
+        "dependency_policy": dependency_policy,
         "actions": canonical,
     });
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
@@ -2239,6 +2489,7 @@ mod tests {
             merge_method: PrMergeMethod::Squash,
             delete_branch: true,
             locked_branches: vec![],
+            ..Default::default()
         })
         .expect("plan_dry_run");
 
@@ -2351,6 +2602,7 @@ mod tests {
             merge_method: PrMergeMethod::Squash,
             delete_branch: false,
             locked_branches: vec![],
+            ..Default::default()
         })
         .expect("plan");
         let pins = BTreeMap::from([(1, sha1), (2, sha2)]);
@@ -2714,6 +2966,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             merge_method: PrMergeMethod::Squash,
             delete_branch: false,
             locked_branches: Vec::new(),
+            ..Default::default()
         })
         .expect("plan_dry_run");
         assert_eq!(plan.duplicate_closures, 1);
@@ -2815,6 +3068,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             merge_method: PrMergeMethod::Squash,
             delete_branch: false,
             locked_branches: Vec::new(),
+            ..Default::default()
         })
         .expect("plan_dry_run");
         assert_eq!(plan.duplicate_closures, 0);
@@ -2890,6 +3144,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             merge_method: PrMergeMethod::Squash,
             delete_branch: false,
             locked_branches: Vec::new(),
+            ..Default::default()
         })
         .expect("plan_dry_run");
         let closed: Vec<u64> = plan
@@ -2928,6 +3183,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             merge_method: PrMergeMethod::Squash,
             delete_branch: false,
             locked_branches: vec![],
+            ..Default::default()
         })
         .expect("plan_dry_run");
         let after = snapshot_object_store(dir.path());
@@ -2973,6 +3229,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
                 merge_method: PrMergeMethod::Squash,
                 delete_branch: false,
                 locked_branches: vec![],
+                ..Default::default()
             },
             Duration::ZERO,
         )
@@ -2992,6 +3249,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             merge_method: PrMergeMethod::Squash,
             delete_branch: false,
             locked_branches: vec![],
+            ..Default::default()
         })
         .expect("clean plan_dry_run");
         assert_eq!(clean_plan.actions[0].action, PrPlanActionKind::Merge);
@@ -3048,6 +3306,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             merge_method: PrMergeMethod::Squash,
             delete_branch: false,
             locked_branches: vec![],
+            ..Default::default()
         })
         .expect("plan_dry_run");
         let after = snapshot_object_store(dir.path());
@@ -3061,9 +3320,12 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
         let pr21 = plan.actions.iter().find(|a| a.pr_number == 21).unwrap();
 
         assert_eq!(pr10.action, PrPlanActionKind::SkipConflict);
+        assert!(pr10.has_conflicts);
+        assert!(pr10.blocked_by.is_empty());
         assert_eq!(pr11.stacked_on, Some(10));
-        assert_eq!(pr11.action, PrPlanActionKind::SkipConflict);
-        assert!(pr11.has_conflicts);
+        assert_eq!(pr11.action, PrPlanActionKind::SkipDependency);
+        assert!(!pr11.has_conflicts);
+        assert_eq!(pr11.blocked_by, vec![10]);
 
         assert_eq!(pr20.action, PrPlanActionKind::Merge);
         assert_eq!(pr21.stacked_on, Some(20));
@@ -3086,6 +3348,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             merge_method: PrMergeMethod::Squash,
             delete_branch: false,
             locked_branches: vec![],
+            ..Default::default()
         })
         .expect_err("partial clone must be refused");
         assert!(
@@ -3170,6 +3433,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             merge_method: PrMergeMethod::Squash,
             delete_branch: false,
             locked_branches: vec![],
+            ..Default::default()
         })
         .expect("plan_dry_run");
         let after = snapshot_object_store(root);
@@ -3220,6 +3484,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             merge_method: PrMergeMethod::Squash,
             delete_branch: false,
             locked_branches: vec![],
+            ..Default::default()
         })
         .expect("second plan_dry_run");
         assert!(
@@ -3252,6 +3517,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             merge_method: PrMergeMethod::Squash,
             delete_branch: false,
             locked_branches: vec![],
+            ..Default::default()
         })
         .expect("third plan_dry_run");
         assert!(
@@ -3291,6 +3557,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
                 merge_method: PrMergeMethod::Squash,
                 delete_branch: false,
                 locked_branches: vec![],
+                ..Default::default()
             },
             DRY_RUN_BUDGET,
             2,
@@ -3305,5 +3572,466 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             "expected truncation warning for cap 2, got: {:?}",
             plan.warnings
         );
+    }
+
+    #[test]
+    fn strict_blocks_downstream_devmap_pr_on_conflicted_upstream_and_stacked_only_allows_disjoint()
+    {
+        let dir = init_repo();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/core.rs"), "pub fn core() {}\n").unwrap();
+        fs::write(root.join("src/app.rs"), "pub fn app() {}\n").unwrap();
+        run_git(root, &["add", "src/core.rs", "src/app.rs"]);
+        run_git(root, &["commit", "-m", "seed core and app"]);
+        let old_main = run_git(root, &["rev-parse", "main"]);
+
+        // Advance main on src/core.rs so upstream PR #20 conflicts.
+        fs::write(root.join("src/core.rs"), "pub fn core() { /* main */ }\n").unwrap();
+        run_git(root, &["add", "src/core.rs"]);
+        run_git(root, &["commit", "-m", "advance core on main"]);
+
+        // PR #20 conflicts on src/core.rs (DevMap upstream).
+        let sha20 = create_pr_ref(
+            root,
+            &old_main,
+            20,
+            "src/core.rs",
+            "pub fn core() { /* pr20 */ }\n",
+            "PR 20 conflicted upstream",
+        );
+        // PR #21 is stacked on conflicted PR #20 (git-ancestry child).
+        let _sha21 = create_pr_ref(
+            root,
+            &sha20,
+            21,
+            "src/child.rs",
+            "pub fn child() {}\n",
+            "PR 21 stacked child",
+        );
+        // PR #10 modifies disjoint src/app.rs (DevMap downstream of #20, NOT stacked).
+        let sha10 = create_pr_ref(
+            root,
+            "main",
+            10,
+            "src/app.rs",
+            "pub fn app() { /* pr10 */ }\n",
+            "PR 10 downstream app",
+        );
+
+        let cg_path = root.join(".devcouncil/graph/code_graph.json");
+        fs::create_dir_all(cg_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cg_path,
+            serde_json::to_string(&serde_json::json!({
+                "nodes": [
+                    { "id": "src/core.rs", "path": "src/core.rs", "kind": "file" },
+                    { "id": "src/app.rs", "path": "src/app.rs", "kind": "file" },
+                    { "id": "src/child.rs", "path": "src/child.rs", "kind": "file" }
+                ],
+                "edges": [
+                    { "source": "src/app.rs", "target": "src/core.rs", "kind": "imports" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Default Strict policy: #20 is SkipConflict, #10 and #21 are SkipDependency with blocked_by=[20].
+        let strict_plan = plan_dry_run(&PrPlanRequest {
+            repo_path: root.to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: vec![],
+            dependency_policy: PrDependencyPolicy::Strict,
+        })
+        .expect("strict plan");
+
+        assert_eq!(strict_plan.dependency_policy, PrDependencyPolicy::Strict);
+        let s20 = strict_plan
+            .actions
+            .iter()
+            .find(|a| a.pr_number == 20)
+            .unwrap();
+        let s21 = strict_plan
+            .actions
+            .iter()
+            .find(|a| a.pr_number == 21)
+            .unwrap();
+        let s10 = strict_plan
+            .actions
+            .iter()
+            .find(|a| a.pr_number == 10)
+            .unwrap();
+
+        assert_eq!(s20.action, PrPlanActionKind::SkipConflict);
+        assert!(s20.has_conflicts);
+        assert!(s20.blocked_by.is_empty());
+
+        assert_eq!(s10.action, PrPlanActionKind::SkipDependency);
+        assert!(!s10.has_conflicts);
+        // Both #20 and stacked #21 touch src/core.rs relative to main, so DevMap
+        // marks both as upstream dependencies of #10 and both were skipped.
+        assert_eq!(s10.blocked_by, vec![20, 21]);
+
+        assert_eq!(s21.action, PrPlanActionKind::SkipDependency);
+        assert!(!s21.has_conflicts);
+        assert_eq!(s21.blocked_by, vec![20]);
+
+        // StackedOnly policy: disjoint DevMap downstream #10 merges, stacked child #21 STILL blocks!
+        let stacked_plan = plan_dry_run(&PrPlanRequest {
+            repo_path: root.to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: vec![],
+            dependency_policy: PrDependencyPolicy::StackedOnly,
+        })
+        .expect("stacked_only plan");
+
+        assert_eq!(
+            stacked_plan.dependency_policy,
+            PrDependencyPolicy::StackedOnly
+        );
+        assert_ne!(
+            strict_plan.plan_hash, stacked_plan.plan_hash,
+            "changing dependency_policy must change plan_hash"
+        );
+
+        let p20 = stacked_plan
+            .actions
+            .iter()
+            .find(|a| a.pr_number == 20)
+            .unwrap();
+        let p21 = stacked_plan
+            .actions
+            .iter()
+            .find(|a| a.pr_number == 21)
+            .unwrap();
+        let p10 = stacked_plan
+            .actions
+            .iter()
+            .find(|a| a.pr_number == 10)
+            .unwrap();
+
+        assert_eq!(p20.action, PrPlanActionKind::SkipConflict);
+        assert_eq!(p21.action, PrPlanActionKind::SkipDependency);
+        assert_eq!(p21.blocked_by, vec![20]);
+        assert_eq!(p10.action, PrPlanActionKind::Merge);
+        assert!(p10.blocked_by.is_empty());
+
+        // Replaying the Strict receipt against a StackedOnly execution request must fail with PlanHashMismatch.
+        let strict_receipt = format!("approved {}", &strict_plan.plan_hash[..12]);
+        let mut exec = RecordingExecutor::new();
+        let mut gates = FakeGates::default();
+        let res = execute_plan_with(
+            &PrExecuteRequest {
+                repo_path: root.to_string_lossy().to_string(),
+                plan_hash: strict_plan.plan_hash.clone(),
+                approval_receipt: strict_receipt,
+                base_ref: Some("main".to_string()),
+                merge_method: PrMergeMethod::Squash,
+                dependency_policy: PrDependencyPolicy::StackedOnly,
+                expected_head_shas: BTreeMap::from([(10, sha10.clone())]),
+                rate_limit_delay_ms: Some(0),
+                ..Default::default()
+            },
+            &mut exec,
+            &mut gates,
+        )
+        .expect("execute replay");
+        assert!(!res.ok);
+        assert_eq!(
+            res.refusal.as_ref().unwrap().code,
+            PrRefusalCode::PlanHashMismatch
+        );
+        assert!(exec.merges.is_empty());
+
+        // Approving the StackedOnly plan_hash executes #10 and skips #20 and #21 cleanly.
+        let stacked_receipt = format!("approved {}", &stacked_plan.plan_hash[..12]);
+        let res = execute_plan_with(
+            &PrExecuteRequest {
+                repo_path: root.to_string_lossy().to_string(),
+                plan_hash: stacked_plan.plan_hash.clone(),
+                approval_receipt: stacked_receipt,
+                base_ref: Some("main".to_string()),
+                merge_method: PrMergeMethod::Squash,
+                dependency_policy: PrDependencyPolicy::StackedOnly,
+                expected_head_shas: BTreeMap::from([(10, sha10)]),
+                rate_limit_delay_ms: Some(0),
+                ..Default::default()
+            },
+            &mut exec,
+            &mut gates,
+        )
+        .expect("execute stacked_only");
+        assert!(res.ok, "unexpected refusal: {:?}", res.refusal);
+        assert_eq!(res.executed_count, 1);
+        assert_eq!(res.skipped_count, 2);
+        assert_eq!(exec.merges.len(), 1);
+        assert_eq!(exec.merges[0].0, 10);
+    }
+
+    #[test]
+    fn strict_blocks_devmap_cycle_with_skip_cycle_and_stacked_only_allows_override() {
+        let dir = init_repo();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(root.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+        run_git(root, &["add", "src/a.rs", "src/b.rs"]);
+        run_git(root, &["commit", "-m", "seed a and b"]);
+
+        let _sha10 = create_pr_ref(
+            root,
+            "main",
+            10,
+            "src/a.rs",
+            "pub fn a() { /* 10 */ }\n",
+            "PR 10",
+        );
+        let _sha20 = create_pr_ref(
+            root,
+            "main",
+            20,
+            "src/b.rs",
+            "pub fn b() { /* 20 */ }\n",
+            "PR 20",
+        );
+
+        let cg_path = root.join(".devcouncil/graph/code_graph.json");
+        fs::create_dir_all(cg_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cg_path,
+            serde_json::to_string(&serde_json::json!({
+                "nodes": [
+                    { "id": "src/a.rs", "path": "src/a.rs", "kind": "file" },
+                    { "id": "src/b.rs", "path": "src/b.rs", "kind": "file" }
+                ],
+                "edges": [
+                    { "source": "src/a.rs", "target": "src/b.rs", "kind": "imports" },
+                    { "source": "src/b.rs", "target": "src/a.rs", "kind": "imports" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let strict_plan = plan_dry_run(&PrPlanRequest {
+            repo_path: root.to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: vec![],
+            dependency_policy: PrDependencyPolicy::Strict,
+        })
+        .expect("strict cycle plan");
+
+        let a10 = strict_plan
+            .actions
+            .iter()
+            .find(|a| a.pr_number == 10)
+            .unwrap();
+        let a20 = strict_plan
+            .actions
+            .iter()
+            .find(|a| a.pr_number == 20)
+            .unwrap();
+        assert_eq!(a10.action, PrPlanActionKind::SkipCycle);
+        assert_eq!(a10.blocked_by, vec![20]);
+        assert!(a10.in_cycle);
+        assert_eq!(a20.action, PrPlanActionKind::SkipCycle);
+        assert_eq!(a20.blocked_by, vec![10]);
+        assert!(a20.in_cycle);
+        assert_eq!(strict_plan.ready_to_merge, 0);
+        assert_eq!(strict_plan.skipped, 2);
+
+        let stacked_plan = plan_dry_run(&PrPlanRequest {
+            repo_path: root.to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: vec![],
+            dependency_policy: PrDependencyPolicy::StackedOnly,
+        })
+        .expect("stacked_only cycle plan");
+
+        assert_ne!(strict_plan.plan_hash, stacked_plan.plan_hash);
+        assert_eq!(stacked_plan.ready_to_merge, 2);
+        assert_eq!(stacked_plan.skipped, 0);
+        assert!(stacked_plan
+            .actions
+            .iter()
+            .all(|a| a.action == PrPlanActionKind::Merge && a.blocked_by.is_empty()));
+    }
+
+    #[test]
+    fn strict_blocks_downstream_devmap_pr_when_upstream_is_skip_unknown() {
+        let dir = init_repo();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/core.rs"), "pub fn core() {}\n").unwrap();
+        fs::write(root.join("src/app.rs"), "pub fn app() {}\n").unwrap();
+        run_git(root, &["add", "src/core.rs", "src/app.rs"]);
+        run_git(root, &["commit", "-m", "seed core and app"]);
+
+        let _sha20 = create_pr_ref(
+            root,
+            "main",
+            20,
+            "src/core.rs",
+            "pub fn core() { /* 20 */ }\n",
+            "PR 20",
+        );
+        let _sha10 = create_pr_ref(
+            root,
+            "main",
+            10,
+            "src/app.rs",
+            "pub fn app() { /* 10 */ }\n",
+            "PR 10",
+        );
+
+        let cg_path = root.join(".devcouncil/graph/code_graph.json");
+        fs::create_dir_all(cg_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cg_path,
+            serde_json::to_string(&serde_json::json!({
+                "nodes": [
+                    { "id": "src/core.rs", "path": "src/core.rs", "kind": "file" },
+                    { "id": "src/app.rs", "path": "src/app.rs", "kind": "file" }
+                ],
+                "edges": [
+                    { "source": "src/app.rs", "target": "src/core.rs", "kind": "imports" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Zero budget causes upstream #20 to fail simulation with SkipUnknown,
+        // so downstream #10 must be blocked with SkipDependency (blocked_by=[20]).
+        let plan = plan_dry_run_within(
+            &PrPlanRequest {
+                repo_path: root.to_string_lossy().to_string(),
+                base_ref: Some("main".to_string()),
+                merge_method: PrMergeMethod::Squash,
+                delete_branch: false,
+                locked_branches: vec![],
+                dependency_policy: PrDependencyPolicy::Strict,
+            },
+            Duration::ZERO,
+        )
+        .expect("zero-budget plan");
+
+        let a20 = plan.actions.iter().find(|a| a.pr_number == 20).unwrap();
+        let a10 = plan.actions.iter().find(|a| a.pr_number == 10).unwrap();
+        assert_eq!(a20.action, PrPlanActionKind::SkipUnknown);
+        assert_eq!(a10.action, PrPlanActionKind::SkipDependency);
+        assert_eq!(a10.blocked_by, vec![20]);
+    }
+
+    #[test]
+    fn validate_plan_dependency_order_refuses_invariant_breaches() {
+        let make_action = |order: usize,
+                           pr_number: u64,
+                           action: PrPlanActionKind,
+                           stacked_on: Option<u64>,
+                           depends_on: Vec<u64>,
+                           in_cycle: bool| PrPlanAction {
+            order,
+            pr_number,
+            action,
+            head_sha: "a".repeat(40),
+            base_ref: "main".to_string(),
+            merge_method: PrMergeMethod::Squash,
+            stacked_on,
+            duplicate_of: None,
+            patch_id: "pid".to_string(),
+            has_conflicts: false,
+            conflict_files: vec![],
+            is_locked_in: false,
+            delete_branch: false,
+            reason: String::new(),
+            depends_on,
+            conflicts_with: vec![],
+            in_cycle,
+            blocked_by: vec![],
+        };
+
+        let wrap =
+            |actions: Vec<PrPlanAction>, dependency_policy: PrDependencyPolicy| PrDryRunPlan {
+                ok: true,
+                repo_path: "/tmp/repo".to_string(),
+                base_ref: "main".to_string(),
+                base_sha: "b".repeat(40),
+                merge_method: PrMergeMethod::Squash,
+                dependency_policy,
+                plan_hash: "c".repeat(64),
+                total_prs: actions.len(),
+                ready_to_merge: 1,
+                duplicate_closures: 0,
+                skipped: 1,
+                actions,
+                devmap_available: true,
+                dependencies: vec![],
+                conflicts: vec![],
+                cycles: vec![],
+                truncated: false,
+                warnings: vec![],
+                order_from_cache: false,
+            };
+
+        // 1. Strict refuses Merge after skipped DevMap upstream.
+        let plan_skipped_dep = wrap(
+            vec![
+                make_action(1, 20, PrPlanActionKind::SkipConflict, None, vec![], false),
+                make_action(2, 10, PrPlanActionKind::Merge, None, vec![20], false),
+            ],
+            PrDependencyPolicy::Strict,
+        );
+        let err = validate_plan_dependency_order(&plan_skipped_dep, PrDependencyPolicy::Strict)
+            .expect_err("strict must refuse merge after skipped upstream");
+        assert_eq!(err.code, PrRefusalCode::DependencyOrderViolation);
+        assert_eq!(err.pr_number, Some(10));
+
+        // 2. StackedOnly allows that same DevMap-only Merge.
+        validate_plan_dependency_order(&plan_skipped_dep, PrDependencyPolicy::StackedOnly)
+            .expect("stacked_only allows disjoint DevMap-only merge");
+
+        // 3. Strict refuses Merge on a cyclic PR.
+        let plan_cycle = wrap(
+            vec![make_action(
+                1,
+                10,
+                PrPlanActionKind::Merge,
+                None,
+                vec![20],
+                true,
+            )],
+            PrDependencyPolicy::Strict,
+        );
+        let err = validate_plan_dependency_order(&plan_cycle, PrDependencyPolicy::Strict)
+            .expect_err("strict must refuse cyclic merge");
+        assert_eq!(err.code, PrRefusalCode::DependencyOrderViolation);
+        assert_eq!(err.pr_number, Some(10));
+
+        // 4. StackedOnly still refuses Merge when git-ancestry stacked_on parent was skipped.
+        let plan_stacked_breach = wrap(
+            vec![
+                make_action(1, 20, PrPlanActionKind::SkipConflict, None, vec![], false),
+                make_action(2, 21, PrPlanActionKind::Merge, Some(20), vec![20], false),
+            ],
+            PrDependencyPolicy::StackedOnly,
+        );
+        let err =
+            validate_plan_dependency_order(&plan_stacked_breach, PrDependencyPolicy::StackedOnly)
+                .expect_err("stacked_only must refuse merge after skipped stacked parent");
+        assert_eq!(err.code, PrRefusalCode::DependencyOrderViolation);
+        assert_eq!(err.pr_number, Some(21));
     }
 }

@@ -92,6 +92,11 @@ impl HostCommand {
         )
     }
 
+    /// The commits of `tip` that are not in `base`: `<oid>..refs/heads/<branch>`.
+    pub fn range(self, base: &str, tip: &str) -> Self {
+        self.value(is_oid(base) && is_reference(tip), format!("{base}..{tip}"))
+    }
+
     /// `stash@{N}`, or the object id of a stash commit.
     pub fn stash_entry(self, entry: &str) -> Self {
         let selector = entry

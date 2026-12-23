@@ -64,51 +64,79 @@ RUN set -eu; \
       install -m 0755 "src-tauri/target/${RUST_TARGET}/release/${bin}" "/out/${bin}"; \
     done
 
-FROM debian:bookworm-slim AS companion-fetcher
+FROM --platform=$BUILDPLATFORM rust:1.100-bookworm AS devcouncil-builder
 ARG TARGETARCH
-ARG DEVMAP_VERSION=v0.3.2
-ARG MANVI_VERSION=v0.2.0
-ARG DEVMAP_RELEASE_BASE=https://github.com/bharathvbcr/DevCouncil/releases/download
-ARG MANVI_RELEASE_BASE=https://github.com/bharathvbcr/Manvi/releases/download
+ARG DEVMAP_REPO_URL=https://github.com/bharathvbcr/DevCouncil.git
+WORKDIR /src
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl tar \
-    && rm -rf /var/lib/apt/lists/*
+COPY sidecar-pins.json /tmp/sidecar-pins.json
 
 RUN set -eu; \
     case "${TARGETARCH}" in \
-      amd64) ARCH="amd64"; MANVI_ARCH="amd64" ;; \
-      arm64) ARCH="arm64"; MANVI_ARCH="arm64" ;; \
+      amd64) RUST_TARGET="x86_64-unknown-linux-gnu" ;; \
+      arm64) RUST_TARGET="aarch64-unknown-linux-gnu" ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    mkdir -p /tmp/fetch /out; \
-    cd /tmp/fetch; \
-    # DevCouncil release archive (devmap, dcstore, dcverify, dcgrep) verified via SHA-256
-    DEVMAP_ARCHIVE="devcouncil_${DEVMAP_VERSION}_linux_${ARCH}.tar.gz"; \
-    curl -fsSL "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${DEVMAP_ARCHIVE}" -o "${DEVMAP_ARCHIVE}"; \
-    curl -fsSL "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${DEVMAP_ARCHIVE}.sha256" -o "${DEVMAP_ARCHIVE}.sha256"; \
-    test -s "${DEVMAP_ARCHIVE}.sha256"; \
-    sha256sum -c "${DEVMAP_ARCHIVE}.sha256"; \
-    mkdir -p devmap-extract; \
-    tar -xzf "${DEVMAP_ARCHIVE}" -C devmap-extract; \
+    DEVMAP_REV="$(sed -n 's/^[[:space:]]*"devmap_rev"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' /tmp/sidecar-pins.json)"; \
+    DC_COMPAT_REV="$(sed -n 's/^[[:space:]]*"dc_compat_rev"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' /tmp/sidecar-pins.json)"; \
+    if [ -z "${DEVMAP_REV}" ] || [ "${DEVMAP_REV}" != "${DC_COMPAT_REV}" ]; then \
+      echo "Invalid or mismatched devmap_rev/dc_compat_rev in sidecar-pins.json" >&2; \
+      exit 1; \
+    fi; \
+    if [ "${TARGETARCH}" = "arm64" ] && [ "$(uname -m)" != "aarch64" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross; \
+      rm -rf /var/lib/apt/lists/*; \
+      rustup target add "${RUST_TARGET}"; \
+      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc; \
+    elif [ "${TARGETARCH}" = "amd64" ] && [ "$(uname -m)" != "x86_64" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross; \
+      rm -rf /var/lib/apt/lists/*; \
+      rustup target add "${RUST_TARGET}"; \
+      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc; \
+    fi; \
+    git clone --quiet --filter=blob:none "${DEVMAP_REPO_URL}" /src/DevCouncil; \
+    git -C /src/DevCouncil checkout --quiet "${DEVMAP_REV}"; \
+    cargo build \
+      --manifest-path /src/DevCouncil/rust/Cargo.toml \
+      --locked \
+      --release \
+      --target "${RUST_TARGET}" \
+      -p devmap-cli --bin devmap \
+      -p dc-store --bin dcstore \
+      -p dc-verify --bin dcverify \
+      -p dc-grep --bin dcgrep; \
+    mkdir -p /out; \
     for bin in devmap dcstore dcverify dcgrep; do \
-      install -m 0755 "devmap-extract/${bin}" "/out/${bin}"; \
-    done; \
-    # Manvi static binary and Linux container proxy bridge verified via SHA-256 (fail-closed)
-    MANVI_ASSET="manvi-${MANVI_VERSION}-linux-${MANVI_ARCH}"; \
-    MANVI_BRIDGE_ASSET="manvi-proxy-bridge-${MANVI_VERSION}-linux-${MANVI_ARCH}"; \
-    curl -fsSL "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/${MANVI_ASSET}" -o "${MANVI_ASSET}"; \
-    curl -fsSL "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/${MANVI_BRIDGE_ASSET}" -o "${MANVI_BRIDGE_ASSET}"; \
-    curl -fsSL "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/SHA256SUMS" -o MANVI_SHA256SUMS; \
-    grep -E "[[:space:]](\*)?${MANVI_ASSET}\$" MANVI_SHA256SUMS > manvi.sha256; \
-    test -s manvi.sha256; \
-    sha256sum -c manvi.sha256; \
-    install -m 0755 "${MANVI_ASSET}" "/out/manvi"; \
-    grep -E "[[:space:]](\*)?${MANVI_BRIDGE_ASSET}\$" MANVI_SHA256SUMS > manvi-proxy-bridge.sha256; \
-    test -s manvi-proxy-bridge.sha256; \
-    sha256sum -c manvi-proxy-bridge.sha256; \
-    install -m 0755 "${MANVI_BRIDGE_ASSET}" "/out/manvi-proxy-bridge"; \
-    rm -rf /tmp/fetch
+      install -m 0755 "/src/DevCouncil/rust/target/${RUST_TARGET}/release/${bin}" "/out/${bin}"; \
+    done
+
+FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS manvi-builder
+ARG TARGETARCH
+ARG MANVI_REPO_URL=https://github.com/bharathvbcr/Manvi.git
+WORKDIR /src
+
+COPY sidecar-pins.json /tmp/sidecar-pins.json
+
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64|arm64) ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    MANVI_REV="$(sed -n 's/^[[:space:]]*"manvi_rev"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' /tmp/sidecar-pins.json)"; \
+    if [ -z "${MANVI_REV}" ]; then \
+      echo "Invalid or missing manvi_rev in sidecar-pins.json" >&2; \
+      exit 1; \
+    fi; \
+    git clone --quiet --filter=blob:none "${MANVI_REPO_URL}" /src/Manvi; \
+    git -C /src/Manvi checkout --quiet "${MANVI_REV}"; \
+    if [ -f /src/Manvi/scripts/fetch-modules.sh ]; then \
+      bash /src/Manvi/scripts/fetch-modules.sh; \
+    fi; \
+    mkdir -p /out; \
+    cd /src/Manvi/manvi; \
+    CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -o /out/manvi ./cmd/manvi; \
+    CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -o /out/manvi-proxy-bridge ./cmd/manvi-proxy-bridge; \
+    chmod 0755 /out/manvi /out/manvi-proxy-bridge
 
 FROM debian:bookworm-slim AS runtime
 
@@ -126,12 +154,12 @@ COPY --from=waylode-builder /out/wayloded /usr/local/bin/wayloded
 COPY --from=waylode-builder /out/waylode-mcp /usr/local/bin/waylode-mcp
 COPY --from=waylode-builder /out/waylode-hook /usr/local/bin/waylode-hook
 COPY --from=waylode-builder /out/waylode-ptyd /usr/local/bin/waylode-ptyd
-COPY --from=companion-fetcher /out/devmap /usr/local/bin/devmap
-COPY --from=companion-fetcher /out/dcstore /usr/local/bin/dcstore
-COPY --from=companion-fetcher /out/dcverify /usr/local/bin/dcverify
-COPY --from=companion-fetcher /out/dcgrep /usr/local/bin/dcgrep
-COPY --from=companion-fetcher /out/manvi /usr/local/bin/manvi
-COPY --from=companion-fetcher /out/manvi-proxy-bridge /usr/local/bin/manvi-proxy-bridge
+COPY --from=devcouncil-builder /out/devmap /usr/local/bin/devmap
+COPY --from=devcouncil-builder /out/dcstore /usr/local/bin/dcstore
+COPY --from=devcouncil-builder /out/dcverify /usr/local/bin/dcverify
+COPY --from=devcouncil-builder /out/dcgrep /usr/local/bin/dcgrep
+COPY --from=manvi-builder /out/manvi /usr/local/bin/manvi
+COPY --from=manvi-builder /out/manvi-proxy-bridge /usr/local/bin/manvi-proxy-bridge
 
 USER waylode
 WORKDIR /home/waylode

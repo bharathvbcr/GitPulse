@@ -19,6 +19,22 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   that use xterm.js again. Waylode also uses xterm.js by itself where the system
   cannot run the new engine, where GPU rendering is off or the screen-reader tree
   is on, and when the engine fails. See [Terminal](docs/TERMINAL.md).
+- **Branches stacked on a landed one are looked after.** After a landing from the
+  Worktrees panel, Waylode finds the branches that were stacked on it and remembers
+  where each was cut, so a restack does not repeat the landed commits. By default it
+  only suggests: each branch has a Restack button. "Automatic" is a setting of your
+  own that a repository can lower but not raise, and turning it on asks in a system
+  dialog, because it rewrites branches. It leaves alone, and says why, branches that
+  are in use, are in the middle of a rebase or bisect, have uncommitted changes, a
+  merge commit or signed commits, are checked out in the main checkout, are already
+  pushed, or are protected, locked or under `archive/`. It also leaves a branch alone
+  when a restack would drop a commit that was never landed, and names that commit. A
+  conflict stops that branch and the ones on top of it, not the others. Every
+  automatic restack can be undone, and one that a crash cut short is reported, not
+  continued. It needs Git 2.53 or newer. Landings through MCP or the command line do
+  not do any of this yet.
+- **The merge train is shown live** in the Worktrees panel. The events go to every
+  open window.
 - **Homebrew cask.** Publishing a stable or beta release runs `publish-homebrew.yml`,
   which checks that the DMG and the app are notarized and then opens a pull request
   for `Casks/waylode.rb`. This repository is the tap. It replaces the package-manifest step of
@@ -26,6 +42,30 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **Restacking needs Git 2.53 or newer.** On an older Git, Restack used to fall back to
+  `git rebase`, which could write the new base's version over an ignored file. It is now
+  refused, and the panel says so before you click: which Git Waylode found, where, and
+  what to do. This affects, for example, the Git that Ubuntu 22.04, 24.04 and 25.10 and
+  Debian 12 and 13 come with.
+- **Restacking a pushed branch is refused.** The Stack view used to rewrite it without
+  a warning, which leaves the pull request on the old commits. The message has the
+  commands to do it by hand; the forced push that follows is yours to make.
+- **Restack asks first, with the whole plan:** every branch that moves, the ones that
+  stay, commits that are not copied, and signatures and notes that are lost. Only what
+  was shown is moved.
+- **Restacking a branch that contains a merge commit is refused.** It used to be
+  flattened without a word, and anything resolved or added in the merge could be
+  lost. The message names the merge and what to run instead.
+- **Restacking a stack moves its own branches only.** The lower branches still move
+  along, but a locked or `archive/` branch, or a backup that marks the same commit, now
+  stays where it is; it used to be rewritten too. The answer names both kinds. A lower
+  branch that is in use or has uncommitted changes stops the restack instead of being
+  left behind, and Manvi is shown each command that really runs.
+- **`waylode_stack_restack` proposes a restack and changes nothing.** An agent gets the
+  branches that would move, the ones that would stay and why, and what would be lost;
+  the person runs it with
+  the Restack button. Name and input are the same. It is now marked read-only, so
+  `waylode-mcp call` no longer asks for `--write`; the repository must still be approved.
 - **Worktrees use relative links on Git 2.48 or newer.** They keep working when the
   folder that holds the repository is moved. Git records this in the repository as
   `extensions.relativeWorktrees`; it stays after the worktree is removed, and Git
@@ -77,6 +117,20 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - The code index and the task boards no longer drop their own locks while they are in use. Another program writing at that moment could damage the index or lose a saved task. Search no longer enters a folder called `.devmap`, not even a tracked one; the index already left it out.
 - Waylode no longer opens database files (`.sqlite`, `.sqlite3`, `.db` and their `-wal`, `-shm` and `-journal` files) in a repository to count lines, show, compare or scan them. Closing such a file dropped the locks of a database Waylode was using itself, so a task saved at that moment could be lost. The changes list, turn checkpoints and the secret scan say which files were left out; a staged or pushed database is still scanned from Git's copy.
 - Asking whether the history database can be written no longer opens it: closing that file dropped the locks of a connection that was in use.
+- **`waylode_merge_conflicts` answers in repositories with many lanes.** With 128
+  lanes of this repository it spent its 25 seconds on five merges, finished none,
+  and reported all 1,024 pairs it looked at as `unknown`. Each pair cost a whole
+  `git merge-tree`, which was stopped after five seconds. Trees are now compared in
+  the app, and Git is asked once about each file two lanes changed differently,
+  however many pairs share it. A pair that takes more than that, such as one where
+  a file may have been renamed, is still merged whole by Git. What was worked out is kept in memory, so a call that runs out of
+  time leaves less for the next. The default cap rises from 1,024 to 8,128 pairs,
+  every pair of 128 checkouts. `items` lists only the pairs that conflict or are
+  `unknown`; the ones that merge are counted in `clean`. `not_tried` counts the
+  pairs the time ran out for, and fetched pull requests are listed newest first, without those the default
+  branch already contains. Comparing trees needs Git 2.45; with an older one every
+  pair is still merged whole.
+
 - Clearing up after a landing no longer deletes a branch, or its worktree, that got a new commit since. A commit made while the branch is being deleted is kept and named.
 - **A resolved conflict no longer lands past the repository's commit hooks.** The
   landing queue already refuses to write a merge commit where a commit hook is set

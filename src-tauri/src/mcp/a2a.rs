@@ -9,9 +9,9 @@
 //! across worktrees via:
 //! - `<git-common-dir>/gitpulse/lanes/{peers.json, messages.json}` (under `.bus.lock`),
 //! - `<config>/agent-mailbox/<provider_session_uuid>/` (under `0600` `flock`),
-//! - `desktop::instance::Request::AgentDeliver` (`#[cfg(unix)]` when
-//!   a live GitPulse GUI owner is running; falls back to `agent-mailbox` on
-//!   non-Unix hosts or when no desktop owner is reachable).
+//! - `desktop::instance::Request::AgentDeliver` (when a live Waylode GUI
+//!   owner is running on macOS, Linux, or Windows; falls back to
+//!   `agent-mailbox` when no desktop owner is reachable).
 
 use crate::agent_mailbox::{EnvelopeProvenance, Mailbox, MailboxError, PeerDeposit};
 use crate::engine::agent_bus::split_groups::{self, SplitLookup};
@@ -26,9 +26,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
-#[cfg(unix)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,8 +46,6 @@ pub const MAX_WAIT_CALLS: usize = 8;
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 45_000;
 
 static ACTIVE_WAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
-// Only the Unix branch of `reach_desktop_agent_deliver` mints a request id.
-#[cfg(unix)]
 static RPC_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn in_process_bus_waker() -> &'static (Mutex<u64>, Condvar) {
@@ -373,7 +369,6 @@ impl Drop for WaitCallSlot<'_> {
     }
 }
 
-#[cfg(unix)]
 fn next_rpc_id(prefix: &str) -> String {
     let seq = RPC_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
     let ms = SystemTime::now()
@@ -393,32 +388,20 @@ pub(crate) fn reach_desktop_agent_deliver(
     prompt: Option<String>,
     task_id: Option<String>,
 ) -> Option<Result<Value, String>> {
-    #[cfg(unix)]
-    {
-        let profile = crate::browser::profile_dir()?;
-        let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
-        let req = crate::desktop::instance::Request::AgentDeliver {
-            id: next_rpc_id("agtdlv"),
-            repo: repo_root.to_string(),
-            peer_id: peer_id.to_string(),
-            msg_id: msg_id.to_string(),
-            spawn,
-            provider,
-            branch,
-            prompt,
-            task_id,
-        };
-        Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
-    }
-    #[cfg(not(unix))]
-    {
-        // Non-Unix hosts have no local Unix-domain socket for `desktop::instance`;
-        // callers fall back explicitly to the atomic `agent_mailbox` deposit path.
-        let _ = (
-            repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id,
-        );
-        None
-    }
+    let profile = crate::browser::profile_dir()?;
+    let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
+    let req = crate::desktop::instance::Request::AgentDeliver {
+        id: next_rpc_id("agtdlv"),
+        repo: repo_root.to_string(),
+        peer_id: peer_id.to_string(),
+        msg_id: msg_id.to_string(),
+        spawn,
+        provider,
+        branch,
+        prompt,
+        task_id,
+    };
+    Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
 }
 
 /// Outcome of attempting live desktop wake delivery with explicit mailbox fallback.

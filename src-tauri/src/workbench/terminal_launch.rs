@@ -394,6 +394,9 @@ fn check_launch_preflight(
             "A terminal task requires a working checkout; this repository is bare.",
         ));
     }
+    let trusted_repo =
+        crate::repository_trust::TrustedRepoRoot::require(std::path::Path::new(&resolved.path))
+            .map_err(|e| unavailable(e.into_message()))?;
 
     let task_record = state
         .with_store(|store| {
@@ -419,6 +422,7 @@ fn check_launch_preflight(
             target_branch: None,
             candidate_files: Vec::new(),
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: std::collections::BTreeMap::new(),
             scope_source: crate::preflight_policy::PreflightScopeSource::default(),
             exclude_agent_id: None,
             exclude_session_id: None,
@@ -435,7 +439,7 @@ fn check_launch_preflight(
         target_label: input.task_id.clone(),
     };
     coordinator
-        .enforce_launch_gate(gate_req)
+        .enforce_launch_gate(&trusted_repo, gate_req)
         .map(|_| ())
         .map_err(|refusal| WorkbenchError::new(&refusal.code, refusal.reason))
 }
@@ -953,10 +957,28 @@ fn capacity_hint(result: Result<Value, WorkbenchError>) -> Result<Value, Workben
 pub(super) fn revalidate(saved: &Value) -> Result<(), WorkbenchError> {
     let recorded: Checkout = serde_json::from_value(saved["item"].clone())
         .map_err(|e| WorkbenchError::new("protocol_error", e.to_string()))?;
+    // The hold is read before the checkout is compared: a restack that ended in
+    // between has moved the branch, and the comparison sees that.
+    let (_, root, _) = crate::terminal::checkout_root(&recorded.cwd).map_err(unavailable)?;
+    let root = native_path(&root)?;
+    let branch = recorded.head_ref.as_deref();
+    let held = crate::engine::agent_bus::restack_hold::launch_held(
+        &root,
+        branch.map(|name| name.strip_prefix("refs/heads/").unwrap_or(name)),
+        Some(&root),
+    );
     if saved["item"].get("head_ref").is_none() || checkout(&recorded.cwd)? != recorded {
         return Err(WorkbenchError::new("checkout_changed", "The checkout, Git directories, branch or commit changed after preparation. Prepare a new attempt."));
     }
-    Ok(())
+    match held {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => Err(WorkbenchError::new("branch_held", why)),
+        Err(error) => {
+            // Preparing it was refused for this, unless a person overrode it.
+            log::warn!(target: "workbench", "starting without knowing of a restack: {}", error.message());
+            Ok(())
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1558,6 +1580,43 @@ mod tests {
         assert_eq!(
             state.request("runs.claim", claim).unwrap_err().code,
             "claim_consumed"
+        );
+    }
+
+    /// An attempt is prepared before the restack takes its hold, and starts after.
+    /// The restack sees the preparation; the start sees the hold, or the new tip.
+    #[test]
+    fn an_attempt_and_a_restack_of_its_branch_see_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+        let path = root.to_str().unwrap();
+        state.refuse_if_run_uses(path).unwrap();
+        state
+            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .unwrap();
+        let seen = state.refuse_if_run_uses(path).unwrap_err();
+        assert!(
+            seen.contains("task run run") && seen.contains("is prepared to start"),
+            "{seen}"
+        );
+
+        let branch = git_text(&root, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        let hold = crate::engine::agent_bus::restack_hold::take(path, branch.trim(), None).unwrap();
+        let claim = r#"{"id":"run","request_id":"claim","expected_revision":1,"owner_id":"host","session_id":"session"}"#;
+        let refused = state.request("runs.claim", claim).unwrap_err();
+        assert_eq!(refused.code, "branch_held", "{}", refused.message);
+        assert_eq!(
+            state.request("runs.get", r#"{"id":"run"}"#).unwrap()["item"]["state"],
+            "prepared"
+        );
+        drop(hold);
+        assert_eq!(
+            state.request("runs.claim", claim).unwrap()["item"]["state"],
+            "starting"
         );
     }
 
@@ -3297,6 +3356,7 @@ mod tests {
                 target_branch: None,
                 candidate_files: Vec::new(),
                 candidate_symbols: vec!["auth::verify_token".to_string()],
+                candidate_file_symbols: std::collections::BTreeMap::new(),
                 scope_source: crate::preflight_policy::PreflightScopeSource::Explicit,
                 exclude_agent_id: None,
                 exclude_session_id: None,

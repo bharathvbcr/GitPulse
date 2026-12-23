@@ -11,38 +11,46 @@
 //! every losing candidate worktree and branch.
 
 use crate::ci_local::{run_ci_local_for, CiLocalReport};
-use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir, validate_repo};
+use crate::engine::git_cli::{
+    git_captured_quarantined, git_text, resolve_git_common_dir, validate_repo,
+};
+use crate::engine::git_reader::{CommitFileChange, CompareFiles, DiffPayload};
 use crate::engine::git_writer::{
     record_commit_session_note, validate_ref_name, CommitSessionContext, GitWriter,
 };
 use crate::engine::index_notes::{index_notes, named};
 use crate::engine::land_queue::{global_land_queue, harness_policy_gate, LandError, LandRequest};
+use crate::engine::object_quarantine::ObjectQuarantine;
+use crate::engine::process::{BoundedRun, DEFAULT_TIMEOUT};
 use crate::engine::retired_lane::{
     retire_lane, save_and_remove_worktree, save_branch_tip, save_deleted_tip, saved_lane,
     LaneToSave, RetiredLane,
 };
 use crate::engine::worktree::{
-    add_worktree_extended, user_changed_paths_before_removal, MergeTeardownResult, WorktreeRemoval,
+    add_worktree_extended, user_changed_paths, user_changed_paths_before_removal,
+    MergeTeardownResult, WorktreeRemoval,
 };
 use crate::harness::GateArgv;
-use crate::ipc_error::{CommandError, IpcError};
+use crate::ipc_error::CommandError;
+#[cfg(feature = "gui")]
+use crate::ipc_error::IpcError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "research-patch-fusion")]
-use crate::engine::process::DEFAULT_TIMEOUT;
-#[cfg(feature = "research-patch-fusion")]
-use crate::engine::research_patch_fusion::quarantine::resolve_tree_oid;
+use crate::engine::research_patch_fusion::quarantine::{
+    merge_trees_in_shared_quarantine, resolve_tree_oid,
+};
 #[cfg(feature = "research-patch-fusion")]
 use crate::engine::research_patch_fusion::{
-    fuse_candidates, materialize_fused_atoms_quarantined, merge_candidates_quarantined_retained,
-    require_runtime_flag, run_cross_verification, CandidateEvidence, CandidatePatch,
-    CrossCandidateVerifier, DualExecutionMatrix, FusionConfig, FusionOutcome, FusionPlan,
-    TrustPolicy,
+    fuse_candidates, materialize_fused_atoms_quarantined, require_runtime_flag,
+    run_cross_verification, CandidateEvidence, CandidatePatch, CrossCandidateVerifier,
+    DualExecutionMatrix, FusionConfig, FusionOutcome, FusionPlan, TrustPolicy,
 };
 
 /// Minimum candidate lanes required for a Best-of-N race.
@@ -1270,7 +1278,7 @@ impl BestOfNCoordinator {
 
     /// Hydrates `repo_path` if needed and verifies that `race_id` belongs to
     /// `repo_path`, preventing cross-repository reads or mutations.
-    fn hydrate_and_verify_ownership(
+    pub(crate) fn hydrate_and_verify_ownership(
         &self,
         repo_path: &str,
         race_id: &str,
@@ -2012,20 +2020,34 @@ impl BestOfNCoordinator {
         let matrix = build_comparison_matrix(&race);
         let top_single_candidate_id = matrix.recommended_winner_id.clone();
 
-        // Collect active/completed candidates and their commit OIDs.
+        // Shared object quarantine for synthesizing ephemeral tree OIDs of
+        // dirty candidate worktrees and folding merges with zero main-ODB writes.
+        let shared_quarantine =
+            ObjectQuarantine::new(&repo).map_err(|e| CommandError::plain(e.to_string()))?;
+        let repo_objects = resolve_git_common_dir(&repo)?.join("objects");
+        let alternates = std::env::join_paths([&repo_objects])
+            .map_err(|e| CommandError::plain(format!("alternates: {e}")))?;
+
+        // Collect active/completed candidates and their ephemeral or committed tree OIDs.
         let mut eligible: Vec<(&CandidateLane, String)> = Vec::new();
-        for cand in &race.candidates {
+        for (idx, cand) in race.candidates.iter().enumerate() {
             if matches!(cand.status, CandidateStatus::Retired) {
                 continue;
             }
-            let oid = resolve_candidate_head_oid(&repo, cand)?;
-            eligible.push((cand, oid));
+            let tree_oid = resolve_candidate_tree_oid_in_quarantine(
+                &repo,
+                cand,
+                &shared_quarantine,
+                &alternates,
+                idx,
+            )?;
+            eligible.push((cand, tree_oid));
         }
 
         let top_single_tree_oid = top_single_candidate_id
             .as_deref()
             .and_then(|top_id| eligible.iter().find(|(c, _)| c.id == top_id))
-            .and_then(|(_, oid)| resolve_tree_oid(&repo, oid).ok());
+            .map(|(_, tree_oid)| tree_oid.clone());
 
         let candidate_ids: Vec<String> = eligible.iter().map(|(c, _)| c.id.clone()).collect();
         if eligible.len() < 2 {
@@ -2049,71 +2071,78 @@ impl BestOfNCoordinator {
             });
         }
 
-        // Fast path: fold candidate commits via `ObjectQuarantine::open_stream`
-        // (`git merge-tree --stdin --write-tree`) without atom-level index synthesis.
-        let candidate_oids: Vec<String> = eligible.iter().map(|(_, oid)| oid.clone()).collect();
+        // Fast path: fold candidate trees inside `shared_quarantine` via
+        // `git merge-tree --write-tree --merge-base <base_oid>` without mutating
+        // refs or the main ODB.
+        let candidate_trees: Vec<String> = eligible.iter().map(|(_, oid)| oid.clone()).collect();
         let fast_start = Instant::now();
-        let retained_merge = merge_candidates_quarantined_retained(
+        let fast_merge = merge_trees_in_shared_quarantine(
             &repo,
+            &shared_quarantine,
+            &alternates,
             &race.base_oid,
-            &candidate_oids,
+            &candidate_trees,
             DEFAULT_TIMEOUT,
         )
         .map_err(|e| CommandError::plain(e.to_string()))?;
         let fast_path_elapsed_ms = fast_start.elapsed().as_millis() as u64;
 
-        let merge_tree_steps = retained_merge.result.steps;
-        let merge_tree_conflict_paths = retained_merge.result.conflict_paths.clone();
+        let merge_tree_steps = fast_merge.steps;
+        let merge_tree_conflict_paths = fast_merge.conflict_paths.clone();
 
         let mut fallback_elapsed_ms = 0u64;
         let mut ecf_plan: Option<FusionPlan> = None;
         let mut parsed_patches: Option<Vec<CandidatePatch>> = None;
         let mut atom_materialization = None;
 
-        let (materialization_path, fused_tree_oid, fused_quarantine_dir) =
-            if retained_merge.result.clean {
-                (
-                    FusionMaterializationPath::MergeTreeStreamFastPath,
-                    retained_merge.result.tree_oid.clone(),
-                    retained_merge.quarantine_dir().map(Path::to_path_buf),
-                )
-            } else {
-                // `merge-tree` reported conflicts: run deterministic edit-atom ECF and
-                // invoke `materialize_fused_atoms_quarantined` only if ECF resolves them.
-                let fallback_start = Instant::now();
-                let (patches, evidence) =
-                    build_candidate_patches(&repo, &race.base_oid, &eligible)?;
-                let decision = fuse_candidates(&patches, &evidence, config)
-                    .map_err(|e| CommandError::plain(e.to_string()))?;
-                ecf_plan = Some(decision.plan.clone());
-                parsed_patches = Some(patches);
+        let (materialization_path, fused_tree_oid, fused_quarantine_dir) = if fast_merge.clean {
+            (
+                FusionMaterializationPath::MergeTreeStreamFastPath,
+                fast_merge.tree_oid.clone(),
+                Some(shared_quarantine.path().to_path_buf()),
+            )
+        } else {
+            // `merge-tree` reported conflicts: run deterministic edit-atom ECF and
+            // invoke `materialize_fused_atoms_quarantined` only if ECF resolves them.
+            let fallback_start = Instant::now();
+            let (patches, evidence) = build_candidate_patches(
+                &repo,
+                &race.base_oid,
+                &eligible,
+                shared_quarantine.path(),
+                &alternates,
+            )?;
+            let decision = fuse_candidates(&patches, &evidence, config)
+                .map_err(|e| CommandError::plain(e.to_string()))?;
+            ecf_plan = Some(decision.plan.clone());
+            parsed_patches = Some(patches);
 
-                let outcome = match &decision.plan.outcome {
-                    FusionOutcome::Fused if !decision.selected_by_path.is_empty() => {
-                        let mat = materialize_fused_atoms_quarantined(
-                            &repo,
-                            &race.base_oid,
-                            &decision.selected_by_path,
-                        )
-                        .map_err(|e| CommandError::plain(e.to_string()))?;
-                        let tree = mat.tree_oid.clone();
-                        let qdir = mat.quarantine_dir().to_path_buf();
-                        atom_materialization = Some(mat);
-                        (
-                            FusionMaterializationPath::AtomIndexFallback,
-                            Some(tree),
-                            Some(qdir),
-                        )
-                    }
-                    _ => (
-                        FusionMaterializationPath::SingleCandidateFallback,
-                        top_single_tree_oid.clone(),
-                        None,
-                    ),
-                };
-                fallback_elapsed_ms = fallback_start.elapsed().as_millis() as u64;
-                outcome
+            let outcome = match &decision.plan.outcome {
+                FusionOutcome::Fused if !decision.selected_by_path.is_empty() => {
+                    let mat = materialize_fused_atoms_quarantined(
+                        &repo,
+                        &race.base_oid,
+                        &decision.selected_by_path,
+                    )
+                    .map_err(|e| CommandError::plain(e.to_string()))?;
+                    let tree = mat.tree_oid.clone();
+                    let qdir = mat.quarantine_dir().to_path_buf();
+                    atom_materialization = Some(mat);
+                    (
+                        FusionMaterializationPath::AtomIndexFallback,
+                        Some(tree),
+                        Some(qdir),
+                    )
+                }
+                _ => (
+                    FusionMaterializationPath::SingleCandidateFallback,
+                    top_single_tree_oid.clone(),
+                    None,
+                ),
             };
+            fallback_elapsed_ms = fallback_start.elapsed().as_millis() as u64;
+            outcome
+        };
 
         let fused_differs_from_top_single =
             fused_tree_oid.is_some() && fused_tree_oid != top_single_tree_oid;
@@ -2133,13 +2162,24 @@ impl BestOfNCoordinator {
             if let (Some(trust_policy), Some(verifier_fn)) = (trust, verifier.as_deref_mut()) {
                 let patches = match parsed_patches {
                     Some(p) => p,
-                    None => build_candidate_patches(&repo, &race.base_oid, &eligible)?.0,
+                    None => {
+                        build_candidate_patches(
+                            &repo,
+                            &race.base_oid,
+                            &eligible,
+                            shared_quarantine.path(),
+                            &alternates,
+                        )?
+                        .0
+                    }
                 };
                 let mut solution_trees: Vec<(String, String, Option<PathBuf>)> = Vec::new();
-                for (cand, oid) in &eligible {
-                    let tree = resolve_tree_oid(&repo, oid)
-                        .map_err(|e| CommandError::plain(e.to_string()))?;
-                    solution_trees.push((cand.id.clone(), tree, None));
+                for (cand, tree_oid) in &eligible {
+                    solution_trees.push((
+                        cand.id.clone(),
+                        tree_oid.clone(),
+                        Some(shared_quarantine.path().to_path_buf()),
+                    ));
                 }
                 if fused_differs_from_top_single {
                     if let Some(ref fused_oid) = fused_tree_oid {
@@ -2165,7 +2205,7 @@ impl BestOfNCoordinator {
 
         // Keep quarantines alive until after optional cross-verification finishes.
         drop(atom_materialization);
-        drop(retained_merge);
+        drop(shared_quarantine);
 
         Ok(RaceFusionEvaluation {
             race_id: race.id,
@@ -2380,18 +2420,22 @@ fn recover_orphaned_race_dir(
 }
 
 #[cfg(feature = "research-patch-fusion")]
-fn resolve_candidate_head_oid(repo: &Path, cand: &CandidateLane) -> Result<String, CommandError> {
+fn resolve_candidate_tree_oid_in_quarantine(
+    repo: &Path,
+    cand: &CandidateLane,
+    quarantine: &ObjectQuarantine,
+    alternates: &OsStr,
+    idx: usize,
+) -> Result<String, CommandError> {
     let wt = Path::new(&cand.worktree_path);
     if wt.is_dir() {
-        if let Ok(oid) = git_text(wt, &["rev-parse", "--verify", "HEAD"]) {
-            let trimmed = oid.trim();
-            if !trimmed.is_empty() {
-                return Ok(trimmed.to_string());
-            }
-        }
+        let index_file = quarantine.path().join(format!("fusion-cand-{idx}.index"));
+        let (tree_oid, _) =
+            synthesize_worktree_tree_in_quarantine(wt, quarantine.path(), alternates, &index_file)?;
+        return Ok(tree_oid);
     }
-    let oid = git_text(repo, &["rev-parse", "--verify", &cand.branch])?;
-    Ok(oid.trim().to_string())
+    let commit_oid = git_text(repo, &["rev-parse", "--verify", &cand.branch])?;
+    resolve_tree_oid(repo, commit_oid.trim()).map_err(|e| CommandError::plain(e.to_string()))
 }
 
 #[cfg(feature = "research-patch-fusion")]
@@ -2399,17 +2443,24 @@ fn build_candidate_patches(
     repo: &Path,
     base_oid: &str,
     eligible: &[(&CandidateLane, String)],
+    quarantine_dir: &Path,
+    alternates: &OsStr,
 ) -> Result<(Vec<CandidatePatch>, BTreeMap<String, CandidateEvidence>), CommandError> {
     let mut patches = Vec::with_capacity(eligible.len());
     let mut evidence = BTreeMap::new();
-    for (cand, oid) in eligible {
-        let out = git_captured(
+    for (cand, tree_oid) in eligible {
+        let out = git_captured_quarantined(
             repo,
-            &["diff", "--no-ext-diff", "--unified=3", base_oid, oid],
+            &["diff", "--no-ext-diff", "--unified=3", base_oid, tree_oid],
+            quarantine_dir,
+            alternates,
+            None,
+            None,
+            DEFAULT_TIMEOUT,
         )?;
         if !out.success {
             return Err(CommandError::plain(format!(
-                "git diff {base_oid}..{oid} failed: {}",
+                "git diff {base_oid}..{tree_oid} failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
@@ -2417,7 +2468,7 @@ fn build_candidate_patches(
         let patch = CandidatePatch::from_diff(
             cand.id.clone(),
             base_oid.to_string(),
-            Some(oid.clone()),
+            Some(tree_oid.clone()),
             diff_text,
             cand.metrics.clone(),
         )
@@ -2578,9 +2629,158 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
     }
 }
 
-/// Computes committed `DiffMetrics` for a candidate worktree (`base_oid..HEAD`),
-/// excluding uncommitted working-tree edits (which are tracked separately via
-/// `count_uncommitted_files`).
+/// Read-only ephemeral tree snapshot of a candidate worktree synthesized inside
+/// an isolated temporary index and [`ObjectQuarantine`].
+///
+/// Captures both committed `HEAD` state and any uncommitted tracked, staged, or
+/// non-ignored untracked edits without creating commits, updating refs,
+/// modifying the worktree index, or writing a single byte to the main
+/// repository object database. Dropping this value deletes the quarantine and
+/// temporary index.
+#[derive(Debug)]
+pub struct EphemeralWorktreeSnapshot {
+    pub tree_oid: String,
+    pub is_dirty: bool,
+    pub dirty_paths: Vec<String>,
+    quarantine: ObjectQuarantine,
+    alternates: OsString,
+}
+
+impl EphemeralWorktreeSnapshot {
+    /// Synthesizes a quarantined ephemeral tree snapshot for `worktree_path`.
+    pub fn capture(worktree_path: &Path) -> Result<Self, CommandError> {
+        let repo = validate_repo(&worktree_path.to_string_lossy())?;
+        let quarantine =
+            ObjectQuarantine::new(&repo).map_err(|e| CommandError::plain(e.to_string()))?;
+        let repo_objects = resolve_git_common_dir(&repo)?.join("objects");
+        let alternates = std::env::join_paths([&repo_objects])
+            .map_err(|e| CommandError::plain(format!("alternates: {e}")))?;
+        let temp_index = quarantine.path().join("ephemeral.index");
+        let (tree_oid, dirty_paths) = synthesize_worktree_tree_in_quarantine(
+            &repo,
+            quarantine.path(),
+            &alternates,
+            &temp_index,
+        )?;
+        let is_dirty = !dirty_paths.is_empty();
+        Ok(Self {
+            tree_oid,
+            is_dirty,
+            dirty_paths,
+            quarantine,
+            alternates,
+        })
+    }
+
+    /// Path to the scratch `GIT_OBJECT_DIRECTORY` owning `tree_oid`.
+    pub fn quarantine_dir(&self) -> &Path {
+        self.quarantine.path()
+    }
+
+    /// Runs a read-only `git` command in `repo` with `GIT_OBJECT_DIRECTORY`
+    /// pointed at this snapshot's quarantine and `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+    /// pointing at the main repository ODB.
+    pub(crate) fn run_git(&self, repo: &Path, args: &[&str]) -> Result<BoundedRun, CommandError> {
+        git_captured_quarantined(
+            repo,
+            args,
+            self.quarantine.path(),
+            &self.alternates,
+            None,
+            None,
+            DEFAULT_TIMEOUT,
+        )
+    }
+}
+
+/// Synthesizes a tree OID for `worktree` (reflecting `HEAD` plus any
+/// uncommitted non-ignored edits excluding `.gitpulse` metadata) into
+/// `quarantine_dir` using `index_file`. Never writes to the main ODB or real
+/// worktree index.
+pub(crate) fn synthesize_worktree_tree_in_quarantine(
+    worktree: &Path,
+    quarantine_dir: &Path,
+    alternates: &OsStr,
+    index_file: &Path,
+) -> Result<(String, Vec<String>), CommandError> {
+    let wt_str = worktree.to_string_lossy();
+    let dirty_paths: Vec<String> = user_changed_paths(&wt_str)
+        .map(|(paths, _)| {
+            paths
+                .into_iter()
+                .filter(|p| !is_gitpulse_metadata_path(p))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if dirty_paths.is_empty() {
+        let tree_oid = git_text(worktree, &["rev-parse", "--verify", "HEAD^{tree}"])?
+            .trim()
+            .to_string();
+        return Ok((tree_oid, Vec::new()));
+    }
+
+    let read_tree = git_captured_quarantined(
+        worktree,
+        &["read-tree", "HEAD"],
+        quarantine_dir,
+        alternates,
+        Some(index_file),
+        None,
+        DEFAULT_TIMEOUT,
+    )?;
+    if !read_tree.success {
+        return Err(CommandError::plain(format!(
+            "git read-tree HEAD failed: {}",
+            String::from_utf8_lossy(&read_tree.stderr).trim()
+        )));
+    }
+
+    let mut stdin_paths = Vec::new();
+    for rel in &dirty_paths {
+        stdin_paths.extend_from_slice(rel.as_bytes());
+        stdin_paths.push(0);
+    }
+    let update = git_captured_quarantined(
+        worktree,
+        &["update-index", "--add", "--remove", "-z", "--stdin"],
+        quarantine_dir,
+        alternates,
+        Some(index_file),
+        Some(&stdin_paths),
+        DEFAULT_TIMEOUT,
+    )?;
+    if !update.success {
+        return Err(CommandError::plain(format!(
+            "git update-index failed while capturing ephemeral worktree snapshot: {}",
+            String::from_utf8_lossy(&update.stderr).trim()
+        )));
+    }
+
+    let write_tree = git_captured_quarantined(
+        worktree,
+        &["write-tree"],
+        quarantine_dir,
+        alternates,
+        Some(index_file),
+        None,
+        DEFAULT_TIMEOUT,
+    )?;
+    if !write_tree.success {
+        return Err(CommandError::plain(format!(
+            "git write-tree failed while capturing ephemeral worktree snapshot: {}",
+            String::from_utf8_lossy(&write_tree.stderr).trim()
+        )));
+    }
+    let tree_oid = String::from_utf8_lossy(&write_tree.stdout)
+        .trim()
+        .to_string();
+    Ok((tree_oid, dirty_paths))
+}
+
+/// Computes `DiffMetrics` for a candidate worktree against `base_oid`,
+/// including uncommitted working-tree edits via a read-only ephemeral tree
+/// snapshot in an isolated [`ObjectQuarantine`] (zero main-ODB writes).
 pub fn compute_worktree_diff_metrics(
     worktree_path: &Path,
     base_oid: &str,
@@ -2589,8 +2789,8 @@ pub fn compute_worktree_diff_metrics(
     let mut totals = DiffMetrics::default();
     let mut files = HashSet::new();
 
-    let range = format!("{base_oid}..HEAD");
-    if let Ok(out) = git_captured(&repo, &["diff", "--numstat", &range]) {
+    let snapshot = EphemeralWorktreeSnapshot::capture(&repo)?;
+    if let Ok(out) = snapshot.run_git(&repo, &["diff", "--numstat", base_oid, &snapshot.tree_oid]) {
         if out.success {
             let text = String::from_utf8_lossy(&out.stdout);
             parse_numstat_into(&text, &mut files, &mut totals);
@@ -2598,6 +2798,107 @@ pub fn compute_worktree_diff_metrics(
     }
     totals.files_changed = files.len();
     Ok(totals)
+}
+
+/// Lists changed files between `from` and a candidate worktree's ephemeral
+/// snapshot (committed + uncommitted edits) with zero writes to the main ODB.
+pub fn compare_worktree_files_ephemeral(
+    repo_path: &str,
+    from: &str,
+    worktree_path: &str,
+) -> Result<CompareFiles, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let wt = validate_repo(worktree_path)?;
+    let snapshot = EphemeralWorktreeSnapshot::capture(&wt)?;
+    let out = snapshot.run_git(
+        &repo,
+        &[
+            "diff",
+            "--numstat",
+            "--find-renames",
+            from,
+            &snapshot.tree_oid,
+        ],
+    )?;
+    if !out.success {
+        return Err(CommandError::plain(format!(
+            "git diff --numstat {from} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut files = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(ins), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let additions = ins.parse::<usize>().unwrap_or(0);
+        let deletions = del.parse::<usize>().unwrap_or(0);
+        let status_code = if deletions == 0 && additions > 0 {
+            "A".to_string()
+        } else if additions == 0 && deletions > 0 {
+            "D".to_string()
+        } else {
+            "M".to_string()
+        };
+        files.push(CommitFileChange {
+            path: path.to_string(),
+            status_code,
+            additions,
+            deletions,
+        });
+    }
+    Ok(CompareFiles {
+        files,
+        truncated: out.incomplete.is_some(),
+        truncation_reason: out
+            .incomplete
+            .is_some()
+            .then(|| "diff file list exceeded output cap".to_string()),
+    })
+}
+
+/// Computes a unified diff between `from` and a candidate worktree's ephemeral
+/// snapshot (committed + uncommitted edits) with zero writes to the main ODB.
+pub fn compare_worktree_diff_ephemeral(
+    repo_path: &str,
+    from: &str,
+    worktree_path: &str,
+    file_path: Option<&str>,
+    ignore_whitespace: bool,
+) -> Result<DiffPayload, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let wt = validate_repo(worktree_path)?;
+    let snapshot = EphemeralWorktreeSnapshot::capture(&wt)?;
+    let mut args = vec!["diff", "--no-ext-diff", "--no-color", "--unified=3"];
+    if ignore_whitespace {
+        args.push("-w");
+    }
+    args.push(from);
+    args.push(&snapshot.tree_oid);
+    if let Some(fp) = file_path {
+        args.push("--");
+        args.push(fp);
+    }
+    let out = snapshot.run_git(&repo, &args)?;
+    if !out.success {
+        return Err(CommandError::plain(format!(
+            "git diff {from} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(DiffPayload {
+        text: String::from_utf8_lossy(&out.stdout).into_owned(),
+        truncated: out.incomplete.is_some(),
+        truncation_reason: out
+            .incomplete
+            .is_some()
+            .then(|| "diff output exceeded byte cap".to_string()),
+    })
 }
 
 /// Counts uncommitted (staged, unstaged, or untracked) paths inside a candidate
@@ -3001,6 +3302,178 @@ fn delete_winner_branch(
     }
 }
 
+/// Validates that `provider` is a supported structured Best-of-N backend
+/// (`claude` or `codex`), refusing unsupported providers up front.
+pub fn validate_supported_provider(provider: &str) -> Result<&'static str, CommandError> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "claude" => Ok("claude"),
+        "codex" => Ok("codex"),
+        other => Err(CommandError::plain(format!(
+            "Provider '{other}' is not supported by Best-of-N execution (supported providers: claude, codex)."
+        ))),
+    }
+}
+
+/// Headless CLI-backed [`CandidateLauncher`] for `wayloded` and `--no-default-features`
+/// builds (zero GUI/Tauri dependencies).
+///
+/// Spawns `claude` or `codex` (or a test/operator override binary) inside the
+/// candidate worktree via [`crate::procguard::spawn`], tracks duration and exit status on
+/// a background waiter thread, and supports clean cancellation via
+/// [`ActiveCandidateHandle`].
+pub struct CliCandidateLauncher {
+    program_override: Option<String>,
+}
+
+impl CliCandidateLauncher {
+    pub fn new() -> Self {
+        Self {
+            program_override: std::env::var("WAYLODE_BEST_OF_N_LAUNCHER_BIN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        }
+    }
+
+    pub fn with_program_override(program: impl Into<String>) -> Self {
+        Self {
+            program_override: Some(program.into()),
+        }
+    }
+}
+
+impl Default for CliCandidateLauncher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CandidateLauncher for CliCandidateLauncher {
+    fn launch(
+        &self,
+        req: CandidateLaunchRequest,
+        on_complete: OnCandidateComplete,
+    ) -> Result<ActiveCandidateHandle, CommandError> {
+        let canonical_provider = validate_supported_provider(&req.provider)?;
+        let program = self
+            .program_override
+            .as_deref()
+            .unwrap_or(canonical_provider);
+
+        let mut cmd = std::process::Command::new(program);
+        cmd.current_dir(&req.worktree_path);
+        if self.program_override.is_none() {
+            match canonical_provider {
+                "claude" => {
+                    cmd.args(["-p", &req.prompt, "--permission-mode", "bypassPermissions"]);
+                    if let Some(model) = req
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                    {
+                        cmd.args(["--model", model]);
+                    }
+                }
+                "codex" => {
+                    cmd.args(["exec", "--full-auto", &req.prompt]);
+                    if let Some(model) = req
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                    {
+                        cmd.args(["--model", model]);
+                    }
+                }
+                _ => unreachable!("validated above"),
+            }
+        } else {
+            cmd.env("WAYLODE_RACE_ID", &req.race_id)
+                .env("WAYLODE_CANDIDATE_ID", &req.candidate_id)
+                .env("WAYLODE_CANDIDATE_PROVIDER", canonical_provider)
+                .env("WAYLODE_CANDIDATE_PROMPT", &req.prompt)
+                .env("WAYLODE_CANDIDATE_WORKTREE", &req.worktree_path);
+            if let Some(model) = req.model.as_deref() {
+                cmd.env("WAYLODE_CANDIDATE_MODEL", model);
+            }
+        }
+
+        let started_at = Instant::now();
+        let (child, registration) = crate::procguard::spawn(
+            &mut cmd,
+            "Best-of-N candidate",
+            crate::procguard::Ownership::Owned,
+        )
+        .map_err(|e| {
+            CommandError::plain(format!(
+                "Failed to spawn headless Best-of-N candidate '{program}': {e}"
+            ))
+        })?;
+        let pid = child.id();
+        let child_slot = Arc::new(Mutex::new(Some((child, registration))));
+        let child_for_wait = Arc::clone(&child_slot);
+        let child_for_stop = Arc::clone(&child_slot);
+        let cand_id = req.candidate_id.clone();
+
+        let _ = crate::supervisor::spawn_one_of_many(
+            format!("best-of-n-cli-wait-{cand_id}"),
+            "best-of-n-cli-wait",
+            move || {
+                let status = loop {
+                    let poll = {
+                        let mut guard = child_for_wait
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let Some((child, registration)) = guard.as_mut() else {
+                            return;
+                        };
+                        registration.poll(|| child.try_wait())
+                    };
+                    match poll {
+                        Ok(Some(st)) => {
+                            let mut guard = child_for_wait
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.take();
+                            break Ok(st);
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                        Err(e) => break Err(e),
+                    }
+                };
+                let duration_ms = started_at.elapsed().as_millis() as u64;
+                let error = match status {
+                    Ok(st) if st.success() => None,
+                    Ok(st) => Some(format!("Candidate process exited with status {st}.")),
+                    Err(e) => Some(format!("Failed waiting for candidate process: {e}")),
+                };
+                on_complete(CandidateRunOutcome {
+                    duration_ms,
+                    cost_usd: 0.0,
+                    error,
+                });
+            },
+        );
+
+        Ok(ActiveCandidateHandle::new(
+            Some(format!("pid:{pid}")),
+            move || {
+                let mut guard = child_for_stop
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some((mut child, registration)) = guard.take() {
+                    // The agent's whole process group: its tools must not go on
+                    // writing in a worktree the race has given up.
+                    if let Err(e) = registration.stop_and_reap(&mut child, Duration::ZERO) {
+                        log::warn!("could not stop Best-of-N candidate pid {pid}: {e}");
+                    }
+                }
+            },
+        ))
+    }
+}
+
 /// Structured Mavi-backed [`CandidateLauncher`] for Best-of-N races.
 ///
 /// Spawns headless Mavi structured sessions (`claude`, `codex`) in
@@ -3184,7 +3657,7 @@ impl CandidateLauncher for MaviCandidateLauncher {
     }
 }
 
-fn shared_coordinator() -> &'static BestOfNCoordinator {
+pub fn shared_coordinator() -> &'static BestOfNCoordinator {
     static COORDINATOR: OnceLock<BestOfNCoordinator> = OnceLock::new();
     COORDINATOR.get_or_init(BestOfNCoordinator::new)
 }
@@ -3328,34 +3801,6 @@ pub async fn cmd_best_of_n_cancel(
     shared_coordinator().ensure_tauri_emitter(&app);
     crate::commands::off_thread(move || {
         let updated = shared_coordinator().cancel_race_in_repo(&repo_path, &race_id)?;
-        Ok(updated.to_view())
-    })
-    .await
-}
-
-/// Wave-3 IPC helper: records a candidate's run metrics (duration, USD spend,
-/// optional error) and refreshes its diff metrics and race status.
-#[cfg(feature = "gui")]
-#[tauri::command(async)]
-pub async fn cmd_best_of_n_record_run(
-    app: tauri::AppHandle,
-    repo_path: String,
-    race_id: String,
-    candidate_id: String,
-    duration_ms: u64,
-    cost_usd: f64,
-    error: Option<String>,
-) -> Result<BestOfNRaceView, IpcError> {
-    shared_coordinator().ensure_tauri_emitter(&app);
-    crate::commands::off_thread(move || {
-        let updated = shared_coordinator().record_candidate_run_in_repo(
-            &repo_path,
-            &race_id,
-            &candidate_id,
-            duration_ms,
-            cost_usd,
-            error,
-        )?;
         Ok(updated.to_view())
     })
     .await
@@ -4822,6 +5267,53 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn stopping_a_cli_candidate_ends_what_its_agent_started() {
+        let (_dir, root) = init_repo();
+        let bin = tempfile::tempdir().unwrap();
+        let pids = bin.path().join("pids");
+        let agent = crate::test_support::write_path_stub(
+            bin.path(),
+            "agent",
+            &format!(
+                "#!/bin/sh\nsleep 60 &\necho \"$$ $!\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nwait\n",
+                pids.display()
+            ),
+            "",
+        );
+        let handle = CliCandidateLauncher::with_program_override(agent.to_string_lossy())
+            .launch(
+                CandidateLaunchRequest {
+                    race_id: "race".into(),
+                    candidate_id: "cand-1".into(),
+                    repo_path: root.to_string_lossy().into_owned(),
+                    worktree_path: root.to_string_lossy().into_owned(),
+                    provider: "claude".into(),
+                    model: None,
+                    prompt: "work".into(),
+                    consent: CandidateConsent(()),
+                },
+                Box::new(|_| {}),
+            )
+            .unwrap();
+        let started = crate::test_support::wait_until(Duration::from_secs(10), || pids.exists());
+        let pids: Vec<u32> = std::fs::read_to_string(&pids)
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        handle.terminate();
+        assert!(started, "the agent never started");
+        assert_eq!(pids.len(), 2);
+        for pid in pids {
+            assert!(
+                crate::test_support::wait_gone(pid, Duration::from_secs(5)),
+                "{pid} outlived the candidate it belonged to"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn hanging_candidate_subprocess_times_out_terminates_and_marks_failed() {
         struct HangingScriptLauncher {
             killed_children: Arc<Mutex<Vec<Arc<Mutex<std::process::Child>>>>>,
@@ -4934,7 +5426,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_worktree_metrics_separate_committed_diff_from_dirty_files() {
+    fn worktree_metrics_count_uncommitted_edits_and_flag_them_as_dirty() {
         let (_dir, root) = init_repo();
         let root_str = root.to_string_lossy().into_owned();
         let coordinator = BestOfNCoordinator::new();
@@ -4989,8 +5481,8 @@ mod tests {
             .find(|r| r.candidate_id == "cand-1")
             .unwrap();
         assert_eq!(
-            c1_row.files_changed, 0,
-            "committed diff must exclude uncommitted edits"
+            c1_row.files_changed, 1,
+            "the diff includes uncommitted edits"
         );
         assert_eq!(
             c1_row.dirty_files, 1,

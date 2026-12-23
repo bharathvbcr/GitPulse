@@ -2264,7 +2264,7 @@ both benches to that list in the same change that seeds `ubuntu-latest` or
 ## 2026-10-19: merge-tree per pair on a 2,000-file repository (ft-9cfd4d7403d5703225e3d7db97145421)
 
 `gitpulse_merge_conflicts` merges every pair of worktree HEADs, so its cost is the
-pair count (capped at 64) times one `merge_tree_candidate`. The figures below came
+pair count (capped at 64 at the time) times one `merge_tree_candidate`. The figures below came
 from a harness bench (the same fixture and rows, since moved into the crate as an
 ignored test; the harness version printed p95 and the process count too). Run it
 now with `cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored --exact

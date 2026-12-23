@@ -60,6 +60,7 @@ pub(super) fn guard_file(
 /// [`guard_file`] for a click that writes many files: one verdict per file, in
 /// order, with the scope resolved once. The promotion is made here, on the
 /// calling thread, before the harness resolves that scope.
+#[cfg(test)]
 pub(super) fn guard_files(
     repo_path: &str,
     file_paths: &[&str],
@@ -82,7 +83,7 @@ pub(super) fn guard_background(
 /// A guarded action that selected no git command. The gate did not run
 /// because there was nothing to judge; `checked` stays false so that is
 /// not reported as an allow.
-pub(super) fn no_git_verdict() -> crate::harness::PolicyVerdict {
+pub(crate) fn no_git_verdict() -> crate::harness::PolicyVerdict {
     crate::harness::PolicyVerdict {
         status: crate::harness::PolicyStatus::Unchecked,
         checked: false,

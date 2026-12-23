@@ -11,7 +11,7 @@ metadata:
 
 # Commit and merge
 
-Commit what is finished, verify it, and merge it into the default branch. Locked-in branches are kept exactly as they are.
+Commit what is finished, verify it, and merge it into the default branch. Locked-in branches stay as they are.
 
 **What this skill never does:**
 - push;
@@ -22,11 +22,11 @@ Commit what is finished, verify it, and merge it into the default branch. Locked
 
 The `waylode:wrap-up` skill runs this procedure as one of its steps. The `waylode:merge-prs` skill covers pull requests on the remote. The `waylode:worktrees` skill covers standalone branch, checkpoint, and stack operations.
 
-Pass the absolute `repo_path` on every `waylode_*` and `devmap_*` call.
+Pass the absolute `repo_path` on every MCP call.
 
 ## Repository settings
 
-Settings live in the repository's local git config (under the `gitpulse.*` compat namespace). Every worktree of the clone shares them, and none of them is committed.
+Settings live in the repository's local git config (under the `gitpulse.*` compat namespace). Every worktree of the clone shares them; none is committed.
 
 | Key | Meaning | Default |
 |---|---|---|
@@ -37,7 +37,7 @@ Settings live in the repository's local git config (under the `gitpulse.*` compa
 
 - Read them with `git config --get-all gitpulse.lockedBranch` and `git config --get gitpulse.gate`.
 - This skill never writes them. When a setting is missing and you had to ask for it, show the owner the `git config --local …` line that would save it.
-- **Before using the default integration worktree,** run `git check-ignore -q .worktrees/`. If `.worktrees/` is not ignored, add `/.worktrees/` to the clone's own exclude file, `$(git rev-parse --git-path info/exclude)`, which is never committed, and say that you did. Never put it under `.gitpulse/worktrees/`: that directory belongs to Waylode's lanes.
+- **Before using the default integration worktree,** run `git check-ignore -q .worktrees/`. If `.worktrees/` is not ignored, add `/.worktrees/` to the clone's own exclude file, `$(git rev-parse --git-path info/exclude)` (never committed), and say so. Never put it under `.gitpulse/worktrees/`: that directory belongs to Waylode's lanes.
 
 **The default branch.** Take the first of these that exists:
 1. `git symbolic-ref --quiet --short refs/remotes/origin/HEAD`, without the `origin/` prefix;
@@ -220,7 +220,7 @@ Choose the Waylode landing tool matching your batch size — both default to pre
    - Guards `gitpulse.lockedBranch` and `archive/**` automatically and writes a backup ref (`refs/gitpulse/backups/<branch>-<ts>`) before any destructive ref move.
    - Both tools serialize under `<common>/gitpulse/mutation.lock` (`flock`), record `land_identities` (`(target_ref, source_oid) -> landed_oid`, `revertOf`-aware) in `.devcouncil/ledger.sqlite`, and advance checkouts holding `<default>` via `git read-tree -m -u` while preserving strictly disjoint uncommitted edits and failing closed on all 5 data-loss guards (APFS case-folding, existing/ignored destination paths, `160000` gitlinks, untruncated dirty scan, per-holder `index.lock`/repo-op checks, and `pre_cached_digest` rollback).
 3. **Restack remaining stacked children (optional, non-locked only):**
-   - If a lower branch in a stack landed and an unmerged, non-locked child branch was stacked on it (`waylode_stack_info`), ask the owner before calling `waylode_stack_restack` (`branch`, `onto: <default>`, `fork_point: <old parent tip>`) so the upper branch replays cleanly onto the new default tip without rewriting locked branches.
+   - If a lower branch in a stack landed and an unmerged, non-locked child branch was stacked on it (`waylode_stack_info`), call `waylode_stack_restack` (`branch`, `onto: <default>`, `fork_point: <old parent tip>`) for a proposal: which branches would move, which stay, and why. It changes nothing. Show it to the owner, who can run it with the Restack button in the Stack view.
 4. **If `waylode_worktree_merge` / `waylode_worktree_merge_batch` is unavailable or `refs/heads/<default>` moved since verification:**
    - Re-verify if `git rev-parse <new>^{tree}` differs from the verified tree.
    - Manual fallback without `LandQueue`:
@@ -260,7 +260,7 @@ Write `commit-and-merge-<stamp>.md` to `"$(git rev-parse --path-format=absolute 
 - the commits made, with their worktrees;
 - the plan as approved;
 - what merged (and whether via `waylode_worktree_merge_batch` or `waylode_worktree_merge`), with the default branch's old and new tip;
-- any stacked branches restacked via `waylode_stack_restack`;
+- any stacked branches that still need a restack (`waylode_stack_restack` proposes it; the owner runs it);
 - what was deferred or left out, and why;
 - the locked-in branches, each with its reason;
 - the backups and deletions;

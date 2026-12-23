@@ -394,7 +394,11 @@ fn an_answer_outside_the_known_types_changes_nothing() {
     let before = low_confidence(true);
     let mut draft = before.clone();
     let consulted = consult_with(ANSWER_WIP, &mut draft);
-    assert_eq!(consulted.outcome.reading(), "model_answered");
+    // Not one of the options that were asked about, so not an answer at all.
+    assert_eq!(
+        consulted.outcome,
+        unavailable(UnavailableReason::ReplyUnparseable)
+    );
     assert_eq!(consulted.prefilled, None);
     assert_eq!(draft, before);
 }
@@ -1417,9 +1421,10 @@ fn both_switches_default_off_and_a_malformed_block_stays_off() {
 
 /* ── PR triage contract & ProductionLappiBackend ──────────────────────────── */
 
-const PR_TRIAGE_ANSWER_HIGH: &str = r#"{"status":"ok","schema_version":1,"backend":"qd-metal/qwen3.5-2b-base/tessl","degraded":false,"slots":{"triage_priority":{"value":"high","conformal_set":["high"],"score":0.87,"noul":false,"degraded":false}}}"#;
-const PR_TRIAGE_ANSWER_UNKNOWN: &str = r#"{"status":"ok","schema_version":1,"backend":"qd-metal/qwen3.5-2b-base/tessl","degraded":false,"slots":{"triage_priority":{"value":"merge_now","conformal_set":["merge_now"],"score":0.9,"noul":false,"degraded":false}}}"#;
-const PR_TRIAGE_REFUSED: &str = r#"{"status":"refused","schema_version":1,"refusal":{"kind":"task_not_trained","task":"gitpulse.pr_triage","available":["code.defect_class"]},"message":"not trained"}"#;
+const PR_TRIAGE_ANSWER_PASS: &str = r#"{"status":"ok","schema_version":1,"backend":"qd-metal/qwen3.5-2b-base/tessl","degraded":false,"slots":{"triage_decision":{"value":"pass","conformal_set":["pass"],"score":0.91,"noul":false,"degraded":false}}}"#;
+const PR_TRIAGE_ANSWER_ESCALATE: &str = r#"{"status":"ok","schema_version":1,"backend":"qd-metal/qwen3.5-2b-base/tessl","degraded":false,"slots":{"triage_decision":{"value":"escalate","conformal_set":["escalate"],"score":0.84,"noul":false,"degraded":false}}}"#;
+const PR_TRIAGE_ANSWER_UNKNOWN: &str = r#"{"status":"ok","schema_version":1,"backend":"qd-metal/qwen3.5-2b-base/tessl","degraded":false,"slots":{"triage_decision":{"value":"merge_now","conformal_set":["merge_now"],"score":0.9,"noul":false,"degraded":false}}}"#;
+const PR_TRIAGE_REFUSED: &str = r#"{"status":"refused","schema_version":1,"refusal":{"kind":"task_not_trained","task":"pr.triage.v1","available":["code.defect_class"]},"message":"not trained"}"#;
 
 #[test]
 fn pr_triage_advisor_handles_answered_refused_unavailable_and_cap() {
@@ -1446,12 +1451,13 @@ fn pr_triage_advisor_handles_answered_refused_unavailable_and_cap() {
     assert_eq!(refused.reason.as_deref(), Some("task_not_trained"));
     assert_eq!(refused.advisory_label, None);
 
-    // Real model answer admits known priority and sends schema-version-1 framing.
-    let answerer = replying(PR_TRIAGE_ANSWER_HIGH);
+    // Real model answer admits canonical `pass` decision and sends schema-version-1 framing.
+    let answerer = replying(PR_TRIAGE_ANSWER_PASS);
     let answered =
         super::pr_triage::consult_pr_triage_advisor(true, Some(&answerer.path), DEADLINE, ctx);
     assert_eq!(answered.status, "answered");
-    assert_eq!(answered.advisory_label.as_deref(), Some("high"));
+    assert_eq!(answered.advisory_label.as_deref(), Some("pass"));
+    assert_eq!(answered.reason, None);
     assert_eq!(
         answered.backend.as_deref(),
         Some("qd-metal/qwen3.5-2b-base/tessl")
@@ -1465,11 +1471,12 @@ fn pr_triage_advisor_handles_answered_refused_unavailable_and_cap() {
     assert_eq!(request["schema_version"], 1);
     assert_eq!(request["task"], super::request::PR_TRIAGE_TASK);
 
-    // Unknown label is refused by admission-only rule.
+    // Unknown choice label fails closed as reply_unparseable.
     let unknown = replying(PR_TRIAGE_ANSWER_UNKNOWN);
     let rejected =
         super::pr_triage::consult_pr_triage_advisor(true, Some(&unknown.path), DEADLINE, ctx);
-    assert_eq!(rejected.status, "abstained");
+    assert_eq!(rejected.status, "unavailable");
+    assert_eq!(rejected.reason.as_deref(), Some("reply_unparseable"));
     assert_eq!(rejected.advisory_label, None);
 
     // Payload over MAX_PAYLOAD_BYTES is not sent.
@@ -1554,39 +1561,44 @@ fn pr_triage_returns_deterministic_local_diff_and_worktree_collisions_without_da
     assert_eq!(report.advisor.reason.as_deref(), Some("socket_not_found"));
 }
 
-const PR_TRIAGE_ANSWER_V2_MULTI: &str = r#"{"status":"ok","schema_version":1,"backend":"qd-metal/qwen3.5-2b-base/tessl","degraded":false,"slots":{"triage_priority":{"value":"high","conformal_set":["high"],"score":0.91,"noul":false,"degraded":false},"stack_conflict":{"value":"blocking","conformal_set":["blocking"],"score":0.84,"noul":false,"degraded":false},"reviewer_route":{"value":"security","conformal_set":["security"],"score":0.79,"noul":false,"degraded":false}}}"#;
-const PR_TRIAGE_ANSWER_V2_PARTIAL: &str = r#"{"status":"ok","schema_version":1,"backend":"qd-metal/qwen3.5-2b-base/tessl","degraded":false,"slots":{"triage_priority":{"value":"medium","conformal_set":["medium"],"score":0.82,"noul":false,"degraded":false},"stack_conflict":{"value":"unknown_slot_val","conformal_set":["unknown_slot_val"],"score":0.5,"noul":false,"degraded":false}}}"#;
+const PR_TRIAGE_ANSWER_DEGRADED: &str = r#"{"status":"ok","schema_version":1,"backend":"reference-deterministic-v1","degraded":true,"slots":{"triage_decision":{"value":"pass","conformal_set":["pass"],"score":0.99,"noul":false,"degraded":true}}}"#;
 
 #[test]
-fn pr_triage_advisor_reads_multi_slot_v2_and_degrades_on_partial_slots() {
+fn pr_triage_advisor_reads_canonical_v1_escalate_and_fails_closed_on_degraded() {
     let ctx = br#"{"deterministic_risk":"high","file_count":4}"#;
-    let answerer = replying(PR_TRIAGE_ANSWER_V2_MULTI);
+    let answerer = replying(PR_TRIAGE_ANSWER_ESCALATE);
     let answered =
         super::pr_triage::consult_pr_triage_advisor(true, Some(&answerer.path), DEADLINE, ctx);
     assert_eq!(answered.status, "answered");
-    assert_eq!(answered.advisory_label.as_deref(), Some("high"));
-    assert_eq!(answered.stack_conflict_label.as_deref(), Some("blocking"));
-    assert_eq!(answered.reviewer_route_label.as_deref(), Some("security"));
+    assert_eq!(answered.advisory_label.as_deref(), Some("escalate"));
+    assert_eq!(answered.reason.as_deref(), Some("model_escalated"));
+    assert_eq!(answered.stack_conflict_label, None);
+    assert_eq!(answered.reviewer_route_label, None);
 
     let sent = answerer
         .requests
         .recv_timeout(DEADLINE)
-        .expect("v2 request captured");
+        .expect("pr.triage.v1 request captured");
     let request: Value = serde_json::from_slice(&sent[..sent.len() - 1]).expect("valid JSON");
+    assert_eq!(request["task"], super::request::PR_TRIAGE_TASK);
+    assert_eq!(request["slots"].as_array().map(Vec::len), Some(1));
     assert_eq!(
-        request["metadata"]["triage_schema_version"],
-        super::request::PR_TRIAGE_SCHEMA_VERSION
+        request["slots"][0]["name"],
+        super::request::PR_TRIAGE_DECISION_SLOT
     );
-    assert_eq!(request["slots"].as_array().map(Vec::len), Some(3));
 
-    // Partial reply with unknown secondary slot value keeps valid primary slot and drops invalid secondary.
-    let partial_agent = replying(PR_TRIAGE_ANSWER_V2_PARTIAL);
-    let partial =
-        super::pr_triage::consult_pr_triage_advisor(true, Some(&partial_agent.path), DEADLINE, ctx);
-    assert_eq!(partial.status, "answered");
-    assert_eq!(partial.advisory_label.as_deref(), Some("medium"));
-    assert_eq!(partial.stack_conflict_label, None);
-    assert_eq!(partial.reviewer_route_label, None);
+    // Degraded backend reply fails closed to abstained.
+    let degraded_agent = replying(PR_TRIAGE_ANSWER_DEGRADED);
+    let degraded = super::pr_triage::consult_pr_triage_advisor(
+        true,
+        Some(&degraded_agent.path),
+        DEADLINE,
+        ctx,
+    );
+    assert_eq!(degraded.status, "abstained");
+    assert_eq!(degraded.advisory_label, None);
+    assert_eq!(degraded.stack_conflict_label, None);
+    assert_eq!(degraded.reviewer_route_label, None);
 }
 
 #[test]
@@ -1810,6 +1822,8 @@ fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
             number: 77,
             verdict: crate::github::PrReviewVerdict::Approve,
             body: String::new(),
+            commit_id: None,
+            comments: Vec::new(),
         },
     );
     assert_eq!(appended, Some(Appended::Written));
@@ -1822,6 +1836,8 @@ fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
             number: 77,
             verdict: crate::github::PrReviewVerdict::Comment,
             body: String::new(),
+            commit_id: None,
+            comments: Vec::new(),
         },
     );
     assert_eq!(second, None);
@@ -2052,6 +2068,7 @@ fn pr_triage_batch_records_completed_items_skips_budget_exhausted_and_pairs_with
         merge_method: crate::github::orchestrate::PrMergeMethod::Squash,
         delete_branch: true,
         locked_branches: vec![],
+        ..Default::default()
     })
     .expect("plan dry run");
     assert_eq!(plan.ready_to_merge, 1);
@@ -2212,6 +2229,10 @@ fn pr_triage_disabled_between_triage_and_merge_consumes_stale_entry_without_writ
 
     // Now recording is disabled: merge consumes the stale entry on disk and writes no outcome.
     let mut store_opened = false;
+    assert!(
+        !store.pending_index().index_path().starts_with(store.dir()),
+        "PendingIndex must be relocated outside Store::dir()"
+    );
     let res = super::pr_triage::record_pr_outcome_gated(
         &crate::tool_config::LappiSettings {
             record_caller_data: false,
@@ -2222,7 +2243,7 @@ fn pr_triage_disabled_between_triage_and_merge_consumes_stale_entry_without_writ
             store_opened = true;
             Some(&store)
         },
-        || Some(super::record::PendingIndex::new(store_dir.clone())),
+        || Some(super::record::PendingIndex::for_store_dir(&store_dir)),
         repo_str,
         &super::record::PrTriageObservedAction::Merge {
             pr_number: 55,
@@ -2248,12 +2269,8 @@ fn pr_triage_disabled_between_triage_and_merge_consumes_stale_entry_without_writ
         super::record::now_epoch_secs(),
     );
     assert_eq!(after_reenable, None);
-    let jsonl_count = std::fs::read_dir(&store_dir)
-        .expect("read store dir")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
-        .count();
-    assert_eq!(jsonl_count, 0, "zero jsonl lines written");
+    // The pending index lives elsewhere, so nothing at all made the store's folder.
+    assert!(!store_dir.exists(), "zero jsonl lines written");
 }
 
 #[test]
@@ -2291,6 +2308,8 @@ fn pr_triage_corrupt_pending_index_recovers_without_failing_actions() {
     let pending = store.pending_index();
 
     // Corrupt the pending index file on disk.
+    std::fs::create_dir_all(pending.index_path().parent().expect("index dir"))
+        .expect("mkdir pending");
     std::fs::write(pending.index_path(), b"{{corrupt-json").expect("corrupt index");
 
     // Observing an action returns None without panicking and resets the corrupt file.
@@ -2390,7 +2409,7 @@ fn assert_pr_triage_record_shape(line: &[u8]) -> Value {
     assert_eq!(value["record_version"], 1);
     assert_eq!(value["admission"], "not_admitted");
     assert_eq!(value["app"], "gitpulse");
-    assert_eq!(value["decision_point"], "gitpulse.pr_triage");
+    assert_eq!(value["decision_point"], super::request::PR_TRIAGE_TASK);
     assert_eq!(value["redaction"]["policy"], "gitpulse.ledger.redact");
     assert!(value["redaction"]["fields_redacted"].is_u64());
     assert_eq!(
@@ -2614,6 +2633,8 @@ fn pr_triage_records_paired_decision_and_review_or_merge_outcomes_and_respects_g
         number: 42,
         verdict: crate::github::PrReviewVerdict::Approve,
         body: "secret review body with ghp_0123456789abcdefghijklmnopqrstuvwxyzA".to_string(),
+        commit_id: None,
+        comments: Vec::new(),
     };
     let review_appended = super::pr_triage::observe_pr_action(
         Some(&store),

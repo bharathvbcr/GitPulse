@@ -213,6 +213,40 @@ pub async fn cmd_discard_changes(
     .await
 }
 
+/// Previews which untracked files and directories `git clean -n -d` would
+/// remove, without modifying the working tree or touching ignored files.
+#[tauri::command(async)]
+pub async fn cmd_preview_clean_untracked(repo_path: String) -> Result<Vec<String>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        GitWriter::preview_clean_untracked(&repo_path)
+    })
+    .await
+}
+
+/// Discards working-tree changes across multiple paths in one guarded batch.
+/// Every path is judged with `discard_file_op` and `guard_file` before any
+/// write runs, and the strictest verdict is returned.
+#[tauri::command(async)]
+pub async fn cmd_discard_changes_batch(
+    repo_path: String,
+    file_paths: Vec<String>,
+) -> Result<Guarded<usize>, IpcError> {
+    off_thread(move || {
+        let (verdicts, output) =
+            GitWriter::discard_changes_batch_with(&repo_path, &file_paths, |file_path| {
+                let op = discard_file_op(&repo_path, file_path);
+                guard_file(&repo_path, file_path, op).map_err(CommandError::from)
+            })?;
+        let policy = verdicts
+            .into_iter()
+            .reduce(strictest_verdict)
+            .ok_or("No files were evaluated")?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// Restores a single file's working-tree content from a historical commit (or
 /// its first parent when `parent` is true, to recover a file deleted in that
 /// commit). Judges both the exact `git restore` command line and the target

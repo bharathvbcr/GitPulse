@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { PlannedMove, RestackRecord, RestackRequest, StackRestack } from "../workbench/postLandRestack";
 import type { RebaseRangeCommit, RebaseStep } from "../rebase/planner";
 import type { CommitSignatureCheck } from "../pulse/types";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
@@ -921,6 +922,29 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
         { target, ...WORKTREE_ONLY },
       ),
+    /**
+     * Dry-run preview of untracked paths that `git clean -n -d` would remove,
+     * without modifying the working tree or touching ignored files.
+     */
+    previewCleanUntracked: async (target?: MutationTarget | null): Promise<string[]> => {
+      const session =
+        target === undefined ? activeSession() : target ? resolveTarget(target) : null;
+      if (!session) return [];
+      return invokeFn<string[]>("cmd_preview_clean_untracked", { repoPath: session.path });
+    },
+    /**
+     * Discards working-tree changes across multiple paths in one guarded batch
+     * IPC call under a single worktree lock.
+     */
+    discardChangesBatch: async (filePaths: string[], target?: MutationTarget | null) => {
+      const label = filePaths.length === 1 ? filePaths[0] : `${filePaths.length} files`;
+      return runMutating(
+        "discard",
+        label,
+        (path) => invokeFn("cmd_discard_changes_batch", { repoPath: path, filePaths }),
+        { target, ...WORKTREE_ONLY },
+      );
+    },
     restoreFileFromCommit: async (
       commitId: string,
       filePath: string,
@@ -1069,6 +1093,13 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           action,
           index: entry.index,
           expectedOid: entry.oid,
+        }),
+      ),
+    stashClear: async (expectedTopOid: string) =>
+      runMutating("stash-clear", "all stashes", (path) =>
+        invokeFn("cmd_stash_clear", {
+          repoPath: path,
+          expectedTopOid,
         }),
       ),
     stashShow: async (oid: string): Promise<DiffPayload> => {
@@ -1308,6 +1339,36 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           }),
         { target, expected: handled ? () => true : undefined },
       ),
+    restackBranch: async (
+      request: RestackRequest,
+      agreed: PlannedMove[],
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating<StackRestack>(
+        "restack",
+        `${request.branch} onto ${request.onto}`,
+        (path) =>
+          invokeFn("cmd_restack", {
+            repoPath: path,
+            branch: request.branch,
+            onto: request.onto,
+            forkPoint: request.fork_point,
+            agreed,
+          }),
+        { target, expected: handled ? () => true : undefined },
+      ),
+    undoPostLandRestack: async (
+      id: string,
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating<RestackRecord>(
+        "restack-undo",
+        `restack ${id}`,
+        (path) => invokeFn("cmd_undo_post_land_restack", { repoPath: path, id }),
+        { target, expected: handled ? () => true : undefined },
+      ),
     removeWorktree: async (
       targetPath: string,
       force: boolean,
@@ -1341,6 +1402,38 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         "worktree-unlock",
         targetPath,
         (path) => invokeFn("cmd_unlock_worktree", { repoPath: path, targetPath }),
+        { target, expected: handled ? () => true : undefined },
+      ),
+    moveWorktree: async (
+      sourcePath: string,
+      destinationPath: string,
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating(
+        "worktree-move",
+        `${sourcePath} → ${destinationPath}`,
+        (path) =>
+          invokeFn("cmd_move_worktree", {
+            repoPath: path,
+            sourcePath,
+            destinationPath,
+          }),
+        { target, expected: handled ? () => true : undefined },
+      ),
+    repairWorktree: async (
+      paths: string[] = [],
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating(
+        "worktree-repair",
+        paths.length > 0 ? paths.join(", ") : "worktree metadata",
+        (path) =>
+          invokeFn("cmd_repair_worktree", {
+            repoPath: path,
+            paths,
+          }),
         { target, expected: handled ? () => true : undefined },
       ),
     worktreeMergeTeardown: async (

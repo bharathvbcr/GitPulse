@@ -10,13 +10,15 @@
 
 use crate::desktop::updater::{
     apply_staged_update_with_health_check, check_for_update_with_options, compiled_updater_keyring,
-    current_updater_target, default_staging_dir, detect_install_method,
-    download_and_stage_update_with_keyring, evaluate_channel_manifest_with_keyring,
-    extract_suite_tar_gz_safe, load_channel, local_install_id, parse_and_validate_suite_lockfile,
-    resolve_headless_suite_target_key, stage_verified_payload, updater_http_client,
-    validate_https_url, verify_minisign_signature, BusyWorkloadSnapshot, ChannelCheckMode,
-    ChannelManifest, DowngradePolicy, InstallKind, LabsEntitlementState, ReleaseChannel,
-    StagedUpdate, UpdaterError, UpdaterKeyring, VerifiedUpdaterTarget, CURRENT_VERSION,
+    configured_broker_origin, current_updater_target, default_staging_dir, detect_install_method,
+    download_and_extract_verified_suite_asset_async, download_and_stage_update_with_keyring,
+    evaluate_channel_manifest_with_keyring, extract_suite_tar_gz_safe,
+    fetch_and_verify_headless_suite_asset_async, headless_suite_archive_name, load_channel,
+    local_install_id, parse_and_validate_suite_lockfile, resolve_headless_suite_target_key,
+    stage_verified_payload, updater_http_client, validate_updater_url, verify_minisign_signature,
+    BusyWorkloadSnapshot, ChannelCheckMode, ChannelManifest, DowngradePolicy, InstallKind,
+    LabsEntitlementState, ReleaseChannel, StagedUpdate, UpdaterError, UpdaterKeyring,
+    VerifiedUpdaterTarget, CURRENT_VERSION, MAX_PAYLOAD_BYTES,
 };
 use crate::engine::process::capture_command;
 use crate::enterprise_policy::load_enterprise_policy;
@@ -441,7 +443,12 @@ fn emit_check_report(report: &UpdateCheckReport, json: bool) -> i32 {
             report.current_version, report.install_method, report.channel
         );
         if let Some(err) = &report.error {
-            let _ = writeln!(std::io::stderr().lock(), "wl update check: {err}");
+            let mut err_out = std::io::stderr().lock();
+            let _ = writeln!(err_out, "wl update check: {err}");
+            if let Some(asset) = &report.recommended_asset {
+                let _ = writeln!(err_out, "Release page: {}", report.release_url);
+                let _ = writeln!(err_out, "Suite archive: {asset}");
+            }
         } else if report.update_available {
             let _ = writeln!(
                 out,
@@ -736,22 +743,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn resolve_lockfile_staged_dir(
     staging_dir: &Path,
     lock_bytes: &[u8],
+    channel: ReleaseChannel,
+    custom_base_url: Option<&str>,
 ) -> Result<PathBuf, UpdaterError> {
     let raw = std::str::from_utf8(lock_bytes).map_err(|e| {
         UpdaterError::InvalidManifestJson(format!("suite-lock.json is not UTF-8: {e}"))
     })?;
     let lock = parse_and_validate_suite_lockfile(raw)?;
-    let arch_targets: &[&str] = match std::env::consts::ARCH {
-        "x86_64" => &["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"],
-        "aarch64" => &["aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu"],
-        other => {
-            return Err(UpdaterError::MissingPlatform(other.to_string()));
-        }
-    };
-    let target_entry = arch_targets
-        .iter()
-        .find_map(|k| lock.targets.get(*k))
-        .ok_or_else(|| UpdaterError::MissingPlatform(std::env::consts::ARCH.to_string()))?;
+    let musl_target = crate::desktop::updater::headless_suite_musl_target(std::env::consts::ARCH)?;
+    let target_entry = lock
+        .targets
+        .get(musl_target)
+        .ok_or_else(|| UpdaterError::MissingPlatform(musl_target.to_string()))?;
 
     let extracted_dir = staging_dir.join("suite-lock-extracted");
     let _ = std::fs::remove_dir_all(&extracted_dir);
@@ -767,11 +770,17 @@ fn resolve_lockfile_staged_dir(
         .build()
         .map_err(|e| UpdaterError::Network(format!("failed to create async runtime: {e}")))?;
     let client = updater_http_client(Duration::from_secs(120))?;
+    let broker_origin = configured_broker_origin();
 
     for asset in &target_entry.assets {
-        let url = validate_https_url(&asset.url)?;
+        let url = validate_updater_url(
+            &asset.url,
+            channel,
+            custom_base_url,
+            broker_origin.as_deref(),
+        )?;
         let bytes = rt.block_on(async {
-            let resp = client
+            let mut resp = client
                 .get(&url)
                 .send()
                 .await
@@ -783,10 +792,29 @@ fn resolve_lockfile_staged_dir(
                     resp.status()
                 )));
             }
-            resp.bytes()
+            if let Some(len) = resp.content_length() {
+                if len > MAX_PAYLOAD_BYTES {
+                    return Err(UpdaterError::PayloadTooLarge {
+                        size: len,
+                        max: MAX_PAYLOAD_BYTES,
+                    });
+                }
+            }
+            let mut buf = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
                 .await
-                .map(|b| b.to_vec())
-                .map_err(|e| UpdaterError::Network(format!("asset read failed: {e}")))
+                .map_err(|e| UpdaterError::Network(format!("asset read failed: {e}")))?
+            {
+                if (buf.len() as u64).saturating_add(chunk.len() as u64) > MAX_PAYLOAD_BYTES {
+                    return Err(UpdaterError::PayloadTooLarge {
+                        size: (buf.len() as u64).saturating_add(chunk.len() as u64),
+                        max: MAX_PAYLOAD_BYTES,
+                    });
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(buf)
         })?;
         let actual_sha = sha256_hex(&bytes);
         if actual_sha != asset.sha256.trim().to_ascii_lowercase() {
@@ -1146,6 +1174,36 @@ fn run_apply(
         }
     }
 
+    let custom_base = match &policy {
+        crate::enterprise_policy::PolicyLoadOutcome::Loaded { policy, .. } => {
+            policy.custom_update_base_url.as_deref()
+        }
+        _ => None,
+    };
+
+    let staging_dir = match default_staging_dir() {
+        Ok(d) => d,
+        Err(err) => {
+            return emit_apply_report(
+                &UpdateApplyReport {
+                    ok: false,
+                    applied: false,
+                    rolled_back: false,
+                    up_to_date: false,
+                    install_method,
+                    install_kind,
+                    channel: channel.as_str().to_string(),
+                    current_version: CURRENT_VERSION.to_string(),
+                    target_version: decision.validated.version,
+                    bin_dir: bin_dir_str,
+                    backup_path: None,
+                    error: Some(err.to_string()),
+                },
+                json,
+            );
+        }
+    };
+
     let parsed_manifest: ChannelManifest = match serde_json::from_str(&manifest_json) {
         Ok(m) => m,
         Err(e) => {
@@ -1168,146 +1226,177 @@ fn run_apply(
             );
         }
     };
-    let Some(platform_entry) = parsed_manifest.platforms.get(&target_key) else {
-        return emit_apply_report(
-            &UpdateApplyReport {
-                ok: false,
-                applied: false,
-                rolled_back: false,
-                up_to_date: false,
-                install_method,
-                install_kind,
-                channel: channel.as_str().to_string(),
-                current_version: CURRENT_VERSION.to_string(),
-                target_version: decision.validated.version,
-                bin_dir: bin_dir_str,
-                backup_path: None,
-                error: Some(format!("manifest missing platform '{target_key}'")),
-            },
-            json,
-        );
-    };
 
-    let target = VerifiedUpdaterTarget {
-        version: decision.validated.version.clone(),
-        channel,
-        platform: target_key,
-        url: decision.validated.url.clone(),
-        signature: platform_entry.signature.clone(),
-        sha256: decision.validated.sha256.clone(),
-        file_name: decision.installer_file.clone(),
-        notes_url: decision.notes_url.clone(),
-        critical: decision.critical,
-    };
-
-    let staging_dir = match default_staging_dir() {
-        Ok(d) => d,
-        Err(err) => {
-            return emit_apply_report(
-                &UpdateApplyReport {
-                    ok: false,
-                    applied: false,
-                    rolled_back: false,
-                    up_to_date: false,
-                    install_method,
-                    install_kind,
-                    channel: channel.as_str().to_string(),
-                    current_version: CURRENT_VERSION.to_string(),
-                    target_version: target.version,
-                    bin_dir: bin_dir_str,
-                    backup_path: None,
-                    error: Some(err.to_string()),
-                },
-                json,
-            );
-        }
-    };
-
-    let mut staged: StagedUpdate = match payload_arg {
-        Some(path) => {
-            let bytes = match read_non_symlink_bytes(Path::new(path)) {
-                Ok(b) => b,
-                Err(err) => {
-                    return emit_apply_report(
-                        &UpdateApplyReport {
-                            ok: false,
-                            applied: false,
-                            rolled_back: false,
-                            up_to_date: false,
-                            install_method,
-                            install_kind,
-                            channel: channel.as_str().to_string(),
-                            current_version: CURRENT_VERSION.to_string(),
-                            target_version: target.version,
-                            bin_dir: bin_dir_str,
-                            backup_path: None,
-                            error: Some(err),
-                        },
-                        json,
-                    );
-                }
+    let mut staged: StagedUpdate =
+        if let Some(platform_entry) = parsed_manifest.platforms.get(&target_key) {
+            let target = VerifiedUpdaterTarget {
+                version: decision.validated.version.clone(),
+                channel,
+                platform: target_key,
+                url: decision.validated.url.clone(),
+                signature: platform_entry.signature.clone(),
+                sha256: decision.validated.sha256.clone(),
+                file_name: decision.installer_file.clone(),
+                notes_url: decision.notes_url.clone(),
+                critical: decision.critical,
             };
-            let verified_key = keyring
-                .keys()
-                .into_iter()
-                .find(|k| {
-                    verify_minisign_signature(
-                        k,
-                        &target.signature,
+            match payload_arg {
+                Some(path) => {
+                    let bytes = match read_non_symlink_bytes(Path::new(path)) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            return emit_apply_report(
+                                &UpdateApplyReport {
+                                    ok: false,
+                                    applied: false,
+                                    rolled_back: false,
+                                    up_to_date: false,
+                                    install_method,
+                                    install_kind,
+                                    channel: channel.as_str().to_string(),
+                                    current_version: CURRENT_VERSION.to_string(),
+                                    target_version: target.version,
+                                    bin_dir: bin_dir_str,
+                                    backup_path: None,
+                                    error: Some(err),
+                                },
+                                json,
+                            );
+                        }
+                    };
+                    let verified_key = keyring
+                        .keys()
+                        .into_iter()
+                        .find(|k| {
+                            verify_minisign_signature(
+                                k,
+                                &target.signature,
+                                &bytes,
+                                &target.file_name,
+                                &target.version,
+                            )
+                            .is_ok()
+                        })
+                        .unwrap_or(keyring.active.as_str());
+                    match stage_verified_payload(
+                        &staging_dir,
+                        &target,
                         &bytes,
-                        &target.file_name,
-                        &target.version,
-                    )
-                    .is_ok()
-                })
-                .unwrap_or(keyring.active.as_str());
-            match stage_verified_payload(
-                &staging_dir,
-                &target,
-                &bytes,
-                verified_key,
-                &entitlement,
-                decision.is_downgrade,
-            ) {
-                Ok(s) => s,
-                Err(err) => {
-                    return emit_apply_report(
-                        &UpdateApplyReport {
-                            ok: false,
-                            applied: false,
-                            rolled_back: false,
-                            up_to_date: false,
-                            install_method,
-                            install_kind,
-                            channel: channel.as_str().to_string(),
-                            current_version: CURRENT_VERSION.to_string(),
-                            target_version: target.version,
-                            bin_dir: bin_dir_str,
-                            backup_path: None,
-                            error: Some(err.to_string()),
-                        },
-                        json,
-                    );
+                        verified_key,
+                        &entitlement,
+                        decision.is_downgrade,
+                    ) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return emit_apply_report(
+                                &UpdateApplyReport {
+                                    ok: false,
+                                    applied: false,
+                                    rolled_back: false,
+                                    up_to_date: false,
+                                    install_method,
+                                    install_kind,
+                                    channel: channel.as_str().to_string(),
+                                    current_version: CURRENT_VERSION.to_string(),
+                                    target_version: target.version,
+                                    bin_dir: bin_dir_str,
+                                    backup_path: None,
+                                    error: Some(err.to_string()),
+                                },
+                                json,
+                            );
+                        }
+                    }
+                }
+                None => {
+                    let res = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| {
+                            UpdaterError::Network(format!("failed to create async runtime: {e}"))
+                        })
+                        .and_then(|rt| {
+                            rt.block_on(download_and_stage_update_with_keyring(
+                                &staging_dir,
+                                &target,
+                                &keyring,
+                                &policy,
+                                &entitlement,
+                                decision.is_downgrade,
+                            ))
+                        });
+                    match res {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return emit_apply_report(
+                                &UpdateApplyReport {
+                                    ok: false,
+                                    applied: false,
+                                    rolled_back: false,
+                                    up_to_date: false,
+                                    install_method,
+                                    install_kind,
+                                    channel: channel.as_str().to_string(),
+                                    current_version: CURRENT_VERSION.to_string(),
+                                    target_version: target.version,
+                                    bin_dir: bin_dir_str,
+                                    backup_path: None,
+                                    error: Some(err.to_string()),
+                                },
+                                json,
+                            );
+                        }
+                    }
                 }
             }
-        }
-        None => {
+        } else {
+            // Desktop-only channel manifest: resolve the headless Linux suite
+            // archive through Sigstore-verified `suite-lock.json`.
+            let expected_asset =
+                headless_suite_archive_name(&decision.validated.version, std::env::consts::ARCH)
+                    .unwrap_or_else(|| decision.installer_file.clone());
+            // The verified channel: a policy pin can differ from the one asked
+            // for. No broker config is loaded, so the session token stays
+            // local: this command never holds a Labs entitlement.
+            let effective_channel = decision.validated.channel;
             let res = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| UpdaterError::Network(format!("failed to create async runtime: {e}")))
                 .and_then(|rt| {
-                    rt.block_on(download_and_stage_update_with_keyring(
-                        &staging_dir,
-                        &target,
-                        &keyring,
-                        &policy,
-                        &entitlement,
-                        decision.is_downgrade,
-                    ))
+                    rt.block_on(async {
+                        let asset = fetch_and_verify_headless_suite_asset_async(
+                            &decision.validated.version,
+                            std::env::consts::ARCH,
+                            effective_channel,
+                            custom_base,
+                            None,
+                        )
+                        .await?;
+                        let extracted_dir = download_and_extract_verified_suite_asset_async(
+                            &staging_dir,
+                            &asset,
+                            effective_channel,
+                            custom_base,
+                            None,
+                        )
+                        .await?;
+                        Ok((asset, extracted_dir))
+                    })
                 });
             match res {
-                Ok(s) => s,
+                Ok((asset, extracted_dir)) => StagedUpdate {
+                    version: decision.validated.version.clone(),
+                    channel: effective_channel,
+                    platform: target_key,
+                    file_name: asset.name,
+                    sha256: asset.sha256,
+                    signature: String::new(),
+                    staged_path: extracted_dir,
+                    size_bytes: 0,
+                    staged_at_unix: 0,
+                    is_downgrade: decision.is_downgrade,
+                },
                 Err(err) => {
                     return emit_apply_report(
                         &UpdateApplyReport {
@@ -1319,23 +1408,26 @@ fn run_apply(
                             install_kind,
                             channel: channel.as_str().to_string(),
                             current_version: CURRENT_VERSION.to_string(),
-                            target_version: target.version,
+                            target_version: decision.validated.version,
                             bin_dir: bin_dir_str,
                             backup_path: None,
-                            error: Some(err.to_string()),
+                            error: Some(format!(
+                                "{err}; download {expected_asset} manually from {}",
+                                decision.notes_url
+                            )),
                         },
                         json,
                     );
                 }
             }
-        }
-    };
+        };
 
     if staged.file_name == "suite-lock.json" {
         match read_non_symlink_bytes(&staged.staged_path)
             .map_err(UpdaterError::StagingIo)
-            .and_then(|bytes| resolve_lockfile_staged_dir(&staging_dir, &bytes))
-        {
+            .and_then(|bytes| {
+                resolve_lockfile_staged_dir(&staging_dir, &bytes, channel, custom_base)
+            }) {
             Ok(extracted_dir) => {
                 staged.staged_path = extracted_dir;
             }
@@ -1350,7 +1442,7 @@ fn run_apply(
                         install_kind,
                         channel: channel.as_str().to_string(),
                         current_version: CURRENT_VERSION.to_string(),
-                        target_version: target.version,
+                        target_version: staged.version,
                         bin_dir: bin_dir_str,
                         backup_path: None,
                         error: Some(err.to_string()),
@@ -1402,7 +1494,7 @@ fn run_apply(
                 install_kind: InstallKind::LinuxHeadlessSuite,
                 channel: channel.as_str().to_string(),
                 current_version: CURRENT_VERSION.to_string(),
-                target_version: target.version,
+                target_version: staged.version,
                 bin_dir: bin_dir_str,
                 backup_path: None,
                 error: Some(format!(
@@ -1421,7 +1513,7 @@ fn run_apply(
                 install_kind: InstallKind::LinuxHeadlessSuite,
                 channel: channel.as_str().to_string(),
                 current_version: CURRENT_VERSION.to_string(),
-                target_version: target.version,
+                target_version: staged.version,
                 bin_dir: bin_dir_str,
                 backup_path: None,
                 error: Some(err.to_string()),

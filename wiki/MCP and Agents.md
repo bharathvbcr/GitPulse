@@ -129,7 +129,7 @@ Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **97 tools
 | `waylode_change_context` | About to edit one worktree |
 | `waylode_collision_risk` | Parallel agents or several worktrees |
 | `waylode_active_changes` | File list, not just counts |
-| `waylode_merge_conflicts` | Whether the worktrees' committed work would merge, pair by pair (`clean`, `conflict` with paths, `unknown` with a reason; detached worktrees included). Read-only: the merge runs in an object quarantine deleted afterwards. `ok: false` with `truncated` above 64 pairs: the counts are a floor |
+| `waylode_merge_conflicts` | Whether the worktrees' committed work would merge, pair by pair (`items` lists the pairs that are `conflict`, with paths, or `unknown`, with a reason; `clean` counts the others; detached worktrees included). Read-only: the merge runs in an object quarantine deleted afterwards. `ok: false` with `truncated` above 8128 pairs: the counts are a floor, and a pair that is not listed may be unchecked |
 | `waylode_ledger_events` | Policy verdicts and recorded mutations |
 | `waylode_task_view` | DevCouncil tasks/leases, when a store exists |
 | `waylode_codeintel_search`, `waylode_codeintel_impact`, `waylode_codeintel_dependencies`, `waylode_codeintel_trace`, `waylode_codeintel_dead_symbols`, `waylode_codeintel_suspects`, `waylode_codeintel_blast` | In-process DevMap code graph (`StackedStore` zero-copy worktree readers via `stack_lease.json`, sealed `0444` `base.sqlite`, and lazy `delta.sqlite`; legacy `base_store_ref.json` is retired and refused), including working-tree/revision-range change-set blast radius (`waylode_codeintel_blast`). The same graph is also served by the 13 `devmap_*` tools on this server: `devmap_status`, `devmap_search`, `devmap_dependencies`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_clones`, `devmap_preview`, `devmap_explore`, `devmap_affected_tests`, `devmap_ask_evidence`, and `devmap_blast`. `devmap_preview` intentionally returns `available: false` in `waylode-mcp` (*"preview requires the parse frontend; gitpulse-mcp is parser-free. Use `devmap preview` or the global `devmap mcp` server"*). |
@@ -186,3 +186,13 @@ It serves no MCP requests (that is `waylode-mcp`'s job) and never takes a lease.
 - `waylode_pr_plan_dry_run`: Run a dry-run merge plan across clustered pull requests without mutating the working tree.
 - `waylode_pr_execute_plan`: Execute a verified PR merge plan with preflight guards.
 - `waylode_set_task_symbols`: Persist structured planned symbol scopes for a task in `dc-store`.
+
+### Headless Best-of-N Race Tools (via `wayloded --listen`)
+
+- `waylode_best_of_n_list`: List Best-of-N races for a trusted repository via the headless workspace daemon.
+- `waylode_best_of_n_start`: Start a Best-of-N race across isolated candidate worktrees (`claude` or `codex`, explicit consent required).
+- `waylode_best_of_n_compare`: Compare race candidates using ephemeral quarantined dirty-worktree churn metrics and verification status.
+- `waylode_best_of_n_verify`: Run or re-run the verification command for a race candidate under policy guards.
+- `waylode_best_of_n_promote`: Promote a winning candidate onto the target branch and retire losing candidate worktrees.
+- `waylode_best_of_n_cancel`: Cancel an active race or retry cleanup of unretired losing candidate worktrees.
+- `waylode_best_of_n_record_run`: Record or update a finished external/managed run result for a candidate.

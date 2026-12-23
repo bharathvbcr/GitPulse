@@ -37,6 +37,7 @@ const TS_ROOT = fileURLToPath(new URL("../src/", import.meta.url));
  * fine" — if a UI starts comparing these strings, it needs the named type.
  */
 const NO_TS_MIRROR = new Map<string, string>([
+  ["RadarGateDecision", "written into the radar report by `waylode-worktree radar` and read back by `radar-publish`; the app never receives it"],
   [
     "TranscriptRead",
     "internally tagged enum, not a unit enum; `parseSavedTranscript` in src/lib/terminal/savedTranscript.ts refuses any `state` but the five it knows, pinned by savedTranscript.test.ts and the proto round-trip test",
@@ -436,10 +437,6 @@ const NO_TS_MIRROR = new Map<string, string>([
     "which GitHub endpoint the CI collision radar publishes to; it rides in the CLI's own RadarPublishOutcome and no IPC command returns it",
   ],
   [
-    "SigningFormat",
-    "read from git config and the signing helper's request inside isolation/git_signing_broker.rs; it never crosses the Tauri IPC boundary",
-  ],
-  [
     "GitObjectKind",
     "the kind of object the host signing broker was asked to sign (isolation/git_signing_broker.rs); it never crosses the Tauri IPC boundary",
   ],
@@ -563,12 +560,15 @@ function rustEnums(root = RUST_ROOT): Map<string, RustEnum> {
       const body = balanced(source, match.index ?? 0);
       const unit: string[] = [];
       const withData: string[] = [];
-      for (const variant of body.matchAll(/^\s*([A-Z]\w*)(\s*[({])?/gm)) {
+      for (const variant of body.matchAll(/^\s*((?:#\[[^\]]*\]\s*)*)([A-Z]\w*)(\s*[({])?/gm)) {
         // An internally tagged enum puts every variant's name in the tag
         // field as a plain string, so all of them are compared as unit
         // variants regardless of the data they carry alongside.
-        const carriesData = Boolean(variant[2]) && tag === undefined;
-        (carriesData ? withData : unit).push(serializedName(variant[1], rule));
+        const carriesData = Boolean(variant[3]) && tag === undefined;
+        (carriesData ? withData : unit).push(
+          // A name given on the variant itself wins over the enum's rule.
+          /\brename\s*=\s*"([^"]+)"/.exec(variant[1])?.[1] ?? serializedName(variant[2], rule),
+        );
       }
       found.set(match[2], { unit, withData, tag });
     }

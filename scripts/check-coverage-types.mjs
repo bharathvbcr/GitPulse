@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 207 contracts over
- * 545 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 209 contracts over
+ * 554 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -300,7 +300,7 @@ export const CONTRACTS = Object.freeze([
   { label: "session-alert-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "sessionAlertsStore.ts"), structs: ["SessionAlertSettings"] },
   { label: "lappi", rustPath: rust("lappi", "mod.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiView"] },
   { label: "lappi-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiSettings"] },
-  { label: "lappi-store", rustPath: rust("lappi", "record.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["StoreStatus"] },
+  { label: "lappi-store", rustPath: rust("..", "vendored", "dc-lappi", "src", "record.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["StoreStatus"] },
   {
     label: "lappi-pr-triage",
     rustPath: rust("lappi", "pr_triage.rs"),
@@ -430,6 +430,9 @@ export const CONTRACTS = Object.freeze([
   // checkpoint says so, and a renamed field there would read as complete.
   { label: "turn-checkpoints", rustPath: rust("engine", "turn_checkpoint.rs"), tsPath: ts("diff", "turnCheckpoints.ts"), structs: ["TurnCheckpointList", "TurnCheckpointSummary", "Omissions", "TurnCheckpointDiff", "TurnCheckpointRestore"] },
   { label: "worktree-merge-batch", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("workbench", "attemptWorktree.ts"), structs: ["WorktreeMergeBatchLane", "WorktreeMergeBatchOutcome", "WorktreeMergeBatchResult"] },
+  { label: "post-land-restack", rustPath: rust("engine", "post_land_restack.rs"), tsPath: ts("workbench", "postLandRestack.ts"), structs: ["PostLandRestackStep", "RestackRecord"] },
+  { label: "stack-restack", rustPath: rust("engine", "stack_restack.rs"), tsPath: ts("workbench", "postLandRestack.ts"), structs: ["PlannedMove", "RestackRequest", "StackRestackPlan", "MovedBranch", "LeftOutBranch", "StackRestack"] },
+  { label: "land-queue-train", rustPath: rust("engine", "land_queue.rs"), tsPath: ts("workbench", "attemptWorktree.ts"), structs: ["LandQueueTrainSlot", "LandQueueTrainEvent", "LandQueueStatusSnapshot"] },
   { label: "conflict-proposal-session", rustPath: rust("diff", "conflict_session.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalSessionFile", "ProposalSessionSnapshot", "ResolvedProposalTree"] },
   { label: "conflict-proposal-request", rustPath: rust("commands", "conflict.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalFileResolutionInput", "BuildProposalTreeInput"] },
   { label: "conflict-file-key", rustPath: rust("engine", "land_proposals.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ConflictFileKey"] },
@@ -505,13 +508,6 @@ export const CONTRACTS = Object.freeze([
     rustPath: rust("commands", "repo.rs"),
     tsPath: ts("repos", "storeTypes.ts"),
     structs: ["BatchResolvedRepoItem"],
-  },
-  // Unified research runtime status (`cmd_research_runtime_status`).
-  {
-    label: "research-runtime",
-    rustPath: rust("engine", "research_runtime", "mod.rs"),
-    tsPath: ts("ipc", "researchRuntime.ts"),
-    structs: ["ResearchStudyStatus", "ResearchRuntimeStatus"],
   },
 ]);
 

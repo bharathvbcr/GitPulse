@@ -11,11 +11,15 @@ mod dist_manifest;
 #[path = "build_support/sidecar_pins.rs"]
 mod sidecar_pins;
 
+#[path = "build_support/verifying_keys.rs"]
+mod verifying_keys;
+
 fn main() {
     emit_engine_label();
     emit_contract_metadata();
     emit_serve_contract_digest();
     emit_sidecar_pins();
+    emit_sidecar_verifying_keys();
     emit_build_id();
     dist_manifest::validate_embedded_dist_manifest();
     embed_test_manifest();
@@ -106,6 +110,7 @@ fn emit_build_id() {
             format!("{commit}{} {target}", if dirty { "-dirty" } else { "" })
         });
     println!("cargo:rustc-env=WAYLODE_BUILD_ID={}", id.trim());
+    println!("cargo:rustc-env=WAYLODE_TARGET_TRIPLE={target}");
 }
 
 /// Derives `leak_scan::ENGINE` from the vendored tree, so the label cannot be
@@ -272,6 +277,26 @@ fn emit_sidecar_pins() {
     println!("cargo:rustc-env=WAYLODE_MANVI_GO_INSTALL={manvi_go_install}");
 }
 
+/// Parses optional build-time `WAYLODE_SIDECAR_VERIFYING_KEYS` (labeled 32-byte
+/// Ed25519 public keys, active + optional rotation keys) and writes the
+/// generated `PRODUCTION_SIDECAR_VERIFYING_KEYS` slice to
+/// `$OUT_DIR/sidecar_verifying_keys.rs`.
+///
+/// Local and fork builds leave `WAYLODE_SIDECAR_VERIFYING_KEYS` unset and
+/// compile with an empty slice `&[]`. Official release builds set the variable
+/// in CI and fail closed at build time on any malformed or wrong-length key.
+fn emit_sidecar_verifying_keys() {
+    println!("cargo:rerun-if-env-changed=WAYLODE_SIDECAR_VERIFYING_KEYS");
+    let raw = std::env::var("WAYLODE_SIDECAR_VERIFYING_KEYS").unwrap_or_default();
+    let parsed = verifying_keys::parse_verifying_keys(&raw)
+        .unwrap_or_else(|error| panic!("invalid WAYLODE_SIDECAR_VERIFYING_KEYS: {error}"));
+    let generated = verifying_keys::render_verifying_keys_rs(&parsed);
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let dest = out_dir.join("sidecar_verifying_keys.rs");
+    std::fs::write(&dest, generated)
+        .unwrap_or_else(|error| panic!("cannot write {}: {error}", dest.display()));
+}
+
 /// Tauri codegen is the desktop shell's, so a headless build (`--no-default-features`,
 /// spec 004 T-25) skips it, including the scan of `src/lib.rs` for the ACL command list.
 /// `CARGO_FEATURE_GUI` is the documented signal; the `cfg` gate keeps `tauri_build` out
@@ -305,6 +330,23 @@ fn build_tauri() {
         .map(|name| &*Box::leak(name.into_boxed_str()))
         .collect();
     let commands: &'static [&'static str] = Box::leak(commands.into_boxed_slice());
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let profile = std::env::var("PROFILE").unwrap_or_default();
+    let sidecar_ext = if target.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    let sidecar_rel = format!("binaries/waylode-rustc-{target}{sidecar_ext}");
+    println!("cargo:rerun-if-changed={sidecar_rel}");
+    if profile != "release"
+        && std::env::var_os("TAURI_CONFIG").is_none()
+        && !std::path::Path::new(&sidecar_rel).is_file()
+    {
+        // Debug/test/clippy builds may run before `waylode-rustc` has been staged
+        // into `src-tauri/binaries/`; release builds still fail closed if missing.
+        std::env::set_var("TAURI_CONFIG", r#"{"bundle":{"externalBin":[]}}"#);
+    }
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .app_manifest(tauri_build::AppManifest::new().commands(commands))

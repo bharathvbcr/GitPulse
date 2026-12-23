@@ -3,6 +3,10 @@
 //! and records every connection and request it gets.
 
 use super::*;
+use crate::desktop::updater::{
+    download_and_extract_verified_suite_asset_async, fetch_and_verify_headless_suite_asset_async,
+    SuiteLockAsset,
+};
 use crate::enterprise_policy::EnterprisePolicy;
 use ed25519_dalek::{Signer, SigningKey};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -238,6 +242,25 @@ impl Fixture {
         crate::desktop::updater::load_channel_from(&self.context.channel_path).unwrap()
     }
 
+    async fn check(
+        &self,
+        channel: Option<ReleaseChannel>,
+        manual: bool,
+    ) -> (UpdateCheck, UpdaterSessionState) {
+        let session = UpdaterSessionState::new();
+        let check = check_in(
+            &self.context,
+            &session,
+            |_| {},
+            channel,
+            manual,
+            false,
+            NO_ENTITLEMENT,
+        )
+        .await;
+        (check, session)
+    }
+
     async fn download(&self, channel: ReleaseChannel, url: String) -> UpdaterError {
         let target = VerifiedUpdaterTarget {
             version: "99.0.0".into(),
@@ -286,7 +309,7 @@ async fn an_oss_check_and_download_send_no_token_and_never_reach_the_broker() {
         policy(|p| p.custom_update_base_url = Some(format!("{}/", mirror.base_url))),
     );
     for channel in [None, Some(ReleaseChannel::OssBeta)] {
-        check_in(&install.context, channel, true, false, NO_ENTITLEMENT).await;
+        install.check(channel, true).await;
     }
     let payload = format!("{}/payload", mirror.base_url);
     let refused = install.download(ReleaseChannel::OssStable, payload).await;
@@ -315,9 +338,14 @@ async fn a_policy_that_disables_updates_sends_nothing_on_any_channel() {
                 matches!(set, Err(UpdaterError::UpdatesDisabledByPolicy(_))),
                 "{set:?}"
             );
-            let check =
-                check_in(&install.context, Some(channel), true, false, NO_ENTITLEMENT).await;
-            assert!(!check.checked, "{check:?}");
+            // A manual check, then the background one startup makes.
+            for manual in [true, false] {
+                let (check, session) = install.check(Some(channel), manual).await;
+                assert!(!check.checked, "{check:?}");
+                assert!(session.cached_verified_target().is_none());
+                let status = session.last_status().expect("the refusal is reported");
+                assert_eq!(status.phase, UpdaterSessionPhase::Error);
+            }
             let url = format!("{}/v1/updates/download/payload", broker.base_url);
             let download = install.download(channel, url).await;
             assert!(
@@ -345,7 +373,7 @@ async fn a_labs_channel_sends_the_token_to_the_broker_once_per_question() {
     assert_eq!(broker.seen().requests, [authorized("/v1/entitlement")]);
 
     // On Labs a check asks again, then fetches the manifest from the broker.
-    check_in(&install.context, None, true, false, NO_ENTITLEMENT).await;
+    install.check(None, true).await;
     assert_eq!(
         broker.seen().requests[1..],
         [
@@ -385,7 +413,7 @@ async fn leaving_labs_asks_the_broker_so_a_revoked_account_can_go_back() {
         policy(|p| p.custom_update_base_url = Some(format!("{}/", mirror.base_url))),
     );
     let oss = Some(ReleaseChannel::OssStable);
-    check_in(&install.context, oss, true, false, NO_ENTITLEMENT).await;
+    install.check(oss, true).await;
     assert_eq!(broker.seen().requests, [authorized("/v1/entitlement")]);
     let mirrored = mirror.seen().requests;
     assert_eq!(mirrored.len(), 1, "{mirrored:?}");
@@ -407,4 +435,57 @@ async fn a_redirecting_broker_cannot_pass_the_token_to_another_host() {
     assert!(matches!(state, LabsEntitlementState::NotEntitled { .. }));
     assert_eq!(broker.seen().requests, [authorized("/v1/entitlement")]);
     assert_eq!(other.seen().requests, [("/taken".to_string(), None)]);
+}
+
+#[tokio::test]
+async fn a_headless_suite_sends_the_token_for_the_labs_lockfile_only() {
+    let broker = FakeServer::broker(entitled());
+    let mirror = FakeServer::start(|_| ("404 Not Found".into(), String::new()));
+    let config = UpdaterBrokerConfig::new(&broker.base_url, SESSION_TOKEN).unwrap();
+    let mirror_base = format!("{}/", mirror.base_url);
+    for (channel, base) in [
+        (ReleaseChannel::OssStable, Some(mirror_base.as_str())),
+        (ReleaseChannel::LabsStable, Some(mirror_base.as_str())),
+        (ReleaseChannel::LabsStable, None),
+    ] {
+        fetch_and_verify_headless_suite_asset_async(
+            "99.0.0",
+            "x86_64",
+            channel,
+            base,
+            Some(&config),
+        )
+        .await
+        .expect_err("the fixture serves no lockfile");
+    }
+    let lock = "/v1/updates/download/v99.0.0/suite-lock.json";
+    assert_eq!(broker.seen().requests, [authorized(lock)]);
+    let mirrored = mirror.seen().requests;
+    assert_eq!(mirrored.len(), 2, "{mirrored:?}");
+    for (path, authorization) in &mirrored {
+        assert_eq!(authorization, &None, "{path} carried a token");
+    }
+
+    // The archive is a payload: no token, even from the broker's own address.
+    let dir = tempfile::tempdir().unwrap();
+    let asset = SuiteLockAsset {
+        name: "suite.tar.gz".into(),
+        url: format!("{}/v1/updates/download/suite.tar.gz", broker.base_url),
+        sha256: "0".repeat(64),
+        format: "tar.gz".into(),
+        binaries: Vec::new(),
+    };
+    download_and_extract_verified_suite_asset_async(
+        dir.path(),
+        &asset,
+        ReleaseChannel::LabsStable,
+        None,
+        Some(&config),
+    )
+    .await
+    .expect_err("the fixture serves no archive");
+    assert_eq!(
+        broker.seen().requests[1..],
+        [("/v1/updates/download/suite.tar.gz".to_string(), None)]
+    );
 }

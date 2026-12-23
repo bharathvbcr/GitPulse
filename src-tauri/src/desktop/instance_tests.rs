@@ -13,6 +13,7 @@ use crate::procguard::LockedSpawn as _;
 use crate::test_support::{coverage_relaxed, isolated_libtest_command};
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, Stdio};
 use std::sync::mpsc;
 

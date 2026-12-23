@@ -72,6 +72,15 @@ fn assert_canonical_lock_order(tier: LockTier) {
     }
 }
 
+static ACTIVE_GIT_MUTATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of in-process repository or worktree Git mutation guards currently
+/// held. Consulted by the updater readiness gate before restarting.
+pub fn active_git_mutation_count() -> usize {
+    ACTIVE_GIT_MUTATIONS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub struct RepoMutationLock {
     tier: LockTier,
     in_proc: Mutex<()>,
@@ -92,6 +101,7 @@ impl<'a> RepoMutationGuard<'a> {
         cross_proc: Option<AdvisoryFileLock>,
         in_proc: std::sync::MutexGuard<'a, ()>,
     ) -> Self {
+        ACTIVE_GIT_MUTATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if tier == LockTier::Common {
             COMMON_LOCK_DEPTH.with(|d| d.set(d.get() + 1));
         }
@@ -109,6 +119,7 @@ impl Drop for RepoMutationGuard<'_> {
         if self.tier == LockTier::Common {
             COMMON_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         }
+        ACTIVE_GIT_MUTATIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -403,6 +414,9 @@ pub enum IndexAction {
 pub struct StashSaveOptions {
     pub include_untracked: bool,
     pub keep_index: bool,
+    /// Stash only changes currently added to the index (`git stash push --staged`).
+    /// Cannot be combined with `include_untracked` or `keep_index`.
+    pub staged_only: bool,
     /// Stash only these repository-relative paths. Empty stashes everything.
     /// Each is passed as a `:(literal)` pathspec, so `*` is a file name.
     pub paths: Vec<String>,
@@ -413,15 +427,37 @@ impl Default for StashSaveOptions {
         Self {
             include_untracked: true,
             keep_index: false,
+            staged_only: false,
             paths: Vec::new(),
         }
     }
 }
 
 impl StashSaveOptions {
+    /// Rejects option combinations that git itself refuses (`--staged` with
+    /// `-u`/`--include-untracked` or `--keep-index`), even when a caller
+    /// bypasses the UI controls.
+    pub fn validate_options(&self) -> Result<(), CommandError> {
+        if self.staged_only && self.include_untracked {
+            return Err(
+                "Cannot combine staged-only stash (--staged) with including untracked files."
+                    .into(),
+            );
+        }
+        if self.staged_only && self.keep_index {
+            return Err(
+                "Cannot combine staged-only stash (--staged) with keeping staged changes.".into(),
+            );
+        }
+        Ok(())
+    }
+
     /// The argv, program included, that the gate judges and the writer runs.
     pub fn argv(&self, message: Option<&str>) -> Vec<String> {
         let mut argv: Vec<String> = vec!["git".into(), "stash".into(), "push".into()];
+        if self.staged_only {
+            argv.push("--staged".into());
+        }
         if self.include_untracked {
             argv.push("-u".into());
         }
@@ -581,11 +617,17 @@ impl FetchOptions {
 
     /// [`Self::validate`], plus what depends on where the fetch goes. Pruning
     /// tags against all remotes would let each one delete the tags only another
-    /// one has, so it is refused without a named remote.
+    /// one has, and depth options do not reach any of them, so both are refused
+    /// without a named remote.
     pub fn validate_for(&self, remote: Option<&str>) -> Result<(), CommandError> {
         self.validate()?;
         if self.prune_tags && remote.is_none() {
             return Err("Choose one remote to prune tags. With all remotes, each one would delete the tags only another one has.".into());
+        }
+        // `git fetch --all` does not pass depth options on to each remote's
+        // fetch, so it would report success and leave the history shallow.
+        if remote.is_none() && (self.deepen.is_some() || self.unshallow) {
+            return Err("Choose one remote to deepen or unshallow".into());
         }
         Ok(())
     }
@@ -1955,7 +1997,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo.join(".githooks/pre-commit").is_file()
     }
 
-    fn refuse_fixture_identity(repo: &Path, amend: bool) -> Result<(), CommandError> {
+    pub(crate) fn refuse_fixture_identity(repo: &Path, amend: bool) -> Result<(), CommandError> {
         if !Self::guards_fixture_identity(repo) {
             return Ok(());
         }
@@ -3356,7 +3398,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         Self::landed_branch_unmoved(&repo, branch, landed)?;
         let deleted = Self::delete_branch(repo_path, branch, force)?;
-        Ok(keep_commit_after_landing(&repo, branch, landed, &deleted))
+        Ok(keep_commit_made_since_landing(
+            &repo, branch, landed, &deleted,
+        ))
     }
 
     /// [`Self::delete_branch`], also saying whether the returned commit is the
@@ -5072,142 +5116,24 @@ Unset the local override with `git config --local --unset-all user.name` and \
         .unwrap_or_else(|| onto.to_string()))
     }
 
-    /// Linear ODB fast-path restacking via `git replay --ref-action=print`.
+    /// Prepares moving every branch in `updates` from its old to its new commit,
+    /// and each checkout that has one along with it. Changes nothing yet.
     ///
-    /// Replays `<old_base>..<top_branch>` onto `<onto>` in the object database
-    /// without mutating refs/index/worktrees during replay, verifies every
-    /// checked-out worktree holder for every affected ref satisfies clean or
-    /// disjoint-dirty guards, applies all ref updates atomically via
-    /// `git update-ref --stdin`, advances checked-out holders safely with
-    /// rollback, and updates persisted `waylodeBaseOid` metadata.
-    ///
-    /// Returns `OdbRestackOutcome::Fallback` (leaving every ref and worktree
-    /// untouched) on conflict (`rc=1`), merge commits in range (`rc=128`),
-    /// unsupported git (`rc=129`), or unsafe/dirty worktree holders.
-    pub(crate) fn execute_restack_odb(
+    /// The inner `Err` says why it must not be done: a checkout is missing,
+    /// locked, busy, or holds changes the move would run over.
+    fn plan_branch_moves(
         repo_canon: &Path,
-        top_branch: &str,
-        onto: &str,
-        old_base: &str,
-    ) -> Result<OdbRestackOutcome, CommandError> {
-        validate_short_ref_name(top_branch)?;
-        validate_short_ref_name(onto)?;
-        if old_base != onto {
-            validate_oid_or_revision(old_base)?;
-        }
-        if let Some(parked) = crate::engine::repo_op::detect(repo_canon)? {
-            return Err(format!(
-                "A {} is already in progress in this repository; \
-                 finish or abort it before restacking",
-                parked.kind.label()
-            )
-            .into());
-        }
-        Self::refuse_fixture_identity(repo_canon, false)?;
-        // Fail closed if `symbolic-ref HEAD` cannot be read.
-        let _ = crate::engine::git_reader::head_branch(repo_canon)?;
-
-        let onto_oid = Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{onto}"))
-            .or_else(|_| Self::rev_parse_commit_oid(repo_canon, onto))?;
-        let top_oid = Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{top_branch}"))?;
-        let old_base_oid = if old_base == onto {
-            onto_oid.clone()
-        } else {
-            Self::rev_parse_commit_oid(repo_canon, old_base)?
+        updates: &[ReplayRefUpdate],
+    ) -> Result<Result<BranchMoves, String>, CommandError> {
+        let names = updates.iter().map(|update| update.short_name.as_str());
+        let holders = match restack_holders(repo_canon, names)? {
+            Ok(holders) => holders,
+            Err(reason) => return Ok(Err(reason)),
         };
-
-        let updates = if old_base_oid == top_oid {
-            if top_oid == onto_oid {
-                Self::update_restacked_base_oids(repo_canon, &[], top_branch, onto, &onto_oid)?;
-                return Ok(OdbRestackOutcome::Applied {
-                    message: format!("'{top_branch}' is already up to date with '{onto}'."),
-                });
-            }
-            vec![ReplayRefUpdate {
-                refname: format!("refs/heads/{top_branch}"),
-                short_name: top_branch.to_string(),
-                new_oid: onto_oid.clone(),
-                old_oid: top_oid.clone(),
-            }]
-        } else {
-            let range = format!("{old_base_oid}..refs/heads/{top_branch}");
-            let run = git_captured(
-                repo_canon,
-                &[
-                    "replay",
-                    "--ref-action=print",
-                    "--contained",
-                    "--onto",
-                    &onto_oid,
-                    &range,
-                ],
-            )?
-            .require_complete("git replay")?;
-            match run.status_code {
-                0 => {
-                    let parsed = parse_replay_updates(&run.stdout)?;
-                    if parsed.is_empty() {
-                        if top_oid == onto_oid {
-                            Self::update_restacked_base_oids(
-                                repo_canon,
-                                &[],
-                                top_branch,
-                                onto,
-                                &onto_oid,
-                            )?;
-                            return Ok(OdbRestackOutcome::Applied {
-                                message: format!(
-                                    "'{top_branch}' is already up to date with '{onto}'."
-                                ),
-                            });
-                        }
-                        return Ok(OdbRestackOutcome::Fallback {
-                            reason: "git replay produced no ref updates".to_string(),
-                        });
-                    }
-                    parsed
-                }
-                1 => {
-                    return Ok(OdbRestackOutcome::Fallback {
-                        reason: "conflict during ODB replay".to_string(),
-                    });
-                }
-                128 | 129 => {
-                    let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
-                    return Ok(OdbRestackOutcome::Fallback {
-                        reason: if stderr.is_empty() {
-                            format!("git replay exited {}", run.status_code)
-                        } else {
-                            summarize_git_failure(&stderr)
-                        },
-                    });
-                }
-                code => {
-                    let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
-                    return Ok(OdbRestackOutcome::Fallback {
-                        reason: if stderr.is_empty() {
-                            format!("git replay exited {code}")
-                        } else {
-                            summarize_git_failure(&stderr)
-                        },
-                    });
-                }
-            }
-        };
-
-        let entries = crate::engine::worktree::read_worktree_entries(repo_canon)?;
-        let mut plans: Vec<RestackBranchPlan> = Vec::with_capacity(updates.len());
-        for update in &updates {
+        let mut plans: Vec<BranchMovePlan> = Vec::with_capacity(updates.len());
+        for (update, holders) in updates.iter().zip(holders) {
             let old_tree = restack_tree_of(repo_canon, &update.old_oid)?;
             let new_tree = restack_tree_of(repo_canon, &update.new_oid)?;
-            let holders: Vec<RestackHolder> = entries
-                .iter()
-                .filter(|entry| entry.branch.as_deref() == Some(update.short_name.as_str()))
-                .map(|entry| RestackHolder {
-                    path: PathBuf::from(&entry.path),
-                    is_prunable: entry.is_prunable,
-                })
-                .collect();
             if let Err(reason) = refuse_unsafe_restack_holders(
                 repo_canon,
                 &update.short_name,
@@ -5215,260 +5141,151 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 &new_tree,
                 &holders,
             ) {
-                return Ok(OdbRestackOutcome::Fallback { reason });
+                return Ok(Err(reason));
             }
             let mut pre_digests = Vec::with_capacity(holders.len());
             for holder in &holders {
                 let digest = restack_cached_index_digest(&holder.path, &old_tree)?;
                 pre_digests.push(digest);
             }
-            plans.push(RestackBranchPlan {
+            let switch = |from: &str, to: &str| {
+                HostCommand::git(["read-tree", "-m", "-u"])
+                    .oid(from)
+                    .oid(to)
+            };
+            plans.push(BranchMovePlan {
                 update: update.clone(),
+                advance: switch(&old_tree, &new_tree),
+                put_back: switch(&new_tree, &old_tree),
                 old_tree,
                 new_tree,
                 holders,
                 pre_digests,
             });
         }
-
-        let mut stdin = String::new();
-        for plan in &plans {
-            stdin.push_str(&format!(
-                "update {} {} {}\n",
-                plan.update.refname, plan.update.new_oid, plan.update.old_oid
-            ));
-        }
-        let ref_tx =
-            git_captured_with_stdin(repo_canon, &["update-ref", "--stdin"], stdin.as_bytes())?
-                .require_complete("git update-ref --stdin")?;
-        if !ref_tx.success {
-            let stderr = String::from_utf8_lossy(&ref_tx.stderr).trim().to_string();
-            return Err(format!(
-                "Atomic ref update failed during restack of '{top_branch}' onto '{onto}': {}",
-                summarize_git_failure(&stderr)
-            )
-            .into());
-        }
-
-        let mut advanced: Vec<(&PathBuf, &str, &str, [u8; 32])> = Vec::new();
-        for plan in &plans {
-            for (holder, &pre_digest) in plan.holders.iter().zip(plan.pre_digests.iter()) {
-                if let Err(err) =
-                    advance_restack_checkout(&holder.path, &plan.old_tree, &plan.new_tree)
-                {
-                    let rollback_msg = restore_after_failed_restack_advance(
-                        repo_canon,
-                        &plans,
-                        &holder.path,
-                        &plan.old_tree,
-                        pre_digest,
-                        &advanced,
-                        &err,
-                    );
-                    return Err(rollback_msg.into());
-                }
-                advanced.push((&holder.path, &plan.old_tree, &plan.new_tree, pre_digest));
-            }
-        }
-
-        Self::update_restacked_base_oids(repo_canon, &updates, top_branch, onto, &onto_oid)?;
-        let branch_list: Vec<&str> = updates.iter().map(|u| u.short_name.as_str()).collect();
-        Ok(OdbRestackOutcome::Applied {
-            message: format!(
-                "Restacked [{}] onto '{onto}' via object database",
-                branch_list.join(", ")
-            ),
-        })
+        Ok(Ok(BranchMoves {
+            update_refs: HostCommand::git(["update-ref", "--stdin"]),
+            refresh_index: HostCommand::git(["update-index", "-q", "--refresh"]),
+            plans,
+            refs_only: false,
+        }))
     }
 
-    fn update_restacked_base_oids(
-        repo: &Path,
-        updates: &[ReplayRefUpdate],
-        top_branch: &str,
-        onto: &str,
-        onto_oid: &str,
-    ) -> Result<(), CommandError> {
-        let all_meta = Self::read_stack_metadata(repo)?;
-        let new_tips: HashMap<&str, &str> = updates
-            .iter()
-            .map(|u| (u.short_name.as_str(), u.new_oid.as_str()))
-            .collect();
-
-        for update in updates {
-            let Some(meta) = all_meta.get(&update.short_name) else {
-                continue;
-            };
-            if meta.parent_branch == onto {
-                Self::set_stack_parent(repo, &update.short_name, onto, Some(onto_oid))?;
-            } else if let Some(&new_parent_oid) = new_tips.get(meta.parent_branch.as_str()) {
-                Self::set_stack_parent(
-                    repo,
-                    &update.short_name,
-                    &meta.parent_branch,
-                    Some(new_parent_oid),
-                )?;
-            } else if update.short_name == top_branch {
-                Self::set_stack_parent(repo, &update.short_name, onto, Some(onto_oid))?;
-            }
-        }
-
-        if updates.is_empty() {
-            if let Some(meta) = all_meta.get(top_branch) {
-                if meta.parent_branch == onto {
-                    Self::set_stack_parent(repo, top_branch, onto, Some(onto_oid))?;
-                }
-            }
-        }
-        Ok(())
+    /// `git replay` for one branch. Without `--contained`, so a branch that
+    /// points into the same commits is not moved along.
+    pub(crate) fn replay_branch_argv(onto_oid: &str, base_oid: &str, branch: &str) -> HostCommand {
+        HostCommand::git(["replay", "--ref-action=print", "--onto"])
+            .oid(onto_oid)
+            .range(base_oid, &format!("refs/heads/{branch}"))
     }
 
-    /// Executes a restack with full preflight and rollback semantics. Caller
-    /// MUST hold the repo mutation lock.
+    /// Refuses when the installed Git cannot run [`Self::replay_branch_argv`].
     ///
-    /// Attempts the linear ODB fast path (`execute_restack_odb` with
-    /// `git replay --ref-action=print`) first; falls back cleanly to working-tree
-    /// `git rebase --onto` on conflict (`rc=1`), merge commits (`rc=128`), or
-    /// unsafe/dirty holders without mutating any checkout on failure.
-    pub fn execute_restack(
+    /// Asked beforehand, because a missing command exits with 1, which is also
+    /// how `git replay` reports a conflict.
+    pub(crate) fn require_replay(repo_canon: &Path) -> Result<(), CommandError> {
+        let help = git_captured(repo_canon, &["replay", "-h"])?;
+        let offered = [&help.stdout, &help.stderr]
+            .iter()
+            .any(|text| String::from_utf8_lossy(text).contains("--ref-action"));
+        if offered {
+            return Ok(());
+        }
+        let version = git_text(repo_canon, &["version"])?;
+        Err(format!(
+            "it needs `git replay --ref-action`, which came with Git 2.53, and Waylode uses {} \
+             from {}. Install a newer Git, or restack by hand with `git rebase --onto`",
+            version.trim(),
+            crate::engine::git_cli::git_program(),
+        )
+        .into())
+    }
+
+    /// Runs `replay`, a [`Self::replay_branch_argv`] for `branch`, and answers with
+    /// the commit `branch` would point at. Writes objects only: no ref, index or
+    /// file changes.
+    pub(crate) fn replay_branch(
         repo_canon: &Path,
+        replay: &HostCommand,
         branch: &str,
-        onto: &str,
-        upstream: &str,
-    ) -> Result<String, CommandError> {
-        validate_short_ref_name(branch)?;
-        validate_short_ref_name(onto)?;
-        // Upstream is either the validated `onto` fallback or a git-emitted
-        // OID from merge-base; anything else must never reach argv.
-        if upstream != onto {
-            validate_oid(upstream)?;
-        }
-
-        // In-progress detection runs BEFORE the dirty-tree check: a mid-rebase
-        // worktree is by definition dirty, and "finish the other rebase" is
-        // the actionable cause while "commit your changes" is its symptom.
-        // Naming the actual operation matters: "finish the rebase" sends the
-        // user hunting for a rebase that is really a parked cherry-pick, and
-        // `git rebase --abort` does not clear one.
-        if let Some(parked) = crate::engine::repo_op::detect(repo_canon)? {
-            return Err(format!(
-                "A {} is already in progress in this repository; \
-                 finish or abort it before restacking",
-                parked.kind.label()
-            )
-            .into());
-        }
-        // A restack re-commits every replayed commit as the configured committer.
+        old_tip: &str,
+    ) -> Result<BranchReplay, CommandError> {
         Self::refuse_fixture_identity(repo_canon, false)?;
-
-        // symbolic-ref fails on detached HEAD; then there is no branch to restore.
-        // A refused read is an error, never "detached": the restore below
-        // would then be skipped and the repository left on the wrong branch.
-        let original_head = crate::engine::git_reader::head_branch(repo_canon)?;
-
-        if let OdbRestackOutcome::Applied { message } =
-            Self::execute_restack_odb(repo_canon, branch, onto, upstream)?
-        {
-            return Ok(message);
+        let run = git_captured(repo_canon, &replay.args())?.require_complete("git replay")?;
+        let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+        match run.status_code {
+            0 => {}
+            1 => return Ok(BranchReplay::Conflict),
+            code => {
+                return Err(match stderr.is_empty() {
+                    true => format!("git replay exited {code}"),
+                    false => summarize_git_failure(&stderr),
+                }
+                .into())
+            }
         }
-
-        let dirty = git_text(repo_canon, &["status", "--porcelain"])?;
-        if !dirty.trim().is_empty() {
-            return Err(
-                "Working tree has uncommitted changes; commit or stash before restacking".into(),
-            );
-        }
-
-        let restore_checkout = |repo_canon: &Path, target: &str| -> Result<(), String> {
-            if git_text(repo_canon, &["checkout", target]).is_ok() {
-                return Ok(());
+        match parse_replay_updates(&run.stdout)?.as_slice() {
+            [only] if only.short_name == branch && only.old_oid == old_tip => {
+                Ok(BranchReplay::NewTip(only.new_oid.clone()))
             }
-            // One retry: index refresh races are the common transient cause.
-            if git_text(repo_canon, &["checkout", target]).is_ok() {
-                return Ok(());
-            }
-            Err(format!("checkout '{target}' failed"))
-        };
-
-        match git_text(repo_canon, &["rebase", "--onto", onto, upstream, branch]) {
-            Ok(output) => {
-                if original_head.as_deref() != Some(branch) {
-                    if let Some(ref orig) = original_head {
-                        if let Err(checkout_err) = restore_checkout(repo_canon, orig) {
-                            return Err(format!(
-                                "Restack succeeded: '{branch}' was rebased onto '{onto}', but \
-                                 restoring your previous branch '{orig}' failed ({checkout_err}). \
-                                 The repository is left on '{branch}'."
-                            )
-                            .into());
-                        }
-                    }
-                }
-                if let Ok(all_meta) = Self::read_stack_metadata(repo_canon) {
-                    if all_meta.contains_key(branch) {
-                        if let Ok(onto_oid) =
-                            Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{onto}"))
-                        {
-                            let _ =
-                                Self::set_stack_parent(repo_canon, branch, onto, Some(&onto_oid));
-                        }
-                    }
-                }
-                Ok(output)
-            }
-            Err(rebase_err) => {
-                // Abort the half-applied rebase, then put the user back on
-                // their original branch (--abort lands on `branch`, not where
-                // the user was). Neither cleanup failure hides the primary
-                // error; the message names the true end-state instead.
-                let abort = git_text(repo_canon, &["rebase", "--abort"]);
-                // An abort with no rebase to abort (the rebase never started)
-                // fails harmlessly; one that failed with a rebase still parked
-                // is not a rollback, and an undecidable state is treated the
-                // same way.
-                let still_parked = !matches!(crate::engine::repo_op::detect(repo_canon), Ok(None));
-                if let (Err(abort_err), true) = (&abort, still_parked) {
-                    // Nothing was rolled back, and checking out another
-                    // branch now would fail or compound it.
-                    return Err(format!(
-                        "Restack of '{branch}' onto '{onto}' failed and could not be rolled back \
-                         (git rebase --abort failed: {}); the repository is still mid-rebase. \
-                         Original failure: {}",
-                        summarize_git_failure(abort_err.message()),
-                        summarize_git_failure(rebase_err.message())
-                    )
-                    .into());
-                }
-                let end_state = match &original_head {
-                    Some(orig) if orig != branch => {
-                        if restore_checkout(repo_canon, orig).is_err() {
-                            format!("'{branch}' is checked out (restore of '{orig}' failed)")
-                        } else {
-                            format!("the repository is back on '{orig}'")
-                        }
-                    }
-                    _ => format!("'{branch}' is checked out"),
-                };
-                Err(format!(
-                    "Restack of '{branch}' onto '{onto}' failed and was rolled back ({end_state}): {}",
-                    summarize_git_failure(rebase_err.message())
-                ).into())
-            }
+            // It copied nothing. That is never a branch that has been restacked.
+            [] => Err(format!("git replay found no commits of '{branch}' to copy").into()),
+            _ => Err(format!("git replay did not answer for '{branch}' at {old_tip} alone").into()),
         }
     }
 
-    /// Convenience wrapper used outside the gated command path (tests): takes
-    /// the mutation lock, resolves the upstream, executes with preflight and
-    /// rollback. The production command plans/judges/executes under ONE lock
-    /// span via [`Self::prepare_restack`] + [`Self::execute_restack`] instead.
-    pub fn restack(repo_path: &str, branch: &str, onto: &str) -> Result<String, CommandError> {
-        let repo = validate_repo(repo_path)?;
-        let _repo_lock = repo_mutation_lock(&repo);
-        let guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _guard = guard;
-        let upstream = Self::prepare_restack(&repo, branch, onto, None)?;
-        Self::execute_restack(&repo, branch, onto, &upstream)
+    /// Puts `branch` back from `from` to `to` after its ref moved and its checkout
+    /// did not follow. The checkout already shows `to`, so nothing in it changes.
+    pub(crate) fn plan_ref_put_back(branch: &str, from: &str, to: &str) -> BranchMoves {
+        let switch = || HostCommand::git(["read-tree", "-m", "-u"]);
+        BranchMoves {
+            update_refs: HostCommand::git(["update-ref", "--stdin"]),
+            refresh_index: HostCommand::git(["update-index", "-q", "--refresh"]),
+            plans: vec![BranchMovePlan {
+                update: ReplayRefUpdate {
+                    refname: format!("refs/heads/{branch}"),
+                    short_name: branch.to_string(),
+                    new_oid: to.to_string(),
+                    old_oid: from.to_string(),
+                },
+                old_tree: String::new(),
+                new_tree: String::new(),
+                holders: Vec::new(),
+                pre_digests: Vec::new(),
+                advance: switch(),
+                put_back: switch(),
+            }],
+            refs_only: true,
+        }
+    }
+
+    /// [`Self::plan_branch_moves`] for `(branch, old tip, new tip)`.
+    pub(crate) fn plan_moves(
+        repo_canon: &Path,
+        moves: &[(&str, &str, &str)],
+    ) -> Result<Result<BranchMoves, String>, CommandError> {
+        let mut updates = Vec::with_capacity(moves.len());
+        for (branch, old_tip, new_tip) in moves {
+            validate_short_ref_name(branch)?;
+            updates.push(ReplayRefUpdate {
+                refname: format!("refs/heads/{branch}"),
+                short_name: branch.to_string(),
+                new_oid: new_tip.to_string(),
+                old_oid: old_tip.to_string(),
+            });
+        }
+        Self::plan_branch_moves(repo_canon, &updates)
+    }
+
+    /// The merge commits among the commits of `tip` since `base`, newest first.
+    pub(crate) fn merge_commits_since(
+        repo_canon: &Path,
+        base: &str,
+        tip: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        let range = format!("{base}..{tip}");
+        let listed = git_text(repo_canon, &["rev-list", "--merges", &range, "--"])?;
+        Ok(listed.lines().map(str::to_string).collect())
     }
 
     pub fn create_tag(
@@ -5543,6 +5360,155 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
             (Err(restore_err), _) => Err(restore_err),
         }
+    }
+
+    /// Previews which untracked files and directories `git clean -f -d` would
+    /// remove, without modifying the working tree.
+    ///
+    /// Runs `git clean -n -d` (never `-x`, so ignored files are always
+    /// preserved). Because `git_text` passes `-c core.quotepath=false` and
+    /// scrubs locale variables, paths containing spaces, glob metacharacters,
+    /// or non-ASCII characters are returned literally. Nested Git repositories
+    /// (`Would skip repository ...`) are excluded because `git clean -f -d`
+    /// does not remove them.
+    pub fn preview_clean_untracked(repo_path: &str) -> Result<Vec<String>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let out = git_text(&repo, &["clean", "-n", "-d"])?;
+        let mut paths = Vec::new();
+        for line in out.lines() {
+            if let Some(raw) = line.strip_prefix("Would remove ") {
+                let trimmed = raw.trim_end_matches('/');
+                if !trimmed.is_empty() {
+                    sandbox_join(&repo, trimmed)?;
+                    paths.push(trimmed.to_string());
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Discards working-tree changes across many paths under one
+    /// `worktree_mutation_lock`.
+    ///
+    /// Validates every path with [`sandbox_join`] and evaluates `judge` for
+    /// every unique path before touching the working tree. Any single refusal
+    /// or invalid path aborts the entire batch with zero writes. Tracked paths
+    /// are restored via `git restore -- :(literal)...` and untracked paths are
+    /// removed via `git clean -f -d -- :(literal)...` (never `-x`, preserving
+    /// ignored files). If a later chunk or clean step fails after earlier
+    /// paths were already updated, the error reports how many paths had been
+    /// processed so the caller knows to refresh.
+    pub fn discard_changes_batch_with<J, V>(
+        repo_path: &str,
+        files: &[String],
+        mut judge: J,
+    ) -> Result<(Vec<V>, usize), CommandError>
+    where
+        J: FnMut(&str) -> Result<V, CommandError>,
+    {
+        let repo = validate_repo(repo_path)?;
+        if files.is_empty() || files.len() > MAX_INDEX_PATHS {
+            return Err(format!("Select between 1 and {MAX_INDEX_PATHS} paths").into());
+        }
+        let mut bytes = 0usize;
+        let mut seen = HashSet::new();
+        let mut unique_files: Vec<(String, PathBuf)> = Vec::with_capacity(files.len());
+        for file in files {
+            let dest = sandbox_join(&repo, file)?;
+            if file.len() > 4096 {
+                return Err("A selected path exceeds 4096 bytes".into());
+            }
+            bytes = bytes.saturating_add(file.len() + 16);
+            if bytes > MAX_INDEX_PATH_BYTES {
+                return Err("Selected paths exceed the 4 MiB request limit".into());
+            }
+            if seen.insert(file.as_str()) {
+                unique_files.push((file.clone(), dest));
+            }
+        }
+
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // Pre-write gate: evaluate policy for every unique path before any write.
+        let mut verdicts = Vec::with_capacity(unique_files.len());
+        for (file, _) in &unique_files {
+            verdicts.push(judge(file)?);
+        }
+
+        // Partition into tracked vs untracked in bounded `git ls-files -z` chunks
+        // so `git restore` only receives tracked paths (avoiding fatal pathspec
+        // errors on untracked entries) and nonexistent paths fail before any write.
+        let all_specs: Vec<String> = unique_files
+            .iter()
+            .map(|(file, _)| format!(":(literal){file}"))
+            .collect();
+        let ls_prefix = vec!["ls-files".to_string(), "-z".to_string(), "--".to_string()];
+        let mut tracked_set: HashSet<String> = HashSet::new();
+        for chunk in index_chunks(&ls_prefix, &all_specs) {
+            let args: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            let out = git_text(&repo, &args)?;
+            for entry in out.split('\0').filter(|s| !s.is_empty()) {
+                tracked_set.insert(entry.to_string());
+            }
+        }
+
+        let mut tracked_specs = Vec::new();
+        let mut untracked_specs = Vec::new();
+        for (file, dest) in &unique_files {
+            if tracked_set.contains(file) {
+                tracked_specs.push(format!(":(literal){file}"));
+            } else if std::fs::symlink_metadata(dest).is_ok() {
+                untracked_specs.push(format!(":(literal){file}"));
+            } else {
+                return Err(
+                    format!("Path does not match any tracked or untracked file: {file}").into(),
+                );
+            }
+        }
+
+        let total = unique_files.len();
+        let mut processed = 0usize;
+        let format_partial = |stage: &str, processed: usize, error: CommandError| {
+            error.wrap(|msg| {
+                if processed > 0 {
+                    format!(
+                        "Batch discard failed during {stage} after processing {processed} of {total} paths: {msg}. Refresh to review the working tree."
+                    )
+                } else {
+                    format!("Batch discard failed during {stage}: {msg}")
+                }
+            })
+        };
+
+        if !tracked_specs.is_empty() {
+            let restore_prefix = vec!["restore".to_string(), "--".to_string()];
+            for chunk in index_chunks(&restore_prefix, &tracked_specs) {
+                let count = chunk.len() - restore_prefix.len();
+                let args: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                git_text(&repo, &args).map_err(|e| format_partial("restore", processed, e))?;
+                processed += count;
+            }
+        }
+
+        if !untracked_specs.is_empty() {
+            let clean_prefix = vec![
+                "clean".to_string(),
+                "-f".to_string(),
+                "-d".to_string(),
+                "--".to_string(),
+            ];
+            for chunk in index_chunks(&clean_prefix, &untracked_specs) {
+                let count = chunk.len() - clean_prefix.len();
+                let args: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                git_text(&repo, &args).map_err(|e| format_partial("clean", processed, e))?;
+                processed += count;
+            }
+        }
+
+        Ok((verdicts, total))
     }
 
     /// Builds the exact `git restore` argv for restoring `file_path` from
@@ -5642,6 +5608,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _wt_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        options.validate_options()?;
         options.validate_paths(&repo)?;
         Self::refuse_if_parked(&repo, "stash")?;
         let argv = options.argv(message);
@@ -6241,7 +6208,7 @@ pub(crate) fn deleted_branch_tip(repo: &Path, said: &str) -> Option<String> {
 
 /// Keeps the commit `branch` was deleted at under a backup ref, if that is not the one
 /// that landed, and says where it is.
-fn keep_commit_after_landing(
+fn keep_commit_made_since_landing(
     repo: &Path,
     branch: &str,
     landed: &str,
@@ -7517,12 +7484,6 @@ fn prune_op_snapshots_locked(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OdbRestackOutcome {
-    Applied { message: String },
-    Fallback { reason: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct ReplayRefUpdate {
     refname: String,
     short_name: String,
@@ -7530,17 +7491,298 @@ struct ReplayRefUpdate {
     old_oid: String,
 }
 
+/// What replaying one branch came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BranchReplay {
+    NewTip(String),
+    Conflict,
+}
+
+#[derive(PartialEq, Eq)]
 struct RestackHolder {
     path: PathBuf,
     is_prunable: bool,
 }
 
-struct RestackBranchPlan {
+/// The checkouts that have each of `branches`, in that order. The inner `Err`
+/// says which one a rebase or bisect has taken over, wherever that runs: Git
+/// lists its worktree as detached.
+fn restack_holders<'a>(
+    repo: &Path,
+    branches: impl Iterator<Item = &'a str>,
+) -> Result<Result<Vec<Vec<RestackHolder>>, String>, CommandError> {
+    let busy = crate::engine::restack_facts::branches_in_an_operation(repo)?;
+    let entries = crate::engine::worktree::read_worktree_entries(repo)?;
+    let mut holders = Vec::new();
+    for branch in branches {
+        if let Some(why) = busy.get(branch) {
+            return Ok(Err(format!("'{branch}': {why}")));
+        }
+        let of_branch = entries
+            .iter()
+            .filter(|entry| entry.branch.as_deref() == Some(branch))
+            .map(|entry| RestackHolder {
+                path: PathBuf::from(&entry.path),
+                is_prunable: entry.is_prunable,
+            });
+        holders.push(of_branch.collect());
+    }
+    Ok(Ok(holders))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stops the next [`BranchMoves::run`] of this thread as a crash would, after
+    /// the refs moved and before a checkout follows.
+    pub(crate) static CRASH_AFTER_REFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct BranchMovePlan {
     update: ReplayRefUpdate,
     old_tree: String,
     new_tree: String,
     holders: Vec<RestackHolder>,
     pre_digests: Vec<[u8; 32]>,
+    /// Brings a checkout from the old tree to the new one, and back.
+    advance: HostCommand,
+    put_back: HostCommand,
+}
+
+/// Branches about to move, with every command that will be used for it. A gate
+/// is asked about [`Self::commands`], and [`Self::run`] runs those same values.
+pub(crate) struct BranchMoves {
+    update_refs: HostCommand,
+    refresh_index: HostCommand,
+    plans: Vec<BranchMovePlan>,
+    /// No checkout follows, because it already shows what the ref goes back to.
+    refs_only: bool,
+}
+
+impl BranchMoves {
+    /// Every command [`Self::run`] may run, the ones that put things back after
+    /// a failure included.
+    pub(crate) fn commands(&self) -> Vec<&HostCommand> {
+        let mut commands = vec![&self.update_refs];
+        for plan in self.plans.iter().filter(|plan| !plan.holders.is_empty()) {
+            commands.extend([&self.refresh_index, &plan.advance, &plan.put_back]);
+        }
+        commands
+    }
+
+    /// Moves the branches, all or none. An error is a ref that moved meanwhile, or
+    /// a checkout that could not follow, after which everything was put back as
+    /// far as the message says.
+    pub(crate) fn run(&self, repo_canon: &Path) -> Result<(), CommandError> {
+        // Asked when the move was planned, and again now: a gate was asked in
+        // between, which takes time, and `read-tree -u` overwrites an ignored file
+        // that has appeared in the place of an incoming one. The list of checkouts
+        // is read again too: one that was added since would be left behind.
+        let names = self
+            .plans
+            .iter()
+            .map(|plan| plan.update.short_name.as_str());
+        let now = restack_holders(repo_canon, names)??;
+        let moved = self
+            .plans
+            .iter()
+            .zip(&now)
+            .find(|(plan, now)| !self.refs_only && plan.holders != **now);
+        if let Some((plan, _)) = moved {
+            return Err(format!(
+                "'{}' was checked out or released somewhere meanwhile. Try again",
+                plan.update.short_name
+            )
+            .into());
+        }
+        for plan in &self.plans {
+            refuse_unsafe_restack_holders(
+                repo_canon,
+                &plan.update.short_name,
+                &plan.old_tree,
+                &plan.new_tree,
+                &plan.holders,
+            )?;
+        }
+        let mut stdin = String::new();
+        for plan in &self.plans {
+            stdin.push_str(&format!(
+                "update {} {} {}\n",
+                plan.update.refname, plan.update.new_oid, plan.update.old_oid
+            ));
+        }
+        let ref_tx =
+            git_captured_with_stdin(repo_canon, &self.update_refs.args(), stdin.as_bytes())?
+                .require_complete("git update-ref --stdin")?;
+        if !ref_tx.success {
+            let stderr = String::from_utf8_lossy(&ref_tx.stderr).trim().to_string();
+            return Err(format!(
+                "Atomic ref update failed for [{}]: {}",
+                self.plans
+                    .iter()
+                    .map(|plan| plan.update.short_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                summarize_git_failure(&stderr)
+            )
+            .into());
+        }
+
+        #[cfg(test)]
+        if CRASH_AFTER_REFS.take() {
+            panic!("a crash between the refs and the checkout");
+        }
+
+        let mut advanced: Vec<(&BranchMovePlan, &Path, [u8; 32])> = Vec::new();
+        for plan in &self.plans {
+            for (holder, &pre_digest) in plan.holders.iter().zip(plan.pre_digests.iter()) {
+                if let Err(err) = self.switch_checkout(&holder.path, &plan.advance) {
+                    return Err(self
+                        .put_everything_back(
+                            repo_canon,
+                            (plan, &holder.path, pre_digest),
+                            &advanced,
+                            &err,
+                        )
+                        .into());
+                }
+                advanced.push((plan, &holder.path, pre_digest));
+            }
+        }
+        Ok(())
+    }
+
+    fn switch_checkout(&self, path: &Path, read_tree: &HostCommand) -> Result<(), CommandError> {
+        git_text(path, &self.refresh_index.args())?;
+        git_text(path, &read_tree.args()).map(|_| ())
+    }
+
+    /// Undoes a half-done [`Self::run`] and says what came of it.
+    fn put_everything_back(
+        &self,
+        repo: &Path,
+        (failed_plan, failed_path, failed_pre_digest): (&BranchMovePlan, &Path, [u8; 32]),
+        advanced: &[(&BranchMovePlan, &Path, [u8; 32])],
+        why: &CommandError,
+    ) -> String {
+        let mut unresolved = Vec::new();
+        for (plan, holder_path, pre_digest) in advanced.iter().rev() {
+            match self.switch_checkout(holder_path, &plan.put_back) {
+                Err(error) => {
+                    unresolved.push(format!(
+                        "{} could not be moved back ({})",
+                        holder_path.display(),
+                        error.message()
+                    ));
+                }
+                Ok(()) => match restack_cached_index_digest(holder_path, &plan.old_tree) {
+                    Ok(digest) if digest == *pre_digest => {}
+                    Ok(_) => unresolved.push(format!(
+                        "the staged index of {} changed during rollback",
+                        holder_path.display()
+                    )),
+                    Err(error) => unresolved.push(format!(
+                        "the staged index of {} could not be verified ({})",
+                        holder_path.display(),
+                        error.message()
+                    )),
+                },
+            }
+        }
+
+        let mut revert_stdin = String::new();
+        for plan in &self.plans {
+            revert_stdin.push_str(&format!(
+                "update {} {} {}\n",
+                plan.update.refname, plan.update.old_oid, plan.update.new_oid
+            ));
+        }
+        match git_captured_with_stdin(repo, &self.update_refs.args(), revert_stdin.as_bytes()) {
+            Ok(run) if run.success => {}
+            Ok(run) => unresolved.push(format!(
+                "refs could not be rolled back ({})",
+                String::from_utf8_lossy(&run.stderr).trim()
+            )),
+            Err(error) => unresolved.push(format!(
+                "refs could not be rolled back ({})",
+                error.message()
+            )),
+        }
+
+        match restack_cached_index_digest(failed_path, &failed_plan.old_tree) {
+            Ok(digest) if digest == failed_pre_digest => {}
+            Ok(_) => unresolved.push(format!(
+                "the staged index of {} no longer matches its pre-restack state",
+                failed_path.display()
+            )),
+            Err(error) => unresolved.push(format!(
+                "the staged index of {} could not be verified ({})",
+                failed_path.display(),
+                error.message()
+            )),
+        }
+
+        unresolved.extend(files_left_behind(repo, failed_plan, failed_path));
+
+        if unresolved.is_empty() {
+            format!(
+            "Checkout {} could not be advanced after restack ({}), so all refs were rolled back.",
+            failed_path.display(),
+            why.message()
+        )
+        } else {
+            format!(
+            "Checkout {} could not be advanced after restack ({}), and rollback was incomplete: {}.",
+            failed_path.display(),
+            why.message(),
+            unresolved.join("; ")
+        )
+        }
+    }
+}
+
+/// `git read-tree` writes files before it writes the index, so one that failed
+/// half-way leaves some of the new version behind. They are named, not removed:
+/// that is only known to be safe for whoever knows the files.
+fn files_left_behind(repo: &Path, plan: &BranchMovePlan, checkout: &Path) -> Option<String> {
+    const NAMED: usize = 10;
+    let unknown = |why: &str| {
+        Some(format!(
+            "whether files of the new version are left in {} could not be checked ({why})",
+            checkout.display()
+        ))
+    };
+    let incoming = match restack_incoming_changes(repo, &plan.old_tree, &plan.new_tree) {
+        Ok((incoming, _)) => incoming,
+        Err(why) => return unknown(&why),
+    };
+    let changed = match crate::engine::worktree::user_changed_paths(&checkout.to_string_lossy()) {
+        Ok((changed, false)) => changed,
+        Ok((_, true)) => return unknown("too many files changed"),
+        Err(error) => return unknown(error.message()),
+    };
+    // One that is ignored is not among the changed ones.
+    let left: Vec<&str> = incoming
+        .iter()
+        .filter(|entry| {
+            changed.contains(&entry.path)
+                || (entry.old_mode == "000000"
+                    && std::fs::symlink_metadata(checkout.join(&entry.path)).is_ok())
+        })
+        .map(|entry| entry.path.as_str())
+        .collect();
+    if left.is_empty() {
+        return None;
+    }
+    let named = left.iter().take(NAMED).copied().collect::<Vec<_>>();
+    let more = match left.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Some(format!(
+        "files of the new version are still in {}: {}{more}",
+        checkout.display(),
+        named.join(", ")
+    ))
 }
 
 struct RestackIncomingEntry {
@@ -7887,97 +8129,6 @@ fn restack_cached_index_digest(path: &Path, old_tree: &str) -> Result<[u8; 32], 
         )));
     }
     Ok(Sha256::digest(&run.stdout).into())
-}
-
-fn advance_restack_checkout(
-    path: &Path,
-    from_tree: &str,
-    to_tree: &str,
-) -> Result<(), CommandError> {
-    git_text(path, &["update-index", "-q", "--refresh"])?;
-    git_text(path, &["read-tree", "-m", "-u", from_tree, to_tree]).map(|_| ())
-}
-
-fn restore_after_failed_restack_advance(
-    repo: &Path,
-    plans: &[RestackBranchPlan],
-    failed_path: &Path,
-    failed_old_tree: &str,
-    failed_pre_digest: [u8; 32],
-    advanced: &[(&PathBuf, &str, &str, [u8; 32])],
-    why: &CommandError,
-) -> String {
-    let mut unresolved = Vec::new();
-    for (holder_path, old_tree, new_tree, pre_digest) in advanced.iter().rev() {
-        match advance_restack_checkout(holder_path, new_tree, old_tree) {
-            Err(error) => {
-                unresolved.push(format!(
-                    "{} could not be moved back ({})",
-                    holder_path.display(),
-                    error.message()
-                ));
-            }
-            Ok(()) => match restack_cached_index_digest(holder_path, old_tree) {
-                Ok(digest) if digest == *pre_digest => {}
-                Ok(_) => unresolved.push(format!(
-                    "the staged index of {} changed during rollback",
-                    holder_path.display()
-                )),
-                Err(error) => unresolved.push(format!(
-                    "the staged index of {} could not be verified ({})",
-                    holder_path.display(),
-                    error.message()
-                )),
-            },
-        }
-    }
-
-    let mut revert_stdin = String::new();
-    for plan in plans {
-        revert_stdin.push_str(&format!(
-            "update {} {} {}\n",
-            plan.update.refname, plan.update.old_oid, plan.update.new_oid
-        ));
-    }
-    match git_captured_with_stdin(repo, &["update-ref", "--stdin"], revert_stdin.as_bytes()) {
-        Ok(run) if run.success => {}
-        Ok(run) => unresolved.push(format!(
-            "refs could not be rolled back ({})",
-            String::from_utf8_lossy(&run.stderr).trim()
-        )),
-        Err(error) => unresolved.push(format!(
-            "refs could not be rolled back ({})",
-            error.message()
-        )),
-    }
-
-    match restack_cached_index_digest(failed_path, failed_old_tree) {
-        Ok(digest) if digest == failed_pre_digest => {}
-        Ok(_) => unresolved.push(format!(
-            "the staged index of {} no longer matches its pre-restack state",
-            failed_path.display()
-        )),
-        Err(error) => unresolved.push(format!(
-            "the staged index of {} could not be verified ({})",
-            failed_path.display(),
-            error.message()
-        )),
-    }
-
-    if unresolved.is_empty() {
-        format!(
-            "Checkout {} could not be advanced after restack ({}), so all refs were rolled back.",
-            failed_path.display(),
-            why.message()
-        )
-    } else {
-        format!(
-            "Checkout {} could not be advanced after restack ({}), and rollback was incomplete: {}.",
-            failed_path.display(),
-            why.message(),
-            unresolved.join("; ")
-        )
-    }
 }
 
 #[cfg(test)]
@@ -9339,11 +9490,18 @@ mod tests {
             GitWriter::create_tag(repo, "v9.9.10", None, Some("signed release"), true, None)
                 .map(|()| String::new()),
         );
-        assert_refused(
-            dir.path(),
-            "restack",
-            GitWriter::restack(repo, "side", "main"),
-        );
+        assert_refused(dir.path(), "restack", {
+            let checks = crate::engine::post_land_restack::Checks {
+                gate: &|_| Ok(()),
+                worktree_free: &|_| Ok(()),
+            };
+            let base = git_stdout(dir.path(), &["merge-base", "main", "side"]);
+            crate::engine::stack_restack::plan(dir.path(), "side", "main", &base)
+                .and_then(|plan| {
+                    crate::engine::stack_restack::apply(repo, dir.path(), &plan, &checks)
+                })
+                .map(|done| format!("{done:?}"))
+        });
         let base = git_stdout(dir.path(), &["rev-parse", "main~1"]);
         let head = git_stdout(dir.path(), &["rev-parse", "main"]);
         assert_refused(
@@ -10282,6 +10440,225 @@ mod tests {
         assert!(
             !dir.path().join("fresh.txt").exists(),
             "untracked file should be gone"
+        );
+    }
+
+    #[test]
+    fn preview_clean_untracked_lists_literal_paths_without_modifying_tree_or_ignored_files() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+
+        // Empty preview on a clean tree.
+        assert_eq!(
+            GitWriter::preview_clean_untracked(root).unwrap(),
+            Vec::<String>::new()
+        );
+
+        // Create .gitignore (tracked) and ignored + untracked + metachar + non-ASCII + dir entries.
+        write_commit(&dir, ".gitignore", "*.ignored\n", "add gitignore");
+        std::fs::write(dir.path().join("keep.ignored"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("plain.txt"), "u\n").unwrap();
+        std::fs::write(dir.path().join("with space.txt"), "u\n").unwrap();
+        std::fs::write(dir.path().join("star*.txt"), "u\n").unwrap();
+        std::fs::write(dir.path().join("café.txt"), "u\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("sub dir")).unwrap();
+        std::fs::write(dir.path().join("sub dir/nested.txt"), "u\n").unwrap();
+
+        let preview = GitWriter::preview_clean_untracked(root).unwrap();
+        assert_eq!(
+            preview,
+            vec![
+                "café.txt".to_string(),
+                "plain.txt".to_string(),
+                "star*.txt".to_string(),
+                "sub dir".to_string(),
+                "with space.txt".to_string(),
+            ]
+        );
+
+        // Dry-run must not modify or remove anything.
+        assert!(dir.path().join("plain.txt").exists());
+        assert!(dir.path().join("sub dir/nested.txt").exists());
+        assert!(dir.path().join("keep.ignored").exists());
+    }
+
+    #[test]
+    fn discard_changes_batch_handles_mixed_tracked_untracked_and_literal_metacharacters() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        write_commit(&dir, ".gitignore", "*.ignored\n", "add gitignore");
+        write_commit(&dir, "café_tracked.txt", "orig\n", "add non-ascii tracked");
+
+        // Dirty tracked files (including one deleted on disk).
+        std::fs::write(dir.path().join("tracked.txt"), "dirty\n").unwrap();
+        std::fs::write(dir.path().join("café_tracked.txt"), "dirty\n").unwrap();
+
+        // Untracked files with metacharacters, spaces, directory, plus an ignored file.
+        std::fs::write(dir.path().join("keep.ignored"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("star*.txt"), "u\n").unwrap();
+        std::fs::write(dir.path().join("star_other.txt"), "do-not-touch\n").unwrap();
+        std::fs::write(dir.path().join("with space.txt"), "u\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("untracked dir")).unwrap();
+        std::fs::write(dir.path().join("untracked dir/file.txt"), "u\n").unwrap();
+
+        let batch = vec![
+            "tracked.txt".to_string(),
+            "café_tracked.txt".to_string(),
+            "star*.txt".to_string(),
+            "with space.txt".to_string(),
+            "untracked dir".to_string(),
+            // Duplicate should be deduplicated cleanly.
+            "tracked.txt".to_string(),
+        ];
+        let mut judged = Vec::new();
+        let (verdicts, count) = GitWriter::discard_changes_batch_with(root, &batch, |p| {
+            judged.push(p.to_string());
+            Ok(p.to_string())
+        })
+        .expect("mixed batch discard should succeed");
+
+        assert_eq!(count, 5);
+        assert_eq!(verdicts.len(), 5);
+        assert_eq!(judged.len(), 5);
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+            "base\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("café_tracked.txt")).unwrap(),
+            "orig\n"
+        );
+        assert!(!dir.path().join("star*.txt").exists());
+        assert!(
+            dir.path().join("star_other.txt").exists(),
+            "literal pathspec must not glob-expand star*.txt to star_other.txt"
+        );
+        assert!(!dir.path().join("with space.txt").exists());
+        assert!(!dir.path().join("untracked dir").exists());
+        assert!(
+            dir.path().join("keep.ignored").exists(),
+            "ignored files must never be removed"
+        );
+    }
+
+    #[test]
+    fn discard_changes_batch_aborts_before_any_write_when_gate_refuses_one_path() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("tracked.txt"), "dirty\n").unwrap();
+        std::fs::write(dir.path().join("fresh.txt"), "u\n").unwrap();
+        std::fs::write(dir.path().join(".env"), "SECRET=1\n").unwrap();
+
+        let batch = vec![
+            "tracked.txt".to_string(),
+            "fresh.txt".to_string(),
+            ".env".to_string(),
+        ];
+        let err = GitWriter::discard_changes_batch_with(root, &batch, |p| {
+            if p == ".env" {
+                Err(CommandError::from("policy denied restricted path .env"))
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("batch must fail when any single path is denied");
+
+        assert!(err.message().contains("policy denied"));
+        // Zero writes must have happened to any earlier path in the batch.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+            "dirty\n",
+            "tracked file must remain untouched after gate refusal"
+        );
+        assert!(
+            dir.path().join("fresh.txt").exists(),
+            "untracked file must remain untouched after gate refusal"
+        );
+        assert!(dir.path().join(".env").exists());
+    }
+
+    #[test]
+    fn discard_changes_batch_rejects_empty_traversal_and_nonexistent_paths() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("tracked.txt"), "dirty\n").unwrap();
+
+        assert!(GitWriter::discard_changes_batch_with(root, &[], |_| Ok(())).is_err());
+
+        let traversal = vec!["tracked.txt".to_string(), "../escape.txt".to_string()];
+        assert!(GitWriter::discard_changes_batch_with(root, &traversal, |_| Ok(())).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+            "dirty\n",
+            "traversal rejection must occur before any write"
+        );
+
+        let missing = vec!["tracked.txt".to_string(), "ghost.txt".to_string()];
+        assert!(GitWriter::discard_changes_batch_with(root, &missing, |_| Ok(())).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+            "dirty\n",
+            "missing path rejection must occur before any write"
+        );
+    }
+
+    #[test]
+    fn discard_changes_batch_20_untracked_files_beats_single_file_baseline() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let runs = 15usize;
+        let file_count = 20usize;
+
+        let create_untracked = |prefix: &str| -> Vec<String> {
+            (0..file_count)
+                .map(|i| {
+                    let name = format!("{prefix}_{i:02}.txt");
+                    std::fs::write(dir.path().join(&name), format!("payload {i}\n")).unwrap();
+                    name
+                })
+                .collect()
+        };
+
+        let mut baseline_ms = Vec::with_capacity(runs);
+        let mut batch_ms = Vec::with_capacity(runs);
+
+        for run in 0..runs {
+            let names = create_untracked(&format!("single_{run}"));
+            let start = Instant::now();
+            for name in &names {
+                GitWriter::discard_changes(root, name).unwrap();
+            }
+            baseline_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+
+            let _names = create_untracked(&format!("batch_{run}"));
+            let start = Instant::now();
+            let preview = GitWriter::preview_clean_untracked(root).unwrap();
+            assert_eq!(preview.len(), file_count);
+            let (_, removed) =
+                GitWriter::discard_changes_batch_with(root, &preview, |_| Ok(())).unwrap();
+            assert_eq!(removed, file_count);
+            batch_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let stats = |samples: &[f64]| {
+            let mut sorted = samples.to_vec();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let min = sorted[0];
+            let max = sorted[sorted.len() - 1];
+            let median = sorted[sorted.len() / 2];
+            let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
+            (min, median, mean, max, max - min)
+        };
+        let (b_min, b_med, b_mean, b_max, b_spread) = stats(&baseline_ms);
+        let (n_min, n_med, n_mean, n_max, n_spread) = stats(&batch_ms);
+        eprintln!(
+            "20-file untracked cleanup ({runs} runs): baseline single-file min={b_min:.2}ms median={b_med:.2}ms mean={b_mean:.2}ms max={b_max:.2}ms spread={b_spread:.2}ms | batch (preview+discard_batch) min={n_min:.2}ms median={n_med:.2}ms mean={n_mean:.2}ms max={n_max:.2}ms spread={n_spread:.2}ms | speedup={:.2}x",
+            b_med / n_med
+        );
+        assert!(
+            n_med < b_med,
+            "expected batch median ({n_med:.2}ms) to beat single-file baseline ({b_med:.2}ms)"
         );
     }
 
@@ -13896,6 +14273,90 @@ mod tests {
     }
 
     #[test]
+    fn stash_staged_only_sets_aside_only_staged_changes_and_rejects_conflicting_flags() {
+        let dir = init_repo_with_commit();
+        write_commit(&dir, "staged.txt", "base\n", "add staged target");
+        write_commit(&dir, "unstaged.txt", "base\n", "add unstaged target");
+
+        std::fs::write(dir.path().join("staged.txt"), "staged change\n").unwrap();
+        git_ok(dir.path(), &["add", "staged.txt"]);
+        std::fs::write(dir.path().join("unstaged.txt"), "unstaged edit\n").unwrap();
+        std::fs::write(dir.path().join("untracked.txt"), "brand new\n").unwrap();
+
+        let staged_opts = StashSaveOptions {
+            include_untracked: false,
+            keep_index: false,
+            staged_only: true,
+            paths: Vec::new(),
+        };
+        assert_eq!(
+            staged_opts.argv(Some("only staged")),
+            ["git", "stash", "push", "--staged", "-m", "only staged"]
+        );
+
+        // Conflicting flag combinations must be rejected before invoking git.
+        let with_untracked = StashSaveOptions {
+            include_untracked: true,
+            keep_index: false,
+            staged_only: true,
+            paths: Vec::new(),
+        };
+        let err = GitWriter::stash_save_with(&repo_path(&dir), Some("bad"), with_untracked)
+            .expect_err("staged_only + include_untracked must be rejected");
+        assert!(
+            err.message().to_lowercase().contains("staged"),
+            "unexpected error: {}",
+            err.message()
+        );
+
+        let with_keep_index = StashSaveOptions {
+            include_untracked: false,
+            keep_index: true,
+            staged_only: true,
+            paths: Vec::new(),
+        };
+        let err = GitWriter::stash_save_with(&repo_path(&dir), Some("bad"), with_keep_index)
+            .expect_err("staged_only + keep_index must be rejected");
+        assert!(
+            err.message().to_lowercase().contains("staged"),
+            "unexpected error: {}",
+            err.message()
+        );
+
+        // Valid staged-only push stashes only the staged change and leaves
+        // unstaged and untracked files intact in the working tree.
+        GitWriter::stash_save_with(&repo_path(&dir), Some("only staged"), staged_opts)
+            .expect("staged-only stash push should succeed");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("staged.txt")).unwrap(),
+            "base\n",
+            "staged file should be reverted to HEAD after stashing"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("unstaged.txt")).unwrap(),
+            "unstaged edit\n",
+            "unstaged file must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("untracked.txt")).unwrap(),
+            "brand new\n",
+            "untracked file must remain untouched"
+        );
+        assert_eq!(
+            git_text(dir.path(), &["diff", "--cached", "--name-only"])
+                .unwrap()
+                .trim(),
+            "",
+            "index should be clean after staged-only stash"
+        );
+        let stash_list = git_text(dir.path(), &["stash", "list"]).unwrap();
+        assert!(
+            stash_list.contains("only staged"),
+            "expected stash entry with message, got: {stash_list}"
+        );
+    }
+
+    #[test]
     fn clone_progress_reads_git_phases_and_ignores_diagnostics() {
         let parse = CloneProgress::parse;
         assert_eq!(
@@ -14247,6 +14708,21 @@ mod tests {
             },
         )
         .is_err());
+
+        // Depth options need a named remote: `--all` would drop them.
+        for options in [
+            FetchOptions {
+                deepen: Some(1),
+                ..FetchOptions::default()
+            },
+            FetchOptions {
+                unshallow: true,
+                ..FetchOptions::default()
+            },
+        ] {
+            let error = GitWriter::fetch_with(&cloned, None, &options).unwrap_err();
+            assert!(error.message().contains("Choose one remote"));
+        }
 
         // Deepen by 1 commit: 1 -> 2 commits.
         GitWriter::fetch_with(
@@ -15070,8 +15546,11 @@ mod bound_to_checked_state {
         assert!(!branch_exists(p, "lane"));
 
         // A commit made between the check and the deletion is kept and named.
-        assert_eq!(keep_commit_after_landing(p, "lane", &landed, &landed), None);
-        let said = keep_commit_after_landing(p, "lane", &landed, &newer).unwrap();
+        assert_eq!(
+            keep_commit_made_since_landing(p, "lane", &landed, &landed),
+            None
+        );
+        let said = keep_commit_made_since_landing(p, "lane", &landed, &newer).unwrap();
         assert!(said.contains(&format!("git branch lane {newer}")), "{said}");
         let kept = git_text(
             p,
@@ -15121,37 +15600,6 @@ mod bound_to_checked_state {
         );
         assert!(on_branch, "HEAD was left detached");
         assert_eq!(rev(p, "refs/heads/main"), c3, "main must not have moved");
-    }
-
-    /// Same class for restack: a refused HEAD read must stop it before the
-    /// rebase starts, not be read as "no branch to restore".
-    #[test]
-    fn a_restack_does_not_treat_a_failed_head_read_as_detached() {
-        let dir = repo_on("main");
-        let p = dir.path();
-        git_in(p, &["checkout", "-q", "-b", "feature"]);
-        let tip = commit_file(p, "f.txt");
-        git_in(p, &["checkout", "-q", "main"]);
-        commit_file(p, "m.txt");
-        let main_tip = rev(p, "main");
-
-        let result = crate::engine::process::with_forced_spawn_failure_of("symbolic-ref", || {
-            GitWriter::execute_restack(p, "feature", "main", &main_tip)
-        });
-
-        assert!(
-            result.is_err(),
-            "a failed HEAD read let the restack report {result:?}"
-        );
-        assert_eq!(
-            rev(p, "refs/heads/feature"),
-            tip,
-            "feature must not have moved"
-        );
-        assert!(
-            git_text(p, &["symbolic-ref", "--quiet", "HEAD"]).is_ok(),
-            "HEAD was left detached"
-        );
     }
 
     /// The identity shown (and checked) is the one a commit records: git
@@ -15975,199 +16423,6 @@ mod bound_to_checked_state {
             .find(|n| n.branch_name == "feat-child")
             .expect("ipc child");
         assert_eq!(ipc_child.parent_branch_name.as_deref(), Some("feat-parent"));
-    }
-
-    #[test]
-    fn three_branch_linear_stack_restacks_via_git_replay_without_corrupting_checked_out_worktree() {
-        let dir = repo_on("main");
-        let p = dir.path();
-        let canon = p.canonicalize().unwrap();
-        let path_str = canon.to_str().unwrap();
-        crate::test_support::trust_repo(&canon);
-        let c0 = commit_file(&canon, "base.txt");
-
-        GitWriter::create_branch(path_str, "b1", None).expect("b1");
-        git_in(&canon, &["checkout", "-q", "b1"]);
-        commit_file(&canon, "b1.txt");
-
-        GitWriter::create_branch(path_str, "b2", None).expect("b2");
-        git_in(&canon, &["checkout", "-q", "b2"]);
-        commit_file(&canon, "b2.txt");
-
-        GitWriter::create_branch(path_str, "b3", None).expect("b3");
-        git_in(&canon, &["checkout", "-q", "b3"]);
-        commit_file(&canon, "b3.txt");
-
-        // Advance main while b2 is checked out in a linked worktree with a disjoint dirty file.
-        git_in(&canon, &["checkout", "-q", "main"]);
-        let new_main = commit_file(&canon, "main_advance.txt");
-
-        let wt_parent = tempfile::tempdir().unwrap();
-        let wt_b2 = wt_parent.path().join("wt-b2");
-        git_in(&canon, &["worktree", "add", wt_b2.to_str().unwrap(), "b2"]);
-        std::fs::write(wt_b2.join("disjoint_local.txt"), "keep me\n").unwrap();
-
-        // If wt_b2 has an OVERLAPPING dirty file (main_advance.txt, which the
-        // incoming rebase onto new_main adds), ODB restack must refuse cleanly
-        // with Fallback without touching any ref or worktree.
-        std::fs::write(wt_b2.join("main_advance.txt"), "overlapping dirty edit\n").unwrap();
-        let pre_b3 = rev(&canon, "refs/heads/b3");
-        let unsafe_res = GitWriter::execute_restack_odb(&canon, "b3", "main", &c0)
-            .expect("unsafe check returns Fallback");
-        assert!(
-            matches!(unsafe_res, OdbRestackOutcome::Fallback { .. }),
-            "overlapping dirty holder must fall back, got {unsafe_res:?}"
-        );
-        assert_eq!(
-            rev(&canon, "refs/heads/b3"),
-            pre_b3,
-            "fallback must not move refs"
-        );
-        assert_eq!(
-            std::fs::read_to_string(wt_b2.join("main_advance.txt")).unwrap(),
-            "overlapping dirty edit\n",
-            "fallback must not overwrite dirty holder file"
-        );
-        // Remove the overlapping untracked file so only disjoint_local.txt remains dirty.
-        std::fs::remove_file(wt_b2.join("main_advance.txt")).unwrap();
-
-        let applied = GitWriter::execute_restack_odb(&canon, "b3", "main", &c0)
-            .expect("3-branch ODB restack");
-        assert!(
-            matches!(applied, OdbRestackOutcome::Applied { .. }),
-            "expected ODB fast-path apply, got {applied:?}"
-        );
-
-        let b1_tip = rev(&canon, "refs/heads/b1");
-        let b2_tip = rev(&canon, "refs/heads/b2");
-        let b3_tip = rev(&canon, "refs/heads/b3");
-        assert_eq!(rev(&canon, "refs/heads/b1^"), new_main);
-        assert_eq!(rev(&canon, "refs/heads/b2^"), b1_tip);
-        assert_eq!(rev(&canon, "refs/heads/b3^"), b2_tip);
-        assert_eq!(rev(&wt_b2, "HEAD"), b2_tip);
-        assert_eq!(
-            git_text(&wt_b2, &["symbolic-ref", "--short", "HEAD"])
-                .unwrap()
-                .trim(),
-            "b2"
-        );
-        // Worktree wt_b2 must have main_advance.txt + b1.txt + b2.txt, NO staged deletions,
-        // and disjoint_local.txt untouched.
-        assert!(wt_b2.join("main_advance.txt").exists());
-        assert!(wt_b2.join("b1.txt").exists());
-        assert!(wt_b2.join("b2.txt").exists());
-        assert_eq!(
-            std::fs::read_to_string(wt_b2.join("disjoint_local.txt")).unwrap(),
-            "keep me\n"
-        );
-        let wt_status = git_text(&wt_b2, &["status", "--porcelain"]).unwrap();
-        assert_eq!(wt_status.trim(), "?? disjoint_local.txt");
-
-        // Persisted waylodeBaseOid must track the newly replayed parent tips.
-        let meta = GitWriter::read_stack_metadata(&canon).unwrap();
-        assert_eq!(meta["b1"].base_oid.as_deref(), Some(new_main.as_str()));
-        assert_eq!(meta["b2"].base_oid.as_deref(), Some(b1_tip.as_str()));
-        assert_eq!(meta["b3"].base_oid.as_deref(), Some(b2_tip.as_str()));
-        assert_ne!(b3_tip, c0);
-    }
-
-    #[test]
-    fn restack_odb_falls_back_cleanly_on_merge_commit_and_conflict() {
-        // Case A: merge commit in range -> git replay exits 128 -> Fallback, then
-        // execute_restack falls back cleanly to working-tree `git rebase --onto`.
-        let dir = repo_on("main");
-        let p = dir.path();
-        let canon = p.canonicalize().unwrap();
-        let c0 = commit_file(&canon, "base.txt");
-
-        git_in(&canon, &["checkout", "-q", "-b", "side"]);
-        let side_tip = commit_file(&canon, "side.txt");
-
-        git_in(&canon, &["checkout", "-q", "main"]);
-        git_in(&canon, &["checkout", "-q", "-b", "feat-merge", &c0]);
-        commit_file(&canon, "feat.txt");
-        git_in(
-            &canon,
-            &["merge", "--no-ff", "-q", &side_tip, "-m", "merge side"],
-        );
-        let pre_merge_tip = rev(&canon, "refs/heads/feat-merge");
-
-        git_in(&canon, &["checkout", "-q", "main"]);
-        let new_main = commit_file(&canon, "main_new.txt");
-
-        let odb_merge = GitWriter::execute_restack_odb(&canon, "feat-merge", "main", &c0)
-            .expect("merge commit returns Fallback");
-        assert!(
-            matches!(odb_merge, OdbRestackOutcome::Fallback { .. }),
-            "merge commit must fall back, got {odb_merge:?}"
-        );
-        assert_eq!(
-            rev(&canon, "refs/heads/feat-merge"),
-            pre_merge_tip,
-            "fallback must leave branch untouched"
-        );
-        GitWriter::execute_restack(&canon, "feat-merge", "main", &c0)
-            .expect("working-tree fallback must rebase merge branch cleanly");
-        assert!(canon.join("base.txt").exists());
-        assert_eq!(
-            git_text(&canon, &["merge-base", "main", "feat-merge"])
-                .unwrap()
-                .trim(),
-            new_main
-        );
-
-        // Case B: conflict -> git replay exits 1 -> Fallback, and execute_restack
-        // aborts and rolls back cleanly without corrupting worktrees.
-        let dir2 = repo_on("main");
-        let p2 = dir2.path();
-        let canon2 = p2.canonicalize().unwrap();
-        std::fs::write(canon2.join("shared.txt"), "base\n").unwrap();
-        git_in(&canon2, &["add", "shared.txt"]);
-        git_in(&canon2, &["commit", "-q", "-m", "base shared"]);
-        let base2 = rev(&canon2, "HEAD");
-
-        git_in(&canon2, &["checkout", "-q", "-b", "feat-conflict"]);
-        std::fs::write(canon2.join("shared.txt"), "feature change\n").unwrap();
-        git_in(&canon2, &["add", "shared.txt"]);
-        git_in(&canon2, &["commit", "-q", "-m", "feature shared"]);
-        let conflict_tip = rev(&canon2, "HEAD");
-
-        git_in(&canon2, &["checkout", "-q", "main"]);
-        std::fs::write(canon2.join("shared.txt"), "main change\n").unwrap();
-        git_in(&canon2, &["add", "shared.txt"]);
-        git_in(&canon2, &["commit", "-q", "-m", "main shared"]);
-
-        let odb_conflict = GitWriter::execute_restack_odb(&canon2, "feat-conflict", "main", &base2)
-            .expect("conflict returns Fallback");
-        assert!(
-            matches!(odb_conflict, OdbRestackOutcome::Fallback { .. }),
-            "conflict must fall back, got {odb_conflict:?}"
-        );
-        assert_eq!(rev(&canon2, "refs/heads/feat-conflict"), conflict_tip);
-        assert!(git_text(&canon2, &["status", "--porcelain"])
-            .unwrap()
-            .trim()
-            .is_empty());
-
-        let err = GitWriter::execute_restack(&canon2, "feat-conflict", "main", &base2)
-            .expect_err("conflicting rebase must roll back and fail");
-        assert!(
-            err.message().contains("rolled back"),
-            "got: {}",
-            err.message()
-        );
-        assert_eq!(rev(&canon2, "refs/heads/feat-conflict"), conflict_tip);
-        assert_eq!(
-            git_text(&canon2, &["symbolic-ref", "--short", "HEAD"])
-                .unwrap()
-                .trim(),
-            "main"
-        );
-        assert!(git_text(&canon2, &["status", "--porcelain"])
-            .unwrap()
-            .trim()
-            .is_empty());
-        assert!(crate::engine::repo_op::detect(&canon2).unwrap().is_none());
     }
 }
 

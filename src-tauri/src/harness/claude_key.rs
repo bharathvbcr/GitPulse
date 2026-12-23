@@ -100,7 +100,7 @@ const SETUP_TOKEN: Item<'static> = Item {
     validate: validate_setup_token,
 };
 /// `security`'s exit status for "no such item".
-const NOT_FOUND: i32 = 44;
+const NOT_FOUND: i32 = super::absence_memo::SECURITY_NOT_FOUND;
 /// Long enough for a person to answer a Keychain unlock prompt; a locked
 /// keychain otherwise blocks the call until someone does.
 const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -335,6 +335,11 @@ pub(crate) struct Keychain {
     program: Option<PathBuf>,
     items: Arc<dyn GenericPasswords>,
     broker: Option<crate::cred_broker::BrokerClient>,
+    /// Legacy items `security` recently said are not there, so presence
+    /// checks do not spawn it again for each one
+    /// ([`super::absence_memo::AbsenceMemo`]). The system Keychain shares the
+    /// process-wide memo; a test Keychain has none unless it asks for one.
+    absent: Option<Arc<super::absence_memo::AbsenceMemo>>,
 }
 
 impl Keychain {
@@ -353,7 +358,9 @@ impl Keychain {
             );
         }
         let cap = key_owner_capability();
-        Self::system_as(cap, || system_backend(cap))
+        let mut keychain = Self::system_as(cap, || system_backend(cap))?;
+        keychain.absent = Some(super::absence_memo::AbsenceMemo::shared());
+        Ok(keychain)
     }
 
     fn system_broker(
@@ -367,6 +374,7 @@ impl Keychain {
             program: None,
             items: Arc::new(BrokerPlaceholderItems),
             broker: Some(client),
+            absent: None,
         })
     }
 
@@ -395,6 +403,7 @@ impl Keychain {
             program,
             items,
             broker: None,
+            absent: None,
         })
     }
 
@@ -432,6 +441,38 @@ impl Keychain {
             program: Some(program),
             items,
             broker: None,
+            absent: None,
+        }
+    }
+
+    /// [`Self::at`] sharing `memo`, as the system Keychain shares the
+    /// process-wide one.
+    #[cfg(all(test, unix))]
+    pub(crate) fn at_with_memo(
+        program: PathBuf,
+        items: Arc<dyn GenericPasswords>,
+        memo: Arc<super::absence_memo::AbsenceMemo>,
+    ) -> Self {
+        Self {
+            absent: Some(memo),
+            ..Self::at(program, items)
+        }
+    }
+
+    /// Whether `security` recently said `service`'s item is not there.
+    fn known_absent(&self, item: Item<'_>, service: &str) -> bool {
+        match (&self.absent, &self.program) {
+            (Some(memo), Some(program)) => {
+                memo.is_absent(program, service, item.account, std::time::Instant::now())
+            }
+            _ => false,
+        }
+    }
+
+    /// Remembers that `security` said `service`'s item is not there.
+    fn note_absent(&self, item: Item<'_>, service: &str) {
+        if let (Some(memo), Some(program)) = (&self.absent, &self.program) {
+            memo.record_absent(program, service, item.account, std::time::Instant::now());
         }
     }
 
@@ -566,6 +607,9 @@ impl Keychain {
                     None => return Ok(None),
                 }
             } else {
+                if self.known_absent(item, service) {
+                    return Ok(None);
+                }
                 let (ok, stdout, stderr, code) = self.run_with_code(
                     &[
                         "find-generic-password",
@@ -579,6 +623,7 @@ impl Keychain {
                     "",
                 )?;
                 if code == NOT_FOUND {
+                    self.note_absent(item, service);
                     return Ok(None);
                 }
                 if !ok {
@@ -645,12 +690,16 @@ impl Keychain {
                 format!("Could not check the {} in the Keychain: {e}", item.what).into()
             });
         }
+        if self.known_absent(item, service) {
+            return Ok(false);
+        }
         let (ok, _, stderr, code) = self.run_with_code(
             &["find-generic-password", "-s", service, "-a", item.account],
             None,
             "",
         )?;
         if code == NOT_FOUND {
+            self.note_absent(item, service);
             return Ok(false);
         }
         if !ok {
@@ -700,12 +749,15 @@ impl Keychain {
                 format!("Could not remove the {} from the Keychain: {e}", item.what).into()
             });
         }
+        // A remove always asks `security`, whatever the memo says: a person
+        // removing their key must not have an old item come back.
         let (ok, _, stderr, code) = self.run_with_code(
             &["delete-generic-password", "-s", service, "-a", item.account],
             None,
             "",
         )?;
         if ok || code == NOT_FOUND {
+            self.note_absent(item, service);
             Ok(())
         } else {
             Err(format!(
@@ -1687,5 +1739,95 @@ exit 2
             Some(SETUP_TOKEN_VALUE.to_string())
         );
         crate::headless_credentials::reset_fd_secrets_for_test();
+    }
+
+    fn memo(ttl: Duration) -> Arc<crate::harness::absence_memo::AbsenceMemo> {
+        Arc::new(crate::harness::absence_memo::AbsenceMemo::new(ttl))
+    }
+
+    /// With no key saved anywhere every legacy name answers "not found", and
+    /// each presence check used to spawn `security` once per name: 26k spawns
+    /// in one session drained the spawn budget git shares. The system Keychain
+    /// is rebuilt on every call, so the memo must hold across instances.
+    #[test]
+    fn repeated_presence_checks_ask_security_once_per_legacy_item() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let program = dir.path().join("security");
+        let (_, mem) = fake_security(dir.path());
+        let shared = memo(Duration::from_secs(300));
+        for _ in 0..10 {
+            let keychain = Keychain::at_with_memo(program.clone(), mem.clone(), shared.clone());
+            assert_eq!(keychain.item_exists(), Ok(false));
+            assert_eq!(keychain.present(), Ok(false));
+            assert_eq!(keychain.load(), Ok(None));
+            assert_eq!(keychain.setup_token_present(None), Ok(false));
+            assert!(keychain.load_setup_token(None).unwrap().is_none());
+        }
+        let asked = argv(dir.path());
+        assert_eq!(
+            asked.lines().count(),
+            LEGACY_SERVICES.len() + LEGACY_SETUP_TOKEN_SERVICES.len(),
+            "each legacy item must be asked about once, not once per check:\n{asked}"
+        );
+    }
+
+    /// Only "not found" is remembered. A failure (a locked keychain, a refused
+    /// spawn) is an error every time it happens, never a remembered "no key".
+    #[test]
+    fn a_failed_lookup_is_not_remembered_as_absent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let argv_path = dir.path().join("argv");
+        let program = dir.path().join("security");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho locked >&2\nexit 51\n",
+                argv_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shared = memo(Duration::from_secs(300));
+        let keychain =
+            Keychain::at_with_memo(program, Arc::new(MemItems::default()), shared.clone());
+        assert!(keychain.item_exists().is_err());
+        assert!(keychain.item_exists().is_err());
+        assert!(keychain.setup_token_present(None).is_err());
+        assert_eq!(argv(dir.path()).lines().count(), 3);
+        assert_eq!(shared.len(), 0, "a failure must not be stored as absence");
+    }
+
+    /// An item `security` makes after the app found none is seen once the
+    /// remembered answer is older than the TTL (zero here).
+    #[test]
+    fn an_item_that_appears_is_found_once_the_answer_expires() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_, mem) = fake_security(dir.path());
+        let keychain =
+            Keychain::at_with_memo(dir.path().join("security"), mem, memo(Duration::ZERO));
+        assert_eq!(keychain.item_exists(), Ok(false));
+        std::fs::write(dir.path().join("item-v2"), KEY).unwrap();
+        assert_eq!(keychain.item_exists(), Ok(true));
+        assert_eq!(keychain.load(), Ok(Some(KEY.to_string())));
+    }
+
+    /// Removing a key always asks `security`, whatever was remembered: an old
+    /// item must not survive Remove because an earlier check found none.
+    #[test]
+    fn remove_never_trusts_a_remembered_absence() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_, mem) = fake_security(dir.path());
+        let keychain = Keychain::at_with_memo(
+            dir.path().join("security"),
+            mem,
+            memo(Duration::from_secs(300)),
+        );
+        assert_eq!(keychain.item_exists(), Ok(false));
+        std::fs::write(dir.path().join("item-v2"), KEY).unwrap();
+        keychain.delete().unwrap();
+        assert!(
+            !dir.path().join("item-v2").exists(),
+            "the old item must be removed"
+        );
     }
 }

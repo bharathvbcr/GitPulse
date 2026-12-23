@@ -410,11 +410,16 @@ export interface PullRequestDiff {
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
+/** Mirrors `PrDependencyPolicy` in src-tauri/src/github/orchestrate.rs. */
+export type PrDependencyPolicy = "strict" | "stacked_only";
+
 /** Mirrors `PrPlanActionKind` in src-tauri/src/github/orchestrate.rs. */
 export type PrPlanActionKind =
   | "merge"
   | "close_duplicate"
   | "skip_conflict"
+  | "skip_dependency"
+  | "skip_cycle"
   | "skip_empty"
   | "skip_unknown";
 
@@ -426,6 +431,7 @@ export type PrRefusalCode =
   | "plan_hash_mismatch"
   | "stale_head_sha"
   | "unpinned_head_sha"
+  | "dependency_order_violation"
   | "command_gate_refused"
   | "preflight_gate_refused"
   | "admin_bypass_forbidden"
@@ -538,6 +544,7 @@ export interface PrPlanAction {
   depends_on: number[];
   conflicts_with: number[];
   in_cycle: boolean;
+  blocked_by: number[];
 }
 
 /** Mirrors `PrDryRunPlan` in src-tauri/src/github/orchestrate.rs. */
@@ -547,6 +554,7 @@ export interface PrDryRunPlan {
   base_ref: string;
   base_sha: string;
   merge_method: PrMergeMethod;
+  dependency_policy: PrDependencyPolicy;
   plan_hash: string;
   total_prs: number;
   ready_to_merge: number;
@@ -583,6 +591,19 @@ export interface PrExecuteResult {
   refusal?: PrExecutionRefusal;
 }
 
+/** Mirrors `PrReviewCommentSide` in src-tauri/src/github/mod.rs. */
+export type PrReviewCommentSide = "LEFT" | "RIGHT";
+
+/** Mirrors `PrReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PrReviewComment {
+  path: string;
+  line: number;
+  side: PrReviewCommentSide;
+  body: string;
+  start_line?: number;
+  start_side?: PrReviewCommentSide;
+}
+
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | {
@@ -594,7 +615,14 @@ export type PrAction =
       override_preflight?: boolean;
       override_reason?: string;
     }
-  | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
+  | {
+      kind: "review";
+      number: number;
+      verdict: PrReviewVerdict;
+      body: string;
+      commit_id?: string;
+      comments?: PrReviewComment[];
+    }
   | {
       kind: "merge";
       number: number;

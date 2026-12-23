@@ -26,34 +26,24 @@
 //! 6. Cross-platform process + child CPU time (`cpu_ms`), RSS (`rss_kib`), per-arm
 //!    `disk_bytes`, and structured interleaved null A/A `noise_floor_ns`.
 //!
-//! ## Competitor Adapter Contract (`GITPULSE_BENCH_COMPETITOR_CMD`)
+//! ## Native Rust Competitor Runner (`--competitor` / `GITPULSE_BENCH_COMPETITOR_TOOL`)
 //!
-//! Setting `GITPULSE_BENCH_COMPETITOR_CMD` interleaves an optional local competitor
-//! comparator inside the same `interleave(cases, rounds, warmup)` schedule as the
-//! core Waylode and plain-Git arms and serializes its rows under top-level
-//! `competitor_rows` (via `Report::extend_competitor`) so `rows` stays strictly
-//! reserved for the 6 gated core rows and `--strict-new` stays compatible.
+//! Passing `--competitor <git-town|wt|gtr|plain-git|auto>` or setting
+//! `GITPULSE_BENCH_COMPETITOR_TOOL` interleaves a local plain-Git OSS competitor
+//! natively inside the same `interleave(cases, rounds, warmup)` schedule as the
+//! core Waylode and plain-Git arms — with zero Node.js wrapper overhead and
+//! identical `RUSAGE_SELF + RUSAGE_CHILDREN` CPU, RSS, and disk accounting.
+//! Competitor rows are serialized under top-level `competitor_rows` (via
+//! `Report::extend_competitor`) so `rows` stays strictly reserved for the 6 gated
+//! core rows and `--strict-new` stays compatible.
 //!
-//! The command is invoked (splitting on whitespace without a shell, via `LockedSpawn`) with:
-//! `--adapter --repo <repo_path> --branches <N> --target fleet/target`
-//!
-//! It must print a single JSON object on stdout containing:
-//! ```json
-//! {
-//!   "setup_steps": 20,
-//!   "time_to_merged_ms": 42.5,
-//!   "landed_branches": 8,
-//!   "lost_or_conflicting_work": 2,
-//!   "collisions_caught_before_landing": 0,
-//!   "cpu_ms": 18.2,
-//!   "rss_kib": 32768.0,
-//!   "disk_bytes": 1048576
-//! }
-//! ```
-//! See `scripts/bench-fleet-competitor.mjs` for the reference zero-paid-account local
-//! comparator and adapter implementation.
+//! Optional `--competitor-json <path>` / `GITPULSE_BENCH_COMPETITOR_JSON` and
+//! `--competitor-markdown <path>` / `GITPULSE_BENCH_COMPETITOR_MD` emit
+//! `fleet_competitor_oss.json` and `fleet_competitor_oss.md` directly from the
+//! single interleaved run.
 
 mod common;
+mod fleet_competitor;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,8 +51,12 @@ use std::time::{Duration, Instant};
 
 use common::fixture::{count_git_processes, git, trust_repo};
 use common::{
-    cpu_delta_ms, cpu_snapshot, interleave, measure_null_aa_noise_floor_ns, process_rss_kib, Case,
-    Report, Sample,
+    cpu_delta_ms, cpu_snapshot, dir_size_bytes, host_snapshot, interleave,
+    measure_null_aa_noise_floor_ns, process_rss_kib, Case, Report, Sample,
+};
+use fleet_competitor::{
+    build_competitor_report_json, discover_fleet_oss_tools, run_competitor_landing,
+    select_competitor_tool, write_competitor_reports,
 };
 use waylode_lib::engine::agent_bus::{
     register_or_update_lane, release_lane, scan_parallel_agent_radar, MAX_ACTIVE_LANES,
@@ -96,24 +90,6 @@ impl FleetArmFixture {
     fn repo_str(&self) -> &str {
         self.main.to_str().expect("fixture path is UTF-8")
     }
-}
-
-fn dir_size_bytes(path: &Path) -> u64 {
-    let mut total = 0u64;
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_dir() {
-                total = total.saturating_add(dir_size_bytes(&p));
-            } else {
-                total = total.saturating_add(meta.len());
-            }
-        }
-    }
-    total
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) {
@@ -701,15 +677,88 @@ struct CompetitorAdapterResult {
     disk_bytes: f64,
 }
 
+#[derive(Default)]
+struct CompetitorOpts {
+    tool: Option<String>,
+    json_path: Option<PathBuf>,
+    markdown_path: Option<PathBuf>,
+    legacy_cmd: Option<String>,
+}
+
+impl CompetitorOpts {
+    fn from_args_and_env() -> Self {
+        let mut tool = None;
+        let mut json_path = None;
+        let mut markdown_path = None;
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--competitor" | "--tool" => tool = args.next(),
+                "--competitor-json" => json_path = args.next().map(PathBuf::from),
+                "--competitor-markdown" | "--competitor-md" => {
+                    markdown_path = args.next().map(PathBuf::from)
+                }
+                _ => {}
+            }
+        }
+        if tool.is_none() {
+            tool = std::env::var("GITPULSE_BENCH_COMPETITOR_TOOL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if json_path.is_none() {
+            json_path = std::env::var_os("GITPULSE_BENCH_COMPETITOR_JSON")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+        }
+        if markdown_path.is_none() {
+            markdown_path = std::env::var_os("GITPULSE_BENCH_COMPETITOR_MD")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+        }
+        let legacy_cmd = std::env::var("GITPULSE_BENCH_COMPETITOR_CMD")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            tool,
+            json_path,
+            markdown_path,
+            legacy_cmd,
+        }
+    }
+}
+
 fn main() {
     waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
+    let run_started = Instant::now();
+    let host_start = host_snapshot();
     let mut report = Report::new("fleet_coordination");
     let rounds = report.opts.samples(5);
     let warmup = report.opts.warmup(1);
-    let competitor_cmd = std::env::var("GITPULSE_BENCH_COMPETITOR_CMD")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let comp_opts = CompetitorOpts::from_args_and_env();
+
+    let (tools_detected, native_competitor) = if let Some(ref requested) = comp_opts.tool {
+        let detected = discover_fleet_oss_tools();
+        let selected = select_competitor_tool(requested, &detected).unwrap_or_else(|e| {
+            panic!("invalid fleet competitor configuration: {e}");
+        });
+        report.note(format!(
+            "competitor: native Rust runner tool={} (requested={}, fallback={})",
+            selected.tool.as_str(),
+            selected.requested,
+            selected.fallback
+        ));
+        (detected, Some(selected))
+    } else {
+        (Vec::new(), None)
+    };
+    let legacy_competitor_cmd = if native_competitor.is_none() {
+        comp_opts.legacy_cmd.clone()
+    } else {
+        None
+    };
 
     struct ScalePair {
         branches: usize,
@@ -730,7 +779,8 @@ fn main() {
                 },
                 rounds,
                 warmup,
-            );
+            )
+            .max(1.0);
             report.note(format!(
                 "fixture_{n}_branches: waylode(wt={}, setup={:.1}ms, steps={}, disk_bytes={}) \
                  plain_git(wt={}, setup={:.1}ms, steps={}, disk_bytes={}) noise_floor_ms={:.3}",
@@ -762,7 +812,8 @@ fn main() {
 
     // Build interleaved cases across all 10, 50, and 100-branch Waylode, plain-Git,
     // and (when configured) local plain-Git OSS competitor arms in one schedule.
-    let cases_per_scale = if competitor_cmd.is_some() { 3 } else { 2 };
+    let has_competitor = native_competitor.is_some() || legacy_competitor_cmd.is_some();
+    let cases_per_scale = if has_competitor { 3 } else { 2 };
     let mut cases: Vec<Case<'_>> = Vec::with_capacity(scales.len() * cases_per_scale);
     for (idx, pair) in scales.iter().enumerate() {
         let n = pair.branches;
@@ -822,7 +873,34 @@ fn main() {
                 .metric("noise_floor_ns", noise_floor_ns)
         }));
 
-        if let Some(ref cmd) = competitor_cmd {
+        if let Some(ref selection) = native_competitor {
+            let tool = selection.tool;
+            let tool_slug = tool.slug();
+            let base_sha = pair.plain_git.base_sha.clone();
+            let main_dir = pair.plain_git.main.clone();
+            cases.push(
+                Case::new(format!("competitor_{tool_slug}_{n}_branches"), move || {
+                    reset_target_ref(&main_dir, &base_sha);
+                    let o = run_competitor_landing(&main_dir, n, TARGET_BRANCH, tool);
+                    Sample::default()
+                        .elapsed(o.elapsed)
+                        .counter("branches", branches_u64)
+                        .counter("worktrees", p_worktrees)
+                        .counter("setup_steps", o.setup_steps)
+                        .counter("landed_branches", o.landed_branches)
+                        .counter("lost_or_conflicting_work", o.lost_or_conflicting_work)
+                        .counter(
+                            "collisions_caught_before_landing",
+                            o.collisions_caught_before_landing,
+                        )
+                        .metric("cpu_ms", o.cpu_ms)
+                        .metric("rss_kib", o.rss_kib)
+                        .metric("disk_bytes", o.disk_bytes as f64)
+                        .metric("noise_floor_ns", noise_floor_ns)
+                })
+                .ungated(),
+            );
+        } else if let Some(ref cmd) = legacy_competitor_cmd {
             let cmd_clone = cmd.clone();
             let repo = pair.plain_git.repo_str().to_string();
             let base_sha = pair.plain_git.base_sha.clone();
@@ -870,11 +948,9 @@ fn main() {
                     } else {
                         wall
                     };
-                    let cpu_ms = if parsed.cpu_ms > 0.0 {
-                        parsed.cpu_ms
-                    } else {
-                        fallback_cpu_ms
-                    };
+                    // Always prefer RUSAGE_CHILDREN accounting when it exceeds
+                    // a parent-only adapter figure.
+                    let cpu_ms = fallback_cpu_ms.max(parsed.cpu_ms);
                     let rss_kib = if parsed.rss_kib > 0.0 {
                         parsed.rss_kib
                     } else {
@@ -909,6 +985,32 @@ fn main() {
     let (comp_rows, core_rows): (Vec<_>, Vec<_>) = all_rows
         .into_iter()
         .partition(|row| row.name.starts_with("competitor_"));
+
+    if let Some(ref selection) = native_competitor {
+        if comp_opts.json_path.is_some() || comp_opts.markdown_path.is_some() {
+            let waylode_refs: Vec<_> = core_rows
+                .iter()
+                .filter(|r| r.name.starts_with("waylode_"))
+                .collect();
+            let comp_refs: Vec<_> = comp_rows.iter().collect();
+            let comp_report = build_competitor_report_json(
+                &FLEET_SIZES,
+                report.opts.smoke,
+                run_started.elapsed().as_secs_f64(),
+                selection,
+                &tools_detected,
+                &waylode_refs,
+                &comp_refs,
+                host_start,
+            );
+            write_competitor_reports(
+                comp_opts.json_path.as_deref(),
+                comp_opts.markdown_path.as_deref(),
+                &comp_report,
+            );
+        }
+    }
+
     report.extend(core_rows);
     if !comp_rows.is_empty() {
         report.extend_competitor(comp_rows);

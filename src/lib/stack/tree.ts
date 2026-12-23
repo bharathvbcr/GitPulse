@@ -304,20 +304,3 @@ export function unresolvedStackNotice(
     n === 1 ? "It is" : "They are"
   } shown without a base rather than guessed.`;
 }
-
-/**
- * One line describing what updating this stack would do, for the confirmation.
- *
- * Spelled out branch by branch on purpose: this rewrites history on every one
- * of them, and "restack 4 branches" does not tell the reader which four.
- */
-export function describeCascade(steps: readonly RestackStep[]): string {
-  if (steps.length === 0) return "";
-  const names = steps.map((s) => s.branch);
-  const onto = steps[0].onto;
-  const list = names.length > 6 ? `${names.slice(0, 6).join(", ")} …` : names.join(", ");
-  if (names.length === 1) {
-    return `Rebase ${names[0]} onto ${onto}. This rewrites its commits.`;
-  }
-  return `Rebase ${names.length} branches onto ${onto}: ${list}. This rewrites their commits.`;
-}

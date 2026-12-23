@@ -12,6 +12,7 @@
 //! Everything here degrades: with no harness installed Waylode still commits,
 //! pushes and rebases, and every unguarded action is reported as unguarded.
 
+pub(crate) mod absence_memo;
 pub(crate) mod anthropic_account;
 pub(crate) mod branch_protection;
 pub(crate) mod claude_key;
@@ -1915,6 +1916,7 @@ pub(crate) fn guard_file(
 /// How many file checks [`guard_files`] keeps in flight at once. The sidecar
 /// correlates replies by id, so overlapping calls proceed side by side; the cap
 /// keeps one rename from queueing thousands of requests behind each other.
+#[cfg(test)]
 const GUARD_FILES_CONCURRENCY: usize = 8;
 
 /// Evaluates `op` on each of `files`, one verdict per file, in order — exactly
@@ -1930,6 +1932,7 @@ const GUARD_FILES_CONCURRENCY: usize = 8;
 ///
 /// A scope that cannot be resolved blocks every file alike; that case hands
 /// the list to [`guard_file`] unchanged so its classification is the one used.
+#[cfg(test)]
 pub(crate) fn guard_files(
     repo_path: &str,
     files: &[&str],
@@ -1941,6 +1944,7 @@ pub(crate) fn guard_files(
 /// [`guard_files`] with `workers` checks in flight. Production always runs
 /// [`GUARD_FILES_CONCURRENCY`]; the count is a parameter so a test drives the
 /// same concurrent path, not a one-worker stand-in.
+#[cfg(test)]
 fn guard_files_with(
     repo_path: &str,
     files: &[&str],
@@ -1997,6 +2001,7 @@ fn guard_files_with(
 /// Slot `i` holds the result for `files[i]`, or `None` if it was never
 /// claimed. Because files are claimed in order and every worker finishes
 /// before this returns, every slot before the first refusing one is `Some`.
+#[cfg(test)]
 fn judge_in_order<V: Send>(
     files: &[&str],
     workers: usize,

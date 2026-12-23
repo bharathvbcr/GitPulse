@@ -237,6 +237,7 @@ pub fn repository_address_readonly(repo_path: &str) -> Result<BindingAddress, Le
 /// Status is the one family entrypoint that can still return a useful object
 /// when an old sibling ledger is unreadable. Reads and binding resolution fail
 /// closed; status names the canonical destination and loudly marks it degraded.
+#[cfg(test)]
 pub(crate) fn repository_status(repo_path: &str) -> Result<super::LedgerStatus, LedgerError> {
     let family = resolve_address(repo_path, repo_path)?;
     match super::consolidate_worktree_ledgers(&family.address.anchor, &family.members) {

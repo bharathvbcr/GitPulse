@@ -46,6 +46,8 @@ export interface CampaignNodeView {
   role: NodeRole;
   status: NodeStatus;
   error: string | null;
+  branch?: string | null;
+  worktree_path?: string | null;
 }
 
 export interface CampaignDagView {
@@ -67,10 +69,107 @@ export interface ReplayBundleExport {
   bundle_json: string;
 }
 
+/** Mirrors Rust engine::best_of_n::MaviCandidateLauncher::resolve_backend. */
+export const BEST_OF_N_PROVIDERS = ["claude", "codex"] as const;
+
+export type BestOfNProvider = (typeof BEST_OF_N_PROVIDERS)[number];
+
+/** Returns true when `value` matches a backend supported by `MaviCandidateLauncher`. */
+export function isBestOfNProvider(value: string): value is BestOfNProvider {
+  return (BEST_OF_N_PROVIDERS as readonly string[]).includes(value);
+}
+
 export interface BestOfNCandidateSpec {
   label: string;
-  provider: string;
+  provider: BestOfNProvider;
   model: string | null;
+}
+
+export interface CandidatePromotionState {
+  /** True only when the candidate completed and passed CI verification. */
+  canPromote: boolean;
+  /**
+   * True when the candidate finished without passing CI, allowing an explicit
+   * user-confirmed override (`requireCiPass: false`). Never true for in-flight,
+   * promoted, or retired candidates, or for a run that failed with no CI verdict.
+   */
+  canOverrideCi: boolean;
+  /** Short tooltip explaining why standard promotion is disabled, or null when ready. */
+  reason: string | null;
+}
+
+/**
+ * Mirrors the backend promotion gate in `promote_winner` so the UI disables
+ * ineligible candidates up front instead of letting users click through to a
+ * rejected or accidental merge.
+ */
+export function getCandidatePromotionState(candidate: {
+  status: CandidateStatus;
+  ci_passed: boolean | null;
+}): CandidatePromotionState {
+  if (candidate.status === "completed") {
+    if (candidate.ci_passed === true) {
+      return { canPromote: true, canOverrideCi: false, reason: null };
+    }
+    if (candidate.ci_passed === false) {
+      return {
+        canPromote: false,
+        canOverrideCi: true,
+        reason: "CI failed — fix and re-verify, or use Override CI",
+      };
+    }
+    return {
+      canPromote: false,
+      canOverrideCi: true,
+      reason: "Run Verify CI and pass checks before promoting",
+    };
+  }
+  switch (candidate.status) {
+    case "provisioned":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Candidate has not started running yet",
+      };
+    case "running":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Wait for candidate run to finish before promoting",
+      };
+    case "verifying":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "CI verification is currently in progress",
+      };
+    case "failed":
+      // A failed Verify CI also sets this status; a run that failed has no CI verdict.
+      if (candidate.ci_passed === false) {
+        return {
+          canPromote: false,
+          canOverrideCi: true,
+          reason: "CI failed — fix and re-verify, or use Override CI",
+        };
+      }
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Candidate run failed and cannot be promoted",
+      };
+    case "promoted":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Candidate has already been promoted",
+      };
+    case "retired":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Candidate worktree has been retired",
+      };
+  }
 }
 
 export interface BestOfNCandidateResult {
@@ -213,6 +312,14 @@ export const MIN_RACE_CANDIDATES = 2;
 export const MAX_RACE_CANDIDATES = 8;
 /** Mirrors Rust engine::best_of_n::BEST_OF_N_UPDATED_EVENT. */
 export const BEST_OF_N_UPDATED_EVENT = "best-of-n-updated";
+/** Mirrors Rust campaigns::runner::CAMPAIGN_UPDATED_EVENT. */
+export const CAMPAIGN_UPDATED_EVENT = "campaign-updated";
+
+/** Mirrors Rust campaigns::runner::CampaignUpdatedEvent. */
+export interface CampaignUpdatedEvent {
+  repo_path: string;
+  campaign: CampaignDagView;
+}
 
 /** Mirrors Rust engine::best_of_n::BestOfNUpdatedEvent. */
 export interface BestOfNUpdatedEvent {
@@ -269,6 +376,46 @@ export function createCampaign(
   });
 }
 
+/**
+ * Starts a persisted Campaign DAG in-process. Every node runs preapproved, so
+ * the backend refuses unless `acknowledged` is the user's explicit consent.
+ */
+export function startCampaign(
+  repoPath: string,
+  campaignId: string,
+  acknowledged: boolean,
+): Promise<CampaignDagView> {
+  return invoke<CampaignDagView>("cmd_campaign_start", {
+    repoPath,
+    campaignId,
+    acknowledged,
+  });
+}
+
+export function cancelCampaign(
+  repoPath: string,
+  campaignId: string,
+  nodeId?: string | null,
+): Promise<CampaignDagView> {
+  return invoke<CampaignDagView>("cmd_campaign_cancel", {
+    repoPath,
+    campaignId,
+    ...(nodeId ? { nodeId } : {}),
+  });
+}
+
+export function landCampaign(
+  repoPath: string,
+  campaignId: string,
+  targetBranch?: string | null,
+): Promise<CampaignDagView> {
+  return invoke<CampaignDagView>("cmd_campaign_land", {
+    repoPath,
+    campaignId,
+    ...(targetBranch ? { targetBranch } : {}),
+  });
+}
+
 export function exportCampaignReplayBundle(
   repoPath: string,
   campaignId: string,
@@ -310,11 +457,13 @@ export function promoteBestOfNWinner(
   repoPath: string,
   raceId: string,
   candidateId: string,
+  requireCiPass?: boolean,
 ): Promise<BestOfNPromoteResponse> {
   return invoke<BestOfNPromoteResponse>("cmd_best_of_n_promote", {
     repoPath,
     raceId,
     candidateId,
+    ...(requireCiPass !== undefined ? { requireCiPass } : {}),
   });
 }
 
@@ -350,33 +499,17 @@ export function cancelBestOfNRace(
   });
 }
 
-export function recordBestOfNCandidateRun(
-  repoPath: string,
-  raceId: string,
-  candidateId: string,
-  durationMs: number,
-  costUsd: number,
-  error: string | null = null,
-): Promise<BestOfNRaceView> {
-  return invoke<BestOfNRaceView>("cmd_best_of_n_record_run", {
-    repoPath,
-    raceId,
-    candidateId,
-    durationMs,
-    costUsd,
-    error,
-  });
-}
-
 export function getBestOfNCandidateCompareFiles(
   repoPath: string,
   from: string,
   to: string,
+  worktreePath?: string,
 ): Promise<CompareFiles> {
   return invoke<CompareFiles>("cmd_get_compare_files", {
     repoPath,
     from,
     to,
+    ...(worktreePath ? { worktreePath } : {}),
   });
 }
 
@@ -385,12 +518,14 @@ export function getBestOfNCandidateCompareDiff(
   from: string,
   to: string,
   filePath?: string,
+  worktreePath?: string,
 ): Promise<DiffPayload> {
   return invoke<DiffPayload>("cmd_get_compare_diff", {
     repoPath,
     from,
     to,
     ...(filePath ? { filePath } : {}),
+    ...(worktreePath ? { worktreePath } : {}),
   });
 }
 
@@ -457,19 +592,44 @@ export function formatDurationMs(ms: number): string {
 
 /**
  * Normalizes candidate specifications before invoking `startBestOfNRace`,
- * trimming labels/providers and converting blank model strings to `null`.
+ * trimming labels, trimming/lowercasing and validating providers against
+ * `BEST_OF_N_PROVIDERS` (matching `MaviCandidateLauncher::resolve_backend`),
+ * and converting blank model strings to `null`.
  */
 export function normalizeCandidateSpecs(
-  specs: readonly BestOfNCandidateSpec[],
+  specs: readonly { label: string; provider: string; model: string | null }[],
 ): BestOfNCandidateSpec[] {
   return specs.map((spec) => {
     const trimmedModel = spec.model?.trim() ?? "";
+    const normalizedProvider = spec.provider.trim().toLowerCase();
+    if (!isBestOfNProvider(normalizedProvider)) {
+      throw new Error(
+        `Unsupported Best-of-N provider "${spec.provider.trim() || "(empty)"}". Supported providers: ${BEST_OF_N_PROVIDERS.join(", ")}.`,
+      );
+    }
     return {
       label: spec.label.trim(),
-      provider: spec.provider.trim(),
+      provider: normalizedProvider,
       model: trimmedModel.length > 0 ? trimmedModel : null,
     };
   });
+}
+
+/**
+ * Applies a pushed `CampaignDagView` update to the current campaign list in
+ * place, or prepends the campaign if it was not yet present.
+ */
+export function applyCampaignUpdate(
+  campaigns: readonly CampaignDagView[],
+  updated: CampaignDagView,
+): CampaignDagView[] {
+  let matched = false;
+  const next = campaigns.map((campaign) => {
+    if (campaign.id !== updated.id) return campaign;
+    matched = true;
+    return updated;
+  });
+  return matched ? next : [updated, ...next];
 }
 
 /**

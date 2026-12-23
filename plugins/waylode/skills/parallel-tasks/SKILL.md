@@ -95,3 +95,10 @@ Use when spawning custom worker slices (implementer, adversarial tester, reviewe
 - Any `git push`, force-push, history rewrite, or remote branch deletion.
 - Merging into the default branch (handled by `waylode:commit-and-merge` / `waylode:wrap-up` with explicit plan approval).
 - Deleting or merging a board card the user authored, or resolving an item listed under owner decisions.
+
+## Headless Best-of-N Races (Daemon RPC)
+
+When running competitive Best-of-N candidate races headlessly via `wayloded --listen`:
+- Inspect active races with `waylode_best_of_n_list` and compare candidates (including ephemeral dirty-worktree snapshots) with `waylode_best_of_n_compare`.
+- Start consented races (`claude` / `codex`) with `waylode_best_of_n_start`, record finished external runs (`succeeded`, `failed` or `cancelled`) with `waylode_best_of_n_record_run`, and re-verify candidates with `waylode_best_of_n_verify`. Verification is the repository's own; a race starts from the current HEAD.
+- Promote the winner with `waylode_best_of_n_promote` or cancel / retry losing-lane cleanup with `waylode_best_of_n_cancel` (both require explicit user approval).

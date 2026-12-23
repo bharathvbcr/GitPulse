@@ -30,6 +30,9 @@ pub const STATUS_DEADLINE: Duration = Duration::from_secs(30);
 /// Wall-clock budget for one `devmap preview` call.
 pub const PREVIEW_DEADLINE: Duration = Duration::from_secs(60);
 
+/// Upper wall-clock budget for one `devmap merge-queue-plan --json` call.
+pub const MERGE_QUEUE_PLAN_DEADLINE: Duration = Duration::from_secs(30);
+
 /// Coalesce bursty preview requests for the same `(repo, file)`.
 ///
 /// Matches the live-index watcher debounce: a fixture rewrite storm that
@@ -684,7 +687,7 @@ fn limit_build_threads(cmd: &mut Command) {
 /// [`process::with_unmetered_spawn_rate`]) and bound by [`ReadBudget`] instead.
 /// A verb not named here (a build, `seed`, an `integrate` action) stays on the
 /// git budget.
-const READ_VERBS: [&str; 3] = ["status", "preview", "doctor"];
+const READ_VERBS: [&str; 4] = ["status", "preview", "doctor", "merge-queue-plan"];
 
 /// `devmap` reads in flight at once, across every repository of this process
 /// (the bound is per process, not per user: the git budget's shared record does
@@ -732,6 +735,11 @@ struct ReadsHeld {
     /// only for waiting interactive callers (`waiting_interactive`), and lets a
     /// waiting background caller run when no background child is running.
     waiting_user: usize,
+    /// Background reads waiting for a slot. While one waits and no background
+    /// read is in flight, a user's read leaves it the last free slot. Being
+    /// allowed to run was not enough: a reader that gave its slot back and asked
+    /// again took it before the waiting probe woke, every time.
+    waiting_background: usize,
 }
 
 /// One of the budget's slots, returned on drop.
@@ -766,6 +774,7 @@ impl ReadBudget {
                 total: 0,
                 background: 0,
                 waiting_user: 0,
+                waiting_background: 0,
             }),
             freed: std::sync::Condvar::new(),
         }
@@ -807,9 +816,18 @@ impl ReadBudget {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut waiting = false;
         let outcome = loop {
-            let open = held.total < self.slots
-                && (!background
-                    || (held.background < cap && (held.waiting_user == 0 || held.background == 0)));
+            let open = if background {
+                held.total < self.slots
+                    && held.background < cap
+                    && (held.waiting_user == 0 || held.background == 0)
+            } else {
+                let kept_for_probe = usize::from(
+                    held.waiting_background > 0
+                        && held.background == 0
+                        && self.background_slots > 0,
+                );
+                held.total + kept_for_probe < self.slots
+            };
             if open {
                 break Ok(());
             }
@@ -829,9 +847,13 @@ impl ReadBudget {
                     ),
                 ));
             }
-            if !background && !waiting {
+            if !waiting {
                 waiting = true;
-                held.waiting_user += 1;
+                if background {
+                    held.waiting_background += 1;
+                } else {
+                    held.waiting_user += 1;
+                }
             }
             held = self
                 .freed
@@ -840,8 +862,12 @@ impl ReadBudget {
                 .0;
         };
         if waiting {
-            held.waiting_user -= 1;
-            // Background reads held back by this waiter may run now.
+            if background {
+                held.waiting_background -= 1;
+            } else {
+                held.waiting_user -= 1;
+            }
+            // Reads held back by this waiter may run now.
             self.freed.notify_all();
         }
         outcome?;
@@ -1634,6 +1660,220 @@ pub fn status(repo_path: &str) -> CliStatus {
             deferral: None,
         },
     }
+}
+
+/// Optional flags discovered once per `devmap` binary via `merge-queue-plan --help`.
+#[derive(Debug, Clone, Copy, Default)]
+struct MergeQueueCliCaps {
+    supports_budget_ms: bool,
+    supports_hot_files_file: bool,
+}
+
+fn merge_queue_cli_caps_cache() -> &'static Mutex<HashMap<String, MergeQueueCliCaps>> {
+    static CAPS: OnceLock<Mutex<HashMap<String, MergeQueueCliCaps>>> = OnceLock::new();
+    CAPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn probe_merge_queue_cli_caps(binary: &ResolvedDevmap, repo: &Path) -> MergeQueueCliCaps {
+    if let Ok(cache) = merge_queue_cli_caps_cache().lock() {
+        if let Some(&caps) = cache.get(&binary.path) {
+            return caps;
+        }
+    }
+    let caps = match run_devmap(
+        binary,
+        repo,
+        &["merge-queue-plan", "--help"],
+        None,
+        Duration::from_secs(5),
+    ) {
+        Ok(run) if run.success => {
+            let text = String::from_utf8_lossy(&run.stdout);
+            MergeQueueCliCaps {
+                supports_budget_ms: text.contains("--budget-ms"),
+                supports_hot_files_file: text.contains("--hot-files-file"),
+            }
+        }
+        _ => MergeQueueCliCaps::default(),
+    };
+    if let Ok(mut cache) = merge_queue_cli_caps_cache().lock() {
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(binary.path.clone(), caps);
+    }
+    caps
+}
+
+/// RAII temporary JSON file for passing structured payloads to `devmap` CLI
+/// flags (`--external-conflicts-file`, `--hot-files-file`).
+///
+/// Created exclusively (`create_new(true)`, mode `0600` on Unix) and unlinked
+/// unconditionally in [`Drop`], including on timeout, error, or panic.
+struct ScopedTempJsonFile {
+    path: PathBuf,
+}
+
+impl ScopedTempJsonFile {
+    fn create(prefix: &str, payload: &[u8]) -> Result<Self, CommandError> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+
+        for _ in 0..64 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("{prefix}{pid}-{seq}.json"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(mut file) => {
+                    let guard = Self { path };
+                    file.write_all(payload)
+                        .and_then(|()| file.flush())
+                        .map_err(|e| {
+                            CommandError::from(format!(
+                                "failed to write temporary devmap payload file: {e}"
+                            ))
+                        })?;
+                    return Ok(guard);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(CommandError::from(format!(
+                        "failed to create temporary devmap payload file: {e}"
+                    )));
+                }
+            }
+        }
+        Err("failed to allocate unique temporary devmap payload file".into())
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScopedTempJsonFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Runs `devmap merge-queue-plan --json` against `repo` under a bounded
+/// wall-clock deadline and stdout cap (`STDOUT_CAP`).
+///
+/// Writes any `external_conflicts` (and `hot_files` when supported by the
+/// installed CLI) to temporary files that are unlinked immediately on return,
+/// including on timeout or error paths.
+pub fn merge_queue_plan(
+    repo: &Path,
+    req: &super::serve::MergeQueuePlanRequest,
+    timeout: Duration,
+) -> Result<devmap_query::MergeQueuePlanReport, CommandError> {
+    super::serve::validate_merge_queue_plan_request(req)?;
+    let binary = resolve_binary()?;
+    let caps = if req.budget_ms.is_some() || !req.hot_files.is_empty() {
+        probe_merge_queue_cli_caps(&binary, repo)
+    } else {
+        MergeQueueCliCaps::default()
+    };
+
+    // Pass `--progress never` explicitly before `--` so `run_devmap` does not
+    // append it after `--`, where `devmap merge-queue-plan` would treat
+    // `--progress` and `never` as positional target refs.
+    let mut owned_args: Vec<String> = vec![
+        "merge-queue-plan".to_string(),
+        "--json".to_string(),
+        "--progress".to_string(),
+        "never".to_string(),
+        "--allow-degraded".to_string(),
+    ];
+    if let Some(base_ref) = req
+        .base_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        owned_args.push("--base-ref".to_string());
+        owned_args.push(base_ref.to_string());
+    }
+    if let Some(max_targets) = req.max_targets {
+        owned_args.push("--max-targets".to_string());
+        owned_args.push(max_targets.to_string());
+    }
+    if let Some(limit) = req.limit {
+        owned_args.push("--limit".to_string());
+        owned_args.push(limit.to_string());
+    }
+    if !req.include_merge_tree {
+        owned_args.push("--no-merge-tree".to_string());
+    }
+    if caps.supports_budget_ms {
+        if let Some(budget_ms) = req.budget_ms {
+            owned_args.push("--budget-ms".to_string());
+            owned_args.push(budget_ms.to_string());
+        }
+    }
+
+    // Temp files stay alive strictly for the duration of `run_devmap` and are
+    // unlinked automatically by `ScopedTempJsonFile::drop` on every exit path.
+    let _external_conflicts_file = if !req.external_conflicts.is_empty() {
+        let payload = serde_json::to_vec(&req.external_conflicts).map_err(|e| {
+            CommandError::from(format!("failed to serialize external_conflicts: {e}"))
+        })?;
+        let tmp = ScopedTempJsonFile::create("waylode-mq-conflicts-", &payload)?;
+        owned_args.push("--external-conflicts-file".to_string());
+        owned_args.push(tmp.path().to_string_lossy().into_owned());
+        Some(tmp)
+    } else {
+        None
+    };
+
+    let _hot_files_file = if caps.supports_hot_files_file && !req.hot_files.is_empty() {
+        let payload = serde_json::to_vec(&req.hot_files)
+            .map_err(|e| CommandError::from(format!("failed to serialize hot_files: {e}")))?;
+        let tmp = ScopedTempJsonFile::create("waylode-mq-hotfiles-", &payload)?;
+        owned_args.push("--hot-files-file".to_string());
+        owned_args.push(tmp.path().to_string_lossy().into_owned());
+        Some(tmp)
+    } else {
+        None
+    };
+
+    owned_args.push("--".to_string());
+    owned_args.extend(req.targets.iter().cloned());
+
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let bounded_deadline = timeout.clamp(Duration::from_millis(50), MERGE_QUEUE_PLAN_DEADLINE);
+    let run = run_devmap(&binary, repo, &arg_refs, None, bounded_deadline)?;
+    let stdout = bytes_to_string(run.stdout);
+    let stderr = bytes_to_string(run.stderr);
+
+    // `devmap merge-queue-plan` exits 0 for `clean` (or `degraded` with
+    // `--allow-degraded`) and exits 1 for `conflicts` after emitting the full
+    // JSON report to stdout.
+    if run.success || run.status_code == 1 {
+        if let Ok(report) =
+            serde_json::from_str::<devmap_query::MergeQueuePlanReport>(stdout.trim())
+        {
+            return Ok(report);
+        }
+    }
+
+    Err(failure_detail(
+        &stdout,
+        &stderr,
+        format!("devmap merge-queue-plan exited {}", run.status_code),
+    )
+    .into())
 }
 
 /// `devmap preview --file <path> --content - --json` with the buffer on stdin.
@@ -3269,6 +3509,61 @@ exit 2
         );
     }
 
+    /// The slot a waiting probe is owed goes to it, not to a user's read that
+    /// asks first, and is open to users again once the probe is in or gave up.
+    #[test]
+    fn a_freed_slot_is_kept_for_the_first_waiting_probe() {
+        use crate::engine::process::with_background_processes;
+        let budget: &'static ReadBudget = Box::leak(Box::new(ReadBudget::new(2, 2)));
+        let waiting_probes = || budget.held.lock().unwrap().waiting_background;
+        std::thread::scope(|scope| {
+            let first = budget.admit(Duration::ZERO).expect("a free slot");
+            let second = budget.admit(Duration::ZERO).expect("a free slot");
+            let probe = scope.spawn(|| {
+                with_background_processes(|| {
+                    budget
+                        .admit(crate::test_support::coverage_relaxed(Duration::from_secs(
+                            10,
+                        )))
+                        .map(drop)
+                })
+            });
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(10), || waiting_probes() > 0),
+                "the probe never waited"
+            );
+            {
+                // What a barging reader does: free the slot and ask again before
+                // the probe can wake.
+                let mut held = budget.held.lock().unwrap();
+                held.total -= 1;
+            }
+            std::mem::forget(first);
+            assert!(
+                budget.admit(Duration::ZERO).is_err(),
+                "a user's read took the slot the waiting probe was owed"
+            );
+            budget.freed.notify_all();
+            probe.join().unwrap().expect("the probe is admitted");
+            drop(second);
+        });
+        assert_eq!(waiting_probes(), 0);
+
+        let all: Vec<_> = (0..2)
+            .map(|_| budget.admit(Duration::ZERO).expect("open to users again"))
+            .collect();
+        assert!(with_background_processes(|| budget.admit(Duration::from_millis(1))).is_err());
+        assert_eq!(
+            waiting_probes(),
+            0,
+            "a probe that gave up holds nothing back"
+        );
+        drop(all);
+        let _again: Vec<_> = (0..2)
+            .map(|_| budget.admit(Duration::ZERO).expect("open to users again"))
+            .collect();
+    }
+
     /// A budget shaped as the process's own, leaked so a test can hold slots.
     #[cfg(unix)]
     fn production_shaped_budget() -> &'static ReadBudget {
@@ -3779,6 +4074,158 @@ printf '%s\n' '{"synced_files":2,"deleted_files":0,"cleaned_files":0,"rebased_to
         assert!(
             tokens.starts_with(&["seed", "--sync-delta", "--json"]),
             "unexpected argv: {tokens:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_queue_plan_cli_passes_flags_parses_exit_1_conflicts_and_cleans_temp_file() {
+        let repo = git_repo();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let bin = write_fake_devmap(bin_dir.path());
+        let recorded_path = repo.path().join("recorded_ext_path.txt");
+        let recorded_argv = repo.path().join("recorded_mq.argv");
+
+        let mut conflict_report = devmap_query::MergeQueuePlanReport::degraded(
+            &["lane-a".to_string(), "lane-b".to_string()],
+            Some("deadbeef".to_string()),
+            "",
+        );
+        conflict_report.status = "conflicts".to_string();
+        conflict_report.verified = true;
+        conflict_report.degraded_reason = None;
+        conflict_report.has_conflicts = Some(true);
+        let report_json = serde_json::to_string(&conflict_report).unwrap();
+
+        fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "merge-queue-plan" ] && [ "$2" = "--help" ]; then
+  printf 'Usage: devmap merge-queue-plan [OPTIONS] <TARGETS>...\n  --base-ref <BASE_REF>\n  --budget-ms <MS>\n'
+  exit 0
+fi
+printf '%s\n' "$*" > "{argv}"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--external-conflicts-file" ]; then
+    printf '%s' "$arg" > "{ext_path}"
+    test -f "$arg" || exit 9
+  fi
+  prev="$arg"
+done
+printf '%s\n' '{json}'
+exit 1
+"#,
+                argv = recorded_argv.display(),
+                ext_path = recorded_path.display(),
+                json = report_json,
+            ),
+        )
+        .unwrap();
+
+        let _bound = bind_test_binary(bin.to_string_lossy().into_owned());
+        let mut hot_files = std::collections::BTreeMap::new();
+        hot_files.insert("lane-a".to_string(), vec!["src/a.rs".to_string()]);
+        let req = super::super::serve::MergeQueuePlanRequest {
+            targets: vec!["lane-a".to_string(), "lane-b".to_string()],
+            base_ref: Some("main".to_string()),
+            limit: Some(12),
+            max_targets: Some(16),
+            include_merge_tree: true,
+            external_conflicts: vec![devmap_query::ExternalConflictPair {
+                target_a: "lane-a".to_string(),
+                target_b: "lane-b".to_string(),
+                source: "git_merge_tree".to_string(),
+                paths: vec!["notes.txt".to_string()],
+            }],
+            hot_files,
+            budget_ms: Some(1500),
+        };
+
+        let report =
+            merge_queue_plan(repo.path(), &req, Duration::from_secs(5)).expect("exit 1 conflicts");
+        assert!(report.verified);
+        assert_eq!(report.status, "conflicts");
+        assert_eq!(report.has_conflicts, Some(true));
+
+        let argv = fs::read_to_string(&recorded_argv).expect("argv");
+        assert!(argv.contains("--base-ref main"), "{argv}");
+        assert!(argv.contains("--max-targets 16"), "{argv}");
+        assert!(argv.contains("--limit 12"), "{argv}");
+        assert!(argv.contains("--allow-degraded"), "{argv}");
+        assert!(argv.contains("--budget-ms 1500"), "{argv}");
+        assert!(
+            argv.trim().ends_with("-- lane-a lane-b"),
+            "positional targets must appear strictly after `--` without trailing flags: {argv}"
+        );
+        assert!(
+            !argv.contains("--hot-files-file"),
+            "unsupported --hot-files-file must be omitted: {argv}"
+        );
+
+        let ext_file = fs::read_to_string(&recorded_path).expect("ext path");
+        assert!(
+            !Path::new(ext_file.trim()).exists(),
+            "temporary external-conflicts file must be cleaned up after invocation: {ext_file}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_queue_plan_cli_cleans_temp_file_on_error() {
+        let repo = git_repo();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let bin = write_fake_devmap(bin_dir.path());
+        let recorded_path = repo.path().join("recorded_err_ext_path.txt");
+
+        fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "merge-queue-plan" ] && [ "$2" = "--help" ]; then
+  printf 'Usage: devmap merge-queue-plan [OPTIONS] <TARGETS>...\n'
+  exit 0
+fi
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--external-conflicts-file" ]; then
+    printf '%s' "$arg" > "{ext_path}"
+  fi
+  prev="$arg"
+done
+echo "simulated failure" >&2
+exit 2
+"#,
+                ext_path = recorded_path.display(),
+            ),
+        )
+        .unwrap();
+
+        let _bound = bind_test_binary(bin.to_string_lossy().into_owned());
+        let req = super::super::serve::MergeQueuePlanRequest {
+            targets: vec!["lane-a".to_string(), "lane-b".to_string()],
+            base_ref: Some("main".to_string()),
+            external_conflicts: vec![devmap_query::ExternalConflictPair {
+                target_a: "lane-a".to_string(),
+                target_b: "lane-b".to_string(),
+                source: "git_merge_tree".to_string(),
+                paths: vec!["notes.txt".to_string()],
+            }],
+            ..Default::default()
+        };
+
+        let err = merge_queue_plan(repo.path(), &req, Duration::from_secs(5)).unwrap_err();
+        assert!(
+            err.message().contains("simulated failure"),
+            "{}",
+            err.message()
+        );
+
+        let ext_file = fs::read_to_string(&recorded_path).expect("ext path");
+        assert!(
+            !Path::new(ext_file.trim()).exists(),
+            "temporary external-conflicts file must be cleaned up on error: {ext_file}"
         );
     }
 }

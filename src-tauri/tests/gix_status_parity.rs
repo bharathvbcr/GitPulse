@@ -645,6 +645,18 @@ fn gix_status_matches_git_status_u_z_across_all_cases() {
     );
 }
 
+/// gix skips every entry a sparse checkout leaves out, and git reports an edit to
+/// one that is on disk. So a sparse checkout is git's to answer.
+#[test]
+fn a_sparse_checkout_is_left_to_git() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = sparse_cone(dir.path());
+    assert_eq!(
+        porcelain_v1_z_for_test(&cwd).expect("gix status must not error"),
+        None
+    );
+}
+
 /// Order is part of the output: status lists keep the order they parse, so
 /// gix must list rows as git does (tracked changes by path, then untracked
 /// paths), not merely the same set.

@@ -494,7 +494,7 @@ describe("every op the harness sends is a named, contract-checked constant", () 
   it("the stripper leaves the production items after the test modules of the real harness files", () => {
     const files = harnessProduction();
     // Items that follow a `#[cfg(test)] mod` in their file; the old cut-at-first-test-module dropped them.
-    expect(files.get("mod.rs")).toMatch(/\npub(?:\(crate\))? fn guard_files\b/);
+    expect(files.get("mod.rs")).toMatch(/\npub(?:\(crate\))? fn guard_file\b/);
     expect(files.get("mod.rs")).not.toMatch(/guard_files_with_workers_for_bench/);
     expect(files.get("protocol.rs")).toMatch(/pub struct ScanResult\b/);
     expect(files.get("policy.rs")).toMatch(/pub fn check_file\(/);

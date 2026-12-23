@@ -169,6 +169,41 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
+/// Emits [`engine::land_queue::LAND_QUEUE_TRAIN_EVENT`] updates from the
+/// global [`engine::land_queue::LandQueueRegistry`] onto the Tauri event bus.
+#[cfg(feature = "gui")]
+struct TauriTrainEventSink<R: tauri::Runtime> {
+    app: tauri::AppHandle<R>,
+}
+
+#[cfg(feature = "gui")]
+impl<R: tauri::Runtime> engine::land_queue::TrainEventSink for TauriTrainEventSink<R> {
+    fn emit(&self, event: engine::land_queue::LandQueueTrainEvent) {
+        use tauri::Emitter as _;
+        if let Err(error) = self
+            .app
+            .emit(engine::land_queue::LAND_QUEUE_TRAIN_EVENT, event)
+        {
+            log::debug!(target: "land_queue", "land-queue-train-event not delivered: {error}");
+        }
+    }
+}
+
+/// Attaches the desktop Tauri event sink to the global Land Queue registry.
+#[cfg(feature = "gui")]
+fn attach_land_queue_event_sink<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let receiver = std::sync::Arc::new(TauriTrainEventSink { app: app.clone() });
+    match engine::land_queue::QueuedTrainEventSink::new(receiver) {
+        Ok(sink) => {
+            engine::land_queue::global_land_queue().set_event_sink(Some(std::sync::Arc::new(sink)))
+        }
+        Err(error) => log::error!(
+            target: "land_queue",
+            "live merge-train events are off, because their thread did not start: {error}"
+        ),
+    }
+}
+
 /// Starts the app's host-load sampler, emitting each tick's pulse as
 /// `host-load-pulse`. A platform with no sensor, or no config directory,
 /// logs why and runs without one; Health then reports the sensor dead.
@@ -686,17 +721,28 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             // by it, and after the notification worker it may need exists.
             #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
-            #[cfg(all(unix, not(target_os = "macos")))]
+            attach_land_queue_event_sink(app.handle());
+            #[cfg(not(target_os = "macos"))]
             {
                 if let Some(dir) = path_layout::runtime_dir() {
                     if let desktop::instance::Claim::Primary(primary) =
                         desktop::instance::claim(&dir, desktop::instance::CLAIM_DEADLINE)
                     {
+                        let orchestrate_app = app.handle().clone();
+                        primary.attach_terminal_orchestrate(std::sync::Arc::new(move |call| {
+                            use tauri::Manager as _;
+                            let terminals =
+                                orchestrate_app.state::<crate::terminal::TerminalSessions>();
+                            let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(
+                                orchestrate_app.clone(),
+                            );
+                            crate::terminal::orchestrate::execute(&terminals, &ui, call)
+                        }));
                         let deliver_app = app.handle().clone();
                         primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
                             desktop::serve_agent_deliver(&deliver_app, request)
                         }));
-                        let _ = UNIX_INSTANCE_PRIMARY.set(primary);
+                        let _ = DESKTOP_INSTANCE_PRIMARY.set(primary);
                     }
                 }
             }
@@ -816,7 +862,6 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_list_turn_checkpoints,
             cmd_diff_turn_checkpoint,
             cmd_restore_turn_checkpoint,
-            cmd_non_standard_ref_inventory,
             cmd_reset_preview,
             cmd_search_content,
             cmd_get_language_stats,
@@ -866,6 +911,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_push,
             cmd_merge_branch,
             cmd_restack,
+            cmd_plan_restack,
+            cmd_restack_unavailable,
             cmd_stash_save,
             cmd_repo_operation,
             cmd_note_tab_activated,
@@ -874,6 +921,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_stash_list,
             cmd_stash_show,
             cmd_stash_action,
+            cmd_stash_clear,
             cmd_cherry_pick,
             cmd_revert,
             cmd_reset,
@@ -882,6 +930,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_list_submodules,
             cmd_submodule_change,
             cmd_discard_changes,
+            cmd_preview_clean_untracked,
+            cmd_discard_changes_batch,
             cmd_restore_file_from_commit,
             cmd_github_context,
             cmd_github_runs,
@@ -932,9 +982,16 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_lock_worktree,
             cmd_unlock_worktree,
             cmd_prune_worktree,
+            cmd_move_worktree,
+            cmd_repair_worktree,
             cmd_worktree_merge_teardown,
             cmd_worktree_merge_batch,
             cmd_worktree_merge_queue_plan,
+            cmd_land_queue_status,
+            cmd_post_land_restacks,
+            cmd_undo_post_land_restack,
+            cmd_acknowledge_post_land_restack,
+            cmd_set_post_land_restack,
             cmd_worktree_cow_sync,
             cmd_worktree_routes,
             cmd_worktree_ai_summary,
@@ -1050,7 +1107,6 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_crash_safe_mode_status,
             cmd_crash_safe_mode_clear,
             cmd_ledger_tail,
-            cmd_ledger_status,
             cmd_ledger_sync,
             cmd_task_view,
             cmd_task_scopes,
@@ -1098,12 +1154,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_fleet_record_metrics,
             cmd_markdown_render,
             cmd_docs_refresh,
-            cmd_docs_status,
             cmd_docs_search,
             cmd_docs_broken_links,
             cmd_docs_backlinks,
             cmd_docs_graph,
-            cmd_docs_rename,
             cmd_move_path,
             cmd_delete_path,
             cmd_mcp_info,
@@ -1219,11 +1273,12 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             engine::best_of_n::cmd_best_of_n_verify,
             engine::best_of_n::cmd_best_of_n_compare,
             engine::best_of_n::cmd_best_of_n_cancel,
-            engine::best_of_n::cmd_best_of_n_record_run,
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,
+            campaigns::commands::cmd_campaign_start,
+            campaigns::commands::cmd_campaign_cancel,
+            campaigns::commands::cmd_campaign_land,
             campaigns::commands::cmd_campaign_export_replay,
-            engine::research_runtime::cmd_research_runtime_status,
             ledger::transcript_fts::cmd_transcript_fts_search,
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,
@@ -1235,7 +1290,6 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_isolation_enforce_floor,
             cmd_isolation_reconcile_lanes,
             cmd_isolation_egress_log,
-            cmd_isolation_resign_and_push_lane,
             desktop::awake::commands::cmd_awake_status,
             desktop::awake::commands::cmd_awake_start,
             desktop::awake::commands::cmd_awake_extend,
@@ -1256,8 +1310,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
-                #[cfg(all(unix, not(target_os = "macos")))]
-                if let Some(primary) = UNIX_INSTANCE_PRIMARY.get() {
+                #[cfg(not(target_os = "macos"))]
+                if let Some(primary) = DESKTOP_INSTANCE_PRIMARY.get() {
                     primary.shutdown();
                 }
                 if let Some(reaper) = app.try_state::<idle_trim::RuntimeResourceReaper>() {
@@ -1272,6 +1326,6 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
         });
 }
 
-#[cfg(all(feature = "gui", unix, not(target_os = "macos")))]
-static UNIX_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
+#[cfg(all(feature = "gui", not(target_os = "macos")))]
+static DESKTOP_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
     std::sync::OnceLock::new();

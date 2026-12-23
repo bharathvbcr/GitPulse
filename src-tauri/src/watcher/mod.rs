@@ -6,6 +6,7 @@ mod ancestors;
 /// The door `benches/watcher.rs` measures the event classifier through.
 #[doc(hidden)]
 pub mod bench_seam;
+pub(crate) mod budget_controller;
 pub(crate) mod common_dir_hub;
 pub mod debouncer;
 pub(crate) mod filter;
@@ -134,13 +135,20 @@ pub struct WatcherState {
     /// watches installed via [`scan_watch::install`]) onto 1 native stream per
     /// shared parent directory.
     mux: Arc<multiplexer::WorktreeWatchMultiplexer>,
+    /// Shared priority-tiered budget controller coordinating Tier 1 foreground
+    /// tab, Tier 2 background tab, and Tier 3 scan-watch budgets and Linux
+    /// descriptor reclamation.
+    controller: Arc<budget_controller::WatcherBudgetController>,
 }
 
 impl Default for WatcherState {
     fn default() -> Self {
+        let mux = multiplexer::WorktreeWatchMultiplexer::new();
+        let controller = Arc::clone(mux.controller());
         Self {
             sessions: std::sync::Arc::new(Mutex::new(HashMap::new())),
-            mux: multiplexer::WorktreeWatchMultiplexer::new(),
+            mux,
+            controller,
         }
     }
 }
@@ -343,6 +351,24 @@ impl WatcherState {
         Arc::clone(&self.mux)
     }
 
+    /// Shared [`budget_controller::WatcherBudgetController`] coordinating
+    /// priority tiers across `WatcherState`, `ScanWatches`, and
+    /// `WorktreeWatchMultiplexer`.
+    pub(crate) fn controller(&self) -> Arc<budget_controller::WatcherBudgetController> {
+        Arc::clone(&self.controller)
+    }
+
+    /// Marks `key` (a canonical worktree path) as the active Tier 1 foreground
+    /// tab, demoting other open tabs to Tier 2.
+    #[allow(dead_code)]
+    pub(crate) fn set_foreground_tab(&self, key: Option<&str>) {
+        self.controller.set_foreground(key.map(ToOwned::to_owned));
+        if let Some(active) = key {
+            self.mux
+                .set_tab_tier(active, budget_controller::WatchTier::ForegroundTab);
+        }
+    }
+
     /// Number of active multiplexed native stream groups used by tab watches
     /// in this state.
     pub(crate) fn stream_count(&self) -> usize {
@@ -498,10 +524,16 @@ impl IgnoreRules {
         }
     }
 
+    /// Folded, `/`-separated ignored directory prefixes discovered by
+    /// [`Self::load`].
+    pub(crate) fn prefixes(&self) -> &HashSet<String> {
+        &self.prefixes
+    }
+
     /// One bounded `git ls-files` for directories the ignore rules already cover.
     /// A failed or truncated query keeps the built-in build-dir names and
     /// records why: it does not pretend the tree was scanned and found clean.
-    fn load(repo: &Path) -> Self {
+    pub(crate) fn load(repo: &Path) -> Self {
         match git_text_with_timeout(
             repo,
             &[

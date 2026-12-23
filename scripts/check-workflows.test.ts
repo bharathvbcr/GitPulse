@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { GATES } from "./ci-local.mjs";
+import { inspectHeadlessProvisioningContract } from "./check-release-assets.mjs";
 import {
   INSTALL_HINT,
   checkoutsPersistingCredentials,
@@ -1338,5 +1339,24 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     expect(text).toContain("sha256sum -c -");
     expect(workflowPolicyFindings(dir)).toEqual([]);
     expect(workflowsMissingPermissions(dir)).toEqual([]);
+  });
+
+  it("aligns DEFAULT_OCI_IMAGE, headless-release.yml :latest tag rules, release.yml suite assets, bootstrap.sh, cloud-init.yaml, Containerfile.headless, and sidecar-pins.json", () => {
+    const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    const headlessWf = readFileSync(path.join(dir, "headless-release.yml"), "utf8");
+    expect(headlessWf).toContain("images: ghcr.io/bharathvbcr/waylode-headless");
+    expect(headlessWf).toContain("type=semver,pattern={{version}}");
+    expect(headlessWf).toContain("type=semver,pattern={{major}}.{{minor}}");
+    expect(headlessWf).toContain(
+      "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
+    );
+    expect(headlessWf).not.toContain("{{is_default_branch}}");
+    expect(headlessWf).not.toContain("waylode-headless-*.tar.gz");
+    expect(workflowPolicyFindings(dir)).toEqual([]);
+    expect(workflowsMissingPermissions(dir)).toEqual([]);
+
+    const contract = inspectHeadlessProvisioningContract();
+    expect(contract.violations).toEqual([]);
+    expect(contract.ok).toBe(true);
   });
 });

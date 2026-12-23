@@ -6,10 +6,13 @@ import {
   checkoutPullRequestInPlace,
   describePrAction,
   describePrWorktree,
+  mapReviewCommentSide,
+  mapReviewCommentsToGitHub,
   openPullRequestWorktree,
   type PrWorktreeOpened,
 } from "./prActions";
 import type { PullRequestDetail } from "./types";
+import type { ReviewComment } from "../diff/reviewComments";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("../ipc/invoke", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
@@ -78,6 +81,111 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Request changes on #7 Add search?");
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
+  });
+
+  it("includes inline comment count, repo slug, and pinned short SHA in review confirmation", () => {
+    const confirmation = describePrAction(
+      {
+        kind: "review",
+        number: 7,
+        verdict: "request_changes",
+        body: "",
+        commit_id: "6b162b8ea8901228e2e6eca384eed34c40fbf3a7",
+        comments: [
+          { path: "src/auth.ts", line: 11, side: "RIGHT", body: "Use typed DomainError" },
+          { path: "src/auth.ts", line: 18, side: "RIGHT", body: "Guard empty payload" },
+        ],
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(confirmation.title).toBe("Submit Review");
+    expect(confirmation.message).toContain("Includes 2 inline comments pinned to 6b162b8.");
+    expect(confirmation.message).toContain("No summary text.");
+    expect(confirmation.message).toContain("published on GitHub (acme/gitpulse)");
+    expect(confirmation.destructive).toBe(false);
+
+    const single = describePrAction(
+      {
+        kind: "review",
+        number: 7,
+        verdict: "comment",
+        body: "Looks close",
+        commit_id: pr.head_oid,
+        comments: [{ path: "src/auth.ts", line: 9, side: "LEFT", body: "Why removed?" }],
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(single.message).toContain("Includes 1 inline comment pinned to ccccccc.");
+    expect(single.message).toContain("Review text:\nLooks close");
+  });
+});
+
+describe("mapReviewCommentsToGitHub", () => {
+  it("maps old to LEFT, new and ctx to RIGHT, and expands multi-line ranges", () => {
+    expect(mapReviewCommentSide("old")).toBe("LEFT");
+    expect(mapReviewCommentSide("new")).toBe("RIGHT");
+    expect(mapReviewCommentSide("ctx")).toBe("RIGHT");
+
+    const comments: ReviewComment[] = [
+      {
+        id: "1",
+        scopeKey: "pr:/repo:7:abc",
+        filePath: "src/auth.ts",
+        startLine: 9,
+        endLine: 9,
+        side: "old",
+        snippet: "- old line",
+        note: "Why remove this check?",
+        createdAt: 1,
+      },
+      {
+        id: "2",
+        scopeKey: "pr:/repo:7:abc",
+        filePath: "src/auth.ts",
+        startLine: 11,
+        endLine: 11,
+        side: "new",
+        snippet: "+ new line",
+        note: "Use typed error",
+        createdAt: 2,
+      },
+      {
+        id: "3",
+        scopeKey: "pr:/repo:7:abc",
+        filePath: "src/auth.ts",
+        startLine: 14,
+        endLine: 16,
+        side: "ctx",
+        snippet: " context",
+        note: "Extract helper for this range",
+        createdAt: 3,
+      },
+    ];
+
+    expect(mapReviewCommentsToGitHub(comments)).toEqual([
+      {
+        path: "src/auth.ts",
+        line: 9,
+        side: "LEFT",
+        body: "Why remove this check?",
+      },
+      {
+        path: "src/auth.ts",
+        line: 11,
+        side: "RIGHT",
+        body: "Use typed error",
+      },
+      {
+        path: "src/auth.ts",
+        start_line: 14,
+        start_side: "RIGHT",
+        line: 16,
+        side: "RIGHT",
+        body: "Extract helper for this range",
+      },
+    ]);
   });
 });
 

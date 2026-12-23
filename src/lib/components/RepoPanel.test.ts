@@ -204,6 +204,15 @@ describe("RepoPanel fetch options bar", () => {
     expect(source).toContain("repoStore.fetch(fetchRemote || undefined, undefined, options)");
   });
 
+  it("offers deepen and unshallow only for a named remote", () => {
+    // `git fetch --all` does not pass depth options on to each remote's fetch.
+    expect(source).toContain('const fetchDepthAvailable = $derived(fetchRemote !== "")');
+    expect(source).toContain("fetchUnshallow || !fetchDepthAvailable ? null : parseFetchDeepen(fetchDeepen)");
+    expect(source).toContain("unshallow: fetchUnshallow && fetchDepthAvailable");
+    expect(source).toContain("disabled={busy !== null || !fetchDepthAvailable || fetchUnshallow}");
+    expect(source).toContain("disabled={busy !== null || !fetchDepthAvailable}");
+  });
+
   it("offers Prune tags only for one remote, and starts with it off and disabled", () => {
     const { body } = render(RepoPanel);
     expect(body).toContain("Choose one remote to prune tags");
@@ -230,5 +239,31 @@ describe("RepoPanel fetch options bar", () => {
     expect(parseFetchDeepen("1.5")).toBe("invalid");
     expect(parseFetchDeepen(String(MAX_FETCH_DEEPEN + 1))).toBe("invalid");
     expect(parseFetchDeepen("abc")).toBe("invalid");
+  });
+});
+
+describe("RepoPanel stash staged-only and bulk clear", () => {
+  it("renders the Staged changes only checkbox and Clear all button", () => {
+    const { body } = render(RepoPanel);
+    expect(body).toContain("Staged changes only");
+    expect(body).toContain("Clear all");
+  });
+
+  it("clears and disables includeUntracked and keepIndex when stagedOnly is checked, and resets on repo switch", () => {
+    expect(source).toContain("stagedOnly = false;");
+    expect(source).toContain("staged_only: stagedOnly,");
+    expect(source).toContain("disabled={busy !== null || stagedOnly}");
+    const resetBlock = source.slice(
+      source.indexOf("function resetForRepository("),
+      source.indexOf("function previewStash("),
+    );
+    expect(resetBlock).toContain("armed = null;");
+    expect(resetBlock).toContain("stagedOnly = false;");
+  });
+
+  it("arms bulk clear before calling repoStore.stashClear and disables it when failed or empty", () => {
+    expect(source).toContain('{ kind: "stash-clear"; key: string; topOid: string }');
+    expect(source).toContain("repoStore.stashClear(top.oid)");
+    expect(source).toContain("disabled={busy !== null || stashFailed || stashEntries.length === 0}");
   });
 });

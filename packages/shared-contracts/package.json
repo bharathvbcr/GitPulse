@@ -1,7 +1,7 @@
 {
   "name": "@bharathvbcr/shared-contracts",
-  "version": "1.1.0",
-  "description": "Versioned shared wire schemas, storage format versions, and DevMap MCP tool names for DevCouncil, Manvi, and Waylode (GitPulse).",
+  "version": "1.2.0",
+  "description": "Versioned shared wire schemas, storage format versions, release-train manifest, and DevMap MCP tool names for DevCouncil, Manvi, and Waylode (GitPulse).",
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "exports": {
@@ -9,6 +9,7 @@
     "./manifest.json": "./manifest.json",
     "./serve.ops.schema.json": "./serve.ops.schema.json",
     "./schema-versions/v1.json": "./schema-versions/v1.json",
+    "./release-train/v1.json": "./release-train/v1.json",
     "./devmap-tools.json": "./devmap-tools.json"
   },
   "files": [
@@ -16,6 +17,7 @@
     "index.mjs",
     "manifest.json",
     "devmap-tools.json",
+    "release-train/v1.json",
     "schema-versions/v1.json",
     "serve.ops.schema.json"
   ]

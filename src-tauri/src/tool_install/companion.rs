@@ -25,6 +25,43 @@ use std::path::{Path, PathBuf};
 /// sibling binary resolution.
 pub const WAYLODE_BIN_DIR_ENV: &str = "WAYLODE_BIN_DIR";
 
+/// Canonical environment variable pointing to the static Linux `manvi-proxy-bridge` binary.
+pub const MANVI_PROXY_BRIDGE_BINARY_ENV: &str = "MANVI_PROXY_BRIDGE_BINARY";
+
+/// Legacy/compatibility alias for [`MANVI_PROXY_BRIDGE_BINARY_ENV`].
+pub const MANVI_PROXY_BRIDGE_BIN_ENV: &str = "MANVI_PROXY_BRIDGE_BIN";
+
+/// Explicit override environment variables for `manvi-proxy-bridge` in canonical precedence order.
+pub const MANVI_PROXY_BRIDGE_ENVS: &[&str] =
+    &[MANVI_PROXY_BRIDGE_BINARY_ENV, MANVI_PROXY_BRIDGE_BIN_ENV];
+
+/// How the Linux `manvi-proxy-bridge` helper binary was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyBridgeSource {
+    ExplicitEnv,
+    ManviSibling,
+    WaylodeBinDir,
+}
+
+/// A resolved `manvi-proxy-bridge` binary and which precedence rung satisfied it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProxyBridge {
+    pub path: String,
+    pub source: ProxyBridgeSource,
+}
+
+/// Failure modes for resolving the Linux `manvi-proxy-bridge` helper binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyBridgeResolveError {
+    /// An explicit override env var was set, but its target is relative,
+    /// missing, or not executable. Callers must fail closed.
+    InvalidExplicitEnv(CompanionResolveError),
+    /// A candidate file was found on disk but is not executable.
+    NotExecutable { path: String },
+    /// No bridge binary was found beside `manvi` or in `WAYLODE_BIN_DIR`.
+    NotFound { searched_dir: Option<String> },
+}
+
 /// How a companion binary was resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompanionSource {
@@ -264,6 +301,98 @@ pub(crate) fn resolve_companion_with(
         CompanionResolveError::NotFound {
             bin_name: query.bin_name.to_string(),
         }
+    })
+}
+
+/// Resolves the static Linux `manvi-proxy-bridge` helper binary using the
+/// canonical precedence order shared by `wl doctor` and the `manvi serve`
+/// sidecar handoff:
+///
+/// 1. `MANVI_PROXY_BRIDGE_BINARY` (canonical), then `MANVI_PROXY_BRIDGE_BIN`
+///    (compatibility alias) — fails closed if the first non-empty variable is
+///    relative, missing, or not executable, without falling through.
+/// 2. Sibling next to `manvi_path` (and its canonicalized target), when
+///    `manvi_path` has an absolute parent directory.
+/// 3. Validated absolute `WAYLODE_BIN_DIR` (relative values are ignored).
+pub fn resolve_manvi_proxy_bridge(
+    manvi_path: Option<&str>,
+) -> Result<ResolvedProxyBridge, ProxyBridgeResolveError> {
+    for &key in MANVI_PROXY_BRIDGE_ENVS {
+        if let Ok(explicit) = std::env::var(key) {
+            if !explicit.is_empty() {
+                if !Path::new(&explicit).is_absolute() {
+                    return Err(ProxyBridgeResolveError::InvalidExplicitEnv(
+                        CompanionResolveError::InvalidExplicitEnv {
+                            var: key.to_string(),
+                            value: explicit.clone(),
+                            message: format!(
+                                "{key} is set to {explicit}, but that path must be absolute"
+                            ),
+                        },
+                    ));
+                }
+                let path = validate_explicit_binary(key, &explicit)
+                    .map_err(ProxyBridgeResolveError::InvalidExplicitEnv)?;
+                return Ok(ResolvedProxyBridge {
+                    path,
+                    source: ProxyBridgeSource::ExplicitEnv,
+                });
+            }
+        }
+    }
+
+    let mut candidate_dirs: Vec<(PathBuf, ProxyBridgeSource)> = Vec::new();
+    if let Some(manvi) = manvi_path {
+        let manvi_pb = PathBuf::from(manvi);
+        if let Some(parent) = manvi_pb.parent().filter(|p| p.is_absolute()) {
+            candidate_dirs.push((parent.to_path_buf(), ProxyBridgeSource::ManviSibling));
+        }
+        if let Ok(real_manvi) = std::fs::canonicalize(&manvi_pb) {
+            if let Some(parent) = real_manvi.parent().filter(|p| p.is_absolute()) {
+                if !candidate_dirs.iter().any(|(d, _)| d == parent) {
+                    candidate_dirs.push((parent.to_path_buf(), ProxyBridgeSource::ManviSibling));
+                }
+            }
+        }
+    }
+    if let Some(bin_dir) = waylode_bin_dir() {
+        if !candidate_dirs.iter().any(|(d, _)| d == &bin_dir) {
+            candidate_dirs.push((bin_dir, ProxyBridgeSource::WaylodeBinDir));
+        }
+    }
+
+    let mut candidate_names: Vec<&str> = Vec::with_capacity(2);
+    if cfg!(target_arch = "x86_64") {
+        candidate_names.push("manvi-proxy-bridge-linux-amd64");
+    } else if cfg!(target_arch = "aarch64") {
+        candidate_names.push("manvi-proxy-bridge-linux-arm64");
+    }
+    candidate_names.push("manvi-proxy-bridge");
+
+    let mut non_exec_found: Option<PathBuf> = None;
+    for (dir, source) in &candidate_dirs {
+        for name in &candidate_names {
+            let cand = dir.join(name);
+            if process::is_executable_file(&cand) {
+                return Ok(ResolvedProxyBridge {
+                    path: cand.to_string_lossy().into_owned(),
+                    source: *source,
+                });
+            }
+            if non_exec_found.is_none() && cand.is_file() {
+                non_exec_found = Some(cand);
+            }
+        }
+    }
+
+    if let Some(non_exec) = non_exec_found {
+        return Err(ProxyBridgeResolveError::NotExecutable {
+            path: non_exec.to_string_lossy().into_owned(),
+        });
+    }
+
+    Err(ProxyBridgeResolveError::NotFound {
+        searched_dir: candidate_dirs.first().map(|(d, _)| d.display().to_string()),
     })
 }
 
@@ -521,5 +650,93 @@ mod tests {
         let mut restore = fs::metadata(&ro_dir).expect("meta").permissions();
         restore.set_mode(0o755);
         fs::set_permissions(&ro_dir, restore).expect("restore 0755");
+    }
+
+    #[test]
+    fn resolve_manvi_proxy_bridge_enforces_precedence_and_fail_closed_rules() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manvi_dir = tmp.path().join("manvi-dir");
+        let waylode_dir = tmp.path().join("waylode-dir");
+        let override_dir = tmp.path().join("override-dir");
+
+        let manvi_bin = write_exec(&manvi_dir, "manvi");
+        let manvi_str = manvi_bin.to_string_lossy().into_owned();
+        let waylode_bridge = write_exec(&waylode_dir, "manvi-proxy-bridge");
+        let canonical_bridge = write_exec(&override_dir, "canonical-bridge");
+        let alias_bridge = write_exec(&override_dir, "alias-bridge");
+
+        // Absolute WAYLODE_BIN_DIR resolves when no env override or sibling exists.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove(MANVI_PROXY_BRIDGE_BINARY_ENV)
+                .remove(MANVI_PROXY_BRIDGE_BIN_ENV)
+                .set(WAYLODE_BIN_DIR_ENV, &waylode_dir);
+            let res = resolve_manvi_proxy_bridge(Some(&manvi_str)).expect("waylode dir");
+            assert_eq!(res.source, ProxyBridgeSource::WaylodeBinDir);
+            assert_eq!(res.path, waylode_bridge.to_string_lossy());
+        }
+
+        // Relative WAYLODE_BIN_DIR is ignored.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove(MANVI_PROXY_BRIDGE_BINARY_ENV)
+                .remove(MANVI_PROXY_BRIDGE_BIN_ENV)
+                .set(WAYLODE_BIN_DIR_ENV, "./waylode-dir");
+            assert!(matches!(
+                resolve_manvi_proxy_bridge(Some(&manvi_str)),
+                Err(ProxyBridgeResolveError::NotFound { .. })
+            ));
+        }
+
+        // Sibling next to manvi beats WAYLODE_BIN_DIR.
+        let sibling_bridge = write_exec(&manvi_dir, "manvi-proxy-bridge");
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove(MANVI_PROXY_BRIDGE_BINARY_ENV)
+                .remove(MANVI_PROXY_BRIDGE_BIN_ENV)
+                .set(WAYLODE_BIN_DIR_ENV, &waylode_dir);
+            let res = resolve_manvi_proxy_bridge(Some(&manvi_str)).expect("sibling");
+            assert_eq!(res.source, ProxyBridgeSource::ManviSibling);
+            assert_eq!(res.path, sibling_bridge.to_string_lossy());
+        }
+
+        // Valid MANVI_PROXY_BRIDGE_BIN works when canonical is unset.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove(MANVI_PROXY_BRIDGE_BINARY_ENV)
+                .set(MANVI_PROXY_BRIDGE_BIN_ENV, &alias_bridge)
+                .set(WAYLODE_BIN_DIR_ENV, &waylode_dir);
+            let res = resolve_manvi_proxy_bridge(Some(&manvi_str)).expect("alias");
+            assert_eq!(res.source, ProxyBridgeSource::ExplicitEnv);
+            assert_eq!(res.path, alias_bridge.to_string_lossy());
+        }
+
+        // Canonical MANVI_PROXY_BRIDGE_BINARY beats MANVI_PROXY_BRIDGE_BIN.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(MANVI_PROXY_BRIDGE_BINARY_ENV, &canonical_bridge)
+                .set(MANVI_PROXY_BRIDGE_BIN_ENV, &alias_bridge)
+                .set(WAYLODE_BIN_DIR_ENV, &waylode_dir);
+            let res = resolve_manvi_proxy_bridge(Some(&manvi_str)).expect("canonical");
+            assert_eq!(res.source, ProxyBridgeSource::ExplicitEnv);
+            assert_eq!(res.path, canonical_bridge.to_string_lossy());
+        }
+
+        // Invalid MANVI_PROXY_BRIDGE_BINARY fails closed even when alias and sibling are valid.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(MANVI_PROXY_BRIDGE_BINARY_ENV, "/no/such/canonical-bridge")
+                .set(MANVI_PROXY_BRIDGE_BIN_ENV, &alias_bridge)
+                .set(WAYLODE_BIN_DIR_ENV, &waylode_dir);
+            let err = resolve_manvi_proxy_bridge(Some(&manvi_str))
+                .expect_err("invalid canonical must fail closed");
+            assert!(matches!(
+                err,
+                ProxyBridgeResolveError::InvalidExplicitEnv(
+                    CompanionResolveError::InvalidExplicitEnv { ref var, .. }
+                ) if var == MANVI_PROXY_BRIDGE_BINARY_ENV
+            ));
+        }
     }
 }

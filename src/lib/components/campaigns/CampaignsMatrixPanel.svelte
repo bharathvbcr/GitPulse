@@ -5,6 +5,7 @@
   import { onMount, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import {
+    AlertTriangle,
     Award,
     Copy,
     Download,
@@ -20,11 +21,16 @@
     X,
     XCircle,
   } from "@lucide/svelte";
+  import { fade, scale } from "svelte/transition";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import {
     applyBestOfNRaceUpdate,
+    BEST_OF_N_PROVIDERS,
+    applyCampaignUpdate,
     BEST_OF_N_UPDATED_EVENT,
+    CAMPAIGN_UPDATED_EVENT,
     cancelBestOfNRace,
+    cancelCampaign,
     compareBestOfNRace,
     computeCampaignDagLayers,
     createCampaign,
@@ -33,6 +39,8 @@
     formatPromotionOutcome,
     getBestOfNCandidateCompareDiff,
     getBestOfNCandidateCompareFiles,
+    getCandidatePromotionState,
+    landCampaign,
     listBestOfNRaces,
     listCampaigns,
     MAX_RACE_CANDIDATES,
@@ -40,6 +48,7 @@
     normalizeCandidateSpecs,
     promoteBestOfNWinner,
     startBestOfNRace,
+    startCampaign,
     syncMatrixWithRaceUpdate,
     uncommittedLabel,
     verifyBestOfNCandidate,
@@ -48,6 +57,7 @@
     type BestOfNUpdatedEvent,
     type CampaignDagView,
     type CampaignNodeSpec,
+    type CampaignUpdatedEvent,
     type ComparisonMatrix,
     type ComparisonRow,
     type ReplayBundleExport,
@@ -55,11 +65,15 @@
   import { canCancelRace, confirmCancelRace, savedLaneNotes } from "../../campaigns/retiredLanes";
   import type { CompareFiles } from "../../diff/compareTypes";
   import { createListenerTracker } from "../../dom/listenerTracker";
+  import { portal } from "../../dom/portal";
   import { isTauri } from "../../platform";
   import type { DiffPayload } from "../../repos/storeTypes";
   import { currentRepoPath } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
+  import { trapFocus } from "../../ui/focusTrap";
   import { formatError } from "../../ui/formatError";
+  import { LAYERS } from "../../ui/layers";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import Checkbox from "../Checkbox.svelte";
 
   let {
@@ -80,6 +94,7 @@
   let inspectedCandidateLabel = $state<string>("");
   let inspectedBranch = $state<string>("");
   let inspectedBaseOid = $state<string>("");
+  let inspectedWorktreePath = $state<string | null>(null);
   let inspectedFiles = $state<CompareFiles | null>(null);
   let inspectedSelectedFile = $state<string | null>(null);
   let inspectedDiff = $state<DiffPayload | null>(null);
@@ -95,6 +110,12 @@
   // Campaign creator state
   let campTitle = $state("");
   let campMaxParallel = $state(2);
+  // Per-campaign consent: every node agent runs preapproved, so each start
+  // needs its own explicit tick. Cleared before awaiting so it never carries over.
+  let campaignConsent = $state(false);
+  let startingCampaignId = $state<string | null>(null);
+  let cancellingCampaignKey = $state<string | null>(null);
+  let landingCampaignId = $state<string | null>(null);
   let draftNodes = $state<CampaignNodeSpec[]>([
     { id: "impl", title: "Implement change", task_id: null, depends_on: [], launcher: "claude", role: "author" },
     { id: "verify", title: "Adversarial review", task_id: null, depends_on: ["impl"], launcher: "codex", role: "verifier" },
@@ -110,6 +131,21 @@
     { label: "Claude Sonnet", provider: "claude", model: "sonnet" },
     { label: "Codex", provider: "codex", model: null },
   ]);
+
+  interface PendingPromotion {
+    raceId: string;
+    raceTitle: string;
+    baseOid: string;
+    candidateId: string;
+    candidateLabel: string;
+    branch: string;
+    dirtyFiles: number;
+    losingCount: number;
+    overrideCi: boolean;
+  }
+
+  let pendingPromotion = $state<PendingPromotion | null>(null);
+  let overrideCiConfirmed = $state(false);
 
   let refreshGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
@@ -131,8 +167,14 @@
     verifyingKey = null;
     comparingRaceId = null;
     cancellingRaceId = null;
+    startingCampaignId = null;
+    cancellingCampaignKey = null;
+    landingCampaignId = null;
+    campaignConsent = false;
     loading = false;
     busy = false;
+    pendingPromotion = null;
+    overrideCiConfirmed = false;
     closeDiffInspector();
   }
 
@@ -190,6 +232,13 @@
     }
   }
 
+  function handleCampaignUpdated(payload: CampaignUpdatedEvent) {
+    const repo = $currentRepoPath;
+    const eventRepo = payload.repo_path || payload.campaign.repo_path;
+    if (!repo || eventRepo !== repo) return;
+    campaigns = applyCampaignUpdate(campaigns, payload.campaign);
+  }
+
   function handleBestOfNUpdated(payload: BestOfNUpdatedEvent) {
     const repo = $currentRepoPath;
     const eventRepo = payload.repo_path || payload.race.repo_path;
@@ -201,6 +250,12 @@
       inspectedRaceId === payload.race.id
     ) {
       closeDiffInspector();
+    }
+    if (
+      (payload.race.status === "cancelled" || payload.race.status === "promoted") &&
+      pendingPromotion?.raceId === payload.race.id
+    ) {
+      closePromoteDialog(true);
     }
     if (payload.race.status === "ready_for_selection") {
       void refreshMatrixForEvent(repo, payload.race.id);
@@ -226,6 +281,11 @@
     if (isTauri()) {
       void listen<BestOfNUpdatedEvent>(BEST_OF_N_UPDATED_EVENT, (event) => {
         handleBestOfNUpdated(event.payload);
+      })
+        .then((unlisten) => listeners.track(unlisten))
+        .catch(() => {});
+      void listen<CampaignUpdatedEvent>(CAMPAIGN_UPDATED_EVENT, (event) => {
+        handleCampaignUpdated(event.payload);
       })
         .then((unlisten) => listeners.track(unlisten))
         .catch(() => {});
@@ -258,15 +318,24 @@
     event.preventDefault();
     const repo = $currentRepoPath;
     if (!repo || !campTitle.trim()) return;
+    const acknowledged = campaignConsent;
+    campaignConsent = false;
     busy = true;
     error = null;
     notice = null;
     try {
       const created = await createCampaign(repo, campTitle.trim(), Math.max(1, campMaxParallel), draftNodes);
       if ($currentRepoPath !== repo) return;
-      campaigns = [created, ...campaigns];
+      campaigns = applyCampaignUpdate(campaigns, created);
       campTitle = "";
-      notice = `Launched campaign "${created.title}" (${created.nodes.length} nodes).`;
+      if (acknowledged) {
+        const started = await startCampaign(repo, created.id, acknowledged);
+        if ($currentRepoPath !== repo) return;
+        campaigns = applyCampaignUpdate(campaigns, started);
+        notice = `Started campaign "${started.title}" (${started.nodes.length} nodes).`;
+      } else {
+        notice = `Created campaign draft "${created.title}" (${created.nodes.length} nodes). Confirm launch consent and click Start to run.`;
+      }
     } catch (err) {
       if ($currentRepoPath === repo) {
         error = formatError(err);
@@ -274,6 +343,83 @@
     } finally {
       if ($currentRepoPath === repo) {
         busy = false;
+      }
+    }
+  }
+
+  async function handleStartCampaign(campaignId: string) {
+    const repo = $currentRepoPath;
+    if (!repo || !campaignConsent) return;
+    const acknowledged = campaignConsent;
+    campaignConsent = false;
+    busy = true;
+    startingCampaignId = campaignId;
+    error = null;
+    notice = null;
+    try {
+      const started = await startCampaign(repo, campaignId, acknowledged);
+      if ($currentRepoPath !== repo) return;
+      campaigns = applyCampaignUpdate(campaigns, started);
+      notice = `Started campaign "${started.title}" (${started.nodes.length} nodes).`;
+    } catch (err) {
+      if ($currentRepoPath === repo) {
+        error = formatError(err);
+      }
+    } finally {
+      if ($currentRepoPath === repo) {
+        busy = false;
+        startingCampaignId = null;
+      }
+    }
+  }
+
+  async function handleCancelCampaign(campaignId: string, nodeId?: string) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    const key = nodeId ? `${campaignId}:${nodeId}` : campaignId;
+    busy = true;
+    cancellingCampaignKey = key;
+    error = null;
+    notice = null;
+    try {
+      const cancelled = await cancelCampaign(repo, campaignId, nodeId ?? null);
+      if ($currentRepoPath !== repo) return;
+      campaigns = applyCampaignUpdate(campaigns, cancelled);
+      notice = nodeId
+        ? `Cancelled node "${nodeId}" in campaign "${cancelled.title}".`
+        : `Cancelled campaign "${cancelled.title}".`;
+    } catch (err) {
+      if ($currentRepoPath === repo) {
+        error = formatError(err);
+      }
+    } finally {
+      if ($currentRepoPath === repo) {
+        busy = false;
+        cancellingCampaignKey = null;
+      }
+    }
+  }
+
+  async function handleLandCampaign(campaignId: string) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    busy = true;
+    landingCampaignId = campaignId;
+    error = null;
+    notice = null;
+    try {
+      const landed = await landCampaign(repo, campaignId);
+      if ($currentRepoPath !== repo) return;
+      campaigns = applyCampaignUpdate(campaigns, landed);
+      notice = `Landed verified campaign "${landed.title}".`;
+    } catch (err) {
+      if ($currentRepoPath === repo) {
+        error = formatError(err);
+      }
+    } finally {
+      if ($currentRepoPath === repo) {
+        busy = false;
+        landingCampaignId = null;
       }
     }
   }
@@ -437,6 +583,9 @@
       if (inspectedRaceId === raceId) {
         closeDiffInspector();
       }
+      if (pendingPromotion?.raceId === raceId) {
+        closePromoteDialog(true);
+      }
       notice =
         updated.status === "promoted"
           ? `Removed the remaining worktrees of race "${updated.title}".`
@@ -460,6 +609,7 @@
     inspectedCandidateLabel = "";
     inspectedBranch = "";
     inspectedBaseOid = "";
+    inspectedWorktreePath = null;
     inspectedFiles = null;
     inspectedSelectedFile = null;
     inspectedDiff = null;
@@ -477,11 +627,14 @@
     diffGuard?.cancel();
     const guard = createAsyncGuard();
     diffGuard = guard;
+    const candidate = race.candidates.find((c) => c.id === row.candidate_id);
+    const worktreePath = candidate?.worktree_path || undefined;
     inspectedRaceId = race.id;
     inspectedCandidateId = row.candidate_id;
     inspectedCandidateLabel = row.label;
     inspectedBranch = row.branch;
     inspectedBaseOid = race.base_oid;
+    inspectedWorktreePath = worktreePath ?? null;
     inspectedSelectedFile = null;
     inspectedFiles = null;
     inspectedDiff = null;
@@ -489,8 +642,8 @@
     diffLoading = true;
     try {
       const [files, diff] = await Promise.all([
-        getBestOfNCandidateCompareFiles(repo, race.base_oid, row.branch),
-        getBestOfNCandidateCompareDiff(repo, race.base_oid, row.branch),
+        getBestOfNCandidateCompareFiles(repo, race.base_oid, row.branch, worktreePath),
+        getBestOfNCandidateCompareDiff(repo, race.base_oid, row.branch, undefined, worktreePath),
       ]);
       if (!guard.isLive() || $currentRepoPath !== repo) return;
       inspectedFiles = files;
@@ -523,6 +676,7 @@
         baseOid,
         branch,
         filePath ?? undefined,
+        inspectedWorktreePath ?? undefined,
       );
       if (!guard.isLive() || $currentRepoPath !== repo) return;
       inspectedDiff = diff;
@@ -571,7 +725,51 @@
     }));
   }
 
-  async function handlePromoteWinner(raceId: string, candidateId: string) {
+  function openPromoteDialog(
+    race: BestOfNRaceView,
+    row: ComparisonRow,
+    overrideCi: boolean,
+  ) {
+    const losingCount = race.candidates.filter(
+      (cand) => cand.id !== row.candidate_id && cand.status !== "retired",
+    ).length;
+    pendingPromotion = {
+      raceId: race.id,
+      raceTitle: race.title,
+      baseOid: race.base_oid,
+      candidateId: row.candidate_id,
+      candidateLabel: row.label,
+      branch: row.branch,
+      dirtyFiles: row.dirty_files ?? 0,
+      losingCount,
+      overrideCi,
+    };
+    overrideCiConfirmed = false;
+  }
+
+  function closePromoteDialog(force = false) {
+    if (busy && !force) return;
+    pendingPromotion = null;
+    overrideCiConfirmed = false;
+  }
+
+  async function confirmPromoteWinner() {
+    const target = pendingPromotion;
+    if (!target || busy) return;
+    if (target.overrideCi && !overrideCiConfirmed) return;
+    await handlePromoteWinner(
+      target.raceId,
+      target.candidateId,
+      target.overrideCi ? false : undefined,
+    );
+    closePromoteDialog(true);
+  }
+
+  async function handlePromoteWinner(
+    raceId: string,
+    candidateId: string,
+    requireCiPass?: boolean,
+  ) {
     const repo = $currentRepoPath;
     if (!repo) return;
     busy = true;
@@ -579,7 +777,12 @@
     warning = null;
     notice = null;
     try {
-      const { race: updated, report } = await promoteBestOfNWinner(repo, raceId, candidateId);
+      const { race: updated, report } = await promoteBestOfNWinner(
+        repo,
+        raceId,
+        candidateId,
+        requireCiPass,
+      );
       if ($currentRepoPath !== repo) return;
       races = races.map((r) => (r.id === updated.id ? updated : r));
       const refreshed = await compareBestOfNRace(repo, raceId).catch(() => null);
@@ -690,6 +893,13 @@
           </div>
         {/each}
       </div>
+      <Checkbox
+        label="Run campaign nodes preapproved for this launch"
+        description="Each node agent runs in an isolated worktree without asking before each step; the local command gate still applies. Applies to one campaign start."
+        checked={campaignConsent}
+        onchange={(next) => (campaignConsent = next)}
+        testId="campaign-consent-checkbox"
+      />
     </form>
 
     {#if campaigns.length === 0}
@@ -699,12 +909,55 @@
         {#each campaigns as campaign (campaign.id)}
           {@const layout = computeCampaignDagLayers(campaign.nodes)}
           <div class="gp-card p-3 bg-background/40 flex flex-col gap-2" data-testid="campaign-dag-card">
-            <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
               <div class="text-xs font-medium text-textPrimary">
                 {campaign.title}
                 <span class="gp-chip ml-1.5" data-tone={statusTone(campaign.status)}>{campaign.status}</span>
               </div>
-              <span class="text-micro text-textMuted font-mono">Max parallel: {campaign.max_parallel}</span>
+              <div class="flex items-center gap-2">
+                <span class="text-micro text-textMuted font-mono">Max parallel: {campaign.max_parallel}</span>
+                {#if campaign.status === "pending"}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    disabled={busy || !campaignConsent}
+                    onclick={() => void handleStartCampaign(campaign.id)}
+                    data-testid="campaign-start-btn"
+                  >
+                    <Play size={10} />
+                    <span>{startingCampaignId === campaign.id ? "Starting…" : "Start"}</span>
+                  </button>
+                {/if}
+                {#if campaign.status === "running" || campaign.status === "pending"}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={busy}
+                    onclick={() => void handleCancelCampaign(campaign.id)}
+                    data-testid="campaign-cancel-btn"
+                  >
+                    <XCircle size={10} />
+                    <span>{cancellingCampaignKey === campaign.id ? "Cancelling…" : "Cancel"}</span>
+                  </button>
+                {/if}
+                {#if campaign.status === "verified"}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    disabled={busy}
+                    onclick={() => void handleLandCampaign(campaign.id)}
+                    data-testid="campaign-land-btn"
+                  >
+                    <ShieldCheck size={10} />
+                    <span>{landingCampaignId === campaign.id ? "Landing…" : "Land"}</span>
+                  </button>
+                {/if}
+              </div>
             </div>
             {#if layout.hasCycle || layout.missingDeps.length > 0}
               <div class="gp-notice text-micro" data-tone="warn">
@@ -728,17 +981,32 @@
                       {#if node.error}
                         <div role="alert" class="text-micro text-danger truncate" title={node.error}>{node.error}</div>
                       {/if}
-                      <button
-                        type="button"
-                        class="gp-btn mt-0.5"
-                        data-size="sm"
-                        disabled={busy}
-                        onclick={() => void handleExportReplay(campaign.id, node.id)}
-                        data-testid="campaign-export-replay-btn"
-                      >
-                        <Download size={10} />
-                        <span>Export Replay Bundle</span>
-                      </button>
+                      <div class="flex items-center gap-1 mt-0.5">
+                        {#if node.status === "running" || node.status === "pending"}
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            disabled={busy}
+                            onclick={() => void handleCancelCampaign(campaign.id, node.id)}
+                            data-testid="campaign-cancel-node-btn"
+                          >
+                            <XCircle size={10} />
+                            <span>{cancellingCampaignKey === `${campaign.id}:${node.id}` ? "Cancelling…" : "Cancel"}</span>
+                          </button>
+                        {/if}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          disabled={busy}
+                          onclick={() => void handleExportReplay(campaign.id, node.id)}
+                          data-testid="campaign-export-replay-btn"
+                        >
+                          <Download size={10} />
+                          <span>Export Replay Bundle</span>
+                        </button>
+                      </div>
                     </div>
                   {/each}
                 </div>
@@ -799,7 +1067,16 @@
         {#each raceCandidates as candidate, idx (`${idx}`)}
           <div class="gp-card px-2 py-1 text-micro flex items-center gap-1.5 bg-surface" data-testid="race-candidate-row">
             <input type="text" class="gp-field w-28" bind:value={raceCandidates[idx]!.label} aria-label="Candidate label" data-testid="candidate-label-input" />
-            <input type="text" class="gp-field w-20" bind:value={raceCandidates[idx]!.provider} aria-label="Candidate provider" data-testid="candidate-provider-input" />
+            <select
+              class="gp-select"
+              bind:value={raceCandidates[idx]!.provider}
+              aria-label="Candidate provider"
+              data-testid="candidate-provider-select"
+            >
+              {#each BEST_OF_N_PROVIDERS as provider (provider)}
+                <option value={provider}>{provider}</option>
+              {/each}
+            </select>
             <input
               type="text"
               class="gp-field w-36"
@@ -925,6 +1202,7 @@
                     {@const isRecommended = matrix?.recommended_winner_id === c.candidate_id}
                     {@const uncommitted = uncommittedLabel(c)}
                     {@const isClosed = race.status === "promoted" || race.status === "cancelled"}
+                    {@const promo = getCandidatePromotionState(c)}
                     <tr class="hover:bg-surfaceHover/40" data-testid="best-of-n-candidate">
                       <td class="py-1.5 pr-3 font-mono text-micro">
                         <span
@@ -1012,13 +1290,27 @@
                           {#if race.winner_id === c.candidate_id}
                             <span class="gp-chip" data-tone="ok"><Award size={10} /> Winner</span>
                           {:else if !isClosed}
+                            {#if promo.canOverrideCi}
+                              <button
+                                type="button"
+                                class="gp-btn"
+                                data-size="sm"
+                                disabled={busy || verifyingKey !== null}
+                                title="Promote without passing CI (requires confirmation)"
+                                onclick={() => openPromoteDialog(race, c, true)}
+                                data-testid="promote-override-ci-btn"
+                              >
+                                Override CI
+                              </button>
+                            {/if}
                             <button
                               type="button"
                               class="gp-btn"
                               data-variant="primary"
                               data-size="sm"
-                              disabled={busy || verifyingKey !== null}
-                              onclick={() => void handlePromoteWinner(race.id, c.candidate_id)}
+                              disabled={busy || verifyingKey !== null || !promo.canPromote}
+                              title={promo.reason ?? undefined}
+                              onclick={() => openPromoteDialog(race, c, false)}
                               data-testid="promote-winner-btn"
                             >
                               Promote Winner
@@ -1110,3 +1402,139 @@
     {/if}
   {/if}
 </section>
+
+{#if pendingPromotion}
+  <div
+    use:portal={"body"}
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="promote-winner-dialog-title"
+    aria-describedby="promote-winner-dialog-description"
+    aria-busy={busy}
+    tabindex="-1"
+    in:fade|global={backdropFade()}
+    out:fade|global={backdropFadeOut()}
+    class="gp-scrim bg-black/40 flex items-center justify-center p-4 gp-gpu"
+    style="z-index: {LAYERS.MODAL}"
+    data-testid="promote-winner-dialog"
+    onclick={(event) => event.target === event.currentTarget && closePromoteDialog()}
+    onkeydown={(event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closePromoteDialog();
+      }
+    }}
+  >
+    <div
+      use:trapFocus
+      in:scale|global={cardScale()}
+      out:scale|global={cardScaleOut()}
+      class="gp-card gp-gpu w-full max-w-md rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs"
+    >
+      <div class="px-5 pt-4 pb-3 flex items-center justify-between gap-3">
+        <h2 id="promote-winner-dialog-title" class="text-sm font-semibold text-textPrimary">
+          Confirm winner promotion
+        </h2>
+        <button
+          type="button"
+          class="gp-icon-btn shrink-0"
+          data-size="md"
+          aria-label="Close promotion dialog"
+          disabled={busy}
+          onclick={() => closePromoteDialog()}
+          data-testid="close-promote-dialog-btn"
+        >
+          <X size={15} />
+        </button>
+      </div>
+
+      <div class="px-5 pb-4 flex flex-col gap-3">
+        <div class="rounded-xl bg-background border border-edge p-3 flex flex-col gap-2">
+          <div class="flex items-center justify-between gap-3">
+            <span class="text-micro text-textMuted">Winner</span>
+            <span class="font-medium text-textPrimary truncate" data-testid="promote-dialog-winner-label">
+              {pendingPromotion.candidateLabel}
+            </span>
+          </div>
+          <div class="flex items-center justify-between gap-3">
+            <span class="text-micro text-textMuted">Source branch</span>
+            <code class="text-micro font-mono text-accent break-all text-right" data-testid="promote-dialog-winner-branch">
+              {pendingPromotion.branch}
+            </code>
+          </div>
+          <div class="flex items-center justify-between gap-3 pt-1">
+            <span class="text-micro text-textMuted">Race started at</span>
+            <code class="text-micro font-mono text-textPrimary bg-surface px-1.5 py-0.5 rounded border border-edge" data-testid="promote-dialog-base-oid">
+              {pendingPromotion.baseOid.slice(0, 8)}
+            </code>
+          </div>
+        </div>
+
+        <p
+          id="promote-winner-dialog-description"
+          class="gp-notice text-meta"
+          data-tone="warn"
+          data-testid="promote-dialog-retire-warning"
+        >
+          <AlertTriangle size={14} class="shrink-0 mt-0.5" />
+          <span>
+            Promotion merges this branch and permanently retires {pendingPromotion.losingCount} losing {pendingPromotion.losingCount === 1 ? "worktree and branch" : "worktrees and branches"}.
+          </span>
+        </p>
+
+        {#if pendingPromotion.dirtyFiles > 0}
+          <p class="gp-notice text-meta" data-tone="warn" data-testid="promote-dialog-dirty-warning">
+            <AlertTriangle size={14} class="shrink-0 mt-0.5" />
+            <span>
+              This candidate has {pendingPromotion.dirtyFiles} uncommitted {pendingPromotion.dirtyFiles === 1 ? "file" : "files"} in its worktree. Uncommitted and untracked files that aren't ignored will be committed to the branch and merged too.
+            </span>
+          </p>
+        {/if}
+
+        {#if pendingPromotion.overrideCi}
+          <p class="gp-notice text-meta" data-tone="danger" role="alert" data-testid="promote-dialog-ci-override-warning">
+            <AlertTriangle size={14} class="shrink-0 mt-0.5" />
+            <span>
+              CI verification has not passed for this candidate. Promoting without passing CI skips the verification gate.
+            </span>
+          </p>
+          <Checkbox
+            label="Promote without passing CI verification"
+            description="I understand CI checks have not passed and want to merge this candidate anyway."
+            checked={overrideCiConfirmed}
+            disabled={busy}
+            testId="promote-override-ci-checkbox"
+            onchange={(next) => {
+              overrideCiConfirmed = next;
+            }}
+          />
+        {/if}
+      </div>
+
+      <div class="px-5 py-3.5 bg-background/60 flex items-center justify-end gap-2">
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={busy}
+          onclick={() => closePromoteDialog()}
+          data-testid="cancel-promote-dialog-btn"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant={pendingPromotion.overrideCi ? "danger" : "primary"}
+          data-size="sm"
+          disabled={busy || (pendingPromotion.overrideCi && !overrideCiConfirmed)}
+          onclick={() => void confirmPromoteWinner()}
+          data-testid="confirm-promote-dialog-btn"
+        >
+          {busy ? "Promoting…" : "Confirm Promotion"}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}

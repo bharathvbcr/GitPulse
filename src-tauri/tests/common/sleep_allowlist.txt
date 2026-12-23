@@ -20,7 +20,7 @@
 # Files another lane still holds are covered by a prefix with an exact count.
 # That is temporary: replace each with per-site entries once the owner lands.
 prefix | src/engine/worktree.rs | owned-elsewhere:b1108w2 | 4
-prefix | src/insights/ | owned-elsewhere:b1108w2 | 1
+prefix | src/insights/ | owned-elsewhere:b1108w2 | 2
 prefix | src/engine/git_reader.rs | owned-elsewhere:b1108w2 | 2
 prefix | src/watcher/mod.rs | owned-elsewhere:ft-ade6e999 | 2
 
@@ -173,7 +173,7 @@ site | src/engine/git_writer.rs | repo_mutation_lock_serializes_across_processes
 site | src/engine/git_writer.rs | stage_retries_while_index_lock_is_held_then_released | 0 | hold
 
 # src/engine/land_queue.rs
-site | src/engine/land_queue.rs | LandQueueRegistry::execute_batch | 0 | bounded-poll   # jittered CAS backoff between publish retries; the loop ends at config.max_rebuilds
+site | src/engine/land_queue.rs | LandQueueRegistry::execute_batch_with_speculation | 0 | bounded-poll   # jittered CAS backoff between publish retries; the loop ends at config.max_rebuilds
 site | src/engine/land_queue.rs | branch_wide_and_file_level_tickets_are_mutually_exclusive_both_ways | 0 | linger
 site | src/engine/land_queue.rs | branch_wide_and_file_level_tickets_are_mutually_exclusive_both_ways | 1 | linger
 site | src/engine/land_queue.rs | cas_rebuild_recovers_after_concurrent_move_and_does_not_complete_early_when_cur_moved | 0 | race-widen
@@ -185,6 +185,32 @@ site | src/engine/land_queue.rs | opposite_order_sqlite_fifo_tickets_are_deadloc
 site | src/engine/land_queue.rs | opposite_order_sqlite_fifo_tickets_are_deadlock_free | 1 | hold
 site | src/engine/land_queue.rs | split_dependents_isolates_failed_member_and_retries_dependent_lane | 0 | race-widen
 site | src/engine/land_queue.rs | the_later_half_settles_however_the_earlier_half_ends | 0 | bounded-poll
+site | src/engine/land_queue.rs | can_parallel_bisect_gates_on_sysload_shed_and_blocks_concurrent_scratch_workers | 0 | race-widen
+site | src/engine/land_queue.rs | canceling_queued_request_aborts_speculative_work_cleanly | 0 | race-widen   # lets the lane to be canceled submit first
+site | src/engine/land_queue.rs | devmap_ordering_puts_independent_branches_ahead_of_coupled_and_falls_back_to_fifo | 0 | spacing
+site | src/engine/land_queue.rs | discarded_speculative_lookahead_and_train_write_zero_objects_to_main_odb | 0 | bounded-poll
+site | src/engine/land_queue.rs | discarded_speculative_lookahead_and_train_write_zero_objects_to_main_odb | 1 | bounded-poll
+site | src/engine/land_queue.rs | discarded_speculative_lookahead_and_train_write_zero_objects_to_main_odb | 2 | bounded-poll
+site | src/engine/land_queue.rs | discarded_speculative_lookahead_and_train_write_zero_objects_to_main_odb | 3 | bounded-poll
+site | src/engine/land_queue.rs | discarded_speculative_lookahead_and_train_write_zero_objects_to_main_odb | 4 | bounded-poll
+site | src/engine/land_queue.rs | discarded_speculative_lookahead_and_train_write_zero_objects_to_main_odb | 5 | bounded-poll
+site | src/engine/land_queue.rs | hook_rejection_uses_half_batch_split_with_serial_cas_and_cache_reuse | 0 | race-widen
+site | src/engine/land_queue.rs | parallel_bisection_degrades_to_sequential_when_disk_headroom_is_low | 0 | race-widen
+site | src/engine/land_queue.rs | run_scenario | 0 | fixture-delay
+site | src/engine/land_queue.rs | speculative_lookahead_pre_verifies_queued_batch_and_hits_cache_on_land | 0 | linger
+site | src/engine/land_queue.rs | speculative_prefix_invalidation_leaves_no_orphan_packs | 0 | bounded-poll
+site | src/engine/land_queue.rs | speculative_prefix_invalidation_leaves_no_orphan_packs | 1 | bounded-poll
+site | src/engine/land_queue.rs | speculative_prefix_invalidation_leaves_no_orphan_packs | 2 | bounded-poll
+site | src/engine/land_queue.rs | speculative_train_commits_directly_on_front_hit_and_rebuilds_on_front_failure | 0 | bounded-poll
+site | src/engine/land_queue.rs | speculative_train_commits_directly_on_front_hit_and_rebuilds_on_front_failure | 1 | bounded-poll
+site | src/engine/land_queue.rs | speculative_train_commits_directly_on_front_hit_and_rebuilds_on_front_failure | 3 | bounded-poll
+site | src/engine/land_queue.rs | speculative_train_commits_directly_on_front_hit_and_rebuilds_on_front_failure | 4 | bounded-poll
+site | src/engine/land_queue.rs | speculative_train_slot_defers_migration_until_promotion_and_drops_cleanly_on_invalidation | 0 | bounded-poll
+site | src/engine/land_queue.rs | speculative_train_slot_defers_migration_until_promotion_and_drops_cleanly_on_invalidation | 1 | bounded-poll
+site | src/engine/land_queue.rs | speculative_train_slot_defers_migration_until_promotion_and_drops_cleanly_on_invalidation | 2 | bounded-poll
+site | src/engine/land_queue.rs | speculative_train_slot_defers_migration_until_promotion_and_drops_cleanly_on_invalidation | 3 | bounded-poll
+site | src/engine/land_queue.rs | speculative_train_slot_defers_migration_until_promotion_and_drops_cleanly_on_invalidation | 4 | bounded-poll
+site | src/engine/land_queue.rs | speculative_train_slot_defers_migration_until_promotion_and_drops_cleanly_on_invalidation | 5 | bounded-poll
 site | src/engine/land_queue.rs | acquire_batch_ticket_honors_cancel_while_waiting_for_held_ticket | 0 | race-widen   # lets the lane to be canceled submit first; both outcomes asserted hold in either order
 
 # src/engine/git_writer_commit_graph_adv_tests.rs
@@ -622,3 +648,9 @@ site | tests/terminal_session_survival.rs | wait_until | 0 | bounded-poll
 # The kernel applies SIGSTOP/SIGCONT to a real child asynchronously and offers no
 # event for it short of consuming the wait statuses `Child::wait` owns, so `ps` is polled.
 site | src/sysload/relief_tests.rs | Sleeper::wait_for | 0 | bounded-poll
+
+# merged with the best-of-n and folder-watch work, 2026-12-22
+site | src/engine/best_of_n.rs | hanging_candidate_subprocess_times_out_terminates_and_marks_failed | 0 | bounded-poll
+site | src/watcher/common_dir_hub.rs | a_worktrees_folder_made_later_is_planned_watched_and_released | 0 | bounded-poll
+site | tests/best_of_n_daemon_and_snapshots.rs | daemon_stdio_ndjson_supports_best_of_n_rpc_lifecycle_with_mock_launcher | 0 | bounded-poll
+site | tests/best_of_n_daemon_and_snapshots.rs | daemon_unix_socket_proxies_best_of_n_and_reports_clear_error_when_unavailable | 0 | bounded-poll

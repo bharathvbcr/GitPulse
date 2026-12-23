@@ -54,27 +54,12 @@ pub(crate) fn load_non_interactive(
         if !Path::new(sec).is_file() {
             return Ok(None);
         }
-        let cmd = build_capture_command(
+        read_via_security(
             sec,
-            &["find-generic-password", "-s", service, "-a", account, "-w"],
-            None,
-            &[],
-            None,
-            None,
-        );
-        let out = run_bounded_capped(cmd, "security", KEYCHAIN_TIMEOUT, None, MAX_SECRET_BYTES)
-            .map_err(|e| format!("Keychain read failed: {}", e.into_message()))?;
-        if !out.success {
-            return Ok(None);
-        }
-        let secret = String::from_utf8(out.stdout)
-            .map_err(|_| "Stored token is not valid UTF-8".to_string())?;
-        let trimmed = secret.trim_end_matches(['\r', '\n']).to_string();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(Zeroizing::new(trimmed)))
-        }
+            &crate::harness::absence_memo::AbsenceMemo::shared(),
+            service,
+            account,
+        )
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -119,6 +104,132 @@ pub(crate) fn load_non_interactive(
             Path::new(""),
         );
         Ok(None)
+    }
+}
+
+/// One `security find-generic-password` read through `program`. A tracker or
+/// forge token that is not saved is asked about on every lookup, so a "not
+/// found" answer (exit status 44 from a complete run) is remembered in `memo`
+/// for its TTL and answered without a spawn; any other failure is `None` as
+/// before but is never remembered, and a found token never is.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn read_via_security(
+    program: &str,
+    memo: &crate::harness::absence_memo::AbsenceMemo,
+    service: &str,
+    account: &str,
+) -> Result<Option<Zeroizing<String>>, String> {
+    let now = std::time::Instant::now();
+    if memo.is_absent(Path::new(program), service, account, now) {
+        return Ok(None);
+    }
+    let cmd = build_capture_command(
+        program,
+        &["find-generic-password", "-s", service, "-a", account, "-w"],
+        None,
+        &[],
+        None,
+        None,
+    );
+    let out = run_bounded_capped(cmd, "security", KEYCHAIN_TIMEOUT, None, MAX_SECRET_BYTES)
+        .map_err(|e| format!("Keychain read failed: {}", e.into_message()))?;
+    if !out.success {
+        let complete = out.incomplete.is_none() && out.stderr_incomplete.is_none();
+        if complete && out.status_code == crate::harness::absence_memo::SECURITY_NOT_FOUND {
+            memo.record_absent(Path::new(program), service, account, now);
+        }
+        return Ok(None);
+    }
+    let secret =
+        String::from_utf8(out.stdout).map_err(|_| "Stored token is not valid UTF-8".to_string())?;
+    let trimmed = secret.trim_end_matches(['\r', '\n']).to_string();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Zeroizing::new(trimmed)))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod security_tests {
+    use super::*;
+    use crate::harness::absence_memo::AbsenceMemo;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    /// A `security` stand-in that logs each call and answers from `item`.
+    fn fake(dir: &Path, status_when_missing: i32) -> String {
+        let program = dir.join("security");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{argv}'\n[ -f '{item}' ] && {{ cat '{item}'; exit 0; }}\nexit {status_when_missing}\n",
+                argv = dir.join("argv").display(),
+                item = dir.join("item").display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program.display().to_string()
+    }
+
+    fn calls(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("argv"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    #[test]
+    fn an_unsaved_token_is_asked_about_once_per_ttl() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let program = fake(dir.path(), 44);
+        let memo = AbsenceMemo::new(Duration::from_secs(300));
+        for _ in 0..20 {
+            assert!(read_via_security(&program, &memo, "svc", "linear")
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(calls(dir.path()), 1);
+        // Another account is another item.
+        assert!(read_via_security(&program, &memo, "svc", "jira")
+            .unwrap()
+            .is_none());
+        assert_eq!(calls(dir.path()), 2);
+    }
+
+    #[test]
+    fn a_failure_other_than_not_found_is_asked_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let program = fake(dir.path(), 51);
+        let memo = AbsenceMemo::new(Duration::from_secs(300));
+        for _ in 0..3 {
+            assert!(read_via_security(&program, &memo, "svc", "linear")
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(calls(dir.path()), 3);
+        assert_eq!(memo.len(), 0);
+    }
+
+    #[test]
+    fn a_saved_token_is_read_every_time_and_never_remembered() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let program = fake(dir.path(), 44);
+        let memo = AbsenceMemo::new(Duration::ZERO);
+        assert!(read_via_security(&program, &memo, "svc", "linear")
+            .unwrap()
+            .is_none());
+        std::fs::write(dir.path().join("item"), "tok-0123456789abcdef\n").unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                read_via_security(&program, &memo, "svc", "linear")
+                    .unwrap()
+                    .map(|s| s.to_string()),
+                Some("tok-0123456789abcdef".to_string())
+            );
+        }
+        assert_eq!(calls(dir.path()), 3);
     }
 }
 

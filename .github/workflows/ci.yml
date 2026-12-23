@@ -1568,6 +1568,22 @@ jobs:
           echo "Extra tauri build args for $PLATFORM: ${args:-(none)}"
           echo "args=$args" >> "$GITHUB_OUTPUT"
 
+      - name: Build and Stage waylode-rustc Sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+          EXE=""
+          if [[ "$TRIPLE" == *-windows-* ]]; then
+            EXE=".exe"
+          fi
+          cargo build --manifest-path crates/waylode-worktree/Cargo.toml --release --locked --no-default-features --bin waylode-rustc
+          mkdir -p src-tauri/binaries
+          cp "crates/waylode-worktree/target/release/waylode-rustc${EXE}" "src-tauri/binaries/waylode-rustc-${TRIPLE}${EXE}"
+          if [ -z "$EXE" ]; then
+            chmod +x "src-tauri/binaries/waylode-rustc-${TRIPLE}"
+          fi
+
       # No release inputs: tauri-action builds and bundles without uploading.
       - name: Build Tauri Bundles
         id: tauri

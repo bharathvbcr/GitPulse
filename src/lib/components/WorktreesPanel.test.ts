@@ -502,3 +502,101 @@ describe("WorktreesPanel Land Queue plan preview and ConflictEditor handoff", ()
     expect(resultBlock).toContain("openConflictProposal(out.proposal_ref)");
   });
 });
+
+describe("WorktreesPanel live merge-train stream and post-land restack", () => {
+  it("hydrates cmd_land_queue_status, subscribes to land-queue-train-event, and renders slot/telemetry/governor state", () => {
+    expect(source).toContain('invoke<LandQueueStatusSnapshot>("cmd_land_queue_status"');
+    expect(source).toContain("listen<LandQueueTrainEvent>(LAND_QUEUE_TRAIN_EVENT");
+    expect(source).toContain('data-testid="worktrees-live-train"');
+    expect(source).toContain('data-testid="worktrees-train-slots"');
+    expect(source).toContain('data-testid="worktrees-train-telemetry"');
+    expect(source).toContain('data-testid="worktrees-train-governor-clamp"');
+    expect(source).toContain("trainStatus.governor_clamp_reason");
+    expect(source).toContain("trainStatus.speculative_train_hits");
+    expect(source).toContain("trainStatus.train_invalidations");
+    expect(source).toContain("trainStatus.bisection_steps");
+    expect(source).toContain("trainStatus.tree_verify_cache_hits");
+    expect(source).toContain("trainStatus.cas_attempts");
+  });
+
+  // It used to take its mode from the repository's status and send it with the landing.
+  it("changes the person's own restack setting and never sends or preselects a mode", () => {
+    expect(source).not.toContain("postLandRestack:");
+    expect(source).toContain("let restackSetting = $state<PostLandRestackMode | null>(null);");
+    const assigned = [...source.matchAll(/restackSetting = ([^;]+);/g)].map((match) => match[1]);
+    expect(assigned).toEqual([
+      "$state<PostLandRestackMode | null>(null)",
+      'view.config.land_queue?.post_land_restack ?? "suggest"',
+      'await invoke<PostLandRestackMode>("cmd_set_post_land_restack", { mode })',
+    ]);
+    expect(source).toContain("RESTACK_MODE_EXPLAINED[restackSetting]");
+  });
+
+  // The store records each verdict; the panel used to call the command itself and drop it.
+  it("restacks and undoes through repoStore, on the repository the click was made in", () => {
+    expect(source).not.toMatch(/invoke(<[^(]*>)?\("cmd_(restack|undo_post_land_restack)"/);
+    for (const [name, wrapper] of [
+      ["runRestack", "repoStore.restackBranch("],
+      ["undoRestack", "repoStore.undoPostLandRestack("],
+    ] as const) {
+      const start = source.indexOf(`async function ${name}(`);
+      const body = source.slice(start, source.indexOf("\n  }\n", start));
+      const captured = body.indexOf("repoStore.captureTarget()");
+      expect(captured, name).toBeGreaterThan(-1);
+      expect(captured, name).toBeLessThan(body.indexOf("await "));
+      expect(body, name).toContain(wrapper);
+      expect(body, name).toContain("showRestackFailure(outcome");
+    }
+  });
+
+  // One click used to rewrite the branch and everything below it.
+  it("restacks only through the question, and says when Git is too old", () => {
+    const start = source.indexOf("async function runRestack(");
+    const body = source.slice(start, source.indexOf("\n  }\n", start));
+    expect(body).toContain("await askAndRestack([request], {");
+    expect(source.match(/restackBranch\(/g)).toHaveLength(1);
+    expect(body).toContain("repoStore.restackBranch(request, agreed, target, true)");
+    expect(source).toContain('data-testid="worktrees-restack-unavailable"');
+    expect(source).toContain("unavailable={restackUnavailable}");
+  });
+
+  // Until then a kept worktree looked like a removed one: nothing in the panel said why.
+  it("shows a landed branch whose worktree was kept as landed, with the reason", () => {
+    expect(source).toMatch(/\{#if out\.ok && !out\.worktree_removed && out\.removal_error\}/);
+    // Also with a deleted branch: a commit that came in late is named there.
+    expect(source).toMatch(/\{#if out\.ok && out\.branch_error\}/);
+    expect(source).toContain("const landedCount = res.outcomes.filter((o) => o.ok).length;");
+  });
+
+  it("offers undo and says that an interrupted restack was not continued", () => {
+    expect(source).toContain('data-testid="worktrees-undo-restack-btn"');
+    expect(source).toContain('data-testid="worktrees-earlier-restack"');
+    expect(source).toContain("Nothing was continued.");
+    expect(source).toContain('invoke("cmd_acknowledge_post_land_restack"');
+  });
+});
+
+
+describe("WorktreesPanel move and repair actions", () => {
+  it("exposes a header repair button and routes repair through repoStore", () => {
+    const { body } = render(WorktreesPanel);
+    expect(body).toContain('aria-label="Repair worktree links"');
+    expect(source).toContain("repoStore.repairWorktree([], target, true)");
+    expect(source).not.toContain("cmd_repair_worktree");
+  });
+
+  it("exposes a linked-worktree row move button, inline destination form, and open-tab update", () => {
+    expect(source).toContain('data-testid="worktree-move"');
+    expect(source).toContain('data-testid="worktree-move-form"');
+    expect(source).toContain('aria-label="Move {wt.name}"');
+    expect(source).toContain("repoStore.moveWorktree(sourcePath, destinationPath, target, true)");
+    expect(source).not.toContain("cmd_move_worktree");
+
+    const moveFn = source.slice(
+      source.indexOf("async function submitMove"),
+      source.indexOf("async function create"),
+    );
+    expect(moveFn).toContain("repoStore.closeTab(movedTab.id)");
+    expect(moveFn).toContain("repoStore.openRepo(destinationPath)");
+  });
+});
