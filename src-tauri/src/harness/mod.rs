@@ -17,6 +17,7 @@ pub(crate) mod anthropic_account;
 pub(crate) mod branch_protection;
 pub(crate) mod claude_key;
 pub use claude_key::declare_headless_key_owner;
+mod git_program;
 pub mod host_command;
 pub(crate) mod host_route;
 pub mod hosted;
@@ -42,7 +43,7 @@ mod concurrent_tests;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-use crate::terminal::is_git_program;
+pub(crate) use git_program::{is_git_program, normalized_program};
 pub use host_command::{GateArgv, HostCommand};
 pub(crate) use host_route::{HostRoute, McpTool};
 pub use policy::{

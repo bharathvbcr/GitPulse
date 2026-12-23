@@ -12,7 +12,7 @@ use crate::engine::git_cli::{sandbox_join, sandbox_join_canonical, validate_repo
 use crate::engine::process::{
     extended_child_path, resolve_spawn_program_with, run_captured, RunOutcome,
 };
-use crate::harness::{guard_command, PolicyVerdict};
+use crate::harness::{guard_command, is_git_program, normalized_program, PolicyVerdict};
 use crate::ipc_error::CommandError;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 pub mod console_context;
@@ -8940,28 +8940,6 @@ pub(crate) fn validate_argv_bounds(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn normalized_program(program: &str) -> String {
-    let lower = program.to_ascii_lowercase();
-    lower
-        .strip_suffix(".exe")
-        .or_else(|| lower.strip_suffix(".cmd"))
-        .or_else(|| lower.strip_suffix(".bat"))
-        .unwrap_or(&lower)
-        .to_string()
-}
-
-/// Whether argv[0] names git: the program's file name, either path separator
-/// accepted, folded by [`normalized_program`] (lower-case, `.exe`/`.cmd`/`.bat`
-/// stripped), so `git`, `/usr/bin/GIT`, `C:\Git\bin\git.exe` and `git.cmd` all
-/// are.
-pub(crate) fn is_git_program(program: &str) -> bool {
-    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    // Windows resolves `git.` and `git ` to `git.exe`, so trailing dots and
-    // spaces are not part of the name. Unix has no such rule; gating there is
-    // over-gating, which fails closed.
-    normalized_program(name.trim_end_matches(['.', ' '])) == "git"
 }
 
 fn has_parent_or_absolute_path(value: &str) -> bool {

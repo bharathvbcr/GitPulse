@@ -15,11 +15,10 @@ use std::path::{Path, PathBuf};
 
 use super::policy::{PolicyStatus, PolicyVerdict};
 use super::{
-    command_position, locate_evaluator, locate_git, scan_shell_tokens, script_of, shell_dir,
-    split_shell_clauses, ShellToken, MAX_SCRIPT_DEPTH,
+    command_position, is_git_program, locate_evaluator, locate_git, scan_shell_tokens, script_of,
+    shell_dir, split_shell_clauses, ShellToken, MAX_SCRIPT_DEPTH,
 };
 use crate::ipc_error::CommandError;
-use crate::terminal::is_git_program;
 
 /// Dedicated policy rule identifier for `.waylode/ci.toml` and locked-in branch protection.
 pub(crate) const RULE_PROTECTED_BRANCH: &str = "branch.protected";
