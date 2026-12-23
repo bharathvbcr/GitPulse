@@ -104,6 +104,8 @@ export interface ComposerDeps {
   hold(): string | null;
   /** `insertChecked`: null when the text went in, the reason otherwise. */
   insert(text: string): string | null;
+  /** Resolves once the text's way into the session is known: null when it went, the reason otherwise. */
+  inserted?(): Promise<string | null>;
   /** Sends Return: null when it went, the reason otherwise. */
   submit(): string | null;
   wait(ms: number): Promise<void>;
@@ -122,6 +124,8 @@ export async function submitComposedPrompt(raw: string, deps: ComposerDeps): Pro
   const refused = deps.insert(normalizeComposed(raw));
   if (refused !== null) return { ok: false, inserted: false, reason: refused };
   await deps.wait(COMPOSER_PASTE_SETTLE_MS);
+  const missing = (await deps.inserted?.()) ?? null;
+  if (missing !== null) return { ok: false, inserted: false, reason: missing };
   const heldAfter = deps.hold();
   if (heldAfter !== null) {
     return { ok: false, inserted: true, reason: `The prompt is in the session but was not submitted: ${heldAfter}` };

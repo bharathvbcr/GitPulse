@@ -155,6 +155,7 @@
   import AgentLimitSetting from "./AgentLimitSetting.svelte";
   import { DEFAULT_LIVE_RUNS, MAX_LIVE_RUNS } from "../workbench/vocabulary";
   import { DEFAULT_TERMINAL_SESSIONS, MAX_TERMINAL_SESSIONS } from "../terminal/sessionLimit";
+  import LicencesSetting from "./LicencesSetting.svelte";
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
@@ -2414,6 +2415,9 @@
                       {/if}
                     </div>
                   {/if}
+                </section>
+                <section class="gp-card p-4" hidden={!any(["licences"])}>
+                  <div data-setting="licences" hidden={!shown("licences")}><LicencesSetting /></div>
                 </section>
               {/if}
               <ExtensionSlot slot="settings:section-content" props={{ sectionId: entry.id, searchQuery: query }} />

@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, harnessQuery, nativeRunnerBinary, nativeRunnerEnv, readBrowserVerdict, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
+import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, harnessQuery, nativeRunnerBinary, nativeRunnerEnv, pageOf, readBrowserVerdict, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 describe("browser regression gate", () => {
@@ -34,16 +34,22 @@ describe("browser regression gate", () => {
   it("keeps the native WebKit entrypoint aligned with every supported harness", () => {
     const native = readFileSync(new URL("./webkit-regressions.swift", import.meta.url), "utf8");
     const paths = [...native.matchAll(/"\/harness\/([^"/]+)\.html"/g)].map(match => match[1]);
-    expect(paths.sort()).toEqual([...BROWSER_HARNESSES].sort());
+    expect(paths.sort()).toEqual([...new Set(BROWSER_HARNESSES.map(pageOf))].sort());
   });
   it("keeps the cross-platform Rust tao/wry runner aligned with every supported harness", () => {
     const runner = readFileSync(new URL("../src-tauri/examples/webview_regressions.rs", import.meta.url), "utf8");
     const paths = [...runner.matchAll(/"\/harness\/([^"/]+)\.html"/g)].map(match => match[1]);
-    expect(paths.sort()).toEqual([...BROWSER_HARNESSES].sort());
+    expect(paths.sort()).toEqual([...new Set(BROWSER_HARNESSES.map(pageOf))].sort());
     expect(runner).toContain("http://127.0.0.1:");
     expect(runner).toContain("1.0..=600.0");
     expect(runner).toContain("msSmartScreenProtection");
     expect(runner).toContain("create_dir_all");
+  });
+  it("runs the terminal page on both engines, and every other page under its own name", () => {
+    expect(BROWSER_HARNESSES).toContain("terminal");
+    expect(BROWSER_HARNESSES).toContain("terminal-rust");
+    expect(BROWSER_HARNESSES.filter((name) => pageOf(name) !== name)).toEqual(["terminal-rust"]);
+    expect(pageOf("terminal-rust")).toBe("terminal");
   });
   it("selects the native shipping webview engine per OS and rejects conflicting selectors", () => {
     expect(resolveEngine([], "linux")).toBe("chrome");

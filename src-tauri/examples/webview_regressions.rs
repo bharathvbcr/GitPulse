@@ -49,6 +49,7 @@ const ALLOWED_HARNESS_PATHS: &[&str] = &[
     "/harness/delivery.html",
     "/harness/terminal.html",
     "/harness/terminal-shift.html",
+    "/harness/rust-terminal.html",
     "/harness/impact.html",
     "/harness/secrets.html",
     "/harness/markdown.html",

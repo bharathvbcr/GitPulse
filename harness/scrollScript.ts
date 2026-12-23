@@ -6,7 +6,8 @@
  * gestures, the synthetic output and the round order. They live apart from
  * `scrollBench.ts` so a unit test can import them without a browser.
  */
-export type Renderer = "webgl" | "dom";
+/** xterm.js with either of its renderers, or the Rust engine (`src/lib/terminal/rust`). */
+export type Renderer = "webgl" | "dom" | "rust";
 export type Input = "wheel" | "wheel-fast" | "pixel" | "pixel-int";
 
 /** How a fraction of a row is shown: not at all, or by shifting the row layer with a CSS transform. */
@@ -97,9 +98,12 @@ export function roundOrder<T>(arms: readonly T[], round: number): T[] {
  */
 export function armsFor(options: { renderers: Renderer[]; inputs: Input[]; streams: boolean[]; smooths: number[]; sens: number[]; guards: boolean[]; subrows?: SubRow[] }): Arm[] {
   const arms: Arm[] = [];
-  for (const renderer of options.renderers) for (const input of options.inputs) for (const stream of options.streams)
+  for (const renderer of options.renderers.filter((one) => one !== "rust")) for (const input of options.inputs) for (const stream of options.streams)
     for (const smooth of options.smooths) for (const sens of options.sens) for (const guard of options.guards)
       for (const subrow of guard ? options.subrows ?? ["css"] : ["off" as const]) if (smooth !== 0 || !guard) arms.push({ renderer, input, stream, smooth, sens, guard, subrow });
+  // The Rust engine has one way to scroll: it glides and shows part rows itself, and `scrollFeel.ts` never runs on it.
+  if (options.renderers.includes("rust")) for (const input of options.inputs) for (const stream of options.streams)
+    arms.push({ renderer: "rust", input, stream, smooth: 150, sens: 1, guard: false, subrow: "off" });
   return arms;
 }
 

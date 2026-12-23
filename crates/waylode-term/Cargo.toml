@@ -1,0 +1,12 @@
+# The terminal engine: one lockfile and one test run for its four crates. They sit inside the
+# workspace's folder so that where the checkout is does not change the module they build.
+[workspace]
+resolver = "3"
+members = ["core", "glyphs", "vt", "wasm"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

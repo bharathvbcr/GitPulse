@@ -50,6 +50,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     settings: [
       "terminal-screen-reader",
       "terminal-gpu",
+      "terminal-rust-engine",
       "terminal-option-as-meta",
       "terminal-smooth-wheel",
       "terminal-copy-on-select",
@@ -170,6 +171,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "awake", label: "iPhone Hotspot", settings: ["awake-hotspot"] },
 
   { section: "updates", label: "Releases", settings: ["update-check", "update-betas", "update-now"] },
+  { section: "updates", label: "About", settings: ["licences"] },
 ];
 
 /** One group as the reader can see it right now: only the settings still on screen. */
