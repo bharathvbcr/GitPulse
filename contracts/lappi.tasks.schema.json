@@ -38,12 +38,38 @@
         ],
         "pass_option": "pass",
         "escalate_option": "escalate"
+      },
+      "gitpulse.commit_type": {
+        "schema_version": 1,
+        "task": "gitpulse.commit_type",
+        "question": "Which conventional commit type describes this staged change?",
+        "route": "generic",
+        "slots": [
+          {
+            "name": "commit_type",
+            "type": "choice",
+            "options": [
+              "feat",
+              "fix",
+              "refactor",
+              "docs",
+              "test",
+              "chore",
+              "perf",
+              "build",
+              "ci",
+              "style",
+              "revert"
+            ]
+          }
+        ]
       }
     }
   },
   "oneOf": [
     { "$ref": "#/$defs/code_defect_class_request" },
-    { "$ref": "#/$defs/pr_triage_v1_request" }
+    { "$ref": "#/$defs/pr_triage_v1_request" },
+    { "$ref": "#/$defs/gitpulse_commit_type_request" }
   ],
   "$defs": {
     "code_defect_class_slots": {
@@ -130,6 +156,54 @@
     "pr_triage_v1_decision": {
       "type": "string",
       "enum": ["pass", "escalate"]
+    },
+    "gitpulse_commit_type_slots": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "prefixItems": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "type", "options"],
+          "properties": {
+            "name": { "type": "string", "const": "commit_type" },
+            "type": { "type": "string", "const": "choice" },
+            "options": {
+              "type": "array",
+              "const": [
+                "feat",
+                "fix",
+                "refactor",
+                "docs",
+                "test",
+                "chore",
+                "perf",
+                "build",
+                "ci",
+                "style",
+                "revert"
+              ]
+            }
+          }
+        }
+      ],
+      "items": false
+    },
+    "gitpulse_commit_type_request": {
+      "type": "object",
+      "description": "Canonical gitpulse.commit_type request contract for ambiguous staged commit-type classification.",
+      "required": ["schema_version", "task", "question", "slots", "route"],
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "task": { "type": "string", "const": "gitpulse.commit_type" },
+        "question": {
+          "type": "string",
+          "const": "Which conventional commit type describes this staged change?"
+        },
+        "slots": { "$ref": "#/$defs/gitpulse_commit_type_slots" },
+        "route": { "type": "string", "const": "generic" }
+      }
     }
   }
 }
