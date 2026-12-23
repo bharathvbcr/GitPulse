@@ -16725,7 +16725,7 @@ qa = "require_full_suite"
             .into_iter()
             .enumerate()
             {
-                let mut req = LandRequest::new(repo, branch, "main", oid);
+                let mut req = app_request(repo, branch, "main", oid);
                 req.verify_in_scratch = true;
                 q.push_back(Arc::new(QueueEntry {
                     id: (id + 1) as u64,
@@ -24235,7 +24235,7 @@ exit {code}
             .into_iter()
             .enumerate()
             {
-                let mut req = LandRequest::new(repo, branch, "main", oid);
+                let mut req = app_request(repo, branch, "main", oid);
                 req.verify_in_scratch = true;
                 q.push_back(Arc::new(QueueEntry {
                     id: (id + 1) as u64,
