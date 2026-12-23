@@ -77,7 +77,7 @@ export function blockEnd(text: string, open: number): number {
 
 /** An item or statement, after its attributes and visibility: a comma does not end it. */
 const ITEM =
-  /^(?:\s|#\[[^\n]*\])*(?:pub(?:\([^)]*\))?\s+)?(?:fn|mod|use|impl|struct|enum|union|const|static|type|trait|async|unsafe|extern|let|if|for|while|match|return|loop|(?:std::)?thread_local!|macro_rules!)(?!\w)/;
+  /^(?:\s|#\[[^\n]*\](?![^\n]*\]))*(?:pub(?:\([^)]*\))?\s+)?(?:fn|mod|use|impl|struct|enum|union|const|static|type|trait|async|unsafe|extern|let|if|for|while|match|return|loop|(?:std::)?thread_local!|macro_rules!)(?!\w)/;
 
 /**
  * The index just past the item starting at `from`: up to its `;`, or through its
