@@ -411,6 +411,7 @@
   import { giveUpRustEngine, rustTerminalRefusal, terminalPort } from "../terminal/rust/connection";
   import { diagnostics } from "../diagnostics/diagnostics";
   import { countTerminal, engineSwitchNote, noteEngineFallback } from "../terminal/engineStatus";
+  import { cutStart } from "../dom/cutStart";
   import { RustTerminal, type PasteEnd } from "../terminal/rust/rustTerminal";
   import { createScrollFeel, isScrolledBack, prefersReducedMotion, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
   import { wheelDiagnostic } from "../terminal/wheelDiagnostic";
@@ -4483,9 +4484,9 @@
       {:else if hoveredLink}
         <!-- Same row, so revealing a link target never resizes the grid. -->
         <ExternalLink size={11} class="text-accent shrink-0" aria-hidden="true" />
-        <!-- The path is cut first, then the host, from its left: its end says whose site it is. -->
+        <!-- The path is cut first, then the host, from its left: its end says whose site it is, and "…" that there is more. -->
         <span data-terminal-link class="flex flex-1 min-w-0 text-micro text-textMuted" title={hoveredLink.title}>
-          <span class="flex shrink-0 max-w-full"><span class="shrink-0">{hoveredLink.before}</span><span dir="rtl" class="min-w-0 truncate"><bdi dir="ltr">{hoveredLink.host}</bdi></span></span><span class="flex-1 min-w-0 truncate">{hoveredLink.after}</span>
+          <span class="flex shrink-0 max-w-full"><span class="shrink-0">{hoveredLink.before}</span><span use:cutStart={hoveredLink.host} data-cut class="flex min-w-0 data-[cut]:before:content-['…'] before:shrink-0"><span data-cut-box class="flex min-w-0 justify-end overflow-hidden"><bdi dir="ltr" class="shrink-0 whitespace-nowrap">{hoveredLink.host}</bdi></span></span></span><span class="flex-1 min-w-0 truncate">{hoveredLink.after}</span>
         </span>
       {:else}
         {@const liveSubdir = activeCwdSubdir ?? startDir ?? ""}

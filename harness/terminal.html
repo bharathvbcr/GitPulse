@@ -680,6 +680,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               const letters = range.getBoundingClientRect(), box = shownLink?.getBoundingClientRect(), own = host?.parentElement.getBoundingClientRect();
               check(`a link with a ${name} shows the end of its host`, () => host.textContent.endsWith(end) && letters.width > 20
                 && [box, own].every((around) => letters.left >= around.left - 1 && letters.right <= around.right + 1), () => JSON.stringify({ letters, box, own, host: host?.textContent.slice(-40) }));
+              // Without the mark, "evilbank.example" cut to "bank.example" would read as another site.
+              const marked = host.closest("[data-cut]"), mark = marked && getComputedStyle(marked, "::before").content.includes("…") ? own.left - marked.getBoundingClientRect().left : 0;
+              const cut = host.getBoundingClientRect().left < own.left - 1;
+              check(`and says ${name === "long-host" ? "that its start is cut off" : "nothing of a cut where the host is whole"}`, () => cut === (name === "long-host") && (cut ? mark > 2 : mark === 0 && !marked), () => JSON.stringify({ mark, cut, own }));
             }
           }
           await hover("file:///etc/passwd", 3);
