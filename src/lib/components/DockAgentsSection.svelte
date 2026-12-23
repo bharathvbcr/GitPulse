@@ -23,7 +23,7 @@
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
   import { formatAge } from "../storage/format";
-  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { createSurfaceActivity } from "../runtime/surfaceActivity";
   import {
     collectDockAttentionAndDone,
     dockRowSecondary,
@@ -49,6 +49,7 @@
     currentRepoName?: string | null;
     initialGroupMode?: "auto" | "repo" | "flat";
     initialFilter?: DockAgentFilter;
+    active?: boolean;
     onOpenGlobalAgents?: () => void;
     onSelect: (id: string) => void;
     onGoTo: (id: string) => void;
@@ -66,6 +67,7 @@
     currentRepoName = null,
     initialGroupMode = "auto",
     initialFilter = "all",
+    active = true,
     onOpenGlobalAgents = undefined,
     onSelect,
     onGoTo,
@@ -100,12 +102,13 @@
       elsewhere.some((row) => typeof row.lastActivityAt === "number" && row.lastActivityAt > 0),
   );
 
+  const surface = createSurfaceActivity(() => active);
+
   $effect(() => {
     if (!hasActivityTimestamp) return;
-    now = Date.now();
-    return createAdaptiveTimer(() => {
+    return surface.createAdaptiveTimer(() => {
       now = Date.now();
-    }, 30_000);
+    }, 30_000, { immediate: true });
   });
 
   const trimmedQuery = $derived(searchQuery.trim());

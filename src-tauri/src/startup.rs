@@ -100,7 +100,10 @@ where
 /// Spawns the non-window-blocking desktop startup tasks after
 /// `build_main_window_with_visibility` completes.
 #[cfg(feature = "gui")]
-pub(crate) fn spawn_post_webview_tasks(app: &tauri::AppHandle) {
+pub(crate) fn spawn_post_webview_tasks<FSampler>(app: &tauri::AppHandle, start_sampler: FSampler)
+where
+    FSampler: FnOnce() + Send + 'static,
+{
     use tauri::Manager as _;
 
     // 1. Repository trust filename migration (barrier was armed before window creation).
@@ -171,6 +174,79 @@ pub(crate) fn spawn_post_webview_tasks(app: &tauri::AppHandle) {
         },
     ) {
         log::warn!(target: "setup", "bridge migration handoff did not start: {error}");
+    }
+
+    // 5. Session alerts worker + hook bridge listener.
+    // Alerts start before the hook bridge binds its socket so incoming hook
+    // notifications always find an initialized hub.
+    let alerts_app = app.clone();
+    if let Err(error) = crate::supervisor::spawn_once(
+        "alerts-bootstrap",
+        "alerts and hook bridge startup",
+        move || {
+            crate::alerts::start(crate::workbench::notifications::session_host(&alerts_app));
+            crate::alerts::bridge::apply(crate::tool_config::session_alerts().hook_bridge);
+        },
+    ) {
+        log::warn!(target: "alerts", "alerts bootstrap did not start: {error}");
+    }
+
+    // 6. Host-load sampler (single-process writer election owned by the app).
+    if let Err(error) = crate::supervisor::spawn_once(
+        "host-load-sampler-start",
+        "host-load sampler startup",
+        start_sampler,
+    ) {
+        log::warn!(target: "host_load", "host-load sampler startup did not spawn: {error}");
+    }
+
+    // 7. Keybindings file watcher (`KeybindingsState` is already managed pre-window).
+    let kb_app = app.clone();
+    if let Err(error) = crate::supervisor::spawn_once(
+        "keybindings-watcher-start",
+        "keybindings watcher startup",
+        move || {
+            let kb_state = kb_app.state::<crate::keybindings::KeybindingsState>();
+            if let Err(err) = kb_state.start_watcher(kb_app.clone()) {
+                log::warn!(target: "keybindings", "keybindings watcher not started: {err}");
+            }
+        },
+    ) {
+        log::warn!(target: "keybindings", "keybindings watcher startup did not spawn: {error}");
+    }
+
+    // 8. Storage hygiene cleaner scheduler.
+    if let Err(error) = crate::supervisor::spawn_once(
+        "cleaner-scheduler-start",
+        "cleaner scheduler startup",
+        || {
+            if let Err(err) = crate::storage::hygiene::global::start_scheduler() {
+                log::error!(
+                    "Cleaner scheduler failed to start: {err}",
+                    err = err.message()
+                );
+            }
+        },
+    ) {
+        log::warn!(target: "setup", "cleaner scheduler startup did not spawn: {error}");
+    }
+
+    // 9. Idle runtime resource reaper (read via `try_state` on exit so
+    // post-window registration never panics).
+    let reaper_app = app.clone();
+    if let Err(error) = crate::supervisor::spawn_once(
+        "runtime-resource-reaper-start",
+        "runtime resource reaper startup",
+        move || match crate::idle_trim::start_runtime_resource_reaper() {
+            Ok(reaper) => {
+                reaper_app.manage(reaper);
+            }
+            Err(err) => {
+                log::warn!(target: "desktop", "runtime resource reaper did not start: {err}");
+            }
+        },
+    ) {
+        log::warn!(target: "desktop", "runtime resource reaper startup did not spawn: {error}");
     }
 }
 
@@ -356,6 +432,78 @@ mod tests {
         assert!(
             !lib_rs.contains("bridge_migration::run_bridge_handoff_default"),
             "bridge_migration::run_bridge_handoff_default must run in startup::spawn_post_webview_tasks, not synchronously in lib.rs setup"
+        );
+        // Non-window-critical background services must not run synchronously
+        // before build_main_window_with_visibility.
+        assert!(
+            !pre_window.contains("alerts::start("),
+            "alerts::start must be deferred into startup::spawn_post_webview_tasks"
+        );
+        assert!(
+            !pre_window.contains("start_host_load_sampler(app.handle())"),
+            "start_host_load_sampler must be deferred into startup::spawn_post_webview_tasks"
+        );
+        assert!(
+            !pre_window.contains("alerts::bridge::apply("),
+            "alerts::bridge::apply must be deferred into startup::spawn_post_webview_tasks"
+        );
+        assert!(
+            !pre_window.contains(".start_watcher("),
+            "kb_state.start_watcher must be deferred into startup::spawn_post_webview_tasks"
+        );
+        assert!(
+            !pre_window.contains("storage::hygiene::global::start_scheduler"),
+            "storage::hygiene::global::start_scheduler must be deferred into startup::spawn_post_webview_tasks"
+        );
+        assert!(
+            !pre_window.contains("idle_trim::start_runtime_resource_reaper"),
+            "idle_trim::start_runtime_resource_reaper must be deferred into startup::spawn_post_webview_tasks"
+        );
+        // Window-critical managed state and guards must remain initialized before
+        // build_main_window_with_visibility.
+        assert!(
+            pre_window.contains("KeybindingsState::load_default()"),
+            "KeybindingsState must remain managed before window creation"
+        );
+        assert!(
+            pre_window.contains("TerminalSessions::from_settings()"),
+            "TerminalSessions must remain managed before window creation"
+        );
+        assert!(
+            pre_window.contains("desktop::install_menu("),
+            "desktop::install_menu must run before window creation"
+        );
+        assert!(
+            pre_window.contains("repository_trust::begin_async_migration()"),
+            "trust migration barrier must be armed before window creation"
+        );
+        // Deferred background services must be spawned inside spawn_post_webview_tasks.
+        let startup_rs = include_str!("startup.rs");
+        let spawn_fn = startup_rs
+            .split("pub(crate) fn spawn_post_webview_tasks")
+            .nth(1)
+            .and_then(|s| s.split("#[cfg(test)]").next())
+            .expect("spawn_post_webview_tasks body in startup.rs");
+        assert!(spawn_fn.contains("crate::alerts::start("));
+        assert!(spawn_fn.contains("crate::alerts::bridge::apply("));
+        assert!(spawn_fn.contains("start_sampler"));
+        assert!(spawn_fn.contains("kb_state.start_watcher("));
+        assert!(spawn_fn.contains("crate::storage::hygiene::global::start_scheduler()"));
+        assert!(spawn_fn.contains("crate::idle_trim::start_runtime_resource_reaper()"));
+    }
+
+    #[test]
+    fn managed_state_accessors_tolerate_post_window_deferred_reaper() {
+        let lib_rs = include_str!("lib.rs");
+        // Exit handler must read RuntimeResourceReaper via try_state so an
+        // early exit before the post-window reaper thread finishes never panics.
+        assert!(
+            lib_rs.contains("app.try_state::<idle_trim::RuntimeResourceReaper>()"),
+            "RuntimeResourceReaper must be read via try_state"
+        );
+        assert!(
+            !lib_rs.contains("app.state::<idle_trim::RuntimeResourceReaper>()"),
+            "RuntimeResourceReaper must not be read via panicking app.state()"
         );
     }
 }

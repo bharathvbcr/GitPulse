@@ -122,7 +122,7 @@ export function isLongConnection(
   return conn.to_row_offset > lookbackRows;
 }
 
-/** One overlay-owned edge, resolved to row indices. Sorted by child row. */
+/** One overlay-owned edge, resolved to slice-local row indices (add rowOffset for absolute indices). Sorted by child row. */
 export interface LongEdge {
   child: number;
   target: number;
@@ -132,7 +132,7 @@ export interface LongEdge {
   isMerge: boolean;
 }
 
-const longEdgeCache = new WeakMap<VisualCommitRow[], LongEdge[]>();
+const longEdgeCache = new WeakMap<VisualCommitRow[], Map<string, LongEdge[]>>();
 
 /**
  * Every live connection longer than {@link isLongConnection}'s threshold,
@@ -147,27 +147,27 @@ const longEdgeCache = new WeakMap<VisualCommitRow[], LongEdge[]>();
  * a linear scan of this memoized list per frame is O(few), and no clever
  * index can quietly reintroduce a coverage hole.
  *
- * The threshold is passed per call but the cache is keyed on the rows
- * array alone: every production caller uses the LOOKBACK_ROWS constant.
- * A second threshold for the same payload would poison the cache, so it
- * is rejected loudly.
+ * Targets are validated against `totalRows` (defaulting to `rowOffset + rows.length`)
+ * using absolute child indices (`i + rowOffset`), so bottom-exiting long edges on
+ * viewport-sliced payloads are derived locally even when `crossingEdges` is empty.
+ * The returned `child` and `target` remain slice-local (`target` may be `>= rows.length`
+ * for bottom-exiting edges; callers add `rowOffset` to obtain absolute indices).
+ *
+ * Memoized on `(rows, lookbackRows, rowOffset, totalRows)` so changing viewport
+ * bounds or thresholds never serves stale cached edges.
  */
-const longEdgeCacheThreshold = new WeakMap<VisualCommitRow[], number>();
-
 export function collectLongEdges(
   rows: VisualCommitRow[],
   lookbackRows: number,
+  totalRows?: number,
+  rowOffset: number = 0,
 ): LongEdge[] {
-  const cached = longEdgeCache.get(rows);
-  if (cached) {
-    const cachedThreshold = longEdgeCacheThreshold.get(rows);
-    if (cachedThreshold !== lookbackRows) {
-      throw new Error(
-        `collectLongEdges called with threshold ${lookbackRows} after caching ${cachedThreshold}`,
-      );
-    }
-    return cached;
-  }
+  const effectiveTotalRows = totalRows ?? rowOffset + rows.length;
+  const cacheKey = `${lookbackRows}:${rowOffset}:${effectiveTotalRows}`;
+  let byKey = longEdgeCache.get(rows);
+  const cached = byKey?.get(cacheKey);
+  if (cached) return cached;
+
   const edges: LongEdge[] = [];
   for (let i = 0; i < rows.length; i++) {
     const conns = rows[i].connections;
@@ -175,14 +175,18 @@ export function collectLongEdges(
     for (const conn of conns) {
       if (conn.is_dangling) continue;
       if (!isLongConnection(conn, lookbackRows)) continue;
-      const target = connectionTargetIndex(i, conn.to_row_offset, rows.length);
-      if (target === null) continue;
+      const targetAbs = connectionTargetIndex(
+        i + rowOffset,
+        conn.to_row_offset,
+        effectiveTotalRows,
+      );
+      if (targetAbs === null) continue;
       if (!Number.isFinite(conn.to_lane)) continue;
       const fromLane = Number.isFinite(conn.from_lane) ? conn.from_lane : rows[i].lane;
       if (!Number.isFinite(fromLane)) continue;
       edges.push({
         child: i,
-        target,
+        target: targetAbs - rowOffset,
         fromLane,
         toLane: conn.to_lane,
         colorIndex: conn.color_index,
@@ -190,7 +194,10 @@ export function collectLongEdges(
       });
     }
   }
-  longEdgeCache.set(rows, edges);
-  longEdgeCacheThreshold.set(rows, lookbackRows);
+  if (!byKey) {
+    byKey = new Map();
+    longEdgeCache.set(rows, byKey);
+  }
+  byKey.set(cacheKey, edges);
   return edges;
 }
