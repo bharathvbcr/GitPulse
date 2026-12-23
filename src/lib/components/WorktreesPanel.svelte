@@ -14,6 +14,7 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
+  import { get } from "svelte/store";
   import { isTauri } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { describeError } from "../ui/copy/describeFailure";
@@ -665,7 +666,7 @@
     try {
       const outcome = await repoStore.moveWorktree(sourcePath, destinationPath, target, true);
       if (!outcome.ok) return showFailure(outcome, "Couldn't move the worktree", epoch);
-      const movedTab = $repoStore.openTabs.find((tab) =>
+      const movedTab = get(repoStore).openTabs.find((tab) =>
         sameRepo(tab.path, sourcePath, { caseInsensitive: isCaseInsensitiveFs() }),
       );
       if (movedTab) {

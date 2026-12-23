@@ -458,8 +458,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_campaign_land); the count is the checker's own.
     // 537 with cmd_plan_restack and cmd_restack_unavailable, asked before a restack by hand.
     // 538 with cmd_stash_clear (guarded bulk stash clear).
+    // 542 with batch discard and clean preview (cmd_discard_changes_batch,
+    // cmd_preview_clean_untracked) and cmd_move_worktree and cmd_repair_worktree.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(538);
+    expect(found.size).toBe(542);
     expect(found.has("cmd_campaign_start")).toBe(true);
     expect(found.has("cmd_campaign_cancel")).toBe(true);
     expect(found.has("cmd_campaign_land")).toBe(true);

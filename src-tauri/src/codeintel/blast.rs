@@ -1278,7 +1278,8 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let files: [(&str, &str, Vec<(&str, i64, i64)>); 7] = [
+        type Lines<'a> = Vec<(&'a str, i64, i64)>;
+        let files: [(&str, &str, Lines<'_>); 7] = [
             (
                 "src/multi.rs",
                 &multi_src,

@@ -92,7 +92,6 @@
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
   import { askConfirm, askText } from "../../stores/modalStore";
   import { reportFailure } from "../../stores/mutationOutcome";
-  import { maviStore } from "../../mavi/store.svelte";
   import { formatBatchDiscardConfirm } from "../../files/discardPreview";
   import type { MutationTarget } from "../../repos/storeTypes";
   import { describeDelete, isAtOrUnder, remapPath } from "../../files/fileOps";
@@ -1217,7 +1216,7 @@
     const target = repoStore.captureTarget();
     if (!repo || !target) return;
     const untracked = new Set(
-      $repoStore.statuses.filter((s) => isUntrackedStatusCode(s.status_code)).map((s) => s.path),
+      statuses.filter((s) => isUntrackedStatusCode(s.status_code)).map((s) => s.path),
     );
     const confirmed = await askConfirm({
       title: row.kind === "dir" ? "Delete folder" : "Delete file",
@@ -1265,16 +1264,27 @@
   }
 
   let discardablePaths = $derived(
-    $repoStore.statuses.filter((s) => hasUnstagedChanges(s)).map((s) => s.path),
+    statuses.filter((s) => hasUnstagedChanges(s)).map((s) => s.path),
   );
   let untrackedCount = $derived(
-    $repoStore.statuses.filter((s) => isUntrackedStatusCode(s.status_code)).length,
+    statuses.filter((s) => isUntrackedStatusCode(s.status_code)).length,
   );
 
-  function activeAgentMap(): Map<string, { title: string; working: boolean }> {
+  /**
+   * Asks before a batch discard, naming the agents at work on its files. The
+   * Mavi store loads only here, so the panel does not pull it into boot.
+   */
+  async function confirmBatchDiscard(paths: string[], mode: "discard" | "clean"): Promise<boolean> {
     const repo = $repoStore.currentPath;
-    if (!repo) return new Map();
-    return new Map(maviStore.touchedIn(repo).map((e) => [e.path, e]));
+    let agentByPath = new Map<string, { title: string; working: boolean }>();
+    try {
+      const { maviStore } = await import("../../mavi/store.svelte");
+      if (repo) agentByPath = new Map(maviStore.touchedIn(repo).map((e) => [e.path, e]));
+    } catch (err) {
+      repoStore.setError(describeError(err, "repo"));
+      return false;
+    }
+    return askConfirm(formatBatchDiscardConfirm(paths, { mode, agentByPath }));
   }
 
   async function discardAllChanges() {
@@ -1282,9 +1292,7 @@
     const paths = discardablePaths;
     if (paths.length === 0) return;
     const target = repoStore.captureTarget();
-    const confirmed = await askConfirm(
-      formatBatchDiscardConfirm(paths, { mode: "discard", agentByPath: activeAgentMap() }),
-    );
+    const confirmed = await confirmBatchDiscard(paths, "discard");
     if (!confirmed) return;
     const outcome = await repoStore.discardChangesBatch(paths, target);
     reportFailure(outcome, "Couldn't discard the changes");
@@ -1301,9 +1309,7 @@
       return;
     }
     if (paths.length === 0) return;
-    const confirmed = await askConfirm(
-      formatBatchDiscardConfirm(paths, { mode: "clean", agentByPath: activeAgentMap() }),
-    );
+    const confirmed = await confirmBatchDiscard(paths, "clean");
     if (!confirmed) return;
     const outcome = await repoStore.discardChangesBatch(paths, target);
     reportFailure(outcome, "Couldn't clean untracked files");

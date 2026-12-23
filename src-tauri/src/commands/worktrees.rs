@@ -3088,12 +3088,13 @@ mod tests {
         crate::test_support::trust_repo(&repo);
         crate::test_support::trust_repo(&lane);
 
+        use crate::procguard::LockedSpawn as _;
         let workbench = crate::workbench::WorkbenchState::default();
         let mut child = std::process::Command::new("sh")
             .args(["-c", "read line"])
             .current_dir(&lane)
             .stdin(std::process::Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .expect("spawn process in worktree");
 
         let gate = |r: &str, argv: &GateArgv<'_>| crate::harness::guard_argv(r, argv);

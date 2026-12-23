@@ -26,7 +26,6 @@ use crate::devmap::viz::code_graph_path;
 use crate::engine::git_cli::{git_captured, git_text, git_text_network};
 use crate::engine::git_writer::is_full_oid;
 use crate::engine::object_quarantine::{refuse_partial_clone, MergeCandidate, ObjectQuarantine};
-use crate::engine::validate_repo_git_safe;
 use crate::insights::merge_conflicts::MAX_MERGE_PAIRS;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};

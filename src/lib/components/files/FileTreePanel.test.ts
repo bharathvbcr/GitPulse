@@ -86,20 +86,25 @@ describe("FileTreePanel source contracts", () => {
     const clean = functionBody(source, "cleanUntrackedFiles");
     expect(clean.indexOf("repoStore.captureTarget()")).toBeGreaterThan(-1);
     expect(clean.indexOf("repoStore.previewCleanUntracked(target)")).toBeLessThan(
-      clean.indexOf("await askConfirm("),
+      clean.indexOf("await confirmBatchDiscard("),
     );
     expect(clean).toContain("if (paths.length === 0) return;");
-    expect(clean).toContain("formatBatchDiscardConfirm(paths");
+    expect(clean).toContain('confirmBatchDiscard(paths, "clean")');
     expect(clean).toContain("repoStore.discardChangesBatch(paths, target)");
     expect(clean).toContain("reportFailure(");
 
     const discardAll = functionBody(source, "discardAllChanges");
     expect(discardAll.indexOf("repoStore.captureTarget()")).toBeLessThan(
-      discardAll.indexOf("await askConfirm("),
+      discardAll.indexOf("await confirmBatchDiscard("),
     );
-    expect(discardAll).toContain("formatBatchDiscardConfirm(paths");
+    expect(discardAll).toContain('confirmBatchDiscard(paths, "discard")');
     expect(discardAll).toContain("repoStore.discardChangesBatch(paths, target)");
     expect(discardAll).toContain("reportFailure(");
+
+    // An agent list that cannot be read stops the discard instead of leaving the warning out.
+    const confirm = functionBody(source, "confirmBatchDiscard");
+    expect(confirm).toContain("formatBatchDiscardConfirm(paths");
+    expect(confirm).toMatch(/catch \(err\) \{\s*repoStore\.setError\([^;]*;\s*return false;/);
   });
 
   /**

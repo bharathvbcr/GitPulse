@@ -15,6 +15,9 @@ const TARGET_TRIPLE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
  * Skips `tauri dev`, `tauri bundle` (where `macos-bundle` already stitches a
  * universal Mach-O binary via `lipo`), `--debug` builds, and the synthetic
  * `universal-apple-darwin` pseudo-target.
+ *
+ * @param {readonly string[]} args
+ * @returns {{ shouldStage: boolean, explicitTarget: string | null }}
  */
 export function parseTauriBuildTarget(args) {
   if (!Array.isArray(args) || args[0] !== "build") {
@@ -61,6 +64,9 @@ export function resolveHostTargetTriple(execFileSyncFn = execFileSync, env = pro
  * Build `waylode-rustc` from `crates/waylode-worktree` (headlessly, without
  * GUI features) and stage it at `src-tauri/binaries/waylode-rustc-<triple>[.exe]`
  * before `tauri build` bundles the desktop application.
+ *
+ * @param {{ repoRoot: string, args: readonly string[], env?: NodeJS.ProcessEnv, execFileSyncFn?: typeof execFileSync }} options
+ * @returns {{ triple: string, builtPath: string, destPath: string } | null}
  */
 export function stageWaylodeRustcSidecar({
   repoRoot,
