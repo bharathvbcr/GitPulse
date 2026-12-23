@@ -944,7 +944,7 @@
       if (spec.label) tabState = renameTab(tabState, createdId, spec.label);
       if (spec.initialCommand && spec.runs) tabState = setTabInitialCommand(tabState, createdId, spec.initialCommand);
       else if (spec.initialCommand) {
-        const plan = planCommandInsert(spec.initialCommand);
+        const plan = planInsertIntoShell(spec.initialCommand);
         if ("text" in plan) tabState = setTabInsertCommand(tabState, createdId, plan.text);
         else sessionError = plan.refused;
       }
@@ -4590,6 +4590,12 @@
     );
   }
 
+  /** While typing goes to every pane of the split, an Enter for another pane would run what stands in the new one. */
+  function planInsertIntoShell(command: string): ReturnType<typeof planCommandInsert> {
+    if (broadcastInput) return { refused: "Broadcast input is on, so an Enter in another pane would also run it. Turn broadcast off to insert the command." };
+    return planCommandInsert(command);
+  }
+
   /** `command` was read from a screen: it is put on the new shell's command line, and the person sends it. */
   async function insertCommandInNewSplitShell(
     anchorTabId: string,
@@ -4597,7 +4603,7 @@
     startDir?: string | null,
   ): Promise<void> {
     if (!repoPath) return;
-    const plan = planCommandInsert(command);
+    const plan = planInsertIntoShell(command);
     if ("refused" in plan) {
       sessionError = plan.refused;
       return;
@@ -8257,6 +8263,7 @@
               initialPrompt={tab.initialPrompt}
               initialCommand={tab.initialCommand}
               insertCommand={tab.insertCommand}
+              broadcasting={broadcastTargets.includes(tab.id)}
               initialAutoWake={tab.autoWake ?? false}
               purpose={tab.purpose}
               startDir={tab.startDir}

@@ -343,7 +343,7 @@
   import { createPortRadarGate } from "../terminal/portRadarGate";
   import { createDevServerPreview, RECHECK_MS as DEV_SERVER_RECHECK_MS } from "../terminal/devServerPreview";
   import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
-  import { createFirstCommand } from "../terminal/firstCommand";
+  import { createFirstCommand, type FirstText } from "../terminal/firstCommand";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
@@ -462,7 +462,7 @@
   import {
     createCommandBlockTracker,
     createCommandDecorationRing,
-    extractBlockCommand,
+    readBlockCommand,
     planCommandInsert,
     extractBlockOutput,
     scanChunkForServerUrl,
@@ -530,6 +530,7 @@
     onPtyInput,
     initialCommand,
     insertCommand,
+    broadcasting = false,
     title,
     userNamed = false,
     isActive = false,
@@ -627,6 +628,8 @@
     initialCommand?: string;
     /** Put on the new shell's command line without Enter. */
     insertCommand?: string;
+    /** What is typed in this pane or in another one of its split goes to all of them. */
+    broadcasting?: boolean;
     /** Reports Herdr-compatible OSC 7501 agent status updates for the tab badge. */
     onAgentStatus?: (status: AgentOscStatus | null) => void;
     /** What this session is about (a task title), for the Sessions list. */
@@ -794,18 +797,23 @@
   const commandDecorations = createCommandDecorationRing(64);
   const outputTextDecoder = new TextDecoder("utf-8", { fatal: false });
 
-  function takeInitialCommand(): string | null {
+  function takeInitialCommand(): FirstText | null {
     if (consumedInitialCommand || launcher !== "shell" || attachSessionId) return null;
     const trimmed = initialCommand?.trim() ?? "";
     consumedInitialCommand = true;
     // Only a command Waylode was given as one is sent with Enter.
-    return trimmed ? `${trimmed}\n` : insertCommand || null;
+    if (trimmed) return { text: `${trimmed}\n`, insert: false };
+    return insertCommand ? { text: insertCommand, insert: true } : null;
   }
 
   const firstCommand = createFirstCommand({
-    send: (text) => lifecycle?.write(text) ?? false,
+    // As one paste where the shell takes those: typed, its key bindings would act on the text.
+    send: ({ text, insert }) => {
+      if (!insert) return lifecycle?.write(text) ? null : "the terminal took no input";
+      return broadcasting ? "broadcast input was turned on" : insertChecked(text, { focus: false });
+    },
     editing: () => term?.modes.bracketedPasteMode ?? false,
-    lost: (text, why) => { warning = `Not sent to the shell, because ${why}: ${text.trim()}`; },
+    lost: ({ text, insert }, why) => { warning = `Not ${insert ? "inserted into" : "sent to"} the shell. Reason: ${why.replace(/\.$/, "")}. The command: ${text.trim()}`; },
   });
 
   /** Typing that does not go through the terminal. */
@@ -1730,6 +1738,7 @@
         commandBlocks.onMark(mark, () => created.registerMarker(0));
         portGate.mark(mark.kind, Date.now());
         if (mark.kind === "prompt_start" && !replaying) firstCommand.prompt();
+        else if (mark.kind === "command_executed" && !replaying) firstCommand.busy();
         if (mark.kind === "command_finished") {
           // A server stopped with Ctrl-C ends its command: ask now, not at the next tick.
           if (devServerUrl) askDevServerRadar({ commandEnded: true });
@@ -1755,7 +1764,7 @@
                   const readDetailBlock = async () => {
                     await rowsReady(detail.promptMarker.line, (detail.outputEndMarker?.line ?? detail.promptMarker.line) + 1);
                     if (disposed || !term || detail.promptMarker.isDisposed) return null;
-                    const cmd = extractBlockCommand(term.buffer.active, {
+                    const { command: cmd, cut } = readBlockCommand(term.buffer.active, {
                       promptLine: detail.promptMarker.line,
                       outputStartLine: detail.outputStartMarker && !detail.outputStartMarker.isDisposed
                         ? detail.outputStartMarker.line
@@ -1771,7 +1780,7 @@
                             outputEndLine: detail.outputEndMarker.line,
                           })
                         : "";
-                    return { cmd, out: normalizeSelectedText(out) };
+                    return { cmd, cut, out: normalizeSelectedText(out) };
                   };
                   const actions: BlockChipAction[] = [
                     {
@@ -1809,7 +1818,7 @@
                           warning = "No command text recorded for this block.";
                           return;
                         }
-                        const plan = planCommandInsert(blk.cmd);
+                        const plan = planCommandInsert(blk.cmd, blk.cut);
                         if ("refused" in plan) { warning = plan.refused; return; }
                         onInsertInNewShell(plan.text, activeCwdSubdir);
                       },
@@ -2773,10 +2782,9 @@
   /** Text read from the screen is never run: it is put on the new shell's command line, or refused with the reason. */
   export async function insertSelectionOrLastCommandInNewShell(): Promise<boolean> {
     if (!onInsertInNewShell) return false;
-    const candidate = term?.hasSelection()
-      ? normalizeSelectedText(term.getSelection())
-      : ((await readLastCommandOutput())?.command?.trim() ?? "");
-    const plan = planCommandInsert(candidate);
+    const selected = term?.hasSelection() ? normalizeSelectedText(term.getSelection()) : null;
+    const last = selected === null ? await readLastCommandOutput() : null;
+    const plan = planCommandInsert(selected ?? last?.command ?? "", last?.commandCut);
     if ("refused" in plan) {
       warning = plan.refused;
       return false;
@@ -2789,6 +2797,8 @@
     output: string;
     exitCode: number | null;
     command?: string;
+    /** Some of the command could not be read. */
+    commandCut?: boolean;
     outputStartLine?: number;
     outputEndLine?: number;
   }
@@ -2805,11 +2815,12 @@
     const block = commandBlocks.lastCompletedBlock();
     if (!block) return null;
     const output = normalizeSelectedText(extractBlockOutput(buffer, block));
-    const command = extractBlockCommand(buffer, block) || undefined;
+    const { command, cut } = readBlockCommand(buffer, block);
     return {
       output,
       exitCode: block.exitCode,
-      command,
+      command: command || undefined,
+      commandCut: cut,
       outputStartLine: block.outputStartLine ?? undefined,
       outputEndLine: block.outputEndLine ?? undefined,
     };

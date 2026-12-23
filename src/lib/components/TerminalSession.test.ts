@@ -652,7 +652,10 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain("out:popoverExit");
     expect(source).toContain("takeInitialCommand()");
     // Enter goes with a command Waylode was given, not with text read from a screen.
-    expect(source).toContain("return trimmed ? `${trimmed}\\n` : insertCommand || null;");
+    expect(source).toContain("if (trimmed) return { text: `${trimmed}\\n`, insert: false };");
+    expect(source).toContain("return insertCommand ? { text: insertCommand, insert: true } : null;");
+    // As a paste (planInsert), and to no pane that another one's Enter reaches.
+    expect(source).toContain('return broadcasting ? "broadcast input was turned on" : insertChecked(text, { focus: false });');
     expect(source.match(/onInsertInNewShell\(/g)).toEqual(source.match(/onInsertInNewShell\(plan\.text, /g)?.map(() => "onInsertInNewShell("));
   });
 

@@ -12,6 +12,7 @@ import {
   formatFailedCommandForAgent,
   parseOsc133,
   planCommandInsert,
+  readBlockCommand,
   parseOsc7501,
   parseOsc7Path,
   resolveOsc7Subdir,
@@ -242,8 +243,22 @@ describe("commandBlocks", () => {
       ]) expect(plan(row)).toEqual({ text });
     });
 
+    it("is refused when some of it was not read", () => {
+      const read = (rows: ({ text: string; isWrapped?: boolean } | undefined)[], outputStartLine: number) => readBlockCommand(
+        { length: rows.length, getLine: (y) => rows[y] && { isWrapped: rows[y].isWrapped, translateToString: () => rows[y]!.text } },
+        { promptLine: 0, outputStartLine },
+      );
+      // 3,610 characters behind a prompt: cut to 2,046, it passed for a whole one.
+      const long = Array.from({ length: 19 }, (_, i) => ({ text: i === 0 ? `% ${"a".repeat(188)}` : "b".repeat(190), isWrapped: i > 0 }));
+      for (const { command, cut } of [read(long, 18), read([{ text: "% make" }, undefined, { text: "x" }], 1), read([undefined], 0)]) {
+        expect(cut).toBe(true);
+        expect(planCommandInsert(command, cut)).toHaveProperty("refused");
+      }
+      expect(read([{ text: "% make" }], 0)).toEqual({ command: "make", cut: false });
+    });
+
     it("is refused with characters that act or can't be seen, when empty, and when it may be cut off", () => {
-      for (const text of ["", "  \n ", "ls\u0003", "ls\ttmp", "ls \u202e", "a\rb", "x".repeat(2048)]) {
+      for (const text of ["", "  \n ", "ls\u0003", "ls\ttmp", "ls \u202e", "ls \u3164", "ls\u2800x", "l\u034fs", "ls\ufe0f", "ls\u00a0-la", "a\rb", "x".repeat(2048)]) {
         expect(planCommandInsert(text), JSON.stringify(text.slice(0, 20))).toHaveProperty("refused");
       }
       expect(planCommandInsert(" ls -la \n")).toEqual({ text: "ls -la" });

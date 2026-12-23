@@ -791,6 +791,10 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain("onInsertInNewShell={(cmd, sub) => void insertCommandInNewSplitShell(tab.id, cmd, sub)}");
     // Text read from a screen never becomes a command that runs: only the console's own and a recipe that says so do.
     expect(source.match(/setTabInitialCommand\(/g)).toHaveLength(2);
+    expect(source.match(/setTabInsertCommand\(/g)).toHaveLength(3);
+    expect(source.match(/planCommandInsert\(/g)).toHaveLength(1);
+    expect(source).toContain('if (broadcastInput) return { refused: "Broadcast input is on');
+    expect(source).toContain("broadcasting={broadcastTargets.includes(tab.id)}");
     expect(source).toContain("if (spec.initialCommand && spec.runs) tabState = setTabInitialCommand(");
   });
 });
