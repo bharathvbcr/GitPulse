@@ -715,6 +715,23 @@ fn parse_git_invocation(clause: &str) -> Option<GitInvocation<'_>> {
     })
 }
 
+/// A folder named in a shell line, as the program started from it gets it. Git
+/// Bash on Windows, the shell agents run there, spells `C:\repo` as `/c/repo`
+/// (Cygwin as `/cygdrive/c/repo`) and rewrites it for a native program such as
+/// git; read as it stands it is a folder that does not exist.
+fn shell_dir(dir: &str, windows: bool) -> std::borrow::Cow<'_, str> {
+    if windows {
+        let rest = dir.strip_prefix("/cygdrive").unwrap_or(dir);
+        let mut parts = rest.splitn(3, '/');
+        if let (Some(""), Some(drive), path) = (parts.next(), parts.next(), parts.next()) {
+            if drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() {
+                return format!("{drive}:/{}", path.unwrap_or_default()).into();
+            }
+        }
+    }
+    dir.into()
+}
+
 /// `(flag index, value index when separate, value, value expands)` for one `-C` flag.
 type GitCArgTuple = (usize, Option<usize>, String, bool);
 
@@ -752,7 +769,7 @@ fn git_c_args_and_overrides(tokens: &[ShellToken<'_>], at: usize) -> (Vec<GitCAr
                     c_args.push((
                         i,
                         Some(i + 1),
-                        tokens[i + 1].text.clone(),
+                        shell_dir(&tokens[i + 1].text, cfg!(windows)).into_owned(),
                         tokens[i + 1].expands,
                     ));
                     i + 2
@@ -761,7 +778,8 @@ fn git_c_args_and_overrides(tokens: &[ShellToken<'_>], at: usize) -> (Vec<GitCAr
                 }
             }
             opt if opt.starts_with("-C") && opt.len() > 2 => {
-                c_args.push((i, None, opt[2..].to_string(), tok.expands));
+                let dir = shell_dir(&opt[2..], cfg!(windows)).into_owned();
+                c_args.push((i, None, dir, tok.expands));
                 i + 1
             }
             "--git-dir" | "--work-tree" => {

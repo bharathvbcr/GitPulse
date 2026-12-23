@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use super::policy::{PolicyStatus, PolicyVerdict};
 use super::{
-    locate_evaluator, locate_git, scan_shell_tokens, script_of, split_shell_clauses,
+    locate_evaluator, locate_git, scan_shell_tokens, script_of, shell_dir, split_shell_clauses,
     MAX_SCRIPT_DEPTH,
 };
 use crate::ipc_error::CommandError;
@@ -118,12 +118,30 @@ fn gate_shell_command_inner(
             let (target_dir, subcmd_start) = parse_git_global_args(repo, &words);
             let targets = extract_destructive_branch_targets(&words[subcmd_start..]);
             if !targets.is_empty() {
-                if let Some(effective_repo) = find_git_root_fast(&target_dir) {
-                    if let Some(verdict) =
+                let bare = target_dir.join("HEAD").is_file() && target_dir.join("objects").is_dir();
+                let root =
+                    find_git_root_fast(&target_dir).or_else(|| bare.then(|| target_dir.clone()));
+                let verdict = match root {
+                    Some(effective_repo) => {
                         check_targets(&effective_repo, &targets, original_command, GateMode::Hook)
-                    {
-                        return Some(verdict);
                     }
+                    // Git finds no repository there either.
+                    None if target_dir.is_dir() => None,
+                    // The shell may still fill the name in (`~`, `$DIR`) or make the
+                    // folder first, so what is protected there is unknown, not nothing.
+                    None => Some(blocked_verdict(
+                        original_command,
+                        format!(
+                            "Refusing destructive branch command: `git -C` names {}, which could \
+                             not be found, so what is protected there could not be read. Write \
+                             the folder out in full, without `~` or a variable, and run it again",
+                            target_dir.display()
+                        ),
+                        "protected_branch_config_error",
+                    )),
+                };
+                if verdict.is_some() {
+                    return verdict;
                 }
             }
         }
@@ -179,7 +197,8 @@ fn parse_git_global_args(base_repo: &Path, args: &[&str]) -> (PathBuf, usize) {
 }
 
 fn apply_dash_c(target_dir: &mut PathBuf, dir: &str) {
-    let p = Path::new(dir);
+    let dir = shell_dir(dir, cfg!(windows));
+    let p = Path::new(dir.as_ref());
     if p.is_absolute() {
         *target_dir = p.to_path_buf();
     } else {
@@ -1164,11 +1183,35 @@ mod tests {
             );
         }
 
-        // `git -C <repo>` from another directory resolves target repo's `.waylode/ci.toml`.
-        let git_c_cmd = format!("git -C {root_str} branch -D release/1.0");
-        let verdict =
-            gate_shell_command(other_str, &git_c_cmd).expect("git -C must check target repo");
-        assert_eq!(verdict.status, PolicyStatus::Blocked);
+        // `git -C <repo>` from another directory resolves target repo's `.waylode/ci.toml`,
+        // however a shell line can write that folder.
+        let slashed = root_str.replace('\\', "/");
+        let mut spelled = vec![
+            super::super::policy::shell_quote(root_str),
+            format!("\"{root_str}\""),
+            slashed.clone(),
+        ];
+        if let (true, Some((drive, path))) = (cfg!(windows), slashed.split_once(":/")) {
+            spelled.push(format!("/{}/{path}", drive.to_ascii_lowercase()));
+            spelled.push(format!("/cygdrive/{drive}/{path}"));
+        }
+        for folder in spelled {
+            let command = format!("git -C {folder} branch -D release/1.0");
+            let verdict = gate_shell_command(other_str, &command)
+                .unwrap_or_else(|| panic!("git -C must check target repo: {command}"));
+            assert_eq!(verdict.status, PolicyStatus::Blocked, "{command}");
+            assert_eq!(verdict.rule, RULE_PROTECTED_BRANCH, "{command}");
+            assert!(
+                verdict.reason.contains("`release/1.0`: it is protected by"),
+                "{command}: {}",
+                verdict.reason
+            );
+            let free = format!("git -C {folder} branch -D feat/free");
+            assert!(gate_shell_command(other_str, &free).is_none(), "{free}");
+        }
+        // A bare `C:\repo` loses its backslashes in the shell and names no folder.
+        let bare = format!("git -C {root_str} branch -D release/1.0");
+        let verdict = gate_shell_command(other_str, &bare).expect("a folder without quotes");
         assert_eq!(verdict.rule, RULE_PROTECTED_BRANCH);
 
         // Read-only and unprotected branch commands pass through.
@@ -1183,6 +1226,74 @@ mod tests {
                 gate_shell_command(root_str, allowed).is_none(),
                 "unexpected block for {allowed:?}"
             );
+        }
+    }
+
+    /// Not finding the folder is not finding that nothing is protected in it.
+    #[test]
+    fn a_folder_that_cannot_be_found_is_not_one_without_protected_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().to_str().unwrap();
+        std::fs::create_dir(dir.path().join("plain")).unwrap();
+        for folder in [
+            "gone",
+            "~/gone",
+            "\"$LANE\"",
+            "plain/../gone",
+            "plain -C gone",
+        ] {
+            for command in [
+                format!("git -C {folder} branch -D main"),
+                format!("true && git -C {folder} push origin :main"),
+                format!("bash -c 'git -C {folder} update-ref -d refs/heads/main'"),
+            ] {
+                let verdict = gate_shell_command(here, &command)
+                    .unwrap_or_else(|| panic!("passed unread: {command}"));
+                assert_eq!(verdict.status, PolicyStatus::Blocked, "{command}");
+                assert_eq!(verdict.rule, RULE_PROTECTED_BRANCH, "{command}");
+                assert_eq!(verdict.detail_code, "protected_branch_config_error");
+                assert!(
+                    verdict.reason.contains("could not be found"),
+                    "{command}: {}",
+                    verdict.reason
+                );
+            }
+            // What deletes nothing is no business of this gate.
+            for command in ["status", "branch --list", "push origin main"] {
+                let command = format!("git -C {folder} {command}");
+                assert!(gate_shell_command(here, &command).is_none(), "{command}");
+            }
+        }
+        // A folder that is there and holds no repository: Git refuses that itself.
+        assert!(gate_shell_command(here, "git -C plain branch -D main").is_none());
+        // A bare one has no checkout around it, and is one all the same.
+        let store = dir.path().join("store.git");
+        std::fs::create_dir(&store).unwrap();
+        git_in(&store, &["init", "-q", "--bare"]);
+        assert!(gate_shell_command(here, "git -C store.git branch -D archive/old").is_some());
+        assert!(gate_shell_command(here, "git -C store.git branch -D main").is_none());
+    }
+
+    #[test]
+    fn a_drive_as_git_bash_and_cygwin_write_it_is_read_on_windows_only() {
+        for (written, meant) in [
+            ("/c/Users/a/repo", "c:/Users/a/repo"),
+            ("/C/repo", "C:/repo"),
+            ("/d/", "d:/"),
+            ("/d", "d:/"),
+            ("/cygdrive/c/repo", "c:/repo"),
+            ("/tmp/repo", "/tmp/repo"),
+            ("/cd/repo", "/cd/repo"),
+            ("//c/share", "//c/share"),
+            ("c/repo", "c/repo"),
+            ("../c/repo", "../c/repo"),
+            ("C:/repo", "C:/repo"),
+            ("/1/repo", "/1/repo"),
+            ("/", "/"),
+            ("", ""),
+        ] {
+            assert_eq!(shell_dir(written, true), meant, "{written}");
+            assert_eq!(shell_dir(written, false), written);
         }
     }
 
