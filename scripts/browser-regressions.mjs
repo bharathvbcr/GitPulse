@@ -47,12 +47,13 @@ export const pageOf = (/** @type {string} */ harness) => (harness === "terminal-
  * runs 191 sequential checks plus a 12-phase rAF measurement loop (~45-62 s on
  * headless software WebKitGTK), and `terminal` took 243-270 s under software
  * WebKitGTK before about 58 checks were added, so it and `terminal-rust` have 480.
- * A page that is long by design gets
+ * `overview` runs 14 scenarios, and one that is stuck waits 40 s of its own, so it
+ * has 120 to name two of them. A page that is long by design gets
  * its own number here; the rest keep the minute, so a hang anywhere else is
  * still caught as fast.
  */
 export const DEFAULT_DEADLINE_SECONDS = 60;
-export const HARNESS_DEADLINE_SECONDS = Object.freeze(/** @type {Record<string, number>} */ ({ tasks: 480, health: 120, "tab-switch": 120, terminal: 480, "terminal-rust": 480, "terminal-shift": 120, coverage: 120, "repo-tabs": 120 }));
+export const HARNESS_DEADLINE_SECONDS = Object.freeze(/** @type {Record<string, number>} */ ({ tasks: 480, health: 120, "tab-switch": 120, terminal: 480, "terminal-rust": 480, "terminal-shift": 120, coverage: 120, "repo-tabs": 120, overview: 120 }));
 
 /**
  * @param {string} harness
