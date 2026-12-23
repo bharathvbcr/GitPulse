@@ -17,6 +17,7 @@ describe("board agent watch with real clock and timers", () => {
     watch.start();
     await vi.advanceTimersByTimeAsync(0);
     expect(get(watch).readAt).toBe(1_800_000_000_000);
+    expect(listRuns).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(listRuns.mock.calls.length).toBeGreaterThan(1);
     expect(get(watch).readAt).toBeGreaterThan(1_800_000_000_000);

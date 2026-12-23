@@ -16,6 +16,8 @@ function fakeIndexedDb() {
     closed: 0,
     /** Operations that abort, by name. */
     refuse: new Set<"put" | "delete" | "get">(),
+    /** Accept every write, then abort at the commit. */
+    failCommit: false,
     open: "ok" as "ok" | "blocked" | "error",
   };
   let hasStore = false;
@@ -43,6 +45,12 @@ function fakeIndexedDb() {
         queueMicrotask(() => {
           if (control.refuse.has(kind)) {
             request.error = Object.assign(new Error("disk is full"), { name: "QuotaExceededError" });
+            transaction.onabort?.();
+            return;
+          }
+          if (control.failCommit) {
+            request.onsuccess?.();
+            transaction.error = Object.assign(new Error("disk is full"), { name: "QuotaExceededError" });
             transaction.onabort?.();
             return;
           }
@@ -244,6 +252,18 @@ describe("saving an image", () => {
     expect(refusal(await store.clearWallpaper())).toContain("Couldn't remove the wallpaper: IndexedDB aborted");
     expect(get(store.customWallpaper)).toEqual(before);
     expect(revoked).toEqual([]);
+  });
+});
+
+describe("a write that fails at the commit", () => {
+  it("is refused with its cause, although the request itself succeeded", async () => {
+    const store = await load();
+    await store.loadWallpaper();
+    db.control.failCommit = true;
+    expect(refusal(await store.saveWallpaper(picture()))).toBe(
+      "Couldn't save the wallpaper: IndexedDB aborted the change. (QuotaExceededError: disk is full)",
+    );
+    expect(get(store.customWallpaper)).toEqual({ status: "none" });
   });
 });
 

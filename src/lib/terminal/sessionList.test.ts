@@ -26,6 +26,7 @@ describe("session list words and keys", () => {
   it.each([
     [0, 0, 0, "No terminal sessions are open."],
     [2, 0, 1, "No sessions match."],
+    [2, 0, 0, "No sessions match."],
     [2, 2, 0, "No session is running."],
     [2, 2, 1, null],
   ])("with %i open, %i shown and %i live says %s", (total, shown, live, notice) => {

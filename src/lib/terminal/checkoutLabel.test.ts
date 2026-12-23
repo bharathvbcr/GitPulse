@@ -133,7 +133,10 @@ describe("sessionRow", () => {
 });
 
 describe("summarizeCheckout", () => {
-  const tabs = [{ path: "/work/app", label: "app", currentBranch: "feat", changedCount: 3, conflictedCount: 1 }];
+  const tabs = [
+    { path: "/work/lib", label: "lib", currentBranch: "main", changedCount: 7, conflictedCount: 0 },
+    { path: "/work/app", label: "app", currentBranch: "feat", changedCount: 3, conflictedCount: 1 },
+  ];
 
   it("reads the branch and counts from the tab on the checkout", () => {
     expect(summarizeCheckout("/work/app/", tabs, { caseInsensitive: false })).toMatchObject({ currentBranch: "feat", changedCount: 3, conflictedCount: 1 });

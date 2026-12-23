@@ -82,8 +82,10 @@ describe("default wiring of createBootCoordinator", () => {
     expect(mocks.stop).toHaveBeenCalledTimes(1);
   });
 
-  it("loads every section a snapshot did not seed", () => {
-    createBootCoordinator().enterPostReadyIdle();
+  it("loads every section a snapshot did not seed, once", () => {
+    const coordinator = createBootCoordinator();
+    coordinator.enterPostReadyIdle();
+    coordinator.enterPostReadyIdle();
     expect(mocks.load).toHaveBeenCalledTimes(1);
     expect(mocks.loadIdleMemoryMode).toHaveBeenCalledExactlyOnceWith();
     expect(mocks.loadHostPlatform).toHaveBeenCalledTimes(1);
@@ -95,10 +97,9 @@ describe("default wiring of createBootCoordinator", () => {
     const unhandled = vi.fn();
     process.on("unhandledRejection", unhandled);
     try {
-      mocks.loadHostPlatform.mockRejectedValueOnce(new Error("no host"));
-      createBootCoordinator().enterPostReadyIdle();
+      // Not a vi.fn: vitest handles the promises those return.
+      createBootCoordinator({ loadHostPlatformFallback: () => Promise.reject(new Error("no host")) }).enterPostReadyIdle();
       await flush();
-      expect(mocks.loadHostPlatform).toHaveBeenCalledTimes(1);
       expect(unhandled).not.toHaveBeenCalled();
     } finally {
       process.off("unhandledRejection", unhandled);

@@ -854,11 +854,11 @@ describe("repairing accelerators", () => {
     const broken = {
       ...healthy,
       enabled: [...healthy.enabled, "not-an-action"],
-      accelerators: { fetch: "Cmd+F", "not-an-action": "Cmd+N", pull: "", push: "\u0007" },
+      accelerators: { fetch: "Cmd+F", "not-an-action": "Cmd+N", pull: "", push: "\u0007Cmd+P" },
     } as unknown as MenuState;
     const { state, problem } = sendableMenuState(broken);
     expect(problem).not.toBeNull();
-    expect(state.accelerators).toEqual({ fetch: "Cmd+F", push: "Cmd+K" });
+    expect(state.accelerators).toEqual({ fetch: "Cmd+F", push: "Cmd+P" });
     expect(menuStateProblem(state)).toBeNull();
   });
 });

@@ -183,6 +183,7 @@ describe("release checks", () => {
     start();
     await flush();
     expect(checkMock).toHaveBeenCalledTimes(1);
+    interfaceStore.markUpdateChecked(0);
     mocks.tick!();
     await flush();
     expect(checkMock).toHaveBeenCalledTimes(1);

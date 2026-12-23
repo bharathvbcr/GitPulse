@@ -413,11 +413,15 @@ describe("action chords", () => {
     const original = chordForAction(read(), "global", "agent.next_urgent", "macos");
     expect(original).not.toBeNull();
     keymapStore.rebindAction("global", "agent.next_urgent", "CmdOrCtrl+Alt+9");
+    const other = Object.values(read().keys.global).find((action) => action !== "agent.next_urgent")!;
+    keymapStore.rebindAction("global", other, "CmdOrCtrl+Alt+8");
     expect(chordForAction(read(), "global", "agent.next_urgent", "macos")).toBe("CmdOrCtrl+Alt+9");
     keymapStore.resetActionToDefault("no.such.action");
     expect(chordForAction(read(), "global", "agent.next_urgent", "macos")).toBe("CmdOrCtrl+Alt+9");
     keymapStore.resetActionToDefault("agent.next_urgent");
     expect(chordForAction(read(), "global", "agent.next_urgent", "macos")).toBe(original);
+    expect(chordForAction(read(), "global", other, "macos")).toBe("CmdOrCtrl+Alt+8");
+    keymapStore.resetActionToDefault(other);
   });
 
   it("answers null for an action no scope binds", () => {
