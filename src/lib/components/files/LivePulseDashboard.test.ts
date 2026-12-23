@@ -130,24 +130,4 @@ describe("LivePulseDashboard", () => {
       expect(functionBody(source, fn)).toContain(`return await ${call};`);
     }
   });
-
-  it("previews untracked files before confirming and batches discard/clean against the captured target", () => {
-    const clean = functionBody(source, "cleanUntrackedFiles");
-    expect(clean.indexOf("repoStore.captureTarget()")).toBeGreaterThan(-1);
-    expect(clean.indexOf("repoStore.previewCleanUntracked(target)")).toBeLessThan(
-      clean.indexOf("await askConfirm("),
-    );
-    expect(clean).toContain("if (paths.length === 0) return;");
-    expect(clean).toContain("formatBatchDiscardConfirm(paths");
-    expect(clean).toContain("repoStore.discardChangesBatch(paths, target)");
-    expect(clean).toContain("reportFailure(");
-
-    const discardAll = functionBody(source, "discardAllChanges");
-    expect(discardAll.indexOf("repoStore.captureTarget()")).toBeLessThan(
-      discardAll.indexOf("await askConfirm("),
-    );
-    expect(discardAll).toContain("formatBatchDiscardConfirm(paths");
-    expect(discardAll).toContain("repoStore.discardChangesBatch(paths, target)");
-    expect(discardAll).toContain("reportFailure(");
-  });
 });

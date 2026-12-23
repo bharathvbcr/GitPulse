@@ -92,7 +92,6 @@
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
   import { askConfirm, askText } from "../../stores/modalStore";
   import { reportFailure } from "../../stores/mutationOutcome";
-  import { formatBatchDiscardConfirm } from "../../files/discardPreview";
   import type { MutationTarget } from "../../repos/storeTypes";
   import { describeDelete, isAtOrUnder, remapPath } from "../../files/fileOps";
   import { isHtmlFile, requestHtmlViewMode, type HtmlViewMode } from "../../files/htmlPreview";
@@ -1263,58 +1262,6 @@
     reportFailure(outcome, "Couldn't discard the changes");
   }
 
-  let discardablePaths = $derived(
-    statuses.filter((s) => hasUnstagedChanges(s)).map((s) => s.path),
-  );
-  let untrackedCount = $derived(
-    statuses.filter((s) => isUntrackedStatusCode(s.status_code)).length,
-  );
-
-  /**
-   * Asks before a batch discard, naming the agents at work on its files. The
-   * Mavi store loads only here, so the panel does not pull it into boot.
-   */
-  async function confirmBatchDiscard(paths: string[], mode: "discard" | "clean"): Promise<boolean> {
-    const repo = $repoStore.currentPath;
-    let agentByPath = new Map<string, { title: string; working: boolean }>();
-    try {
-      const { maviStore } = await import("../../mavi/store.svelte");
-      if (repo) agentByPath = new Map(maviStore.touchedIn(repo).map((e) => [e.path, e]));
-    } catch (err) {
-      repoStore.setError(describeError(err, "repo"));
-      return false;
-    }
-    return askConfirm(formatBatchDiscardConfirm(paths, { mode, agentByPath }));
-  }
-
-  async function discardAllChanges() {
-    closeContextMenu();
-    const paths = discardablePaths;
-    if (paths.length === 0) return;
-    const target = repoStore.captureTarget();
-    const confirmed = await confirmBatchDiscard(paths, "discard");
-    if (!confirmed) return;
-    const outcome = await repoStore.discardChangesBatch(paths, target);
-    reportFailure(outcome, "Couldn't discard the changes");
-  }
-
-  async function cleanUntrackedFiles() {
-    closeContextMenu();
-    const target = repoStore.captureTarget();
-    let paths: string[];
-    try {
-      paths = await repoStore.previewCleanUntracked(target);
-    } catch (err) {
-      repoStore.setError(describeError(err, "repo"));
-      return;
-    }
-    if (paths.length === 0) return;
-    const confirmed = await confirmBatchDiscard(paths, "clean");
-    if (!confirmed) return;
-    const outcome = await repoStore.discardChangesBatch(paths, target);
-    reportFailure(outcome, "Couldn't clean untracked files");
-  }
-
   async function openInSystem(filePath: string) {
     closeContextMenu();
     const repo = effectiveRepoPath;
@@ -1575,30 +1522,6 @@
       >
         <FolderPlus size={13} />
       </button>
-      {#if discardablePaths.length > 0}
-        <button
-          type="button"
-          onclick={discardAllChanges}
-          title="Discard all working-tree changes"
-          aria-label="Discard all working-tree changes"
-          class="gp-icon-btn text-danger"
-          data-size="sm"
-        >
-          <Undo2 size={13} />
-        </button>
-      {/if}
-      {#if untrackedCount > 0}
-        <button
-          type="button"
-          onclick={cleanUntrackedFiles}
-          title="Preview and clean untracked files"
-          aria-label="Preview and clean untracked files"
-          class="gp-icon-btn text-danger"
-          data-size="sm"
-        >
-          <Trash2 size={13} />
-        </button>
-      {/if}
       {/if}
       <button
         type="button"

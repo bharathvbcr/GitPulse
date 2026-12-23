@@ -930,8 +930,6 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_list_submodules,
             cmd_submodule_change,
             cmd_discard_changes,
-            cmd_preview_clean_untracked,
-            cmd_discard_changes_batch,
             cmd_restore_file_from_commit,
             cmd_github_context,
             cmd_github_runs,

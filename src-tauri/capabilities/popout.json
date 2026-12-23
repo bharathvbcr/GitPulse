@@ -121,8 +121,6 @@
     "allow-cmd-diagnostic-persisted-log",
     "allow-cmd-diff-turn-checkpoint",
     "allow-cmd-discard-changes",
-    "allow-cmd-discard-changes-batch",
-    "allow-cmd-preview-clean-untracked",
     "allow-cmd-docs-backlinks",
     "allow-cmd-docs-broken-links",
     "allow-cmd-docs-graph",

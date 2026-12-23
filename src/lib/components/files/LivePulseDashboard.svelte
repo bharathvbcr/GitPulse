@@ -22,19 +22,15 @@
     Flame,
     PanelRightClose,
     MessagesSquare,
-    Trash2,
   } from "@lucide/svelte";
   import { maviStore } from "../../mavi/store.svelte";
   import { formatAge } from "../../storage/format";
   import { askConfirm } from "../../stores/modalStore";
   import { reportFailure } from "../../stores/mutationOutcome";
-  import { describeError } from "../../ui/copy/describeFailure";
-  import { formatBatchDiscardConfirm } from "../../files/discardPreview";
   import { promptQuickCommit } from "../../commit/quickCommit";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import {
     classifyFileChange,
-    hasUnstagedChanges,
     statusBadgeClass,
     statusBadgeLabel,
     statusLiveKey,
@@ -125,7 +121,6 @@
   let unstagedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "unstaged"));
   let untrackedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "untracked"));
   let conflictedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "conflict"));
-  let discardableFiles = $derived(statuses.filter((s) => hasUnstagedChanges(s)));
 
   let totalAdditions = $derived(dash.additions);
   let totalDeletions = $derived(dash.deletions);
@@ -176,36 +171,6 @@
     if (!confirmed) return;
     const outcome = await repoStore.discardChanges(path, target);
     reportFailure(outcome, "Couldn't discard the changes");
-  }
-
-  async function discardAllChanges() {
-    const paths = discardableFiles.map((s) => s.path);
-    if (paths.length === 0) return;
-    const target = repoStore.captureTarget();
-    const confirmed = await askConfirm(
-      formatBatchDiscardConfirm(paths, { mode: "discard", agentByPath }),
-    );
-    if (!confirmed) return;
-    const outcome = await repoStore.discardChangesBatch(paths, target);
-    reportFailure(outcome, "Couldn't discard the changes");
-  }
-
-  async function cleanUntrackedFiles() {
-    const target = repoStore.captureTarget();
-    let paths: string[];
-    try {
-      paths = await repoStore.previewCleanUntracked(target);
-    } catch (err) {
-      repoStore.setError(describeError(err, "repo"));
-      return;
-    }
-    if (paths.length === 0) return;
-    const confirmed = await askConfirm(
-      formatBatchDiscardConfirm(paths, { mode: "clean", agentByPath }),
-    );
-    if (!confirmed) return;
-    const outcome = await repoStore.discardChangesBatch(paths, target);
-    reportFailure(outcome, "Couldn't clean untracked files");
   }
 
   // Load commit history & language detection when selectedFile changes
@@ -389,30 +354,6 @@
             </button>
           {/if}
         </div>
-        {#if discardableFiles.length > 0 || untrackedFiles.length > 0}
-          <div class="flex items-center gap-2 mt-1.5">
-            {#if discardableFiles.length > 0}
-              <button
-                type="button"
-                onclick={discardAllChanges}
-                class="gp-btn flex-1 justify-center text-danger" data-size="sm"
-              >
-                <Undo2 size={11} />
-                <span>Discard all</span>
-              </button>
-            {/if}
-            {#if untrackedFiles.length > 0}
-              <button
-                type="button"
-                onclick={cleanUntrackedFiles}
-                class="gp-btn flex-1 justify-center text-danger" data-size="sm"
-              >
-                <Trash2 size={11} />
-                <span>Clean untracked</span>
-              </button>
-            {/if}
-          </div>
-        {/if}
       {/if}
     </div>
 

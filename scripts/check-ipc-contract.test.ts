@@ -456,8 +456,6 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_isolation_resign_and_push_lane, cmd_best_of_n_record_run, cmd_ledger_status).
     // 537 with cmd_plan_restack and cmd_restack_unavailable, asked before a restack by hand.
     // 538 with cmd_stash_clear (guarded bulk stash clear).
-    // 542 with batch discard and clean preview (cmd_discard_changes_batch,
-    // cmd_preview_clean_untracked) and cmd_move_worktree and cmd_repair_worktree.
     // 543 with cmd_fetch_prune_tags_preview, the tags a pruning fetch would delete.
     // and with cmd_host_load_history.
     // This is the annotated-command count `bun run check:ipc` reports.
