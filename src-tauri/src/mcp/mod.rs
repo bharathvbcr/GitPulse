@@ -19977,13 +19977,13 @@ mod tests {
         };
         let landed = land();
         assert_eq!(landed["status"], "landed", "{landed}");
-        let kept = once_placed(landed, &land);
+        let kept = once_placed(landed, land);
         assert!(stop(child), "it was not touched: {kept}");
         assert_eq!(kept["worktree_removed"], false, "{kept}");
         assert_eq!(kept["branch_deleted"], false, "{kept}");
         assert!(kept.to_string().contains(&pid.to_string()), "{kept}");
         assert!(std::path::Path::new(&lane).is_dir(), "{kept}");
-        let removed = once_placed(land(), &land);
+        let removed = once_placed(land(), land);
         assert_eq!(removed["worktree_removed"], true, "{removed}");
     }
 
