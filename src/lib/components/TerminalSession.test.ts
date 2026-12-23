@@ -651,6 +651,9 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain("terminal-copied-flash");
     expect(source).toContain("out:popoverExit");
     expect(source).toContain("takeInitialCommand()");
+    // Enter goes with a command Waylode was given, not with text read from a screen.
+    expect(source).toContain("return trimmed ? `${trimmed}\\n` : insertCommand || null;");
+    expect(source.match(/onInsertInNewShell\(/g)).toEqual(source.match(/onInsertInNewShell\(plan\.text, /g)?.map(() => "onInsertInNewShell("));
   });
 
   it("offers HTML preview and code+preview actions when right-clicking an HTML link, bare HTML cell token, or selected HTML path", () => {

@@ -11,6 +11,7 @@ import {
   formatCommandDuration,
   formatFailedCommandForAgent,
   parseOsc133,
+  planCommandInsert,
   parseOsc7501,
   parseOsc7Path,
   resolveOsc7Subdir,
@@ -213,16 +214,40 @@ describe("commandBlocks", () => {
     expect(extractBlockOutput(buffer, block)).toBe("");
   });
 
-  it("leaves the first line of a two-line prompt out of the command", () => {
-    const text = (rows: string[], outputStartLine: number) => extractBlockCommand(
+  describe("a command read from the screen", () => {
+    /** What would be put on a new shell's command line; `rows` are the prompt's rows and the command's. */
+    const plan = (...rows: string[]) => planCommandInsert(extractBlockCommand(
       { length: rows.length, getLine: (y: number) => (rows[y] === undefined ? undefined : { translateToString: () => rows[y] }) },
-      { promptLine: 0, outputStartLine },
-    );
-    expect(text(["~/code/app on main", "❯ cargo test", "ok"], 1)).toBe("cargo test");
-    // More lines of the command itself stay, also ones that look like a prompt.
-    expect(text(["% for a in 1 2; do", "for> echo $a", "for> done"], 2)).toBe("for a in 1 2; do\nfor> echo $a\nfor> done");
-    // Nothing looks like a prompt: all of it, as before.
-    expect(text(["cargo test"], 0)).toBe("cargo test");
+      { promptLine: 0, outputStartLine: rows.length - 1 },
+    ));
+
+    it("is refused whole when it has more than one line, and never cut", () => {
+      for (const rows of [
+        ["dev: cd build &&", "> rm -rf *"],
+        ["dev: cd build &&", "rm -rf *"],
+        ["$ cat <<EOF >", "> ./deploy.sh"],
+        ["% for a in 1 2; do", "for> echo $a", "for> done"],
+        ["% !!", "rm -rf build"],
+        ["~/code/app on main", "\u276f cargo test"],
+      ]) expect(plan(...rows), rows.join(" / ")).toHaveProperty("refused");
+    });
+
+    it("carries no Enter, also where the guess is wrong", () => {
+      for (const [row, text] of [
+        ["% cargo test", "cargo test"],
+        ["% !!", "!!"],
+        ["dev: echo a > b", "b"],
+        ["% make          12:30:01", "make          12:30:01"],
+        ["\u279c  repo git:(main) \u2717 make", "repo git:(main) \u2717 make"],
+      ]) expect(plan(row)).toEqual({ text });
+    });
+
+    it("is refused with characters that act or can't be seen, when empty, and when it may be cut off", () => {
+      for (const text of ["", "  \n ", "ls\u0003", "ls\ttmp", "ls \u202e", "a\rb", "x".repeat(2048)]) {
+        expect(planCommandInsert(text), JSON.stringify(text.slice(0, 20))).toHaveProperty("refused");
+      }
+      expect(planCommandInsert(" ls -la \n")).toEqual({ text: "ls -la" });
+    });
   });
 
   it("records command duration, extracts prompt command text, bounds decoration ring, and formats failed command payloads", () => {

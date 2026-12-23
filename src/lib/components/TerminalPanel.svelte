@@ -178,7 +178,7 @@
     type TerminalChildSpawnedPayload,
     type TerminalOpenFileRequestPayload,
   } from "../terminal/agentEvents";
-  import type { AgentOscStatus } from "../terminal/commandBlocks";
+  import { planCommandInsert, type AgentOscStatus } from "../terminal/commandBlocks";
   import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
@@ -270,6 +270,7 @@
     setTabResume,
     setTabStartDir,
     setTabInitialCommand,
+    setTabInsertCommand,
     type BrowserPageState,
     type ResumeLaunch,
     setTabTitle,
@@ -941,7 +942,12 @@
       const createdId = newTab(kind);
       if (!createdId) break;
       if (spec.label) tabState = renameTab(tabState, createdId, spec.label);
-      if (spec.initialCommand) tabState = setTabInitialCommand(tabState, createdId, spec.initialCommand);
+      if (spec.initialCommand && spec.runs) tabState = setTabInitialCommand(tabState, createdId, spec.initialCommand);
+      else if (spec.initialCommand) {
+        const plan = planCommandInsert(spec.initialCommand);
+        if ("text" in plan) tabState = setTabInsertCommand(tabState, createdId, plan.text);
+        else sessionError = plan.refused;
+      }
       createdPaneIds.push(createdId);
     }
     if (createdPaneIds.length < 2) return;
@@ -4494,7 +4500,7 @@
     kind: TabKind,
     direction: SplitDirection = "row",
     position: "before" | "after" = "after",
-    options?: { startDir?: string | null; initialCommand?: string | null },
+    options?: { startDir?: string | null; insertCommand?: string | null },
   ): Promise<void> {
     if (!repoPath || !tabState.tabs.some((tab) => tab.id === anchorPaneId)) return;
     if (!canCreateKind(kind)) {
@@ -4570,8 +4576,8 @@
     }
 
     if (!createdId || createdId === anchorPaneId) return;
-    if (kind === "shell" && options?.initialCommand) {
-      nextState = setTabInitialCommand(nextState, createdId, options.initialCommand);
+    if (kind === "shell" && options?.insertCommand) {
+      nextState = setTabInsertCommand(nextState, createdId, options.insertCommand);
     }
     const nextTree = splitPane(baseTree, anchorPaneId, createdId, direction, position, 0.5);
     applyGroupsAndCoLocate(
@@ -4584,13 +4590,18 @@
     );
   }
 
-  async function runCommandInNewSplitShell(
+  /** `command` was read from a screen: it is put on the new shell's command line, and the person sends it. */
+  async function insertCommandInNewSplitShell(
     anchorTabId: string,
     command: string,
     startDir?: string | null,
   ): Promise<void> {
-    const cleaned = command.trim();
-    if (!cleaned || !repoPath) return;
+    if (!repoPath) return;
+    const plan = planCommandInsert(command);
+    if ("refused" in plan) {
+      sessionError = plan.refused;
+      return;
+    }
     if (!canCreateKind("shell")) {
       sessionError = capacityTitleFor("shell");
       return;
@@ -4602,7 +4613,7 @@
     ) {
       await splitPaneWithNewKind(anchorTabId, "shell", "row", "after", {
         startDir,
-        initialCommand: cleaned,
+        insertCommand: plan.text,
       });
       return;
     }
@@ -4627,7 +4638,7 @@
       }
       if (startDir) tabState = setTabStartDir(tabState, createdId, startDir);
     }
-    tabState = setTabInitialCommand(tabState, createdId, cleaned);
+    tabState = setTabInsertCommand(tabState, createdId, plan.text);
   }
 
   function flipGroupOrientation(groupId: string, targetPaneId?: string | null) {
@@ -5080,10 +5091,9 @@
       void Promise.resolve(session?.copyLastCommand()).then((copied) => {
         if (!copied) sessionError = "No completed shell command recorded yet.";
       });
-    } else if (action === "run-last-new-shell") {
-      void Promise.resolve(session?.runSelectionOrLastCommandInNewShell()).then((ran) => {
-        if (!ran) sessionError = "Select a command or run a shell command first.";
-      });
+    } else if (action === "insert-last-new-shell") {
+      // The session says why when it inserts nothing.
+      void session?.insertSelectionOrLastCommandInNewShell();
     } else if (action === "copy") void session?.copyOutput();
     else if (action === "export") session?.exportOutput();
     else if (action === "last-copy") {
@@ -7696,7 +7706,7 @@
                 </button>
               {/if}
               <select aria-label="Terminal output actions" onchange={outputAction} class="gp-select">
-                <option value="">Output actions</option><option value="selection">Copy selection</option><option value="copy-md">Copy as Markdown</option><option value="last-copy">Copy last command output</option><option value="last-cmd">Copy last command</option><option value="run-last-new-shell">Run in new split shell</option><option value="last-split">Open last output in split</option><option value="copy">Copy retained output</option><option value="export">Export retained output…</option>
+                <option value="">Output actions</option><option value="selection">Copy selection</option><option value="copy-md">Copy as Markdown</option><option value="last-copy">Copy last command output</option><option value="last-cmd">Copy last command</option><option value="insert-last-new-shell">Insert last command into new split shell</option><option value="last-split">Open last output in split</option><option value="copy">Copy retained output</option><option value="export">Export retained output…</option>
               </select>
             {/if}
           </form>
@@ -8246,6 +8256,7 @@
               launcher={tab.launcher}
               initialPrompt={tab.initialPrompt}
               initialCommand={tab.initialCommand}
+              insertCommand={tab.insertCommand}
               initialAutoWake={tab.autoWake ?? false}
               purpose={tab.purpose}
               startDir={tab.startDir}
@@ -8269,7 +8280,7 @@
               }}
               onOpenSnippetSplit={(title, content) => openSnippetSplitFor(title, content) === undefined}
               onSendToAgent={sendReferenceToAgent}
-              onRunInNewShell={(cmd, sub) => void runCommandInNewSplitShell(tab.id, cmd, sub)}
+              onInsertInNewShell={(cmd, sub) => void insertCommandInNewSplitShell(tab.id, cmd, sub)}
               onAgentStatus={(st) => { tabAgentStatuses = { ...tabAgentStatuses, [tab.id]: st }; }}
               onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
               revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id)); }}

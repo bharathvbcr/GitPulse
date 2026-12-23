@@ -344,7 +344,6 @@
   import { createDevServerPreview, RECHECK_MS as DEV_SERVER_RECHECK_MS } from "../terminal/devServerPreview";
   import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
   import { createFirstCommand } from "../terminal/firstCommand";
-  import { flushOnPageHide } from "../async/deferredWrite";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
@@ -464,6 +463,7 @@
     createCommandBlockTracker,
     createCommandDecorationRing,
     extractBlockCommand,
+    planCommandInsert,
     extractBlockOutput,
     scanChunkForServerUrl,
     chunkMayHoldUrlScheme,
@@ -525,10 +525,11 @@
     onRevealDirectory,
     onOpenSnippetSplit,
     onSendToAgent,
-    onRunInNewShell,
+    onInsertInNewShell,
     onAgentStatus,
     onPtyInput,
     initialCommand,
+    insertCommand,
     title,
     userNamed = false,
     isActive = false,
@@ -620,10 +621,12 @@
     onOpenSnippetSplit?: (title: string, content: string) => boolean;
     /** Sends a reference or formatted failing-command payload to the active/paired agent session. */
     onSendToAgent?: (text: string) => void;
-    /** Runs a command inside a new split shell (or shell tab fallback). */
-    onRunInNewShell?: (command: string, startDir?: string | null) => void;
+    /** Puts a command on the command line of a new split shell (or shell tab fallback), without running it. */
+    onInsertInNewShell?: (command: string, startDir?: string | null) => void;
     /** One-shot shell command written once when a fresh shell PTY starts. */
     initialCommand?: string;
+    /** Put on the new shell's command line without Enter. */
+    insertCommand?: string;
     /** Reports Herdr-compatible OSC 7501 agent status updates for the tab badge. */
     onAgentStatus?: (status: AgentOscStatus | null) => void;
     /** What this session is about (a task title), for the Sessions list. */
@@ -795,19 +798,19 @@
     if (consumedInitialCommand || launcher !== "shell" || attachSessionId) return null;
     const trimmed = initialCommand?.trim() ?? "";
     consumedInitialCommand = true;
-    return trimmed || null;
+    // Only a command Waylode was given as one is sent with Enter.
+    return trimmed ? `${trimmed}\n` : insertCommand || null;
   }
 
   const firstCommand = createFirstCommand({
-    send: (command) => { lifecycle?.write(command); },
+    send: (text) => lifecycle?.write(text) ?? false,
     editing: () => term?.modes.bracketedPasteMode ?? false,
+    lost: (text, why) => { warning = `Not sent to the shell, because ${why}: ${text.trim()}`; },
   });
-  // The next page takes the session over without it.
-  const stopFirstCommand = flushOnPageHide(() => firstCommand.flush());
 
-  /** Typing that does not go through the terminal: the first command, if it still waits, goes ahead of it. */
+  /** Typing that does not go through the terminal. */
   function typeRaw(data: string, binary = false) {
-    firstCommand.flush();
+    firstCommand.typed(data);
     lifecycle?.write(data, binary);
   }
 
@@ -1698,7 +1701,7 @@
       // Only typing opens the echo window: a TUI with mouse tracking or focus
       // reporting sends xterm replies continuously, which must not keep it open.
       if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
-      if (!isTerminalReplyOnly(data)) firstCommand.flush();
+      if (!isTerminalReplyOnly(data)) firstCommand.typed(data);
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
       onPtyInput?.(data, false);
@@ -1794,19 +1797,21 @@
                       },
                     },
                   ];
-                  if (onRunInNewShell) {
+                  if (onInsertInNewShell) {
                     actions.push({
                       testId: "terminal-osc133-rerun-shell",
-                      label: "↻ Shell",
-                      title: "Run this command in a new split shell",
-                      ariaLabel: "Re-run this command in a new split shell",
+                      label: "To shell",
+                      title: "Insert this command into a new split shell; you send it with Enter",
+                      ariaLabel: "Insert this command into a new split shell, without running it",
                       onPress: async () => {
                         const blk = await readDetailBlock();
                         if (!blk?.cmd) {
                           warning = "No command text recorded for this block.";
                           return;
                         }
-                        onRunInNewShell(blk.cmd, activeCwdSubdir);
+                        const plan = planCommandInsert(blk.cmd);
+                        if ("refused" in plan) { warning = plan.refused; return; }
+                        onInsertInNewShell(plan.text, activeCwdSubdir);
                       },
                     });
                   }
@@ -2395,7 +2400,7 @@
           boundRunThreadId = null;
           const startupCmd = takeInitialCommand();
           if (startupCmd) {
-            firstCommand.hold(startupCmd.endsWith("\n") ? startupCmd : `${startupCmd}\n`);
+            firstCommand.hold(startupCmd, spawned.shell);
           }
           if (hostedId) {
             hostedClaude.bind(hostedId, spawned.id);
@@ -2765,16 +2770,18 @@
     return false;
   }
 
-  export async function runSelectionOrLastCommandInNewShell(): Promise<boolean> {
-    if (!onRunInNewShell) return false;
+  /** Text read from the screen is never run: it is put on the new shell's command line, or refused with the reason. */
+  export async function insertSelectionOrLastCommandInNewShell(): Promise<boolean> {
+    if (!onInsertInNewShell) return false;
     const candidate = term?.hasSelection()
       ? normalizeSelectedText(term.getSelection())
       : ((await readLastCommandOutput())?.command?.trim() ?? "");
-    if (!candidate) {
-      warning = "Select a command or run a shell command first.";
+    const plan = planCommandInsert(candidate);
+    if ("refused" in plan) {
+      warning = plan.refused;
       return false;
     }
-    onRunInNewShell(candidate, activeCwdSubdir);
+    onInsertInNewShell(plan.text, activeCwdSubdir);
     return true;
   }
 
@@ -3631,8 +3638,7 @@
       if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
       if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
       disposed = true;
-      stopFirstCommand();
-      firstCommand.flush();
+      firstCommand.cancel();
       mountTerm = null;
       selectToCopy.reset();
       copyFlash.dispose();
@@ -4723,7 +4729,7 @@
       <Check size={12} class="shrink-0" />
       <span>Select All</span>
     </button>
-    {#if onSendToAgent || onRunInNewShell}
+    {#if onSendToAgent || onInsertInNewShell}
       <div class="gp-menu-sep my-0.5" role="separator"></div>
       {#if onSendToAgent}
         <button
@@ -4738,17 +4744,17 @@
           <span>Send Selection / Output to Agent</span>
         </button>
       {/if}
-      {#if onRunInNewShell}
+      {#if onInsertInNewShell}
         <button
           type="button"
           role="menuitem"
           class="gp-menu-item"
           data-testid="terminal-ctx-run-new-shell"
           disabled={!hasActiveSelection && !hasCompletedBlock}
-          onclick={() => closeContextMenu(() => { runSelectionOrLastCommandInNewShell(); })}
+          onclick={() => closeContextMenu(() => { insertSelectionOrLastCommandInNewShell(); })}
         >
           <Terminal size={12} class="shrink-0" />
-          <span>Run in New Split Shell</span>
+          <span>Insert into New Split Shell</span>
         </button>
       {/if}
     {/if}

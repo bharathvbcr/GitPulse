@@ -780,15 +780,18 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain("closeEndedTabs(");
   });
 
-  it("wires rich output copy actions, Select-to-Copy toggle, initialCommand, and run-in-new-split-shell handoff", () => {
+  it("wires rich output copy actions, Select-to-Copy toggle, initialCommand, and the handoff of a command into a new split shell", () => {
     expect(source).toContain("setTabInitialCommand(");
-    expect(source).toContain("async function runCommandInNewSplitShell(");
+    expect(source).toContain("async function insertCommandInNewSplitShell(");
     expect(source).toContain('value="copy-md"');
     expect(source).toContain('value="last-cmd"');
-    expect(source).toContain('value="run-last-new-shell"');
+    expect(source).toContain('value="insert-last-new-shell"');
     expect(source).toContain('data-testid="terminal-tab-opt-copy-on-select"');
     expect(source).toContain("initialCommand={tab.initialCommand}");
-    expect(source).toContain("onRunInNewShell={(cmd, sub) => void runCommandInNewSplitShell(tab.id, cmd, sub)}");
+    expect(source).toContain("onInsertInNewShell={(cmd, sub) => void insertCommandInNewSplitShell(tab.id, cmd, sub)}");
+    // Text read from a screen never becomes a command that runs: only the console's own and a recipe that says so do.
+    expect(source.match(/setTabInitialCommand\(/g)).toHaveLength(2);
+    expect(source).toContain("if (spec.initialCommand && spec.runs) tabState = setTabInitialCommand(");
   });
 });
 
