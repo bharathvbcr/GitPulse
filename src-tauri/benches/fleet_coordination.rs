@@ -734,7 +734,18 @@ fn main() {
     waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let run_started = Instant::now();
     let host_start = host_snapshot();
+    // A program outside the crate cannot mark a landing as Waylode's own, so a
+    // Manvi on this machine would judge it as anyone's commands and refuse it.
+    // Measured without one, so the rows mean the same on every machine.
+    let env_serial = common::env::env_serial();
+    let _without_manvi = common::env::bind_env(&env_serial)
+        .set(
+            "WAYLODE_MANVI_BIN",
+            std::env::temp_dir().join("no-manvi-for-this-bench"),
+        )
+        .remove("GITPULSE_MANVI_BIN");
     let mut report = Report::new("fleet_coordination");
+    report.note("gate: measured without a Manvi");
     let rounds = report.opts.samples(5);
     let warmup = report.opts.warmup(1);
     let comp_opts = CompetitorOpts::from_args_and_env();

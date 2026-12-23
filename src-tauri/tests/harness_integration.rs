@@ -5,9 +5,9 @@
 //!
 //! The policy tests need the MANVI binary. When it is absent they report a skip
 //! on stderr rather than passing quietly — a check that could not run must not
-//! look like one that ran and passed. These suites are opt-in locally and are
-//! NOT wired into any workflow; set `GITPULSE_REQUIRE_MANVI=1` yourself to turn
-//! the binary's absence into a hard failure.
+//! look like one that ran and passed. `coverage.yml` and `release.yml` run them
+//! with the Manvi they build at `MANVI_REV`. Set `GITPULSE_REQUIRE_MANVI=1` to
+//! turn the binary's absence into a hard failure.
 
 use std::process::Command;
 use waylode_lib::procguard::LockedSpawn;

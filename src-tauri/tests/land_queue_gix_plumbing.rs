@@ -524,3 +524,26 @@ fn aborted_quarantine_batch_leaves_zero_orphan_packs() {
         "aborted quarantine batch must leave zero orphan packs in .git/objects/pack"
     );
 }
+
+/// A test that asks for a process of its own under a name no test has must
+/// fail: that process runs nothing and exits as if all were well.
+#[test]
+#[should_panic(expected = "no_test_has_this_name did not pass in a process of its own")]
+fn a_process_of_its_own_that_runs_nothing_is_a_failure() {
+    manvi_gate::runs_without_manvi("no_test_has_this_name");
+}
+
+#[test]
+fn a_failure_in_a_process_of_its_own_is_told_in_its_own_words() {
+    let asked = std::panic::catch_unwind(|| {
+        manvi_gate::runs_without_manvi("a_failure_in_a_process_of_its_own_is_told_in_its_own_words")
+    });
+    match asked {
+        Ok(true) => panic!("said by the body"),
+        Ok(false) => panic!("a body that fails was taken for one that passed"),
+        Err(told) => {
+            let told = told.downcast_ref::<String>().expect("a message");
+            assert!(told.contains("said by the body"), "{told}");
+        }
+    }
+}

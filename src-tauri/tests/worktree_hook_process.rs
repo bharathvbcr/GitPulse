@@ -206,10 +206,19 @@ fn a_trusted_repository_gets_a_gitpulse_worktree_and_an_untrusted_one_a_plain_on
         path.join("node_modules/pkg/index.js").is_file(),
         "a refused removal took files with it: {stderr}"
     );
-    assert_eq!(
-        git(&path, &["symbolic-ref", "--short", "HEAD"]),
-        "worktree-bold-oak-a3f2"
-    );
+    // Asked of the ref itself: `symbolic-ref HEAD` names a branch that is gone too.
+    let branch_exists = || {
+        Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg("refs/heads/worktree-bold-oak-a3f2")
+            .current_dir(&repo)
+            .stdin(Stdio::null())
+            .output_locked()
+            .expect("git rev-parse runs")
+            .status
+            .success()
+    };
+    assert!(branch_exists(), "a refused removal took the branch");
 
     // A gate that allows it: GitPulse takes it away again, with its branch.
     let allows = manvi_gate::stand_in(fixture.path(), "allows", None);
@@ -218,6 +227,7 @@ fn a_trusted_repository_gets_a_gitpulse_worktree_and_an_untrusted_one_a_plain_on
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert!(out.stdout.is_empty());
     assert!(!path.exists());
+    assert!(!branch_exists(), "the branch is still there: {stderr}");
     assert!(
         stderr.contains("deleted branch worktree-bold-oak-a3f2"),
         "{stderr}"

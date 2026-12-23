@@ -100,7 +100,7 @@ These are the most important changes. Several of them stop Waylode from removing
 **Worktrees and branches**
 
 - A worktree with initialized submodules stays after every merge, even when nothing would be lost. Push the submodule commits, then remove the worktree yourself.
-- With Manvi installed, a worktree that Claude Code made (`claude --worktree` or an isolated subagent) stays, with its branch, until you remove it in the **Worktrees** panel.
+- With Manvi installed, a worktree that Waylode made for `claude --worktree` stays when Claude Code asks to remove it. Remove it in the **Worktrees** panel, then delete its branch separately.
 - A mistake in `.waylode/ci.toml` stops every branch delete and rename until it is corrected. The message names the line.
 - Pull still follows Git's own setting for deleting tags. If you use `fetch.pruneTags`, push your tags before you pull, or turn the setting off.
 - Restoring a turn checkpoint can overwrite an ignored file, such as `.env`, if the checkpoint contains it. Copy such a file first.
