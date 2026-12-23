@@ -143,6 +143,16 @@ impl ObjectQuarantine {
     /// A quarantine for `repo`: an empty private directory under the system
     /// temporary directory, reading through to the repository's objects.
     pub fn new(repo: &Path) -> Result<Self, QuarantineError> {
+        Self::new_with_extra_alternates(repo, &[])
+    }
+
+    /// A quarantine for `repo` that also reads through `extra_alternates`
+    /// (for example, upstream speculative slot quarantines) before falling
+    /// back to the repository's common object directory.
+    pub fn new_with_extra_alternates(
+        repo: &Path,
+        extra_alternates: &[&Path],
+    ) -> Result<Self, QuarantineError> {
         let objects = resolve_git_common_dir(repo)
             .map_err(|e| QuarantineError::Setup(e.into_message()))?
             .join("objects");
@@ -157,14 +167,25 @@ impl ObjectQuarantine {
         // not refuse a `;`: it wraps the path in quotes, which git reads as a
         // C-style string, where each `\` of the path starts an escape and the
         // result names another directory. That is refused here instead.
-        let alternates = std::env::join_paths([&objects])
-            .map_err(|e| QuarantineError::Setup(format!("alternates: {e}")))?;
+        let mut alt_paths: Vec<&Path> = Vec::with_capacity(extra_alternates.len() + 1);
+        for &alt in extra_alternates {
+            if cfg!(windows) && alt.to_string_lossy().contains(';') {
+                return Err(QuarantineError::Setup(format!(
+                    "alternates: {} holds the list separator ';'",
+                    alt.display()
+                )));
+            }
+            alt_paths.push(alt);
+        }
         if cfg!(windows) && objects.to_string_lossy().contains(';') {
             return Err(QuarantineError::Setup(format!(
                 "alternates: {} holds the list separator ';'",
                 objects.display()
             )));
         }
+        alt_paths.push(&objects);
+        let alternates = std::env::join_paths(&alt_paths)
+            .map_err(|e| QuarantineError::Setup(format!("alternates: {e}")))?;
         // A crash or a SIGKILL skips the Drop guard and leaves a directory
         // behind; the next quarantine clears the old ones. Best effort: a
         // sweep that cannot finish never stops this one from being made.
