@@ -239,7 +239,7 @@ CARGO_INCREMENTAL=0 RUSTC_WRAPPER=waylode-rustc cargo check --workspace
 
 | `waylode-worktree` Subcommand | Purpose | Key Flags |
 | --- | --- | --- |
-| `create` | Create a full, `--zero-copy`, or DevMap-expanded `--sparse` `--cone` worktree and optionally register an agent lane | `--repo`, `--branch`, `--base`, `--target`, `--sparse <p1,p2>`, `--zero-copy`, `--no-cache`, `--exec <cmd>`, `--agent <id>` |
+| `create` | Create a full, `--zero-copy`, or DevMap-expanded `--sparse` `--cone` worktree next to the repository and optionally register an agent lane | `--repo`, `--branch`, `--base`, `--target`, `--sparse <p1,p2>`, `--zero-copy`, `--no-cache`, `--exec <cmd>`, `--agent <id>` |
 | `switch` | Resolve an existing worktree path for a branch, or create one on demand | `--repo`, `--branch`, `--create`, `--base` |
 | `isolate` | Provision CoW dependency caches and zero-copy or CoW DevMap state into an existing worktree | `--repo`, `--worktree`, `--zero-copy`, `--include-venv` |
 | `compile-overlay` | Diff a worktree against the lease's base `HEAD` and extract Tree-sitter declarations, tombstones, and `RoaringBitmap` CSR dirty nodes into `delta.sqlite` | `--worktree` |
@@ -255,6 +255,13 @@ CARGO_INCREMENTAL=0 RUSTC_WRAPPER=waylode-rustc cargo check --workspace
 | `prune` | Reap orphan processes inside worktree roots and remove clean, 6-point-integrated worktrees | `--repo`, `--branch`, `--dry-run`, `--force`, `--no-reap` |
 | `build` | Invoke `cargo` inside a worktree with `RUSTC_WRAPPER=waylode-rustc` wired to `<git-common-dir>/gitpulse/build-cache` | `--repo`, `--worktree`, `--rustc-wrapper`, `-- <cargo args...>` |
 | `cache-stats` | Measure `<git-common-dir>/gitpulse/build-cache` hits/misses/bytes and optionally evict oldest blobs down to a byte budget | `--repo`, `--prune`, `--max-bytes` |
+
+With Manvi installed, `create` and `switch --create` make a worktree in Waylode's own
+place next to the repository, as long as the worktree tools are on in `tools.json`.
+`merge` lands the branch and leaves its worktree in place, and says how to remove it.
+Manvi refuses `create --target`, `prune`, `land-batch` and `checkpoint-restore`: they exit
+with 1 and name what to do instead. An `--exec` command is judged before the worktree is
+created.
 
 ### MCP Tools (`waylode-mcp`)
 

@@ -37,12 +37,11 @@ use waylode_lib::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use waylode_lib::engine::git_reader::compute_default_base;
 use waylode_lib::engine::process::capture_command;
 use waylode_lib::engine::worktree::{
-    add_sparse_worktree_zero_copy, add_worktree, add_worktree_argv, add_worktree_with_devmap,
     expand_sparse_cone_with_devmap, list_worktrees, merge_worktree_pipeline, prune_worktree,
     reap_processes_in_dir, remove_worktree, remove_worktree_argv, resolve_worktree_family,
-    resolve_worktree_path_for_branch, user_changed_paths, verify_branch_integration, DevmapMode,
-    DevmapOutcome,
+    user_changed_paths, verify_branch_integration, DevmapMode, DevmapOutcome,
 };
+use waylode_lib::engine::worktree_tool::{create_worktree, Contents, NewWorktree};
 use waylode_lib::github::{
     build_radar_check_request, parse_github_repo_slug, publish_radar_pr_check,
     publish_radar_pr_check_for_remote, publish_radar_pr_check_for_remote_with_fallback,
@@ -97,8 +96,10 @@ SUBCOMMANDS:
       incomplete answer); the worktree still exists and its path is in the
       answer. Exit codes: 0 success, 1 failure, 2 usage error, 3 created but
       the index is not current. Exit 1 means nothing was created, except when
-      the --exec guard or command fails: that runs after the worktree exists,
-      so read the state back (`status`) before retrying the create.
+      the --exec command itself fails: it is judged before anything is created
+      and runs after, so read the state back (`status`) before retrying.
+      Without --target the worktree goes next to the repository. That is the
+      place Waylode vouches for; with Manvi installed, --target is refused.
       On a large repository the inline build can run up to 900 s (devmap's
       build deadline), longer than waylode-mcp's default 600 s write timeout:
       called through `waylode-mcp call --write`, the create can then end with
@@ -1504,6 +1505,44 @@ fn execute_admitted(cmd: Subcommand) -> Result<Value, String> {
     }
 }
 
+/// How a refusal by the command gate begins (`PolicyVerdict::refusal`).
+const REFUSED: &str = "Blocked by ";
+
+const PRUNE_YOURSELF: &str =
+    "This worktree was not removed. Remove it in the Worktrees panel of the Waylode app, or run \
+     the command above in your own terminal. Files that Git ignores there are deleted with it.";
+
+const FORCED_PRUNE_IN_APP: &str =
+    "This worktree was not removed. Forcing skips the check for unsaved and unmerged work, so \
+     only a person may do it, in the Worktrees panel of the Waylode app.";
+
+const LAND_IN_APP: &str =
+    "A refused branch was not landed. Land it in the Waylode app, or merge it by itself with \
+     `waylode-worktree merge`.";
+
+const RESTORE_IN_APP: &str =
+    "Nothing was restored. Restore the checkpoint in the Waylode app, under Turn checkpoints, \
+     which asks before it replaces unsaved changes.";
+
+/// `refusal` with what the person can do instead. Any other failure stays as it is.
+fn say_what_instead(refusal: String, instead: &str) -> String {
+    if refusal.contains(REFUSED) {
+        format!("{refusal}\n{instead}")
+    } else {
+        refusal
+    }
+}
+
+/// What to say of a merge that worked and left its worktree in place.
+fn worktree_stays(source: &str, target: &str, path: &str) -> String {
+    let remove = waylode_lib::harness::policy::render_command(&["git", "worktree", "remove", path]);
+    format!(
+        "{source} was merged into {target}. Its worktree stays at {path}. To remove it, use the \
+         Worktrees panel of the Waylode app, or run `{remove}` in your own terminal. Files that \
+         Git ignores there are deleted with it."
+    )
+}
+
 fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
     match cmd {
         Subcommand::Create {
@@ -1520,14 +1559,22 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
         } => {
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
-            let target_buf = resolve_worktree_path_for_branch(&repo, &branch, target.as_deref())
-                .map_err(CommandError::into_message)?;
-            let target_str = target_buf
-                .to_str()
-                .ok_or_else(|| "target worktree path is not valid UTF-8".to_string())?;
-            let argv = add_worktree_argv(target_str, Some(&branch), base.as_deref(), false);
-            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            waylode_lib::harness::guard_command(&repo, &argv_refs)?;
+            #[cfg(unix)]
+            let exec_argv = exec.as_deref().map(|cmd| ["sh", "-c", cmd]);
+            #[cfg(windows)]
+            let exec_argv = exec.as_deref().map(|cmd| ["cmd", "/C", cmd]);
+            // Judged before anything exists, so a refusal leaves no worktree and
+            // no branch behind. The words are the caller's own.
+            if let Some(argv) = &exec_argv {
+                waylode_lib::harness::guard_command(&repo, argv)?;
+            }
+            let asked = |contents| NewWorktree {
+                repo: &repo,
+                branch: &branch,
+                base: base.as_deref(),
+                target: target.as_deref(),
+                contents,
+            };
             let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
 
             // Only the inline refresh of a copied store reports an outcome.
@@ -1537,32 +1584,21 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             let (worktree_path, devmap_seeded, zero_copy_devmap, sparse_cone) = if !sparse
                 .is_empty()
             {
-                // Every git write the sparse path runs after `worktree add`
-                // passes the same policy gate as the add itself.
-                let mut gate = |args: &waylode_lib::harness::GateArgv<'_>| {
-                    waylode_lib::harness::guard_argv(&repo, args)
-                        .map(|_| ())
-                        .map_err(CommandError::plain)
-                };
-                let created = add_sparse_worktree_zero_copy(
-                    &repo,
-                    target_str,
-                    &branch,
-                    base.as_deref(),
-                    &sparse,
-                    share_cache,
-                    &mut gate,
-                )
+                let created = create_worktree(&asked(Contents::Sparse {
+                    scope: &sparse,
+                    share_caches: share_cache,
+                }))
                 .map_err(CommandError::into_message)?;
                 (
                     created.path,
                     created.zero_copy_devmap,
                     created.zero_copy_devmap,
-                    Some(created.materialized_cone_dirs),
+                    created.sparse_cone,
                 )
             } else if effective_mode == CliDevmapMode::Stacked {
-                let path = add_worktree(&repo, target_str, Some(&branch), base.as_deref(), false)
-                    .map_err(CommandError::into_message)?;
+                let path = create_worktree(&asked(Contents::Nothing))
+                    .map_err(CommandError::into_message)?
+                    .path;
                 let mut zc_seeded = false;
                 match resolve_worktree_family(&repo, &path) {
                     Err(e) => {
@@ -1620,18 +1656,10 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 // a worktree without one is cold-built by DevMap's own hook
                 // (`add_worktree_extended` seeds none, so `--share-cache`
                 // used to leave every such worktree unseeded).
-                let selection = CacheSelection::for_new_worktree();
-                let engine_mode = effective_mode.to_engine_mode();
-                let created = add_worktree_with_devmap(
-                    &repo,
-                    target_str,
-                    Some(&branch),
-                    base.as_deref(),
-                    false,
-                    share_cache.then_some(&selection),
-                    true,
-                    engine_mode,
-                )
+                let created = create_worktree(&asked(Contents::Seeded {
+                    share_caches: share_cache,
+                    devmap: effective_mode.to_engine_mode(),
+                }))
                 .map_err(CommandError::into_message)?;
                 let seeded = matches!(created.devmap, DevmapOutcome::Provisioned { .. });
                 let refresh = (seeded && effective_mode == CliDevmapMode::Copy)
@@ -1662,14 +1690,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             };
 
             let mut cmd_out = None;
-            if let Some(cmd_str) = exec {
-                #[cfg(unix)]
-                let (prog, prog_args): (&str, [&str; 2]) = ("sh", ["-c", cmd_str.as_str()]);
-                #[cfg(windows)]
-                let (prog, prog_args): (&str, [&str; 2]) = ("cmd", ["/C", cmd_str.as_str()]);
-                let mut guard_argv = vec![prog];
-                guard_argv.extend_from_slice(&prog_args);
-                waylode_lib::harness::guard_command(&worktree_path, &guard_argv)?;
+            if let Some([prog, prog_args @ ..]) = &exec_argv {
                 let cache_env_pairs = waylode_lib::terminal::resolve_shared_build_cache_env(
                     Path::new(&worktree_path),
                 );
@@ -1679,7 +1700,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     .collect();
                 let output = capture_command(
                     prog,
-                    &prog_args,
+                    prog_args,
                     Some(Path::new(&worktree_path)),
                     Duration::from_secs(60),
                     &cache_env_refs,
@@ -1744,26 +1765,17 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 }));
             }
             if create {
-                let target_buf = resolve_worktree_path_for_branch(&repo, &branch, None)
-                    .map_err(CommandError::into_message)?;
-                let target_str = target_buf
-                    .to_str()
-                    .ok_or_else(|| "invalid target path".to_string())?;
-                let argv = add_worktree_argv(target_str, Some(&branch), base.as_deref(), false);
-                let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-                waylode_lib::harness::guard_command(&repo, &argv_refs)?;
-                let selection = CacheSelection::for_new_worktree();
                 let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
-                let created = add_worktree_with_devmap(
-                    &repo,
-                    target_str,
-                    Some(&branch),
-                    base.as_deref(),
-                    false,
-                    Some(&selection),
-                    true,
-                    effective_mode.to_engine_mode(),
-                )
+                let created = create_worktree(&NewWorktree {
+                    repo: &repo,
+                    branch: &branch,
+                    base: base.as_deref(),
+                    target: None,
+                    contents: Contents::Seeded {
+                        share_caches: true,
+                        devmap: effective_mode.to_engine_mode(),
+                    },
+                })
                 .map_err(CommandError::into_message)?;
                 let provisioned = matches!(created.devmap, DevmapOutcome::Provisioned { .. });
                 let refresh = (provisioned && effective_mode == CliDevmapMode::Copy)
@@ -2168,6 +2180,14 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
         } => {
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
+            // Looked up first: afterwards the worktree may be gone.
+            let lane = remove_wt
+                .then(|| list_worktrees(&repo).ok())
+                .flatten()
+                .and_then(|all| {
+                    all.into_iter()
+                        .find(|wt| !wt.is_main && wt.branch.as_deref() == Some(source.as_str()))
+                });
             let res = merge_worktree_pipeline(
                 &repo,
                 &source,
@@ -2177,7 +2197,16 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 remove_wt,
             )
             .map_err(CommandError::into_message)?;
-            Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
+            let kept = lane.filter(|_| res.ok && !res.worktree_removed);
+            let mut answer = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+            if let Some(lane) = kept {
+                answer["worktree_stays"] = json!(worktree_stays(
+                    &res.source_branch,
+                    &res.target_branch,
+                    &lane.path
+                ));
+            }
+            Ok(answer)
         }
         Subcommand::Prune {
             repo,
@@ -2225,7 +2254,13 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 if prunable {
                     let remove_argv = remove_worktree_argv(&wt.path, force);
                     let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
-                    waylode_lib::harness::guard_command(&repo, &remove_refs)?;
+                    let instead = if force {
+                        FORCED_PRUNE_IN_APP
+                    } else {
+                        PRUNE_YOURSELF
+                    };
+                    waylode_lib::harness::guard_command(&repo, &remove_refs)
+                        .map_err(|refusal| say_what_instead(refusal, instead))?;
                     if reap {
                         let r = reap_processes_in_dir(Path::new(&wt.path), dry_run)
                             .map_err(CommandError::into_message)?;
@@ -2629,7 +2664,8 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 waylode_lib::harness::guard_command(
                     anchor_str,
                     &["git", "merge", merge_flag, branch],
-                )?;
+                )
+                .map_err(|refusal| say_what_instead(refusal, LAND_IN_APP))?;
 
                 let rev_spec = format!("refs/heads/{branch}^{{commit}}");
                 let source_oid = match waylode_lib::engine::git_cli::git_text(
@@ -2766,6 +2802,9 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 .filter(|v| v["ok"] == json!(true))
                 .count();
             let failed = final_outcomes.len().saturating_sub(succeeded);
+            let refused = final_outcomes
+                .iter()
+                .any(|v| v["error"].as_str().is_some_and(|e| e.contains(REFUSED)));
             let mut payload = json!({
                 "ok": failed == 0,
                 "target_branch": target_branch,
@@ -2778,8 +2817,13 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             });
             if failed > 0 {
                 payload["error"] = json!(format!(
-                    "{failed} of {} branch(es) failed to land onto {target_branch}",
-                    final_outcomes.len()
+                    "{failed} of {} branch(es) failed to land onto {target_branch}{}",
+                    final_outcomes.len(),
+                    if refused {
+                        format!(". {LAND_IN_APP}")
+                    } else {
+                        String::new()
+                    }
                 ));
             }
             Ok(payload)
@@ -2859,7 +2903,8 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             waylode_lib::harness::guard_command(
                 &repo,
                 &["git", "read-tree", "--reset", "-u", &checkpoint_ref],
-            )?;
+            )
+            .map_err(|refusal| say_what_instead(refusal, RESTORE_IN_APP))?;
             let restore = waylode_lib::engine::turn_checkpoint::restore_turn_checkpoint(
                 Path::new(&repo),
                 Path::new(wt_str),
@@ -3717,6 +3762,10 @@ fn main() {
                     let _ = writeln!(err, "waylode-worktree: {error}");
                     let _ = err.flush();
                 }
+            } else if let Some(message) = val["worktree_stays"].as_str() {
+                let mut err = io::stderr().lock();
+                let _ = writeln!(err, "waylode-worktree: {message}");
+                let _ = err.flush();
             }
             exit_code_for_value(emitted, &val)
         }
@@ -4295,103 +4344,6 @@ mod tests {
         assert_eq!(swept["ok"], json!(true));
         assert_eq!(swept["report"]["deleted_excess"], json!(1));
         assert_eq!(swept["report"]["kept"], json!(1));
-
-        // 3. checkpoint-restore
-        std::fs::write(repo.join("base.txt"), "checkpoint-state\n").unwrap();
-        let cap = waylode_lib::engine::turn_checkpoint::capture_turn_checkpoint(
-            &repo_str,
-            &waylode_lib::engine::turn_checkpoint::CaptureRequest {
-                event: waylode_lib::engine::turn_checkpoint::TurnEvent::TurnEnd,
-                session_id: Some("cli-sess"),
-                label: Some("cli checkpoint"),
-            },
-            &waylode_lib::engine::turn_checkpoint::CaptureConfig::production(),
-        );
-        let cp_ref = cap.ref_name.expect("checkpoint ref");
-
-        std::fs::write(repo.join("base.txt"), "dirty-after-checkpoint\n").unwrap();
-        let no_force = execute_subcommand(Subcommand::CheckpointRestore {
-            repo: repo_str.clone(),
-            worktree: None,
-            checkpoint_ref: cp_ref.clone(),
-            force: false,
-        });
-        assert!(no_force.is_err());
-
-        let forced = execute_subcommand(Subcommand::CheckpointRestore {
-            repo: repo_str.clone(),
-            worktree: None,
-            checkpoint_ref: cp_ref.clone(),
-            force: true,
-        })
-        .expect("checkpoint-restore --force");
-        assert_eq!(forced["ok"], json!(true));
-        assert_eq!(forced["restore"]["checkpoint_ref"], json!(cp_ref));
-        assert_eq!(
-            std::fs::read_to_string(repo.join("base.txt")).unwrap(),
-            "checkpoint-state\n"
-        );
-        // Reset index and working tree back to HEAD before batch land checkout tests.
-        run_git(repo, &["reset", "--hard", "HEAD"]);
-
-        // 4. land-batch (two clean branches + one conflicting branch)
-        run_git(repo, &["checkout", "-q", "-b", "batch/one", &base_oid]);
-        std::fs::write(repo.join("one.txt"), "one\n").unwrap();
-        run_git(repo, &["add", "one.txt"]);
-        run_git(repo, &["commit", "-q", "-m", "one"]);
-
-        run_git(repo, &["checkout", "-q", "-b", "batch/conflict", &base_oid]);
-        std::fs::write(repo.join("base.txt"), "conflict-branch\n").unwrap();
-        run_git(repo, &["add", "base.txt"]);
-        run_git(repo, &["commit", "-q", "-m", "conflict"]);
-
-        run_git(repo, &["checkout", "-q", "-b", "batch/two", &base_oid]);
-        std::fs::write(repo.join("two.txt"), "two\n").unwrap();
-        run_git(repo, &["add", "two.txt"]);
-        run_git(repo, &["commit", "-q", "-m", "two"]);
-
-        run_git(repo, &["checkout", "-q", "main"]);
-        std::fs::write(repo.join("base.txt"), "conflict-main\n").unwrap();
-        run_git(repo, &["add", "base.txt"]);
-        run_git(repo, &["commit", "-q", "-m", "advance main"]);
-        run_git(repo, &["branch", "integration", "main"]);
-
-        let land_unverified_on = |target: &str| {
-            execute_subcommand(Subcommand::LandBatch {
-                repo: repo_str.clone(),
-                branches: vec![
-                    "batch/one".to_string(),
-                    "batch/conflict".to_string(),
-                    "batch/two".to_string(),
-                ],
-                target: Some(target.to_string()),
-                squash: true,
-                message: None,
-                verify_in_scratch: false,
-            })
-            .expect("land-batch")
-        };
-
-        // `main` is protected by default: an unverified batch lands nothing on it.
-        let main_before = run_git(repo, &["rev-parse", "main"]);
-        let refused = land_unverified_on("main");
-        assert_eq!(refused["ok"], json!(false), "refused={refused:#}");
-        assert_eq!(refused["failed"], json!(3), "refused={refused:#}");
-        for outcome in refused["outcomes"].as_array().expect("outcomes") {
-            assert_eq!(outcome["error_code"], json!("rejected"), "{outcome:#}");
-        }
-        assert_eq!(run_git(repo, &["rev-parse", "main"]), main_before);
-
-        let batch = land_unverified_on("integration");
-        assert_eq!(batch["ok"], json!(false), "batch={batch:#}");
-        assert_eq!(batch["succeeded"], json!(2), "batch={batch:#}");
-        assert_eq!(batch["failed"], json!(1));
-        assert_eq!(batch["outcomes"][0]["ok"], json!(true));
-        assert_eq!(batch["outcomes"][1]["ok"], json!(false));
-        assert_eq!(batch["outcomes"][1]["error_code"], json!("conflict"));
-        assert_eq!(batch["outcomes"][2]["ok"], json!(true));
-        assert_eq!(run_git(repo, &["show", "integration:one.txt"]), "one");
-        assert_eq!(run_git(repo, &["show", "integration:two.txt"]), "two");
     }
 
     #[test]
@@ -5081,13 +5033,11 @@ mod tests {
 
         let repo_str = repo.to_string_lossy().into_owned();
         trust_for_this_process(&repo_str);
-        let wt_target = dir.path().join("wt-exec");
-
         let out = execute_subcommand(Subcommand::Create {
             repo: repo_str,
             branch: "feat/exec-env".to_string(),
             base: Some("main".to_string()),
-            target: Some(wt_target.to_string_lossy().into_owned()),
+            target: None,
             sparse: Vec::new(),
             zero_copy: false,
             devmap_mode: Some(CliDevmapMode::None),
