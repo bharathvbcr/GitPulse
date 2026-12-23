@@ -169,12 +169,110 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
+#[cfg(feature = "gui")]
+struct HostLoadPulseGate {
+    last_pulse: std::sync::Mutex<Option<sysload::HostLoadPulse>>,
+    suppressed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "gui")]
+impl HostLoadPulseGate {
+    fn new() -> Self {
+        Self {
+            last_pulse: std::sync::Mutex::new(None),
+            suppressed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn on_tick<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>, pulse: sysload::HostLoadPulse) {
+        use std::sync::atomic::Ordering;
+        use tauri::Emitter as _;
+
+        harness::steward::notify_pulse(&pulse);
+        *self
+            .last_pulse
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pulse.clone());
+
+        if should_emit_host_load_pulse(app) {
+            self.suppressed.store(false, Ordering::Release);
+            if let Err(error) = app.emit("host-load-pulse", pulse) {
+                log::debug!(target: "host_load", "pulse not delivered: {error}");
+            }
+        } else {
+            self.suppressed.store(true, Ordering::Release);
+        }
+    }
+
+    fn emit_catchup<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>) -> bool {
+        use std::sync::atomic::Ordering;
+        use tauri::Emitter as _;
+
+        if !should_emit_host_load_pulse(app) {
+            return false;
+        }
+        if !self.suppressed.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        let pulse = self
+            .last_pulse
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(pulse) = pulse else {
+            return false;
+        };
+        if let Err(error) = app.emit("host-load-pulse", pulse) {
+            log::debug!(target: "host_load", "catch-up pulse not delivered: {error}");
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(feature = "gui")]
+fn host_load_pulse_gate() -> &'static HostLoadPulseGate {
+    static GATE: std::sync::OnceLock<HostLoadPulseGate> = std::sync::OnceLock::new();
+    GATE.get_or_init(HostLoadPulseGate::new)
+}
+
+#[cfg(feature = "gui")]
+fn should_emit_host_load_pulse<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    use tauri::Manager as _;
+
+    if sysload::sampler::is_app_hibernated() {
+        return false;
+    }
+    if app
+        .try_state::<desktop::DesktopState>()
+        .is_some_and(|desktop| desktop.hibernation.is_hibernated_or_absent())
+    {
+        return false;
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_visible().is_ok_and(|visible| !visible)
+            || window.is_minimized().is_ok_and(|minimized| minimized)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Emits one immediate catch-up `host-load-pulse` if pulses were suppressed
+/// while the app was hibernated or the main window was hidden/minimized and
+/// the window is now visible.
+#[cfg(feature = "gui")]
+pub(crate) fn emit_catchup_host_load_pulse<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    host_load_pulse_gate().emit_catchup(app)
+}
+
 /// Starts the app's host-load sampler, emitting each tick's pulse as
-/// `host-load-pulse`. A platform with no sensor, or no config directory,
-/// logs why and runs without one; Health then reports the sensor dead.
+/// `host-load-pulse` when the main window is visible and not hibernated. A
+/// platform with no sensor, or no config directory, logs why and runs without
+/// one; Health then reports the sensor dead.
 #[cfg(feature = "gui")]
 fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    use tauri::Emitter as _;
     let Some(dir) = path_layout::state_dir() else {
         log::warn!(target: "host_load", "no per-user config directory; the host-load sampler is not running");
         return;
@@ -186,11 +284,12 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     options.thresholds = Box::new(|| tool_config::host_load_settings().thresholds);
     let emitter = app.clone();
     options.on_tick = Some(Box::new(move |pulse| {
-        harness::steward::notify_pulse(&pulse);
-        if let Err(error) = emitter.emit("host-load-pulse", pulse) {
-            log::debug!(target: "host_load", "pulse not delivered: {error}");
-        }
+        host_load_pulse_gate().on_tick(&emitter, pulse);
     }));
+    let wake_app = app.clone();
+    sysload::sampler::set_unhibernate_hook(Some(std::sync::Arc::new(move || {
+        emit_catchup_host_load_pulse(&wake_app);
+    })));
     match sysload::start_app(options) {
         // Runs for the life of the process; the handle is not needed to stop
         // it, because the process exiting is what stops it.
@@ -1270,3 +1369,80 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
 #[cfg(all(feature = "gui", unix, not(target_os = "macos")))]
 static UNIX_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
     std::sync::OnceLock::new();
+
+#[cfg(all(test, feature = "gui"))]
+mod host_load_pulse_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    };
+    use tauri::Listener as _;
+
+    fn hibernation_test_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    fn sample_pulse() -> sysload::HostLoadPulse {
+        sysload::pulse_of(&sysload::status())
+    }
+
+    #[test]
+    fn host_load_pulse_is_suppressed_while_hibernated_and_catches_up_on_unhibernate() {
+        let _guard = hibernation_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                sysload::sampler::set_unhibernate_hook(None);
+                sysload::sampler::set_app_hibernated(false);
+            }
+        }
+        let _reset = ResetGuard;
+
+        let app = tauri::test::mock_builder()
+            .build(context())
+            .expect("mock app");
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        app.listen("host-load-pulse", move |_event| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let gate = Arc::new(HostLoadPulseGate::new());
+        let wake_gate = gate.clone();
+        let wake_app = app.handle().clone();
+        sysload::sampler::set_unhibernate_hook(Some(Arc::new(move || {
+            wake_gate.emit_catchup(&wake_app);
+        })));
+
+        // Active (non-hibernated): tick emits normally.
+        sysload::sampler::set_app_hibernated(false);
+        gate.on_tick(app.handle(), sample_pulse());
+        assert_eq!(received.load(Ordering::SeqCst), 1);
+
+        // Hibernated: ticks must not emit host-load-pulse to webviews.
+        sysload::sampler::set_app_hibernated(true);
+        gate.on_tick(app.handle(), sample_pulse());
+        gate.on_tick(app.handle(), sample_pulse());
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            1,
+            "hibernated ticks must suppress host-load-pulse IPC emission"
+        );
+
+        // Un-hibernating emits exactly one immediate catch-up pulse.
+        sysload::sampler::set_app_hibernated(false);
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            2,
+            "set_app_hibernated(false) must emit one immediate catch-up host-load-pulse"
+        );
+
+        // Calling catch-up again without another suppressed tick is a no-op.
+        assert!(!gate.emit_catchup(app.handle()));
+        assert_eq!(received.load(Ordering::SeqCst), 2);
+    }
+}

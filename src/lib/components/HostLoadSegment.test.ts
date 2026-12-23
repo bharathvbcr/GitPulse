@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import { invoke } from "@tauri-apps/api/core";
 import HostLoadSegment from "./HostLoadSegment.svelte";
+import { popoverDetailModel } from "../health/hostLoadMetrics";
 import { stripMarkupComments } from "../dom/markupText";
 import { hostLoadStatusFixture } from "../../../harness/hostLoadFixture";
 import {
@@ -19,6 +20,7 @@ import {
 } from "../stores/hostLoadStore";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("../health/hostLoadMetrics", { spy: true });
 vi.mock("../platform", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../platform")>();
   return { ...actual, isTauri: () => true };
@@ -163,6 +165,22 @@ describe("HostLoadSegment", () => {
     expect(deadBody).toContain("Launches admitted (sensor inactive)");
   });
 
+  it("skips popoverDetailModel when the popover is closed and computes it when open", () => {
+    const spy = vi.mocked(popoverDetailModel);
+    spy.mockClear();
+    publishHostLoadPulseForTests(samplePulse({ cpu_pct: 22, gpu_pct: 10, thermal_temp_c: 55 }));
+    const closed1 = render(HostLoadSegment, { props: { detail: "full", open: false } }).body;
+    expect(closed1).not.toContain('data-testid="host-load-popover"');
+    publishHostLoadPulseForTests(samplePulse({ cpu_pct: 31, gpu_pct: 14, thermal_temp_c: 57 }));
+    const closed2 = render(HostLoadSegment, { props: { detail: "full", open: false } }).body;
+    expect(closed2).not.toContain('data-testid="host-load-popover"');
+    expect(spy).not.toHaveBeenCalled();
+
+    const opened = render(HostLoadSegment, { props: { detail: "full", open: true } }).body;
+    expect(opened).toContain('data-testid="host-load-popover"');
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
   it("wires upward popover positioning, revision tracking, pollHostLoad, dialog focus, exit transition, and Health navigation", () => {
     expect(source).toContain('use:portal={"body"}');
     expect(source).toContain("use:popover={popoverConfig}");
@@ -175,5 +193,7 @@ describe("HostLoadSegment", () => {
     expect(source).toContain("openHealthBtnEl?.focus()");
     expect(source).toContain("{#if bar.visible && open && panelModel}");
     expect(source).toContain("{#if panelModel.thermal.available && panelModel.thermal.series.some");
+    expect(source).toContain("open && $hostLoadPulse");
+    expect(source).toContain("hostLoadHistory.subscribe");
   });
 });

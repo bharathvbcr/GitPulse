@@ -170,6 +170,7 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
                     .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
             }
         }
+        crate::emit_catchup_host_load_pulse(window.app_handle());
     }
     if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
         let app = window.app_handle();
@@ -1479,6 +1480,7 @@ pub fn reveal_main<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     crate::sysload::sampler::set_app_hibernated(false);
     if kept_off_screen() {
         crate::workbench::external_changes::note_main_window_on_screen(true);
+        crate::emit_catchup_host_load_pulse(app);
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -1489,6 +1491,7 @@ pub fn reveal_main<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     window.show().map_err(|error| error.to_string())?;
     window.unminimize().map_err(|error| error.to_string())?;
     crate::workbench::external_changes::note_main_window_on_screen(true);
+    crate::emit_catchup_host_load_pulse(app);
     window.set_focus().map_err(|error| error.to_string())
 }
 

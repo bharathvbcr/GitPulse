@@ -46,7 +46,7 @@
     selectionWire,
   } from "../workbench/taskModel";
   import { harnessStore } from "../stores/harnessStore";
-  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { createSurfaceActivity } from "../runtime/surfaceActivity";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
   import { manviFocusHint } from "../ui/manviFocus";
   import { openManviFocus } from "../ui/openManviFocus";
@@ -342,6 +342,8 @@
     selected = checked ? [...new Set([...selected, field])] : selected.filter((value) => value !== field);
   }
 
+  const surface = createSurfaceActivity(() => active);
+
   onMount(() => {
     const unsub = harnessStore.subscribe(() => { harnessTick += 1; });
     const update = () => { visible = !readBackgroundDocument(); now = Date.now() / 1000; };
@@ -350,16 +352,18 @@
     void loadConfig();
     void appleIntelligenceStatus().then((status) => { if (!disposed) apple = status; });
     if (task) void history();
-    const stopClock = createAdaptiveTimer(() => { now = Date.now() / 1000; }, 1000);
     return () => {
       disposed = true;
       unsub();
       selecting++;
       unbindForeground();
-      stopClock();
       if (flashTimer) clearTimeout(flashTimer);
     };
   });
+
+  $effect(() =>
+    surface.createAdaptiveTimer(() => { now = Date.now() / 1000; }, 1000, { immediate: true }),
+  );
 
   $effect(() => { onBusy(controlsLocked); });
   $effect(() => { onEditing(editing); });
@@ -398,17 +402,17 @@
     if (active && visible && !acting && !editing && worker && task) untrack(() => { void history(); });
   });
   $effect(() => {
-    if (!active || !proposal || !liveEnhancement(proposal)) return;
+    if (!proposal || !liveEnhancement(proposal)) return;
     const id = proposal.id;
-    return createAdaptiveTimer(() => { void poll(id); }, 1000);
+    return surface.createAdaptiveTimer(() => { void poll(id); }, 1000);
   });
   // A live attempt the review is not on — the reader picked an older one —
   // is still followed, through the history read, so the picker's states and
   // the one-live-attempt guard stay true while it runs.
   $effect(() => {
-    if (!active || !visible || !latestActive || !liveEnhancement(latestActive) || latestActive.id === proposal?.id) return;
+    if (!visible || !latestActive || !liveEnhancement(latestActive) || latestActive.id === proposal?.id) return;
     const id = latestActive.id;
-    return createAdaptiveTimer(() => { if (!acting && !editing) void follow(id); }, 2000);
+    return surface.createAdaptiveTimer(() => { if (!acting && !editing) void follow(id); }, 2000);
   });
   /**
    * Read the model configuration, sharing one request between callers.

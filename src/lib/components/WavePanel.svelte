@@ -4,7 +4,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import Checkbox from "./Checkbox.svelte";
-  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { createSurfaceActivity } from "../runtime/surfaceActivity";
   import { getRepository } from "../workbench/client";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { priorityLabel } from "../workbench/taskOrganize";
@@ -21,8 +21,11 @@
     repositoryId: string | null;
     /** The Suggest next panel's priority filter (a level 0-3, or "all"); a wave asks Manvi for suggestions with the same one. */
     maxPriority?: number | "all";
+    /** Whether this panel's surface is currently visible/active. */
+    active?: boolean;
   }
-  let { repositoryId, maxPriority = "all" }: Props = $props();
+  let { repositoryId, maxPriority = "all", active = true }: Props = $props();
+  const surface = createSurfaceActivity(() => active);
 
   let size = $state(DEFAULT_WAVE_SIZE);
   let waves = $state(DEFAULT_WAVES);
@@ -36,7 +39,6 @@
   let acceptUnchecked = $state(false);
   let overridePreflight = $state(false);
   let names = $state<Record<string, string>>({});
-  let stopPoll: (() => void) | null = null;
   let disposed = false;
 
   /** "Couldn't <verb> <object>. <Reason>." for an error line. */
@@ -59,15 +61,26 @@
 
   function watch(next: WaveRunner) {
     runner = next; record = next.record();
-    stopPoll?.();
-    // Stops while the window is hidden and catches up when it returns.
-    stopPoll = createAdaptiveTimer(() => {
-      if (!runner || disposed) return;
-      record = runner.record();
-      if (record.state !== "running") { stopPoll?.(); stopPoll = null; }
-    }, 1000);
     void next.finished.then((done) => { if (!disposed && runner === next) record = done; });
   }
+
+  $effect(() => {
+    const watching = runner;
+    if (!watching || !running) return;
+    // Stops while the surface or window is hidden and catches up immediately when shown.
+    return surface.createAdaptiveTimer(() => {
+      if (!runner || runner !== watching || disposed) return;
+      record = watching.record();
+    }, 1000, { immediate: true });
+  });
+
+  $effect(() => {
+    const watching = runner;
+    if (!stopping || !watching) return;
+    return surface.createAdaptiveTimer(() => {
+      if (!disposed && runner === watching) record = watching.record();
+    }, 250, { immediate: true });
+  });
 
   /** Names the repositories a wave and this board belong to; an unread name falls back to its id, never to another repository's. */
   const asked = new Set<string>();
@@ -90,7 +103,7 @@
       if (found.runner) watch(found.runner);
     } catch (cause) { if (!disposed) error = failure("resume", "a wave left running", cause); }
   });
-  onDestroy(() => { disposed = true; stopPoll?.(); });
+  onDestroy(() => { disposed = true; });
 
   async function start() {
     if (!repositoryId || busy || running) return;
@@ -104,11 +117,9 @@
     busy = true; stopping = true;
     // Every wait but a merge ends at once; a merge in flight finishes or rolls back first, and the panel says so meanwhile.
     const settling = runner.cancel();
-    const watching = runner;
-    const stopFollow = createAdaptiveTimer(() => { if (!disposed && runner === watching) record = watching.record(); }, 250);
     try { await settling; if (!disposed && runner) record = runner.record(); }
     catch (cause) { if (!disposed) error = failure("stop", "the wave", cause); }
-    finally { stopFollow(); if (!disposed) { busy = false; stopping = false; } }
+    finally { if (!disposed) { busy = false; stopping = false; } }
   }
 </script>
 

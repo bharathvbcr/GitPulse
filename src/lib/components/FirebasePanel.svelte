@@ -75,14 +75,15 @@
   import DeliveryTimeline from "./DeliveryTimeline.svelte";
   import { anyInFlight } from "../delivery/transitions";
   import { createLivePoll, type LiveState } from "../delivery/livePoll";
-  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { createSurfaceActivity } from "../runtime/surfaceActivity";
   import { reportPanelError } from "../diagnostics/report";
   import { formatError } from "../ui/formatError";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
 
   /** Null while no repository is open; the panel renders nothing for it. */
-  let { repoPath }: { repoPath: string | null } = $props();
+  let { repoPath, active = true }: { repoPath: string | null; active?: boolean } = $props();
+  const surface = createSurfaceActivity(() => active);
 
   let status = $state<FirebaseStatus | null>(null);
   let statusError = $state<string | null>(null);
@@ -490,7 +491,7 @@
 
   $effect(() => {
     if (liveState.kind !== "live") return;
-    return createAdaptiveTimer(() => (timelineNow = Date.now()), 1_000);
+    return surface.createAdaptiveTimer(() => { timelineNow = Date.now(); }, 1_000, { immediate: true });
   });
 
   /**

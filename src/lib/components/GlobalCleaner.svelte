@@ -12,8 +12,9 @@
   import { cleanupAllowed, coverageNotice, itemStatusLabel, runRowsSummary, scheduledWaitNotice } from "../storage/hygiene/globalEligibility";
   import { humanBytes } from "../storage/format";
   import { formatError } from "../ui/formatError";
-  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { createSurfaceActivity } from "../runtime/surfaceActivity";
   let { active = true }: { active?: boolean } = $props();
+  const surface = createSurfaceActivity(() => active);
   let cleaner = $state<CleanerState | null>(null);
   let draft = $state<CleanerConfig | null>(null);
   let inventory = $state<CleanerInventory | null>(null);
@@ -120,9 +121,9 @@
     catch (e) { if (live && mine === epoch) error = formatError(e); }
   }
   $effect(() => {
-    if (!active) return;
-    live = true; epoch++; busy = false; inspecting = false; loading = false; void refresh();
-    const stopTimer = createAdaptiveTimer(() => { void refresh(); }, 3000);
+    if (!surface.isActive()) return;
+    live = true; epoch++; busy = false; inspecting = false; loading = false;
+    const stopTimer = surface.createAdaptiveTimer(() => { void refresh(); }, 3000, { immediate: true });
     return () => { live = false; epoch++; stopTimer(); };
   });
 </script>
