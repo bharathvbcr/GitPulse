@@ -29,6 +29,7 @@
     hostLoadHistory,
     hostLoadPulse,
     hostLoadStatus,
+    retainHostLoadHistory,
   } from "../stores/hostLoadStore";
   import { hostPlatform } from "../stores/platformStore";
   import { repoStore } from "../stores/repoStore";
@@ -53,7 +54,9 @@
 
   let bar = $derived(bottomBarMetrics($hostLoadPulse, detail, reliefChipInput($hostRelief)));
   let panelModel = $derived(
-    $hostLoadPulse ? popoverDetailModel($hostLoadPulse, $hostLoadStatus, $hostLoadHistory) : null,
+    open && bar.visible && $hostLoadPulse
+      ? popoverDetailModel($hostLoadPulse, $hostLoadStatus, $hostLoadHistory)
+      : null,
   );
 
   function openPanel(): void {
@@ -81,7 +84,14 @@
   });
 
   $effect(() => {
-    if (bar.visible && open) return pollHostLoad();
+    if (bar.visible && open) {
+      const releaseHistory = retainHostLoadHistory();
+      const stopPoll = pollHostLoad();
+      return () => {
+        stopPoll();
+        releaseHistory();
+      };
+    }
   });
 
   function formatPeak(peak: number, unit: "%" | "x" | "°C"): string {

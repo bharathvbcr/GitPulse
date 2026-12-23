@@ -172,6 +172,8 @@ describe("HostLoadSegment", () => {
     expect(source).toContain('align: "end" as const');
     expect(source).toContain('repoStore.setActiveTab("insights", "health")');
     expect(source).toContain("pollHostLoad()");
+    expect(source).toContain("retainHostLoadHistory()");
+    expect(source).toContain("open && bar.visible && $hostLoadPulse");
     expect(source).toContain("openHealthBtnEl?.focus()");
     expect(source).toContain("{#if bar.visible && open && panelModel}");
     expect(source).toContain("{#if panelModel.thermal.available && panelModel.thermal.series.some");

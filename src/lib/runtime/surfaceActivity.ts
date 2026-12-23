@@ -70,7 +70,10 @@ export function createSurfaceActivity(isActive: () => boolean): SurfaceActivity 
       const { host, immediate, ...timerOptions } = options;
       if (immediate) tick();
       const resolvedHost = host === undefined ? browserAdaptiveHost() : host;
-      return createAdaptiveTimer(tick, baseMs, resolvedHost, timerOptions);
+      return createAdaptiveTimer(tick, baseMs, resolvedHost, {
+        ...timerOptions,
+        isActive,
+      });
     },
   };
 }

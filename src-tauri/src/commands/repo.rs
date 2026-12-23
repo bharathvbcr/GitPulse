@@ -97,7 +97,9 @@ pub fn resolve_repo_paths_batch(repo_paths: Vec<String>) -> Vec<BatchResolvedRep
 #[tauri::command(async)]
 pub async fn cmd_resolve_repo(repo_path: String) -> Result<ResolvedRepo, IpcError> {
     // A repository opens in the app on Git and reads alone; an inert one needs no approval.
-    off_thread(move || crate::engine::resolve_repo_git_safe(&repo_path)).await
+    let resolved = off_thread(move || crate::engine::resolve_repo_git_safe(&repo_path)).await?;
+    spawn_background_trailer_hydration(resolved.path.clone());
+    Ok(resolved)
 }
 
 /// Resolves multiple deferred background repository paths in parallel off the
