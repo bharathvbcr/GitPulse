@@ -83,6 +83,21 @@ describe("recovery doors are outside what a mod can style", () => {
     }
   });
 
+  it("marks approval and question prompts inside moddable regions as protected", () => {
+    const maviApproval = read("src/lib/components/mavi/MaviApproval.svelte");
+    const maviQuestion = read("src/lib/components/mavi/MaviQuestion.svelte");
+    const terminalSession = read("src/lib/components/TerminalSession.svelte");
+    const agentDecisions = read("src/lib/components/AgentDecisions.svelte");
+    for (const [source, anchor] of [
+      [maviApproval, 'class="mavi-approval gp-card overflow-hidden"'],
+      [maviQuestion, 'class="mavi-question gp-card"'],
+      [terminalSession, "data-terminal-acknowledge"],
+      [agentDecisions, 'class="agent-decisions gp-card"'],
+    ] as const) {
+      expect(tagAround(source, anchor), anchor).toContain('data-waylode-protected="true"');
+    }
+  });
+
   it("gives protected elements their own opaque colours, so a coloured region cannot hide their label", () => {
     const css = read("src/app.css");
     expect(css).toMatch(
