@@ -3204,15 +3204,18 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       async function runFirstCommand() {
         const results = [];
         const check = (name, pass, detail = "") => results.push({ name, pass: Boolean(pass), detail: pass ? "" : String(detail) });
+        const limitBefore = currentSessionLimit();
         try {
           const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return Boolean(predicate()); };
           const opened = async (open) => {
             const before = report.spawned;
             open();
-            await until(() => report.spawned > before, 5000);
+            if (!await until(() => report.spawned > before, 5000)) throw new Error("no new shell was started");
             await wait(500);
             return `fixture-${report.spawned}`;
           };
+          // The sections before leave the sessions at their limit.
+          setTerminalSessionLimit(limitBefore + 8);
           await repoStore.openRepo("/fixture/First");
           repoStore.setTerminalOpen(true);
           await until(() => visible('[aria-label="New session type"]').length || visible(".xterm-screen").length, 5000);
@@ -3264,6 +3267,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("a session taken over is sent no first command", attached() && written.length === quiet, JSON.stringify([attached(), written.slice(quiet)]));
         } catch (error) {
           check("the first command checks ran", false, error?.stack ?? error);
+        } finally {
+          setTerminalSessionLimit(limitBefore);
         }
         return results;
       }
