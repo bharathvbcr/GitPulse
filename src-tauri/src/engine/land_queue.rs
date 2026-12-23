@@ -19321,7 +19321,7 @@ qa = "require_full_suite"
             let mut req = LandRequest::new(repo, "feat/claimed", "integration", &source);
             req.verify_in_scratch = false;
             req.squash = true;
-            let landed = LandQueueRegistry::new(LandQueueConfig::default())
+            let landed = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()))
                 .submit(req)
                 .expect("the squash lands")
                 .landed_oid;
