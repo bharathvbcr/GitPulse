@@ -4,7 +4,7 @@
 //! Markdown rendering, docs vault and path move/delete commands.
 
 use super::*;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::ipc_error::CommandError;
 
 /// Renders markdown for embedding through MarkDev's renderer. With a note
@@ -101,7 +101,7 @@ pub async fn cmd_docs_graph(
 /// with the move, before the move: one blocked path refuses the whole rename,
 /// so a note the task may not touch is never rewritten behind a verdict that
 /// only looked at the `git mv` line.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn docs_rename_guarded(
     repo_path: &str,
     from: &str,

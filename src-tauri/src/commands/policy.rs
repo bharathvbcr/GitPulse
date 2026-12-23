@@ -80,7 +80,7 @@ pub(super) fn guard_file(
 /// [`guard_file`] for a click that writes many files: one verdict per file, in
 /// order, with the scope resolved once. The promotion is made here, on the
 /// calling thread, before the harness resolves that scope.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn guard_files(
     repo_path: &str,
     file_paths: &[&str],

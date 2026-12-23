@@ -70,6 +70,7 @@ fn exhaust_budget_subprocess_helper() {
 
 /// Leaves the isolated profile's per-user git spawn budget empty, as a storm
 /// does: every CLI run in `home` then finds the shared bucket at zero.
+#[cfg(unix)]
 fn try_exhaust_budget_in_isolated_home(home: &Path) -> bool {
     fs::create_dir_all(home).unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
@@ -82,6 +83,7 @@ fn try_exhaust_budget_in_isolated_home(home: &Path) -> bool {
 
 /// [`try_exhaust_budget_in_isolated_home`], retried: one failed helper start
 /// (a loaded host) is not a failed test.
+#[cfg(unix)]
 fn exhaust_budget_in_isolated_home(home: &Path) {
     for attempt in 0..5 {
         if attempt > 0 {
@@ -99,6 +101,7 @@ fn exhaust_budget_in_isolated_home(home: &Path) {
 /// one spend followed by a slow start (a loaded host) would hand the command
 /// under test a budget it should not have had, and a test of "not shed when
 /// the budget is spent" would pass on code that sheds.
+#[cfg(unix)]
 fn with_budget_kept_spent<T>(home: &Path, body: impl FnOnce() -> T) -> T {
     use std::sync::atomic::{AtomicBool, Ordering};
     /// Stops the keeper however `body` ends, so a panicking body fails the test

@@ -64,7 +64,7 @@ fn merges_cache() -> &'static Mutex<LruMap<Oid, bool>> {
 }
 
 /// Forgets every remembered collision, so that a benchmark measures a first call.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn forget() {
     merges_cache()
         .lock()

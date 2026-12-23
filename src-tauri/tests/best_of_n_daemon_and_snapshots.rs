@@ -11,7 +11,9 @@ use std::collections::BTreeSet;
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use waylode_lib::daemon::{call_daemon_rpc, serve_streams, DaemonConfig, RpcResponse};
+#[cfg(unix)]
+use waylode_lib::daemon::call_daemon_rpc;
+use waylode_lib::daemon::{serve_streams, DaemonConfig, RpcResponse};
 use waylode_lib::engine::best_of_n::{
     compare_worktree_diff_ephemeral, compare_worktree_files_ephemeral,
     compute_worktree_diff_metrics, BestOfNCandidateSpec, BestOfNCoordinator, BestOfNRace,

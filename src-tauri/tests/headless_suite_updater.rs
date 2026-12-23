@@ -20,12 +20,15 @@ use waylode_lib::updates::{
     detect_linux_install_method_with, detect_linux_install_method_with_bin_dir,
     evaluate_channel_manifest_with_keyring_and_broker, extract_suite_tar_gz_safe,
     load_swap_journal, parse_and_validate_suite_lockfile, resolve_verified_suite_lockfile_asset,
-    rollback_last_swap, stage_and_extract_verified_suite_archive, stage_verified_payload,
-    suite_lockfile_workflow_identity, updater_target_for, verify_suite_lockfile_with_cosign_binary,
-    BusyWorkloadSnapshot, ChannelCheckMode, ChannelManifest, DowngradePolicy, InstallKind,
-    LabsEntitlementState, PlatformTarget, ReleaseChannel, RolloutConfig, SignedPlatformHash,
-    SignedUpdateMeta, StagedUpdate, SuiteLockAsset, UpdaterError, UpdaterKeyring,
-    VerifiedUpdaterTarget, WaylodeManifestBlock, SIGSTORE_GITHUB_OIDC_ISSUER,
+    rollback_last_swap, stage_verified_payload, updater_target_for, BusyWorkloadSnapshot,
+    ChannelCheckMode, ChannelManifest, DowngradePolicy, InstallKind, LabsEntitlementState,
+    PlatformTarget, ReleaseChannel, RolloutConfig, SignedPlatformHash, SignedUpdateMeta,
+    StagedUpdate, UpdaterError, UpdaterKeyring, VerifiedUpdaterTarget, WaylodeManifestBlock,
+};
+#[cfg(unix)]
+use waylode_lib::updates::{
+    stage_and_extract_verified_suite_archive, suite_lockfile_workflow_identity,
+    verify_suite_lockfile_with_cosign_binary, SuiteLockAsset, SIGSTORE_GITHUB_OIDC_ISSUER,
 };
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1259,7 +1262,6 @@ fn desktop_only_manifest_routes_headless_suite_through_sigstore_verified_lockfil
 
 #[test]
 fn sigstore_lockfile_verification_sha256_staging_and_atomic_swap_e2e() {
-    let dir = tempfile::tempdir().unwrap();
     let archive_bytes = build_tar_gz(&[
         ("waylode-suite-0.9.0/wl", b"#!/bin/sh\necho wl-0.9.0\n"),
         ("waylode-suite-0.9.0/wayloded", b"#!/bin/sh\necho d-0.9.0\n"),
@@ -1393,6 +1395,7 @@ fn sigstore_lockfile_verification_sha256_staging_and_atomic_swap_e2e() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
         let args_log = dir.path().join("cosign-args.log");
         let stub = dir.path().join("cosign-stub");
         std::fs::write(

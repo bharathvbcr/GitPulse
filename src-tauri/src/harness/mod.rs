@@ -1956,7 +1956,7 @@ const GUARD_FILES_CONCURRENCY: usize = 8;
 ///
 /// A scope that cannot be resolved blocks every file alike; that case hands
 /// the list to [`guard_file`] unchanged so its classification is the one used.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn guard_files(
     repo_path: &str,
     files: &[&str],

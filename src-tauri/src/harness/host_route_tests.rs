@@ -3,6 +3,7 @@
 
 use super::*;
 
+#[cfg(unix)]
 const OID: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn update_ref() -> HostCommand {
