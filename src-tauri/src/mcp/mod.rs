@@ -6600,9 +6600,36 @@ fn resolve_orchestrate_context_by(
     }
 }
 
+/// What a terminal orchestration tool answers where there is none.
+const TERMINALS_UNSUPPORTED: &str =
+    "Terminal orchestration over the desktop mailbox is available on macOS only for now";
+
+#[cfg(test)]
+thread_local! {
+    /// Answers this thread's calls as a system without terminal orchestration
+    /// does, so that a Mac tests those answers too.
+    static TERMINALS_MISSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Refuses where terminal orchestration does not exist. Asked once the
+/// repository is trusted and before anything else a call can be refused for:
+/// nobody there can act on a conflict or a missing session.
+fn require_terminals() -> Result<(), String> {
+    #[cfg(test)]
+    if TERMINALS_MISSING.with(std::cell::Cell::get) {
+        return Err(TERMINALS_UNSUPPORTED.to_string());
+    }
+    if cfg!(target_os = "macos") {
+        Ok(())
+    } else {
+        Err(TERMINALS_UNSUPPORTED.to_string())
+    }
+}
+
 fn ask_app_to_orchestrate(
     call: crate::terminal::orchestrate::OrchestrateCall,
 ) -> Result<Value, String> {
+    require_terminals()?;
     #[cfg(target_os = "macos")]
     {
         static NEXT_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -6653,10 +6680,7 @@ fn ask_app_to_orchestrate(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = call;
-        Err(
-            "Terminal orchestration over the desktop mailbox is available on macOS only for now"
-                .to_string(),
-        )
+        Err(TERMINALS_UNSUPPORTED.to_string())
     }
 }
 
@@ -7628,6 +7652,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let trusted =
                 crate::repository_trust::TrustedRepoRoot::require(std::path::Path::new(&repo_path))
                     .map_err(CommandError::into_message)?;
+            require_terminals()?;
             let mut extra_text = Vec::new();
             if let Some(ref p) = a.prompt {
                 extra_text.push(p.clone());
@@ -7848,12 +7873,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
             if a.allow_repo_session.unwrap_or(false) {
-                if !cfg!(target_os = "macos") {
-                    return Err(
-                        "Terminal orchestration over the desktop mailbox is available on macOS only for now"
-                            .to_string(),
-                    );
-                }
+                require_terminals()?;
                 let op = if a.force_busy.unwrap_or(false) {
                     a2a::refuse_forced_close(&repo_path, Some(a.child_session_id.trim()))?;
                     "teardown:terminal:force"
@@ -12811,7 +12831,7 @@ mod tests {
     /// validate. On macOS they are validated like any other; off it the test
     /// calls each with arguments that parse and a trusted repository, and checks
     /// it refuses for want of the platform and for nothing else.
-    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 11] {
+    pub(super) fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 11] {
         [
             (
                 "waylode_browser_open",
@@ -21709,22 +21729,82 @@ mod deferral_retry_tests {
         );
     }
 
-    #[test]
-    fn kickoff_agent_and_terminal_spawn_enforce_preflight_conflict_gate() {
-        let repo = crate::test_support::git_repo();
-        let repo_path = repo.path().to_str().unwrap();
+    fn without_terminals<T>(body: impl FnOnce() -> T) -> T {
+        struct Back;
+        impl Drop for Back {
+            fn drop(&mut self) {
+                TERMINALS_MISSING.with(|missing| missing.set(false));
+            }
+        }
+        TERMINALS_MISSING.with(|missing| missing.set(true));
+        let _back = Back;
+        body()
+    }
 
-        // Register an active lane claiming src/main.rs.
+    /// A claim on the same files would hold a launch. Where no launch can
+    /// happen, that is what every terminal tool says, and says first.
+    #[test]
+    fn a_system_without_terminals_says_so_before_any_conflict() {
+        let repo = crate::test_support::git_repo();
+        let path = repo.path().to_str().unwrap();
+        claim_for_another_agent(path, "src/main.rs");
+        let mut asked = 0;
+        for (name, mut arguments) in super::tests::answered_on_macos_only(path) {
+            if !name.starts_with("waylode_terminal_") {
+                continue;
+            }
+            if name == "waylode_terminal_spawn" {
+                arguments["claimed_files"] = json!(["src/main.rs"]);
+            }
+            let answer = without_terminals(|| handle_tool_call(name, &arguments));
+            assert_eq!(
+                answer,
+                Err(TERMINALS_UNSUPPORTED.to_string()),
+                "{name} answered something else first"
+            );
+            asked += 1;
+        }
+        assert_eq!(asked, 9);
+        let whole_repo = json!({
+            "repo_path": path, "child_session_id": "term-1-1", "allow_repo_session": true,
+        });
+        assert_eq!(
+            without_terminals(|| handle_tool_call("waylode_terminal_close", &whole_repo)),
+            Err(TERMINALS_UNSUPPORTED.to_string())
+        );
+    }
+
+    fn claim_for_another_agent(repo_path: &str, file: &str) {
         crate::engine::agent_bus::register_or_update_lane(
             repo_path,
             "agent-other",
             "feat/other",
             None,
             &[],
-            &["src/main.rs".to_string()],
+            &[file.to_string()],
             &[],
         )
         .unwrap();
+    }
+
+    /// What the preflight answers for a launch it holds. Off macOS there is no
+    /// launch to hold: that is checked instead, and there is no answer to read.
+    fn held_spawn(arguments: &Value) -> Option<Value> {
+        let answer = handle_tool_call("waylode_terminal_spawn", arguments);
+        if cfg!(target_os = "macos") {
+            return Some(answer.expect("a held launch is answered"));
+        }
+        assert_eq!(answer, Err(TERMINALS_UNSUPPORTED.to_string()));
+        None
+    }
+
+    #[test]
+    fn kickoff_agent_and_terminal_spawn_enforce_preflight_conflict_gate() {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+
+        // Register an active lane claiming src/main.rs.
+        claim_for_another_agent(repo_path, "src/main.rs");
 
         // 1. waylode_kickoff_agent refuses before creating any worktree when force is false.
         let kickoff_refused = handle_tool_call(
@@ -21755,24 +21835,21 @@ mod deferral_retry_tests {
         );
 
         // 2. waylode_terminal_spawn refuses before orchestrate dispatch when force is false.
-        let spawn_refused = handle_tool_call(
-            "waylode_terminal_spawn",
-            &json!({
-                "repo_path": repo_path,
-                "claimed_files": ["src/main.rs"],
-            }),
-        )
-        .expect("terminal_spawn preflight refusal returns structured JSON");
-        assert_eq!(spawn_refused["ok"], false, "{spawn_refused}");
-        assert_eq!(spawn_refused["refused"], true, "{spawn_refused}");
-        assert_eq!(
-            spawn_refused["code"], "preflight_conflict",
-            "{spawn_refused}"
-        );
-        assert_eq!(
-            spawn_refused["preflight"]["blocked"], true,
-            "{spawn_refused}"
-        );
+        if let Some(spawn_refused) = held_spawn(&json!({
+            "repo_path": repo_path,
+            "claimed_files": ["src/main.rs"],
+        })) {
+            assert_eq!(spawn_refused["ok"], false, "{spawn_refused}");
+            assert_eq!(spawn_refused["refused"], true, "{spawn_refused}");
+            assert_eq!(
+                spawn_refused["code"], "preflight_conflict",
+                "{spawn_refused}"
+            );
+            assert_eq!(
+                spawn_refused["preflight"]["blocked"], true,
+                "{spawn_refused}"
+            );
+        }
 
         // 3. waylode_kickoff_agent with force: true bypasses preflight and creates the worktree.
         let kickoff_forced = handle_tool_call(
@@ -21937,18 +22014,15 @@ mod deferral_retry_tests {
         .unwrap();
 
         // 1. waylode_terminal_spawn without claimed_files infers `src/shared.rs` from prompt.
-        let inferred_spawn = handle_tool_call(
-            "waylode_terminal_spawn",
-            &json!({
-                "repo_path": repo_path,
-                "prompt": "Update `src/shared.rs` to handle timeouts",
-                "isolate_worktree": true,
-            }),
-        )
-        .expect("inferred spawn preflight refusal");
-        assert_eq!(inferred_spawn["code"], "preflight_conflict");
-        assert_eq!(inferred_spawn["preflight"]["blocked"], true);
-        assert_eq!(inferred_spawn["preflight"]["scope_source"], "inferred");
+        if let Some(inferred_spawn) = held_spawn(&json!({
+            "repo_path": repo_path,
+            "prompt": "Update `src/shared.rs` to handle timeouts",
+            "isolate_worktree": true,
+        })) {
+            assert_eq!(inferred_spawn["code"], "preflight_conflict");
+            assert_eq!(inferred_spawn["preflight"]["blocked"], true);
+            assert_eq!(inferred_spawn["preflight"]["scope_source"], "inferred");
+        }
 
         // 2. waylode_kickoff_agent without claimed_files or file mentions hits strict unscoped block.
         let unscoped_kickoff = handle_tool_call(

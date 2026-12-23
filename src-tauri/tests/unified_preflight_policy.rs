@@ -636,41 +636,30 @@ fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_re
         "{payload3}"
     );
 
-    let r4 = responses
-        .iter()
-        .find(|r| r.get("id") == Some(&json!(4)))
-        .expect("terminal_spawn inferred response");
-    let text4 = r4["result"]["content"][0]["text"].as_str().unwrap();
-    let payload4: Value = serde_json::from_str(text4).unwrap_or_else(|_| panic!("{text4}"));
-    assert_eq!(payload4["refused"], json!(true), "{payload4}");
-    assert_eq!(payload4["code"], json!("preflight_conflict"), "{payload4}");
-    assert_eq!(
-        payload4["inferred_scope"]["source"],
-        json!("inferred"),
-        "{payload4}"
-    );
-    assert_eq!(
-        payload4["policy"]["decision"],
-        json!("require_override"),
-        "{payload4}"
-    );
-
-    let r5 = responses
-        .iter()
-        .find(|r| r.get("id") == Some(&json!(5)))
-        .expect("terminal_spawn unscoped response");
-    let text5 = r5["result"]["content"][0]["text"].as_str().unwrap();
-    let payload5: Value = serde_json::from_str(text5).unwrap_or_else(|_| panic!("{text5}"));
-    assert_eq!(payload5["refused"], json!(true), "{payload5}");
-    assert_eq!(payload5["code"], json!("preflight_conflict"), "{payload5}");
-    assert_eq!(
-        payload5["inferred_scope"]["source"],
-        json!("empty"),
-        "{payload5}"
-    );
-    assert_eq!(
-        payload5["policy"]["decision"],
-        json!("require_override"),
-        "{payload5}"
-    );
+    // Off macOS there is no launch to hold, and that is said before any conflict.
+    for (id, source) in [(4, "inferred"), (5, "empty")] {
+        let response = responses
+            .iter()
+            .find(|r| r.get("id") == Some(&json!(id)))
+            .expect("terminal_spawn response");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        if !cfg!(target_os = "macos") {
+            assert_eq!(response["result"]["isError"], json!(true), "{response}");
+            assert!(text.contains("macOS only"), "{text}");
+            continue;
+        }
+        let payload: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("{text}"));
+        assert_eq!(payload["refused"], json!(true), "{payload}");
+        assert_eq!(payload["code"], json!("preflight_conflict"), "{payload}");
+        assert_eq!(
+            payload["inferred_scope"]["source"],
+            json!(source),
+            "{payload}"
+        );
+        assert_eq!(
+            payload["policy"]["decision"],
+            json!("require_override"),
+            "{payload}"
+        );
+    }
 }
