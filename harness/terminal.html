@@ -709,6 +709,29 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               check(`and says ${name === "long-host" ? "that its start is cut off" : "nothing of a cut where the host is whole"}`, () => cut === (name === "long-host") && (cut ? mark > 2 : mark === 0 && !marked), () => JSON.stringify({ mark, cut, own }));
             }
           }
+          {
+            // As drawn: the mark is no text. Read in the frame that first shows the card with `end`, before anything can repair it.
+            const drawnFirst = (end) => new Promise((resolve) => {
+              const give = (seen) => { observer.disconnect(); clearTimeout(timer); resolve(seen); };
+              const look = () => {
+                const node = visible("[data-terminal-link] [data-cut-box]")[0];
+                if (!node?.textContent.endsWith(end)) return;
+                observer.disconnect();
+                requestAnimationFrame(() => give(getComputedStyle(node.parentElement, "::before").content));
+              };
+              const observer = new MutationObserver(look), timer = setTimeout(give, 3000, "never shown");
+              observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+            });
+            await hover("long-path", 3);
+            const short = getComputedStyle(visible("[data-terminal-link] [data-cut-box]")[0].parentElement, "::before").content;
+            const first = drawnFirst("evil.example");
+            await hover("long-host", 3);
+            const long = await first;
+            check("the card that goes from a short host to a long one says at once that its start is cut off", () => !short.includes("…") && long.includes("…"), () => JSON.stringify({ short, long }));
+            await hover("src/lib/terminal/links.ts:240:5", 3);
+            const file = visible("[data-terminal-link] [data-cut-box]")[0]?.parentElement;
+            check("a file, which has no host, has no mark of a cut", () => footer().includes("Open src/lib/terminal/links.ts") && !(file && getComputedStyle(file, "::before").content.includes("…")), () => file?.outerHTML);
+          }
           await hover("file:///etc/passwd", 3);
           check("a refused scheme is not a link at all",
             () => !footer().includes("file:///etc/passwd")
