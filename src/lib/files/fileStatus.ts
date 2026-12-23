@@ -23,6 +23,8 @@ export interface StatusDashboard {
   additions: number;
   deletions: number;
   dirty: number;
+  /** Rows carrying a backend warning: their counts may understate (or omit) churn. */
+  understated: number;
 }
 
 export function isUntrackedStatusCode(code: string): boolean {
@@ -98,6 +100,7 @@ export function summarizeStatuses(statuses: readonly StatusLike[]): StatusDashbo
     additions: 0,
     deletions: 0,
     dirty: statuses.length,
+    understated: 0,
   };
   for (const status of statuses) {
     const kind = classifyFileChange(status);
@@ -109,8 +112,32 @@ export function summarizeStatuses(statuses: readonly StatusLike[]): StatusDashbo
     }
     next.additions += status.additions || 0;
     next.deletions += status.deletions || 0;
+    if ((status.warnings?.length ?? 0) > 0) next.understated += 1;
   }
   return next;
+}
+
+/**
+ * Tooltip for one row's churn when the backend flagged it, `undefined` when it
+ * did not. A flagged count must not render like a verified one: the backend
+ * leaves an uncounted file (past the untracked budget, unreadable, too large)
+ * at 0 and says why here, so "+0 -0" alone would read as "no change".
+ */
+export function understatedChurnTitle(
+  status: Pick<StatusLike, "warnings">,
+): string | undefined {
+  const warnings = status.warnings ?? [];
+  return warnings.length > 0
+    ? `Line counts may understate this file — ${warnings.join("; ")}`
+    : undefined;
+}
+
+/** Tooltip for a total that includes flagged rows, `undefined` when none are. */
+export function understatedTotalTitle(summary: Pick<StatusDashboard, "understated">): string | undefined {
+  const n = summary.understated;
+  return n > 0
+    ? `Total added / deleted lines across all changed files — at least this much: ${n} file${n === 1 ? "" : "s"} could not be fully counted`
+    : undefined;
 }
 
 /** Fingerprint including codes and churn — dashboard "last synced" key. */

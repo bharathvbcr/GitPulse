@@ -64,7 +64,7 @@
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
-  import { hasUnstagedChanges, statusForSide, summarizeStatuses, uniqueRowKeys } from "../files/fileStatus";
+  import { hasUnstagedChanges, statusForSide, summarizeStatuses, understatedTotalTitle, uniqueRowKeys } from "../files/fileStatus";
   import {
     layoutStore,
     loadSections,
@@ -423,6 +423,8 @@
   let dirtyCount = $derived(statusSummary.dirty);
   let totalAdditions = $derived(statusSummary.additions);
   let totalDeletions = $derived(statusSummary.deletions);
+  /** Set when any row's count was flagged: the totals are then a lower bound. */
+  let totalsUnderstated = $derived(understatedTotalTitle(statusSummary));
   let conflictedCount = $derived(statusSummary.conflicted);
   let changeSegments = $derived(workingTreeSegments(statusSummary));
   let changeBarLabel = $derived(
@@ -659,10 +661,10 @@
                 <button type="button" onclick={() => void repoStore.previewUncommitted()} class="flex items-center gap-1.5 min-w-0 flex-1 text-left hover:text-accent" title="Preview uncommitted files and modifications">
                   <span
                     class="font-mono text-meta shrink-0"
-                    title="Total added / deleted lines across all changed files"
+                    title={totalsUnderstated ?? "Total added / deleted lines across all changed files"}
                   >
-                    <span class="text-ok">+{totalAdditions}</span>
-                    <span class="text-danger">−{totalDeletions}</span>
+                    <span class={totalsUnderstated ? "text-warn" : "text-ok"}>{totalsUnderstated ? "~" : ""}+{totalAdditions}</span>
+                    <span class={totalsUnderstated ? "text-warn" : "text-danger"}>−{totalDeletions}</span>
                   </span>
                   <span class="truncate" title={`${dirtyCount} file${dirtyCount === 1 ? "" : "s"} with uncommitted changes`}>
                     {dirtyCount} changed file{dirtyCount === 1 ? "" : "s"}
@@ -690,10 +692,10 @@
               <button type="button" onclick={() => void repoStore.previewUncommitted()} class="flex items-center gap-1.5 min-w-0 flex-1 text-left hover:text-accent" title="Preview uncommitted files and modifications">
                 <span
                   class="font-mono text-meta shrink-0"
-                  title="Total added / deleted lines across all changed files"
+                  title={totalsUnderstated ?? "Total added / deleted lines across all changed files"}
                 >
-                  <span class="text-ok">+{totalAdditions}</span>
-                  <span class="text-danger">−{totalDeletions}</span>
+                  <span class={totalsUnderstated ? "text-warn" : "text-ok"}>{totalsUnderstated ? "~" : ""}+{totalAdditions}</span>
+                  <span class={totalsUnderstated ? "text-warn" : "text-danger"}>−{totalDeletions}</span>
                 </span>
                 <span class="truncate" title={`${dirtyCount} file${dirtyCount === 1 ? "" : "s"} with uncommitted changes`}>
                   {dirtyCount} changed file{dirtyCount === 1 ? "" : "s"}

@@ -35,6 +35,8 @@
     statusBadgeLabel,
     statusLiveKey,
     summarizeStatuses,
+    understatedChurnTitle,
+    understatedTotalTitle,
   } from "../../files/fileStatus";
   import { formatPathParts } from "../../files/formatPath";
   import LanguageLogo from "../LanguageLogo.svelte";
@@ -124,6 +126,7 @@
 
   let totalAdditions = $derived(dash.additions);
   let totalDeletions = $derived(dash.deletions);
+  let totalTitle = $derived(understatedTotalTitle(dash));
   let isDirty = $derived(dash.dirty > 0);
 
   let activeFileStatus = $derived.by(() => {
@@ -296,10 +299,12 @@
           <Activity size={12} class="text-accent" />
           <span>Uncommitted status</span>
         </div>
-        {#if totalAdditions > 0 || totalDeletions > 0}
-          <div class="flex items-center gap-1.5 font-mono text-micro">
-            <span class="text-ok font-semibold">+{totalAdditions}</span>
-            <span class="text-danger font-semibold">-{totalDeletions}</span>
+        {#if totalAdditions > 0 || totalDeletions > 0 || totalTitle}
+          <!-- Amber with a tilde when any row's count was flagged: the total
+               is then a lower bound, not a measurement. -->
+          <div class="flex items-center gap-1.5 font-mono text-micro" title={totalTitle}>
+            <span class="{totalTitle ? 'text-warn' : 'text-ok'} font-semibold">{totalTitle ? "~" : ""}+{totalAdditions}</span>
+            <span class="{totalTitle ? 'text-warn' : 'text-danger'} font-semibold">-{totalDeletions}</span>
           </div>
         {/if}
       </div>
@@ -396,6 +401,7 @@
       {:else}
         <div class="space-y-1.5 pr-0.5">
           {#each statuses as s}
+            {@const churnTitle = understatedChurnTitle(s)}
             {@const isSelected = selectedFile === s.path}
             {@const kind = classifyFileChange(s)}
             <div
@@ -430,9 +436,11 @@
               </button>
 
               <div class="flex items-center gap-1 shrink-0">
-                {#if s.additions > 0 || s.deletions > 0}
-                  <span class="text-micro font-mono text-ok">+{s.additions}</span>
-                  <span class="text-micro font-mono text-danger">-{s.deletions}</span>
+                <!-- Same rule as the file tree: a flagged count shows amber
+                     with a tilde, even at 0/0 (an uncounted file). -->
+                {#if s.additions > 0 || s.deletions > 0 || churnTitle}
+                  <span class="text-micro font-mono {churnTitle ? 'text-warn' : 'text-ok'}" title={churnTitle}>{churnTitle ? "~" : ""}+{s.additions}</span>
+                  <span class="text-micro font-mono {churnTitle ? 'text-warn' : 'text-danger'}">-{s.deletions}</span>
                 {/if}
 
                 {#if s.is_staged}

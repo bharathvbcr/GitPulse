@@ -86,6 +86,7 @@
     statusMatchesScope,
     statusPathKey,
     summarizeStatuses,
+    understatedChurnTitle,
   } from "../../files/fileStatus";
   import { copyText } from "../../desktop/clipboard";
   import { openInDefaultApp, revealInFileManager } from "../../desktop/openInShell";
@@ -2002,22 +2003,18 @@
                 <div class="ml-auto flex items-center gap-1 shrink-0 pl-2">
                   {#if status && changeKind !== "clean"}
                     <span class="px-1 py-0.5 text-micro font-semibold rounded {statusBadgeClass(changeKind)}">{statusBadgeLabel(changeKind)}</span>
-                    {#if status.additions > 0 || status.deletions > 0}
-                      {@const churnWarnings = status.warnings ?? []}
-                      <!-- A count the backend flagged as possibly understated
-                           must not render identically to one it verified: the
-                           tilde and amber say "at least this much". -->
+                    {@const churnTitle = understatedChurnTitle(status)}
+                    <!-- A count the backend flagged as possibly understated
+                         must not render identically to one it verified: the
+                         tilde and amber say "at least this much". A flagged
+                         row shows even at 0/0, which is what an uncounted
+                         file (past the untracked budget, unreadable) carries. -->
+                    {#if status.additions > 0 || status.deletions > 0 || churnTitle}
                       <span
-                        class="text-micro font-mono {churnWarnings.length > 0
-                          ? 'text-warn'
-                          : 'text-ok'}"
-                        title={churnWarnings.length > 0
-                          ? `Line counts may understate this file — ${churnWarnings.join("; ")}`
-                          : undefined}>{churnWarnings.length > 0 ? "~" : ""}+{status.additions}</span>
+                        class="text-micro font-mono {churnTitle ? 'text-warn' : 'text-ok'}"
+                        title={churnTitle}>{churnTitle ? "~" : ""}+{status.additions}</span>
                       <span
-                        class="text-micro font-mono {churnWarnings.length > 0
-                          ? 'text-warn'
-                          : 'text-danger'}">-{status.deletions}</span>
+                        class="text-micro font-mono {churnTitle ? 'text-warn' : 'text-danger'}">-{status.deletions}</span>
                     {/if}
                   {/if}
 

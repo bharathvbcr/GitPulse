@@ -13,6 +13,8 @@ import {
   statusBadgeClass,
   statusBadgeLabel,
   summarizeStatuses,
+  understatedChurnTitle,
+  understatedTotalTitle,
   uniqueRowKeys,
   type StatusLike,
 } from "./fileStatus";
@@ -78,6 +80,7 @@ describe("summarizeStatuses", () => {
       additions: 5,
       deletions: 1,
       dirty: 4,
+      understated: 0,
     });
   });
 });
@@ -157,6 +160,30 @@ it("partial staging remains visible in both status scopes and counts the file on
   expect(statusMatchesScope(mixed, "unstaged")).toBe(true);
   expect(statusMatchesScope(mixed, "modified")).toBe(true);
   expect(summarizeStatuses([mixed])).toMatchObject({ staged: 1, unstaged: 1, dirty: 1, additions: 3, deletions: 2 });
+});
+
+describe("understated churn", () => {
+  it("counts every flagged row, including an uncounted one at 0/0", () => {
+    const summary = summarizeStatuses([
+      status({ path: "big.bin", status_code: "??", warnings: ["untracked file not line-counted: larger than 64 MiB"] }),
+      status({ path: "ok.ts", additions: 4 }),
+      status({ path: "empty-list.ts", additions: 1, warnings: [] }),
+    ]);
+    expect(summary.understated).toBe(1);
+    expect(summary.additions).toBe(5);
+  });
+
+  it("titles a flagged row with its reasons and leaves a verified one bare", () => {
+    expect(understatedChurnTitle({ warnings: ["a", "b"] })).toBe("Line counts may understate this file — a; b");
+    expect(understatedChurnTitle({ warnings: [] })).toBeUndefined();
+    expect(understatedChurnTitle({})).toBeUndefined();
+  });
+
+  it("says how many files a total could not count", () => {
+    expect(understatedTotalTitle({ understated: 0 })).toBeUndefined();
+    expect(understatedTotalTitle({ understated: 1 })).toMatch(/at least this much: 1 file could not/);
+    expect(understatedTotalTitle({ understated: 3 })).toMatch(/3 files could not/);
+  });
 });
 
 describe("uniqueRowKeys", () => {

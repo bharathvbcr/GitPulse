@@ -255,4 +255,8 @@ describe("FileTreePanel source contracts", () => {
     expect(pin).toContain("if (isBrowseFolder && !supportsBrowseFolder)");
     expect(pin).toContain("requestPin(effectiveRepoPath, path)");
   });
+  it("shows a flagged row's counts even when they are zero", () => {
+    expect(source).toContain("{@const churnTitle = understatedChurnTitle(status)}");
+    expect(source).toContain("{#if status.additions > 0 || status.deletions > 0 || churnTitle}");
+  });
 });
