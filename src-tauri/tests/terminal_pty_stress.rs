@@ -104,10 +104,7 @@ fn immediate_output_and_exit_status_survive_spawn() {
     // while another one is being delivered, and hands it out after a later event,
     // which here is the exit. A real view gets its output over a channel instead.
     let printed = || String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while printed() != "世界 hello" && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    common::output_arrived(|| printed() == "世界 hello");
     assert_eq!(printed(), "世界 hello");
     assert_eq!(exit["exit_code"], 37);
     assert!(exit["error"].is_null());

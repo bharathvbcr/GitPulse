@@ -269,7 +269,11 @@ fn a_shell_in_the_host_is_typed_into_and_reports_its_real_exit() {
     );
     write_to_session(&app.state, &id, "abc\n").unwrap();
     let exit = app.exit_of(&id, Duration::from_secs(10));
-    assert!(app.text(&id).contains("got-abc"), "{:?}", app.text(&id));
+    assert!(
+        common::output_arrived(|| app.text(&id).contains("got-abc")),
+        "{:?}",
+        app.text(&id)
+    );
     assert_eq!(exit["exit_code"], 7);
     assert_eq!(exit["reaped"], true);
     assert!(list_sessions(&app.state).unwrap().is_empty());
