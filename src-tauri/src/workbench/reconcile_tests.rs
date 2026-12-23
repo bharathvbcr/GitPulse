@@ -3,6 +3,8 @@
 
 use super::{judge, manvi_owner, native_owner, sweep, sweep_pages, Verdict};
 use crate::engine::git_cli::{git_global, git_text};
+#[cfg(unix)]
+use crate::harness::host_route::app_route_for_tests;
 use crate::harness::GateArgv;
 #[cfg(unix)]
 use crate::procguard::LockedSpawn;
@@ -422,7 +424,7 @@ fn a_worktree_with_a_live_run_in_it_is_not_torn_down() {
         Some((pid, birth)),
     );
     let (repo_path, lane_path) = (root.to_str().unwrap(), lane.to_str().unwrap());
-    let gate = |repo: &str, argv: &GateArgv<'_>| crate::harness::guard_argv(repo, argv);
+    let gate = |repo: &str, argv: &GateArgv<'_>| app_route_for_tests().guard(repo, argv);
     let removal =
         crate::commands::remove_worktree_guarded(&state, repo_path, lane_path, true, &gate)
             .expect_err("a worktree was removed under a running agent")
@@ -693,7 +695,7 @@ fn a_worktree_with_any_process_in_it_is_not_removed_even_without_a_profile() {
         .unwrap();
     let pid = tab.id();
     let (repo_path, lane_path) = (root.to_str().unwrap(), lane.to_str().unwrap());
-    let gate = |repo: &str, argv: &GateArgv<'_>| crate::harness::guard_argv(repo, argv);
+    let gate = |repo: &str, argv: &GateArgv<'_>| app_route_for_tests().guard(repo, argv);
     let wait_seen = |expect: bool| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {

@@ -568,11 +568,23 @@ mod marked {
             ],
         );
         std::fs::write(lane.join("unsaved"), "x").unwrap();
-        let answer = handle_tool_call(
-            "waylode_worktree_prune",
-            &json!({ "repo_path": repo, "branch": "lane", "force": true }),
-        );
-        let said = format!("{answer:?}");
+        let ask = || {
+            let answer = handle_tool_call(
+                "waylode_worktree_prune",
+                &json!({ "repo_path": repo, "branch": "lane", "force": true }),
+            );
+            format!("{answer:?}")
+        };
+        let mut said = ask();
+        // A process nobody can place yet, such as one that is just starting, keeps the
+        // worktree before the gate is asked.
+        for _ in 0..20 {
+            if !said.contains("could not rule out a live agent session") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            said = ask();
+        }
         assert!(said.contains("Waylode app"), "{said}");
         assert!(lane.join("unsaved").exists());
         assert!(git(root, &["branch", "--list", "lane"]).contains("lane"));
