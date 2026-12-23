@@ -4590,6 +4590,20 @@ pub fn mcp_tool_refusal(tool_name: &str) -> Option<String> {
     Some(refusal_message("tool", tool_name, family))
 }
 
+/// Whether the person has the worktree tools on, for a command Waylode vouches
+/// for only then. Stricter than [`mcp_tool_refusal`]: a `tools.json` that is
+/// there and cannot be read is an error, not the defaults. It is read afresh.
+pub(crate) fn worktree_tools_on() -> Result<bool, String> {
+    let path = config_path()?;
+    let config = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ToolConfig::default(),
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+        Ok(_) if !path.is_file() => return Err(format!("{} is not a file", path.display())),
+        Ok(_) => read_disk(&path)?,
+    };
+    Ok(McpFamily::Worktrees.allowed(&config.mcp))
+}
+
 /// Whether completion may list the repository's worktree paths: that listing is
 /// the worktrees family's data, so it is withheld while the family is off.
 pub fn mcp_worktree_listing_allowed() -> bool {

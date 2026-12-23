@@ -15,7 +15,9 @@
 //!   make, and which a build without the app does not have;
 //! * an MCP tool, a [`ToolRoute`], which does not exist for a request that asked
 //!   to force anything, and marks only an [`AgentSafe`] command;
-//! * Claude Code's worktree hook, a [`HookRoute`], which marks as little.
+//! * Claude Code's worktree hook, a [`HookRoute`], which marks as little;
+//! * the `waylode-worktree` command line making a worktree, a
+//!   [`CommandLineRoute`], which marks what `waylode_worktree_create` does.
 //!
 //! [`TOOLS`] is the whole list for MCP: to stop marking a tool, delete its line.
 //! Everything not on a route is judged as an agent's own command line is. That
@@ -26,6 +28,7 @@ use super::policy::PolicyVerdict;
 use super::removal::IdleWorktree;
 #[cfg(feature = "gui")]
 use crate::commands::AppAction;
+use crate::engine::worktree_tool::CommandLineCreate;
 use crate::hooks::worktree::HookCreate;
 
 /// What a refusal adds when the request asked to force something.
@@ -227,6 +230,27 @@ impl HookRoute {
     }
 }
 
+/// The `waylode-worktree` command line making a worktree. An agent can run that
+/// tool, so this marks exactly what `waylode_worktree_create` marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CommandLineRoute(CommandLineCreate);
+
+impl CommandLineRoute {
+    pub(crate) fn new(create: CommandLineCreate) -> Self {
+        Self(create)
+    }
+
+    pub(crate) fn mark(self, command: AgentSafe<'_>) -> Option<Mark<'_>> {
+        CREATING
+            .iter()
+            .any(|entry| opens_with(command.0.opening(), entry))
+            .then(|| Mark {
+                argv: command.0.words(),
+                route: "waylode-worktree",
+            })
+    }
+}
+
 /// Judges the unforced removal of a worktree a timer may take back. `idle` is
 /// the reason, and only its own method builds `remove`.
 pub(super) fn guard_idle(
@@ -261,6 +285,7 @@ pub(crate) enum HostRoute {
     /// judged unmarked, and a refusal adds these words.
     PersonsOwn(&'static str),
     Hook(HookRoute),
+    CommandLine(CommandLineRoute),
 }
 
 impl HostRoute {
@@ -276,6 +301,7 @@ impl HostRoute {
             Self::App(action) => mark_app(action, command),
             Self::Tool(route) => route.mark(AgentSafe::of(command)?),
             Self::Hook(route) => route.mark(AgentSafe::of(command)?),
+            Self::CommandLine(route) => route.mark(AgentSafe::of(command)?),
         }
     }
 

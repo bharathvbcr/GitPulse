@@ -13,6 +13,34 @@ fn every_tool() -> Vec<McpTool> {
     TOOLS.iter().map(|(tool, ..)| *tool).collect()
 }
 
+fn command_line() -> HostRoute {
+    HostRoute::CommandLine(CommandLineRoute::new(
+        crate::engine::worktree_tool::command_line_create_for_tests(),
+    ))
+}
+
+/// An agent can run the command line, so it gets what the MCP tool that makes a
+/// worktree gets, and no other tool's commands.
+#[test]
+fn the_command_line_marks_what_the_tool_that_makes_a_worktree_marks() {
+    let tool = HostRoute::tool(McpTool::WorktreeCreate, false);
+    let mut marked = 0;
+    for entry in TOOLS.iter().flat_map(|(.., commands)| commands.iter()) {
+        let words: Vec<&'static str> = std::iter::once("git")
+            .chain(entry.split(' ').filter(|word| *word != "*"))
+            .collect();
+        let command = HostCommand::literals(&words);
+        let on_the_tool = tool.mark(&command.line()).is_some();
+        let here = command_line().mark(&command.line());
+        assert_eq!(here.is_some(), on_the_tool, "{entry}");
+        if let Some(mark) = here {
+            assert_eq!(mark.route(), "waylode-worktree");
+            marked += 1;
+        }
+    }
+    assert!(marked > 0);
+}
+
 /// The owner's list, and nothing else. A tool added here is a decision, not a
 /// refactor.
 #[test]
@@ -67,6 +95,7 @@ fn a_tool_that_was_asked_to_force_has_no_route() {
 #[test]
 fn a_forcing_command_is_never_agent_safe() {
     let hook = HookRoute::new(crate::hooks::worktree::hook_create_for_tests());
+    let command_line = command_line();
     for command in [
         HostCommand::git(["worktree", "remove", "--force"]).path("/w/a"),
         HostCommand::git(["worktree", "remove"])
@@ -84,6 +113,7 @@ fn a_forcing_command_is_never_agent_safe() {
             assert!(HostRoute::tool(tool, false).mark(&command.line()).is_none());
         }
         assert!(HostRoute::Hook(hook).mark(&command.line()).is_none());
+        assert!(command_line.mark(&command.line()).is_none());
     }
 }
 
@@ -92,6 +122,7 @@ fn a_forcing_command_is_never_agent_safe() {
 #[test]
 fn a_command_with_a_value_that_failed_its_check_is_never_marked() {
     let hook = HookRoute::new(crate::hooks::worktree::hook_create_for_tests());
+    let command_line = command_line();
     for command in [
         HostCommand::git(["update-ref"]).reference("--stdin"),
         HostCommand::git(["update-ref"]).reference("refs/heads/a b"),
@@ -110,6 +141,7 @@ fn a_command_with_a_value_that_failed_its_check_is_never_marked() {
             assert!(HostRoute::tool(tool, false).mark(&command.line()).is_none());
         }
         assert!(HostRoute::Hook(hook).mark(&command.line()).is_none());
+        assert!(command_line.mark(&command.line()).is_none());
         assert!(app_route_for_tests().mark(&command.line()).is_none());
     }
 }
@@ -163,6 +195,7 @@ fn a_tool_marks_only_the_commands_on_its_line() {
 #[test]
 fn no_agent_route_reaches_the_app_only_commands() {
     let hook = HookRoute::new(crate::hooks::worktree::hook_create_for_tests());
+    let command_line = command_line();
     let openings: [&[&'static str]; 9] = [
         &["mergetool", "--no-prompt", "--"],
         &["lfs", "pull"],
@@ -183,6 +216,7 @@ fn no_agent_route_reaches_the_app_only_commands() {
         }
         let command = HostCommand::literals(opening);
         assert!(HostRoute::Hook(hook).mark(&command.line()).is_none());
+        assert!(command_line.mark(&command.line()).is_none());
     }
 }
 
@@ -192,6 +226,7 @@ fn no_agent_route_reaches_the_app_only_commands() {
 fn only_a_click_marks_the_offered_settings_and_no_other_line() {
     use crate::storage::repo_tuning::{change_argv, command_for, TuningChange};
     let hook = HookRoute::new(crate::hooks::worktree::hook_create_for_tests());
+    let command_line = command_line();
     for change in TuningChange::ALL {
         let argv = change_argv(change);
         let command = command_for(&argv).expect("an offered change is Waylode's own line");
@@ -205,6 +240,7 @@ fn only_a_click_marks_the_offered_settings_and_no_other_line() {
             assert!(HostRoute::tool(tool, false).mark(&command.line()).is_none());
         }
         assert!(HostRoute::Hook(hook).mark(&command.line()).is_none());
+        assert!(command_line.mark(&command.line()).is_none());
         let mut longer = argv.clone();
         longer.push("--global".to_string());
         assert!(command_for(&longer).is_none(), "{longer:?}");

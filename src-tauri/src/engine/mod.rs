@@ -65,6 +65,7 @@ pub mod worktree;
 mod worktree_family_adversarial_tests;
 mod worktree_family_disk;
 pub mod worktree_hooks;
+pub mod worktree_tool;
 pub(crate) mod worktree_undo;
 
 pub use agent_bus::{
