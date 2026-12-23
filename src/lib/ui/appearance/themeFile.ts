@@ -137,21 +137,8 @@ export async function importThemeFile(
   return importThemeText(await file.text());
 }
 
-/** The preference changes importing `theme` makes. The palette stays in `customTheme`. */
-export function themeToPatch(theme: GitPulseTheme): Partial<AppearancePrefs> {
-  return {
-    customTheme: theme,
-    // The theme brings its own accent; a leftover custom accent would hide it.
-    customAccent: "",
-    ...(theme.shape === undefined ? {} : { radiusScale: theme.shape.radiusScale }),
-    ...(theme.fonts === undefined
-      ? {}
-      : {
-          fontUi: theme.fonts.ui === SYSTEM_UI ? "" : theme.fonts.ui,
-          fontMono: theme.fonts.mono === SYSTEM_MONO ? "" : theme.fonts.mono,
-        }),
-  };
-}
+import { themeToPatch } from "./themePatch";
+export { themeToPatch };
 
 /** Suggested file name for an exported theme: the name, lower-cased, hyphenated. */
 export function themeFileName(theme: GitPulseTheme): string {

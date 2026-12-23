@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { get, writable } from "svelte/store";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   APPEARANCE_DEFAULTS,
   FLOAT_BLUR_MAX,
@@ -15,6 +15,7 @@ import {
   backdropDim,
   appearanceNotes,
   installAppearance,
+  loadBuiltinBackdrops,
   nearestPreset,
   planAppearance,
   resolveAccent,
@@ -23,6 +24,10 @@ import {
   type AppearancePrefs,
   type AppearanceTarget,
 } from "./apply";
+import {
+  registerBuiltinBackdropUrlResolver,
+  resetBuiltinBackdropUrlResolverForTests,
+} from "./backdropIds";
 import { setAccentOverride } from "../accents";
 import { contrastRatio, parseHex } from "../color/oklch";
 import { SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
@@ -430,7 +435,101 @@ describe("installAppearance", () => {
   });
 });
 
+describe("lazy built-in backdrop loading", () => {
+  afterEach(() => {
+    resetBuiltinBackdropUrlResolverForTests();
+  });
+
+  it("paints default dark/light themes synchronously without loading built-in backdrop generators", () => {
+    resetBuiltinBackdropUrlResolverForTests();
+    const root = new FakeRoot();
+    const store = writable<AppearancePrefs>(prefs({ backdrop: "none" }));
+    const theme = writable<"dark" | "light">("dark");
+    const platform = writable({ native_material: true });
+    const loadBackdrops = vi.fn(() => Promise.resolve());
+
+    const stop = installAppearance({ prefs: store, theme, platform, target: root, loadBackdrops });
+    expect(root.attributes.get("data-density")).toBe("comfortable");
+    expect(root.values.has("--gp-backdrop")).toBe(false);
+    expect(loadBackdrops).not.toHaveBeenCalled();
+
+    store.set(prefs({ backdrop: "custom" }));
+    expect(loadBackdrops).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("loads procedural backdrops dynamically when a built-in backdrop is selected and ignores stale resolutions", async () => {
+    resetBuiltinBackdropUrlResolverForTests();
+    const root = new FakeRoot();
+    const store = writable<AppearancePrefs>(prefs({ backdrop: "neural" }));
+    const theme = writable<"dark" | "light">("dark");
+    const platform = writable({ native_material: true });
+
+    let resolveLoad!: () => void;
+    const loadBackdrops = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveLoad = () => {
+            registerBuiltinBackdropUrlResolver((id) => `data:image/svg+xml,%3Csvg%20id%3D%22${id}%22/%3E`);
+            resolve();
+          };
+        }),
+    );
+
+    const stop = installAppearance({ prefs: store, theme, platform, target: root, loadBackdrops });
+    // First paint is synchronous without waiting for backdrop generation.
+    expect(root.attributes.get("data-density")).toBe("comfortable");
+    expect(root.values.has("--gp-backdrop")).toBe(false);
+    expect(loadBackdrops).toHaveBeenCalledTimes(1);
+
+    // Switch back to "none" before the dynamic import resolves: stale resolution must not paint "neural".
+    store.set(prefs({ backdrop: "none" }));
+    resolveLoad();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(root.values.has("--gp-backdrop")).toBe(false);
+    expect(root.attributes.has("data-backdrop")).toBe(false);
+
+    // Selecting a built-in backdrop now that the resolver is loaded applies immediately.
+    store.set(prefs({ backdrop: "reactor" }));
+    expect(root.attributes.get("data-backdrop")).toBe("reactor");
+    expect(root.values.get("--gp-backdrop")).toBe('url("data:image/svg+xml,%3Csvg%20id%3D%22reactor%22/%3E")');
+    stop();
+  });
+
+  it("applies the latest built-in backdrop when switching between built-ins during an in-flight load", async () => {
+    resetBuiltinBackdropUrlResolverForTests();
+    const root = new FakeRoot();
+    const store = writable<AppearancePrefs>(prefs({ backdrop: "neural" }));
+    const theme = writable<"dark" | "light">("dark");
+    const platform = writable({ native_material: true });
+
+    let resolveLoad!: () => void;
+    const loadBackdrops = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveLoad = () => {
+            registerBuiltinBackdropUrlResolver((id) => `data:image/svg+xml,%3Csvg%20id%3D%22${id}%22/%3E`);
+            resolve();
+          };
+        }),
+    );
+
+    const stop = installAppearance({ prefs: store, theme, platform, target: root, loadBackdrops });
+    store.set(prefs({ backdrop: "circuit" }));
+    resolveLoad();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(root.attributes.get("data-backdrop")).toBe("circuit");
+    expect(root.values.get("--gp-backdrop")).toBe('url("data:image/svg+xml,%3Csvg%20id%3D%22circuit%22/%3E")');
+    stop();
+  });
+});
+
 describe("the wallpaper", () => {
+  beforeAll(async () => {
+    await loadBuiltinBackdrops();
+  });
   it("writes the input variable and attribute only where the window material exists", () => {
     const plan = planAppearance(prefs({ backdrop: "neural" }), mac);
     expect(plan.vars["--gp-backdrop"]).toMatch(/^url\("data:image\/svg\+xml,/);

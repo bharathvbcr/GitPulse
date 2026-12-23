@@ -58,6 +58,7 @@ jobs:
           CONTRACTS_VERSION: ${{ github.event.client_payload.contracts_version || '' }}
           CONTRACTS_MANIFEST_DIGEST: ${{ github.event.client_payload.contracts_manifest_digest || '' }}
           SCHEMA_VERSIONS_DIGEST: ${{ github.event.client_payload.schema_versions_digest || '' }}
+          RELEASE_TRAIN_DIGEST: ${{ github.event.client_payload.release_train_digest || '' }}
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
         run: |
           set -euo pipefail
@@ -69,14 +70,14 @@ jobs:
               ;;
             *) echo "ERROR: invalid upstream tag: $UPSTREAM_TAG" >&2; exit 1 ;;
           esac
-          gh api "repos/bharathvbcr/DevCouncil/contents/protocols/release-train/v1.json?ref=${MANIFEST_REF}" --jq '.content' | base64 -d > protocols/release-train/v1.json
           STAGING="$(mktemp -d)"
           trap 'rm -rf "$STAGING"' EXIT
-          mkdir -p "$STAGING/packages/shared-contracts/schema-versions" "$STAGING/protocols/schema-versions"
+          mkdir -p "$STAGING/packages/shared-contracts/schema-versions" "$STAGING/packages/shared-contracts/release-train" "$STAGING/protocols/schema-versions"
           for rel in \
             packages/shared-contracts/manifest.json \
             packages/shared-contracts/package.json \
             packages/shared-contracts/schema-versions/v1.json \
+            packages/shared-contracts/release-train/v1.json \
             packages/shared-contracts/devmap-tools.json \
             packages/shared-contracts/serve.ops.schema.json \
             protocols/schema-versions/compat-golden-vectors.json
@@ -92,6 +93,9 @@ jobs:
           fi
           if [[ -n "$SCHEMA_VERSIONS_DIGEST" ]]; then
             sync_args+=(--expected-schema-versions-digest "$SCHEMA_VERSIONS_DIGEST")
+          fi
+          if [[ -n "$RELEASE_TRAIN_DIGEST" ]]; then
+            sync_args+=(--expected-release-train-digest "$RELEASE_TRAIN_DIGEST")
           fi
           node scripts/sync-release-train-contracts.mjs "${sync_args[@]}"
           node scripts/check-contracts.mjs
