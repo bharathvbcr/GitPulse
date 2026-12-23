@@ -47,7 +47,9 @@
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
+    describeReviewCommentDispatch,
     dispatchReviewCommentsToAgent,
+    partitionReviewCommentsForAgent,
     reviewCommentsStore,
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
@@ -575,6 +577,13 @@
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
   const hasAttachedInline = $derived(prComments.length > 0 && includeInlineComments && Boolean(detail?.head_oid));
+  // A queue too large for one agent message goes one batch per send; the cursor
+  // names the next batch and belongs to the scope it was advanced in.
+  const prCommentBatches = $derived(partitionReviewCommentsForAgent(prComments, { prNumber: number }));
+  let prBatchCursor = $state({ scopeKey: "", index: 0 });
+  const prBatch = $derived(
+    prCommentBatches[prBatchCursor.scopeKey === reviewScopeKey ? Math.min(prBatchCursor.index, prCommentBatches.length - 1) : 0],
+  );
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -590,18 +599,16 @@
     try {
       const res = await dispatchReviewCommentsToAgent(
         prComments,
-        { target, checkout: repoPath, prNumber: number },
+        { target, checkout: repoPath, prNumber: number, batchIndex: prBatch?.batchIndex },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
           sendToMavi: (text) => composeMaviThread(text),
         },
       );
       if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${prComments.length} review comment${prComments.length === 1 ? "" : "s"}.`
-            : `Sent ${prComments.length} review comment${prComments.length === 1 ? "" : "s"} to agent.`,
-        );
+        const outcome = describeReviewCommentDispatch(res, target);
+        toastStore[outcome.kind](outcome.message);
+        prBatchCursor = { scopeKey: reviewScopeKey, index: (res.batchIndex + 1) % res.batchCount };
       }
     } finally {
       sendingComments = false;
@@ -759,7 +766,11 @@
                 data-testid="pr-send-review-comments"
                 onclick={() => void sendPrCommentsToAgent("terminal")}
               >
-                Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+                {#if prBatch && prBatch.batchCount > 1}
+                  Send batch {prBatch.batchIndex + 1} of {prBatch.batchCount} ({prBatch.comments.length} of {prComments.length} review comments) to agent
+                {:else}
+                  Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+                {/if}
               </button>
               <button
                 type="button"

@@ -411,7 +411,9 @@
   import { composeMaviThread } from "../mavi/navigate";
   import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
   import {
+    describeReviewCommentDispatch,
     dispatchReviewCommentsToAgent,
+    partitionReviewCommentsForAgent,
     reviewCommentsStore,
     type AddReviewCommentInput,
     type ReviewCommentSide,
@@ -1317,6 +1319,7 @@
           target,
           checkout: $currentRepoPath ?? undefined,
           label: changeLabel,
+          batchIndex: reviewBatch?.batchIndex,
         },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
@@ -1324,11 +1327,9 @@
         },
       );
       if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
-            : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
-        );
+        const outcome = describeReviewCommentDispatch(res, target);
+        toastStore[outcome.kind](outcome.message);
+        reviewBatchCursor = { scopeKey: reviewScopeKey, index: (res.batchIndex + 1) % res.batchCount };
       }
     } finally {
       sendingReviewComments = false;
@@ -1607,6 +1608,15 @@
     if (details?.id === commitId) return commitLabel(details.summary);
     return shortHash(commitId);
   });
+  // A queue too large for one agent message goes one batch per send; the cursor
+  // names the next batch and belongs to the scope it was advanced in.
+  const reviewCommentBatches = $derived(partitionReviewCommentsForAgent(reviewComments, { label: changeLabel }));
+  let reviewBatchCursor = $state({ scopeKey: "", index: 0 });
+  const reviewBatch = $derived(
+    reviewCommentBatches[
+      reviewBatchCursor.scopeKey === reviewScopeKey ? Math.min(reviewBatchCursor.index, reviewCommentBatches.length - 1) : 0
+    ],
+  );
   const comparingLabel = $derived(
     compareBase !== null && currentCommitId ? compareLabel(compareBase, currentCommitId) : null,
   );
@@ -3022,7 +3032,13 @@
             title="Format anchored review comments and send to the active agent"
           >
             <Send size={13} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+            <span>
+              {#if reviewBatch && reviewBatch.batchCount > 1}
+                Send batch {reviewBatch.batchIndex + 1} of {reviewBatch.batchCount} ({reviewBatch.comments.length} of {reviewComments.length} review comments) to agent
+              {:else}
+                Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent
+              {/if}
+            </span>
           </button>
         {/if}
 
@@ -3732,7 +3748,13 @@
             onclick={() => void sendReviewComments("terminal")}
           >
             <Send size={12} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+            <span>
+              {#if reviewBatch && reviewBatch.batchCount > 1}
+                Send batch {reviewBatch.batchIndex + 1} of {reviewBatch.batchCount} ({reviewBatch.comments.length} of {reviewComments.length} review comments) to agent
+              {:else}
+                Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent
+              {/if}
+            </span>
           </button>
           <button
             type="button"
