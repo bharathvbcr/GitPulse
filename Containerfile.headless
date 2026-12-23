@@ -24,12 +24,18 @@ COPY src-tauri/tauri.conf.json ./src-tauri/tauri.conf.json
 COPY src-tauri/capabilities ./src-tauri/capabilities
 COPY src-tauri/icons ./src-tauri/icons
 COPY src-tauri/tests.manifest ./src-tauri/tests.manifest
+COPY src-tauri/tests ./src-tauri/tests
+COPY src-tauri/benches ./src-tauri/benches
+COPY src-tauri/examples ./src-tauri/examples
+COPY src-tauri/protocols ./src-tauri/protocols
 COPY packages/shared-contracts ./packages/shared-contracts
 COPY sidecar-pins.json ./sidecar-pins.json
 COPY waylode-dist-manifest.json ./waylode-dist-manifest.json
 COPY plugins ./plugins
 COPY .claude-plugin ./.claude-plugin
 COPY protocols ./protocols
+COPY contracts ./contracts
+COPY scripts/fixtures ./scripts/fixtures
 COPY scripts/cloud/bootstrap.sh ./scripts/cloud/bootstrap.sh
 
 RUN set -eu; \
