@@ -221,7 +221,10 @@ where
         "cleaner scheduler startup",
         || {
             if let Err(err) = crate::storage::hygiene::global::start_scheduler() {
-                log::error!("Cleaner scheduler failed to start: {err}", err = err.message());
+                log::error!(
+                    "Cleaner scheduler failed to start: {err}",
+                    err = err.message()
+                );
             }
         },
     ) {
