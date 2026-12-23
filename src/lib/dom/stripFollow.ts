@@ -9,7 +9,8 @@
  * narrower the browser pushes `scrollLeft` back to the new end, and if they
  * grow again before the next frame, all that is left to see is a strip that
  * moved. So a scroll counts as the person's only when it follows something
- * the person did.
+ * the person did. And as that scroll may start some frames later, an item that
+ * is lost in between is not brought back before it is known whether it comes.
  */
 
 /**
@@ -26,23 +27,31 @@ const INPUTS = ["wheel", "touchmove", "pointerdown", "pointermove", "click", "ke
 type Listening = Pick<EventTarget, "addEventListener" | "removeEventListener">;
 
 export interface StripFollow {
-  /** Asked whenever the strip or an item has changed: must the active item be brought back into view? */
+  /**
+   * Asked whenever the strip or an item has changed: must the active item be brought back into view?
+   * No for now while a scroll by the person may still come. `again` is called when none has.
+   */
   strayed(inView: boolean): boolean;
   /** The active item was brought into view: it is followed from here on, whatever the person did before. */
   revealed(): void;
   stop(): void;
 }
 
-/** `host` holds the strip and its scroll buttons, which keep their events to themselves: hence the capture phase. */
-export function followStrip(scroller: Listening, host: Listening): StripFollow {
+/**
+ * `host` holds the strip and its scroll buttons, which keep their events to themselves: hence the capture phase.
+ * `again` has to look at the strip and ask `strayed` once more.
+ */
+export function followStrip(scroller: Listening, host: Listening, again: () => void): StripFollow {
   let following = true;
   let scrolledByHand = false;
   let framesLeft = 0;
   let frame = 0;
+  let putOff = false;
 
   const countDown = () => {
     framesLeft -= 1;
     frame = framesLeft > 0 ? requestAnimationFrame(countDown) : 0;
+    if (!frame && putOff) again();
   };
   const arm = () => {
     framesLeft = HAND_FRAMES;
@@ -51,6 +60,7 @@ export function followStrip(scroller: Listening, host: Listening): StripFollow {
   const disarm = () => {
     if (frame) cancelAnimationFrame(frame);
     frame = framesLeft = 0;
+    putOff = false;
   };
   const onInput = (event: Event) => {
     // A pointer that only passes over the strip scrolls nothing.
@@ -70,6 +80,8 @@ export function followStrip(scroller: Listening, host: Listening): StripFollow {
     strayed(inView) {
       if (inView) following = true;
       else if (scrolledByHand) following = false;
+      putOff = following && !inView && framesLeft > 0;
+      if (putOff) return false;
       scrolledByHand = false;
       return following && !inView;
     },

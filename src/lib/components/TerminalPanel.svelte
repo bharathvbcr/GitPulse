@@ -4478,13 +4478,14 @@
   $effect(() => {
     const scroller = tabScroller;
     if (!scroller) return;
-    const follow = followStrip(scroller, scroller.parentElement ?? scroller);
-    stripFollow = follow;
-    const stopLooking = observeOverflow(scroller, "x", () => untrack(() => {
+    const look = () => untrack(() => {
       const box = activeTabBox(scroller);
       if (!box || !visible || mode !== "shell") return;
       if (follow.strayed(Math.abs(scrollChildIntoHorizontalView(scroller, box) - scroller.scrollLeft) <= 1)) revealActiveTab(scroller);
-    }));
+    });
+    const follow = followStrip(scroller, scroller.parentElement ?? scroller, look);
+    stripFollow = follow;
+    const stopLooking = observeOverflow(scroller, "x", look);
     return () => {
       stopLooking();
       follow.stop();

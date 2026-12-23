@@ -24,9 +24,11 @@ describe("followStrip", () => {
   function strip() {
     const scroller = new EventTarget();
     const host = new EventTarget();
-    const follow = followStrip(scroller, host);
+    const again = vi.fn();
+    const follow = followStrip(scroller, host, again);
     return {
       follow,
+      again,
       input: (type: string, more: object = {}) => host.dispatchEvent(Object.assign(new Event(type), more)),
       scroll: () => scroller.dispatchEvent(new Event("scroll")),
       frame: (count = 1) => {
@@ -46,6 +48,46 @@ describe("followStrip", () => {
     follow.revealed();
     scroll();
     expect(follow.strayed(false)).toBe(true);
+  });
+
+  it("does not pull the strip back between a click and the scroll it asked for", () => {
+    // WebView2, 2026-12-23: the scroll button's glide started some frames after the click. A tab had got wider
+    // in between and pushed the active one out of view; bringing that back ended the glide before it began.
+    const { follow, again, input, scroll, frame } = strip();
+    follow.revealed();
+    input("click");
+    expect(follow.strayed(false)).toBe(false);
+    frame(HAND_FRAMES - 1);
+    scroll();
+    expect(follow.strayed(false)).toBe(false);
+    frame(HAND_FRAMES * 3);
+    expect(again).not.toHaveBeenCalled();
+    expect(follow.strayed(false)).toBe(false);
+  });
+
+  it("still follows when a title pushes the item out right after a click that scrolled nothing, once no scroll came", () => {
+    const { follow, again, input, frame } = strip();
+    input("click");
+    expect(follow.strayed(false)).toBe(false);
+    frame(HAND_FRAMES - 1);
+    expect(again).not.toHaveBeenCalled();
+    frame();
+    expect(again).toHaveBeenCalledTimes(1);
+    expect(follow.strayed(false)).toBe(true);
+    follow.revealed();
+    frame(HAND_FRAMES * 3);
+    expect(again).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not ask again when the item is back in view, was revealed, or the strip is gone", () => {
+    for (const settle of [(s: ReturnType<typeof strip>) => s.follow.strayed(true), (s: ReturnType<typeof strip>) => s.follow.revealed(), (s: ReturnType<typeof strip>) => s.follow.stop()]) {
+      const one = strip();
+      one.input("click");
+      one.follow.strayed(false);
+      settle(one);
+      one.frame(HAND_FRAMES * 3);
+      expect(one.again).not.toHaveBeenCalled();
+    }
   });
 
   it("leaves a strip the person scrolled away, whatever moves it afterwards", () => {
@@ -95,12 +137,6 @@ describe("followStrip", () => {
     frame(HAND_FRAMES);
     expect(frames.size).toBe(0);
     scroll();
-    expect(follow.strayed(false)).toBe(true);
-  });
-
-  it("follows when a title pushes the item out right after a click that scrolled nothing", () => {
-    const { follow, input } = strip();
-    input("pointerdown");
     expect(follow.strayed(false)).toBe(true);
   });
 

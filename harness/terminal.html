@@ -2075,10 +2075,26 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             }
             const wider = stripEl.querySelector("[data-terminal-tab]");
             // The scroll button glides, and all the while a tab changes its width: the glide is the person's to its end.
-            stripEl.parentElement.querySelector('[aria-label="Scroll left"]').click();
-            for (let i = 0; i < 40; i += 1) { wider.style.minWidth = `${260 + i % 2}px`; await new Promise(requestAnimationFrame); }
-            await still(() => !inView());
-            check("the scroll button takes the strip away from the active tab, also while a tab gets wider", () => !inView(), () => JSON.stringify(stripPlaces()));
+            // The first change comes with the click and pushes the active tab out of view. A browser may start the
+            // glide only some frames later (WebView2 on Windows, 2026-12-23), so that is played too.
+            for (const late of [0, 3]) {
+              if (late) {
+                wider.style.minWidth = ""; stripEl.scrollLeft = stripEl.scrollWidth; await still(inView);
+                stripEl.scrollBy = async (by) => { for (let i = 0; i < late; i += 1) await new Promise(requestAnimationFrame); Element.prototype.scrollBy.call(stripEl, by); };
+              }
+              // For the report: the strip's place after each frame, and "s" for a scroll event, with the ms since the click.
+              const seen = [], clicked = performance.now();
+              const note = (what) => { seen.push(`${what} ${Math.round(performance.now() - clicked)} ${Math.round(stripEl.scrollLeft)}`); };
+              const onScroll = () => note("s");
+              stripEl.addEventListener("scroll", onScroll);
+              stripEl.parentElement.querySelector('[aria-label="Scroll left"]').click();
+              for (let i = 0; i < 40; i += 1) { wider.style.minWidth = `${260 + i % 2}px`; await new Promise(requestAnimationFrame); note(i); }
+              await still(() => !inView());
+              stripEl.removeEventListener("scroll", onScroll);
+              delete stripEl.scrollBy;
+              check(`the scroll button takes the strip away from the active tab, also while a tab gets wider${late ? " and the glide starts late" : ""}`,
+                () => !inView(), () => JSON.stringify([stripPlaces(), seen.slice(0, 40)]));
+            }
             wider.style.minWidth = "";
             stripEl.scrollLeft = stripEl.scrollWidth;
             await still(inView);
