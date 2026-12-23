@@ -455,8 +455,8 @@ describe("design-lint precision: the tricky negatives, one by one", () => {
 });
 
 describe("design-lint registry", () => {
-  it("has one entry per rule 1-23, rule 14 being the single banned-terms entry", () => {
-    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]);
+  it("has one entry per rule 1-24, rule 14 being the single banned-terms entry", () => {
+    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]);
     for (const r of RULES) expect(Boolean(r.run) !== Boolean(r.runRepo), `rule ${r.id} has exactly one of run and runRepo`).toBe(true);
     expect(new Set(RULES.map((r) => r.name)).size).toBe(RULES.length);
     for (const r of RULES) expect(r.summary).not.toBe("");
@@ -1080,6 +1080,42 @@ describe("the committed gate config", () => {
     }
     expect(logs.join("\n")).toContain("allowed (");
   }, WHOLE_TREE_LINT_MS);
+});
+
+describe("design-lint rule 24: translucent muted text", () => {
+  const rule24Svelte = (src: string, file = "src/lib/components/Sample.svelte") =>
+    lintSource(file, src).filter((v) => v.rule === 24);
+  const rule24Css = (src: string, file = "src/lib/styles/sample.css") =>
+    lintSource(file, src).filter((v) => v.rule === 24);
+
+  it("flags translucent Tailwind text-textMuted opacity modifiers in Svelte markup and @apply", () => {
+    expect(rule24Svelte('<span class="text-textMuted/65">Viewed</span>')).toHaveLength(1);
+    expect(rule24Svelte('<input class="placeholder:text-textMuted/70" />')).toHaveLength(1);
+    expect(rule24Svelte('<span class="text-textMuted/[0.55] text-textMuted/[60%]">Muted</span>')).toHaveLength(2);
+    expect(rule24Css(".muted { @apply text-textMuted/65; }")).toHaveLength(1);
+  });
+
+  it("flags CSS color declarations applying alpha to --c-text-muted", () => {
+    expect(rule24Svelte("<style>.line { color: rgb(var(--c-text-muted) / .65); }</style>")).toHaveLength(1);
+    expect(rule24Svelte("<style>.p::placeholder { color: rgb(var(--c-text-muted) / 0.7); } .d { color: rgb(var(--c-text-muted) / 55%); }</style>")).toHaveLength(2);
+    expect(rule24Svelte('<span style="color: rgb(var(--c-text-muted) / 0.65)">x</span>')).toHaveLength(1);
+    expect(rule24Css(".muted { color: rgb(var(--c-text-muted) / 0.55); }")).toHaveLength(1);
+  });
+
+  it("allows opaque muted text and full-opacity modifiers", () => {
+    expect(rule24Svelte('<span class="text-textMuted text-textMuted/100 text-textMuted/[1] text-textMuted/[100%]">Ok</span>')).toEqual([]);
+    expect(rule24Svelte("<style>.a { color: rgb(var(--c-text-muted)); } .b { color: rgb(var(--c-text-muted) / 1); } .c { color: rgb(var(--c-text-muted) / 100%); }</style>")).toEqual([]);
+    expect(rule24Css(".a { color: rgb(var(--c-text-muted)); }")).toEqual([]);
+  });
+
+  it("ignores non-text background and border declarations using translucent --c-text-muted", () => {
+    expect(
+      rule24Svelte(
+        "<style>.bar { background: rgb(var(--c-text-muted) / 0.55); background-image: radial-gradient(circle, rgb(var(--c-text-muted) / 0.08) 1px, transparent 1px); border-color: rgb(var(--c-text-muted) / 0.35); }</style>",
+      ),
+    ).toEqual([]);
+    expect(rule24Css(".thumb { background: rgb(var(--c-text-muted) / 0.55); background-color: rgb(var(--c-text-muted) / 0.28); }")).toEqual([]);
+  });
 });
 
 describe("the committed baseline", () => {
