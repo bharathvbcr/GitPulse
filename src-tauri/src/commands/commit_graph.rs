@@ -687,36 +687,15 @@ fn commit_graph_page_full_wire(
         let ref_scope = ref_scope.unwrap_or_default();
         let coarsen_mode = coarsen_mode.unwrap_or_default();
         let expanded_span_ids = expanded_span_ids.unwrap_or_default();
-        // When server-side viewport slicing is active (`viewport_rows.is_some()`),
-        // IPC payloads are already bounded to `O(viewport)`. Keep automatic
-        // coarsening and automatic linear-run collapsing inactive so the
-        // canonical `SolvedGraphSession` stays uncoarsened and eligible for
-        // incremental prefix splicing at 5,000+ / 100k commits, while still
-        // honoring explicit opt-in (`CoarsenMode::On` or
-        // `collapse_linear_runs: Some(true)`).
-        let effective_coarsen_mode = if viewport_rows.is_some() && coarsen_mode == CoarsenMode::Auto
-        {
-            CoarsenMode::Off
-        } else {
-            coarsen_mode
-        };
-        let effective_collapse_linear_runs =
-            if viewport_rows.is_some() && collapse_linear_runs.is_none() {
-                Some(false)
-            } else {
-                collapse_linear_runs
-            };
         let coarsen_options = CoarsenOptions {
-            mode: effective_coarsen_mode,
+            mode: coarsen_mode,
             threshold: DEFAULT_COARSEN_THRESHOLD,
             expanded_span_ids: expanded_span_ids.clone(),
             ..CoarsenOptions::default()
         };
         let bounds = crate::graph::RefScopeBounds::from_ipc(max_refs, pinned_refs);
-        let collapse_opts = crate::graph::LinearRunCollapseOptions::from_ipc(
-            effective_collapse_linear_runs,
-            expanded_runs,
-        );
+        let collapse_opts =
+            crate::graph::LinearRunCollapseOptions::from_ipc(collapse_linear_runs, expanded_runs);
         // Two lists, not one: see [`GraphNotes`]. `warnings` is what someone
         // has to fix; `notices` is what this graph is honestly not drawing.
         let mut notes = GraphNotes::default();
@@ -764,7 +743,7 @@ fn commit_graph_page_full_wire(
             max_commits,
             query.as_deref(),
             ref_scope,
-            effective_coarsen_mode,
+            coarsen_mode,
             &expanded_span_ids,
             &bounds,
             &collapse_opts,
