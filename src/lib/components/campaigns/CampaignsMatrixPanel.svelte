@@ -126,7 +126,8 @@
   let agreedRace = $state<string | null>(null);
   const raceConsent = $derived(agreedRace !== null && agreedRace === raceOnScreen);
   $effect.pre(() => {
-    if (agreedRace !== null && !raceConsent) agreedRace = null;
+    void raceOnScreen;
+    agreedRace = null;
   });
 
   interface PendingPromotion {

@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import type { RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
+  import type { GitHooksLostPayload, RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
   import { readRepoChange, routeRepoChange } from "./lib/repos/changeScope";
   import type { LedgerAppended } from "./lib/ledger/types";
   import { onDestroy, onMount, tick, untrack } from "svelte";
@@ -1438,7 +1438,7 @@
 
     // Git is pointed at a Waylode hook folder that is gone, so none of the
     // repository's own hooks run. It stays up until the person closes it.
-    const gitHooksLostListenReady = listen<{ path?: string; problem?: string }>("git-hooks-lost", (event) => {
+    const gitHooksLostListenReady = listen<GitHooksLostPayload>("git-hooks-lost", (event) => {
       const { path, problem } = event.payload ?? {};
       if (problem) toastStore.error(`${path}: ${problem}`, undefined, 0);
     }).then(
