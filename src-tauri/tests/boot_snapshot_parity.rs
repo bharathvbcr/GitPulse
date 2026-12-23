@@ -253,6 +253,50 @@ fn startup_ordering_defers_mods_agy_and_trust_migration_until_post_window() {
         "lib.rs must not run bridge_migration::run_bridge_handoff_default synchronously in setup"
     );
     assert!(startup_rs.contains("bridge_migration::run_bridge_handoff_default"));
+
+    // Non-window-critical background services must not run synchronously
+    // before build_main_window_with_visibility.
+    assert!(
+        !before_window.contains("alerts::start("),
+        "alerts::start must be deferred into startup::spawn_post_webview_tasks"
+    );
+    assert!(
+        !before_window.contains("start_host_load_sampler(app.handle())"),
+        "start_host_load_sampler must be deferred into startup::spawn_post_webview_tasks"
+    );
+    assert!(
+        !before_window.contains("alerts::bridge::apply("),
+        "alerts::bridge::apply must be deferred into startup::spawn_post_webview_tasks"
+    );
+    assert!(
+        !before_window.contains(".start_watcher("),
+        "kb_state.start_watcher must be deferred into startup::spawn_post_webview_tasks"
+    );
+    assert!(
+        !before_window.contains("storage::hygiene::global::start_scheduler"),
+        "storage::hygiene::global::start_scheduler must be deferred into startup::spawn_post_webview_tasks"
+    );
+    assert!(
+        !before_window.contains("idle_trim::start_runtime_resource_reaper"),
+        "idle_trim::start_runtime_resource_reaper must be deferred into startup::spawn_post_webview_tasks"
+    );
+
+    // Window-critical managed state and guards must remain initialized before
+    // build_main_window_with_visibility.
+    assert!(before_window.contains("KeybindingsState::load_default()"));
+    assert!(before_window.contains("TerminalSessions::from_settings()"));
+    assert!(before_window.contains("desktop::install_menu("));
+    assert!(before_window.contains("repository_trust::begin_async_migration()"));
+
+    // Deferred background services must be spawned inside spawn_post_webview_tasks,
+    // and RuntimeResourceReaper must be read via try_state on exit.
+    assert!(startup_rs.contains("crate::alerts::start("));
+    assert!(startup_rs.contains("crate::alerts::bridge::apply("));
+    assert!(startup_rs.contains("kb_state.start_watcher("));
+    assert!(startup_rs.contains("crate::storage::hygiene::global::start_scheduler()"));
+    assert!(startup_rs.contains("crate::idle_trim::start_runtime_resource_reaper()"));
+    assert!(lib_rs.contains("app.try_state::<idle_trim::RuntimeResourceReaper>()"));
+    assert!(!lib_rs.contains("app.state::<idle_trim::RuntimeResourceReaper>()"));
 }
 
 #[test]
