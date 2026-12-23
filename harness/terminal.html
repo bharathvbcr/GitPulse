@@ -530,6 +530,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             field.dispatchEvent(new Event("input", { bubbles: true }));
             await wait();
           };
+          // The search answers when it has gone through the output, later on a busy machine. The count has to
+          // be reached within the limit and then to stay: one on the way to another is not the answer.
+          const statusSettles = async (want) => {
+            for (const end = performance.now() + 5000; status() !== want && performance.now() < end;) await wait(25);
+            await wait(150);
+          };
           const press = async (target, key, modifiers = {}) => {
             target.focus();
             target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers }));
@@ -890,14 +896,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           // ---- Find.
           button("Find in terminal").click(); await wait();
-          await input("error"); check("case-insensitive search finds eight results", () => status() === "1 of 8");
-          await press(label("Find in terminal output"), "Enter"); check("Enter selects next match", () => status() === "2 of 8");
-          await press(label("Find in terminal output"), "Enter", { shiftKey: true }); check("Shift+Enter selects previous match", () => status() === "1 of 8");
-          button("Match case").click(); await wait(); check("case toggle invalidates highlights and counts", () => status() === "No matches");
-          await input("世界"); check("Unicode search", () => status() === "1 of 1");
-          await input("needle end"); check("wrapped output search", () => status() === "1 of 1");
-          await input("missing-query"); check("no-match state", () => status() === "No matches");
-          await input(""); check("empty query clears result count", () => status() === "");
+          await input("error"); await statusSettles("1 of 8"); check("case-insensitive search finds eight results", () => status() === "1 of 8", () => String(status()));
+          await press(label("Find in terminal output"), "Enter"); await statusSettles("2 of 8"); check("Enter selects next match", () => status() === "2 of 8", () => String(status()));
+          await press(label("Find in terminal output"), "Enter", { shiftKey: true }); await statusSettles("1 of 8"); check("Shift+Enter selects previous match", () => status() === "1 of 8", () => String(status()));
+          button("Match case").click(); await wait(); await statusSettles("No matches"); check("case toggle invalidates highlights and counts", () => status() === "No matches", () => String(status()));
+          await input("世界"); await statusSettles("1 of 1"); check("Unicode search", () => status() === "1 of 1", () => String(status()));
+          await input("needle end"); await statusSettles("1 of 1"); check("wrapped output search", () => status() === "1 of 1", () => String(status()));
+          await input("missing-query"); await statusSettles("No matches"); check("no-match state", () => status() === "No matches", () => String(status()));
+          await input(""); await statusSettles(""); check("empty query clears result count", () => status() === "", () => String(status()));
           await press(label("Find in terminal output"), "Escape"); check("Escape restores terminal focus", () => document.activeElement?.getAttribute("aria-label") === "Terminal input");
 
           // ---- Wide characters, through the real session.
