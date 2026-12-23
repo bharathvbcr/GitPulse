@@ -130,6 +130,20 @@ impl Ground {
             changed,
         })
     }
+
+    /// Whether `now` has the same checkout, and changes in the same files. The
+    /// ones a person agreed to lose may be gone.
+    fn is_back(&self, now: &Self, may_be_gone: bool) -> bool {
+        let listed = |ground: &Self| -> HashSet<String> {
+            ground
+                .changed
+                .iter()
+                .map(|(line, ..)| line.clone())
+                .collect()
+        };
+        let (was, is) = (listed(self), listed(now));
+        now.head == self.head && (is == was || may_be_gone && is.is_subset(&was))
+    }
 }
 
 /// How a prepared ref transaction ends.
@@ -267,8 +281,8 @@ impl GitWriter {
     /// Refuses before the first change if an operation is parked, the working
     /// tree is dirty without `confirm_dirty`, a ref moved since the review, the
     /// snapshot's commit cannot be checked out here or would write over a file
-    /// git ignores, or `gate` refuses any one
-    /// of the commands, and also if anything changed while it was asked.
+    /// git ignores, or `gate` refuses any one of the commands, and also if
+    /// anything changed while it was asked.
     /// Branches and tags that moved go back and those made since are deleted,
     /// each with a backup under `refs/gitpulse/backups/`; a protected or
     /// locked-in branch, and one another worktree has checked out, stays as it
@@ -372,7 +386,16 @@ impl GitWriter {
         let undone = run_steps(&repo, &steps, &changes, &before, &to);
         if let Err(stopped) = undone {
             let Stopped { why, went_back } = *stopped;
-            let state = match went_back {
+            // A command that stopped halfway, or was stopped, can have changed
+            // files although `HEAD` never moved. So it is looked at, not assumed.
+            let is_back = went_back.and_then(|()| {
+                if ground.is_back(&Ground::read(&repo)?, plan.confirm_dirty) {
+                    Ok(())
+                } else {
+                    Err("files in this checkout are not as they were".into())
+                }
+            });
+            let state = match is_back {
                 Ok(()) if plan.confirm_dirty => {
                     "Every branch, tag and checkout is as it was. The uncommitted changes you \
                      agreed to overwrite may be gone."
@@ -380,8 +403,8 @@ impl GitWriter {
                 }
                 Ok(()) => "Everything is as it was.".to_string(),
                 Err(e) => format!(
-                    "Going back did not work either, and nothing more was changed so that no file \
-                     is lost. Look at the repository with `git status`: {}",
+                    "Not everything is as it was, and nothing more was changed so that no file is \
+                     lost. Look at the repository with `git status`: {}",
                     e.message()
                 ),
             };

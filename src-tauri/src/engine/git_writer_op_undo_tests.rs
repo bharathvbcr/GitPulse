@@ -276,6 +276,35 @@ fn an_undo_that_fails_after_the_refs_moved_puts_everything_back() {
     assert_eq!(state(&root), before);
 }
 
+/// The first command stops halfway: `HEAD` is where it was, files are not. That
+/// is not called "as it was".
+#[test]
+fn an_undo_whose_first_step_stops_halfway_says_so() {
+    for confirm_dirty in [false, true] {
+        let mut fixture = after_an_operation();
+        let root = fixture.root.clone();
+        fixture.plan.confirm_dirty = confirm_dirty;
+        for (name, value) in [("clean", "cat"), ("smudge", "false"), ("required", "true")] {
+            git_in(&root, &["config", &format!("filter.stops.{name}"), value]);
+        }
+        std::fs::write(root.join(".git/info/attributes"), "a.txt filter=stops\n").unwrap();
+        let before = state(&root);
+        let error = undo(&fixture, &mut |_| Ok(())).unwrap_err();
+        let after = state(&root);
+        assert_eq!(
+            (&after.0, &after.1, &after.2),
+            (&before.0, &before.1, &before.2)
+        );
+        assert_ne!(after.3, before.3, "the fixture stops it halfway");
+        assert!(
+            error.message().contains("Not everything is as it was")
+                && error.message().contains("git status"),
+            "{}",
+            error.message()
+        );
+    }
+}
+
 /// Somebody saves a file in the middle of it. The stash does not go over it,
 /// and neither does taking the undo back.
 #[cfg(unix)]
