@@ -1191,6 +1191,45 @@ fn filing_a_task_leaves_the_wave_label_and_record_to_waylode() {
     assert_eq!((report.read, report.created, report.invalid), (2, 1, 1));
 }
 
+/// The cases the page's test reads too (`src/lib/workbench/waveStore.test.ts`):
+/// what the page takes for a wave's label or record is always refused here.
+#[test]
+fn every_label_and_line_the_page_reads_as_a_waves_is_refused() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Case {
+        name: String,
+        field: String,
+        text: String,
+        page: bool,
+        refused: bool,
+    }
+    let cases: Vec<Case> = serde_json::from_str(include_str!("fixtures/wave_marks.json")).unwrap();
+    assert!(cases.iter().any(|case| case.page && case.field == "labels"));
+    assert!(cases.iter().any(|case| case.page && case.field == "logs"));
+    for case in &cases {
+        let mut filed = task("gp-case", "A case");
+        let refused = match case.field.as_str() {
+            "labels" => {
+                filed.labels = vec![case.text.clone()];
+                is_wave_label(&case.text)
+            }
+            "logs" => {
+                filed.logs = Some(case.text.clone());
+                let refused = has_wave_record(&case.text);
+                let quoted = append_log("", &case.text).unwrap();
+                assert!(!has_wave_record(&quoted), "{}: {quoted:?}", case.name);
+                assert_eq!(refused, quoted != case.text, "{}", case.name);
+                refused
+            }
+            other => panic!("unknown field {other}"),
+        };
+        assert_eq!(refused, case.refused, "{}", case.name);
+        assert!(case.refused || !case.page, "{}", case.name);
+        assert_eq!(filed.item_fields("repo").is_err(), refused, "{}", case.name);
+    }
+}
+
 /// A summary or a reason is refused the same way, before anything moves; a line
 /// the host adds itself is kept, quoted.
 #[test]

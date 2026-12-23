@@ -2095,23 +2095,49 @@ const WAVE_LABEL_PREFIX: &str = "wave:";
 /// (`WAVE_MARK` in `src/lib/workbench/waveStore.ts`).
 const WAVE_RECORD_MARK: &str = "[gitpulse-wave]";
 
+/// Ends a line for some reader of the text. The page splits at `\n` alone; this
+/// is wider, so that no reader sees a line here that was not looked at.
+fn ends_line(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Shows nothing at the start of a line or a label. Wider than
+/// `char::is_whitespace`: JavaScript's `trim` also drops a byte order mark.
+fn shows_nothing(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
+}
+
 /// Whether `label` is one that only Waylode sets, for a wave.
 fn is_wave_label(label: &str) -> bool {
     label
-        .trim_start()
+        .trim_start_matches(shows_nothing)
         .get(..WAVE_LABEL_PREFIX.len())
         .is_some_and(|start| start.eq_ignore_ascii_case(WAVE_LABEL_PREFIX))
 }
 
 /// Whether `line` is one that only Waylode writes, for a wave.
 fn is_wave_record(line: &str) -> bool {
-    line.trim_start().starts_with(WAVE_RECORD_MARK)
+    line.trim_start_matches(shows_nothing)
+        .starts_with(WAVE_RECORD_MARK)
+}
+
+/// Whether `text` has a line that only Waylode writes, for a wave.
+fn has_wave_record(text: &str) -> bool {
+    text.split(ends_line).any(is_wave_record)
 }
 
 /// Refuses text for a card's logs that holds a line only Waylode writes.
 /// `what` names the text for the caller.
 fn check_no_wave_record(what: &str, text: &str) -> Result<(), String> {
-    if text.lines().any(is_wave_record) {
+    if has_wave_record(text) {
         return Err(format!(
             "{what} must not have a line that starts with {WAVE_RECORD_MARK:?}: Waylode keeps its own record of a wave there; leave that line out"
         ));
@@ -2123,9 +2149,9 @@ fn check_no_wave_record(what: &str, text: &str) -> Result<(), String> {
 /// result would not fit in a task's logs. A line in `block` that looks like a
 /// wave's record is quoted: a block is what somebody said, never that record.
 fn append_log(logs: &str, block: &str) -> Option<String> {
-    let quoted = block.lines().any(is_wave_record).then(|| {
+    let quoted = has_wave_record(block).then(|| {
         block
-            .split('\n')
+            .split_inclusive(ends_line)
             .map(|line| {
                 if is_wave_record(line) {
                     format!("> {line}")
@@ -2133,8 +2159,7 @@ fn append_log(logs: &str, block: &str) -> Option<String> {
                     line.to_owned()
                 }
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .collect::<String>()
     });
     let block = quoted.as_deref().unwrap_or(block);
     let joined = if logs.trim().is_empty() {
