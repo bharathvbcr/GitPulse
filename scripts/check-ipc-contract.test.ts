@@ -455,12 +455,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_docs_rename, cmd_docs_status, cmd_non_standard_ref_inventory,
     // cmd_isolation_resign_and_push_lane, cmd_best_of_n_record_run, cmd_ledger_status).
     // 537 with cmd_plan_restack and cmd_restack_unavailable, asked before a restack by hand.
-    // 538 with cmd_stash_clear (guarded bulk stash clear).
     // 543 with cmd_fetch_prune_tags_preview, the tags a pruning fetch would delete.
     // and with cmd_host_load_history.
     // This is the annotated-command count `bun run check:ipc` reports.
     expect(found.size).toBe(543);
-    expect(found.has("cmd_stash_clear")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

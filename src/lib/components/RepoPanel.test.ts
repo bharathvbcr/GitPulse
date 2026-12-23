@@ -241,29 +241,3 @@ describe("RepoPanel fetch options bar", () => {
     expect(parseFetchDeepen("abc")).toBe("invalid");
   });
 });
-
-describe("RepoPanel stash staged-only and bulk clear", () => {
-  it("renders the Staged changes only checkbox and Clear all button", () => {
-    const { body } = render(RepoPanel);
-    expect(body).toContain("Staged changes only");
-    expect(body).toContain("Clear all");
-  });
-
-  it("clears and disables includeUntracked and keepIndex when stagedOnly is checked, and resets on repo switch", () => {
-    expect(source).toContain("stagedOnly = false;");
-    expect(source).toContain("staged_only: stagedOnly,");
-    expect(source).toContain("disabled={busy !== null || stagedOnly}");
-    const resetBlock = source.slice(
-      source.indexOf("function resetForRepository("),
-      source.indexOf("function previewStash("),
-    );
-    expect(resetBlock).toContain("armed = null;");
-    expect(resetBlock).toContain("stagedOnly = false;");
-  });
-
-  it("arms bulk clear before calling repoStore.stashClear and disables it when failed or empty", () => {
-    expect(source).toContain('{ kind: "stash-clear"; key: string; topOid: string }');
-    expect(source).toContain("repoStore.stashClear(top.oid)");
-    expect(source).toContain("disabled={busy !== null || stashFailed || stashEntries.length === 0}");
-  });
-});

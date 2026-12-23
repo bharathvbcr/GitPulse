@@ -36,18 +36,8 @@ export interface StashList {
 export interface StashSaveOptions {
   include_untracked: boolean;
   keep_index: boolean;
-  /** Stash only changes currently added to the index (`git stash push --staged`). */
-  staged_only?: boolean;
   /** Stash only these repository-relative paths; omitted or empty stashes everything. */
   paths?: string[];
-}
-
-/**
- * Consequence copy for clearing the entire stash stack.
- * Named explicitly with the entry count so the confirmation states the exact scope.
- */
-export function stashClearConsequence(count: number): string {
-  return `Deletes all ${count} stash entr${count === 1 ? "y" : "ies"} without restoring anything. The changes they hold are not recoverable from Waylode.`;
 }
 
 /** A stack can legally contain the same object more than once. */

@@ -467,56 +467,6 @@ where
     Ok((verdict, output))
 }
 
-/// The argv for clearing the entire stash stack, shared by the write gate and
-/// the executor so the judged line is always the line that runs.
-pub const CLEAR_ARGV: [&str; 3] = ["git", "stash", "clear"];
-
-/// Removes every entry on the stash stack, provided `stash@{0}` still holds
-/// `expected_top_oid`.
-///
-/// Re-reads the stack under the canonical worktree and repository locks before
-/// calling `judge` and executing `git stash clear`, so a stash pushed by
-/// another worktree, client, or agent after the UI listed the stack cannot be
-/// silently destroyed.
-pub fn clear_with<J, V>(
-    repo_path: &str,
-    expected_top_oid: &str,
-    judge: J,
-) -> Result<(V, String), CommandError>
-where
-    J: FnOnce(&[&str]) -> Result<V, CommandError>,
-{
-    let repo = validate_repo(repo_path)?;
-    validate_oid(expected_top_oid)?;
-    // Canonical lock order: per-worktree lock before common-directory lock.
-    let wt_lock = worktree_mutation_lock(&repo);
-    let _wt_guard = wt_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let lock = repo_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let entries = list_in(&repo)?;
-    let Some(top) = entries.entries.first() else {
-        return Err(stale(format!(
-            "The stash stack is already empty. {STALE_STACK_HINT}"
-        )));
-    };
-    if !top.oid.eq_ignore_ascii_case(expected_top_oid) {
-        return Err(stale(format!(
-            "The stash stack changed since it was listed — the top entry is now \"{}\". \
-             {STALE_STACK_HINT}",
-            top.subject
-        )));
-    }
-
-    let verdict = judge(&CLEAR_ARGV)?;
-    let output = git_text(repo.as_path(), &CLEAR_ARGV[1..])?;
-    Ok((verdict, output))
-}
-
 /// `git stash pop`, done as the two steps it is, each bound to the confirmed
 /// entry.
 ///
@@ -1246,74 +1196,6 @@ mod tests {
                     vec!["clean", "-fd"],
                 ]
             );
-        }
-
-        #[test]
-        fn clear_with_removes_all_entries_and_judges_exact_argv() {
-            let dir = repo_with_base();
-            let path = dir.path();
-            stash_of(path, "one", "first stash");
-            stash_of(path, "two", "second stash");
-            stash_of(path, "three", "third stash");
-            let before = oids(path);
-            assert_eq!(before.len(), 3);
-
-            let mut judged: Vec<String> = Vec::new();
-            let (verdict, _) = clear_with(path.to_str().unwrap(), &before[0], |argv| {
-                judged = argv.iter().map(|s| (*s).to_string()).collect();
-                Ok("allowed")
-            })
-            .expect("clear_with should succeed when top oid matches");
-
-            assert_eq!(verdict, "allowed");
-            assert_eq!(judged, vec!["git", "stash", "clear"]);
-            assert!(oids(path).is_empty(), "all stash entries must be cleared");
-        }
-
-        #[test]
-        fn clear_with_refuses_stale_stack_without_calling_gate_or_clearing() {
-            let dir = repo_with_base();
-            let path = dir.path();
-            stash_of(path, "one", "first stash");
-            let stale_top = oids(path)[0].clone();
-            // Another worktree or agent pushes a newer stash after the UI listed.
-            stash_of(path, "two", "intruder stash");
-            let before = oids(path);
-            assert_eq!(before.len(), 2);
-
-            let mut judge_called = false;
-            let err = clear_with(path.to_str().unwrap(), &stale_top, |_| {
-                judge_called = true;
-                Ok(())
-            })
-            .expect_err("clear_with must refuse when top oid moved");
-
-            assert!(!judge_called, "gate must not be called on stale stack");
-            assert_eq!(
-                err.kind(),
-                crate::ipc_error::IpcErrorKind::StaleStash,
-                "refusal must carry StaleStash kind, got: {err:?}"
-            );
-            assert_eq!(
-                oids(path),
-                before,
-                "stash stack must remain completely intact on stale refusal"
-            );
-        }
-
-        #[test]
-        fn clear_with_refuses_empty_stack_with_stale_stash() {
-            let dir = repo_with_base();
-            let path = dir.path();
-            let mut judge_called = false;
-            let err = clear_with(path.to_str().unwrap(), OID_A, |_| {
-                judge_called = true;
-                Ok(())
-            })
-            .expect_err("clear_with must refuse an already-empty stack");
-
-            assert!(!judge_called, "gate must not be called on empty stack");
-            assert_eq!(err.kind(), crate::ipc_error::IpcErrorKind::StaleStash);
         }
     }
 
