@@ -19951,14 +19951,29 @@ mod tests {
             assert!(!err, "{out}");
             out["outcomes"][0].clone()
         };
-        let kept = land();
+        // An agent that is just starting anywhere on this machine cannot be placed
+        // yet, and keeps every worktree until it can be.
+        let once_placed = |mut outcome: Value| {
+            for _ in 0..20 {
+                let said = outcome["error"].as_str().unwrap_or_default();
+                if !said.contains("could not rule out a live agent session") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                outcome = land();
+            }
+            outcome
+        };
+        let landed = land();
+        assert_eq!(landed["status"], "landed", "{landed}");
+        let kept = once_placed(landed);
         assert!(stop(child), "it was not touched: {kept}");
-        assert_eq!(kept["status"], "landed", "{kept}");
         assert_eq!(kept["worktree_removed"], false, "{kept}");
         assert_eq!(kept["branch_deleted"], false, "{kept}");
         assert!(kept.to_string().contains(&pid.to_string()), "{kept}");
         assert!(std::path::Path::new(&lane).is_dir(), "{kept}");
-        assert_eq!(land()["worktree_removed"], true);
+        let removed = once_placed(land());
+        assert_eq!(removed["worktree_removed"], true, "{removed}");
     }
 
     #[test]
