@@ -23,6 +23,11 @@ on:
         required: false
         type: number
         default: 1
+      require-sidecar-verifying-keys:
+        description: 'When true (official tagged releases), fail closed if repository variable WAYLODE_SIDECAR_VERIFYING_KEYS is empty.'
+        required: false
+        type: boolean
+        default: false
 
 # Least privilege: the caller's job grants contents: read, no more.
 permissions:
@@ -73,6 +78,18 @@ jobs:
           ref: ${{ inputs.commit }}
           fetch-tags: true
           persist-credentials: false
+
+      - name: Require Sidecar Verifying Keys
+        if: ${{ inputs.require-sidecar-verifying-keys }}
+        shell: bash
+        env:
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
+            echo "::error::Repository variable WAYLODE_SIDECAR_VERIFYING_KEYS is empty — refusing release installer build."
+            exit 1
+          fi
 
       - name: Install System Dependencies (Linux)
         if: startsWith(matrix.platform, 'ubuntu-')
@@ -135,6 +152,8 @@ jobs:
       - name: Build Tauri Desktop Application
         id: tauri
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
+        env:
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
         with:
           # tauri-action must not publish an updater manifest. Its latest.json
           # would carry the bare {os}-{arch} keys and no channel, and this job
@@ -173,6 +192,7 @@ jobs:
         shell: bash
         env:
           MATRIX_PLATFORM: ${{ matrix.platform }}
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
         run: |
           set -euo pipefail
           cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features \
@@ -327,6 +347,18 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
+      - name: Require Sidecar Verifying Keys
+        if: ${{ inputs.require-sidecar-verifying-keys }}
+        shell: bash
+        env:
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
+            echo "::error::Repository variable WAYLODE_SIDECAR_VERIFYING_KEYS is empty — refusing macOS release compile."
+            exit 1
+          fi
+
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
@@ -394,6 +426,7 @@ jobs:
       - name: Compile Every Binary For This Architecture
         env:
           TRIPLE: ${{ matrix.triple }}
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
         run: |
           set -euo pipefail
           bun tauri build --target "$TRIPLE" --no-bundle --config '{"build":{"beforeBuildCommand":""}}' -- --locked

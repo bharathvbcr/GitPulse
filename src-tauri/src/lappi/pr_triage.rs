@@ -709,7 +709,7 @@ pub fn record_pr_triage_observed_action(repo_path: &str, observed: &PrTriageObse
         &crate::tool_config::lappi_settings(),
         record::collect_forced_off(),
         super::default_store,
-        || Store::default_dir().map(PendingIndex::new),
+        || Store::default_dir().map(|dir| PendingIndex::for_store_dir(&dir)),
         repo_path,
         observed,
     );
@@ -822,8 +822,9 @@ fn ask_pr_triage_outcome(
         Err(reason) => return (Outcome::NotAsked { reason }, None),
     };
     let started = Instant::now();
+    let slots = request::pr_triage_slots();
     let outcome = match socket {
-        Some(path) => client::ask(path, &line, deadline),
+        Some(path) => client::ask_for_slots(path, &line, &slots, deadline),
         None => Outcome::Unavailable {
             reason: UnavailableReason::SocketNotFound,
         },
@@ -834,8 +835,9 @@ fn ask_pr_triage_outcome(
     (outcome, latency_ms)
 }
 
-/// Consults the local `qd` Unix socket with `gitpulse.pr_triage` and maps every
-/// [`Outcome`] cleanly into [`PrTriageAdvisor`] without returning errors.
+/// Consults the local `qd` Unix socket with canonical `pr.triage.v1` and maps
+/// every [`Outcome`] cleanly into [`PrTriageAdvisor`] via
+/// [`dc_lappi::parse_pr_triage_result`] without returning errors.
 pub fn consult_pr_triage_advisor(
     enabled: bool,
     socket: Option<&Path>,
@@ -861,56 +863,43 @@ pub fn consult_pr_triage_advisor(
     advisor_from_outcome(&outcome, latency_ms)
 }
 
-/// The chosen value for `slot`, admitted only when it is one of `allowed`.
-fn admit_slot(outcome: &Outcome, slot: &str, allowed: &[&str]) -> Option<String> {
-    outcome
-        .chosen(slot)
-        .and_then(|chosen| allowed.iter().copied().find(|known| *known == chosen))
-        .map(str::to_string)
-}
-
 fn advisor_from_outcome(outcome: &Outcome, latency_ms: Option<u64>) -> PrTriageAdvisor {
+    let parsed = dc_lappi::parse_pr_triage_result(outcome);
+    let backend = (!parsed.backend.is_empty()).then_some(parsed.backend);
     match outcome {
-        Outcome::ModelAnswered { backend, .. } => {
-            let advisory_label = admit_slot(
-                outcome,
-                request::PR_TRIAGE_SLOT,
-                request::PR_TRIAGE_PRIORITIES,
-            );
-            let stack_conflict_label = admit_slot(
-                outcome,
-                request::PR_TRIAGE_STACK_CONFLICT_SLOT,
-                request::PR_TRIAGE_STACK_CONFLICTS,
-            );
-            let reviewer_route_label = admit_slot(
-                outcome,
-                request::PR_TRIAGE_REVIEWER_ROUTE_SLOT,
-                request::PR_TRIAGE_REVIEWER_ROUTES,
-            );
-            let status = if advisory_label.is_some() {
-                "answered"
+        Outcome::ModelAnswered { .. } => {
+            if parsed.pass || parsed.reason == "model_escalated" {
+                PrTriageAdvisor {
+                    enabled: true,
+                    status: "answered".to_string(),
+                    reason: (!parsed.reason.is_empty()).then_some(parsed.reason),
+                    advisory_label: Some(parsed.decision.to_string()),
+                    stack_conflict_label: None,
+                    reviewer_route_label: None,
+                    backend,
+                    latency_ms,
+                }
             } else {
-                "abstained"
-            };
-            PrTriageAdvisor {
-                enabled: true,
-                status: status.to_string(),
-                reason: None,
-                advisory_label,
-                stack_conflict_label,
-                reviewer_route_label,
-                backend: Some(backend.clone()),
-                latency_ms,
+                PrTriageAdvisor {
+                    enabled: true,
+                    status: "abstained".to_string(),
+                    reason: (!parsed.reason.is_empty()).then_some(parsed.reason),
+                    advisory_label: None,
+                    stack_conflict_label: None,
+                    reviewer_route_label: None,
+                    backend,
+                    latency_ms,
+                }
             }
         }
-        Outcome::ModelAbstained { backend, .. } => PrTriageAdvisor {
+        Outcome::ModelAbstained { .. } => PrTriageAdvisor {
             enabled: true,
             status: "abstained".to_string(),
             reason: None,
             advisory_label: None,
             stack_conflict_label: None,
             reviewer_route_label: None,
-            backend: Some(backend.clone()),
+            backend,
             latency_ms,
         },
         Outcome::RequestRefused { kind } => PrTriageAdvisor {

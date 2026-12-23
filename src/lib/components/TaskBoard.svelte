@@ -3193,7 +3193,7 @@
         onPriority={(value) => { suggestPriority = value; void askSuggest(); }}
         onOpen={(id) => void openTask(id)} onRefresh={() => void askSuggest()} onClose={() => { showSuggest = false; }}
       />
-      <WavePanel repositoryId={scope.kind === "repository" ? scope.id : null} maxPriority={suggestPriority} />
+      <WavePanel {active} repositoryId={scope.kind === "repository" ? scope.id : null} maxPriority={suggestPriority} />
     {/if}
     {#if initialized && showCampaigns}
       <div class="px-3.5 pt-2">

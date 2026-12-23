@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { isRefScope, shortRefLabel, REF_LABEL_MAX } from "./refScope";
+import { isRefScope, parseGraphRefCap, refCapToArg, shortRefLabel, REF_LABEL_MAX } from "./refScope";
 
 describe("isRefScope", () => {
   it("accepts only the two scopes the backend deserializes", () => {
@@ -10,6 +10,16 @@ describe("isRefScope", () => {
     expect(isRefScope("all")).toBe(true);
     for (const bad of ["Named", "ALL", "", " named", null, undefined, 0, {}, ["all"]]) {
       expect(isRefScope(bad)).toBe(false);
+    }
+  });
+});
+
+describe("parseGraphRefCap", () => {
+  it("reads every preset, a number saved as text included, as what Rust is sent", () => {
+    const sent = (value: unknown) => refCapToArg(parseGraphRefCap(value)!);
+    expect([32, "32", 64, "64", "auto", "unlimited"].map(sent)).toEqual([32, 32, 64, 64, null, 0]);
+    for (const bad of [16, "16", " 32", "", null, undefined, true, ["32"]]) {
+      expect(parseGraphRefCap(bad)).toBeNull();
     }
   });
 });

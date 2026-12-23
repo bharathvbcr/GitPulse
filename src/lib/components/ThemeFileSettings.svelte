@@ -8,7 +8,7 @@
   import { copyText } from "../desktop/clipboard";
   import { saveExport } from "../desktop/saveFile";
   import { describeFailure } from "../ui/copy/describeFailure";
-  import { sameTheme } from "../ui/appearance/presets";
+  import { sameTheme } from "../ui/appearance/themePatch";
   import { MAX_SAVED_THEMES } from "../ui/appearance/savedThemes";
   import {
     exportCurrentTheme,
