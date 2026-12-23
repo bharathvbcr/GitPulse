@@ -347,7 +347,7 @@
       if (!payload || !sameRepo(payload.repo_path, repo)) return;
       trainStatus = {
         ...payload,
-        post_land_restack_mode: trainStatus?.post_land_restack_mode ?? batchPostLandRestack,
+        post_land_restack_mode: untrack(() => trainStatus?.post_land_restack_mode ?? batchPostLandRestack),
       };
     })
       .then((fn) => {
@@ -1377,7 +1377,8 @@
           <label class="inline-flex items-center gap-1">
             <span>Post-land restack</span>
             <select
-              class="rounded border border-edgeSoft bg-surface px-1 py-0.5 text-micro text-textMain"
+              class="gp-select text-micro"
+              data-size="sm"
               data-testid="worktrees-post-land-restack-select"
               value={batchPostLandRestack}
               onchange={(e) => {
@@ -1528,7 +1529,7 @@
             {/if}
           {/each}
           {#if (batchResult.restack_outcomes?.length ?? 0) > 0}
-            <div class="mt-1 pt-1 border-t border-edgeSoft space-y-0.5" data-testid="worktrees-restack-outcomes">
+            <div class="mt-1.5 pt-1 space-y-0.5" data-testid="worktrees-restack-outcomes">
               <div class="text-micro font-medium text-textMuted">
                 Post-land stack ({batchResult.post_land_restack_mode ?? batchPostLandRestack})
               </div>
@@ -1540,7 +1541,7 @@
                   </span>
                 </div>
                 {#if ro.error}
-                  <div class="text-micro text-warn">{ro.error}</div>
+                  <div class="text-micro text-warn" role="alert">{ro.error}</div>
                 {/if}
               {/each}
             </div>
