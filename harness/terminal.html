@@ -434,7 +434,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       const rustWanted = params.get("engine") === "rust";
       // Asked here and not of the app: only this page's own "no" makes it check the fallback instead.
       const canvasGl = !!document.createElement("canvas").getContext("webgl2");
-      const workerGl = typeof OffscreenCanvas !== "function" || !!new OffscreenCanvas(1, 1).getContext("webgl2");
+      // The engine's drawing is checked without a graphics card too. `?strict` leaves that to the app, which then uses xterm.
+      if (!params.has("strict") && typeof OffscreenCanvas === "function") await import("./softwareContexts.ts");
+      const workerGl = typeof OffscreenCanvas !== "function" || !!new OffscreenCanvas(1, 1).getContext("webgl2", { failIfMajorPerformanceCaveat: true });
       /** The Rust engine is on in the settings and this web view cannot run it: what the person gets then is checked. */
       const fallback = rustWanted && !workerGl;
       const rustEngine = rustWanted && !fallback;
@@ -539,12 +541,20 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const rows = () => [...pane.querySelectorAll(".xterm-rows > div")].map((row) => row.textContent.trimEnd());
             // The last of what the shell printed, just above its prompt.
             const printed = () => rows().some((row) => row.includes("Links: https://example.com/a?b=1"));
-            await settled(() => printed() && pane.dataset.renderer === "lost", 5000);
+            if (!canvasGl) await settled(() => printed() && pane.dataset.renderer === "lost", 5000);
             check("without WebGL2 the terminal runs on the standard engine from the start: the Rust one is not even begun",
               () => pane.dataset.engine === "xterm" && terminalWorkers.length === 0 && get(terminalEngineStatus).rust === 0, () => JSON.stringify([pane.dataset.engine, terminalWorkers.length, get(terminalEngineStatus)]));
-            check("and draws without the GPU, with the output on screen", () => pane.dataset.renderer === "lost" && printed(), () => JSON.stringify([pane.dataset.renderer, rows().slice(-4)]));
-            check("Settings says that the Rust engine was not used, and why", () => /The Rust engine was not used: .*WebGL/.test(describeTerminalEngines(get(terminalEngineStatus)) ?? "") && rustTerminalRefusal() !== null, () => describeTerminalEngines(get(terminalEngineStatus)));
-            check("and the terminal's own row says that it draws without the GPU", () => visible("[data-terminal-gpu-note]").length === 1, () => footer());
+            // Asked strictly there is no context, and xterm asks for any: then it draws with WebGL, and no row can be read here.
+            if (canvasGl) {
+              await settled(() => pane.dataset.renderer === "webgl", 5000);
+              check("which draws with the WebGL there is", () => pane.dataset.renderer === "webgl", () => pane.dataset.renderer);
+              interfaceStore.setTerminalGpu(false);
+              await settled(printed, 5000);
+              report.skipped.push("the standard engine's GPU drawing in the state of this run (its rows cannot be read)");
+            }
+            check("and has the output on screen", () => pane.dataset.renderer === (canvasGl ? "dom" : "lost") && printed(), () => JSON.stringify([pane.dataset.renderer, rows().slice(-4)]));
+            check("Settings says that the Rust engine was not used, and why", () => /The Rust engine was not used: .*(WebGL|graphics card)/.test(describeTerminalEngines(get(terminalEngineStatus)) ?? "") && rustTerminalRefusal() !== null, () => describeTerminalEngines(get(terminalEngineStatus)));
+            if (!canvasGl) check("and the terminal's own row says that it draws without the GPU", () => visible("[data-terminal-gpu-note]").length === 1, () => footer());
           }
           let writesBefore = report.writes;
           const status = () => visible('[role="search"] [role="status"]')[0]?.textContent;

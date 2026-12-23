@@ -12,6 +12,8 @@
  * the cells it has nothing to draw in.
  */
 
+import { CONTEXT_NEEDS } from "./protocol";
+
 export const INSTANCE_BYTES = 16;
 /** `slot_row` values sit in uniforms, four to a vector. */
 export const MAX_SLOTS = 512;
@@ -180,7 +182,7 @@ export interface GlRenderer {
 export function createGlRenderer(canvas: OffscreenCanvas | HTMLCanvasElement): GlRenderer {
   const gl = canvas.getContext("webgl2", {
     // The pane may be translucent over the window's material.
-    alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false,
+    ...CONTEXT_NEEDS, alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false,
     // A frame with nothing dirty draws nothing, so what was drawn must stay.
     preserveDrawingBuffer: true, powerPreference: "low-power",
   }) as WebGL2RenderingContext | null;

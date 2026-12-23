@@ -2,31 +2,32 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /** The window's terminal workers: the first is started by the first Rust terminal and kept for the next. */
-import type { FromWorker, ToWorker } from "./protocol";
+import { CONTEXT_NEEDS, type FromWorker, type ToWorker } from "./protocol";
 import { createAnswerWatch } from "./answerWatch";
 import type { TerminalPort } from "./rustTerminal";
 
-/** What a webview must offer. Asked once; a "no" means every session gets xterm. */
-let able: boolean | null = null;
-function rustTerminalSupported(): boolean {
-  able ??= typeof Worker === "function"
-    && typeof OffscreenCanvas === "function"
-    && typeof HTMLCanvasElement !== "undefined"
-    && "transferControlToOffscreen" in HTMLCanvasElement.prototype
-    && offscreenWebgl2();
-  // A worker that could not start will not start for the next session either.
-  return able && dead === null;
+const NO_WEBGL = "this system's web view cannot draw with WebGL from a worker";
+const NO_CARD = "this system's web view has no graphics card to draw with";
+
+/** Why this web view cannot run the engine, null when it can. Asked once; a reason means every session gets xterm. */
+let unable: string | null | undefined;
+function whyUnable(): string | null {
+  if (typeof Worker !== "function" || typeof OffscreenCanvas !== "function" || typeof HTMLCanvasElement === "undefined"
+    || !("transferControlToOffscreen" in HTMLCanvasElement.prototype)) return NO_WEBGL;
+  if (offscreenWebgl2(CONTEXT_NEEDS)) return null;
+  return offscreenWebgl2() ? NO_CARD : NO_WEBGL;
 }
 
 /** Why this window's terminals do not get the engine, or null when they do. */
 export function rustTerminalRefusal(): string | null {
-  if (rustTerminalSupported()) return null;
-  return dead ?? "this system's web view cannot draw with WebGL from a worker";
+  if (unable === undefined) unable = whyUnable();
+  // A worker that could not start will not start for the next session either.
+  return dead ?? unable;
 }
 
-function offscreenWebgl2(): boolean {
+function offscreenWebgl2(needs?: WebGLContextAttributes): boolean {
   try {
-    const gl = new OffscreenCanvas(1, 1).getContext("webgl2");
+    const gl = new OffscreenCanvas(1, 1).getContext("webgl2", needs);
     gl?.getExtension("WEBGL_lose_context")?.loseContext();
     return gl !== null;
   } catch {

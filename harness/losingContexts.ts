@@ -17,3 +17,5 @@ Object.defineProperty(OffscreenCanvas.prototype, "getContext", {
 addEventListener("message", (event) => {
   if (event.data === "lose contexts") for (const one of contexts) if (!one.isContextLost()) one.getExtension("WEBGL_lose_context")?.loseContext();
 });
+
+export {};

@@ -11,6 +11,13 @@
  */
 import type { FontSpec } from "./glyphs";
 
+/**
+ * What the engine needs of a WebGL2 context. Where there is no graphics card a browser can let the
+ * processor draw, which is far slower and holds up every terminal of the worker. Asked like this,
+ * Chromium says no instead, and the terminal is an xterm; WebKit takes the option without acting on it.
+ */
+export const CONTEXT_NEEDS = { failIfMajorPerformanceCaveat: true } as const satisfies WebGLContextAttributes;
+
 /** RGBA8 words, red in the low byte: 16 ANSI colours, then fg, bg, cursor, cursor text, selection, match, active match. */
 export type ThemeWords = Uint32Array<ArrayBuffer>;
 export const THEME_WORDS = 23;

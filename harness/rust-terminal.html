@@ -23,18 +23,27 @@
       const { createChecks } = await import("./checks.ts");
       const { results, check, stopped } = createChecks();
       const skipped = [];
+      const measured = [];
       const stage = document.getElementById("stage");
       try {
+        // As the app asks, before this page makes an exception for machines without a graphics card.
+        const strict = typeof OffscreenCanvas === "function" && !!new OffscreenCanvas(1, 1).getContext("webgl2", { failIfMajorPerformanceCaveat: true });
+        const { rustTerminalRefusal } = await import("../src/lib/terminal/rust/connection.ts?asAppAsks");
+        check("the app uses this engine if the browser draws with a graphics card, and the standard one from the start if not", () => (rustTerminalRefusal() === null) === strict, () => JSON.stringify([strict, rustTerminalRefusal()]));
+        measured.push(`the app here: ${rustTerminalRefusal() ?? "Rust engine"}`);
+        if (typeof OffscreenCanvas === "function") await import("./softwareContexts.ts");
+        window.Worker = class extends Worker {
+          constructor(url, options) { super(options?.name === "terminal" ? "/harness/losingWorker.ts" : url, options); }
+        };
         const { pageChecks } = await import("./rustTerminalPageChecks.ts");
         await pageChecks(stage, check);
         if (!params.has("page")) {
         const { workerChecks } = await import("./rustTerminalWorkerChecks.ts");
-        const left = await workerChecks(stage, check);
-        if (left) skipped.push(left);
+        skipped.push(...await workerChecks(stage, check, (seen) => { measured.push(seen); }));
         }
       } catch (error) { stopped(error); }
       document.getElementById("result").textContent = results.map((row) => `${row.pass ? "PASS" : "FAIL"} ${row.name}`).join("\n");
-      document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors, diagnostics: `skipped in this engine ${JSON.stringify(skipped)}` }));
+      document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors, diagnostics: `skipped in this engine ${JSON.stringify(skipped)}; ${measured.join("; ")}` }));
       if (params.get("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
     </script>
   </body>

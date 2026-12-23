@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /** What each draw call would have read. What the shaders make of it is seen in a browser only (`harness/rust-terminal.html`). */
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeCanvas, FakeGl } from "./__tests__/fakes";
 import { ContextLost, createGlRenderer, INSTANCE_BYTES, MAX_SLOTS, type Frame, type Metrics } from "./gl";
 
@@ -31,6 +31,10 @@ describe("starting", () => {
   it("says that WebGL2 is missing, or was lost meanwhile, apart from a shader that does not build", () => {
     FakeCanvas.webgl = "no";
     expect(() => setup()).toThrow(ContextLost);
+    // One that the processor would draw is not taken either.
+    const asked = vi.fn(() => null);
+    expect(() => createGlRenderer({ getContext: asked } as unknown as OffscreenCanvas)).toThrow(ContextLost);
+    expect(asked).toHaveBeenCalledWith("webgl2", expect.objectContaining({ failIfMajorPerformanceCaveat: true, preserveDrawingBuffer: true }));
     FakeCanvas.webgl = "yes";
     const lost = new FakeCanvas(1, 1);
     lost.getContext("webgl2");

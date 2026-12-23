@@ -200,3 +200,17 @@ describe("more terminals than one worker can draw", () => {
     expect(failed()).toEqual([5, 6]);
   });
 });
+
+describe("a web view", () => {
+  /** What it answers when asked for a context that must not be drawn by the processor, and for any. */
+  const refusalWhere = async (strict: boolean, any: boolean) => {
+    vi.stubGlobal("OffscreenCanvas", class { getContext(_: string, options?: WebGLContextAttributes) { return (options?.failIfMajorPerformanceCaveat ? strict : any) ? { getExtension: () => null } : null; } });
+    return (await fresh()).refusal();
+  };
+
+  it("runs the engine with a graphics card only, and says what is missing", async () => {
+    expect(await refusalWhere(true, true)).toBeNull();
+    expect(await refusalWhere(false, true)).toMatch(/no graphics card/);
+    expect(await refusalWhere(false, false)).toMatch(/cannot draw with WebGL/);
+  });
+});
