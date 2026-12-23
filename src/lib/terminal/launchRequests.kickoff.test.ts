@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { listen } from "@tauri-apps/api/event";
 import { repoStore } from "../stores/repoStore";
 import { toastStore } from "../stores/toastStore";
+import { PERMISSION_MODES } from "./agentDefaults";
 import { installAgentKickoffRequests, terminalLaunchRequests } from "./launchRequests";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -51,6 +52,16 @@ describe("installAgentKickoffRequests", () => {
       ["/repo-canonical", "claude", "fix it", undefined, { autoWake: false }],
     ]);
     expect(toastStore.error).not.toHaveBeenCalled();
+  });
+
+  it.each(PERMISSION_MODES)("launches with the permission mode that was asked for: %s", async (mode) => {
+    const request = vi.spyOn(terminalLaunchRequests, "request").mockResolvedValue(undefined as never);
+    await installAgentKickoffRequests();
+    emit(payload({ permission_mode: mode }));
+    await settle();
+    expect(request.mock.calls).toEqual([
+      ["/repo-canonical", "claude", "fix it", undefined, { autoWake: false, permissionMode: mode }],
+    ]);
   });
 
   it("says so when the checkout cannot be opened and carries on with the next request", async () => {

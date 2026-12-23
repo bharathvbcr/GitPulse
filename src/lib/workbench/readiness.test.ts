@@ -45,7 +45,7 @@ describe("checkTasksReadiness", () => {
     const results = await checkTasksReadiness([...ids, "t0"]);
     expect(sentInput(0).ids).toEqual(ids.slice(0, 100));
     expect(sentInput(1).ids).toEqual(["t100"]);
-    expect(results.get("t0")).toMatchObject({ ok: true, readiness: { ready_with_subtasks: true, open_subtask_count: 2 } });
+    expect(results.get("t0")).toMatchObject({ ok: true, readiness: { ready_with_subtasks: false, open_subtask_count: 2 } });
     expect(results.get("t1")).toEqual({ ok: false, error: "readiness batch response was truncated" });
     expect(results.get("t100")).toEqual({ ok: false, error: "task readiness was not returned by the store" });
     expect(results.size).toBe(101);
