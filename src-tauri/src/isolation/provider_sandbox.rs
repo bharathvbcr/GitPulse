@@ -534,7 +534,6 @@ pub fn resolve_contained_strategy(
                     degraded_reason: degraded,
                     slirp4netns_verified: false,
                     scoped_git_signing: policy.scoped_git_signing,
-                    host_signing_profile: policy.host_signing_profile.clone(),
                     signing_broker_endpoint: None,
                 },
             })
@@ -580,7 +579,6 @@ pub fn resolve_contained_strategy(
                     degraded_reason: degraded,
                     slirp4netns_verified: false,
                     scoped_git_signing: policy.scoped_git_signing,
-                    host_signing_profile: policy.host_signing_profile.clone(),
                     signing_broker_endpoint: None,
                 },
             })
@@ -626,7 +624,6 @@ pub fn resolve_contained_strategy(
                     degraded_reason: None,
                     slirp4netns_verified: false,
                     scoped_git_signing: policy.scoped_git_signing,
-                    host_signing_profile: policy.host_signing_profile.clone(),
                     signing_broker_endpoint: None,
                 },
             })
@@ -665,7 +662,6 @@ pub fn resolve_contained_strategy(
                     degraded_reason: None,
                     slirp4netns_verified: false,
                     scoped_git_signing: policy.scoped_git_signing,
-                    host_signing_profile: policy.host_signing_profile.clone(),
                     signing_broker_endpoint: None,
                 },
             })

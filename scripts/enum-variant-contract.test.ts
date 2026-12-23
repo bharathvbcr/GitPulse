@@ -437,6 +437,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "which GitHub endpoint the CI collision radar publishes to; it rides in the CLI's own RadarPublishOutcome and no IPC command returns it",
   ],
   [
+    "SigningFormat",
+    "read from git config and the signing helper's request inside isolation/git_signing_broker.rs; it never crosses the Tauri IPC boundary",
+  ],
+  [
     "GitObjectKind",
     "the kind of object the host signing broker was asked to sign (isolation/git_signing_broker.rs); it never crosses the Tauri IPC boundary",
   ],

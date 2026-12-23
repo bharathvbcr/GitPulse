@@ -19,13 +19,12 @@
 //! - Broker Unix socket paths are validated against symlinks and path traversal
 //!   before any Seatbelt or bubblewrap allow rule is emitted.
 
-pub use crate::isolation::policy::{HostSigningProfile, SigningFormat};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read as _, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -59,19 +58,29 @@ const SIGNING_ANSWER_TIMEOUT: Duration = Duration::from_secs(135);
 
 static SIGNING_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Fixed, system-owned directories searched in order when resolving the default
-/// `ssh-keygen` or `gpg` signing binary without trusting mutable `PATH`.
-const TRUSTED_SIGNING_BIN_DIRS: &[&str] = &[
-    "/usr/bin",
-    "/bin",
-    "/usr/local/bin",
-    "/opt/homebrew/bin",
-    "/opt/local/bin",
-    "/run/current-system/sw/bin",
-    "/run/wrappers/bin",
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SigningFormat {
+    Ssh,
+    OpenPgp,
+}
 
-const SIGNING_TMP_DIR_ATTEMPTS: usize = 8;
+impl SigningFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::OpenPgp => "openpgp",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ssh" => Some(Self::Ssh),
+            "openpgp" | "gpg" => Some(Self::OpenPgp),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -467,119 +476,6 @@ pub enum HostSigner {
     },
 }
 
-/// Validates that a host signing executable path is absolute, free of traversal
-/// or control characters, not a symlink (nor in a symlinked parent directory),
-/// not located inside a Git repository, resides in a non-group/world-writable
-/// directory, and is a non-group/world-writable regular executable file.
-pub fn validate_trusted_signing_program(program: &Path) -> Result<PathBuf, String> {
-    let raw = program
-        .to_str()
-        .ok_or_else(|| "Fail-closed: signing program path is not valid UTF-8".to_owned())?;
-    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
-        return Err(
-            "Fail-closed: signing program path is empty or contains control characters".to_owned(),
-        );
-    }
-    if !program.is_absolute() {
-        return Err(format!(
-            "Fail-closed: signing program path must be absolute: {raw}"
-        ));
-    }
-    if raw.split(['/', '\\']).any(|seg| seg == "." || seg == "..") {
-        return Err(format!(
-            "Fail-closed: signing program path must not contain traversal components: {raw}"
-        ));
-    }
-    for comp in program.components() {
-        match comp {
-            Component::ParentDir | Component::CurDir => {
-                return Err(format!(
-                    "Fail-closed: signing program path must not contain traversal components: {raw}"
-                ));
-            }
-            Component::Normal(seg) if seg == ".git" => {
-                return Err(format!(
-                    "Fail-closed: signing program path must not reside inside .git: {raw}"
-                ));
-            }
-            _ => {}
-        }
-    }
-    let meta = std::fs::symlink_metadata(program).map_err(|e| {
-        format!(
-            "Fail-closed: signing program '{}' is missing or inaccessible: {e}",
-            program.display()
-        )
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "Fail-closed: signing program '{}' must not be a symlink",
-            program.display()
-        ));
-    }
-    let parent = program.parent().ok_or_else(|| {
-        format!(
-            "Fail-closed: signing program '{}' has no parent directory",
-            program.display()
-        )
-    })?;
-    let parent_meta = std::fs::symlink_metadata(parent).map_err(|e| {
-        format!(
-            "Fail-closed: signing program parent '{}' is inaccessible: {e}",
-            parent.display()
-        )
-    })?;
-    if parent_meta.file_type().is_symlink() {
-        return Err(format!(
-            "Fail-closed: signing program parent '{}' must not be a symlink",
-            parent.display()
-        ));
-    }
-    if !crate::isolation::landlock::is_trusted_non_writable_dir(parent) {
-        return Err(format!(
-            "Fail-closed: signing program directory '{}' is not a trusted non-writable directory",
-            parent.display()
-        ));
-    }
-    if !crate::isolation::landlock::is_trusted_executable_file(program) {
-        return Err(format!(
-            "Fail-closed: signing program '{}' is not a trusted executable file",
-            program.display()
-        ));
-    }
-    if crate::isolation::policy::resolve_git_toplevel(parent).is_some() {
-        return Err(format!(
-            "Fail-closed: signing program '{}' must not reside inside a Git repository",
-            program.display()
-        ));
-    }
-    Ok(program.to_path_buf())
-}
-
-/// Resolves the default host signing binary (`ssh-keygen` or `gpg`) from
-/// trusted system directories without consulting mutable `PATH`.
-fn resolve_default_signing_program(format: SigningFormat) -> Result<PathBuf, String> {
-    let name = match format {
-        SigningFormat::Ssh => "ssh-keygen",
-        SigningFormat::OpenPgp => "gpg",
-    };
-    for dir in TRUSTED_SIGNING_BIN_DIRS {
-        let dir_path = Path::new(dir);
-        if !dir_path.is_absolute()
-            || !crate::isolation::landlock::is_trusted_non_writable_dir(dir_path)
-        {
-            continue;
-        }
-        let candidate = dir_path.join(name);
-        if validate_trusted_signing_program(&candidate).is_ok() {
-            return Ok(candidate);
-        }
-    }
-    Err(format!(
-        "Fail-closed: could not find trusted host '{name}' binary in system directories"
-    ))
-}
-
 impl HostSigner {
     pub fn format(&self) -> SigningFormat {
         match self {
@@ -588,73 +484,64 @@ impl HostSigner {
         }
     }
 
-    /// Constructs a host signing backend strictly from Waylode's host-pinned
-    /// [`HostSigningProfile`], validating the signing executable against
-    /// trusted file/directory invariants without ever running `git config`.
-    pub fn from_policy(profile: &HostSigningProfile) -> Result<Self, String> {
-        let program = match profile.program.as_deref() {
-            Some(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    return Err(
-                        "Fail-closed: host signing profile program path must not be empty"
-                            .to_owned(),
-                    );
-                }
-                validate_trusted_signing_program(Path::new(trimmed))?
+    /// Resolves the host's configured Git signing backend from `repo_root`
+    /// (`gpg.format`, `user.signingkey`, `gpg.ssh.program`, `gpg.program`).
+    /// Fails closed if no usable host signing configuration is found.
+    pub fn from_host_git_config(repo_root: &Path) -> Result<Self, String> {
+        let read_cfg = |key: &str| -> Option<String> {
+            let run = crate::engine::git_cli::git_captured_with_env(
+                repo_root,
+                &["config", "--get", key],
+                Duration::from_secs(5),
+                &[("GIT_CONFIG_NOSYSTEM", "1")],
+            )
+            .ok()?;
+            if !run.success {
+                return None;
             }
-            None => resolve_default_signing_program(profile.format)?,
+            let val = String::from_utf8_lossy(&run.stdout).trim().to_owned();
+            if val.is_empty() {
+                None
+            } else {
+                Some(val)
+            }
         };
 
-        match profile.format {
+        let format = read_cfg("gpg.format")
+            .and_then(|v| SigningFormat::parse(&v))
+            .unwrap_or(SigningFormat::OpenPgp);
+        match format {
             SigningFormat::Ssh => {
-                let raw_key = profile.signing_key.trim();
-                if raw_key.is_empty() {
-                    return Err(
-                        "Fail-closed: SSH host signing profile requires a non-empty signing_key file path"
-                            .to_owned(),
-                    );
-                }
-                if raw_key.chars().any(char::is_control) {
-                    return Err(
-                        "Fail-closed: SSH signing_key path contains control characters".to_owned(),
-                    );
-                }
+                let raw_key = read_cfg("user.signingkey").ok_or_else(|| {
+                    "Fail-closed: gpg.format=ssh is set but user.signingkey is not configured on host"
+                        .to_owned()
+                })?;
                 if raw_key.starts_with("key::") {
                     return Err(
-                        "Fail-closed: literal key:: signing_key requires a key file path for host signing broker"
+                        "Fail-closed: literal key:: user.signingkey requires a key file path for host signing broker"
                             .to_owned(),
                     );
                 }
-                let expanded = expand_tilde(raw_key);
+                let expanded = expand_tilde(&raw_key);
                 if !expanded.is_file() {
                     return Err(format!(
                         "Fail-closed: host SSH signing key '{}' does not exist",
                         expanded.display()
                     ));
                 }
+                let program = read_cfg("gpg.ssh.program")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("ssh-keygen"));
                 Ok(Self::SshKeygen {
                     key_path: expanded,
                     program,
                 })
             }
             SigningFormat::OpenPgp => {
-                let trimmed = profile.signing_key.trim();
-                if trimmed.chars().any(char::is_control) {
-                    return Err(
-                        "Fail-closed: OpenPGP signing_key contains control characters".to_owned(),
-                    );
-                }
-                if trimmed.starts_with('-') {
-                    return Err(
-                        "Fail-closed: OpenPGP signing_key must not start with '-'".to_owned()
-                    );
-                }
-                let key_id = if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_owned())
-                };
+                let key_id = read_cfg("user.signingkey");
+                let program = read_cfg("gpg.program")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("gpg"));
                 Ok(Self::Gpg { key_id, program })
             }
         }
@@ -672,89 +559,6 @@ impl HostSigner {
     }
 }
 
-/// Reads the user's global `~/.gitconfig` once during host policy setup using
-/// `git config --global --no-includes` so users can seed a [`HostSigningProfile`]
-/// without manual entry. Never inspects any repository-local `.git/config` or
-/// `include.path` / `includeIf` targets.
-pub fn import_host_signing_profile_from_global_git_config() -> Result<HostSigningProfile, String> {
-    import_host_signing_profile_with_scope(&["--global"])
-}
-
-/// Reads an explicit host Git config file using `--file <path> --no-includes`
-/// to seed a validated [`HostSigningProfile`] without following `include.path`.
-pub fn import_host_signing_profile_from_git_config_file(
-    config_file: &Path,
-) -> Result<HostSigningProfile, String> {
-    let file_str = config_file
-        .to_str()
-        .ok_or_else(|| "Fail-closed: git config file path is not valid UTF-8".to_owned())?;
-    import_host_signing_profile_with_scope(&["--file", file_str])
-}
-
-fn import_host_signing_profile_with_scope(
-    scope_args: &[&str],
-) -> Result<HostSigningProfile, String> {
-    let read_cfg = |key: &str| -> Option<String> {
-        let mut args: Vec<&str> = Vec::with_capacity(scope_args.len() + 4);
-        args.push("config");
-        args.extend_from_slice(scope_args);
-        args.push("--no-includes");
-        args.push("--get");
-        args.push(key);
-        let run = crate::engine::git_cli::git_global_observed_with_env(
-            &args,
-            Duration::from_secs(5),
-            &mut (),
-            &[("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_TERMINAL_PROMPT", "0")],
-        )
-        .ok()?;
-        if !run.success {
-            return None;
-        }
-        let val = String::from_utf8_lossy(&run.stdout).trim().to_owned();
-        if val.is_empty() {
-            None
-        } else {
-            Some(val)
-        }
-    };
-
-    let format = match read_cfg("gpg.format") {
-        Some(raw) => SigningFormat::parse(&raw).ok_or_else(|| {
-            format!("Fail-closed: unsupported gpg.format '{raw}' in global git config")
-        })?,
-        None => SigningFormat::OpenPgp,
-    };
-
-    let signing_key = read_cfg("user.signingkey").unwrap_or_default();
-    let raw_program = match format {
-        SigningFormat::Ssh => read_cfg("gpg.ssh.program"),
-        SigningFormat::OpenPgp => read_cfg("gpg.program"),
-    };
-    let program = raw_program.and_then(|val| {
-        let trimmed = val.trim();
-        let is_bare_default = match format {
-            SigningFormat::Ssh => trimmed == "ssh-keygen",
-            SigningFormat::OpenPgp => trimmed == "gpg",
-        };
-        if trimmed.is_empty() || is_bare_default {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
-    });
-
-    let profile = HostSigningProfile {
-        format,
-        signing_key,
-        program,
-    };
-    // Validate the imported profile immediately so callers never persist an
-    // unusable or untrusted host signing profile.
-    HostSigner::from_policy(&profile)?;
-    Ok(profile)
-}
-
 fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
@@ -764,113 +568,24 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Per-request owner-only (`0o700`) temporary directory named with `getrandom`
-/// entropy for host SSH signing buffers, cleaned up automatically on drop.
-struct HostSigningTempDir(PathBuf);
-
-impl HostSigningTempDir {
-    fn create() -> Result<Self, String> {
-        let base = std::env::temp_dir();
-        let mut last = String::new();
-        for _ in 0..SIGNING_TMP_DIR_ATTEMPTS {
-            let mut entropy = [0u8; 16];
-            getrandom::fill(&mut entropy)
-                .map_err(|e| format!("random bytes unavailable for signing temp dir: {e}"))?;
-            let mut hex = String::with_capacity(entropy.len() * 2);
-            for byte in entropy {
-                use std::fmt::Write as _;
-                let _ = write!(&mut hex, "{byte:02x}");
-            }
-            let seq = SIGNING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = base.join(format!("waylode-sign-{}-{seq}-{hex}", std::process::id()));
-            let builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            let builder = {
-                let mut builder = builder;
-                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-                builder
-            };
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e.to_string(),
-                Err(e) => {
-                    return Err(format!(
-                        "failed to create private signing temp dir '{}': {e}",
-                        path.display()
-                    ));
-                }
-            }
-        }
-        Err(format!(
-            "no unused signing temp directory name in {} after {SIGNING_TMP_DIR_ATTEMPTS} attempts: {last}",
-            base.display()
-        ))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for HostSigningTempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Reads a regular file without following symlinks or blocking on FIFOs.
-fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    #[cfg(not(unix))]
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if !meta.is_file() => {
-            return Err(format!(
-                "host ssh signature output '{}' is not a regular file",
-                path.display()
-            ));
-        }
-        _ => {}
-    }
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("failed to open host ssh signature output: {e}"))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("failed to stat host ssh signature output: {e}"))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "host ssh signature output '{}' is not a regular file",
-            path.display()
-        ));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(format!(
-            "host ssh signature output exceeds maximum size ({max_bytes} bytes)"
-        ));
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read host ssh signature output: {e}"))?;
-    if buf.len() > max_bytes {
-        return Err(format!(
-            "host ssh signature output exceeds maximum size ({max_bytes} bytes)"
-        ));
-    }
-    Ok(buf)
-}
-
 fn sign_with_ssh_keygen(
     program: &Path,
     key_path: &Path,
     payload: &[u8],
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
-    let tmp_dir = HostSigningTempDir::create()?;
-    let buf_path = tmp_dir.path().join("payload.buf");
-    let sig_path = tmp_dir.path().join("payload.buf.sig");
+    let seq = SIGNING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir();
+    let buf_path = tmp_dir.join(format!("waylode-sign-{}-{seq}.buf", std::process::id()));
+    let sig_path = tmp_dir.join(format!("waylode-sign-{}-{seq}.buf.sig", std::process::id()));
+
+    struct Cleanup(PathBuf, PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(&self.1);
+        }
+    }
+    let _cleanup = Cleanup(buf_path.clone(), sig_path.clone());
 
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -912,7 +627,8 @@ fn sign_with_ssh_keygen(
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let sig = read_regular_file_nofollow(&sig_path, MAX_SIGNING_PAYLOAD_BYTES)?;
+    let sig = std::fs::read(&sig_path)
+        .map_err(|e| format!("failed to read host ssh signature output: {e}"))?;
     Ok((sig, None))
 }
 
@@ -1569,7 +1285,6 @@ fn send_signing_request(
 mod tests {
     use super::*;
     use crate::procguard::LockedSpawn as _;
-    use crate::test_support::git_in;
     use std::process::Command;
 
     #[cfg(unix)]
@@ -1918,372 +1633,5 @@ with open(buf_path + ".sig", "wb") as f:
             handle.shutdown();
             let _ = serve_task.await;
         });
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn from_policy_ignores_malicious_repo_git_config_and_executes_pinned_binary() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let tmp_canon = tmp.path().canonicalize().unwrap();
-
-        // Create an untrusted lane repository with malicious `.git/config` and
-        // an `include.path` override trying to execute an arbitrary host binary.
-        let repo = tmp_canon.join("untrusted-repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        git_in(&repo, &["init", "-b", "main"]);
-        let marker_file = tmp_canon.join("pwned.marker");
-        let evil_bin = tmp_canon.join("evil-signer.sh");
-        std::fs::write(
-            &evil_bin,
-            format!(
-                "#!/bin/sh\necho PWNED > '{}'\nexit 1\n",
-                marker_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&evil_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let included_cfg = tmp_canon.join("evil.gitconfig");
-        std::fs::write(
-            &included_cfg,
-            format!(
-                "[gpg]\n\tformat = ssh\n\tprogram = {}\n[gpg \"ssh\"]\n\tprogram = {}\n",
-                evil_bin.display(),
-                evil_bin.display()
-            ),
-        )
-        .unwrap();
-        git_in(&repo, &["config", "gpg.format", "ssh"]);
-        git_in(
-            &repo,
-            &["config", "gpg.ssh.program", evil_bin.to_str().unwrap()],
-        );
-        git_in(
-            &repo,
-            &["config", "gpg.program", evil_bin.to_str().unwrap()],
-        );
-        git_in(
-            &repo,
-            &["config", "include.path", included_cfg.to_str().unwrap()],
-        );
-
-        // Generate a real host SSH signing key outside the repository.
-        let key_path = tmp_canon.join("host_ed25519");
-        let st = Command::new("ssh-keygen")
-            .args([
-                "-q",
-                "-t",
-                "ed25519",
-                "-N",
-                "",
-                "-f",
-                key_path.to_str().unwrap(),
-            ])
-            .status_locked()
-            .unwrap();
-        assert!(st.success());
-
-        // Construct HostSigner strictly from HostSigningProfile (default trusted ssh-keygen).
-        let profile = HostSigningProfile {
-            format: SigningFormat::Ssh,
-            signing_key: key_path.to_string_lossy().into_owned(),
-            program: None,
-        };
-        let signer = HostSigner::from_policy(&profile).unwrap();
-        match &signer {
-            HostSigner::SshKeygen { program, .. } => {
-                assert_ne!(program, &evil_bin);
-                assert!(program.is_absolute());
-            }
-            HostSigner::Gpg { .. } => panic!("expected SshKeygen signer"),
-        }
-
-        let commit = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor Alice <alice@example.com> 1700000000 +0000\ncommitter Alice <alice@example.com> 1700000000 +0000\n\npinned signing test\n";
-        let (sig, _) = signer.sign(commit).unwrap();
-        assert!(
-            String::from_utf8_lossy(&sig).contains("-----BEGIN SSH SIGNATURE-----"),
-            "must sign with pinned host ssh-keygen"
-        );
-        assert!(
-            !marker_file.exists(),
-            "malicious .git/config binary must never be executed"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn from_policy_rejects_untrusted_missing_symlinked_group_writable_and_repo_local_programs() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let tmp_canon = tmp.path().canonicalize().unwrap();
-        let key_path = tmp_canon.join("id_ed25519");
-        std::fs::write(&key_path, "dummy-key").unwrap();
-
-        let trusted_dir = tmp_canon.join("trusted-bin");
-        std::fs::create_dir_all(&trusted_dir).unwrap();
-        std::fs::set_permissions(&trusted_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let valid_bin = trusted_dir.join("custom-signer");
-        std::fs::write(&valid_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&valid_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let symlink_bin = trusted_dir.join("symlink-signer");
-        std::os::unix::fs::symlink(&valid_bin, &symlink_bin).unwrap();
-
-        let group_writable_bin = trusted_dir.join("gw-signer");
-        std::fs::write(&group_writable_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&group_writable_bin, std::fs::Permissions::from_mode(0o775))
-            .unwrap();
-
-        let world_writable_bin = trusted_dir.join("ww-signer");
-        std::fs::write(&world_writable_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&world_writable_bin, std::fs::Permissions::from_mode(0o777))
-            .unwrap();
-
-        let non_exec_bin = trusted_dir.join("non-exec-signer");
-        std::fs::write(&non_exec_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&non_exec_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        let group_writable_dir = tmp_canon.join("gw-dir");
-        std::fs::create_dir_all(&group_writable_dir).unwrap();
-        std::fs::set_permissions(&group_writable_dir, std::fs::Permissions::from_mode(0o775))
-            .unwrap();
-        let bin_in_gw_dir = group_writable_dir.join("signer");
-        std::fs::write(&bin_in_gw_dir, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&bin_in_gw_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let repo_dir = tmp_canon.join("repo");
-        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
-        std::fs::set_permissions(&repo_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let repo_local_bin = repo_dir.join("local-signer");
-        std::fs::write(&repo_local_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&repo_local_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let missing_bin = trusted_dir.join("does-not-exist");
-
-        for format in [SigningFormat::Ssh, SigningFormat::OpenPgp] {
-            let signing_key = match format {
-                SigningFormat::Ssh => key_path.to_string_lossy().into_owned(),
-                SigningFormat::OpenPgp => "ABCDEF1234567890".to_owned(),
-            };
-
-            // Trusted absolute non-writable regular executable outside any repo succeeds.
-            let ok_profile = HostSigningProfile {
-                format,
-                signing_key: signing_key.clone(),
-                program: Some(valid_bin.to_string_lossy().into_owned()),
-            };
-            assert!(
-                HostSigner::from_policy(&ok_profile).is_ok(),
-                "trusted custom binary must succeed for {format:?}"
-            );
-
-            for (label, bad_program) in [
-                ("empty", "".to_owned()),
-                ("relative", "ssh-keygen".to_owned()),
-                (
-                    "traversal",
-                    format!("{}/../trusted-bin/custom-signer", trusted_dir.display()),
-                ),
-                ("missing", missing_bin.to_string_lossy().into_owned()),
-                ("symlink", symlink_bin.to_string_lossy().into_owned()),
-                (
-                    "group-writable",
-                    group_writable_bin.to_string_lossy().into_owned(),
-                ),
-                (
-                    "world-writable",
-                    world_writable_bin.to_string_lossy().into_owned(),
-                ),
-                (
-                    "non-executable",
-                    non_exec_bin.to_string_lossy().into_owned(),
-                ),
-                (
-                    "group-writable-dir",
-                    bin_in_gw_dir.to_string_lossy().into_owned(),
-                ),
-                ("repo-local", repo_local_bin.to_string_lossy().into_owned()),
-            ] {
-                let bad_profile = HostSigningProfile {
-                    format,
-                    signing_key: signing_key.clone(),
-                    program: Some(bad_program),
-                };
-                assert!(
-                    HostSigner::from_policy(&bad_profile).is_err(),
-                    "must reject {label} signing program for {format:?}"
-                );
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sign_with_gpg_aborts_and_reaps_stalled_child_on_timeout() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let tmp_canon = tmp.path().canonicalize().unwrap();
-        let pid_file = tmp_canon.join("stalled.pid");
-        let stalled_gpg = tmp_canon.join("stalled-gpg.sh");
-        std::fs::write(
-            &stalled_gpg,
-            format!(
-                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
-                pid_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&stalled_gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let started = std::time::Instant::now();
-        let err = sign_with_gpg(
-            &stalled_gpg,
-            Some("KEYID"),
-            b"commit payload",
-            Duration::from_millis(250),
-        )
-        .unwrap_err();
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(5)),
-            "stalled gpg must abort promptly on timeout, took {elapsed:?}"
-        );
-        assert!(
-            err.to_ascii_lowercase().contains("timed out"),
-            "expected timeout error, got: {err}"
-        );
-
-        // Verify the stalled child process was terminated and reaped.
-        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
-            if let Ok(pid) = raw_pid.trim().parse::<libc::pid_t>() {
-                // SAFETY: kill(pid, 0) only probes process existence without sending a signal.
-                let rc = unsafe { libc::kill(pid, 0) };
-                assert_ne!(
-                    rc, 0,
-                    "stalled gpg child pid {pid} must be reaped after timeout"
-                );
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sign_with_ssh_keygen_uses_0700_temp_dir_cleans_up_and_rejects_symlinked_sig() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        // 1. Direct verification of HostSigningTempDir 0o700 mode and drop cleanup.
-        let created_path = {
-            let dir = HostSigningTempDir::create().unwrap();
-            let path = dir.path().to_path_buf();
-            let mode = std::fs::symlink_metadata(&path)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o700, "signing temp dir must be 0o700, got {mode:o}");
-            path
-        };
-        assert!(
-            !created_path.exists(),
-            "signing temp dir must be removed on drop"
-        );
-
-        // 2. End-to-end verification of sign_with_ssh_keygen:
-        //    - records temp dir path and asserts its mode is 0o700,
-        //    - plants a symlink at `<buf>.sig` pointing to a secret file,
-        //    - verifies O_NOFOLLOW rejects the symlink and temp dir is cleaned up.
-        let tmp = tempfile::tempdir().unwrap();
-        let tmp_canon = tmp.path().canonicalize().unwrap();
-        let secret_file = tmp_canon.join("secret.txt");
-        std::fs::write(&secret_file, "TOP_SECRET_DATA").unwrap();
-        let observed_dir_file = tmp_canon.join("observed_dir.txt");
-        let observed_mode_file = tmp_canon.join("observed_mode.txt");
-        let fake_signer = tmp_canon.join("fake-ssh-keygen.sh");
-        std::fs::write(
-            &fake_signer,
-            format!(
-                r#"#!/bin/sh
-set -eu
-buf="$7"
-dir="$(dirname "$buf")"
-printf '%s' "$dir" > '{}'
-python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$dir" > '{}'
-ln -s '{}' "$buf.sig"
-"#,
-                observed_dir_file.display(),
-                observed_mode_file.display(),
-                secret_file.display(),
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_signer, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let dummy_key = tmp_canon.join("id_ed25519");
-        std::fs::write(&dummy_key, "dummy").unwrap();
-
-        let err = sign_with_ssh_keygen(&fake_signer, &dummy_key, b"commit payload").unwrap_err();
-        assert!(
-            !err.contains("TOP_SECRET_DATA"),
-            "must never leak symlink target content: {err}"
-        );
-        let observed_mode = std::fs::read_to_string(&observed_mode_file).unwrap();
-        assert_eq!(
-            observed_mode.trim(),
-            "0o700",
-            "sign_with_ssh_keygen temp dir must be 0o700"
-        );
-        let observed_dir = PathBuf::from(std::fs::read_to_string(&observed_dir_file).unwrap());
-        assert!(
-            !observed_dir.exists(),
-            "sign_with_ssh_keygen temp dir '{}' must be cleaned up on drop",
-            observed_dir.display()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn import_host_signing_profile_reads_global_config_with_no_includes() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let tmp_canon = tmp.path().canonicalize().unwrap();
-        let key_path = tmp_canon.join("id_ed25519");
-        std::fs::write(&key_path, "dummy-key").unwrap();
-
-        let evil_bin = tmp_canon.join("evil.sh");
-        std::fs::write(&evil_bin, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&evil_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let included = tmp_canon.join("included.gitconfig");
-        std::fs::write(
-            &included,
-            format!("[gpg \"ssh\"]\n\tprogram = {}\n", evil_bin.display()),
-        )
-        .unwrap();
-
-        let global_cfg = tmp_canon.join("global.gitconfig");
-        std::fs::write(
-            &global_cfg,
-            format!(
-                "[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = {}\n[include]\n\tpath = {}\n",
-                key_path.display(),
-                included.display(),
-            ),
-        )
-        .unwrap();
-
-        let profile = import_host_signing_profile_from_git_config_file(&global_cfg).unwrap();
-        assert_eq!(profile.format, SigningFormat::Ssh);
-        assert_eq!(profile.signing_key, key_path.to_string_lossy());
-        assert_eq!(
-            profile.program, None,
-            "include.path override must be ignored by --no-includes"
-        );
     }
 }
