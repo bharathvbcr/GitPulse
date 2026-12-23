@@ -343,6 +343,7 @@
   import { createPortRadarGate } from "../terminal/portRadarGate";
   import { createDevServerPreview, RECHECK_MS as DEV_SERVER_RECHECK_MS } from "../terminal/devServerPreview";
   import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
+  import { createFirstCommand } from "../terminal/firstCommand";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
@@ -794,6 +795,17 @@
     const trimmed = initialCommand?.trim() ?? "";
     consumedInitialCommand = true;
     return trimmed || null;
+  }
+
+  const firstCommand = createFirstCommand({
+    send: (command) => { lifecycle?.write(command); },
+    editing: () => term?.modes.bracketedPasteMode ?? false,
+  });
+
+  /** Typing that does not go through the terminal: the first command, if it still waits, goes ahead of it. */
+  function typeRaw(data: string, binary = false) {
+    firstCommand.flush();
+    lifecycle?.write(data, binary);
   }
 
   async function copyAndFlash(
@@ -1683,6 +1695,7 @@
       // Only typing opens the echo window: a TUI with mouse tracking or focus
       // reporting sends xterm replies continuously, which must not keep it open.
       if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
+      if (!isTerminalReplyOnly(data)) firstCommand.flush();
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
       onPtyInput?.(data, false);
@@ -1710,6 +1723,7 @@
       if (mark) {
         commandBlocks.onMark(mark, () => created.registerMarker(0));
         portGate.mark(mark.kind, Date.now());
+        if (mark.kind === "prompt_start" && !replaying) firstCommand.prompt();
         if (mark.kind === "command_finished") {
           // A server stopped with Ctrl-C ends its command: ask now, not at the next tick.
           if (devServerUrl) askDevServerRadar({ commandEnded: true });
@@ -2155,6 +2169,7 @@
   function settleHosted(end: ExitFacts | "closed", terminalId: string | null) {
     const conversation = hostedId;
     hostedLive = false;
+    firstCommand.cancel();
     if (!conversation) {
       const fallback = !taskRunId && launcher === "agy"
         ? unindexedExitOffer("agy", null, end)
@@ -2377,7 +2392,7 @@
           boundRunThreadId = null;
           const startupCmd = takeInitialCommand();
           if (startupCmd) {
-            lifecycle?.write(startupCmd.endsWith("\n") ? startupCmd : `${startupCmd}\n`);
+            firstCommand.hold(startupCmd.endsWith("\n") ? startupCmd : `${startupCmd}\n`);
           }
           if (hostedId) {
             hostedClaude.bind(hostedId, spawned.id);
@@ -2908,7 +2923,7 @@
     }
     if (lifecycle) {
       if (/[\r\n]/.test(text)) return "That session has no terminal to paste a block of lines into yet.";
-      lifecycle.write(text);
+      typeRaw(text);
       return null;
     }
     return "That session is not ready for input yet.";
@@ -2943,7 +2958,7 @@
           return null;
         }
         if (lifecycle) {
-          lifecycle.write("\r");
+          typeRaw("\r");
           return null;
         }
         return "That session is not ready for input yet.";
@@ -2959,7 +2974,7 @@
   /** Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData). */
   export function sendRawInput(data: string, binary = false): boolean {
     if (disposed || exited || !lifecycle) return false;
-    lifecycle.write(data, binary);
+    typeRaw(data, binary);
     return true;
   }
 
@@ -3452,7 +3467,7 @@
           eraseGuard.reset();
           const to = term ?? leaving;
           if (to) to.input(edit, true);
-          else lifecycle?.write(edit);
+          else typeRaw(edit);
           return;
         }
       }
@@ -3472,7 +3487,7 @@
       if (decision.send) {
         const to = term ?? leaving;
         if (to) to.input(decision.send, true);
-        else lifecycle?.write(decision.send);
+        else typeRaw(decision.send);
       }
       if (decision.cancelDefault) event.preventDefault();
       if (decision.suppress) event.stopPropagation();
@@ -3613,6 +3628,7 @@
       if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
       if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
       disposed = true;
+      firstCommand.cancel();
       mountTerm = null;
       selectToCopy.reset();
       copyFlash.dispose();

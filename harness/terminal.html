@@ -3200,6 +3200,44 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         return results;
       }
 
+      /** "Run in New Split Shell": what goes to the new shell, and when. */
+      async function runFirstCommand() {
+        const results = [];
+        const check = (name, pass, detail = "") => results.push({ name, pass: Boolean(pass), detail: pass ? "" : String(detail) });
+        try {
+          const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return Boolean(predicate()); };
+          const opened = async (open) => {
+            const before = report.spawned;
+            open();
+            await until(() => report.spawned > before, 5000);
+            await wait(500);
+            return `fixture-${report.spawned}`;
+          };
+          const shell = () => visible("button").find((node) => /^New Shell session/.test(node.getAttribute("aria-label") ?? node.textContent.trim()));
+          if (!shell()) {
+            button("New session type").click(); await wait();
+            visible('[aria-label="Session types"] [role="option"]').find((el) => el.textContent.trim() === "Shell")?.click();
+            await until(shell, 3000);
+          }
+          const from = await opened(() => shell().click());
+          // As zsh prints it: the mark for the output comes after Enter, on the row below the command.
+          await output(from, "\r\n\u001b]133;A\u0007me@mac % echo first\r\n\u001b]133;C\u0007first\r\n\u001b]133;D;0\u0007\u001b]133;A\u0007me@mac % ");
+          await wait(400);
+          // Not on the text: there xterm.js selects the word under the pointer, and that is what would run.
+          const frame = visible(".xterm-screen").at(-1).closest(".xterm").parentElement, box = frame.getBoundingClientRect(), sent = written.length;
+          frame.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: box.left + 40, clientY: box.top + 40 }));
+          await until(() => visible('[data-testid="terminal-ctx-run-new-shell"]').length, 3000);
+          const to = await opened(() => visible('[data-testid="terminal-ctx-run-new-shell"]')[0].click());
+          check("a new shell gets no command while it could show it twice, before its prompt", written.length === sent, JSON.stringify(written.slice(sent)));
+          await output(to, "\r\n\u001b]133;A\u0007me@mac % \u001b[?2004h");
+          await until(() => written.length > sent, 3000);
+          await wait(200);
+          check("at its prompt it gets the command once, without the output of the last run", written.slice(sent).join("|") === "echo first\n" && lastWriteId === to, JSON.stringify([written.slice(sent), lastWriteId, to]));
+        } catch (error) {
+          check("the first command checks ran", false, error?.stack ?? error);
+        }
+        return results;
+      }
       /**
        * The prompt box under an agent tab (AgentComposer), in the real dock:
        * focus stays in it, its keys and pastes never reach the PTY, and Send
@@ -5496,6 +5534,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const composerOnly = await runComposer();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: composerOnly, errors: report.errors, diagnostics: "only=composer" }));
           if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else if (params.get("only") === "first") {
+          const firstOnly = await runFirstCommand();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: firstOnly, errors: report.errors, diagnostics: "only=first" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         } else if (params.get("only") === "loss") {
           const lossOnly = await runEngineLoss();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: lossOnly, errors: report.errors, diagnostics: "only=loss" }));
@@ -5513,14 +5555,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const fit = stress.length && stress.every((row) => row.pass) ? await timed("fit", runFit) : [];
         const sync = fit.length && fit.every((row) => row.pass) ? await timed("sync", runSync) : { results: [], numbers: {} };
         const bypass = sync.results.length && sync.results.every((row) => row.pass) ? await timed("bypass", runBypass) : [];
-        const splitUx = bypass.length && bypass.every((row) => row.pass) ? await timed("splitUx", runSplitUx) : [];
+        const first = bypass.length && bypass.every((row) => row.pass) ? await timed("first", runFirstCommand) : [];
+        const splitUx = first.length && first.every((row) => row.pass) ? await timed("splitUx", runSplitUx) : [];
         const warm = splitUx.length && splitUx.every((row) => row.pass) ? await timed("warm", runWarm) : [];
         const adopt = warm.length && warm.every((row) => row.pass) ? await timed("adopt", runAdopt) : [];
         const drain = adopt.length && adopt.every((row) => row.pass) ? await timed("drain", runMountDrain) : [];
         const composer = drain.length && drain.every((row) => row.pass) ? await timed("composer", runComposer) : [];
         const zoom = composer.length && composer.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
         const loss = rustEngine && zoom.results.length && zoom.results.every((row) => row.pass) ? await timed("loss", runEngineLoss) : [];
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...zoom.results, ...loss];
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...first, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...zoom.results, ...loss];
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null} (clock moved ${report.calmJumpMs ?? 0} ms); widen ${JSON.stringify(report.widen ?? null)}; section ms ${JSON.stringify(stageMs)}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: [...report.errors, ...zoom.errors], diagnostics: `${diagnostics}${zoom.diagnostics ? `; winzoom ${zoom.diagnostics}` : ""}` }));
         await flushProgress();
