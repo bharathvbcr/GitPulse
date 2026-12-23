@@ -685,6 +685,10 @@ fn scan_trailer_sessions(
         }
     }
 
+    if to_read.is_empty() {
+        return Ok((report, Vec::new()));
+    }
+
     let mut parsed = read_trailer_sessions_batch(repo, &to_read);
     let found = to_read
         .into_iter()

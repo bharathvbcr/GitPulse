@@ -19297,8 +19297,9 @@ qa = "require_full_suite"
             let dir = init_repo();
             let repo = dir.path();
             let repo_str = repo.to_string_lossy().into_owned();
-            let base = git(repo, &["rev-parse", "HEAD"]);
-            git(repo, &["checkout", "-q", "-b", "feat/claimed", &base]);
+            // Not `main`: a default protected branch refuses an unverified landing.
+            git(repo, &["branch", "integration"]);
+            git(repo, &["checkout", "-q", "-b", "feat/claimed"]);
             std::fs::write(repo.join("claimed.txt"), "x\n").unwrap();
             git(repo, &["add", "claimed.txt"]);
             git(
@@ -19317,7 +19318,7 @@ qa = "require_full_suite"
                 assert_eq!(report.hydrated, 1);
             }
 
-            let mut req = LandRequest::new(repo, "feat/claimed", "main", &source);
+            let mut req = LandRequest::new(repo, "feat/claimed", "integration", &source);
             req.verify_in_scratch = false;
             req.squash = true;
             let landed = LandQueueRegistry::new(LandQueueConfig::default())
