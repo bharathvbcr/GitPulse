@@ -9159,7 +9159,7 @@ pub fn remove_worktree_with(
 /// An unforced [`remove_worktree`]. `check` is asked with the worktree's path,
 /// still in its place, under the repository lock and as the last thing before
 /// the removal begins. Its error keeps the worktree.
-fn remove_worktree_after_check(
+pub(crate) fn remove_worktree_after_check(
     repo_path: &str,
     target_path: &str,
     check: &mut dyn FnMut(&str) -> Result<(), CommandError>,

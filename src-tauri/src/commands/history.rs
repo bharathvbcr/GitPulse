@@ -91,20 +91,29 @@ pub async fn cmd_merge_branch(
     .await
 }
 
-/// What [`cmd_restack`] would do for each request, one after the other, so that a
-/// person can be asked. Changes nothing. An error says why it is refused.
+/// What restacking `branch` onto `onto` would do, and with `above` everything
+/// stacked on it, one after the other, so that a person can be asked. Changes no
+/// branch. An error says why it is refused.
 #[tauri::command(async)]
 pub async fn cmd_plan_restack(
     repo_path: String,
-    requests: Vec<crate::engine::stack_restack::RestackRequest>,
+    branch: String,
+    onto: String,
+    fork_point: Option<String>,
+    above: bool,
 ) -> Result<Vec<crate::engine::stack_restack::StackRestackPlan>, IpcError> {
+    use crate::engine::stack_restack;
     off_thread(move || {
         let repo = validate_repo(&repo_path)?;
-        for request in &requests {
-            validate_ref_name(&request.branch)?;
-            validate_ref_name(&request.onto)?;
+        validate_ref_name(&branch)?;
+        validate_ref_name(&onto)?;
+        let cut = fork_point.as_deref();
+        if above {
+            let stack = super::commit_graph::stack_hierarchy_for_repo(&repo_path)?;
+            return stack_restack::plan_with_above(&repo, &stack, &branch, &onto, cut);
         }
-        crate::engine::stack_restack::plan_each(&repo, &requests)
+        let upstream = GitWriter::prepare_restack(&repo, &branch, &onto, cut)?;
+        Ok(vec![stack_restack::plan(&repo, &branch, &onto, &upstream)?])
     })
     .await
 }
@@ -125,14 +134,13 @@ pub async fn cmd_restack_unavailable(repo_path: String) -> Result<Option<String>
 /// Restacks `branch` onto `onto`, with the branches below it that belong to the
 /// stack. The answer names the ones that moved and the ones left where they were.
 /// `agreed` is what the person was shown by [`cmd_plan_restack`]: when anything
-/// else would move now, nothing does.
+/// about it is different now, nothing moves.
 #[tauri::command(async)]
 pub async fn cmd_restack(
     repo_path: String,
     branch: String,
     onto: String,
-    fork_point: Option<String>,
-    agreed: Vec<crate::engine::stack_restack::PlannedMove>,
+    agreed: crate::engine::stack_restack::AgreedRestack,
     workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<Guarded<crate::engine::stack_restack::StackRestack>, IpcError> {
     let workbench = workbench.inner().clone();
@@ -140,16 +148,14 @@ pub async fn cmd_restack(
         let repo = validate_repo(&repo_path)?;
         validate_ref_name(&branch)?;
         validate_ref_name(&onto)?;
-        // A cascade supplies the parent tip it read the stack at; every other
-        // caller passes none and gets the computed fork point.
-        let upstream = GitWriter::prepare_restack(&repo, &branch, &onto, fork_point.as_deref())?;
+        let upstream = GitWriter::prepare_restack(&repo, &branch, &onto, Some(&agreed.base))?;
         // Planned without the lock: `apply` checks under it that every branch is
         // still where the plan found it, and shows the gate each command it runs.
         let plan = crate::engine::stack_restack::plan(&repo, &branch, &onto, &upstream)?;
         plan.require_agreed(&agreed)?;
         let fold = VerdictFold::default();
         let checks = crate::engine::post_land_restack::Checks {
-            gate: &|argv| guard_argv(&repo_path, &argv.line()).map(|verdict| fold.record(verdict)),
+            gate: &|argv| guard_argv(&repo_path, argv).map(|verdict| fold.record(verdict)),
             worktree_free: &|path| super::restack::worktree_free(&workbench, &repo_path, path),
         };
         let output = crate::engine::stack_restack::apply(&repo_path, &repo, &plan, &checks)?;

@@ -28,7 +28,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   are in use, are in the middle of a rebase or bisect, have uncommitted changes, a
   merge commit or signed commits, are checked out in the main checkout, are already
   pushed, or are protected, locked or under `archive/`. It also leaves a branch alone
-  when a restack would drop a commit that was never landed, and names that commit. A
+  when a restack would drop a commit that was never landed, and names that commit. When
+  several branches are on one commit, such as a backup beside its branch, the recorded
+  stack decides which one moves; without a record all of them are only suggested. So is
+  a branch without commits of its own, which can be a backup of the landed one. A
   conflict stops that branch and the ones on top of it, not the others. Every
   automatic restack can be undone, and one that a crash cut short is reported, not
   continued. It needs Git 2.53 or newer. Landings through MCP or the command line do
@@ -53,19 +56,33 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   commands to do it by hand; the forced push that follows is yours to make.
 - **Restack asks first, with the whole plan:** every branch that moves, the ones that
   stay, commits that are not copied, and signatures and notes that are lost. Only what
-  was shown is moved.
+  was shown is moved; if any of it has changed since, nothing more moves.
 - **Restacking a branch that contains a merge commit is refused.** It used to be
   flattened without a word, and anything resolved or added in the merge could be
   lost. The message names the merge and what to run instead.
 - **Restacking a stack moves its own branches only.** The lower branches still move
   along, but a locked or `archive/` branch, or a backup that marks the same commit, now
-  stays where it is; it used to be rewritten too. The answer names both kinds. A lower
+  stays where it is; it used to be rewritten too, or to stop the restack. So does what
+  sits on a locked branch. The answer names both kinds. A lower
   branch that is in use or has uncommitted changes stops the restack instead of being
   left behind, and Manvi is shown each command that really runs.
+- **Restack onto…** in the Stack view moves a branch, with everything above it, onto any
+  other one, also when no parent is recorded. It shows the same plan and asks first.
+- **A restack by hand can be undone**, like one after a landing, also when Waylode was
+  stopped in the middle. "Undo restack" is in the Worktrees panel, which names the
+  snapshot with the old commits.
+- **Landing several branches keeps a worktree that somebody works in by then.** It was
+  only looked at before the landing in the app, and only for agents through MCP.
+- **A detached window only suggests restacks**, also with automatic restacks on: it
+  shows neither the result nor the undo.
+- **Restacking is refused when nobody can tell whether the branch was pushed**, for
+  example when one of its remotes follows a single branch only. The message says how to
+  change that.
 - **`waylode_stack_restack` proposes a restack and changes nothing.** An agent gets the
   branches that would move, the ones that would stay and why, and what would be lost;
-  the person runs it with
-  the Restack button. Name and input are the same. It is now marked read-only, so
+  the person runs it by pasting the proposal into "Restack onto…" in the Stack view.
+  When it is refused, an agent gets the reason and no command.
+  Name and input are the same. It is now marked read-only, so
   `waylode-mcp call` no longer asks for `--write`; the repository must still be approved.
 - **Worktrees use relative links on Git 2.48 or newer.** They keep working when the
   folder that holds the repository is moved. Git records this in the repository as

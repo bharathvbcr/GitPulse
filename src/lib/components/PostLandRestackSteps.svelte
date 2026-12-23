@@ -7,6 +7,7 @@
     canRestack,
     restackStatusLabel,
     restackStatusTone,
+    withUnseenShown,
     type PostLandRestackStep,
   } from "../workbench/postLandRestack";
 
@@ -26,7 +27,7 @@
 
 {#each steps as step (step.branch)}
   <div class="flex flex-wrap items-center justify-between gap-1 text-micro" data-testid="restack-step">
-    <span class="font-mono truncate">{step.branch} → {step.onto}</span>
+    <span class="font-mono truncate">{withUnseenShown(`${step.branch} → ${step.onto}`)}</span>
     <span class="flex items-center gap-1.5 shrink-0">
       {#if step.new_tip && step.new_tip !== step.old_tip}
         <span class="font-mono text-textMuted" title={`${step.old_tip} → ${step.new_tip}`}>
@@ -42,7 +43,7 @@
           data-variant="ghost"
           disabled={busy !== null || unavailable !== null}
           title={unavailable ?? undefined}
-          aria-label={`Restack ${step.branch} onto ${step.onto}`}
+          aria-label={withUnseenShown(`Restack ${step.branch} onto ${step.onto}`)}
           data-testid="restack-step-btn"
           onclick={() => onrestack(step)}
         >
@@ -52,6 +53,6 @@
     </span>
   </div>
   {#if step.note}
-    <div class="text-micro text-textMuted">{step.note}</div>
+    <div class="text-micro text-textMuted">{withUnseenShown(step.note)}</div>
   {/if}
 {/each}

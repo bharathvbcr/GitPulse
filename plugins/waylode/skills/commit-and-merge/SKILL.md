@@ -220,7 +220,7 @@ Choose the Waylode landing tool matching your batch size — both default to pre
    - Guards `gitpulse.lockedBranch` and `archive/**` automatically and writes a backup ref (`refs/gitpulse/backups/<branch>-<ts>`) before any destructive ref move.
    - Both tools serialize under `<common>/gitpulse/mutation.lock` (`flock`), record `land_identities` (`(target_ref, source_oid) -> landed_oid`, `revertOf`-aware) in `.devcouncil/ledger.sqlite`, and advance checkouts holding `<default>` via `git read-tree -m -u` while preserving strictly disjoint uncommitted edits and failing closed on all 5 data-loss guards (APFS case-folding, existing/ignored destination paths, `160000` gitlinks, untruncated dirty scan, per-holder `index.lock`/repo-op checks, and `pre_cached_digest` rollback).
 3. **Restack remaining stacked children (optional, non-locked only):**
-   - If a lower branch in a stack landed and an unmerged, non-locked child branch was stacked on it (`waylode_stack_info`), call `waylode_stack_restack` (`branch`, `onto: <default>`, `fork_point: <old parent tip>`) for a proposal: which branches would move, which stay, and why. It changes nothing. Show it to the owner, who can run it with the Restack button in the Stack view.
+   - If a lower branch in a stack landed and an unmerged, non-locked child branch was stacked on it (`waylode_stack_info`), call `waylode_stack_restack` (`branch`, `onto: <default>`, `fork_point: <old parent tip>`) for a proposal; it changes nothing. The owner runs it: Stack view, "Restack onto…", paste `proposal`.
 4. **If `waylode_worktree_merge` / `waylode_worktree_merge_batch` is unavailable or `refs/heads/<default>` moved since verification:**
    - Re-verify if `git rev-parse <new>^{tree}` differs from the verified tree.
    - Manual fallback without `LandQueue`:
@@ -260,7 +260,7 @@ Write `commit-and-merge-<stamp>.md` to `"$(git rev-parse --path-format=absolute 
 - the commits made, with their worktrees;
 - the plan as approved;
 - what merged (and whether via `waylode_worktree_merge_batch` or `waylode_worktree_merge`), with the default branch's old and new tip;
-- any stacked branches that still need a restack (`waylode_stack_restack` proposes it; the owner runs it);
+- any stacked branches that still need a restack, which the owner runs;
 - what was deferred or left out, and why;
 - the locked-in branches, each with its reason;
 - the backups and deletions;

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Commands for what happens to stacked branches after a landing: the person's
-//! setting, the record of automatic restacks, and undoing one.
+//! setting, the record of restacks, and undoing one.
 
 use super::policy::{guard_argv, VerdictFold};
 use super::*;
@@ -26,13 +26,13 @@ pub(super) fn worktree_free(
     }
 }
 
-/// The recorded automatic restacks, newest first.
+/// The recorded restacks, newest first.
 #[tauri::command(async)]
 pub async fn cmd_post_land_restacks(repo_path: String) -> Result<Vec<RestackRecord>, IpcError> {
     off_thread(move || post_land_restack::records(&crate::engine::validate_repo(&repo_path)?)).await
 }
 
-/// Puts the branches of one automatic restack back, except those that moved since.
+/// Puts the branches of one restack back, except those that moved since.
 #[tauri::command(async)]
 pub async fn cmd_undo_post_land_restack(
     repo_path: String,
@@ -44,7 +44,7 @@ pub async fn cmd_undo_post_land_restack(
         let repo = crate::engine::validate_repo(&repo_path)?;
         let fold = VerdictFold::default();
         let checks = Checks {
-            gate: &|argv| guard_argv(&repo_path, &argv.line()).map(|verdict| fold.record(verdict)),
+            gate: &|argv| guard_argv(&repo_path, argv).map(|verdict| fold.record(verdict)),
             worktree_free: &|path| worktree_free(&workbench, &repo_path, path),
         };
         let output = post_land_restack::undo(&repo_path, &repo, &id, &checks)?;
@@ -69,7 +69,9 @@ pub async fn cmd_acknowledge_post_land_restack(
 }
 
 /// Saves the person's own choice. Turning on "auto" is confirmed in a system
-/// dialog, so no page and no agent can do it alone. Returns what is saved.
+/// dialog, so no page and no tool of an agent can do it alone. A program that runs
+/// as the person can still write `tools.json` itself; nothing here stops that.
+/// Returns what is saved.
 #[tauri::command(async)]
 pub async fn cmd_set_post_land_restack(
     mode: PostLandRestackMode,

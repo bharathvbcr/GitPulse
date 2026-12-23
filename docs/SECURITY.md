@@ -205,7 +205,10 @@ flowchart TD
     one bounded plain read of the stack metadata file, and runs no repository
     program (owner decision, 2026-11-30); `waylode_stack_restack` is
     read-only too, since it only proposes a restack, but still needs the approval, so
-    it is refused. Refused with
+    it is refused. No tool rewrites a stack or saves the person's choice about it
+    (`land_queue.post_land_restack` in `tools.json`), and turning on `auto` in the app
+    asks in a system dialog. A program that runs as the person can still write that
+    file, as it can any other. Refused with
     `untrusted_repository`: the task board's reads, `waylode_list_tasks` and
     `waylode_get_task`, so a task read does not answer here even though it is
     read-only. On a machine with no task board at all, those two answer "no

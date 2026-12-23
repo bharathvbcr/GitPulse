@@ -1311,3 +1311,55 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
 #[cfg(all(feature = "gui", unix, not(target_os = "macos")))]
 static UNIX_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
     std::sync::OnceLock::new();
+
+#[cfg(all(test, feature = "gui"))]
+mod train_event_tests {
+    use super::*;
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+    use tauri::Listener as _;
+
+    /// What the app attaches is the queue: sending comes back while the window's
+    /// listener is still stuck in the event, and the event does arrive.
+    #[test]
+    fn the_app_attaches_a_queue_in_front_of_its_window() {
+        const REPO: &str = "/attach-land-queue-event-sink-test";
+        let app = tauri::test::mock_builder().build(context()).unwrap();
+        let (release, go_on) = mpsc::channel::<()>();
+        let (seen, events) = mpsc::channel();
+        let go_on = Mutex::new(go_on);
+        app.listen(engine::land_queue::LAND_QUEUE_TRAIN_EVENT, move |event| {
+            // Another test may use the shared queue meanwhile.
+            if !event.payload().contains(REPO) {
+                return;
+            }
+            let _ = go_on.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            let _ = seen.send(event.payload().to_string());
+        });
+        attach_land_queue_event_sink(app.handle());
+        let queue = engine::land_queue::global_land_queue();
+        queue.send_event(engine::land_queue::LandQueueTrainEvent {
+            repo_path: REPO.to_string(),
+            repo_key: format!("{REPO}/.git"),
+            target_branch: "main".to_string(),
+            transition: "idle".to_string(),
+            active: false,
+            effective_depth: 1,
+            configured_depth: 1,
+            governor_clamp_reason: None,
+            speculative_train_hits: 0,
+            train_invalidations: 0,
+            bisection_steps: 0,
+            tree_verify_cache_hits: 0,
+            cas_attempts: 0,
+            slots: Vec::new(),
+            timestamp_ms: 1,
+        });
+        let early = events.try_recv();
+        release.send(()).unwrap();
+        let arrived = events.recv_timeout(Duration::from_secs(30));
+        queue.set_event_sink(None);
+        assert!(early.is_err(), "the sender waited for the listener");
+        assert!(arrived.unwrap().contains(REPO));
+    }
+}

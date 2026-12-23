@@ -6081,8 +6081,9 @@ pub enum FirstParentChain {
     /// consecutive pairs are first-parent edges.
     Reached(Vec<String>),
     /// The chain ended at a root commit without meeting a stop id: a settled
-    /// "no discoverable base", never a fabricated root.
-    Rooted,
+    /// "no discoverable base", never a fabricated root. Oldest-first ids from that
+    /// root commit up to the tip.
+    Rooted(Vec<String>),
     /// The pass ended (commit cap) before this chain did: unknown, not rooted.
     Unfinished,
 }
@@ -6106,7 +6107,10 @@ impl FirstParentPass {
         while walked.len() <= self.parents.len() {
             match self.parents.get(at) {
                 None => return FirstParentChain::Unfinished,
-                Some(None) => return FirstParentChain::Rooted,
+                Some(None) => {
+                    walked.reverse();
+                    return FirstParentChain::Rooted(walked);
+                }
                 Some(Some(parent)) => {
                     walked.push(parent.clone());
                     if stop_at.contains(parent) {

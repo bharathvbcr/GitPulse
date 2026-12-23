@@ -124,7 +124,7 @@ For each pull request in the approved order:
 
 1. `git fetch origin`.
 2. Fast-forward the local default branch only if it has no local-only commits (`git rev-list --count origin/<default>..<default>` is 0). Do it the way `waylode:commit-and-merge` step 5 lands (compare-and-swap, or `--ff-only` in its checkout). Otherwise report the divergence and leave it.
-3. **Local stacked branches.** If any local unmerged, non-locked branch was stacked on a merged PR head, show what restacking it onto `<default>` would do with `waylode_stack_restack`; it changes nothing, and the owner runs it with the Restack button (or leave it for `waylode:worktrees`).
+3. **Local stacked branches.** If any local unmerged, non-locked branch was stacked on a merged PR head, show what restacking it onto `<default>` would do with `waylode_stack_restack`; it changes nothing, and the owner runs it by pasting `proposal` into "Restack onto…" in the Stack view (or leave it for `waylode:worktrees`).
 4. **Cards.** For each card on the board (`waylode_list_tasks`) whose branch or pull request merged:
    - check the work is on the remote default branch with `waylode_landed`, using `base: origin/<default>`;
    - move the card with `waylode_complete_task`, with the pull request number in the summary. Done is evidence-gated, so a card may land in review instead; say which.

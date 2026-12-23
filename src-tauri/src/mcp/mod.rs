@@ -5595,7 +5595,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_stack_restack",
             "Propose restacking a stacked branch onto its updated parent",
-            "Proposal only: changes nothing. Computes the fork point (or uses explicit fork_point) and answers with the branches a restack onto `onto` would move, the ones it would leave where they are, and why. `warnings` names commits that would not be copied and signatures that would be lost: show them to the person. The person can run it with the Restack button in Waylode's Stack view; an agent cannot. An error is the reason the restack would be refused, such as a merge commit, a locked branch, a branch that is already pushed, or a Git older than 2.53",
+            "Proposal only: changes nothing. Computes the fork point (or uses explicit fork_point) and answers with the branches a restack onto `onto` would move, with everything stacked above `branch`, the ones it would leave where they are, and why. `warnings` names commits that would not be copied and signatures that would be lost: show them to the person. To run it, the person pastes `proposal` into \"Restack onto…\" in Waylode's Stack view; an agent cannot. An error is the reason the restack would be refused, such as a merge commit, a locked branch, a branch that is already pushed, or a Git older than 2.53",
             StackRestackArgs::properties(),
             &StackRestackArgs::required(),
             json!({
@@ -5607,6 +5607,7 @@ fn build_tools() -> Vec<Value> {
                     "onto": { "type": "string" },
                     "upstream": { "type": "string" },
                     "changed": { "type": "boolean" },
+                    "proposal": { "type": ["string", "null"] },
                     "would_move": {
                         "type": "array",
                         "items": {
@@ -5632,7 +5633,7 @@ fn build_tools() -> Vec<Value> {
                     "warnings": { "type": "array", "items": { "type": "string" } },
                     "output": { "type": "string" }
                 },
-                "required": ["ok", "repo_path", "branch", "onto", "upstream", "changed", "would_move", "left_out", "warnings", "output"]
+                "required": ["ok", "repo_path", "branch", "onto", "upstream", "changed", "proposal", "would_move", "left_out", "warnings", "output"]
             }),
         ),
         destructive_tool(
@@ -9826,10 +9827,18 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                                         wt_path, false,
                                     );
                                     match route.guard(&a.repo_path, &rm_argv.line()) {
-                                        Ok(_) => match crate::engine::worktree::remove_worktree(
+                                        // An agent's session is asked about above. This
+                                        // is anything else: a server, a shell, a build.
+                                        Ok(_) => match crate::engine::worktree::remove_worktree_after_check(
                                             &a.repo_path,
                                             wt_path,
-                                            false,
+                                            &mut |at| {
+                                                let at = std::path::Path::new(at);
+                                                match crate::engine::worktree::live_process_refusal(at) {
+                                                    Some(why) => Err(format!("The worktree was kept: {why}").into()),
+                                                    None => Ok(()),
+                                                }
+                                            },
                                         ) {
                                             Ok(_) => worktree_removed = true,
                                             Err(err) => {
@@ -10376,17 +10385,21 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
     }
 }
 
-fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
-    // Owner decision (2026-11-30): a stack read answers for an inert
-    // repository. Everything below is a Git read (`list_branches`, the commit
-    // history, the config list: each admits `require_git_safe`) or the bounded
-    // plain read of `<common>/gitpulse/stacks.json`, which refuses a symlink or
-    // non-regular file and creates nothing. `waylode_stack_restack` reads
-    // too, but was not part of that decision and still needs the approval.
-    let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
-        .map_err(CommandError::into_message)?;
-    let branches = crate::engine::GitReader::list_branches(&a.repo_path)
-        .map_err(CommandError::into_message)?;
+/// How many commits a stack is read from here.
+const STACK_COMMITS: usize = 500;
+
+/// The branch stack as this server reads it.
+struct StackRead {
+    nodes: Vec<crate::stack::StackedBranchNode>,
+    default_branch: String,
+    total_branches: usize,
+    /// There may be more commits than were read, and stacks further down.
+    cut_short: bool,
+}
+
+fn stack_for(repo_path: &str, repo: &std::path::Path) -> Result<StackRead, String> {
+    let branches =
+        crate::engine::GitReader::list_branches(repo_path).map_err(CommandError::into_message)?;
     let locals: Vec<_> = branches.iter().filter(|b| !b.is_remote).collect();
     let default_branch = locals
         .iter()
@@ -10399,26 +10412,52 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
     for b in &locals {
         branch_tips.insert(b.name.clone(), b.tip_commit_id.clone());
     }
-    let raw_commits =
-        crate::engine::GitReader::read_commit_history(&a.repo_path, 500, None).unwrap_or_default();
+    // A repository without a branch has no history to read. Any other failure is one:
+    // "no commits" would read as "nothing is stacked".
+    let raw_commits = if locals.is_empty() {
+        Vec::new()
+    } else {
+        crate::engine::GitReader::read_commit_history(repo_path, STACK_COMMITS, None)
+            .map_err(CommandError::into_message)?
+    };
+    let cut_short = raw_commits.len() >= STACK_COMMITS;
     let mut commit_parents = std::collections::HashMap::new();
     for c in raw_commits {
         commit_parents.insert(c.id, c.parent_ids);
     }
 
-    let mut persisted_meta = crate::engine::git_reader::config_snapshot(&repo)
+    let mut persisted_meta = crate::engine::git_reader::config_snapshot(repo)
         .map(|cfg| crate::stack::parse_stack_metadata_from_config(&cfg))
-        .unwrap_or_default();
-    if let Ok(json_meta) = crate::engine::GitWriter::read_stack_metadata(&repo) {
-        persisted_meta.extend(json_meta);
-    }
+        .map_err(CommandError::into_message)?;
+    persisted_meta.extend(
+        crate::engine::GitWriter::read_stack_metadata(repo).map_err(CommandError::into_message)?,
+    );
 
-    let mut nodes = crate::stack::StackTreeEngine::build_stack_hierarchy_with_metadata(
+    let nodes = crate::stack::StackTreeEngine::build_stack_hierarchy_with_metadata(
         &branch_tips,
         &commit_parents,
         &default_branch,
         &persisted_meta,
     );
+    Ok(StackRead {
+        nodes,
+        default_branch,
+        total_branches: locals.len(),
+        cut_short,
+    })
+}
+
+fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
+    // Owner decision (2026-11-30): a stack read answers for an inert
+    // repository. Everything below is a Git read (`list_branches`, the commit
+    // history, the config list: each admits `require_git_safe`) or the bounded
+    // plain read of `<common>/gitpulse/stacks.json`, which refuses a symlink or
+    // non-regular file and creates nothing. `waylode_stack_restack` reads
+    // too, but was not part of that decision and still needs the approval.
+    let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    let stack = stack_for(&a.repo_path, &repo)?;
+    let mut nodes = stack.nodes;
 
     if let Some(filter_branch) = a.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -10448,19 +10487,19 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
         nodes.retain(|n| keep.contains(&n.branch_name));
     }
 
-    let total_branches = locals.len();
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
-        "default_branch": default_branch,
-        "total_branches": total_branches,
+        "default_branch": stack.default_branch,
+        "total_branches": stack.total_branches,
         "truncated": false,
         "nodes": nodes,
     }))
 }
 
-/// Answers with what the Restack button would do. An agent does not rewrite
-/// branches here: the person decides and presses the button. It is read-only, and
+/// Answers with what a restack would do, and with the line the person pastes to do
+/// it. An agent does not rewrite branches here, and when it is refused it gets the
+/// reason without the commands a person could use instead. It is read-only, and
 /// needs the repository approved as it did when it wrote.
 fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
@@ -10469,35 +10508,70 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
         crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
     crate::engine::git_writer::validate_ref_name(&a.branch).map_err(CommandError::into_message)?;
     crate::engine::git_writer::validate_ref_name(&a.onto).map_err(CommandError::into_message)?;
-    let upstream = crate::engine::GitWriter::prepare_restack(
+    let read = stack_for(&a.repo_path, &repo)?;
+    let breadcrumb =
+        crate::stack::StackTreeEngine::get_ancestry_breadcrumbs(&read.nodes, &a.branch);
+    let stack = crate::stack::StackHierarchyPayload {
+        nodes: read.nodes,
+        default_branch: read.default_branch,
+        breadcrumb,
+        unresolved_branches: 0,
+        walk_incomplete: read.cut_short,
+    };
+    // What the person's dialog plans too, with everything stacked above.
+    let plans = crate::engine::stack_restack::plan_with_above(
         &repo,
+        &stack,
         &a.branch,
         &a.onto,
         a.fork_point.as_deref(),
     )
-    .map_err(CommandError::into_message)?;
-    let plan = crate::engine::stack_restack::plan(&repo, &a.branch, &a.onto, &upstream)
-        .map_err(CommandError::into_message)?;
-    let output = if plan.moves.is_empty() {
-        format!("Nothing to do: '{}' is already on '{}'.", a.branch, a.onto)
-    } else {
-        format!(
-            "Nothing was changed. This is what restacking would do. The person can run it with \
-             the Restack button on '{}' in Waylode's Stack view; it checks again whether every \
-             branch may move.",
-            a.branch
-        )
+    .map_err(|refused| crate::engine::restack_facts::reason_only(&refused.into_message()))?;
+    let mut warnings: Vec<String> = plans
+        .iter()
+        .filter(|plan| plan.only_moves_along())
+        .map(|plan| {
+            format!(
+                "'{}' has nothing of its own and would become the same as '{}'. If it is a \
+                 backup, it no longer keeps the old version afterwards.",
+                plan.branch, plan.onto
+            )
+        })
+        .collect();
+    for warning in plans.iter().flat_map(|plan| &plan.warnings) {
+        if !warnings.contains(warning) {
+            warnings.push(warning.clone());
+        }
+    }
+    let would_move: Vec<_> = plans.iter().flat_map(|plan| &plan.moves).collect();
+    let left_out: Vec<_> = plans.iter().flat_map(|plan| &plan.left_out).collect();
+    let base = &plans[0].base;
+    let proposal =
+        (!would_move.is_empty()).then(|| format!("{} onto {} after {base}", a.branch, a.onto));
+    let output = match &proposal {
+        None => format!("Nothing to do: '{}' is already on '{}'.", a.branch, a.onto),
+        Some(line) => {
+            let names: Vec<&str> = would_move.iter().map(|step| step.branch.as_str()).collect();
+            format!(
+                "Nothing was changed. This would move {}. To do it, the person opens the Stack \
+                 view in Waylode, presses \"Restack onto…\" and pastes this line: {line}. \
+                 Waylode then shows the plan again and asks before it moves anything. The \
+                 Restack button on a branch there does not take over this proposal.",
+                names.join(", ")
+            )
+        }
     };
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
         "branch": a.branch,
         "onto": a.onto,
-        "upstream": upstream,
+        "upstream": base,
         "changed": false,
-        "would_move": plan.moves,
-        "left_out": plan.left_out,
-        "warnings": plan.warnings,
+        "proposal": proposal,
+        "would_move": would_move,
+        "left_out": left_out,
+        "warnings": warnings,
         "output": output,
     }))
 }
@@ -12181,6 +12255,48 @@ mod tests {
         (dir, repo)
     }
 
+    /// The person's dialog takes a full commit only, so a proposal has one whatever the
+    /// agent gave. And a stack that cannot be read is an error, not an empty stack.
+    #[test]
+    fn a_restack_proposal_is_complete_and_a_failed_read_is_no_empty_stack() {
+        let dir = crate::test_support::git_repo();
+        let git = |args: &[&str]| crate::engine::git_cli::git_text(dir.path(), args).unwrap();
+        git(&["config", "user.name", "T"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["checkout", "-q", "-B", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base = git(&["rev-parse", "main"]).trim().to_string();
+        for branch in ["feat/a", "main"] {
+            git(&["checkout", "-q", "-B", branch, &base]);
+            std::fs::write(dir.path().join(branch.replace('/', "-")), branch).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", branch]);
+        }
+        crate::test_support::trust_repo(dir.path());
+        let repo_path = dir.path().to_str().unwrap();
+        let ask = |fork_point: &str| {
+            let args = json!({
+                "repo_path": repo_path,
+                "branch": "feat/a",
+                "onto": "main",
+                "fork_point": fork_point,
+            });
+            handle_stack_restack(serde_json::from_value(args).unwrap())
+        };
+        let proposed = ask(&base[..10]).unwrap();
+        assert_eq!(
+            proposed["proposal"],
+            json!(format!("feat/a onto main after {base}"))
+        );
+
+        let gitpulse = dir.path().join(".git/gitpulse");
+        std::fs::create_dir_all(&gitpulse).unwrap();
+        std::fs::write(gitpulse.join("stacks.json"), "not json").unwrap();
+        ask(&base).unwrap_err();
+        let args = json!({ "repo_path": repo_path });
+        handle_stack_info(serde_json::from_value(args).unwrap()).unwrap_err();
+    }
+
     /// A resource `uri` is echoed in the document and in every error about it,
     /// so one the size of the frame could never be answered. It is refused at
     /// the boundary, by size, without echoing it.
@@ -12766,6 +12882,10 @@ mod tests {
         (
             "waylode_land_proposals",
             "no fixture repository holds a conflict resolution proposal; bounds are held by land_proposals engine tests",
+        ),
+        (
+            "waylode_stack_restack",
+            "asked without the branch it needs, so it refuses before any plan; what a proposal lists is held by the stack_restack tests",
         ),
         (
             "waylode_checkpoint_restore",
@@ -19791,6 +19911,51 @@ mod tests {
             assert_eq!(outcome["branch_deleted"], removed, "{path}: {out}");
             assert_eq!(std::path::Path::new(path).is_dir(), !removed, "{out}");
         }
+    }
+
+    /// Only agents and their claims were asked about, so a server or a shell in the
+    /// worktree lost its folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_batch_keeps_a_landed_worktree_that_a_process_works_in() {
+        let (_sandbox, repo) = honesty_repo();
+        git_ok(&["-C", &repo, "branch", "scratch/target"]);
+        let lane = create_lane(&repo, "feat/landed");
+        std::fs::write(std::path::Path::new(&lane).join("landed.txt"), "x").unwrap();
+        git_ok(&["-C", &lane, "add", "landed.txt"]);
+        git_ok(&["-C", &lane, "commit", "-q", "-m", "landed"]);
+        let child = std::process::Command::new("cat")
+            .current_dir(&lane)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn_locked()
+            .unwrap();
+        let pid = child.id();
+        let land = || {
+            let (err, out) = tool_json(
+                "waylode_worktree_merge_batch",
+                json!({
+                    "repo_path": repo,
+                    "target_branch": "scratch/target",
+                    "remove_worktrees": true,
+                    "lanes": [{
+                        "branch": "feat/landed",
+                        "worktree_path": lane,
+                        "verify_in_scratch": false,
+                    }],
+                }),
+            );
+            assert!(!err, "{out}");
+            out["outcomes"][0].clone()
+        };
+        let kept = land();
+        assert!(stop(child), "it was not touched: {kept}");
+        assert_eq!(kept["ok"], true, "{kept}");
+        assert_eq!(kept["worktree_removed"], false, "{kept}");
+        assert_eq!(kept["branch_deleted"], false, "{kept}");
+        assert!(kept.to_string().contains(&pid.to_string()), "{kept}");
+        assert!(std::path::Path::new(&lane).is_dir(), "{kept}");
+        assert_eq!(land()["worktree_removed"], true);
     }
 
     #[test]

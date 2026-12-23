@@ -992,14 +992,9 @@ pub(super) fn revalidate(saved: &Value) -> Result<(), WorkbenchError> {
     if saved["item"].get("head_ref").is_none() || checkout(&recorded.cwd)? != recorded {
         return Err(WorkbenchError::new("checkout_changed", "The checkout, Git directories, branch or commit changed after preparation. Prepare a new attempt."));
     }
-    match held {
-        Ok(None) => Ok(()),
-        Ok(Some(why)) => Err(WorkbenchError::new("branch_held", why)),
-        Err(error) => {
-            // Preparing it was refused for this, unless a person overrode it.
-            log::warn!(target: "workbench", "starting without knowing of a restack: {}", error.message());
-            Ok(())
-        }
+    match held.map_err(|error| unavailable(error.into_message()))? {
+        None => Ok(()),
+        Some(why) => Err(WorkbenchError::new("branch_held", why)),
     }
 }
 
@@ -1250,7 +1245,8 @@ mod tests {
         let blocked_root = blocked.path().join("repo");
         init(&blocked_root);
         commit(&blocked_root);
-        std::fs::write(blocked_root.join(".git").join("gitpulse"), b"x").unwrap();
+        let gitpulse = blocked_root.join(".git").join("gitpulse");
+        std::fs::write(&gitpulse, b"x").unwrap();
         let blocked_state = host(&blocked.path().join("profile.sqlite"));
         blocked_state
             .register(blocked_root.to_str().unwrap(), "repo", "register")
@@ -1270,17 +1266,26 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
-        // Unwritable `.git/gitpulse` store now fails closed in preflight
-        // instead of swallowing the error, while explicit override still
-        // allows preparation and logs a warning if claim recording fails.
-        let failed = blocked_state
-            .request_from_app("runs.prepare_terminal", &prepare(&blocked_root).to_string())
-            .unwrap_err();
-        assert_eq!(failed.code, "preflight_error");
         let mut overridden = prepare(&blocked_root);
         overridden["id"] = json!("run-override-blocked-store");
         overridden["request_id"] = json!("prepare-override-blocked-store");
         overridden["override_conflicts"] = json!(true);
+        // With a file in place of `.git/gitpulse` nobody can tell whether a restack
+        // holds the branch, and an override does not answer that. It used to.
+        for asked in [&prepare(&blocked_root), &overridden] {
+            let failed = blocked_state
+                .request_from_app("runs.prepare_terminal", &asked.to_string())
+                .unwrap_err();
+            assert_eq!(failed.code, "branch_held", "{}", failed.message);
+        }
+        // Claims that can be neither read nor written fail closed in preflight. That an
+        // explicit override lifts, and it logs a warning when recording them fails.
+        std::fs::remove_file(&gitpulse).unwrap();
+        std::fs::create_dir_all(gitpulse.join("file-claims.jsonl")).unwrap();
+        let failed = blocked_state
+            .request_from_app("runs.prepare_terminal", &prepare(&blocked_root).to_string())
+            .unwrap_err();
+        assert_eq!(failed.code, "preflight_degraded", "{}", failed.message);
         let still = blocked_state
             .request_from_app("runs.prepare_terminal", &overridden.to_string())
             .unwrap();
@@ -1644,6 +1649,14 @@ mod tests {
             "prepared"
         );
         drop(hold);
+        // Holds that cannot be read may be on this branch.
+        let holds = root.join(".git/gitpulse/lanes/restack-holds.json");
+        let readable = std::fs::read(&holds).unwrap();
+        std::fs::write(&holds, b"not json").unwrap();
+        let refused = state.request("runs.claim", claim).unwrap_err();
+        assert_eq!(refused.code, "branch_held", "{}", refused.message);
+        assert!(refused.message.contains("try again"), "{}", refused.message);
+        std::fs::write(&holds, readable).unwrap();
         assert_eq!(
             state.request("runs.claim", claim).unwrap()["item"]["state"],
             "starting"

@@ -15,7 +15,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { isTauri } from "@tauri-apps/api/core";
-  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { listen } from "@tauri-apps/api/event";
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
@@ -63,13 +63,16 @@
     type MergeQueuePlanReport,
     type WorktreeMergeBatchResult,
   } from "../workbench/attemptWorktree";
+  import { watchLandQueue, type LandQueueWatch } from "../workbench/landQueueWatch";
   import {
     askAndRestack,
     describeLeftOut,
-    describeMoved,
+    describeRestacks,
+    describeUndo,
     RESTACK_MODE_EXPLAINED,
     restacksToShow,
     withRestacked,
+    withUnseenShown,
     type RestackRecord,
     type PostLandRestackStep,
     type StackRestackPlan,
@@ -214,6 +217,7 @@
   let batchConfirm = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
   let trainStatus = $state<LandQueueStatusSnapshot | null>(null);
+  let landQueueWatch: LandQueueWatch | null = null;
   /** What the setting comes to in this repository; a live event does not carry it. */
   let restackModeHere = $state("");
   let restackBusy = $state<string | null>(null);
@@ -362,7 +366,7 @@
       if (!guard.isLive()) return;
       worktrees = next;
       await Promise.all([loadTaskState(repo, next, guard), loadLaneRuns(next, guard)]);
-      void hydrateLandQueueStatus(repo, guard);
+      void landQueueWatch?.refresh();
       void loadRestacks(repo, guard);
     } catch (err: unknown) {
       if (!guard.isLive()) return;
@@ -374,39 +378,24 @@
 
   $effect(() => {
     const repo = $currentRepoPath;
-    if (!repo || !isTauri()) return;
-    let disposed = false;
-    let unlisten: UnlistenFn | null = null;
-    void listen<LandQueueTrainEvent>(LAND_QUEUE_TRAIN_EVENT, (ev) => {
-      if (disposed) return;
-      const payload = ev.payload;
-      if (!payload || !sameRepo(payload.repo_path, repo, { caseInsensitive: isCaseInsensitiveFs() })) return;
-      trainStatus = { ...payload, post_land_restack_mode: "" };
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
+    if (!repo) return;
+    const watch = watchLandQueue({
+      listen: (handler) =>
+        isTauri()
+          ? listen<LandQueueTrainEvent>(LAND_QUEUE_TRAIN_EVENT, (ev) => handler(ev.payload))
+          : Promise.resolve(() => {}),
+      status: () => invoke<LandQueueStatusSnapshot>("cmd_land_queue_status", { repoPath: repo, targetBranch: null }),
+      show: (status) => {
+        trainStatus = status;
+        restackModeHere = status.post_land_restack_mode;
+      },
+    });
+    landQueueWatch = watch;
     return () => {
-      disposed = true;
-      unlisten?.();
+      watch.stop();
+      if (landQueueWatch === watch) landQueueWatch = null;
     };
   });
-
-  async function hydrateLandQueueStatus(repo: string, guard: AsyncGuard) {
-    try {
-      const snap = await invoke<LandQueueStatusSnapshot>("cmd_land_queue_status", {
-        repoPath: repo,
-        targetBranch: null,
-      });
-      if (!guard.isLive() || $repoStore.currentPath !== repo) return;
-      trainStatus = snap;
-      restackModeHere = snap.post_land_restack_mode;
-    } catch {
-      // Non-fatal: older hosts or mocked tests without cmd_land_queue_status stay idle.
-    }
-  }
 
   /** The setting, and earlier restacks that were interrupted or can be undone. */
   async function loadRestacks(repo: string, guard: AsyncGuard) {
@@ -1142,29 +1131,32 @@
     restackLeftOut = null;
     const failed: { outcome?: MutationOutcome } = {};
     try {
-      const request = { branch: step.branch, onto: step.onto, fork_point: step.fork_point };
-      const asked = await askAndRestack([request], {
-        plan: (requests) => invoke<StackRestackPlan[]>("cmd_plan_restack", { repoPath: repo, requests }),
+      const { branch, onto, fork_point: forkPoint } = step;
+      const asked = await askAndRestack({
+        plan: () =>
+          invoke<StackRestackPlan[]>("cmd_plan_restack", { repoPath: repo, branch, onto, forkPoint, above: false }),
         confirm: async (message, branches) => {
           const agreed = await askConfirm({
             title: "Restack branch",
-            message: step.note ? `${message}\n\n${step.branch}: ${step.note}.` : message,
+            message: step.note ? `${message}\n\n${withUnseenShown(`${step.branch}: ${step.note}`)}.` : message,
             confirmLabel: branches === 1 ? "Restack" : `Restack ${branches} branches`,
           });
           return agreed && tabScope.isCurrent(epoch);
         },
-        restack: async (request, agreed) => {
-          const outcome = await repoStore.restackBranch(request, agreed, target, true);
+        restack: async (plan, agreed) => {
+          const outcome = await repoStore.restackBranch(plan, agreed, target, true);
           if (!outcome.ok) {
             failed.outcome = outcome;
             throw outcome.cause ?? new Error(outcome.error);
           }
-          if (!outcome.output) throw new Error(`Restacking ${request.branch} gave no answer.`);
+          if (!outcome.output) throw new Error(`Restacking ${plan.branch} gave no answer.`);
           return outcome.output;
         },
       });
       if (asked.declined) return;
-      toastStore.success(asked.done.map(describeMoved).join(" "));
+      const told = describeRestacks([], asked.done, null);
+      if (asked.done.some((done) => done.note)) toastStore.warning(told);
+      else toastStore.success(told);
       if (!tabScope.isCurrent(epoch)) return;
       if (batchResult) {
         batchResult = {
@@ -1175,11 +1167,13 @@
       restackLeftOut = describeLeftOut(asked.done.flatMap((done) => done.left_out));
       await load();
     } catch (err: unknown) {
-      const what = `Couldn't restack ${step.branch}`;
+      const what = withUnseenShown(`Couldn't restack ${step.branch}`);
       const { outcome } = failed;
       if (outcome) showRestackFailure(outcome, what, epoch);
       else if (tabScope.isCurrent(epoch)) restackError = `${what}: ${reportPanelError("worktrees", err)}`;
       else toastStore.error(`${what}: ${reportPanelError("worktrees", err)}`);
+      // It can fail after branches moved. The message says so, and the rows have to.
+      if (tabScope.isCurrent(epoch)) await load();
     } finally {
       if (tabScope.isCurrent(epoch)) restackBusy = null;
     }
@@ -1195,9 +1189,11 @@
       const outcome = await repoStore.undoPostLandRestack(id, target, true);
       if (!outcome.ok) return showRestackFailure(outcome, "Couldn't undo the restack", epoch);
       const record = outcome.output;
-      if (record?.undone) toastStore.success("The restack was undone.");
-      else toastStore.warning("Some branches were not put back; each one says why.");
+      const { text, look } = describeUndo(record);
+      if (look) toastStore.warning(text);
+      else toastStore.success(text);
       if (!tabScope.isCurrent(epoch)) return;
+      restackLeftOut = look ? text : null;
       if (record && batchResult?.restack_id === id) {
         batchResult = {
           ...batchResult,
@@ -1728,7 +1724,7 @@
         <span class={record.interrupted ? "text-warn" : "text-textMuted"} role="status">
           {record.interrupted
             ? `Waylode stopped while restacking onto ${record.target_branch}. Nothing was continued.`
-            : `Last automatic restack, onto ${record.target_branch}`}
+            : `Last ${record.by_hand ? "" : "automatic "}restack, onto ${record.target_branch}`}
         </span>
         <span class="flex items-center gap-1">
           <button
@@ -1756,6 +1752,9 @@
         </span>
       </div>
       <PostLandRestackSteps steps={record.steps} />
+      <p class="text-micro text-textMuted">
+        The old commits are kept in <code data-testid="worktrees-restack-backup">{record.snapshot_ref}</code>.
+      </p>
     </div>
   {/each}
 

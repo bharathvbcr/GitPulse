@@ -687,18 +687,22 @@ pub async fn cmd_worktree_merge_batch(
     target_branch: Option<String>,
     lanes: Vec<WorktreeMergeBatchLane>,
     remove_worktrees: Option<bool>,
+    window: tauri::WebviewWindow,
     workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<WorktreeMergeBatchResult, IpcError> {
     let workbench = workbench.inner().clone();
+    let from_main_window = window.label() == "main";
     off_thread(move || {
-        let restack = personal_restack_mode(&repo_path)?;
+        let restack = || {
+            personal_restack_mode(&repo_path).map(|mode| restack_mode_for(from_main_window, mode))
+        };
         worktree_merge_batch_guarded_with_mode(
             &workbench,
             &repo_path,
             target_branch.as_deref(),
             &lanes,
             remove_worktrees.unwrap_or(false),
-            restack,
+            &restack,
             &guard_argv,
         )
     })
@@ -728,6 +732,19 @@ fn personal_restack_mode(
     Ok(crate::engine::land_queue::global_land_queue().resolve_post_land_restack_mode(&repo))
 }
 
+/// A popout can land, too, but it has neither the list of what was restacked nor its
+/// undo. So a landing from there only suggests.
+fn restack_mode_for(
+    from_main_window: bool,
+    mode: crate::engine::land_queue::PostLandRestackMode,
+) -> crate::engine::land_queue::PostLandRestackMode {
+    if from_main_window {
+        mode
+    } else {
+        mode.min(crate::engine::land_queue::PostLandRestackMode::Suggest)
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn worktree_merge_batch_guarded(
     workbench: &crate::workbench::WorkbenchState,
@@ -743,7 +760,7 @@ pub(crate) fn worktree_merge_batch_guarded(
         target_branch,
         lanes,
         remove_worktrees,
-        personal_restack_mode(repo_path)?,
+        &|| personal_restack_mode(repo_path),
         judge,
     )
 }
@@ -754,7 +771,10 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
     target_branch: Option<&str>,
     lanes: &[WorktreeMergeBatchLane],
     remove_worktrees: bool,
-    restack_mode: crate::engine::land_queue::PostLandRestackMode,
+    restack_mode_now: &dyn Fn() -> Result<
+        crate::engine::land_queue::PostLandRestackMode,
+        CommandError,
+    >,
     judge: WorktreeGate<'_>,
 ) -> Result<WorktreeMergeBatchResult, CommandError> {
     if lanes.is_empty() {
@@ -895,6 +915,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
     let depth_info = crate::engine::land_queue::global_land_queue()
         .effective_speculative_depth_with_reason(&repo, &target);
 
+    let restack_mode = restack_mode_now()?;
     // Read before any ref moves, any worktree goes and any branch is deleted.
     let stack = if restack_mode == crate::engine::land_queue::PostLandRestackMode::Off {
         Ok(Vec::new())
@@ -990,6 +1011,11 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
         }
     }
 
+    // A landing can take long, and somebody may have turned it down meanwhile. Never
+    // up: with "off" the stack was not read. When it cannot be read any more, nothing
+    // is rewritten unasked.
+    let restack_mode = restack_mode
+        .min(restack_mode_now().unwrap_or(crate::engine::land_queue::PostLandRestackMode::Suggest));
     // Before the landed branches go: they show where the others were cut.
     let restacked = crate::engine::post_land_restack::after_landing(
         repo_path,
@@ -999,7 +1025,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
         stack,
         &landed_branches,
         &crate::engine::post_land_restack::Checks {
-            gate: &|argv| judge(repo_path, &argv.line()).map(|verdict| fold.record(verdict)),
+            gate: &|argv| judge(repo_path, argv).map(|verdict| fold.record(verdict)),
             worktree_free: &|path| super::restack::worktree_free(workbench, repo_path, path),
         },
     );
@@ -1010,6 +1036,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
             let Some(outcome) = outcomes[idx].as_mut() else {
                 continue;
             };
+            // These are asked here, after the restack, which may have taken a while.
             let kept = crate::harness::branch_protection::lane_hold(
                 std::path::Path::new(repo_path),
                 &outcome.branch,
@@ -1028,7 +1055,6 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                 continue;
             }
             let mut safe_to_delete_branch = true;
-            // Asked here, after the restack, which may have taken a while.
             let landed_oid = outcome.source_oid.clone().unwrap_or_default();
             if let Err(moved) =
                 GitWriter::landed_branch_unmoved(&repo, &outcome.branch, &landed_oid)
@@ -1061,8 +1087,14 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                     match judge(repo_path, &remove_argv.line()) {
                         Ok(v) => {
                             fold.record(v);
-                            match crate::engine::worktree::remove_worktree(
-                                repo_path, wt_path, false,
+                            // It was free before the landing. Somebody can have started
+                            // to work in it since, and it may have files git ignores.
+                            match crate::engine::worktree::remove_worktree_after_check(
+                                repo_path,
+                                wt_path,
+                                &mut |at| {
+                                    workbench.refuse_if_in_use(at).map_err(CommandError::from)
+                                },
                             ) {
                                 Ok(_) => outcome.worktree_removed = true,
                                 Err(err) => {
@@ -2577,6 +2609,79 @@ mod tests {
         }
     }
 
+    /// The worktree was free when the landing began. A program that is started in it
+    /// afterwards used to lose its folder, and what git ignores in there with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_landed_worktree_that_is_in_use_by_now_is_kept() {
+        use crate::procguard::LockedSpawn as _;
+        use crate::test_support::git_in;
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        let root = repo.to_str().unwrap();
+        git_in(repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git_in(repo, &["checkout", "-q", "-b", "scratch/target"]);
+        std::fs::write(repo.join(".git/info/exclude"), "kept.log\n").unwrap();
+        let lanes = tempfile::tempdir().unwrap();
+        let at = lanes.path().join("landed");
+        let path = at.to_str().unwrap().to_string();
+        git_in(repo, &["worktree", "add", "-q", "-b", "landed", &path]);
+        std::fs::write(at.join("landed.txt"), "x").unwrap();
+        git_in(&at, &["add", "landed.txt"]);
+        git_in(&at, &["commit", "-q", "-m", "landed"]);
+        std::fs::write(at.join("kept.log"), "only here").unwrap();
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let lane = WorktreeMergeBatchLane {
+            worktree_path: Some(path),
+            branch: "landed".to_string(),
+            source_oid: None,
+            squash: None,
+            commit_message: None,
+            hot_files: None,
+            verify_in_scratch: Some(false),
+        };
+        // Works in the worktree from the last question before its removal on, until
+        // its input closes.
+        let program = std::cell::RefCell::new(None);
+        let land = |start: bool| {
+            let res = worktree_merge_batch_guarded(
+                &workbench,
+                root,
+                Some("scratch/target"),
+                std::slice::from_ref(&lane),
+                true,
+                &|r, argv| {
+                    let removes = argv.windows(2).any(|two| two == ["worktree", "remove"]);
+                    if start && removes {
+                        let child = std::process::Command::new("cat")
+                            .current_dir(&at)
+                            .stdin(std::process::Stdio::piped())
+                            .stdout(std::process::Stdio::null())
+                            .spawn_locked()
+                            .unwrap();
+                        *program.borrow_mut() = Some(child);
+                    }
+                    crate::harness::guard_argv(r, argv)
+                },
+            );
+            res.expect("batch").outcomes.remove(0)
+        };
+        let out = land(true);
+        let mut child = program.take().expect("it was started");
+        assert!(out.ok, "{out:?}");
+        assert!(!out.worktree_removed && !out.branch_deleted, "{out:?}");
+        let why = out.removal_error.as_deref().unwrap_or("");
+        assert!(why.contains("still using this worktree"), "{out:?}");
+        let log = std::fs::read_to_string(at.join("kept.log")).unwrap();
+        assert_eq!(log, "only here");
+
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let out = land(false);
+        assert!(out.worktree_removed && out.branch_deleted, "{out:?}");
+    }
+
     #[test]
     fn worktree_merge_batch_guarded_defaults_verify_in_scratch_true_and_refuses_unverified_on_main()
     {
@@ -2804,7 +2909,7 @@ mod tests {
                 verify_in_scratch: Some(true),
             }],
             true,
-            crate::engine::land_queue::PostLandRestackMode::Auto,
+            &|| Ok(crate::engine::land_queue::PostLandRestackMode::Auto),
             &|r, argv| crate::harness::guard_command(r, argv),
         )
         .expect("auto restack batch land");
@@ -2859,6 +2964,32 @@ mod tests {
     }
 
     #[test]
+    fn only_the_main_window_restacks_after_a_landing_without_asking() {
+        use crate::engine::land_queue::PostLandRestackMode::{Auto, Off, Suggest};
+        for (chosen, from_popout) in [(Auto, Suggest), (Suggest, Suggest), (Off, Off)] {
+            assert_eq!(restack_mode_for(true, chosen), chosen);
+            assert_eq!(restack_mode_for(false, chosen), from_popout);
+        }
+        // Nothing in a popout shows a plan, asks about it, or offers the undo.
+        let popout = include_str!("../../capabilities/popout.json");
+        for command in [
+            "restack",
+            "plan-restack",
+            "restack-unavailable",
+            "post-land-restacks",
+            "undo-post-land-restack",
+            "acknowledge-post-land-restack",
+            "set-post-land-restack",
+            // Undoing a whole operation takes every branch back, a restack included.
+            "list-op-snapshots",
+            "undo-op-snapshot",
+        ] {
+            let allowed = popout.contains(&format!("\"allow-cmd-{command}\""));
+            assert!(!allowed, "a popout may call {command}");
+        }
+    }
+
+    #[test]
     fn worktree_merge_batch_suggest_mode_preserves_fork_point_and_reports_pending_restack() {
         let dir = tempfile::tempdir().expect("temp repo");
         let repo = dir.path();
@@ -2910,7 +3041,7 @@ mod tests {
                 verify_in_scratch: Some(true),
             }],
             true,
-            crate::engine::land_queue::PostLandRestackMode::Suggest,
+            &|| Ok(crate::engine::land_queue::PostLandRestackMode::Suggest),
             &|r, argv| crate::harness::guard_command(r, argv),
         )
         .expect("suggest mode batch land");
@@ -3006,7 +3137,7 @@ mod tests {
                 verify_in_scratch: Some(true),
             }],
             true,
-            crate::engine::land_queue::PostLandRestackMode::Auto,
+            &|| Ok(crate::engine::land_queue::PostLandRestackMode::Auto),
             &|r, argv| crate::harness::guard_command(r, argv),
         )
         .expect("auto restack with dirty child");
@@ -3112,7 +3243,7 @@ mod tests {
                 verify_in_scratch: Some(true),
             }],
             true,
-            crate::engine::land_queue::PostLandRestackMode::Auto,
+            &|| Ok(crate::engine::land_queue::PostLandRestackMode::Auto),
             &|r, argv| crate::harness::guard_command(r, argv),
         )
         .expect("auto restack conflict isolation");

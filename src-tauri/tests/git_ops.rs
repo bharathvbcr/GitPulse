@@ -2483,13 +2483,16 @@ fn first_parent_chain_stops_at_known_tip_oldest_first() {
     let mid = git_out(repo.dir.path(), &["rev-parse", "HEAD~"]);
     assert_eq!(
         pass.chain(&tip, &stop),
-        FirstParentChain::Reached(vec![root.clone(), mid, tip.clone()])
+        FirstParentChain::Reached(vec![root.clone(), mid.clone(), tip.clone()])
     );
 
     // A stop set that never matches reaches the root and reports it as such —
-    // "no discoverable base", never a fabricated one.
+    // "no discoverable base", never a fabricated one, with the commits it went through.
     let miss: std::collections::HashSet<String> = ["deadbeef".to_string()].into_iter().collect();
-    assert_eq!(pass.chain(&tip, &miss), FirstParentChain::Rooted);
+    assert_eq!(
+        pass.chain(&tip, &miss),
+        FirstParentChain::Rooted(vec![root.clone(), mid, tip.clone()])
+    );
     assert!(!pass.truncated());
 
     // A pass cut by its commit cap says so, and a chain it did not finish is

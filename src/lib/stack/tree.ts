@@ -44,23 +44,6 @@ export interface StackTreeRow {
   hasChildren: boolean;
 }
 
-/** One step of a cascading restack, in the order it must be executed. */
-export interface RestackStep {
-  branch: string;
-  /** The ref the branch is replayed onto; resolved at execution time. */
-  onto: string;
-  /**
-   * The parent tip recorded when the stack was read, or null for the branch
-   * the cascade starts at.
-   *
-   * Null means "compute it": the first branch has not had its parent rewritten
-   * by this cascade, so `merge-base` still describes it. Every branch above it
-   * has, and for those the recorded tip is the only surviving record of where
-   * they were cut — the backend refuses it if the stack has moved since.
-   */
-  forkPoint: string | null;
-}
-
 /** Index of nodes by branch name, for the walks below. */
 function indexNodes(
   nodes: readonly StackedBranchNode[],
@@ -171,41 +154,13 @@ export function descendantsOf(
 }
 
 /**
- * The ordered restack plan for `branch` and everything above it.
- *
- * Empty when the branch has no parent to be replayed onto — a root of the
- * repository is not a stack, and offering to rebase it onto nothing is how a
- * page ends up with a button that cannot do anything.
- *
- * Each descendant carries the tip its parent had **in this snapshot**, which
- * is where it was cut from. After the parent is rebased that commit is no
- * longer reachable from the parent, so nothing computed afterwards can
- * recover it: the fork point has to be read before the first rewrite, which
- * is exactly what the reader was looking at when they pressed the button.
+ * Whether anything is stacked above `branch`, for the wording of its button. A
+ * branch on the same commit only marks it and is not counted. Which branches move
+ * is the backend's plan, never this.
  */
-export function cascadePlan(
-  nodes: readonly StackedBranchNode[],
-  branch: string,
-): RestackStep[] {
-  const byName = indexNodes(nodes);
-  const start = byName.get(branch);
-  if (!start?.parent_branch_name) return [];
-
-  const steps: RestackStep[] = [
-    { branch, onto: start.parent_branch_name, forkPoint: null },
-  ];
-  for (const node of descendantsOf(nodes, branch)) {
-    const parent = node.parent_branch_name
-      ? byName.get(node.parent_branch_name)
-      : undefined;
-    if (!parent) continue;
-    steps.push({
-      branch: node.branch_name,
-      onto: parent.branch_name,
-      forkPoint: parent.tip_commit_id,
-    });
-  }
-  return steps;
+export function hasBranchesAbove(nodes: readonly StackedBranchNode[], branch: string): boolean {
+  const tip = indexNodes(nodes).get(branch)?.tip_commit_id;
+  return descendantsOf(nodes, branch).some((node) => node.tip_commit_id !== tip);
 }
 
 /** What a branch's row can say beyond its place in the tree. */

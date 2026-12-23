@@ -10,11 +10,13 @@ use crate::engine::git_cli::{
 use crate::engine::git_reader::{
     config_entries_fresh, config_snapshot, config_snapshot_fresh, ConfigEntry,
 };
+use crate::engine::merge_tree::Move;
 use crate::engine::process::{
     is_deferred_under_load, is_slot_wait_timeout, with_background_processes, BoundedRun,
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
 };
 use crate::engine::provenance::{write_session_note, SessionEpisodeNote};
+use crate::harness::host_command::Allowed;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
@@ -152,6 +154,9 @@ struct StackFileEntry {
     parent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_oid: Option<String>,
+    /// See [`StackBranchMeta::one_of_several`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    one_of_several: bool,
 }
 
 fn open_mutation_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
@@ -3201,6 +3206,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 StackBranchMeta {
                     parent_branch: entry.parent,
                     base_oid,
+                    one_of_several: entry.one_of_several,
                 },
             );
         }
@@ -3215,6 +3221,18 @@ Unset the local override with `git config --local --unset-all user.name` and \
         parent: &str,
         base_oid: Option<&str>,
     ) -> Result<(), CommandError> {
+        Self::set_stack_entry(repo, branch, parent, base_oid, false)
+    }
+
+    /// [`Self::set_stack_parent`], for one that may only mark the commit of another:
+    /// see [`StackBranchMeta::one_of_several`].
+    pub(crate) fn set_stack_entry(
+        repo: &Path,
+        branch: &str,
+        parent: &str,
+        base_oid: Option<&str>,
+        one_of_several: bool,
+    ) -> Result<(), CommandError> {
         validate_short_ref_name(branch)?;
         validate_short_ref_name(parent)?;
         if branch == parent {
@@ -3227,6 +3245,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let entry = StackFileEntry {
             parent: parent.to_string(),
             base_oid: base_oid.map(str::to_string),
+            one_of_several,
         };
         Self::mutate_stacks_file(repo, |data| {
             data.branches.insert(branch_key, entry);
@@ -3424,11 +3443,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
             if let Some(ref grandparent) = deleted_parent {
                 if grandparent != &child {
-                    Self::set_stack_parent(
+                    Self::set_stack_entry(
                         &repo,
                         &child,
                         grandparent,
                         child_meta.base_oid.as_deref(),
+                        child_meta.one_of_several,
                     )?;
                     continue;
                 }
@@ -3464,16 +3484,18 @@ Unset the local override with `git config --local --unset-all user.name` and \
                     continue;
                 }
                 if child_meta.parent_branch == old_name {
-                    Self::set_stack_parent(&repo, child, new_name, child_meta.base_oid.as_deref())?;
+                    let base = child_meta.base_oid.as_deref();
+                    Self::set_stack_entry(&repo, child, new_name, base, child_meta.one_of_several)?;
                 }
             }
             if let Some(old_meta) = all_meta.get(old_name) {
                 if old_meta.parent_branch != new_name {
-                    Self::set_stack_parent(
+                    Self::set_stack_entry(
                         &repo,
                         new_name,
                         &old_meta.parent_branch,
                         old_meta.base_oid.as_deref(),
+                        old_meta.one_of_several,
                     )?;
                 }
             }
@@ -5079,11 +5101,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// Prepares moving every branch in `updates` from its old to its new commit,
     /// and each checkout that has one along with it. Changes nothing yet.
     ///
-    /// The inner `Err` says why it must not be done: a checkout is missing,
-    /// locked, busy, or holds changes the move would run over.
+    /// The inner `Err` says why it must not be done: a checkout is missing, its
+    /// index is locked, it is busy, or it holds changes the move would run over.
+    /// `git worktree lock` is no reason: it only keeps a worktree from being removed.
+    /// Without `are_there` the branches are not at their old commits yet, and the
+    /// checkouts are not looked at.
     fn plan_branch_moves(
         repo_canon: &Path,
         updates: &[ReplayRefUpdate],
+        are_there: bool,
     ) -> Result<Result<BranchMoves, String>, CommandError> {
         let names = updates.iter().map(|update| update.short_name.as_str());
         let holders = match restack_holders(repo_canon, names)? {
@@ -5094,14 +5120,16 @@ Unset the local override with `git config --local --unset-all user.name` and \
         for (update, holders) in updates.iter().zip(holders) {
             let old_tree = restack_tree_of(repo_canon, &update.old_oid)?;
             let new_tree = restack_tree_of(repo_canon, &update.new_oid)?;
-            if let Err(reason) = refuse_unsafe_restack_holders(
-                repo_canon,
-                &update.short_name,
-                &old_tree,
-                &new_tree,
-                &holders,
-            ) {
-                return Ok(Err(reason));
+            if are_there {
+                if let Err(reason) = refuse_unsafe_restack_holders(
+                    repo_canon,
+                    &update.short_name,
+                    &old_tree,
+                    &new_tree,
+                    &holders,
+                ) {
+                    return Ok(Err(reason));
+                }
             }
             let mut pre_digests = Vec::with_capacity(holders.len());
             for holder in &holders {
@@ -5154,24 +5182,25 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let version = git_text(repo_canon, &["version"])?;
         Err(format!(
             "it needs `git replay --ref-action`, which came with Git 2.53, and Waylode uses {} \
-             from {}. Install a newer Git, or restack by hand with `git rebase --onto`",
+             from {}. Install a newer Git.{}`git rebase --onto` does without it",
             version.trim(),
             crate::engine::git_cli::git_program(),
+            crate::engine::restack_facts::BY_HAND,
         )
         .into())
     }
 
-    /// Runs `replay`, a [`Self::replay_branch_argv`] for `branch`, and answers with
+    /// Runs `replay`, an allowed [`Self::replay_branch_argv`] for `branch`, and answers with
     /// the commit `branch` would point at. Writes objects only: no ref, index or
     /// file changes.
     pub(crate) fn replay_branch(
         repo_canon: &Path,
-        replay: &HostCommand,
+        replay: Allowed<'_>,
         branch: &str,
         old_tip: &str,
     ) -> Result<BranchReplay, CommandError> {
         Self::refuse_fixture_identity(repo_canon, false)?;
-        let run = git_captured(repo_canon, &replay.args())?.require_complete("git replay")?;
+        let run = replay.run(git_captured)?.require_complete("git replay")?;
         let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
         match run.status_code {
             0 => {}
@@ -5194,7 +5223,32 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
     }
 
-    /// Puts `branch` back from `from` to `to` after its ref moved and its checkout
+    /// What a restack from `old_tip` to `new_tip` that was stopped has written into
+    /// `checkout`. Somebody can have changed the same files since, so it does not say
+    /// that they can go.
+    pub(crate) fn files_a_restack_left(
+        repo: &Path,
+        old_tip: &str,
+        new_tip: &str,
+        checkout: &Path,
+    ) -> Option<String> {
+        let at = checkout.display();
+        let trees = restack_tree_of(repo, old_tip)
+            .and_then(|old| restack_tree_of(repo, new_tip).map(|new| (old, new)))
+            .map_err(CommandError::into_message);
+        match trees.and_then(|(old, new)| changed_among_incoming(repo, &old, &new, checkout)) {
+            Ok(None) => None,
+            Ok(Some(named)) => Some(format!(
+                "These files in {at} can still be from the restack; look at them before you \
+                 commit: {named}"
+            )),
+            Err(why) => Some(format!(
+                "Whether files of the restack are left in {at} could not be checked: {why}"
+            )),
+        }
+    }
+
+    /// Moves `branch` alone from `from` to `to`, after its ref moved and its checkout
     /// did not follow. The checkout already shows `to`, so nothing in it changes.
     pub(crate) fn plan_ref_put_back(branch: &str, from: &str, to: &str) -> BranchMoves {
         let switch = || HostCommand::git(["read-tree", "-m", "-u"]);
@@ -5234,7 +5288,26 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 old_oid: old_tip.to_string(),
             });
         }
-        Self::plan_branch_moves(repo_canon, &updates)
+        Self::plan_branch_moves(repo_canon, &updates, true)
+    }
+
+    /// [`Self::plan_moves`] for a branch that will only be at `from` when this runs, so
+    /// that its commands can be asked about before. Whether the checkout can follow is
+    /// seen by [`AllowedMoves::run`] alone: until then git compares it with another commit.
+    pub(crate) fn plan_move_from_elsewhere(
+        repo_canon: &Path,
+        branch: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Result<BranchMoves, String>, CommandError> {
+        validate_short_ref_name(branch)?;
+        let update = ReplayRefUpdate {
+            refname: format!("refs/heads/{branch}"),
+            short_name: branch.to_string(),
+            new_oid: to.to_string(),
+            old_oid: from.to_string(),
+        };
+        Self::plan_branch_moves(repo_canon, &[update], false)
     }
 
     /// The merge commits among the commits of `tip` since `base`, newest first.
@@ -7318,7 +7391,11 @@ fn prune_op_snapshots_locked(
     expiry_secs: u64,
     keep_seq: Option<u64>,
 ) -> Result<usize, CommandError> {
-    let tips = list_op_ref_tips(repo)?;
+    // What a restack can still be undone with stays, whatever else was recorded since,
+    // and does not count: there are never more of these than restacks on record.
+    let needed = crate::engine::post_land_restack::needed_snapshots(repo)?;
+    let mut tips = list_op_ref_tips(repo)?;
+    tips.retain(|(_, op_ref, _)| !needed.contains(op_ref));
     let mut survivors: Vec<(u64, String, String)> = Vec::new();
     let mut removed = 0usize;
 
@@ -7425,7 +7502,7 @@ fn restack_holders<'a>(
 
 #[cfg(test)]
 thread_local! {
-    /// Stops the next [`BranchMoves::run`] of this thread as a crash would, after
+    /// Stops the next [`AllowedMoves::run`] of this thread as a crash would, after
     /// the refs moved and before a checkout follows.
     pub(crate) static CRASH_AFTER_REFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -7441,8 +7518,8 @@ struct BranchMovePlan {
     put_back: HostCommand,
 }
 
-/// Branches about to move, with every command that will be used for it. A gate
-/// is asked about [`Self::commands`], and [`Self::run`] runs those same values.
+/// Branches about to move, with every command that will be used for it. A gate is
+/// asked in [`Self::judged`], and only what comes back from it can run them.
 pub(crate) struct BranchMoves {
     update_refs: HostCommand,
     refresh_index: HostCommand,
@@ -7451,21 +7528,63 @@ pub(crate) struct BranchMoves {
     refs_only: bool,
 }
 
+/// One checkout that follows its branch, allowed there and back.
+struct CheckoutMove<'a> {
+    plan: &'a BranchMovePlan,
+    path: &'a Path,
+    pre_digest: [u8; 32],
+    ahead: Move<'a>,
+    behind: Move<'a>,
+}
+
+/// [`BranchMoves`] that a gate has allowed, each command for the folder it runs in.
+/// The way back is among them: once a branch has moved, nothing is asked any more.
+#[must_use]
+pub(crate) struct AllowedMoves<'a> {
+    moves: &'a BranchMoves,
+    repo: &'a Path,
+    update_refs: Allowed<'a>,
+    /// The checkouts that follow, and what puts the refs back when one cannot.
+    following: Option<(Allowed<'a>, Vec<CheckoutMove<'a>>)>,
+}
+
 impl BranchMoves {
-    /// Every command [`Self::run`] may run, the ones that put things back after
-    /// a failure included.
-    pub(crate) fn commands(&self) -> Vec<&HostCommand> {
-        let mut commands = vec![&self.update_refs];
-        for plan in self.plans.iter().filter(|plan| !plan.holders.is_empty()) {
-            commands.extend([&self.refresh_index, &plan.advance, &plan.put_back]);
+    /// Asks `gate` about every command, the ones that put things back after a
+    /// failure included. The refs move in `repo_canon`, the files in each checkout.
+    pub(crate) fn judged<'a>(
+        &'a self,
+        repo_canon: &'a Path,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+    ) -> Result<AllowedMoves<'a>, CommandError> {
+        let update_refs = self.update_refs.args().judged_in(repo_canon, gate)?;
+        let follows = self.plans.iter().any(|plan| !plan.holders.is_empty());
+        let refs_back = follows
+            .then(|| self.update_refs.args().judged_in(repo_canon, gate))
+            .transpose()?;
+        let refresh = &self.refresh_index;
+        let mut checkouts = Vec::new();
+        for plan in &self.plans {
+            for (holder, &pre_digest) in plan.holders.iter().zip(&plan.pre_digests) {
+                let path = &holder.path;
+                checkouts.push(CheckoutMove {
+                    plan,
+                    path,
+                    pre_digest,
+                    ahead: Move::judged(path, refresh, &plan.advance, gate)?,
+                    behind: Move::judged(path, refresh, &plan.put_back, gate)?,
+                });
+            }
         }
-        commands
+        Ok(AllowedMoves {
+            moves: self,
+            repo: repo_canon,
+            update_refs,
+            following: refs_back.map(|back| (back, checkouts)),
+        })
     }
 
-    /// Moves the branches, all or none. An error is a ref that moved meanwhile, or
-    /// a checkout that could not follow, after which everything was put back as
-    /// far as the message says.
-    pub(crate) fn run(&self, repo_canon: &Path) -> Result<(), CommandError> {
+    /// Before any ref moves: whether everything is still as it was planned.
+    fn require_as_planned(&self, repo_canon: &Path) -> Result<(), CommandError> {
         // Asked when the move was planned, and again now: a gate was asked in
         // between, which takes time, and `read-tree -u` overwrites an ignored file
         // that has appeared in the place of an incoming one. The list of checkouts
@@ -7496,21 +7615,38 @@ impl BranchMoves {
                 &plan.holders,
             )?;
         }
+        Ok(())
+    }
+}
+
+impl AllowedMoves<'_> {
+    /// Moves the branches, all or none. An error is a ref that moved meanwhile, or
+    /// a checkout that could not follow, after which everything was put back as
+    /// far as the message says.
+    pub(crate) fn run(self) -> Result<(), CommandError> {
+        let Self {
+            moves,
+            repo,
+            update_refs,
+            following,
+        } = self;
+        moves.require_as_planned(repo)?;
         let mut stdin = String::new();
-        for plan in &self.plans {
+        for plan in &moves.plans {
             stdin.push_str(&format!(
                 "update {} {} {}\n",
                 plan.update.refname, plan.update.new_oid, plan.update.old_oid
             ));
         }
-        let ref_tx =
-            git_captured_with_stdin(repo_canon, &self.update_refs.args(), stdin.as_bytes())?
-                .require_complete("git update-ref --stdin")?;
+        let ref_tx = update_refs
+            .run(|dir, args| git_captured_with_stdin(dir, args, stdin.as_bytes()))?
+            .require_complete("git update-ref --stdin")?;
         if !ref_tx.success {
             let stderr = String::from_utf8_lossy(&ref_tx.stderr).trim().to_string();
             return Err(format!(
                 "Atomic ref update failed for [{}]: {}",
-                self.plans
+                moves
+                    .plans
                     .iter()
                     .map(|plan| plan.update.short_name.as_str())
                     .collect::<Vec<_>>()
@@ -7525,41 +7661,43 @@ impl BranchMoves {
             panic!("a crash between the refs and the checkout");
         }
 
-        let mut advanced: Vec<(&BranchMovePlan, &Path, [u8; 32])> = Vec::new();
-        for plan in &self.plans {
-            for (holder, &pre_digest) in plan.holders.iter().zip(plan.pre_digests.iter()) {
-                if let Err(err) = self.switch_checkout(&holder.path, &plan.advance) {
-                    return Err(self
-                        .put_everything_back(
-                            repo_canon,
-                            (plan, &holder.path, pre_digest),
-                            &advanced,
-                            &err,
-                        )
-                        .into());
-                }
-                advanced.push((plan, &holder.path, pre_digest));
+        let Some((refs_back, checkouts)) = following else {
+            return Ok(());
+        };
+        let mut advanced = Vec::with_capacity(checkouts.len());
+        for checkout in checkouts {
+            let CheckoutMove {
+                plan,
+                path,
+                pre_digest,
+                ahead,
+                behind,
+            } = checkout;
+            if let Err(err) = ahead.run() {
+                let failed = (plan, path, pre_digest);
+                return Err(moves
+                    .put_everything_back(repo, refs_back, failed, advanced, &err)
+                    .into());
             }
+            advanced.push((plan, path, pre_digest, behind));
         }
         Ok(())
     }
+}
 
-    fn switch_checkout(&self, path: &Path, read_tree: &HostCommand) -> Result<(), CommandError> {
-        git_text(path, &self.refresh_index.args())?;
-        git_text(path, &read_tree.args()).map(|_| ())
-    }
-
-    /// Undoes a half-done [`Self::run`] and says what came of it.
+impl BranchMoves {
+    /// Undoes a half-done [`AllowedMoves::run`] and says what came of it.
     fn put_everything_back(
         &self,
         repo: &Path,
+        refs_back: Allowed<'_>,
         (failed_plan, failed_path, failed_pre_digest): (&BranchMovePlan, &Path, [u8; 32]),
-        advanced: &[(&BranchMovePlan, &Path, [u8; 32])],
+        advanced: Vec<(&BranchMovePlan, &Path, [u8; 32], Move<'_>)>,
         why: &CommandError,
     ) -> String {
         let mut unresolved = Vec::new();
-        for (plan, holder_path, pre_digest) in advanced.iter().rev() {
-            match self.switch_checkout(holder_path, &plan.put_back) {
+        for (plan, holder_path, pre_digest, behind) in advanced.into_iter().rev() {
+            match behind.run() {
                 Err(error) => {
                     unresolved.push(format!(
                         "{} could not be moved back ({})",
@@ -7568,7 +7706,7 @@ impl BranchMoves {
                     ));
                 }
                 Ok(()) => match restack_cached_index_digest(holder_path, &plan.old_tree) {
-                    Ok(digest) if digest == *pre_digest => {}
+                    Ok(digest) if digest == pre_digest => {}
                     Ok(_) => unresolved.push(format!(
                         "the staged index of {} changed during rollback",
                         holder_path.display()
@@ -7589,7 +7727,8 @@ impl BranchMoves {
                 plan.update.refname, plan.update.old_oid, plan.update.new_oid
             ));
         }
-        match git_captured_with_stdin(repo, &self.update_refs.args(), revert_stdin.as_bytes()) {
+        match refs_back.run(|dir, args| git_captured_with_stdin(dir, args, revert_stdin.as_bytes()))
+        {
             Ok(run) if run.success => {}
             Ok(run) => unresolved.push(format!(
                 "refs could not be rolled back ({})",
@@ -7637,21 +7776,32 @@ impl BranchMoves {
 /// half-way leaves some of the new version behind. They are named, not removed:
 /// that is only known to be safe for whoever knows the files.
 fn files_left_behind(repo: &Path, plan: &BranchMovePlan, checkout: &Path) -> Option<String> {
+    let at = checkout.display();
+    match changed_among_incoming(repo, &plan.old_tree, &plan.new_tree, checkout) {
+        Ok(None) => None,
+        Ok(Some(named)) => Some(format!(
+            "files of the new version are still in {at}: {named}"
+        )),
+        Err(why) => Some(format!(
+            "whether files of the new version are left in {at} could not be checked ({why})"
+        )),
+    }
+}
+
+/// The files that going from `old_tree` to `new_tree` writes and that are not as the
+/// index of `checkout` has them.
+fn changed_among_incoming(
+    repo: &Path,
+    old_tree: &str,
+    new_tree: &str,
+    checkout: &Path,
+) -> Result<Option<String>, String> {
     const NAMED: usize = 10;
-    let unknown = |why: &str| {
-        Some(format!(
-            "whether files of the new version are left in {} could not be checked ({why})",
-            checkout.display()
-        ))
-    };
-    let incoming = match restack_incoming_changes(repo, &plan.old_tree, &plan.new_tree) {
-        Ok((incoming, _)) => incoming,
-        Err(why) => return unknown(&why),
-    };
+    let (incoming, _) = restack_incoming_changes(repo, old_tree, new_tree)?;
     let changed = match crate::engine::worktree::user_changed_paths(&checkout.to_string_lossy()) {
         Ok((changed, false)) => changed,
-        Ok((_, true)) => return unknown("too many files changed"),
-        Err(error) => return unknown(error.message()),
+        Ok((_, true)) => return Err("too many files changed".to_string()),
+        Err(error) => return Err(error.message().to_string()),
     };
     // One that is ignored is not among the changed ones.
     let left: Vec<&str> = incoming
@@ -7664,18 +7814,14 @@ fn files_left_behind(repo: &Path, plan: &BranchMovePlan, checkout: &Path) -> Opt
         .map(|entry| entry.path.as_str())
         .collect();
     if left.is_empty() {
-        return None;
+        return Ok(None);
     }
     let named = left.iter().take(NAMED).copied().collect::<Vec<_>>();
     let more = match left.len().saturating_sub(NAMED) {
         0 => String::new(),
         more => format!(" and {more} more"),
     };
-    Some(format!(
-        "files of the new version are still in {}: {}{more}",
-        checkout.display(),
-        named.join(", ")
-    ))
+    Ok(Some(format!("{}{more}", named.join(", "))))
 }
 
 struct RestackIncomingEntry {

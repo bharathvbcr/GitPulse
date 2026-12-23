@@ -178,21 +178,29 @@ pub(super) fn refuse_held(
     }
 }
 
-/// Why a launch must wait, if a hold covers it. An error means that it could not
-/// be told, which is not a hold: nothing can take one on a store that cannot be
-/// read, so a person may still override that.
+/// Why a launch must wait, if a hold covers it. Holds that cannot be read say wait
+/// too: one of them may be on this branch, and nobody can override what nobody knows.
+/// An error is about the repository, not about the holds.
 pub(crate) fn launch_held(
     repo_path: &str,
     branch: Option<&str>,
     worktree: Option<&str>,
 ) -> Result<Option<String>, CommandError> {
     let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
-    with_bus_lock(&lanes_dir, false, || held(&lanes_dir, branch, worktree))
+    let held = with_bus_lock(&lanes_dir, false, || held(&lanes_dir, branch, worktree));
+    Ok(held.unwrap_or_else(|error| {
+        Some(format!(
+            "Waylode cannot tell whether it is restacking this branch right now; try again in a \
+             moment. {}",
+            error.message()
+        ))
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn as _;
 
     fn claim(repo: &str, agent: &str, branch: &str) -> Result<AgentLaneClaim, CommandError> {
         register_or_update_lane(repo, agent, branch, None, &[], &["src/a.rs".into()], &[])
@@ -260,9 +268,7 @@ mod tests {
         assert!(panicked.is_err());
         claim(repo, "claude:one", "feat/child").expect("a panic releases the hold");
 
-        let mut gone =
-            crate::procguard::LockedSpawn::spawn_locked(&mut std::process::Command::new("true"))
-                .unwrap();
+        let mut gone = std::process::Command::new("true").spawn_locked().unwrap();
         let pid = gone.id();
         gone.wait().unwrap();
         let (_, lanes_dir) = lanes_dir_for_repo(repo).unwrap();
@@ -275,6 +281,31 @@ mod tests {
         };
         write(&lanes_dir, &HoldsState { holds: vec![hold] }).unwrap();
         claim(repo, "claude:two", "feat/crashed").expect("its process is gone");
+    }
+
+    /// Whoever can write there can put a file where the folder with the holds was. That
+    /// must not read as "nothing is held".
+    #[test]
+    fn a_file_in_place_of_the_holds_does_not_lift_one() {
+        let dir = crate::test_support::git_repo();
+        crate::test_support::trust_repo(dir.path());
+        let repo = dir.path().to_str().unwrap();
+        let hold = take(repo, "feat/child", None).unwrap();
+        let (_, lanes_dir) = lanes_dir_for_repo(repo).unwrap();
+        let aside = dir.path().join("aside");
+        for replaced in [lanes_dir.as_path(), lanes_dir.parent().unwrap()] {
+            std::fs::rename(replaced, &aside).unwrap();
+            std::fs::write(replaced, b"x").unwrap();
+            // `launch` overrides everything that can be overridden.
+            let refused = launch(repo, "feat/child").expect_err("the hold still counts");
+            assert!(refused.contains("try again"), "{refused}");
+            std::fs::remove_file(replaced).unwrap();
+            std::fs::rename(&aside, replaced).unwrap();
+        }
+        let refused = launch(repo, "feat/child").expect_err("held");
+        assert!(refused.contains("restacking 'feat/child'"), "{refused}");
+        drop(hold);
+        launch(repo, "feat/child").expect("released");
     }
 
     #[test]
@@ -294,8 +325,14 @@ mod tests {
                 assert!(refused.message().contains(told), "{told}: {refused:?}");
             }
         }
+        // `launch` overrides everything that can be overridden.
+        let refused = launch(repo, "feat/child").expect_err("unreadable is not free");
+        for told in ["try again", store.to_str().unwrap()] {
+            assert!(refused.contains(told), "{told}: {refused}");
+        }
         // What it says to do works.
         std::fs::remove_file(&store).unwrap();
+        launch(repo, "feat/child").unwrap();
         claim(repo, "claude:one", "feat/child").unwrap();
     }
 }

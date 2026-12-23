@@ -142,6 +142,9 @@ pub struct LandQueueTrainSlot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandQueueTrainEvent {
     pub repo_path: String,
+    /// The Git directory that all worktrees of the repository share. A train belongs to
+    /// it, whichever of their paths it was started from.
+    pub repo_key: String,
     pub target_branch: String,
     pub transition: String,
     pub active: bool,
@@ -162,6 +165,8 @@ pub struct LandQueueTrainEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandQueueStatusSnapshot {
     pub repo_path: String,
+    /// The same as [`LandQueueTrainEvent::repo_key`].
+    pub repo_key: String,
     pub target_branch: String,
     pub active: bool,
     pub transition: String,
@@ -1816,6 +1821,7 @@ impl LandQueueRegistry {
             });
         let depth_info = self.effective_speculative_depth_with_reason(repo, &resolved_target);
         let restack_mode = self.resolve_post_land_restack_mode(repo);
+        let repo_key = common_dir.to_string_lossy().to_string();
         let key = LaneKey {
             repo_common_dir: common_dir,
             target_branch: resolved_target.clone(),
@@ -1830,6 +1836,7 @@ impl LandQueueRegistry {
             let ev = &state.last_event;
             return LandQueueStatusSnapshot {
                 repo_path: repo.to_string_lossy().to_string(),
+                repo_key,
                 target_branch: resolved_target,
                 active: lane_active && ev.active,
                 transition: if lane_active || !ev.active {
@@ -1859,6 +1866,7 @@ impl LandQueueRegistry {
 
         LandQueueStatusSnapshot {
             repo_path: repo.to_string_lossy().to_string(),
+            repo_key,
             target_branch: resolved_target,
             active: lane_active,
             transition: "idle".to_string(),
@@ -1893,6 +1901,7 @@ impl LandQueueRegistry {
         let depth_info = self.effective_speculative_depth_with_reason(repo, &key.target_branch);
         let event = LandQueueTrainEvent {
             repo_path: repo.to_string_lossy().to_string(),
+            repo_key: key.repo_common_dir.to_string_lossy().to_string(),
             target_branch: key.target_branch.clone(),
             transition: transition.to_string(),
             active,
@@ -1952,7 +1961,7 @@ impl LandQueueRegistry {
     }
 
     /// Hands `event` to the sink. A landing goes on whatever the sink does.
-    fn send_event(&self, event: LandQueueTrainEvent) {
+    pub(crate) fn send_event(&self, event: LandQueueTrainEvent) {
         let sink = self
             .event_sink
             .read()
@@ -20363,7 +20372,7 @@ exit 0
             .with_event_sink(Arc::new(NoopTrainEventSink)),
         );
         let res1 = noop_reg
-            .submit(LandRequest::new(repo.clone(), "sink-b1", "main", oid1))
+            .submit(app_request(repo.clone(), "sink-b1", "main", oid1))
             .expect("noop sink submit succeeds");
         assert_eq!(res1.target_branch, "main");
         assert!(res1.telemetry.cas_attempts >= 1);
@@ -20385,7 +20394,7 @@ exit 0
             .with_event_throttle(Duration::ZERO),
         );
         let res2 = rec_reg
-            .submit(LandRequest::new(repo.clone(), "sink-b2", "main", oid2))
+            .submit(app_request(repo.clone(), "sink-b2", "main", oid2))
             .expect("recording sink submit succeeds");
         assert!(res2.telemetry.cas_attempts >= 1);
 
@@ -20404,9 +20413,40 @@ exit 0
         let snap = rec_reg.status_snapshot(&repo, Some("main"));
         assert_eq!(snap.target_branch, "main");
         assert_eq!(snap.transition, "published");
+        assert!(events.iter().all(|e| e.repo_key == snap.repo_key));
         assert_eq!(snap.post_land_restack_mode, "suggest");
         assert!(snap.cas_attempts >= 1);
         assert!(snap.effective_depth >= 1);
+    }
+
+    /// A tab on a linked worktree asks with its own path, and the train may have been
+    /// started from another one.
+    #[test]
+    fn every_worktree_of_a_repository_has_the_same_train() {
+        let dir = crate::test_support::git_repo();
+        crate::test_support::git_in(dir.path(), &["config", "user.name", "T"]);
+        crate::test_support::git_in(dir.path(), &["config", "user.email", "t@example.com"]);
+        crate::test_support::git_in(
+            dir.path(),
+            &["commit", "-q", "--allow-empty", "-m", "first"],
+        );
+        let linked = dir.path().join("linked");
+        crate::test_support::git_in(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "lane",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let registry = LandQueueRegistry::new(LandQueueConfig::default());
+        let key = |repo: &Path| registry.status_snapshot(repo, Some("main")).repo_key;
+        assert_eq!(key(dir.path()), key(&linked));
+        let other = crate::test_support::git_repo();
+        assert_ne!(key(dir.path()), key(other.path()));
     }
 
     /// Sends every event on, so a test waits for one instead of sleeping.
@@ -20448,7 +20488,7 @@ exit 0
             Arc::new(ChannelSink(Mutex::new(sender))),
         );
         registry
-            .submit(LandRequest::new(repo.to_path_buf(), "bad", "main", oid))
+            .submit(app_request(repo.to_path_buf(), "bad", "main", oid))
             .expect_err("the check fails");
         let mut seen = Vec::new();
         let last = loop {
@@ -20471,6 +20511,7 @@ exit 0
     fn train_event(target: &str, transition: &str, at: u64) -> LandQueueTrainEvent {
         LandQueueTrainEvent {
             repo_path: "/repo".to_string(),
+            repo_key: "/repo/.git".to_string(),
             target_branch: target.to_string(),
             transition: transition.to_string(),
             active: transition != "idle",
@@ -20513,7 +20554,7 @@ exit 0
         .unwrap();
         let registry = train_registry(passing_scratch_verifier(), Arc::new(sink));
         registry
-            .submit(LandRequest::new(repo.to_path_buf(), "good", "main", oid))
+            .submit(app_request(repo.to_path_buf(), "good", "main", oid))
             .expect("landed while the receiver was stuck");
         assert!(events.try_recv().is_err(), "it was not stuck");
         // Every event still arrives, in order.
@@ -20566,7 +20607,7 @@ exit 0
         let oid = make_branch_commit(repo, "good", "good.txt", "1\n", "main");
         let registry = train_registry(passing_scratch_verifier(), Arc::new(Broken));
         let landed = registry
-            .submit(LandRequest::new(repo.to_path_buf(), "good", "main", oid))
+            .submit(app_request(repo.to_path_buf(), "good", "main", oid))
             .expect("the landing does not depend on the receiver");
         assert_eq!(
             landed.batch_tip,

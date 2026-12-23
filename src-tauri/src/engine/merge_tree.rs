@@ -1751,13 +1751,13 @@ fn read_tree(from_tree: &str, to_tree: &str) -> HostCommand {
 /// One checkout's move from one tree to another, allowed and not yet made. The
 /// index is refreshed first, so a file whose bytes are unchanged but whose
 /// mtime moved (an editor save) is not mistaken for a local edit.
-struct Move<'a> {
+pub(super) struct Move<'a> {
     refresh: Allowed<'a>,
     read: Allowed<'a>,
 }
 
 impl<'a> Move<'a> {
-    fn judged(
+    pub(super) fn judged(
         path: &'a Path,
         refresh: &'a HostCommand,
         read: &'a HostCommand,
@@ -1769,7 +1769,7 @@ impl<'a> Move<'a> {
         })
     }
 
-    fn run(self) -> Result<(), CommandError> {
+    pub(super) fn run(self) -> Result<(), CommandError> {
         self.refresh.run(git_text)?;
         self.read.run(git_text).map(drop)
     }

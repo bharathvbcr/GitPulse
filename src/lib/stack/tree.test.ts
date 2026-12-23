@@ -5,8 +5,8 @@ import { describe, expect, it } from "vitest";
 import type { BranchInfo } from "../branches/types";
 import type { StackedBranchNode } from "./types";
 import {
-  cascadePlan,
   descendantsOf,
+  hasBranchesAbove,
   rootlessBranches,
   stackBranchFacts,
   stackTreeRows,
@@ -132,34 +132,14 @@ describe("descendantsOf", () => {
   });
 });
 
-describe("cascadePlan", () => {
-  it("replays the start branch from a computed fork point and each child from its recorded parent tip", () => {
-    // The reason the plan exists: once feat-a is rebased, the commit feat-b
-    // was cut from is unreachable from feat-a, so nothing computed after the
-    // first rewrite can recover it.
-    expect(cascadePlan(CHAIN, "feat-a")).toEqual([
-      { branch: "feat-a", onto: "main", forkPoint: null },
-      { branch: "feat-b", onto: "feat-a", forkPoint: "tip-feat-a" },
-    ]);
-  });
-
-  it("plans a whole subtree in parent-before-child order", () => {
-    const deep = [
-      node("main", null, ["a"], 0, "tip-main"),
-      node("a", "main", ["b"]),
-      node("b", "a", ["c"]),
-      node("c", "b"),
-    ];
-    const plan = cascadePlan(deep, "a");
-    expect(plan.map((s) => s.branch)).toEqual(["a", "b", "c"]);
-    expect(plan.map((s) => s.forkPoint)).toEqual([null, "tip-a", "tip-b"]);
-  });
-
-  it("offers nothing for a branch with no parent to be replayed onto", () => {
-    // A root of the repository is not a stack; a button that rebases it onto
-    // nothing is a control that cannot do anything.
-    expect(cascadePlan(CHAIN, "main")).toEqual([]);
-    expect(cascadePlan(CHAIN, "unknown")).toEqual([]);
+describe("hasBranchesAbove", () => {
+  it("counts neither a branch with nothing on it nor one that only has a backup", () => {
+    expect(hasBranchesAbove(CHAIN, "feat-a")).toBe(true);
+    expect(hasBranchesAbove(CHAIN, "feat-b")).toBe(false);
+    const backup = { ...node("feat-b-backup", "feat-b"), tip_commit_id: "tip-feat-b" };
+    expect(hasBranchesAbove([...CHAIN, backup], "feat-b")).toBe(false);
+    expect(hasBranchesAbove([...CHAIN, backup, node("feat-c", "feat-b-backup")], "feat-b")).toBe(true);
+    expect(hasBranchesAbove(CHAIN, "unknown")).toBe(false);
   });
 });
 

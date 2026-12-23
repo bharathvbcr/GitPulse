@@ -63,8 +63,7 @@ describe("Stack merged into Overview", () => {
     // byte-for-byte in behavior: one cascade at a time, latch released on
     // every exit, plan built before the first rewrite.
     expect(stackSource).toContain("let restackingKey = $state<string | null>(null);");
-    expect(stackSource).toContain("cascadePlan(stackNodes, node.branch_name)");
-    expect(stackSource).toContain("fork_point: step.forkPoint");
+    expect(stackSource).toContain('invoke<StackRestackPlan[]>("cmd_plan_restack", args)');
   });
 
   it("renders the collapsed card as a disclosure, not a pane", () => {

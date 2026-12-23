@@ -404,6 +404,8 @@ export interface LandQueueTrainSlot {
 
 export interface LandQueueTrainEvent {
   repo_path: string;
+  /** The Git directory all worktrees of the repository share. */
+  repo_key: string;
   target_branch: string;
   transition: string;
   active: boolean;
@@ -421,6 +423,7 @@ export interface LandQueueTrainEvent {
 
 export interface LandQueueStatusSnapshot {
   repo_path: string;
+  repo_key: string;
   target_branch: string;
   active: boolean;
   transition: string;

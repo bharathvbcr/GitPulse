@@ -17,7 +17,8 @@
 //! - It stays away from the main checkout, a worktree in use or with changes, a
 //!   branch in a rebase or bisect, and one that moved. A branch with a merge or a
 //!   signed commit, one already pushed, one whose restack would leave commits out,
-//!   and one with an unrecorded branch inside it are only suggested.
+//!   one with another branch inside it, and one without commits of its own are only
+//!   suggested.
 //! - A branch that is not rewritten holds up its own descendants, not its
 //!   siblings, and nothing here changes the result of the landing.
 
@@ -29,11 +30,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::agent_bus::restack_hold;
 use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir};
-use crate::engine::git_writer::{repo_mutation_lock, BranchReplay, OpAsk};
+use crate::engine::git_writer::{repo_mutation_lock, BranchMoves, BranchReplay, OpAsk};
 use crate::engine::land_queue::PostLandRestackMode;
 use crate::engine::restack_facts;
+use crate::engine::stack_restack::{marks_the_same, stacked_on};
 use crate::engine::GitWriter;
-use crate::harness::HostCommand;
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
 
@@ -42,17 +44,32 @@ const RECORD_CAP_BYTES: u64 = 4 * 1024 * 1024;
 /// Finished records kept per repository.
 const MAX_RECORDS: usize = 20;
 
+/// Why a branch without commits of its own is not moved unasked. For the list, where
+/// each entry has a Restack button.
+fn nothing_of_its_own(onto: &str) -> String {
+    format!(
+        "Nothing has been added on this branch yet. Is it a new branch? Then press Restack, and \
+         it starts from the current {onto}. Is it a backup? Then leave it, or it no longer keeps \
+         the old version."
+    )
+}
+
 /// One branch to restack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Step {
     pub branch: String,
     /// The branch it is stacked on now: the target, or a sibling step.
     pub onto: String,
+    /// What it is recorded on until it is restacked: `onto`, or another branch on the
+    /// same commit as that one, if the stack already says so.
+    pub sits_on: String,
     /// The last commit that belongs to what it was stacked on.
     pub fork_point: String,
     pub old_tip: String,
     /// Why it is not rewritten automatically whatever its checkout looks like.
     pub held: Option<(RestackStatus, String)>,
+    /// Saved as such: see [`crate::stack::StackBranchMeta::one_of_several`].
+    pub one_of_several: bool,
 }
 
 /// How a branch stacked on a landed one came out.
@@ -68,7 +85,7 @@ pub enum RestackStatus {
     Suggested,
     /// Left alone, for the reason in `note`.
     Skipped,
-    /// Protected or locked: never restacked, by hand neither.
+    /// Protected, locked, or only marking another branch's commit: not offered.
     Kept,
     /// The policy gate said no.
     Refused,
@@ -105,7 +122,17 @@ impl PostLandRestackStep {
     }
 }
 
-/// The written account of one automatic restack: made before it starts, kept so
+/// What the stack knew about a branch before a restack by hand, which can put it onto
+/// another parent. The undo gives exactly this back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StackBefore {
+    branch: String,
+    parent: String,
+    base: Option<String>,
+    one_of_several: bool,
+}
+
+/// The written account of one restack: made before the first branch moves, kept so
 /// it can be undone, and what tells a crash from a finished run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestackRecord {
@@ -116,6 +143,18 @@ pub struct RestackRecord {
     pub snapshot_ref: String,
     pub finished: bool,
     pub undone: bool,
+    /// Started with the Restack button, and not after a landing.
+    #[serde(default)]
+    pub by_hand: bool,
+    /// An undo was tried last, and a branch had to stay.
+    #[serde(default)]
+    pub undo_held: bool,
+    /// What the person has to look at after the undo, though the branches are back.
+    #[serde(default)]
+    pub undo_left: Vec<String>,
+    /// Kept in the file and not sent to a panel. Empty after a landing.
+    #[serde(skip)]
+    pub(crate) stack_before: Vec<StackBefore>,
     /// Not finished, and the process that ran it is gone. Set when read.
     #[serde(default)]
     pub interrupted: bool,
@@ -126,6 +165,8 @@ pub struct RestackRecord {
 #[derive(Debug, Serialize, Deserialize)]
 struct Stored {
     record: RestackRecord,
+    #[serde(default)]
+    stack_before: Vec<StackBefore>,
     pid: u32,
     pid_start_ns: Option<u64>,
     pid_identity: Option<String>,
@@ -186,10 +227,18 @@ impl Stored {
 
 /// Whether a command may run, and whether a worktree is free.
 pub(crate) struct Checks<'a> {
-    pub gate: &'a dyn Fn(&HostCommand) -> Result<(), String>,
+    /// Asked about each command with the folder it runs in: see
+    /// [`GateArgv::judged_in`].
+    pub gate: &'a dyn Fn(&GateArgv<'_>) -> Result<(), String>,
     /// `Err` with the reason while anything works in the worktree, or when that
     /// cannot be told.
     pub worktree_free: &'a dyn Fn(&str) -> Result<(), String>,
+}
+
+impl Checks<'_> {
+    pub(super) fn ask(&self, argv: &GateArgv<'_>) -> Result<(), CommandError> {
+        (self.gate)(argv).map_err(CommandError::plain)
+    }
 }
 
 /// The branches of `stack`, or an error when some of them could not be placed: a
@@ -213,26 +262,21 @@ pub(crate) fn complete_stack(
 /// The branches stacked on `landed`, nearest first, as they were before the
 /// landing: `nodes` has to be read before any ref moves.
 ///
-/// Left out: `target`, and a branch that only marks the same commit as the one
-/// below it, such as `feat/x-backup`. What is stacked on such a marker is stacked
-/// on the real one. A protected or locked branch is a step that says so, without
-/// what is stacked on it, because that stays where it is.
+/// A branch without commits of its own is only suggested. It can be new, and then it
+/// may move along. Or it keeps the old commits as a backup, and moving it could leave
+/// them on no branch at all. Both look the same, on the landed commit as well.
+///
+/// Every branch on a commit is a step, so that where it was cut is saved for all of
+/// them. One is the branch, the others only mark its commit, such as `feat/x-backup`:
+/// those stay and say so. When the stack's record does not tell which is which, all
+/// of them are only suggested. What sits on a branch that is protected or locked is
+/// left out, because it stays where it is.
 pub(crate) fn plan(
     repo: &Path,
     nodes: &[StackedBranchNode],
     landed: &HashSet<String>,
     target: &str,
 ) -> Result<Vec<Step>, CommandError> {
-    let by_name: HashMap<&str, &StackedBranchNode> =
-        nodes.iter().map(|n| (n.branch_name.as_str(), n)).collect();
-    let mut children: BTreeMap<&str, Vec<&StackedBranchNode>> = BTreeMap::new();
-    for node in nodes {
-        if let Some(parent) = node.parent_branch_name.as_deref() {
-            if parent != node.branch_name {
-                children.entry(parent).or_default().push(node);
-            }
-        }
-    }
     let landed_tips: HashSet<&str> = nodes
         .iter()
         .filter(|n| landed.contains(&n.branch_name))
@@ -242,57 +286,98 @@ pub(crate) fn plan(
 
     let mut roots: Vec<&StackedBranchNode> = nodes
         .iter()
-        .filter(|n| landed_tips.contains(n.tip_commit_id.as_str()))
+        .filter(|n| landed_tips.contains(n.tip_commit_id.as_str()) && n.branch_name != target)
         .collect();
-    roots.sort_by(|a, b| a.branch_name.cmp(&b.branch_name));
+    // The landed one before a backup of it, because messages name it.
+    roots.sort_by_key(|n| (!landed.contains(&n.branch_name), &n.branch_name));
     let mut seen: HashSet<&str> = roots.iter().map(|n| n.branch_name.as_str()).collect();
-    // A branch, and what its children are stacked on once it is dealt with.
-    let mut queue: VecDeque<(&StackedBranchNode, String)> = roots
+    let mut steps = Vec::new();
+    for node in roots.iter().filter(|n| !landed.contains(&n.branch_name)) {
+        let held = match history_kept_because(repo, &node.branch_name)? {
+            Some(why) => (RestackStatus::Kept, why),
+            None => (RestackStatus::Suggested, nothing_of_its_own(target)),
+        };
+        steps.push(Step {
+            branch: node.branch_name.clone(),
+            onto: target.to_string(),
+            sits_on: target.to_string(),
+            fork_point: node.tip_commit_id.clone(),
+            old_tip: node.tip_commit_id.clone(),
+            held: Some(held),
+            one_of_several: true,
+        });
+    }
+    // A branch, what its children can be stacked on once it is dealt with, and the
+    // branches on its commit that stay after the landing.
+    let mut queue: VecDeque<(&StackedBranchNode, Vec<&str>, Vec<&str>)> = roots
         .into_iter()
-        .filter(|n| n.branch_name != target)
-        .map(|n| (n, target.to_string()))
+        .map(|n| (n, vec![target], Vec::new()))
         .collect();
 
-    let mut steps = Vec::new();
-    while let Some((parent, onto)) = queue.pop_front() {
-        let mut stacked = children
-            .get(parent.branch_name.as_str())
-            .cloned()
-            .unwrap_or_default();
-        stacked.sort_by(|a, b| a.branch_name.cmp(&b.branch_name));
-        for child in stacked {
-            let name = child.branch_name.as_str();
-            if name == target || !seen.insert(name) {
-                continue;
-            }
-            if landed.contains(name) {
-                queue.push_back((child, target.to_string()));
-                continue;
-            }
-            if child.tip_commit_id == parent.tip_commit_id {
-                queue.push_back((child, onto.clone()));
-                continue;
-            }
-            let kept = history_kept_because(repo, name)?;
-            let recorded_base = recorded
-                .get(name)
-                .filter(|meta| by_name.contains_key(meta.parent_branch.as_str()))
-                .filter(|meta| meta.parent_branch == parent.branch_name)
-                .and_then(|meta| meta.base_oid.as_deref());
-            let (fork_point, left_out) = fork_point(repo, parent, child, recorded_base, target)?;
-            let held = if let Some(why) = kept {
-                Some((RestackStatus::Kept, why))
-            } else {
-                queue.push_back((child, name.to_string()));
-                left_out.map(|why| (RestackStatus::Suggested, why))
-            };
-            steps.push(Step {
-                branch: name.to_string(),
-                onto: onto.clone(),
-                fork_point,
-                old_tip: child.tip_commit_id.clone(),
-                held,
+    while let Some((below, bases, beside)) = queue.pop_front() {
+        for commit in stacked_on(nodes, below, target, &recorded) {
+            let mut here = commit.here;
+            here.retain(|node| seen.insert(&node.branch_name));
+            let Some(&first) = here.first() else { continue };
+            let (cut, left_out) = fork_point(repo, below, first, commit.base, target)?;
+            let unclear = (!commit.known).then(|| match commit.names.as_slice() {
+                [alone] => format!(
+                    "'{alone}' was one of several branches on the same commit, and nothing \
+                     recorded says that it is the branch and not a marker"
+                ),
+                _ => format!(
+                    "these branches are on the same commit: {}. Nothing recorded says which one \
+                     is the branch and which only marks it, so none is moved without you",
+                    commit.names.join(", ")
+                ),
             });
+            let onto = commit
+                .names
+                .iter()
+                .filter_map(|name| recorded.get(*name))
+                .map(|meta| meta.parent_branch.as_str())
+                .find(|parent| bases.contains(parent))
+                .unwrap_or(bases[0]);
+            let empty = (cut == first.tip_commit_id).then(|| nothing_of_its_own(onto));
+            let why_ask: Vec<String> = unclear.into_iter().chain(left_out).chain(empty).collect();
+            let mut movable = Vec::new();
+            for node in here {
+                let name = node.branch_name.as_str();
+                // Recorded as cut from another one on this commit. That stays true.
+                let cut_from = recorded
+                    .get(name)
+                    .filter(|meta| !meta.one_of_several)
+                    .map(|meta| meta.parent_branch.as_str())
+                    .filter(|parent| commit.names.contains(parent));
+                let onto = cut_from.unwrap_or(onto);
+                let sits_on = recorded
+                    .get(name)
+                    .map(|meta| meta.parent_branch.as_str())
+                    .filter(|parent| beside.contains(parent))
+                    .unwrap_or(onto);
+                let is_branch = commit.known && name == commit.names[0];
+                let marked = cut_from.or((commit.known && !is_branch).then_some(commit.names[0]));
+                let held = if let Some(why) = history_kept_because(repo, name)? {
+                    Some((RestackStatus::Kept, why))
+                } else if let Some(real) = marked {
+                    Some((RestackStatus::Kept, marks_the_same(real)))
+                } else {
+                    movable.push(name);
+                    (!why_ask.is_empty()).then(|| (RestackStatus::Suggested, why_ask.join(". ")))
+                };
+                steps.push(Step {
+                    branch: name.to_string(),
+                    onto: onto.to_string(),
+                    sits_on: sits_on.to_string(),
+                    fork_point: cut_from.map_or(&cut, |_| &node.tip_commit_id).clone(),
+                    old_tip: node.tip_commit_id.clone(),
+                    held,
+                    one_of_several: !is_branch && cut_from.is_none(),
+                });
+            }
+            if !movable.is_empty() {
+                queue.push_back((first, movable, commit.names));
+            }
         }
     }
     hold_entangled(repo, &mut steps)?;
@@ -319,32 +404,36 @@ fn hold_entangled(repo: &Path, steps: &mut [Step]) -> Result<(), CommandError> {
         let range = format!("{}..{}", step.fork_point, step.old_tip);
         let listed = git_text(repo, &["rev-list", &range, "--"])?;
         let commits: HashSet<&str> = listed.lines().collect();
-        let merges = GitWriter::merge_commits_since(repo, &step.fork_point, &step.old_tip)?;
+        let mut inside = Vec::new();
         for (oid, inner) in heads.lines().filter_map(|line| line.split_once(' ')) {
-            if oid == step.old_tip
-                || !commits.contains(oid)
-                || history_kept_because(repo, inner)?.is_some()
+            if oid != step.old_tip
+                && commits.contains(oid)
+                && history_kept_because(repo, inner)?.is_none()
             {
+                inside.push(inner);
+            }
+        }
+        if inside.is_empty() {
+            continue;
+        }
+        // Then it is not restacked at all, by hand neither, and says so itself.
+        let merges = GitWriter::merge_commits_since(repo, &step.fork_point, &step.old_tip)?;
+        for inner in inside {
+            let built_on_it = format!("'{}' is built on it", step.branch);
+            if !merges.is_empty() {
+                let why = format!("{built_on_it}, and has a merge commit, so it cannot move along");
+                held.push((inner.to_string(), why));
                 continue;
             }
-            // A branch that was merged in is not stacked below it, and no restack
-            // keeps the merge: that is the reason to give.
-            let why = match merges.first() {
-                Some(merge) => would_flatten(merge),
-                None => format!(
-                    "'{inner}' is a branch inside its commits, though not recorded in its stack. \
-                     Restacked one by one the two would come apart; the Restack button moves both"
-                ),
-            };
-            held.push((step.branch.clone(), why));
             held.push((
-                inner.to_string(),
+                step.branch.clone(),
                 format!(
-                    "'{}' is built on it without being recorded in its stack. Restack '{}' to \
-                     move both",
-                    step.branch, step.branch
+                    "'{inner}' is a branch inside its commits. Restacked one by one the two would \
+                     come apart. By hand they move together"
                 ),
             ));
+            let why = format!("{built_on_it}. Restack '{}' to move both", step.branch);
+            held.push((inner.to_string(), why));
         }
     }
     for (branch, why) in held {
@@ -367,7 +456,7 @@ fn hold_entangled(repo: &Path, steps: &mut [Step]) -> Result<(), CommandError> {
 ///
 /// Otherwise the merge base. That one also wins when it is newer than the
 /// recorded base, because the child has taken in more of the parent since.
-fn fork_point(
+pub(super) fn fork_point(
     repo: &Path,
     parent: &StackedBranchNode,
     child: &StackedBranchNode,
@@ -421,6 +510,9 @@ pub(super) fn history_kept_because(
     let protected = crate::engine::deadbranch::default_protected_branches();
     if protected.iter().any(|kept| kept == branch) {
         return Ok(Some("it is a protected branch".to_string()));
+    }
+    if crate::engine::git_writer::is_default_branch(repo, branch)? {
+        return Ok(Some("it is the default branch".to_string()));
     }
     if crate::engine::worktree::check_branch_locked_in(repo, branch)?.is_some() {
         return Ok(Some("it is locked, or under archive/".to_string()));
@@ -532,12 +624,12 @@ impl AfterLanding {
 /// Returns the branches that could not be recorded, with the reason.
 pub(crate) fn suggest(repo: &Path, steps: &[Step]) -> BTreeMap<String, String> {
     let mut failed = BTreeMap::new();
-    let movable = steps
-        .iter()
-        .filter(|step| !matches!(step.held, Some((RestackStatus::Kept, _))));
-    for step in movable {
+    // Those that are never restacked too: one can be unlocked later.
+    for step in steps {
+        let base = Some(step.fork_point.as_str());
+        let several = step.one_of_several;
         if let Err(error) =
-            GitWriter::set_stack_parent(repo, &step.branch, &step.onto, Some(&step.fork_point))
+            GitWriter::set_stack_entry(repo, &step.branch, &step.sits_on, base, several)
         {
             failed.insert(step.branch.clone(), error.message().to_string());
         }
@@ -641,13 +733,6 @@ fn unanswered(error: CommandError) -> Stopped {
     skipped(format!("could not be checked: {}", error.message()))
 }
 
-fn would_flatten(merge: &str) -> String {
-    format!(
-        "it contains the merge commit {}, which an automatic restack would flatten",
-        short(merge)
-    )
-}
-
 /// Rewrites one branch. The order is the point: the hold comes before the check
 /// for an agent, that check is made again under the repository lock, and the
 /// record names the new tip before the ref does.
@@ -671,7 +756,10 @@ fn rewrite(
     if let Some(merge) = merges.first() {
         return Err(Stopped {
             status: RestackStatus::Suggested,
-            why: would_flatten(merge),
+            why: format!(
+                "it contains the merge commit {}, which an automatic restack would flatten",
+                short(merge)
+            ),
         });
     }
     let published = restack_facts::published(repo, &branch, &onto, &fork_point, &old_tip)
@@ -716,9 +804,9 @@ fn rewrite(
         require_clean(path)?;
     }
 
-    let refused = |why: String| Stopped {
+    let refused = |error: CommandError| Stopped {
         status: RestackStatus::Refused,
-        why,
+        why: error.into_message(),
     };
     let failed = |error: CommandError| Stopped {
         status: RestackStatus::Failed,
@@ -727,13 +815,13 @@ fn rewrite(
     let new_tip = if onto_oid == fork_point {
         // Already where it should be: a replay would only change its commit ids.
         old_tip.clone()
-    } else if old_tip == fork_point {
-        // Nothing of its own yet, so there is nothing to copy: it only moves along.
-        onto_oid.to_string()
     } else {
         let replay = GitWriter::replay_branch_argv(onto_oid, &fork_point, &branch);
-        (checks.gate)(&replay).map_err(refused)?;
-        match GitWriter::replay_branch(repo, &replay, &branch, &old_tip).map_err(failed)? {
+        let allowed = replay
+            .args()
+            .judged_in(repo, &mut |argv| checks.ask(argv))
+            .map_err(refused)?;
+        match GitWriter::replay_branch(repo, allowed, &branch, &old_tip).map_err(failed)? {
             BranchReplay::NewTip(tip) => tip,
             BranchReplay::Conflict => {
                 return Err(Stopped {
@@ -747,9 +835,9 @@ fn rewrite(
         let moves = GitWriter::plan_moves(repo, &[(&branch, &old_tip, &new_tip)])
             .map_err(failed)?
             .map_err(skipped)?;
-        for command in moves.commands() {
-            (checks.gate)(command).map_err(refused)?;
-        }
+        let allowed = moves
+            .judged(repo, &mut |argv| checks.ask(argv))
+            .map_err(refused)?;
         // Asking the gate takes time, so this is looked at once more.
         if let Some(path) = &worktree {
             (checks.worktree_free)(path).map_err(skipped)?;
@@ -758,7 +846,7 @@ fn rewrite(
         record.steps[index].status = RestackStatus::Rewriting;
         // Not known to be written is not written: then the branch stays.
         store.write(record).map_err(failed)?;
-        moves.run(repo).map_err(failed)?;
+        allowed.run().map_err(failed)?;
     }
     record.steps[index].new_tip = Some(new_tip);
     Ok(
@@ -819,8 +907,52 @@ pub(super) fn short(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
 
+/// Why `record` cannot be undone before one of the `later` ones: a branch that was put
+/// onto one of its branches afterwards would stay on commits nothing else has any more.
+fn has_a_later_one_on_top(
+    repo: &Path,
+    record: &RestackRecord,
+    later: &[RestackRecord],
+) -> Result<Option<String>, CommandError> {
+    for below in &record.steps {
+        let Some(restacked) = &below.new_tip else {
+            continue;
+        };
+        let on_top = later
+            .iter()
+            .flat_map(|record| &record.steps)
+            .filter(|step| step.onto == below.branch && step.new_tip.is_some());
+        for step in on_top {
+            let at = format!("refs/heads/{}", step.branch);
+            let tip = git_text(repo, &["for-each-ref", "--format=%(objectname)", &at])?;
+            // Empty when it is gone. It can also be somewhere else by now.
+            if tip.trim().is_empty() || !is_ancestor(repo, restacked, tip.trim())? {
+                continue;
+            }
+            let (upper, lower) = (&step.branch, &below.branch);
+            let way_out = if step.new_tip.as_deref() == Some(tip.trim()) {
+                "Undo that restack first.".to_string()
+            } else {
+                format!(
+                    "It has new commits since, so that restack cannot be undone any more: put it \
+                     onto '{}' with \"Restack onto…\" first. Afterwards it can go back onto \
+                     '{lower}' the same way.",
+                    below.onto
+                )
+            };
+            return Ok(Some(format!(
+                "'{upper}' was restacked onto '{lower}' after this and still sits on it. \
+                 {way_out} Nothing was changed."
+            )));
+        }
+    }
+    Ok(None)
+}
+
 /// Puts every branch of the restack `id` back, last one first. A branch that has
-/// moved since, is in use, or is refused by the gate stays, and its step says why.
+/// moved since, is in use, or is refused by the gate stays, and its step says why. So
+/// do the ones below it: put back alone, they would no longer be part of it. With a
+/// branch of a later restack on top, nothing is put back.
 pub(crate) fn undo(
     repo_path: &str,
     repo: &Path,
@@ -828,27 +960,45 @@ pub(crate) fn undo(
     checks: &Checks<'_>,
 ) -> Result<RestackRecord, CommandError> {
     let store = Store::open(repo)?;
-    let mut record = store
-        .read_all()?
-        .into_iter()
-        .find(|record| record.id == id)
+    let mut records = store.read_all()?;
+    let at = records
+        .iter()
+        .position(|record| record.id == id)
         .ok_or("That restack is no longer recorded")?;
+    let mut record = records.swap_remove(at);
     if !record.finished && !record.interrupted {
         return Err("That restack is still running".into());
     }
+    // Newest first, so the later ones are those before it.
+    if let Some(why) = has_a_later_one_on_top(repo, &record, &records[..at])? {
+        return Err(why.into());
+    }
     let mut all_back = true;
-    for step in record.steps.iter_mut().rev() {
-        let Some(new_tip) = step.new_tip.clone() else {
+    let mut left = Vec::new();
+    let mut below_one_that_stays: HashSet<String> = HashSet::new();
+    for index in (0..record.steps.len()).rev() {
+        let Some(new_tip) = record.steps[index].new_tip.clone() else {
             continue;
         };
-        match put_back(repo_path, repo, step, &new_tip, checks) {
-            Ok(()) => {
+        let put_back = if below_one_that_stays.contains(&record.steps[index].branch) {
+            Err(skipped("a branch that is stacked on it stays"))
+        } else {
+            put_back(repo_path, repo, &record, index, &new_tip, checks)
+        };
+        let step = &mut record.steps[index];
+        match put_back {
+            Ok(also) => {
                 step.new_tip = None;
                 step.status = RestackStatus::Suggested;
                 step.note = Some("put back where it was".to_string());
+                left.extend(
+                    also.into_iter()
+                        .map(|also| format!("'{}': {also}", step.branch)),
+                );
             }
             Err(Stopped { why, .. }) => {
                 all_back = false;
+                below_one_that_stays.insert(step.onto.clone());
                 step.note = Some(format!("not put back: {why}"));
             }
         }
@@ -856,73 +1006,279 @@ pub(crate) fn undo(
     record.finished = true;
     record.interrupted = false;
     record.undone = all_back;
-    store.write(&record)?;
+    record.undo_held = !all_back;
+    record.undo_left = left;
+    // The branches are where the steps say, whether that can be written down or not.
+    // An undo that is asked for once more finds them there.
+    if let Err(error) = store.write(&record) {
+        record.undo_left.push(format!(
+            "The undo could not be written down, so it can still be offered: {}",
+            error.message()
+        ));
+    }
     Ok(record)
 }
 
+/// The checkout that has a branch, for putting it back.
+struct Holder {
+    path: Option<String>,
+    /// Where the person works and pressed the button. Nobody else is asked there.
+    persons: bool,
+}
+
+impl Holder {
+    /// The checkout that has to be free.
+    fn guarded(&self) -> Option<&str> {
+        self.path.as_deref().filter(|_| !self.persons)
+    }
+}
+
+fn holder_of(repo: &Path, branch: &str, by_hand: bool) -> Result<Holder, Stopped> {
+    let here =
+        by_hand && super::stack_restack::is_checked_out_here(repo, branch).map_err(unanswered)?;
+    if !here {
+        let path = worktree_of(repo, branch)?;
+        return Ok(Holder {
+            path,
+            persons: false,
+        });
+    }
+    if let Some(why) = restack_facts::operation_on(repo, branch).map_err(unanswered)? {
+        return Err(skipped(why));
+    }
+    Ok(Holder {
+        path: Some(repo.to_string_lossy().into_owned()),
+        persons: true,
+    })
+}
+
+/// Gives the stack back what it knew about the branch of `step`. A restack by hand only
+/// changed that for branches it knew; an automatic one has saved where each was cut.
+fn record_as_before(
+    repo: &Path,
+    record: &RestackRecord,
+    step: &PostLandRestackStep,
+) -> Result<(), CommandError> {
+    if !record.by_hand {
+        return GitWriter::set_stack_parent(repo, &step.branch, &step.onto, Some(&step.fork_point));
+    }
+    match record
+        .stack_before
+        .iter()
+        .find(|known| known.branch == step.branch)
+    {
+        Some(known) => GitWriter::set_stack_entry(
+            repo,
+            &known.branch,
+            &known.parent,
+            known.base.as_deref(),
+            known.one_of_several,
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Answers with what else there is to say once the branch is back.
 fn put_back(
     repo_path: &str,
     repo: &Path,
-    step: &PostLandRestackStep,
+    record: &RestackRecord,
+    index: usize,
     new_tip: &str,
     checks: &Checks<'_>,
-) -> Result<(), Stopped> {
-    let worktree = worktree_of(repo, &step.branch)?;
-    let _hold = restack_hold::take(repo_path, &step.branch, worktree.as_deref())
+) -> Result<Vec<String>, Stopped> {
+    let mut also = Vec::new();
+    let step = &record.steps[index];
+    // Locked or protected since: then it stays where it is.
+    if let Some(why) = history_kept_because(repo, &step.branch).map_err(unanswered)? {
+        return Err(skipped(why));
+    }
+    let worktree = holder_of(repo, &step.branch, record.by_hand)?;
+    let _hold = restack_hold::take(repo_path, &step.branch, worktree.guarded())
         .map_err(|error| skipped(error.message()))?;
     let lock = repo_mutation_lock(repo);
     let _locked = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let tip = branch_tip(repo, &step.branch).map_err(unanswered)?;
-    if tip != step.old_tip {
-        if tip != new_tip {
-            return Err(skipped("it has moved since"));
-        }
-        if let Some(at) =
-            restack_facts::pushed_as(repo, &step.branch, &step.onto).map_err(unanswered)?
-        {
-            return Err(skipped(format!("it has been pushed since, to {at}")));
-        }
-        let not_followed = match &worktree {
-            Some(path) => still_shows(path, &step.old_tip, new_tip).map_err(unanswered)?,
-            None => false,
-        };
-        let moves = if not_followed {
-            GitWriter::plan_ref_put_back(&step.branch, new_tip, &step.old_tip)
-        } else {
-            GitWriter::plan_moves(repo, &[(&step.branch, new_tip, &step.old_tip)])
-                .map_err(unanswered)?
-                .map_err(skipped)?
-        };
-        for command in moves.commands() {
-            (checks.gate)(command).map_err(skipped)?;
-        }
-        if let Some(path) = &worktree {
-            (checks.worktree_free)(path).map_err(skipped)?;
-        }
-        moves.run(repo).map_err(|error| skipped(error.message()))?;
+    if tip != step.old_tip && tip != new_tip {
+        return Err(skipped("it has moved since"));
     }
-    GitWriter::set_stack_parent(repo, &step.branch, &step.onto, Some(&step.fork_point))
-        .map_err(unanswered)
+    let files_are_at = |commit: &str| match &worktree.path {
+        Some(path) => shows(path, commit, (&step.old_tip, new_tip)).map_err(unanswered),
+        None => Ok(true),
+    };
+    let files_are_back = files_are_at(&step.old_tip)?;
+    if tip == step.old_tip && !files_are_back {
+        finish_undo(repo, step, new_tip, &worktree, checks).map_err(|stopped| Stopped {
+            why: format!(
+                "the branch is where it was, but the files in its worktree are not: {}",
+                stopped.why
+            ),
+            ..stopped
+        })?;
+    } else if tip != step.old_tip {
+        require_unpushed(repo, step)?;
+        if worktree.path.is_some() && files_are_back && !files_are_at(new_tip)? {
+            // The checkout never followed the restack.
+            let moves = GitWriter::plan_ref_put_back(&step.branch, new_tip, &step.old_tip);
+            run_checked(repo, &moves, &worktree, checks)?;
+            // Git writes the files before the index. When it was stopped in between,
+            // the index is the old one and some files are not.
+            let checkout = worktree.path.as_deref().map(Path::new);
+            also.extend(
+                checkout.and_then(|at| {
+                    GitWriter::files_a_restack_left(repo, &step.old_tip, new_tip, at)
+                }),
+            );
+        } else {
+            move_back(repo, step, new_tip, &worktree, checks)?;
+        }
+    }
+    // The branch is back. What fails now is said beside that, and not instead of it.
+    if let Err(error) = record_as_before(repo, record, step) {
+        also.push(format!(
+            "What it is stacked on could not be recorded, so look at the plan of the next \
+             restack with care: {}",
+            error.message()
+        ));
+    }
+    Ok(also)
 }
 
-/// Whether the checkout at `path` still has `old` staged while its branch is at
-/// `new`: a crash came between the two. Then all of the landed work looks like a
-/// staged change of the person's, and only the ref has to go back.
-fn still_shows(path: &str, old: &str, new: &str) -> Result<bool, CommandError> {
-    let staged_is = |commit: &str| -> Result<bool, CommandError> {
-        let run = git_captured(
-            Path::new(path),
-            &["diff-index", "--cached", "--quiet", commit, "--"],
-        )?;
-        match run.status_code {
-            0 => Ok(true),
-            1 => Ok(false),
-            code => Err(format!("git diff-index exited {code}").into()),
-        }
+/// Finishes an undo that was cut short: the branch is back, and its worktree still
+/// has the restacked files staged. They go back together with the branch, so it has
+/// to go to them once more. That comes after every check, and when it does not work
+/// out, the branch is put back where it was found.
+fn finish_undo(
+    repo: &Path,
+    step: &PostLandRestackStep,
+    new_tip: &str,
+    worktree: &Holder,
+    checks: &Checks<'_>,
+) -> Result<(), Stopped> {
+    let Some(path) = &worktree.path else {
+        return Ok(());
     };
-    Ok(!staged_is(new)? && staged_is(old)?)
+    if !staged_is(path, new_tip).map_err(unanswered)? {
+        return Err(skipped(
+            "what is staged there is neither the old nor the restacked version. Landed files can \
+             be among it, so look at `git status` there",
+        ));
+    }
+    require_unpushed(repo, step)?;
+    let run = git_captured(
+        Path::new(path),
+        &["diff", "--no-ext-diff", "--no-textconv", "--quiet", "--"],
+    )
+    .map_err(unanswered)?;
+    if run.status_code != 0 {
+        return Err(skipped("there are changes in it that are not staged"));
+    }
+    let forward = GitWriter::plan_ref_put_back(&step.branch, &step.old_tip, new_tip);
+    let as_found = GitWriter::plan_ref_put_back(&step.branch, new_tip, &step.old_tip);
+    let back = GitWriter::plan_move_from_elsewhere(repo, &step.branch, new_tip, &step.old_tip)
+        .map_err(unanswered)?
+        .map_err(skipped)?;
+    // Everything is asked before the branch goes anywhere. Asking takes time, and
+    // being stopped in between would leave it on the restacked commit.
+    let ask = &mut |argv: &GateArgv<'_>| checks.ask(argv);
+    let refused = |error: CommandError| skipped(error.message());
+    let forward = forward.judged(repo, ask).map_err(refused)?;
+    let as_found = as_found.judged(repo, ask).map_err(refused)?;
+    let back = back.judged(repo, ask).map_err(refused)?;
+    if let Some(path) = worktree.guarded() {
+        (checks.worktree_free)(path).map_err(skipped)?;
+    }
+    forward.run().map_err(refused)?;
+    back.run().map_err(|error| {
+        let mut why = error.into_message();
+        let still_there = branch_tip(repo, &step.branch).is_ok_and(|tip| tip == new_tip);
+        if still_there {
+            if let Err(error) = as_found.run() {
+                why = format!(
+                    "{why}. The branch is on the restacked commit again: {}",
+                    error.message()
+                );
+            }
+        }
+        skipped(why)
+    })
+}
+
+/// Moves the branch and its checkout back together.
+fn move_back(
+    repo: &Path,
+    step: &PostLandRestackStep,
+    new_tip: &str,
+    worktree: &Holder,
+    checks: &Checks<'_>,
+) -> Result<(), Stopped> {
+    let moves = GitWriter::plan_moves(repo, &[(&step.branch, new_tip, &step.old_tip)])
+        .map_err(unanswered)?
+        .map_err(skipped)?;
+    run_checked(repo, &moves, worktree, checks)
+}
+
+fn run_checked(
+    repo: &Path,
+    moves: &BranchMoves,
+    worktree: &Holder,
+    checks: &Checks<'_>,
+) -> Result<(), Stopped> {
+    let allowed = moves
+        .judged(repo, &mut |argv| checks.ask(argv))
+        .map_err(|error| skipped(error.message()))?;
+    if let Some(path) = worktree.guarded() {
+        (checks.worktree_free)(path).map_err(skipped)?;
+    }
+    allowed.run().map_err(|error| skipped(error.message()))
+}
+
+fn require_unpushed(repo: &Path, step: &PostLandRestackStep) -> Result<(), Stopped> {
+    match restack_facts::pushed_as(repo, &step.branch, &step.onto, &step.fork_point)
+        .map_err(unanswered)?
+    {
+        Some(at) => Err(skipped(format!("it has been pushed since, to {at}"))),
+        None => Ok(()),
+    }
+}
+
+/// Whether the checkout at `path` shows `commit` as far as the two commits `between`
+/// differ. Whatever else is staged there says nothing about which one it is on.
+fn shows(path: &str, commit: &str, between: (&str, &str)) -> Result<bool, CommandError> {
+    let names = |args: &[&str]| -> Result<HashSet<String>, CommandError> {
+        let run = git_captured(Path::new(path), args)?.require_complete("git diff")?;
+        if !run.success {
+            return Err(format!("git {} exited {}", args[0], run.status_code).into());
+        }
+        let listed = String::from_utf8_lossy(&run.stdout);
+        Ok(listed.split_terminator('\0').map(str::to_string).collect())
+    };
+    let differ = names(&[
+        "diff-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        between.0,
+        between.1,
+        "--",
+    ])?;
+    let staged = names(&["diff-index", "--cached", "-z", "--name-only", commit, "--"])?;
+    Ok(differ.is_disjoint(&staged))
+}
+
+/// Whether exactly the files of `commit` are staged in the checkout at `path`.
+fn staged_is(path: &str, commit: &str) -> Result<bool, CommandError> {
+    let run = git_captured(
+        Path::new(path),
+        &["diff-index", "--cached", "--quiet", commit, "--"],
+    )?;
+    match run.status_code {
+        0 => Ok(true),
+        1 => Ok(false),
+        code => Err(format!("git diff-index exited {code}").into()),
+    }
 }
 
 /// Marks an interrupted restack as seen, so it is not reported again. Changes no
@@ -974,6 +1330,100 @@ pub(crate) fn records(repo: &Path) -> Result<Vec<RestackRecord>, CommandError> {
     Ok(records)
 }
 
+/// A restack by hand while its branches move: the same record, and with it the same
+/// undo and the same report after a crash, as for one after a landing.
+pub(super) struct ByHand {
+    store: Store,
+    record: RestackRecord,
+    _running: Running,
+}
+
+impl ByHand {
+    /// Written when everything has been allowed, right before the first branch moves.
+    /// Each of `steps` has its new tip already.
+    pub(super) fn begin(
+        repo: &Path,
+        onto: &str,
+        snapshot_ref: &str,
+        steps: Vec<PostLandRestackStep>,
+    ) -> Result<Self, CommandError> {
+        let mut record = RestackRecord::begin(onto, snapshot_ref.to_string(), &[]);
+        record.by_hand = true;
+        let known = GitWriter::read_stack_metadata(repo)?;
+        record.stack_before = steps
+            .iter()
+            .filter_map(|step| known.get(&step.branch).map(|meta| (&step.branch, meta)))
+            .map(|(branch, meta)| StackBefore {
+                branch: branch.clone(),
+                parent: meta.parent_branch.clone(),
+                base: meta.base_oid.clone(),
+                one_of_several: meta.one_of_several,
+            })
+            .collect();
+        record.steps = steps;
+        let running = Running::start(&record.id);
+        let store = Store::open(repo)?;
+        store.write(&record)?;
+        Ok(Self {
+            store,
+            record,
+            _running: running,
+        })
+    }
+
+    /// The branches that are on their new commits now, and the record that can put them
+    /// back. When there are none, there is nothing to put back and no record stays.
+    pub(super) fn finish(
+        mut self,
+        repo: &Path,
+        failed: Option<&CommandError>,
+    ) -> (Vec<String>, String) {
+        for step in &mut self.record.steps {
+            // One that cannot be read may have moved. The undo looks again.
+            let elsewhere =
+                branch_tip(repo, &step.branch).is_ok_and(|tip| Some(&tip) != step.new_tip.as_ref());
+            step.status = match failed {
+                Some(_) => RestackStatus::Failed,
+                None => RestackStatus::Restacked,
+            };
+            step.note = failed.map(|error| error.message().to_string());
+            if elsewhere {
+                step.new_tip = None;
+            }
+        }
+        let moved: Vec<String> = self
+            .record
+            .steps
+            .iter()
+            .filter(|step| {
+                step.new_tip
+                    .as_ref()
+                    .is_some_and(|tip| *tip != step.old_tip)
+            })
+            .map(|step| step.branch.clone())
+            .collect();
+        if moved.is_empty() {
+            self.store.remove(&self.record.id);
+        } else {
+            self.record.finished = true;
+            self.store.write_or_log(&self.record);
+        }
+        (moved, self.record.id.clone())
+    }
+}
+
+/// The undo snapshots that a record still needs: they keep the commits that its undo
+/// goes back to. An error means that this cannot be told, and then none may go.
+pub(crate) fn needed_snapshots(repo: &Path) -> Result<HashSet<String>, CommandError> {
+    let records = Store::open(repo)?.read_all()?;
+    Ok(records
+        .into_iter()
+        .filter(|record| !record.undone)
+        .filter(|record| !record.finished || record.steps.iter().any(|s| s.new_tip.is_some()))
+        .map(|record| record.snapshot_ref)
+        .collect())
+}
+
 impl RestackRecord {
     fn begin(target: &str, snapshot_ref: String, steps: &[Step]) -> Self {
         let created_at_ms = crate::ledger::ids::now_millis();
@@ -985,6 +1435,10 @@ impl RestackRecord {
             snapshot_ref: snapshot_ref.clone(),
             finished: false,
             undone: false,
+            by_hand: false,
+            undo_held: false,
+            undo_left: Vec::new(),
+            stack_before: Vec::new(),
             interrupted: false,
             steps: steps.iter().map(PostLandRestackStep::planned).collect(),
         }
@@ -1010,6 +1464,7 @@ impl Store {
         let stamp = crate::workbench::process_birth::stamp(pid);
         let bytes = serde_json::to_vec_pretty(&Stored {
             record: record.clone(),
+            stack_before: record.stack_before.clone(),
             pid,
             pid_start_ns: stamp.as_ref().map(|s| s.start_ns),
             pid_identity: stamp.map(|s| s.identity),
@@ -1030,24 +1485,16 @@ impl Store {
         }
     }
 
+    fn remove(&self, id: &str) {
+        let path = self.dir.join(format!("{id}.json"));
+        if let Err(error) = std::fs::remove_file(&path) {
+            log::warn!(target: "restack", "cannot remove {}: {error}", path.display());
+        }
+    }
+
     /// Newest first. A record that cannot be read is an error, not a gap.
     fn read_all(&self) -> Result<Vec<RestackRecord>, CommandError> {
-        let mut records = Vec::new();
-        for path in self.files()? {
-            let unreadable = |why: String| format!("cannot read {}: {why}", path.display());
-            let size = std::fs::metadata(&path)
-                .map_err(|e| unreadable(e.to_string()))?
-                .len();
-            if size > RECORD_CAP_BYTES {
-                return Err(unreadable(format!("it is {size} bytes long")).into());
-            }
-            let bytes = std::fs::read(&path).map_err(|e| unreadable(e.to_string()))?;
-            let mut stored: Stored =
-                serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
-            stored.record.interrupted = !stored.record.finished && stored.owner_is_gone();
-            records.push(stored.record);
-        }
-        Ok(records)
+        self.files()?.iter().map(|path| read_record(path)).collect()
     }
 
     fn files(&self) -> Result<Vec<PathBuf>, CommandError> {
@@ -1064,8 +1511,9 @@ impl Store {
         Ok(files)
     }
 
-    /// Drops the oldest records past [`MAX_RECORDS`]. The newest are the ones an
-    /// undo is for; the snapshot ref expires on its own.
+    /// Drops the oldest records past [`MAX_RECORDS`], and with each the reason to keep
+    /// its snapshot. The newest are the ones an undo is for. One that was never
+    /// finished stays until somebody has seen it.
     fn prune(&self) {
         for old in self
             .files()
@@ -1073,9 +1521,27 @@ impl Store {
             .into_iter()
             .skip(MAX_RECORDS)
         {
-            let _ = std::fs::remove_file(old);
+            if read_record(&old).is_ok_and(|record| record.finished) {
+                let _ = std::fs::remove_file(old);
+            }
         }
     }
+}
+
+fn read_record(path: &Path) -> Result<RestackRecord, CommandError> {
+    let unreadable = |why: String| format!("cannot read {}: {why}", path.display());
+    let size = std::fs::metadata(path)
+        .map_err(|e| unreadable(e.to_string()))?
+        .len();
+    if size > RECORD_CAP_BYTES {
+        return Err(unreadable(format!("it is {size} bytes long")).into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| unreadable(e.to_string()))?;
+    let mut stored: Stored =
+        serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
+    stored.record.interrupted = !stored.record.finished && stored.owner_is_gone();
+    stored.record.stack_before = stored.stack_before;
+    Ok(stored.record)
 }
 
 #[cfg(test)]

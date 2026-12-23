@@ -553,9 +553,9 @@ describe("WorktreesPanel live merge-train stream and post-land restack", () => {
   it("restacks only through the question, and says when Git is too old", () => {
     const start = source.indexOf("async function runRestack(");
     const body = source.slice(start, source.indexOf("\n  }\n", start));
-    expect(body).toContain("await askAndRestack([request], {");
+    expect(body).toContain("await askAndRestack({");
     expect(source.match(/restackBranch\(/g)).toHaveLength(1);
-    expect(body).toContain("repoStore.restackBranch(request, agreed, target, true)");
+    expect(body).toContain("repoStore.restackBranch(plan, agreed, target, true)");
     expect(source).toContain('data-testid="worktrees-restack-unavailable"');
     expect(source).toContain("unavailable={restackUnavailable}");
   });

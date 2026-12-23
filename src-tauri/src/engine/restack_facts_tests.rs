@@ -132,7 +132,15 @@ fn a_real_push_is_found_in_a_single_branch_clone_and_after_an_amend() {
         "remote.origin.fetch",
         "+refs/heads/main:refs/remotes/origin/main",
     ]);
-    assert_eq!(pushed(&repo), None);
+    let told = published(
+        repo.path(),
+        "feat/child",
+        "main",
+        &repo.tip("feat/parent"),
+        &repo.tip("feat/child"),
+    )
+    .expect_err("a push without -u would leave no trace here");
+    assert!(told.message().contains("cannot be told"), "{told:?}");
     repo.git(&["push", "-q", "-u", "origin", "feat/child"]);
     let refs = repo.git(&["for-each-ref", "--format=%(refname)", "refs/remotes"]);
     assert!(!refs.contains("feat/child"), "{refs}");
@@ -151,6 +159,112 @@ fn a_real_push_is_found_in_a_single_branch_clone_and_after_an_amend() {
     repo.git(&["push", "-q", "-u", "origin", "feat/child:theirs"]);
     amend(&repo);
     assert!(pushed(&repo).unwrap().contains("origin/theirs"));
+}
+
+/// A push leaves its trace where the remote's `fetch` settings say, which need not be
+/// `refs/remotes`. Where they name no place for the branch, that is an answer that is
+/// missing, and not a "no".
+#[test]
+fn a_push_is_looked_for_where_the_fetch_settings_put_it() {
+    let asked = |repo: &Repo| {
+        let base = repo.tip("feat/parent");
+        pushed_as(repo.path(), "feat/child", "main", &base)
+    };
+    const ALL: &str = "+refs/heads/*:refs/remotes/origin/*";
+    // The settings, whether they are an answer before the push, and where it is found.
+    let cases: [(&[&str], bool, Option<&str>); 7] = [
+        (&[ALL], true, Some("origin/feat/child")),
+        (
+            &["+refs/heads/*:refs/up/origin/*"],
+            true,
+            Some("refs/up/origin/feat/child"),
+        ),
+        (
+            &[
+                "+refs/heads/main:refs/remotes/origin/main",
+                "refs/heads/feat/*:refs/remotes/feats/*",
+            ],
+            true,
+            Some("feats/child"),
+        ),
+        (&["+refs/heads/main:refs/remotes/origin/main"], false, None),
+        // A push still writes the ref, but one from elsewhere is never fetched.
+        (
+            &[ALL, "^refs/heads/feat/*"],
+            false,
+            Some("origin/feat/child"),
+        ),
+        // As in a mirror: what it writes cannot be told from a branch made here.
+        (&["+refs/*:refs/*"], false, None),
+        (&[], false, None),
+    ];
+    for (settings, clear, found) in cases {
+        let repo = conflicting();
+        let _remote = with_remote(&repo);
+        repo.git(&["config", "--unset-all", "remote.origin.fetch"]);
+        for setting in settings {
+            repo.git(&["config", "--add", "remote.origin.fetch", setting]);
+        }
+        let case = format!("{settings:?}");
+        if clear {
+            assert_eq!(asked(&repo).unwrap(), None, "{case}");
+        } else {
+            let told = asked(&repo).expect_err(&case);
+            for part in [
+                "'feat/child' was pushed to 'origin'",
+                "cannot be told",
+                BY_HAND,
+            ] {
+                assert!(told.message().contains(part), "{case}: {told:?}");
+            }
+        }
+        repo.git(&["push", "-q", "origin", "feat/child"]);
+        assert_eq!(asked(&repo).ok().flatten().as_deref(), found, "{case}");
+    }
+
+    // One clear remote does not answer for another.
+    let repo = conflicting();
+    let _remote = with_remote(&repo);
+    assert_eq!(asked(&repo).unwrap(), None);
+    repo.git(&["config", "remote.second.url", "elsewhere"]);
+    let told = asked(&repo).expect_err("nothing says what was pushed to the second");
+    assert!(told.message().contains("'second'"), "{told:?}");
+    // What the message says to do works, for a name Git accepts.
+    repo.git(&[
+        "config",
+        "--add",
+        "remote.second.fetch",
+        "+refs/heads/*:refs/remotes/second/*",
+    ]);
+    assert_eq!(asked(&repo).unwrap(), None);
+}
+
+/// The commits are on the remote under another name. They are found where that remote's
+/// branches are kept, and a fetched tag beside the ones made here is not taken for one.
+#[test]
+fn pushed_commits_are_found_outside_refs_remotes_too() {
+    let repo = conflicting();
+    let _remote = with_remote(&repo);
+    repo.git(&[
+        "config",
+        "remote.origin.fetch",
+        "+refs/heads/*:refs/up/origin/*",
+    ]);
+    repo.git(&[
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        "+refs/tags/*:refs/tags/*",
+    ]);
+    let (base, tip) = (repo.tip("feat/parent"), repo.tip("feat/child"));
+    let asked = || published(repo.path(), "feat/child", "main", &base, &tip).unwrap();
+    repo.git(&["tag", "mine", "feat/child"]);
+    assert_eq!(asked(), None);
+    repo.git(&["push", "-q", "origin", "feat/child:other"]);
+    assert_eq!(
+        asked().as_deref(),
+        Some("some of its commits are already on a remote")
+    );
 }
 
 /// `git worktree add -b x <path> origin/main` sets the upstream to `origin/main`.
@@ -173,20 +287,89 @@ fn following_the_default_branch_or_the_target_is_not_a_push() {
         repo.git(&["config", "branch.fresh.merge"]),
         "refs/heads/main"
     );
-    assert_eq!(pushed_as(repo.path(), "fresh", "main").unwrap(), None);
-    assert_eq!(
-        pushed_as(repo.path(), "fresh", "feat/parent").unwrap(),
-        None
-    );
+    let base = repo.tip("main");
+    let pushed = |branch: &str, onto: &str| pushed_as(repo.path(), branch, onto, &base).unwrap();
+    assert_eq!(pushed("fresh", "main"), None);
+    assert_eq!(pushed("fresh", "feat/parent"), None);
 
     // A local branch as upstream is no remote.
     repo.git(&["branch", "-q", "--track", "local", "feat/parent"]);
-    assert_eq!(pushed_as(repo.path(), "local", "main").unwrap(), None);
+    assert_eq!(pushed("local", "main"), None);
 
     // Neither the target nor, as far as anybody can tell, the default branch.
     repo.git(&["config", "branch.fresh.merge", "refs/heads/release"]);
-    let at = pushed_as(repo.path(), "fresh", "main").unwrap();
-    assert_eq!(at.as_deref(), Some("origin/release"));
+    assert_eq!(pushed("fresh", "main").as_deref(), Some("origin/release"));
+}
+
+/// `git checkout -b child origin/parent` sets the upstream to the parent's branch.
+/// That is no push of the child, until its own commits are there.
+#[test]
+fn following_the_parents_remote_branch_is_not_a_push() {
+    let repo = Repo::new();
+    let _remote = with_remote(&repo);
+    repo.git(&["push", "-q", "origin", "feat/parent"]);
+    repo.git(&["checkout", "-q", "-b", "child", "origin/feat/parent"]);
+    assert_eq!(
+        repo.git(&["config", "branch.child.merge"]),
+        "refs/heads/feat/parent"
+    );
+    repo.git(&["checkout", "-q", "main"]);
+    let base = repo.tip("child");
+    let tip = repo.commit("child", "own.txt", "own\n");
+    let pushed = || published(repo.path(), "child", "main", &base, &tip).unwrap();
+    assert_eq!(pushed(), None);
+    repo.git(&["push", "-q", "origin", "child:feat/parent"]);
+    assert_eq!(
+        pushed().as_deref(),
+        Some("it is already pushed, to origin/feat/parent")
+    );
+}
+
+/// Finder leaves one in every folder it has shown.
+#[test]
+fn a_file_beside_the_worktrees_is_no_worktree() {
+    let repo = conflicting();
+    let at = repo.worktree("feat/child");
+    std::fs::write(repo.path().join(".git/worktrees/.DS_Store"), "x").unwrap();
+    assert!(branches_in_an_operation(repo.path()).unwrap().is_empty());
+    stop_rebase(&at, &["--merge"]);
+    assert!(operation_on(repo.path(), "feat/child").unwrap().is_some());
+}
+
+/// A worktree whose state cannot be read may be in the middle of a rebase.
+#[cfg(unix)]
+#[test]
+fn a_worktree_that_cannot_be_read_is_not_passed_over() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let repo = conflicting();
+    let at = repo.worktree("feat/child");
+    stop_rebase(&at, &["--merge"]);
+    let worktrees = repo.path().join(".git/worktrees");
+    let allow = |mode: u32| {
+        std::fs::set_permissions(&worktrees, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Its entries can be listed and not looked at.
+    allow(0o600);
+    let told = branches_in_an_operation(repo.path());
+    allow(0o700);
+    let told = told.expect_err("nobody knows what goes on in there");
+    assert!(told.message().contains("cannot read"), "{told:?}");
+    assert!(told.message().contains("feat-child"), "{told:?}");
+    // A link that leads nowhere is there, and cannot be read either.
+    std::os::unix::fs::symlink("nowhere", worktrees.join("broken")).unwrap();
+    let told = branches_in_an_operation(repo.path()).expect_err("it is there");
+    assert!(told.message().contains("broken"), "{told:?}");
+}
+
+#[test]
+fn an_agent_gets_the_reason_without_the_commands() {
+    let refusal = format!("'a' was not restacked: it is pushed.{BY_HAND}`git rebase x`");
+    let told = reason_only(&refusal);
+    assert_eq!(
+        told,
+        "'a' was not restacked: it is pushed. A person decides this in Waylode."
+    );
+    assert_eq!(reason_only("why"), "why. A person decides this in Waylode.");
 }
 
 #[test]

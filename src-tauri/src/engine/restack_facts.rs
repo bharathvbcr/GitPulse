@@ -10,13 +10,25 @@ use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir};
+use crate::engine::git_cli::{
+    git_captured, git_captured_with_stdin, git_text, resolve_git_common_dir,
+};
 use crate::ipc_error::CommandError;
 
 /// A file in which Git keeps the state of an operation is a few lines long.
 const STATE_FILE_CAP: u64 = 4 * 1024 * 1024;
+/// Starts the part of a refusal that says what a person can do in a terminal. An
+/// agent does not get that part: see [`reason_only`].
+pub(crate) const BY_HAND: &str = " By hand: ";
 /// Commits named one by one before the rest is only counted.
 const NAMED_COMMITS: usize = 8;
+
+/// A refusal for an agent: why, without a command it could run instead.
+pub(crate) fn reason_only(refusal: &str) -> String {
+    let why = refusal.split(BY_HAND).next().unwrap_or(refusal).trim_end();
+    let end = if why.ends_with('.') { "" } else { "." };
+    format!("{why}{end} A person decides this in Waylode.")
+}
 
 /// Branches that a rebase or bisect in any worktree has taken over, each with
 /// what is going on and where.
@@ -35,7 +47,15 @@ pub(crate) fn branches_in_an_operation(
         Ok(entries) => {
             for entry in entries {
                 let entry = entry.map_err(|e| format!("cannot read {}: {e}", linked.display()))?;
-                git_dirs.push(entry.path());
+                let path = entry.path();
+                match std::fs::metadata(&path) {
+                    Ok(is) if is.is_dir() => git_dirs.push(path),
+                    // Finder leaves a `.DS_Store` here.
+                    Ok(_) => {}
+                    // Removed since the folder was listed.
+                    Err(_) if gone(&path) => {}
+                    Err(e) => return Err(format!("cannot read {}: {e}", path.display()).into()),
+                }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -75,6 +95,11 @@ pub(crate) fn branches_in_an_operation(
     Ok(busy)
 }
 
+/// Whether nothing at all is at `path`, not even a link that leads nowhere.
+fn gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Why `branch` may not be touched while an operation has it, if one does.
 pub(crate) fn operation_on(repo: &Path, branch: &str) -> Result<Option<String>, CommandError> {
     Ok(branches_in_an_operation(repo)?.remove(branch))
@@ -106,21 +131,130 @@ fn worktree_path(dir: &Path) -> PathBuf {
     checkout.unwrap_or(dir).to_path_buf()
 }
 
-/// Where `branch` has been pushed to, as far as this clone knows.
+/// A remote, and under which names this clone keeps its branches.
+struct Remote {
+    name: String,
+    /// What a fetch takes, and the name it gets here. Either both have a `*` or none.
+    follows: Vec<(String, String)>,
+    /// What a fetch leaves out (`^refs/heads/tmp/*`).
+    leaves_out: Vec<String>,
+}
+
+const HEADS: &str = "refs/heads/";
+
+/// `name` as `pattern` sees it: what its `*` stands for, or nothing without one.
+fn matched<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
+    match pattern.split_once('*') {
+        Some((before, after)) => name.strip_prefix(before)?.strip_suffix(after),
+        None => (pattern == name).then_some(""),
+    }
+}
+
+impl Remote {
+    /// The ref that a push of `branch` to this remote leaves here, whether it is there
+    /// or not. `None` when a push would leave none that could be told from a branch of
+    /// this clone: then nobody can say whether it was pushed.
+    fn trace_of(&self, branch: &str) -> Option<String> {
+        let full = format!("{HEADS}{branch}");
+        if self.leaves_out.iter().any(|p| matched(p, &full).is_some()) {
+            return None;
+        }
+        self.follows
+            .iter()
+            .find_map(|(from, to)| Some(to.replacen('*', matched(from, &full)?, 1)))
+            .filter(|trace| !trace.starts_with(HEADS))
+    }
+
+    fn cannot_tell(&self, branch: &str) -> CommandError {
+        let name = &self.name;
+        format!(
+            "whether '{branch}' was pushed to '{name}' cannot be told, because this clone does not \
+             follow that branch there.{BY_HAND}`git config --add remote.{name}.fetch \
+             '+refs/heads/*:refs/remotes/{name}/*'` and then `git fetch {name}` follow all of them"
+        )
+        .into()
+    }
+}
+
+/// Every configured remote. Its `fetch` setting can be there several times, so it is
+/// read from Git itself and not from a map of the settings.
+fn remotes(repo: &Path) -> Result<Vec<Remote>, CommandError> {
+    let args = [
+        "config",
+        "-z",
+        "--get-regexp",
+        r"^remote\..+\.(url|pushurl|fetch)$",
+    ];
+    let run = git_captured(repo, &args)?.require_complete("git config")?;
+    match run.status_code {
+        0 => {}
+        1 => return Ok(Vec::new()),
+        code => return Err(format!("git config exited {code}").into()),
+    }
+    let text = std::str::from_utf8(&run.stdout)
+        .map_err(|_| CommandError::from("the settings of the remotes are not UTF-8"))?;
+    // A name without `refs/` is a branch.
+    let full = |name: &str| match name {
+        "" | "HEAD" => name.to_string(),
+        _ if name.starts_with("refs/") => name.to_string(),
+        _ => format!("{HEADS}{name}"),
+    };
+    let mut remotes: Vec<Remote> = Vec::new();
+    for entry in text.split_terminator('\0') {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        let Some((name, setting)) = key
+            .strip_prefix("remote.")
+            .and_then(|rest| rest.rsplit_once('.'))
+        else {
+            continue;
+        };
+        let at = remotes.iter().position(|remote| remote.name == name);
+        let at = at.unwrap_or_else(|| {
+            remotes.push(Remote {
+                name: name.to_string(),
+                follows: Vec::new(),
+                leaves_out: Vec::new(),
+            });
+            remotes.len() - 1
+        });
+        if setting != "fetch" {
+            continue;
+        }
+        if let Some(left_out) = value.strip_prefix('^') {
+            remotes[at].leaves_out.push(full(left_out));
+        } else if let Some((from, to)) = value.trim_start_matches('+').split_once(':') {
+            // Without a name on this side nothing is kept.
+            if !to.is_empty() && from.contains('*') == to.contains('*') {
+                remotes[at].follows.push((full(from), full(to)));
+            }
+        }
+    }
+    Ok(remotes)
+}
+
+/// Where `branch`, whose own commits start after `base`, has been pushed to, as
+/// far as this clone knows.
 ///
 /// A remote-tracking branch of that name counts, even when it points elsewhere:
 /// that is what amending after a push looks like. So does an upstream, which is
 /// all there is in a single-branch clone, unless it is `onto` or the default
 /// branch: `git worktree add -b x <path> origin/main` sets that one, and nothing
-/// was pushed. When the default branch is not known, any upstream counts.
+/// was pushed. An upstream of another name is not a push either while it has none
+/// of the branch's own commits: that is what `git checkout -b x origin/parent`
+/// sets. When none of this can be told, the upstream counts.
 ///
-/// A push without `-u` from a single-branch clone leaves no trace to find.
+/// Where a push leaves its trace is what the remote's `fetch` settings say. A remote
+/// that would leave none for this branch, as in a clone that follows one other branch
+/// only, is an error: nobody can tell. A push to an address instead of a remote leaves
+/// no trace anywhere, and is not found.
 pub(crate) fn pushed_as(
     repo: &Path,
     branch: &str,
     onto: &str,
+    base: &str,
 ) -> Result<Option<String>, CommandError> {
     let config = crate::engine::git_reader::config_snapshot_fresh(repo)?;
+    let remotes = remotes(repo)?;
     let setting = |var: &str| config.get(&format!("branch.{branch}.{var}"));
     if let (Some(remote), Some(merge)) = (setting("remote"), setting("merge")) {
         let merge = merge.strip_prefix("refs/heads/").unwrap_or(merge);
@@ -129,32 +263,49 @@ pub(crate) fn pushed_as(
             let is_default = |name: &str| {
                 crate::engine::git_writer::is_default_branch(repo, name).unwrap_or(false)
             };
-            let only_followed =
-                merge != branch && (merge == onto || is_default(merge) || is_default(&shown));
+            let is_below = || {
+                let known = remotes.iter().find(|known| known.name == *remote);
+                let tracking = known
+                    .and_then(|known| known.trace_of(merge))
+                    .unwrap_or_else(|| format!("refs/remotes/{shown}"));
+                let run = git_captured(repo, &["merge-base", "--is-ancestor", &tracking, base]);
+                run.is_ok_and(|run| run.status_code == 0)
+            };
+            let only_followed = merge != branch
+                && (merge == onto || is_default(merge) || is_default(&shown) || is_below());
             if !only_followed {
                 return Ok(Some(shown));
             }
         }
     }
-    let remotes = config
-        .keys()
-        .filter_map(|key| key.strip_prefix("remote.")?.rsplit_once('.'))
-        .map(|(remote, _)| format!("refs/remotes/{remote}/{branch}"));
-    let tracked = git_text(
-        repo,
-        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
-    )?;
-    let tracked: std::collections::HashSet<&str> = tracked.lines().collect();
+    let traces: Vec<Option<String>> = remotes.iter().map(|r| r.trace_of(branch)).collect();
+    let mut args = vec!["for-each-ref", "--format=%(refname)", "refs/remotes"];
+    args.extend(traces.iter().flatten().map(String::as_str));
+    let kept = git_text(repo, &args)?;
+    let kept: std::collections::HashSet<&str> = kept.lines().collect();
     // The remote may be gone from the configuration while its branches are not.
-    let mut unconfigured = tracked.iter().filter(|name| {
+    let mut unconfigured = kept.iter().filter(|name| {
         let rest = name.strip_prefix("refs/remotes/").unwrap_or(name);
         matches!(rest.split_once('/'), Some((_, rest)) if rest == branch)
     });
-    let found = remotes
-        .into_iter()
-        .find(|name| tracked.contains(name.as_str()))
+    let found = traces
+        .iter()
+        .flatten()
+        .find(|name| kept.contains(name.as_str()))
+        .cloned()
         .or_else(|| unconfigured.next().map(|name| name.to_string()));
-    Ok(found.map(|name| name.trim_start_matches("refs/remotes/").to_string()))
+    if let Some(name) = found {
+        return Ok(Some(name.trim_start_matches("refs/remotes/").to_string()));
+    }
+    // Only now: a push that is found elsewhere is an answer already.
+    match remotes
+        .iter()
+        .zip(&traces)
+        .find(|(_, trace)| trace.is_none())
+    {
+        Some((remote, _)) => Err(remote.cannot_tell(branch)),
+        None => Ok(None),
+    }
 }
 
 /// Why the commits of `branch` after `base` count as published, if they do:
@@ -166,7 +317,7 @@ pub(crate) fn published(
     base: &str,
     tip: &str,
 ) -> Result<Option<String>, CommandError> {
-    if let Some(at) = pushed_as(repo, branch, onto)? {
+    if let Some(at) = pushed_as(repo, branch, onto, base)? {
         return Ok(Some(format!("it is already pushed, to {at}")));
     }
     Ok(on_a_remote(repo, base, tip)?.then(|| "some of its commits are already on a remote".into()))
@@ -181,9 +332,55 @@ pub(crate) fn on_a_remote(repo: &Path, base: &str, tip: &str) -> Result<bool, Co
             .parse()
             .map_err(|_| CommandError::from("git rev-list did not answer with a count"))
     };
+    // `--remotes` is only where a clone keeps them by default. Tags that are fetched
+    // stand beside the ones made here, and say nothing about a push.
+    let branches = |from: &str| from.starts_with(HEADS) || matched(from, HEADS).is_some();
+    let kept: Vec<String> = remotes(repo)?
+        .into_iter()
+        .flat_map(|remote| remote.follows)
+        .filter(|(from, to)| branches(from) && !branches(to))
+        .map(|(_, to)| to)
+        .collect();
+    // The folder a name with a `*` is in. Too much rather than too little.
+    let places = kept.iter().filter_map(|to| match to.split_once('*') {
+        Some((before, _)) => before.rsplit_once('/').map(|(folder, _)| folder),
+        None => Some(to.as_str()),
+    });
+    let mut on_remotes = vec!["for-each-ref", "--format=%(objectname)", "refs/remotes"];
+    on_remotes.extend(places);
+    let mut selection = format!("{range}\n");
+    for tip in git_text(repo, &on_remotes)?.lines() {
+        selection.push_str(&format!("^{tip}\n"));
+    }
     let all = count(&["rev-list", "--count", &range])?;
-    let local_only = count(&["rev-list", "--count", &range, "--not", "--remotes"])?;
+    let left = git_captured_with_stdin(
+        repo,
+        &["rev-list", "--count", "--ignore-missing", "--stdin"],
+        selection.as_bytes(),
+    )?
+    .require_complete("git rev-list")?;
+    let local_only = String::from_utf8_lossy(&left.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|_| left.success)
+        .ok_or("git rev-list did not answer with a count")?;
     Ok(local_only < all)
+}
+
+/// Whether merging `base` into `onto` would change nothing: all that was done up
+/// to `base` is in `onto` already, as after a squash.
+pub(crate) fn is_contained(repo: &Path, base: &str, onto: &str) -> Result<bool, CommandError> {
+    let run = git_captured(repo, &["merge-tree", "--write-tree", onto, base])?;
+    if run.status_code != 0 {
+        return Ok(false);
+    }
+    let tree = git_text(
+        repo,
+        &["rev-parse", "--verify", &format!("{onto}^{{tree}}")],
+    )?;
+    let merged = String::from_utf8_lossy(&run.stdout);
+    Ok(merged.lines().next().map(str::trim) == Some(tree.trim()))
 }
 
 /// How many commits of `base..tip` are signed. `git replay` copies them without
