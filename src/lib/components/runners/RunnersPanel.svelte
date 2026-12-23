@@ -70,10 +70,25 @@
     type RunnerView,
     type SnapshotReview,
   } from "../../runners/client";
+  import type { TerminalSpawned } from "../../terminal/runResult";
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
 
-  let { active = true }: { active?: boolean } = $props();
+  /** A runner session's local terminal, already started, for the host to show in a tab. */
+  interface RunnerTerminalTab {
+    repoPath: string;
+    terminal: TerminalSpawned;
+    launcher: RunnerLauncher;
+    title: string;
+  }
+
+  let {
+    active = true,
+    onOpenTerminalTab,
+  }: {
+    active?: boolean;
+    onOpenTerminalTab?: (tab: RunnerTerminalTab) => void | Promise<void>;
+  } = $props();
 
   let status = $state<RunnerStatus | null>(null);
   let runners = $state<RunnerView[]>([]);
@@ -255,6 +270,7 @@
       sessions = [started.session, ...sessions];
       startPrompt = "";
       notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
+      await showTerminalTab(started.session, started.terminal, repo);
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -262,12 +278,34 @@
     }
   }
 
+  /**
+   * Shows a started or reconnected session's terminal in a tab of its
+   * repository's dock. The session is running either way, so a tab that could
+   * not open is said without taking back the notice.
+   */
+  async function showTerminalTab(session: RunnerSession | undefined, terminal: TerminalSpawned, fallbackRepo: string) {
+    if (!onOpenTerminalTab) return;
+    const launcher: RunnerLauncher = session?.launcher === "codex" ? "codex" : "claude";
+    try {
+      await onOpenTerminalTab({
+        repoPath: session?.repo_path || fallbackRepo,
+        terminal,
+        launcher,
+        title: `${launcher} · ${session?.runner_label || terminal.id}`,
+      });
+    } catch (err) {
+      error = `The session is running, but its terminal tab did not open: ${formatError(err)}`;
+    }
+  }
+
   async function handleReconnect(sessionId: string) {
     busyId = `reconnect:${sessionId}`;
     error = null;
     try {
+      const session = sessions.find((s) => s.id === sessionId);
       const term = await reconnectRunnerSession({ sessionId });
       notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
+      await showTerminalTab(session, term, $currentRepoPath ?? "");
     } catch (err) {
       error = formatError(err);
     } finally {

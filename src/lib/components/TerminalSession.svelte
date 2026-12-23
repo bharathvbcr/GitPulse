@@ -502,6 +502,7 @@
     taskRunId,
     resume,
     attachSessionId,
+    attachSpawned,
     active,
     onscreen = false,
     warming = false,
@@ -553,6 +554,8 @@
     resume?: ResumeLaunch;
     /** Take over this still-running session (left by a reloaded page) instead of starting one. */
     attachSessionId?: string;
+    /** `attachSessionId`'s acknowledgement, when its output is already bound on the PTY bus: adopted as it is, not attached again. */
+    attachSpawned?: TerminalSpawned;
     initialPermissionMode?: PermissionMode | null;
     parentSessionId?: string | null;
     childAlias?: string | null;
@@ -2018,6 +2021,8 @@
 
   /** The session this tab is still to take over, until its first start. */
   let attachPending: string | null = untrack(() => attachSessionId ?? null);
+  /** That session's acknowledgement, when its output is already bound on the bus (`attachSpawned`). */
+  let attachSpawnedPending: TerminalSpawned | null = untrack(() => attachSpawned ?? null);
 
   /**
    * Runs a command that starts or takes over a session with that session's
@@ -2073,6 +2078,8 @@
           // ordinary way, because the session it took over has ended.
           const attachTo = attachPending;
           attachPending = null;
+          const adopted = attachTo && attachSpawnedPending?.id === attachTo ? attachSpawnedPending : null;
+          attachSpawnedPending = null;
           const hadResumeOverride = resumeOverride !== null;
           const resumeId = resumeOverride ?? forkedId ?? resume?.sessionId ?? null;
           resumeOverride = null;
@@ -2096,6 +2103,13 @@
             cfg.args = decided.args;
             hostedId = decided.sessionId;
             spawnResume = decided.resume;
+          }
+          if (adopted) {
+            // Its output is already bound to its id, and the host refuses an
+            // attach for a session a view holds. It was started at a size its
+            // starter guessed, so this pane's grid is sent once it is running.
+            if (boxed) lifecycle?.resize(rows, cols, "spawn");
+            return Promise.resolve(adopted);
           }
           if (attachTo) {
             return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId: attachTo, rows, cols, onOutput }));

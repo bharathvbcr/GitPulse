@@ -49,4 +49,22 @@ describe("RunnersPanel", () => {
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
+
+  it("hands a started or reconnected session's terminal to its host to show in a tab", () => {
+    expect(source).toContain("await showTerminalTab(started.session, started.terminal, repo);");
+    expect(source).toContain("await showTerminalTab(session, term, $currentRepoPath ?? \"\");");
+    expect(source).toMatch(/await onOpenTerminalTab\(\{[\s\S]*?terminal,[\s\S]*?\}\);/);
+    const read = (name: string) => readFileSync(join(here, "..", name), "utf8");
+    // Fleet hosts the panel and passes the session to the repository's dock,
+    const fleet = read("FleetView.svelte");
+    expect(fleet).toContain("onOpenTerminalTab: openRunnerTerminalTab");
+    expect(fleet).toMatch(/terminalLaunchRequests\.requestAttach\(at, \{ terminal: tab\.terminal/);
+    // whose panel opens a tab on it, and whose session adopts it without
+    // asking the host for an attach it would refuse.
+    const panel = read("TerminalPanel.svelte");
+    expect(panel).toMatch(/if \(claimed\.attachTerminal\) \{\s*const attached = openAttachedChildTab\(tabState, \{\s*sessionId: claimed\.attachTerminal\.id,\s*spawned: claimed\.attachTerminal,/);
+    expect(panel).toContain("attachSpawned={tab.attachSpawned}");
+    const session = read("TerminalSession.svelte");
+    expect(session).toMatch(/if \(adopted\) \{[\s\S]*?return Promise\.resolve\(adopted\);\s*\}\s*if \(attachTo\) \{/);
+  });
 });

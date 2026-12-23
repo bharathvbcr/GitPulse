@@ -4,6 +4,7 @@
 import { writable } from "svelte/store";
 import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
 import { PERMISSION_MODES, type PermissionMode } from "./agentDefaults";
+import type { TerminalSpawned } from "./runResult";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { AGENT_PROMPT_MAX_BYTES } from "./agentPromptText";
 import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
@@ -107,6 +108,8 @@ interface LaunchRequest {
   purpose?: LaunchPurpose;
   /** Explicit permission mode from unattended kickoff requests (`waylode_kickoff_agent`). */
   permissionMode?: PermissionMode;
+  /** A session already started, with its output already bound on the PTY bus, to show in a tab (`requestAttach`). */
+  attachTerminal?: TerminalSpawned;
   complete(error?: string): void;
 }
 
@@ -246,6 +249,29 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           ...(options?.resume ? { resume: { ...options.resume } } : {}),
           ...(trimmedName ? { name: trimmedName } : {}),
           ...(options?.purpose ? { purpose: options.purpose } : {}),
+        },
+        signal,
+      );
+    },
+    /**
+     * A tab in `repoPath`'s dock on a session that is already running and whose
+     * output is already bound on the PTY bus (one `RunnersPanel` started or
+     * reconnected). It starts nothing of the repository's, so it does not ask
+     * for trust.
+     */
+    async requestAttach(
+      repoPath: string,
+      options: { terminal: TerminalSpawned; launcher?: LauncherKind; title?: string },
+      signal?: AbortSignal,
+    ): Promise<void> {
+      if (!options.terminal.id.trim()) throw new Error("A terminal tab needs the session it is to show.");
+      const trimmedTitle = options.title?.trim();
+      return enqueue(
+        {
+          repoPath,
+          launcher: options.launcher ?? "shell",
+          attachTerminal: options.terminal,
+          ...(trimmedTitle ? { name: trimmedTitle } : {}),
         },
         signal,
       );

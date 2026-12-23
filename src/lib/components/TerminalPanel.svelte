@@ -3031,6 +3031,22 @@
         claimed.complete(err);
         return;
       }
+      // A session that is already running (a remote runner's): shown, not started.
+      if (claimed.attachTerminal) {
+        const attached = openAttachedChildTab(tabState, {
+          sessionId: claimed.attachTerminal.id,
+          spawned: claimed.attachTerminal,
+          launcher: claimed.launcher,
+          title: claimed.name ?? null,
+          focus: true,
+        });
+        if (attached.id) {
+          focusTabStrip = false;
+          tabState = attached.state;
+        }
+        claimed.complete(attached.id ? undefined : capacityTitleFor(claimed.launcher));
+        return;
+      }
       const createdId = newTab(
         claimed.launcher,
         claimed.prompt,
@@ -8224,6 +8240,7 @@
               taskRunId={tab.taskRunId}
               resume={tab.resume}
               attachSessionId={tab.attachSessionId}
+              attachSpawned={tab.attachSpawned}
               bind:this={sessions[tab.id]}
               warming={warming.has(tab.id)}
               repoPath={repoPath}
