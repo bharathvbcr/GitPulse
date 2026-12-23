@@ -42,6 +42,7 @@ mod concurrent_tests;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::terminal::is_git_program;
 pub use host_command::{GateArgv, HostCommand};
 pub(crate) use host_route::{HostRoute, McpTool};
 pub use policy::{
@@ -689,7 +690,7 @@ fn is_assignment_word(word: &str) -> bool {
 }
 
 fn is_git_command_word(tok: &ShellToken<'_>) -> bool {
-    !tok.expands && (tok.text == "git" || tok.text.ends_with("/git"))
+    !tok.expands && is_git_program(&tok.text)
 }
 
 fn is_git_dir_env_assignment(word: &str) -> bool {
@@ -958,10 +959,6 @@ fn locate_git(tokens: &[ShellToken<'_>]) -> Option<usize> {
     first
 }
 
-fn is_git_text(word: &str) -> bool {
-    word == "git" || word.ends_with("/git")
-}
-
 fn is_dash_c_text(word: &str) -> bool {
     word.starts_with("-C")
 }
@@ -1130,7 +1127,7 @@ fn clause_has_unresolved_git_c(clause: &str, in_script: bool, depth: usize) -> b
                     }
                 }
             }
-            if is_git_text(word) {
+            if is_git_program(word) {
                 if seen_dir_env {
                     return true;
                 }

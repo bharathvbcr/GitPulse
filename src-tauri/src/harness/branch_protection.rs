@@ -19,6 +19,7 @@ use super::{
     MAX_SCRIPT_DEPTH,
 };
 use crate::ipc_error::CommandError;
+use crate::terminal::is_git_program;
 
 /// Dedicated policy rule identifier for `.waylode/ci.toml` and locked-in branch protection.
 pub(crate) const RULE_PROTECTED_BRANCH: &str = "branch.protected";
@@ -73,7 +74,7 @@ pub(crate) fn gate_argv(
         return None;
     }
     let first = *argv.first()?;
-    if first != "git" && !first.ends_with("/git") {
+    if !is_git_program(first) {
         return None;
     }
     let (target_dir, subcmd_start) = parse_git_global_args(repo, &argv[1..]);
@@ -1272,6 +1273,41 @@ mod tests {
         git_in(&store, &["init", "-q", "--bare"]);
         assert!(gate_shell_command(here, "git -C store.git branch -D archive/old").is_some());
         assert!(gate_shell_command(here, "git -C store.git branch -D main").is_none());
+    }
+
+    #[test]
+    fn git_is_judged_under_every_name_it_is_started_by() {
+        let dir = repo_with_ci_toml("[land_queue]\nprotected_branches = [\"release/*\"]\n");
+        let root = dir.path().to_str().unwrap();
+        for program in [
+            "git",
+            "git.exe",
+            "git.cmd",
+            "GIT.EXE",
+            "Git",
+            "/usr/bin/git",
+            "/mingw64/bin/git.exe",
+            "'C:\\Program Files\\Git\\cmd\\git.exe'",
+            "\"C:/Program Files/Git/cmd/git.exe\"",
+            "env git.exe",
+        ] {
+            let command = format!("{program} branch -D release/1.0");
+            let verdict = gate_shell_command(root, &command)
+                .unwrap_or_else(|| panic!("not judged: {command}"));
+            assert_eq!(verdict.rule, RULE_PROTECTED_BRANCH, "{command}");
+            let free = format!("{program} branch -D feat/free");
+            assert!(gate_shell_command(root, &free).is_none(), "{free}");
+        }
+        for program in ["git.exe", r"C:\Program Files\Git\cmd\git.exe", "GIT"] {
+            let argv = |branch| [program, "branch", "-D", branch];
+            assert!(gate_argv(root, &argv("release/1.0"), "").is_some());
+            assert!(gate_argv(root, &argv("feat/free"), "").is_none());
+        }
+        // Another program whose name only starts or ends like it.
+        for program in ["legit", "gitk", "git-lfs", "git.exe.bak", "digit.exe"] {
+            let command = format!("{program} branch -D release/1.0");
+            assert!(gate_shell_command(root, &command).is_none(), "{command}");
+        }
     }
 
     #[test]
