@@ -7016,9 +7016,9 @@ pub fn validate_oid_or_revision(rev: &str) -> Result<(), CommandError> {
 // - Working-tree & ref integrity on Undo: every ref restore runs under
 //   `harness::guard` (`cmd_undo_op_snapshot`), checks `repo_op::detect` to refuse
 //   parked multi-step states, refuses dirty working trees unless `confirm_dirty` is
-//   explicitly set after UI review, and executes atomic `git update-ref --stdin -z`
+//   explicitly set after UI review, and executes atomic `git update-ref --stdin`
 //   with explicit expected old OIDs (CAS), refusing and naming any moved ref.
-//   No route marks it, so Manvi refuses it before the first change.
+//   Every line is judged before the first one runs (`op_undo`).
 // - Config hygiene: snapshot creation uses inline `-c` flags only (`user.name`,
 //   `user.email`, `commit.gpgsign=false`) and cap/expiry eviction deletes refs via
 //   `git update-ref -d` without ever modifying `.git/config`.
@@ -7104,6 +7104,8 @@ pub struct OpUndoOutcome {
     pub restored_refs: usize,
     pub head_before: Option<String>,
     pub head_after: Option<String>,
+    /// The branches that stay as they are, each with the reason.
+    pub kept: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8519,241 +8521,6 @@ impl GitWriter {
             seq,
             expected_refs,
             confirm_dirty: false,
-        })
-    }
-
-    /// Restores every ref recorded by snapshot `plan.seq` through atomic CAS
-    /// `git update-ref --stdin -z`. Refuses before touching any ref if a
-    /// multi-step operation is parked, the working tree is dirty without
-    /// `confirm_dirty`, or any expected ref moved since review (naming every
-    /// moved ref). Appends a `git.op.undo` ledger row with `before_ref`/`after_ref`.
-    pub(crate) fn undo_op_snapshot_with_gate(
-        repo_path: &str,
-        plan: &OpUndoPlan,
-        gate: crate::engine::worktree::GitWriteGate<'_>,
-    ) -> Result<OpUndoOutcome, CommandError> {
-        let repo = validate_repo(repo_path)?;
-        let lock = repo_mutation_lock(&repo);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        if let Some(parked) = crate::engine::repo_op::detect(&repo)? {
-            return Err(format!(
-                "Cannot undo op snapshot while a {} is in progress. Finish or abort it first.",
-                parked.kind.label()
-            )
-            .into());
-        }
-
-        let op_ref = format!("{OP_REF_PREFIX}{}", plan.seq);
-        let tips = list_op_ref_tips(&repo)?;
-        let (_, _, snapshot_oid) = tips
-            .into_iter()
-            .find(|(s, _, _)| *s == plan.seq)
-            .ok_or_else(|| format!("Op snapshot {op_ref} does not exist"))?;
-        let payload = read_op_payload(&repo, plan.seq, &op_ref, &snapshot_oid)?;
-
-        let head_before = read_head_oid(&repo)?;
-        let head_sym_before = read_head_symbolic_ref(&repo)?;
-        let live_rows = read_heads_and_tags(&repo)?;
-        let absent_oid = repo_absent_oid(&repo, head_before.as_deref(), &live_rows)?;
-        let live_map: HashMap<String, String> =
-            live_rows.into_iter().map(|r| (r.refname, r.oid)).collect();
-
-        let mut expected_map: HashMap<&str, Option<&str>> =
-            HashMap::with_capacity(plan.expected_refs.len());
-        for exp in &plan.expected_refs {
-            validate_agent_ref_name(&exp.refname)?;
-            if let Some(oid) = &exp.expected_oid {
-                validate_oid(oid)?;
-            }
-            if expected_map
-                .insert(exp.refname.as_str(), exp.expected_oid.as_deref())
-                .is_some()
-            {
-                return Err(format!(
-                    "Undo plan contains duplicate expectation for {}",
-                    exp.refname
-                )
-                .into());
-            }
-        }
-
-        for recorded in &payload.refs {
-            validate_agent_ref_name(&recorded.refname)?;
-            validate_oid(&recorded.oid)?;
-            if !expected_map.contains_key(recorded.refname.as_str()) {
-                return Err(format!(
-                    "Undo plan omits recorded ref {} from snapshot {}",
-                    recorded.refname, plan.seq
-                )
-                .into());
-            }
-        }
-
-        let mut moved_refs = Vec::new();
-        for exp in &plan.expected_refs {
-            let live_oid = live_map.get(&exp.refname).map(String::as_str);
-            if live_oid != exp.expected_oid.as_deref() {
-                moved_refs.push(exp.refname.clone());
-            }
-        }
-        if !moved_refs.is_empty() {
-            return Err(format!(
-                "Cannot undo op snapshot {}: ref moved since review ({}). Refresh snapshots and review again.",
-                plan.seq,
-                moved_refs.join(", ")
-            )
-            .into());
-        }
-
-        if !plan.confirm_dirty && working_tree_has_user_changes(&repo)? {
-            return Err(
-                "Working tree has uncommitted changes; confirm dirty-worktree overwrite before undoing this op."
-                    .into(),
-            );
-        }
-
-        // Validate any recorded pre-op stash before mutating refs so a missing or
-        // corrupt stash object fails closed without leaving half-restored state.
-        if let Some(ref stash_oid) = payload.stash_oid {
-            validate_oid(stash_oid)?;
-            let check = git_captured(
-                &repo,
-                &["cat-file", "-e", &format!("{stash_oid}^{{commit}}")],
-            )?;
-            if !check.success {
-                return Err(format!(
-                    "Cannot undo op snapshot {}: pre-op stash {stash_oid} is missing or invalid.",
-                    plan.seq
-                )
-                .into());
-            }
-            gate(
-                &HostCommand::git(["stash", "apply", "--index"])
-                    .stash_entry(stash_oid)
-                    .line(),
-            )?;
-        }
-
-        // Identify branches/tags created after the snapshot (never touching
-        // protected/external namespaces like `refs/gitpulse/*` or `refs/remotes/*`).
-        let recorded_set: HashSet<&str> = payload.refs.iter().map(|r| r.refname.as_str()).collect();
-        let mut created_refs: Vec<(&str, &str)> = live_map
-            .iter()
-            .filter(|(refname, _)| {
-                !recorded_set.contains(refname.as_str())
-                    && (refname.starts_with("refs/heads/") || refname.starts_with("refs/tags/"))
-                    && !refname.starts_with(RESERVED_GITPULSE_REF_PREFIX)
-                    && !refname.starts_with("refs/remotes/")
-            })
-            .map(|(refname, oid)| (refname.as_str(), oid.as_str()))
-            .collect();
-        created_refs.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for &(created_ref, created_oid) in &created_refs {
-            validate_agent_ref_name(created_ref)?;
-            validate_oid(created_oid)?;
-        }
-
-        if !payload.refs.is_empty() || !created_refs.is_empty() {
-            gate(&HostCommand::git(["update-ref", "--stdin"]).line())?;
-            let mut batch = Vec::new();
-            batch.extend_from_slice(b"start\0");
-            for recorded in &payload.refs {
-                let old_oid = live_map
-                    .get(&recorded.refname)
-                    .map(String::as_str)
-                    .unwrap_or(absent_oid);
-                batch.extend_from_slice(b"update ");
-                batch.extend_from_slice(recorded.refname.as_bytes());
-                batch.push(0);
-                batch.extend_from_slice(recorded.oid.as_bytes());
-                batch.push(0);
-                batch.extend_from_slice(old_oid.as_bytes());
-                batch.push(0);
-            }
-            for &(created_ref, live_oid) in &created_refs {
-                batch.extend_from_slice(b"delete ");
-                batch.extend_from_slice(created_ref.as_bytes());
-                batch.push(0);
-                batch.extend_from_slice(live_oid.as_bytes());
-                batch.push(0);
-            }
-            batch.extend_from_slice(b"prepare\0commit\0");
-
-            let run = git_captured_with_stdin(&repo, &["update-ref", "--stdin", "-z"], &batch)?;
-            if !run.success {
-                return Err(format!(
-                    "Atomic CAS update-ref failed for snapshot {}: {}",
-                    plan.seq,
-                    String::from_utf8_lossy(&run.stderr).trim()
-                )
-                .into());
-            }
-        }
-
-        let mut head_target_changed = false;
-        if let Some(sym) = &payload.head_ref {
-            validate_agent_ref_name(sym)?;
-            if head_sym_before.as_deref() != Some(sym.as_str()) {
-                git_text(&repo, &["symbolic-ref", "HEAD", sym])?;
-                head_target_changed = true;
-            }
-        } else if let Some(detached_oid) = &payload.head_oid {
-            validate_oid(detached_oid)?;
-            if head_sym_before.is_some() || head_before.as_deref() != Some(detached_oid.as_str()) {
-                git_text(&repo, &["update-ref", "--no-deref", "HEAD", detached_oid])?;
-                head_target_changed = true;
-            }
-        }
-
-        let head_after = read_head_oid(&repo)?;
-        if (head_before != head_after
-            || head_target_changed
-            || (plan.confirm_dirty && payload.stash_oid.is_some()))
-            && head_after.is_some()
-        {
-            git_text(&repo, &["read-tree", "--reset", "-u", "HEAD"])?;
-        }
-
-        if let Some(ref stash_oid) = payload.stash_oid {
-            let apply = git_captured(&repo, &["stash", "apply", "--index", stash_oid])?;
-            if !apply.success {
-                // Clear any half-applied conflict markers/unmerged entries without
-                // dropping `stash_oid` (which remains pinned under `op_ref`).
-                if head_after.is_some() {
-                    let _ = git_text(&repo, &["read-tree", "--reset", "-u", "HEAD"]);
-                }
-                let stderr = String::from_utf8_lossy(&apply.stderr).trim().to_string();
-                let stdout = String::from_utf8_lossy(&apply.stdout).trim().to_string();
-                let detail = if stderr.is_empty() { stdout } else { stderr };
-                return Err(format!(
-                    "Restored refs for snapshot {}, but applying pre-op stash {stash_oid} failed ({detail}); the stash remains preserved on {op_ref}.",
-                    plan.seq
-                )
-                .into());
-            }
-        }
-
-        let restored_refs = payload.refs.len() + created_refs.len();
-
-        crate::ledger::record_op_undo_event(
-            repo_path,
-            plan.seq,
-            &op_ref,
-            head_before.as_deref(),
-            head_after.as_deref(),
-            restored_refs,
-            crate::ledger::ids::now_millis(),
-        );
-
-        Ok(OpUndoOutcome {
-            seq: plan.seq,
-            op_ref,
-            restored_refs,
-            head_before,
-            head_after,
         })
     }
 
@@ -17169,6 +16936,9 @@ qa = "require_full_suite"
         );
     }
 }
+
+#[path = "git_writer_op_undo.rs"]
+mod op_undo;
 
 #[cfg(test)]
 #[path = "git_writer_adv_tests.rs"]

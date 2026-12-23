@@ -151,30 +151,23 @@ fn operation_to_undo() -> (tempfile::TempDir, String, crate::engine::OpUndoPlan)
     (dir, text, plan)
 }
 
-/// In this version the undo is not marked. Manvi refuses it, nothing has
-/// changed by then, and the answer says that this is a limit and not a rule.
+/// A click undoes it, and each line it runs was asked about as Waylode's own.
 #[cfg(unix)]
 #[test]
-fn undoing_an_operation_in_the_app_is_refused_before_anything_changes() {
-    use crate::harness::host_route::tests::sent::{
-        recorder_unless, requests, HOST_ACTION, NOT_AN_AGENTS,
-    };
+fn undoing_an_operation_in_the_app_asks_about_every_step_first() {
+    use crate::harness::host_route::tests::sent::{recorder, requests, HOST_ACTION};
     let serial = crate::harness::sidecar::test_serial();
     let (dir, repo, plan) = operation_to_undo();
     let harness = tempfile::tempdir().unwrap();
-    let _binary = crate::harness::sidecar::bind_test_binary(
-        &serial,
-        recorder_unless(harness.path(), HOST_ACTION, "update-ref", NOT_AN_AGENTS),
-    );
-    let refs = || crate::engine::git_cli::git_text(dir.path(), &["for-each-ref"]).unwrap();
-    let before = refs();
-    let Err(refused) = tauri::async_runtime::block_on(cmd_undo_op_snapshot(repo, plan)) else {
-        panic!("Manvi refused it");
-    };
-    let refused = format!("{refused:?}");
-    assert!(refused.contains("this version of Waylode"), "{refused}");
-    assert_eq!(refs(), before);
-    assert!(requests(harness.path())
+    let _binary =
+        crate::harness::sidecar::bind_test_binary(&serial, recorder(harness.path(), HOST_ACTION));
+    let undone = tauri::async_runtime::block_on(cmd_undo_op_snapshot(repo, plan)).unwrap();
+    assert_eq!(undone.output.kept, Vec::<String>::new());
+    let log = crate::engine::git_cli::git_text(dir.path(), &["log", "--format=%s"]).unwrap();
+    assert_eq!(log.trim(), "one");
+    let sent = requests(harness.path());
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert!(sent
         .iter()
-        .all(|request| request.get("host_argv").is_none()));
+        .all(|request| request.get("host_argv").is_some()));
 }

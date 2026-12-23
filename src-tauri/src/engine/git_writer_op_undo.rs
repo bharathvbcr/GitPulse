@@ -1,0 +1,667 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Going back to an op snapshot.
+//!
+//! Everything that can stop it is asked first, and every command it may run is
+//! judged as it will run, before the first change. Then what was checked is
+//! read again. The order after that keeps each step reversible: `HEAD` is
+//! detached at the snapshot's commit, which git refuses as a whole; the refs
+//! move in one transaction; the branch is checked out; the stash is applied. A
+//! step that fails is taken back.
+//!
+//! No branch moves under a worktree that has it, no protected or locked-in one
+//! moves at all, and what does move or go keeps a backup. Only the first step
+//! may discard files, and only those a person agreed to: taking back never
+//! does, so it leaves what somebody wrote in the meantime and says so.
+
+use super::*;
+
+/// The commands of one undo, each `None` when it is not needed.
+#[derive(Default)]
+struct Steps {
+    /// Checks out the snapshot's commit, without a branch.
+    detach: Option<HostCommand>,
+    /// Moves, creates and deletes the refs.
+    refs: Option<HostCommand>,
+    /// Checks out the snapshot's branch, which is at that commit by then.
+    attach: Option<HostCommand>,
+    stash: Option<HostCommand>,
+    /// `detach` without discarding anything, for the way back. `None` when
+    /// `detach` discards nothing itself.
+    leave: Option<HostCommand>,
+    /// Back to what was checked out before the undo.
+    back: Option<HostCommand>,
+}
+
+impl Steps {
+    fn all(&self) -> impl Iterator<Item = &HostCommand> + '_ {
+        [
+            &self.detach,
+            &self.refs,
+            &self.attach,
+            &self.stash,
+            &self.leave,
+            &self.back,
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// Where `HEAD` is: its branch, unless it is detached, and its commit.
+#[derive(Clone, PartialEq, Eq)]
+struct Head {
+    symbolic: Option<String>,
+    oid: Option<String>,
+}
+
+impl Head {
+    fn read(repo: &Path) -> Result<Self, CommandError> {
+        Ok(Self {
+            symbolic: read_head_symbolic_ref(repo)?,
+            oid: read_head_oid(repo)?,
+        })
+    }
+
+    fn branch(&self) -> Option<&str> {
+        self.symbolic.as_deref()?.strip_prefix("refs/heads/")
+    }
+
+    /// The line that checks this out again. `None` for a branch with no commit.
+    fn checkout(&self) -> Option<HostCommand> {
+        let oid = self.oid.as_deref()?;
+        match (&self.symbolic, self.branch()) {
+            (Some(_), Some(branch)) => Some(attach_command(branch)),
+            (Some(_), None) => None,
+            (None, _) => Some(HostCommand::git(["switch", "--detach"]).oid(oid)),
+        }
+    }
+}
+
+fn attach_command(branch: &str) -> HostCommand {
+    HostCommand::git(["switch", "--no-guess"]).reference(branch)
+}
+
+/// Runs a `git switch` to `to`. It exits with the status of the repository's
+/// `post-checkout` hook, so a failure counts only if `HEAD` did not get there.
+fn switch(repo: &Path, command: &HostCommand, to: &Head) -> Result<(), CommandError> {
+    let there_already = Head::read(repo)? == *to;
+    match git_text(repo, &command.args()) {
+        Ok(_) => Ok(()),
+        Err(_) if !there_already && Head::read(repo)? == *to => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// What an undo was checked against. Asking the gate can take a while, so it is
+/// read again right before the first change.
+#[derive(PartialEq)]
+struct Ground {
+    head: Head,
+    /// The branches other worktrees have, and where.
+    elsewhere: HashMap<String, String>,
+    /// Each changed file, its size and when it was written.
+    changed: Vec<(String, u64, Option<std::time::SystemTime>)>,
+}
+
+impl Ground {
+    fn read(repo: &Path) -> Result<Self, CommandError> {
+        let listed = git_text(
+            repo,
+            &["status", "--porcelain=v1", "-z", "-u", "--no-renames"],
+        )?;
+        let changed = listed
+            .split('\0')
+            .filter_map(|line| Some((line, line.get(3..)?)))
+            .filter(|(_, path)| !path.is_empty() && !path.starts_with(".devcouncil/"))
+            .map(|(line, path)| {
+                let found = std::fs::symlink_metadata(repo.join(path)).ok();
+                (
+                    line.to_string(),
+                    found.as_ref().map_or(0, std::fs::Metadata::len),
+                    found.and_then(|found| found.modified().ok()),
+                )
+            })
+            .collect();
+        Ok(Self {
+            head: Head::read(repo)?,
+            elsewhere: checked_out_elsewhere(repo)?,
+            changed,
+        })
+    }
+}
+
+/// How a prepared ref transaction ends.
+#[derive(Clone, Copy)]
+enum End {
+    Commit,
+    /// Leaves every ref as it is: the transaction was only tried.
+    Abort,
+}
+
+/// Runs `lines` as one `git update-ref --stdin` transaction: all or nothing.
+fn transact(
+    repo: &Path,
+    command: &HostCommand,
+    lines: &[String],
+    end: End,
+) -> Result<(), CommandError> {
+    let end = match end {
+        End::Commit => "commit",
+        End::Abort => "abort",
+    };
+    let text = format!("start\n{}\nprepare\n{end}\n", lines.join("\n"));
+    let run = git_captured_with_stdin(repo, &command.args(), text.as_bytes())?;
+    if run.success {
+        return Ok(());
+    }
+    Err(CommandError::plain(
+        String::from_utf8_lossy(&run.stderr).trim().to_string(),
+    ))
+}
+
+/// The files `stash` brings that are not in `commit` and are in the working
+/// tree untracked, so that applying it there would be refused.
+fn in_the_stashs_way(repo: &Path, commit: &str, stash: &str) -> Result<Vec<String>, CommandError> {
+    let added = git_text(
+        repo,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--diff-filter=A",
+            commit,
+            stash,
+        ],
+    )?;
+    let there: Vec<String> = added
+        .split('\0')
+        .filter(|path| !path.is_empty() && std::fs::symlink_metadata(repo.join(path)).is_ok())
+        .map(|path| format!(":(literal){path}"))
+        .collect();
+    let mut untracked = Vec::new();
+    for part in there.chunks(MAX_INDEX_CHUNK_PATHS) {
+        let mut args = vec!["ls-files", "--others", "-z", "--"];
+        args.extend(part.iter().map(String::as_str));
+        let listed = git_text(repo, &args)?;
+        untracked.extend(
+            listed
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(str::to_string),
+        );
+    }
+    Ok(untracked)
+}
+
+impl GitWriter {
+    /// Goes back to snapshot `plan.seq`: its branches and tags, what was checked
+    /// out, and the uncommitted changes it kept.
+    ///
+    /// Refuses before the first change if an operation is parked, the working
+    /// tree is dirty without `confirm_dirty`, a ref moved since the review, the
+    /// snapshot's commit cannot be checked out here, or `gate` refuses any one
+    /// of the commands, and also if anything changed while it was asked.
+    /// Branches and tags that moved go back and those made since are deleted,
+    /// each with a backup under `refs/gitpulse/backups/`; a protected or
+    /// locked-in branch, and one another worktree has checked out, stays as it
+    /// is and is named. Appends a `git.op.undo` ledger row with
+    /// `before_ref`/`after_ref`.
+    pub(crate) fn undo_op_snapshot_with_gate(
+        repo_path: &str,
+        plan: &OpUndoPlan,
+        gate: crate::engine::worktree::GitWriteGate<'_>,
+    ) -> Result<OpUndoOutcome, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let lock = repo_mutation_lock(&repo);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if let Some(parked) = crate::engine::repo_op::detect(&repo)? {
+            return Err(format!(
+                "Cannot undo op snapshot while a {} is in progress. Finish or abort it first.",
+                parked.kind.label()
+            )
+            .into());
+        }
+
+        let op_ref = format!("{OP_REF_PREFIX}{}", plan.seq);
+        let tips = list_op_ref_tips(&repo)?;
+        let (_, _, snapshot_oid) = tips
+            .into_iter()
+            .find(|(s, _, _)| *s == plan.seq)
+            .ok_or_else(|| format!("Op snapshot {op_ref} does not exist"))?;
+        let payload = read_op_payload(&repo, plan.seq, &op_ref, &snapshot_oid)?;
+
+        let ground = Ground::read(&repo)?;
+        let (before, elsewhere) = (ground.head.clone(), &ground.elsewhere);
+        let live: HashMap<String, String> = read_heads_and_tags(&repo)?
+            .into_iter()
+            .map(|row| (row.refname, row.oid))
+            .collect();
+        check_review(plan, &payload, &live)?;
+
+        if !plan.confirm_dirty && working_tree_has_user_changes(&repo)? {
+            return Err(
+                "Working tree has uncommitted changes; confirm dirty-worktree overwrite before undoing this op."
+                    .into(),
+            );
+        }
+
+        let changes = RefChanges::plan(&repo, plan.seq, &payload, &live, elsewhere)?;
+        let to = Head {
+            symbolic: payload.head_ref.clone(),
+            oid: payload.head_oid.clone(),
+        };
+        let mut steps = Steps::default();
+        if !changes.forward.is_empty() {
+            steps.refs = Some(HostCommand::git(["update-ref", "--stdin"]));
+        }
+        if before != to || (plan.confirm_dirty && payload.stash_oid.is_some()) {
+            let commit = reachable_target(&to, &payload, elsewhere)?;
+            if let Some(why) = to.symbolic.as_ref().and_then(|on| changes.held.get(on)) {
+                return Err(format!(
+                    "This snapshot had {} checked out, which has moved since and may not be moved \
+                     back: {why}. Nothing was changed.",
+                    to.branch().unwrap_or_default()
+                )
+                .into());
+            }
+            steps.detach = Some(
+                HostCommand::git(["switch", "--detach"])
+                    .word_if(plan.confirm_dirty, "--discard-changes")
+                    .oid(commit),
+            );
+            steps.leave = plan
+                .confirm_dirty
+                .then(|| HostCommand::git(["switch", "--detach"]).oid(commit));
+            steps.attach = to.branch().map(attach_command);
+            steps.back = before.checkout();
+        }
+        if let Some(stash) = &payload.stash_oid {
+            check_stash(&repo, plan.seq, &to, stash)?;
+            steps.stash = Some(HostCommand::git(["stash", "apply", "--index"]).stash_entry(stash));
+        }
+        // All of it, so a refusal cannot come between two changes.
+        for command in steps.all() {
+            gate(&command.line())?;
+        }
+
+        if Ground::read(&repo)? != ground {
+            return Err(
+                "Files, branches or worktrees changed while this undo was being checked. Nothing \
+                 was changed by it. Review it again."
+                    .into(),
+            );
+        }
+
+        let undone = run_steps(&repo, &steps, &changes, &before, &to);
+        if let Err(stopped) = undone {
+            let Stopped { why, went_back } = *stopped;
+            let state = match went_back {
+                Ok(()) if plan.confirm_dirty => {
+                    "Every branch, tag and checkout is as it was. The uncommitted changes you \
+                     agreed to overwrite may be gone."
+                        .to_string()
+                }
+                Ok(()) => "Everything is as it was.".to_string(),
+                Err(e) => format!(
+                    "Going back did not work either, and nothing more was changed so that no file \
+                     is lost. Look at the repository with `git status`: {}",
+                    e.message()
+                ),
+            };
+            return Err(format!(
+                "Snapshot {} was not restored: {} {state}",
+                plan.seq,
+                why.message()
+            )
+            .into());
+        }
+
+        let head_after = read_head_oid(&repo)?;
+        let restored_refs = payload.refs.len() - changes.held.len() + changes.deleted;
+        crate::ledger::record_op_undo_event(
+            repo_path,
+            plan.seq,
+            &op_ref,
+            before.oid.as_deref(),
+            head_after.as_deref(),
+            restored_refs,
+            crate::ledger::ids::now_millis(),
+        );
+        Ok(OpUndoOutcome {
+            seq: plan.seq,
+            op_ref,
+            restored_refs,
+            head_before: before.oid,
+            head_after,
+            kept: changes.kept,
+        })
+    }
+}
+
+/// The plan covers the snapshot's refs, and none has moved since it was made.
+fn check_review(
+    plan: &OpUndoPlan,
+    payload: &OpSnapshotPayload,
+    live: &HashMap<String, String>,
+) -> Result<(), CommandError> {
+    let mut expected: HashSet<&str> = HashSet::with_capacity(plan.expected_refs.len());
+    for exp in &plan.expected_refs {
+        validate_agent_ref_name(&exp.refname)?;
+        if let Some(oid) = &exp.expected_oid {
+            validate_oid(oid)?;
+        }
+        if !expected.insert(&exp.refname) {
+            return Err(format!(
+                "Undo plan contains duplicate expectation for {}",
+                exp.refname
+            )
+            .into());
+        }
+    }
+    for recorded in &payload.refs {
+        validate_agent_ref_name(&recorded.refname)?;
+        validate_oid(&recorded.oid)?;
+        if !expected.contains(recorded.refname.as_str()) {
+            return Err(format!(
+                "Undo plan omits recorded ref {} from snapshot {}",
+                recorded.refname, plan.seq
+            )
+            .into());
+        }
+    }
+    let moved: Vec<&str> = plan
+        .expected_refs
+        .iter()
+        .filter(|exp| live.get(&exp.refname) != exp.expected_oid.as_ref())
+        .map(|exp| exp.refname.as_str())
+        .collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Cannot undo op snapshot {}: ref moved since review ({}). Refresh snapshots and review again.",
+        plan.seq,
+        moved.join(", ")
+    )
+    .into())
+}
+
+/// The branch a rebase or bisect in the checkout at `path` will come back to.
+/// Git lists that checkout as being on none.
+fn branch_to_return_to(path: &str) -> Option<String> {
+    let git_dir = crate::engine::git_cli::resolve_git_dir(Path::new(path)).ok()?;
+    [
+        "rebase-merge/head-name",
+        "rebase-apply/head-name",
+        "BISECT_START",
+    ]
+    .iter()
+    .find_map(|name| std::fs::read_to_string(git_dir.join(name)).ok())
+    .map(|name| name.trim().trim_start_matches("refs/heads/").to_string())
+}
+
+/// The branches other worktrees of this repository have checked out.
+fn checked_out_elsewhere(repo: &Path) -> Result<HashMap<String, String>, CommandError> {
+    let here = |path: &str| {
+        Path::new(path)
+            .canonicalize()
+            .is_ok_and(|path| path == *repo)
+    };
+    Ok(crate::engine::worktree::read_worktree_entries(repo)?
+        .into_iter()
+        .filter(|entry| !here(&entry.path))
+        .filter_map(|entry| {
+            let branch = entry.branch.or_else(|| branch_to_return_to(&entry.path))?;
+            Some((branch, entry.path))
+        })
+        .collect())
+}
+
+/// The commit to check out, or why that cannot be done here.
+fn reachable_target<'a>(
+    to: &'a Head,
+    payload: &OpSnapshotPayload,
+    elsewhere: &HashMap<String, String>,
+) -> Result<&'a str, CommandError> {
+    let Some(commit) = to.oid.as_deref() else {
+        return Err(
+            "This snapshot was taken before its branch had a first commit, and Waylode \
+                    cannot go back to that. Nothing was changed."
+                .into(),
+        );
+    };
+    validate_oid(commit)?;
+    let Some(symbolic) = &to.symbolic else {
+        return Ok(commit);
+    };
+    validate_agent_ref_name(symbolic)?;
+    let recorded = payload
+        .refs
+        .iter()
+        .any(|recorded| recorded.refname == *symbolic && recorded.oid == commit);
+    let Some(branch) = to.branch().filter(|_| recorded) else {
+        return Err(format!(
+            "This snapshot had {symbolic} checked out but did not record it as a branch, so \
+             Waylode cannot go back to it. Nothing was changed."
+        )
+        .into());
+    };
+    if let Some(path) = elsewhere.get(branch) {
+        return Err(format!(
+            "This snapshot had {branch} checked out, and now the worktree at {path} has it. Switch \
+             that worktree to another branch first. Nothing was changed."
+        )
+        .into());
+    }
+    Ok(commit)
+}
+
+/// The stash exists and nothing untracked is in its way.
+fn check_stash(repo: &Path, seq: u64, to: &Head, stash: &str) -> Result<(), CommandError> {
+    validate_oid(stash)?;
+    let kind = format!("{stash}^{{commit}}");
+    if !git_captured(repo, &["cat-file", "-e", &kind])?.success {
+        return Err(format!(
+            "Cannot undo op snapshot {seq}: pre-op stash {stash} is missing or invalid."
+        )
+        .into());
+    }
+    let Some(commit) = to.oid.as_deref() else {
+        return Ok(());
+    };
+    // On the commit it was made from it applies whole or, over files somebody
+    // changed, not at all. On another one it could stop with half of it done.
+    let made_from = git_text(repo, &["rev-parse", "--verify", &format!("{stash}^1")])?;
+    if made_from.trim() != commit {
+        return Err(format!(
+            "Snapshot {seq} kept uncommitted changes (stash {stash}) that belong to another \
+             commit. Nothing was changed."
+        )
+        .into());
+    }
+    let blocked = in_the_stashs_way(repo, commit, stash)?;
+    let Some(first) = blocked.first() else {
+        return Ok(());
+    };
+    Err(format!(
+        "Snapshot {seq} kept uncommitted changes (stash {stash}) that include {first}{}, and an \
+         untracked file is there now. Move it away first. Nothing was changed.",
+        match blocked.len() {
+            1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        }
+    )
+    .into())
+}
+
+/// The ref transaction, its opposite, and what it leaves alone.
+#[derive(Default)]
+struct RefChanges {
+    forward: Vec<String>,
+    reverse: Vec<String>,
+    deleted: usize,
+    /// The recorded refs that moved and stay where they are, with the reason.
+    held: HashMap<String, String>,
+    /// All that stays, in words for a person.
+    kept: Vec<String>,
+}
+
+impl RefChanges {
+    fn plan(
+        repo: &Path,
+        seq: u64,
+        payload: &OpSnapshotPayload,
+        live: &HashMap<String, String>,
+        elsewhere: &HashMap<String, String>,
+    ) -> Result<Self, CommandError> {
+        // Why a branch stays as it is: moving it under a worktree would change
+        // that worktree's files against its branch, whoever works there.
+        let hold = |refname: &str| -> Option<(String, String)> {
+            let branch = refname.strip_prefix("refs/heads/")?;
+            let why = match elsewhere.get(branch) {
+                Some(path) => format!("the worktree at {path} has it checked out"),
+                None => crate::harness::branch_protection::branch_hold(repo, branch)?.reason,
+            };
+            Some((branch.to_string(), why))
+        };
+        let mut changes = Self::default();
+        let at = crate::ledger::ids::now_millis();
+        for OpSnapshotRefRecord { refname, oid } in &payload.refs {
+            match live.get(refname) {
+                Some(now) if now == oid => changes.forward.push(format!("verify {refname} {oid}")),
+                Some(now) => {
+                    if let Some((branch, why)) = hold(refname) {
+                        changes
+                            .kept
+                            .push(format!("{branch} was not moved back: {why}"));
+                        changes.held.insert(refname.clone(), why);
+                        continue;
+                    }
+                    changes.back_up(refname, now, seq, at)?;
+                    changes
+                        .forward
+                        .push(format!("update {refname} {oid} {now}"));
+                    changes
+                        .reverse
+                        .push(format!("update {refname} {now} {oid}"));
+                }
+                None => {
+                    changes.forward.push(format!("create {refname} {oid}"));
+                    changes.reverse.push(format!("delete {refname} {oid}"));
+                }
+            }
+        }
+
+        let recorded: HashSet<&str> = payload.refs.iter().map(|r| r.refname.as_str()).collect();
+        let mut made_since: Vec<(&String, &String)> = live
+            .iter()
+            .filter(|(refname, _)| !recorded.contains(refname.as_str()))
+            .collect();
+        made_since.sort_unstable();
+        for (refname, oid) in made_since {
+            validate_agent_ref_name(refname)?;
+            validate_oid(oid)?;
+            if let Some((branch, why)) = hold(refname) {
+                changes.kept.push(format!("{branch} was kept: {why}"));
+                continue;
+            }
+            changes.back_up(refname, oid, seq, at)?;
+            changes.forward.push(format!("delete {refname} {oid}"));
+            changes.reverse.push(format!("create {refname} {oid}"));
+            changes.deleted += 1;
+        }
+        Ok(changes)
+    }
+
+    /// Keeps where `refname` is now, in the same transaction that changes it.
+    fn back_up(&mut self, refname: &str, oid: &str, seq: u64, at: u64) -> Result<(), CommandError> {
+        let short = refname
+            .strip_prefix("refs/heads/")
+            .unwrap_or_else(|| refname.trim_start_matches("refs/"));
+        let backup = format!(
+            "refs/gitpulse/backups/{}-{at}-undo{seq}-{}",
+            crate::engine::worktree::backup_label(short),
+            self.reverse.len()
+        );
+        validate_ref_name(&backup)?;
+        self.forward.push(format!("create {backup} {oid}"));
+        self.reverse.push(format!("delete {backup} {oid}"));
+        Ok(())
+    }
+}
+
+/// Why an undo stopped, and whether what it had changed could be taken back.
+struct Stopped {
+    why: CommandError,
+    went_back: Result<(), CommandError>,
+}
+
+impl Stopped {
+    fn after(why: CommandError, went_back: Result<(), CommandError>) -> Box<Self> {
+        Box::new(Self { why, went_back })
+    }
+}
+
+/// Runs the judged steps.
+fn run_steps(
+    repo: &Path,
+    steps: &Steps,
+    changes: &RefChanges,
+    before: &Head,
+    to: &Head,
+) -> Result<(), Box<Stopped>> {
+    let detached = Head {
+        symbolic: None,
+        oid: to.oid.clone(),
+    };
+    let refs = |lines: &[String], end: End| match &steps.refs {
+        Some(command) if !lines.is_empty() => transact(repo, command, lines, end),
+        _ => Ok(()),
+    };
+    // Nothing here discards a file: git refuses to go back over one that was
+    // written since, and then that is what the person is told.
+    let go_back = |refs_moved: bool| -> Result<(), CommandError> {
+        if refs_moved {
+            if let Some(leave) = steps.leave.as_ref().or(steps.detach.as_ref()) {
+                switch(repo, leave, &detached)?;
+            }
+            refs(&changes.reverse, End::Commit)?;
+        }
+        match &steps.back {
+            Some(back) => switch(repo, back, before),
+            None => Ok(()),
+        }
+    };
+
+    // Tried before anything changes: a ref that cannot move says so here.
+    refs(&changes.forward, End::Abort).map_err(|e| Stopped::after(e, Ok(())))?;
+    if let Some(detach) = &steps.detach {
+        switch(repo, detach, &detached).map_err(|e| Stopped::after(e, Ok(())))?;
+    }
+    refs(&changes.forward, End::Commit).map_err(|e| Stopped::after(e, go_back(false)))?;
+    if let Some(attach) = &steps.attach {
+        switch(repo, attach, to).map_err(|e| Stopped::after(e, go_back(true)))?;
+    }
+    if let Some(stash) = &steps.stash {
+        git_text(repo, &stash.args()).map_err(|error| {
+            let error = error.wrap(|why| {
+                format!(
+                    "the uncommitted changes it kept (`git {}`) did not apply: {why}",
+                    stash.args().join(" ")
+                )
+            });
+            Stopped::after(error, go_back(true))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "git_writer_op_undo_tests.rs"]
+mod tests;
