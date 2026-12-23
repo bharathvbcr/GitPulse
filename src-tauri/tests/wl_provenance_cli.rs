@@ -37,8 +37,10 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> String {
 }
 
 fn run_wl(args: &[&str]) -> std::process::Output {
+    let logs = tempdir().expect("tempdir");
     Command::new(wl_bin())
         .args(args)
+        .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
         .output_locked()
         .expect("spawn wl")
 }

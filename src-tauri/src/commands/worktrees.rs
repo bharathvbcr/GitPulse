@@ -2379,7 +2379,8 @@ mod tests {
         let repo = dir.path();
         let root = repo.to_str().unwrap();
         git_in(repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
-        git_in(repo, &["branch", "scratch/target"]);
+        // Checked out, as `git branch -d` only deletes what is merged into HEAD.
+        git_in(repo, &["checkout", "-q", "-b", "scratch/target"]);
         let lanes = tempfile::tempdir().unwrap();
         let add = |branch: &str| {
             let path = lanes.path().join(branch);
