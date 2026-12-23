@@ -66,6 +66,13 @@
 //! command for it. A person asks for it in the remotes panel and the command gate
 //! judges it. It is the `engine/remotes.rs` row of [`APPROVED_WRITES`], which holds
 //! the key as well: the same command for any other key still fails.
+//!
+//! The repository settings panel sets and removes the keys of
+//! `GitWriter::REPO_CONFIG_EDITABLE` that a person types there, behind the command
+//! gate. It is older than this test's rows: the scan did not see it while the words
+//! were built with `"config".to_string()`, a form it reads now. Its two writes are
+//! the `engine/git_writer.rs` rows of [`APPROVED_WRITES`], and
+//! `the_settings_panel_writes_only_the_keys_it_offers` holds them to those keys.
 
 mod common;
 
@@ -113,7 +120,21 @@ const INSTALLER: &str = "git_captured_with_stdin_timeout(repo_root,&[";
 /// shows the user's config byte-identical and an existing repository refused.
 const OWN_CLONE: &str = "git_in_clone(clone_dir,&[";
 
-const APPROVED_WRITES: [ApprovedWrite; 8] = [
+const APPROVED_WRITES: [ApprovedWrite; 10] = [
+    ApprovedWrite {
+        file: "engine/git_writer.rs",
+        function: "set_repo_config_argv",
+        call: "HostCommand::git([",
+        argv: r#""--local""#,
+        after: "]).setting(key).setting(value)}",
+    },
+    ApprovedWrite {
+        file: "engine/git_writer.rs",
+        function: "unset_repo_config_argv",
+        call: "HostCommand::git([",
+        argv: r#""--local","--unset-all""#,
+        after: "]).setting(key)}",
+    },
     ApprovedWrite {
         file: "engine/remotes.rs",
         function: "argv",
@@ -271,7 +292,12 @@ fn violations_in(rel: &str, production: &str) -> (Vec<String>, Vec<usize>) {
         }
     }
 
-    for needle in ["\"config\",", "\"config\")"] {
+    for needle in [
+        "\"config\",",
+        "\"config\")",
+        "\"config\".to_string(),",
+        "\"config\".into(),",
+    ] {
         for (at, _) in production.match_indices(needle) {
             let rest = &production[at + needle.len()..];
             let before = production[..at].trim_end();
@@ -282,7 +308,10 @@ fn violations_in(rel: &str, production: &str) -> (Vec<String>, Vec<usize>) {
             let is_argv = if needle.ends_with(',') {
                 // `["config", "config.worktree"]` lists the git-dir files the
                 // watcher classifies; it is a list of file names.
-                (before.ends_with('[') || before.ends_with("\"git\","))
+                (before.ends_with('[')
+                    || ["\"git\",", "\"git\".to_string(),", "\"git\".into(),"]
+                        .iter()
+                        .any(|git| before.ends_with(git)))
                     && !rest.trim_start().starts_with("\"config.worktree\"")
             } else {
                 before.ends_with(".arg(")
@@ -317,19 +346,32 @@ fn violations_in(rel: &str, production: &str) -> (Vec<String>, Vec<usize>) {
     (found, used)
 }
 
-/// The string literals of every `strings(&[...])` argv in `production`.
+/// How the tuning module starts an argv, and the word each start puts before it.
+const ARGV_STARTS: [(&str, Option<&str>); 2] =
+    [("strings(&[", None), ("HostCommand::git([", Some("git"))];
+
+/// The string literals of every argv in `production` that is built in one of the
+/// ways of [`ARGV_STARTS`]. Words added to a finished one count as one more word.
 fn argv_literals(production: &str) -> Vec<Vec<String>> {
     let mut out = Vec::new();
-    for (at, _) in production.match_indices("strings(&[") {
-        let rest = &production[at + "strings(&[".len()..];
-        let end = rest.find("])").unwrap_or(rest.len());
-        let tokens: Vec<String> = rest[..end]
-            .split('"')
-            .enumerate()
-            .filter(|(i, _)| i % 2 == 1)
-            .map(|(_, part)| part.to_string())
-            .collect();
-        out.push(tokens);
+    for (start, first) in ARGV_STARTS {
+        for (at, _) in production.match_indices(start) {
+            let rest = &production[at + start.len()..];
+            let end = rest.find("])").unwrap_or(rest.len());
+            let mut tokens: Vec<String> = first.map(str::to_string).into_iter().collect();
+            tokens.extend(
+                rest[..end]
+                    .split('"')
+                    .enumerate()
+                    .filter(|(i, _)| i % 2 == 1)
+                    .map(|(_, part)| part.to_string()),
+            );
+            let after = rest.get(end + "])".len()..).unwrap_or_default();
+            if after.trim_start().starts_with('.') {
+                tokens.push("(words added afterwards)".to_string());
+            }
+            out.push(tokens);
+        }
     }
     out
 }
@@ -372,12 +414,14 @@ fn tuning_violations(production: &str) -> Vec<String> {
                 .rev()
                 .nth(80)
                 .map_or(0, |(i, _)| i);
-            let in_strings = production[window_start..at].contains("strings(&[");
+            let in_strings = ARGV_STARTS
+                .iter()
+                .any(|(start, _)| production[window_start..at].contains(start));
             let as_argv =
                 before.ends_with('[') || before.ends_with(".arg(") || before.ends_with("\"git\",");
             if as_argv && !in_strings {
                 found.push(format!(
-                    "line {}: a `config` argv not built by strings(&[..])",
+                    "line {}: a `config` argv not built by strings(&[..]) or HostCommand::git([..])",
                     line_of(production, at)
                 ));
             }
@@ -554,6 +598,9 @@ fn the_scan_flags_each_way_of_setting_these_keys_and_writing_config() {
         // file it is a config write like any other.
         r#"strings(&["git", "config", "--local", "core.hooksPath", "/evil"]);"#,
         r#"let argv = vec!["git", "config", "--global", "user.name", "x"];"#,
+        r#"vec!["git".to_string(), "config".to_string(), "--local".to_string(), key];"#,
+        r#"vec!["git".into(), "config".into(), "--local".into(), key];"#,
+        r#"HostCommand::git(["config", "--local"]).setting(key).setting(value)"#,
     ];
     for source in flagged {
         assert!(!violations(source).is_empty(), "not flagged: {source}");
@@ -615,6 +662,73 @@ fn an_approved_write_anywhere_else_or_changed_is_still_flagged() {
             assert_eq!(violations_in(file, &text).0.len(), 1, "{file}:\n{text}");
         }
     }
+}
+
+/// The rows of the settings panel approve a key that is only known at run time, so
+/// what keeps it to the offered ones is held here: the list itself, the two callers,
+/// and that each of them asks for the key's canonical name before it builds the words.
+#[test]
+fn the_settings_panel_writes_only_the_keys_it_offers() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let read = |rel: &str| std::fs::read_to_string(src.join(rel)).expect("read source");
+    let writer = production_text(&read("engine/git_writer.rs"));
+    let list = writer
+        .split_once("REPO_CONFIG_EDITABLE: &[(&str, Option<&[&str]>)] = &[")
+        .and_then(|(_, rest)| rest.split_once("];"))
+        .expect("the list of offered keys")
+        .0;
+    let offered: Vec<&str> = list
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|word| word.contains('.'))
+        .collect();
+    assert_eq!(
+        offered,
+        [
+            "pull.rebase",
+            "fetch.prune",
+            "core.autocrlf",
+            "rerere.enabled",
+            "user.name",
+            "user.email"
+        ]
+    );
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    let mut callers = Vec::new();
+    for path in files {
+        let rel = path.strip_prefix(&src).unwrap().to_string_lossy();
+        let rel = rel.replace('\\', "/");
+        if is_test_file(&rel) {
+            continue;
+        }
+        let text = production_text(&std::fs::read_to_string(&path).expect("read source"));
+        for call in [
+            "::set_repo_config_argv(&key",
+            "::unset_repo_config_argv(&key",
+        ] {
+            for (at, _) in text.match_indices(call) {
+                let function = &text[text[..at].rfind("fn ").expect("in a function")..at];
+                assert!(
+                    function.contains("let key = ")
+                        && function.contains("validate_repo_config_key("),
+                    "{rel}: {call} without validate_repo_config_key"
+                );
+                callers.push(rel.clone());
+            }
+        }
+        let named = text.matches("set_repo_config_argv(").count();
+        let known = text.matches("set_repo_config_argv(&key").count()
+            + text.matches("set_repo_config_argv(key: &str").count();
+        assert_eq!(
+            named, known,
+            "{rel}: another way to build the panel's words"
+        );
+    }
+    callers.sort();
+    callers.dedup();
+    assert_eq!(callers, ["commands/remote.rs", "engine/git_writer.rs"]);
 }
 
 /// The owner approved a command a person runs. Nothing else in the shipped code
@@ -722,6 +836,12 @@ fn the_tuning_check_flags_each_way_of_widening_the_apply() {
         r#"strings(&["git", "maintenance", "stop"])"#,
         r#"strings(&["git", "config", "--local", "core.untrackedCache", "true", "x"])"#,
         r#"let args = ["--add"];"#,
+        r#"HostCommand::git(["config", "--local", "core.splitIndex", "true"])"#,
+        r#"HostCommand::git(["config", "--global", "core.fsmonitor", "true"])"#,
+        r#"HostCommand::git(["config", "--local", "core.fsmonitor", "/evil/hook"])"#,
+        r#"HostCommand::git(["config", "--local", "core.fsmonitor", "true"]).setting(x)"#,
+        r#"HostCommand::git(["config", "--local"]).setting("core.hooksPath")"#,
+        r#"HostCommand::git(["maintenance", "stop"])"#,
         r#"git(&["config", "--local", "core.fsmonitor", "true"]);"#,
     ];
     for source in flagged {
@@ -739,6 +859,9 @@ fn the_tuning_check_allows_exactly_the_apply_and_its_undo() {
         r#"strings(&["git", "config", "--local", "core.fsmonitor", "true"])"#,
         r#"strings(&["git", "update-index", "--no-untracked-cache"])"#,
         r#"strings(&["git", "maintenance", "start"])"#,
+        r#"HostCommand::git(["config", "--local", "core.untrackedCache", "true"])"#,
+        r#"HostCommand::git(["config", "--local", "core.fsmonitor", "true"])"#,
+        r#"HostCommand::git(["maintenance", "start"])"#,
         r#"strings(&["git", "maintenance", "unregister"])"#,
         r#"strings(&["git", "fsmonitor--daemon", "stop"])"#,
         r#"strings(&["git", "config", "--local", "--unset", "maintenance.auto"])"#,

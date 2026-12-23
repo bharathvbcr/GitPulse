@@ -212,7 +212,7 @@ fn only_a_click_marks_the_offered_settings_and_no_other_line() {
     for other in [
         ["git", "config", "--local", "core.hooksPath", "x"],
         ["git", "config", "--local", "core.fsmonitor", "./run"],
-        ["git", "config", "--global", "core.fsmonitor", "true"],
+        ["git", "config", "--global", "core.untrackedCache", "true"],
     ] {
         assert!(command_for(&other.map(String::from)).is_none(), "{other:?}");
     }
