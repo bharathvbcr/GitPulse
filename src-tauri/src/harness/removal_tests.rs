@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 
 fn git(dir: &Path, args: &[&str]) {
     use crate::procguard::LockedSpawn;
-    let out = std::process::Command::new("git")
+    let out = crate::test_support::pinned_git_command()
         .arg("-C")
         .arg(dir)
         .args(args)

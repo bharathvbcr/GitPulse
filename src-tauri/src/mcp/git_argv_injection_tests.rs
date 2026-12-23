@@ -14,7 +14,7 @@ fn trusted_git_repo() -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_string_lossy().into_owned();
     let run = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = crate::test_support::pinned_git_command()
             .args(args)
             .output_locked()
             .expect("git");
@@ -151,7 +151,7 @@ mod marked {
 
     fn git(dir: &Path, args: &[&str]) -> String {
         use crate::procguard::LockedSpawn;
-        let out = std::process::Command::new("git")
+        let out = crate::test_support::pinned_git_command()
             .arg("-C")
             .arg(dir)
             .args(args)
