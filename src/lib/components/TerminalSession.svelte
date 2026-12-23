@@ -344,6 +344,7 @@
   import { createDevServerPreview, RECHECK_MS as DEV_SERVER_RECHECK_MS } from "../terminal/devServerPreview";
   import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
   import { createFirstCommand } from "../terminal/firstCommand";
+  import { flushOnPageHide } from "../async/deferredWrite";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
@@ -801,6 +802,8 @@
     send: (command) => { lifecycle?.write(command); },
     editing: () => term?.modes.bracketedPasteMode ?? false,
   });
+  // The next page takes the session over without it.
+  const stopFirstCommand = flushOnPageHide(() => firstCommand.flush());
 
   /** Typing that does not go through the terminal: the first command, if it still waits, goes ahead of it. */
   function typeRaw(data: string, binary = false) {
@@ -3628,7 +3631,8 @@
       if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
       if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
       disposed = true;
-      firstCommand.cancel();
+      stopFirstCommand();
+      firstCommand.flush();
       mountTerm = null;
       selectToCopy.reset();
       copyFlash.dispose();

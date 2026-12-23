@@ -34,12 +34,22 @@ describe("a new shell's first command", () => {
     expect(sent).toEqual(["ls\n"]);
   });
 
-  it("goes after the limit to a shell that prints no mark", () => {
+  it("goes to a shell without the marks as soon as its line editor runs", () => {
     const first = make();
     first.hold("ls\n");
-    vi.advanceTimersByTime(PROMPT_WAIT_MS - 1);
+    vi.advanceTimersByTime(600);
     expect(sent).toEqual([]);
-    vi.advanceTimersByTime(1);
+    editing = true;
+    vi.advanceTimersByTime(20);
+    expect(sent).toEqual(["ls\n"]);
+  });
+
+  it("goes after the limit to a shell that says nothing at all", () => {
+    const first = make();
+    first.hold("ls\n");
+    vi.advanceTimersByTime(PROMPT_WAIT_MS - 100);
+    expect(sent).toEqual([]);
+    vi.advanceTimersByTime(200);
     expect(sent).toEqual(["ls\n"]);
   });
 

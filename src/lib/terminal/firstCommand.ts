@@ -6,17 +6,18 @@
  *
  * Before that the terminal line echoes what it is sent, and the shell shows it
  * again at its prompt: the command stands there twice. Shells turn that echo
- * off when their line editor starts, just after the prompt mark (OSC 133;A) the
- * shell integration prints. zsh, bash 5.1 and fish then switch bracketed paste
- * on, which says it for certain; bash 3.2 says nothing, so it gets a moment.
+ * off when their line editor starts. zsh, bash 5.1 and fish then switch
+ * bracketed paste on, which says it for certain, with or without the shell
+ * integration. bash 3.2 and sh do not: after the prompt mark (OSC 133;A) of
+ * the integration they get a moment, without one the time limit.
  *
- * The command always goes: a shell without the marks gets it after a time limit,
- * and the person's own typing is never held, so theirs sends it ahead of them.
+ * The command always goes, once: the person's own typing is never held and
+ * sends it ahead of them, and so does a view or a page that goes away.
  */
 
 /** From the prompt mark to a shell that does not say its line editor runs. */
 export const EDITOR_WAIT_MS = 250;
-/** From the start, for a shell that never prints a prompt mark. */
+/** From the start, for a shell that says nothing at all. */
 export const PROMPT_WAIT_MS = 4000;
 const LOOK_EVERY_MS = 15;
 
@@ -34,15 +35,15 @@ export function createFirstCommand({
   clearTimer = (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 }: FirstCommandOptions) {
   let held: string | null = null;
-  let limit: unknown;
-  let look: unknown;
+  /** What is left of the wait. */
+  let left = 0;
+  let timer: unknown;
   let prompted = false;
 
   function drop(): string | null {
     const command = held;
     held = null;
-    clearTimer(limit);
-    clearTimer(look);
+    clearTimer(timer);
     return command;
   }
   /** Sends what is held, now. */
@@ -50,23 +51,23 @@ export function createFirstCommand({
     const command = drop();
     if (command !== null) send(command);
   }
-  function lookAgain(left: number) {
+  function look() {
     if (editing() || left <= 0) { flush(); return; }
-    look = setTimer(() => lookAgain(left - LOOK_EVERY_MS), LOOK_EVERY_MS);
+    left -= LOOK_EVERY_MS;
+    timer = setTimer(look, LOOK_EVERY_MS);
   }
   return {
     /** The shell was started; `command` is its first. */
     hold(command: string) {
       drop();
       held = command;
-      limit = setTimer(flush, PROMPT_WAIT_MS);
-      if (prompted) lookAgain(EDITOR_WAIT_MS);
+      left = prompted ? EDITOR_WAIT_MS : PROMPT_WAIT_MS;
+      look();
     },
     /** The shell is about to draw its prompt. Its output can come before the word that it started. */
     prompt() {
-      if (prompted) return;
+      if (!prompted) left = Math.min(left, EDITOR_WAIT_MS);
       prompted = true;
-      if (held !== null) lookAgain(EDITOR_WAIT_MS);
     },
     flush,
     /** The shell is gone: the command goes to no other, and the next one is waited for anew. */
