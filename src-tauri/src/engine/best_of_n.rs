@@ -1192,16 +1192,46 @@ impl BestOfNCoordinator {
                             )
                         })
                         .collect();
-                    if left.is_empty() {
-                        let _ = std::fs::remove_dir_all(&race_dir);
+                    let err = if left.is_empty() {
+                        err
+                    } else {
+                        err.wrap(|e| {
+                            format!(
+                                "{e}. Rolling back the race left candidate lanes behind: {}",
+                                left.join("; ")
+                            )
+                        })
+                    };
+                    // Git can fail and still have made this lane, for example when a
+                    // checkout hook fails. Nothing here knows whose it is, so it is
+                    // named and never removed; only an empty race folder goes.
+                    let mut over: Vec<String> = Vec::new();
+                    if wt_path.symlink_metadata().is_ok() {
+                        over.push(format!("the folder {wt_str}"));
+                    }
+                    if crate::engine::git_cli::git_text(
+                        &repo,
+                        &[
+                            "rev-parse",
+                            "--verify",
+                            "--quiet",
+                            &format!("refs/heads/{branch}"),
+                        ],
+                    )
+                    .is_ok()
+                    {
+                        over.push(format!("the branch {branch}"));
+                    }
+                    let _ = std::fs::remove_dir(&race_dir);
+                    if race_dir.symlink_metadata().is_ok() {
+                        over.push(format!("the race folder {}", race_dir.display()));
+                    }
+                    if over.is_empty() {
                         return Err(err);
                     }
-                    return Err(err.wrap(|e| {
-                        format!(
-                            "{e}. Rolling back the race left candidate lanes behind: {}",
-                            left.join("; ")
-                        )
-                    }));
+                    return Err(
+                        err.wrap(|e| format!("{e}. This may be left over: {}", over.join(", ")))
+                    );
                 }
             }
         }
@@ -4722,7 +4752,7 @@ mod tests {
     }
 
     /// A repository in which the second lane of a race cannot be made: git's own
-    /// checkout hook fails there.
+    /// checkout hook fails there, after git made the lane and the hook wrote into it.
     #[cfg(all(unix, feature = "gui"))]
     fn repo_whose_second_lane_fails() -> (tempfile::TempDir, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -4731,7 +4761,7 @@ mod tests {
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
         std::fs::write(
             &hook,
-            "#!/bin/sh\ncase \"$PWD\" in */cand-2-*) exit 1 ;; esac\n",
+            "#!/bin/sh\ncase \"$PWD\" in */cand-2-*) echo kept > by-hook.txt; exit 1 ;; esac\n",
         )
         .unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4777,16 +4807,33 @@ mod tests {
             })
             .collect();
         assert_eq!(removals.len(), 1, "{asked:?}");
-        let words = &removals[0]["host_argv"];
-        assert_eq!(words[1], "worktree", "{asked:?}");
-        assert_eq!(words[2], "remove", "{asked:?}");
-        assert!(words.to_string().contains("/cand-1-"), "{words}");
+        let words: Vec<String> =
+            serde_json::from_value(removals[0]["host_argv"].clone()).expect("marked words");
+        assert_eq!(words[..4], ["git", "worktree", "remove", "--force"]);
+        assert_eq!(words.len(), 5, "{words:?}");
+        assert!(words[4].ends_with("/cand-1-alpha"), "{words:?}");
         assert_eq!(
             crate::test_support::git_stdout(&root, &["branch", "--list", "race/*/cand-1-*"]),
             ""
         );
         let left = crate::test_support::git_stdout(&root, &["worktree", "list", "--porcelain"]);
         assert!(!left.contains("/cand-1-"), "{left}");
+        // What git left of the second lane is somebody's until proven otherwise.
+        let second = left
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .find(|path| path.contains("/cand-2-"))
+            .expect("git keeps the lane whose hook failed");
+        assert_eq!(
+            std::fs::read_to_string(Path::new(second).join("by-hook.txt")).unwrap(),
+            "kept\n"
+        );
+        let (cause, over) = error
+            .split_once(". This may be left over: ")
+            .expect("the error names what is left");
+        assert!(!cause.trim().is_empty(), "{error}");
+        assert!(over.contains("/cand-2-beta"), "{error}");
+        assert!(over.contains("the branch race/"), "{error}");
     }
 
     /// A refusal takes nothing back, and the error names the lane that is left.
