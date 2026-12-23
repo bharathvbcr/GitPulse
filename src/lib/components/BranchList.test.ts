@@ -767,6 +767,14 @@ describe("BranchList mutation contract", () => {
     expect(functionBody(source, "runDelete")).toContain("repoStore.deleteBranch(branch.name, true, target)");
   });
 
+  it("compares against the row's own ref, so a remote branch stays remote-qualified", () => {
+    // Stripping `origin/` compared the same-named local branch instead (or
+    // failed when there was none); a local row's name is already its ref.
+    const body = functionBody(source, "runCompare");
+    expect(body).toContain("repoStore.selectRangeDiff(from, branch.name)");
+    expect(body).not.toContain("localNameFor(");
+  });
+
   it("offers Undo through the one owner, bound to the repository it deleted from", () => {
     const body = functionBody(source, "runDelete");
     expect(body.match(/offerBranchUndo\(/g)).toHaveLength(2);
