@@ -56,6 +56,13 @@ describe("TaskDuePicker", () => {
     expect(source).toMatch(/\.day\[data-selected="true"\]\{[^}]*background/);
   });
 
+  it("gives the focus back without scrolling, since a scroll closes the popover", () => {
+    // Escape hands the focus back a moment later. If that scrolled the sheet, the
+    // late scroll closed a popover that had been opened again in the meantime.
+    expect(source).toContain('window.addEventListener("scroll", onScroll, true)');
+    expect(source.match(/\.focus\([^)]*\)/g)).toEqual([".focus({ preventScroll: true })"]);
+  });
+
   it("says how far away the deadline is, and reports the board's own urgency", () => {
     // The chip beside the date and the lane the board files the task under
     // must agree; `relativeDue` is what makes them ask the same function.

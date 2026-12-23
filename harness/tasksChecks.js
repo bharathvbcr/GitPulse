@@ -2181,6 +2181,8 @@ if (params.has("check")) {
       // The popover and the save both land on the engine's own time, which a
       // software-rendered WebKitGTK stretches past a fixed pause: wait for the
       // popover before pressing Clear in it, and for the save before reading it.
+      // Escape gives the focus back a moment later, so that comes first.
+      await untilGone(() => document.activeElement !== dueTrigger());
       dueTrigger().click(); await settle(80); await untilGone(() => !duePopup());
       const clearButton = duePopup()?.querySelector('[data-testid="task-due-clear"]');
       const clearWas = clearButton ? (clearButton.disabled ? "off" : "on") : "absent";
