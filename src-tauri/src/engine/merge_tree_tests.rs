@@ -1473,9 +1473,14 @@ fn a_retry_keeps_the_lane_while_the_checkout_is_behind() {
     assert!(message.contains("y.txt"), "{message}");
     assert!(lane.exists() && branch_exists(repo, "feature-y"));
 
-    // As the message says.
-    git(&sibling, &["restore", "--staged", "--worktree", "--", "."]);
-    assert_eq!(git(&sibling, &["status", "--porcelain"]), "");
+    // As the message says. What else is staged there is left alone.
+    std::fs::write(sibling.join("mine.txt"), "mine\n").unwrap();
+    git(&sibling, &["add", "mine.txt"]);
+    let command = "--literal-pathspecs restore --staged --worktree -- y.txt";
+    assert!(message.contains(&format!(" {command}`")), "{message}");
+    git(&sibling, &command.split(' ').collect::<Vec<_>>());
+    assert_eq!(git(&sibling, &["status", "--porcelain"]), "A  mine.txt");
+    git(&sibling, &["rm", "-q", "-f", "mine.txt"]);
     let retried = merge(repo, &lane, "integ", false, &mut allow_all).unwrap();
     assert!(retried.worktree_removed, "{retried:?}");
 }

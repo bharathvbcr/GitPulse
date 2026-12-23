@@ -10,12 +10,16 @@
 //! lane is removed for it, the checkouts are looked at.
 
 use crate::engine::git_cli::{git_captured, git_text};
+use crate::harness::policy::shell_quote;
 use crate::ipc_error::CommandError;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// How many earlier tips of the target are compared.
 const EARLIER_TIPS: &str = "--max-count=20";
+
+/// How many files one message names.
+const NAMED_FILES: usize = 20;
 
 /// The checkout that stayed behind, and why it is taken for one.
 pub(crate) struct LeftBehind {
@@ -85,6 +89,30 @@ fn earlier_tips(repo: &Path, target: &str, tip: &str) -> Result<Vec<String>, Com
     Ok(tips)
 }
 
+/// What a person can do about it. The command names each file, as it is spelled,
+/// so that nothing else they staged or changed there is touched.
+fn advice(target: &str, checkout: &Path, old: &BTreeSet<String>) -> String {
+    let named: Vec<String> = old
+        .iter()
+        .take(NAMED_FILES)
+        .map(|file| shell_quote(file))
+        .collect();
+    let more = match old.len() - named.len() {
+        0 => String::new(),
+        more => format!(" {more} more are left then; try again and they are named."),
+    };
+    format!(
+        "{target} is checked out in {}, where {} file(s) are from before {target} last moved. A \
+         commit there would take that back, so nothing was removed. First save what is yours in \
+         these files, because this replaces them: `git -C {} --literal-pathspecs restore --staged \
+         --worktree -- {}`.{more}",
+        checkout.display(),
+        old.len(),
+        shell_quote(&checkout.to_string_lossy()),
+        named.join(" "),
+    )
+}
+
 /// The first checkout of `target`, now at `tip`, whose index still has a file
 /// as an earlier tip had it. Changes of the person's own are not that, unless
 /// they stage exactly the earlier file.
@@ -109,6 +137,7 @@ pub(crate) fn checkout_left_behind(
         if earlier.is_none() {
             earlier = Some(earlier_tips(repo, target, tip)?);
         }
+        let mut old = BTreeSet::new();
         for before in earlier.iter().flatten() {
             let since = raw_changes(
                 repo,
@@ -122,24 +151,16 @@ pub(crate) fn checkout_left_behind(
                     tip,
                 ],
             )?;
-            let old = since.iter().find(|(file, (was, _))| {
-                staged
-                    .get(*file)
-                    .is_some_and(|(_, in_the_index)| in_the_index == was)
-            });
-            if let Some((file, _)) = old {
-                let shown = path.display();
-                let file = String::from_utf8_lossy(file);
-                return Ok(Some(LeftBehind {
-                    message: format!(
-                        "{target} is checked out in {shown}, whose files are from before {target} \
-                         last moved ({file}, for one). A commit there would take that back, so \
-                         nothing was removed. Save what is yours there; then `git restore \
-                         --staged --worktree -- .` in it brings the files up to date."
-                    ),
-                    path,
-                }));
-            }
+            old.extend(since.into_iter().filter_map(|(file, (was, _))| {
+                let (_, in_the_index) = staged.get(&file)?;
+                (*in_the_index == was).then(|| String::from_utf8_lossy(&file).into_owned())
+            }));
+        }
+        if !old.is_empty() {
+            return Ok(Some(LeftBehind {
+                message: advice(target, &path, &old),
+                path,
+            }));
         }
     }
     Ok(None)
