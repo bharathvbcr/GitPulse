@@ -81,7 +81,6 @@
       if (!disposed && runner === watching) record = watching.record();
     }, 250, { immediate: true });
   });
-
   /** Names the repositories a wave and this board belong to; an unread name falls back to its id, never to another repository's. */
   const asked = new Set<string>();
   function learnName(id: string) {

@@ -451,6 +451,7 @@
   let fetchedAt = $state<number | null>(null);
   /** Ticks the relative stamp without refetching anything. */
   let clockTick = $state(Date.now());
+
   // Visibility-aware: a ticker whose only job is to re-render a relative
   // stamp must not wake the renderer behind other windows or global surfaces.
   $effect(() =>

@@ -281,9 +281,7 @@
     // that depended on `live` would run again for every tick it wrote, for as long as the clock
     // moved between two runs (always, on a slow host) until Svelte gave up with effect_update_depth_exceeded.
     if (!active || !anyLive) return;
-    return surface.createAdaptiveTimer(() => {
-      now = Date.now();
-    }, 1000, { immediate: true });
+    return surface.createAdaptiveTimer(() => { now = Date.now(); }, 1000, { immediate: true });
   });
 
   function schedule() {

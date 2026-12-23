@@ -76,6 +76,7 @@
   import { anyInFlight } from "../delivery/transitions";
   import { createLivePoll, type LiveState } from "../delivery/livePoll";
   import { createSurfaceActivity } from "../runtime/surfaceActivity";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { reportPanelError } from "../diagnostics/report";
   import { formatError } from "../ui/formatError";
   import EmptyState from "./EmptyState.svelte";
@@ -83,7 +84,7 @@
 
   /** Null while no repository is open; the panel renders nothing for it. */
   let { repoPath, active = true }: { repoPath: string | null; active?: boolean } = $props();
-  const surface = createSurfaceActivity(() => active);
+  const surface = createSurfaceActivity(() => active && $interfaceStore.globalSurface === "repository");
 
   let status = $state<FirebaseStatus | null>(null);
   let statusError = $state<string | null>(null);

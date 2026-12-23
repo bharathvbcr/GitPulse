@@ -28,6 +28,15 @@ export function isGraphRefCap(value: unknown): value is GraphRefCap {
   return value === "auto" || value === 32 || value === 64 || value === "unlimited";
 }
 
+/**
+ * A preset from a segmented control or from storage, where a number may be
+ * text (an earlier build saved "32"). `null` when it is no preset.
+ */
+export function parseGraphRefCap(value: unknown): GraphRefCap | null {
+  const cap = value === "32" || value === "64" ? Number(value) : value;
+  return isGraphRefCap(cap) ? cap : null;
+}
+
 /** Maps a UI ref-cap preset to the Rust `max_refs: Option<usize>` IPC argument. */
 export function refCapToArg(cap: GraphRefCap): number | null {
   if (cap === "auto") return null;

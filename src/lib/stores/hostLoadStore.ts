@@ -829,6 +829,42 @@ let historyBuffer: HostLoadPulse[] = [];
 let historySubscribers = 0;
 let lastPulse: HostLoadPulse | null = null;
 let lastReaderSeq: number | null = null;
+let historyConsumers = 0;
+
+/**
+ * Fetches the bounded 60-sample pulse ring buffer from the Rust sampler on
+ * demand (called when `HostLoadSegment` opens or Health mounts).
+ */
+export async function fetchHostLoadHistory(): Promise<readonly HostLoadPulse[]> {
+  if (!isTauri()) return get(historyStore);
+  const raw = await invoke<HostLoadPulse[]>("cmd_host_load_history");
+  const sanitized = raw
+    .map((item) => sanitizePulse(item))
+    .slice(-MAX_HOST_LOAD_HISTORY);
+  const lastLive = [...sanitized]
+    .reverse()
+    .find((p) => isLiveHostLoadPulse(p) && p.role === "reader" && typeof p.snapshot_seq === "number");
+  lastReaderSeq = lastLive?.snapshot_seq ?? null;
+  historyBuffer = sanitized.slice();
+  historyStore.set(sanitized);
+  return sanitized;
+}
+
+/**
+ * Retains live `hostLoadHistory` streaming while a history viewer (the
+ * status-bar popover or Health) is open. Fetches the Rust ring buffer once
+ * on retain and stops history array updates completely once all viewers close.
+ */
+export function retainHostLoadHistory(): () => void {
+  historyConsumers += 1;
+  void fetchHostLoadHistory().catch(() => undefined);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    historyConsumers = Math.max(0, historyConsumers - 1);
+  };
+}
 
 /**
  * Compares the displayed status, host metric, and governor fields of two
@@ -968,7 +1004,7 @@ export function startHostLoad(): void {
     (event) => {
       const pulse = sanitizePulse(event.payload);
       setPulseIfChanged(pulse);
-      appendHistory(pulse);
+      if (historyConsumers > 0) appendHistory(pulse);
       announceRefusal(pulse);
       rereadProfileIfUnsettled();
     },
@@ -1025,7 +1061,7 @@ export function refreshHostLoad(): Promise<HostLoadStatus | null> {
     statusStore.set(status);
     const pulse = pulseOf(status);
     setPulseIfChanged(pulse);
-    appendHistory(pulse, true);
+    if (historyConsumers > 0) appendHistory(pulse, true);
     return status;
   })().finally(() => {
     if (refreshing === flight) refreshing = null;
@@ -1313,6 +1349,7 @@ export function resetHostLoadForTests(): void {
   lastPulse = null;
   lastReaderSeq = null;
   historyBuffer = [];
+  historyConsumers = 0;
   profileRetries = 0;
   profileRetryNotBefore = 0;
   pulseStore.set(null);

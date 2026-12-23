@@ -361,9 +361,7 @@
     };
   });
 
-  $effect(() =>
-    surface.createAdaptiveTimer(() => { now = Date.now() / 1000; }, 1000, { immediate: true }),
-  );
+  $effect(() => surface.createAdaptiveTimer(() => { now = Date.now() / 1000; }, 1000, { immediate: true }));
 
   $effect(() => { onBusy(controlsLocked); });
   $effect(() => { onEditing(editing); });
