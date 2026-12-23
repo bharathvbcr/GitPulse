@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { describe, expect, it } from "vitest";
-import { createFramesAhead, FRAMES_AHEAD, type FenceGl } from "./framesAhead";
+import { createFramesAhead, FRAMES_AHEAD, LONGEST_WAIT_MS, type FenceGl } from "./framesAhead";
 
 /** A context that finishes frames only when told to. */
 function fakeGl() {
@@ -47,6 +47,39 @@ describe("frames ahead of the graphics card", () => {
     }
     expect(state.deleted).toBe(99);
     expect(state.flushed).toBe(100);
+  });
+
+  it("does not wait forever for a browser that never says a frame is finished, and believes it again once it does", () => {
+    const { gl, state } = fakeGl();
+    let time = 0;
+    const ahead = createFramesAhead(gl, () => time);
+    for (let i = 0; i < FRAMES_AHEAD; i += 1) ahead.drawn();
+    expect(ahead.full()).toBe(true);
+    time = LONGEST_WAIT_MS - 1;
+    expect(ahead.full()).toBe(true);
+    time = LONGEST_WAIT_MS;
+    expect(ahead.full()).toBe(false);
+    // From here on it draws as it likes, and keeps one fence, not one for each frame.
+    for (let i = 0; i < 100; i += 1) { ahead.drawn(); time += 16; expect(ahead.full()).toBe(false); }
+    expect([state.made, state.deleted]).toEqual([FRAMES_AHEAD + 1, FRAMES_AHEAD]);
+    state.finished = state.made;
+    expect(ahead.full()).toBe(false);
+    for (let i = 0; i < FRAMES_AHEAD; i += 1) ahead.drawn();
+    expect(ahead.full()).toBe(true);
+  });
+
+  it("goes on waiting for a slow one as long as frames do finish", () => {
+    const { gl, state } = fakeGl();
+    let time = 0;
+    const ahead = createFramesAhead(gl, () => time);
+    for (let i = 0; i < FRAMES_AHEAD; i += 1) ahead.drawn();
+    for (let i = 0; i < 10; i += 1) {
+      expect(ahead.full()).toBe(true);
+      time += LONGEST_WAIT_MS - 1;
+      state.finished += 1;
+      expect(ahead.full()).toBe(false);
+      ahead.drawn();
+    }
   });
 
   it("does not wait for a context that is gone", () => {

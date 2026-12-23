@@ -210,6 +210,23 @@ describe("a graphics card that does not keep up", () => {
     expect(screen(canvas.gl!)[0]).toBe("0123456789");
   });
 
+  it("does not leave the terminal standing still where the browser never says that a frame is finished", async () => {
+    const t = await start({ beats: false });
+    holdTime();
+    const canvas = t.open();
+    canvas.gl!.slow = true;
+    const beats = (count: number, text = "") => { for (let i = 0; i < count; i += 1) { if (text) t.write(text); vi.advanceTimersByTime(20); t.tell({ t: "beat", id: null }); } };
+    beats(10, "a");
+    const held = passes(canvas);
+    beats(10, "b");
+    expect(passes(canvas)).toBe(held);
+    beats(500);
+    expect(screen(canvas.gl!)[0]).toBe("a".repeat(10) + "b".repeat(10));
+    const before = passes(canvas);
+    beats(10, "c");
+    expect(passes(canvas) - before).toBe(10);
+  });
+
   it("keeps the picture it shows until there is one of the new size", async () => {
     const t = await start({ beats: false });
     holdTime();

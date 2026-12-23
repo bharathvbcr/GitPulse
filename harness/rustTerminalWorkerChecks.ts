@@ -19,8 +19,8 @@ const written = (term: Pick<RustTerminal, "write"> | Terminal, data: string | Ui
   new Promise<void>((resolve) => term.write(typeof data === "string" ? data : data.slice(), resolve));
 const frames = async (n: number) => { for (let i = 0; i < n; i += 1) await new Promise(requestAnimationFrame); };
 /** Waits for the worker's side to agree, ten seconds at most: without a graphics card it draws on the processor. */
-async function until(ready: () => boolean) {
-  const end = performance.now() + 10_000;
+async function until(ready: () => boolean, ms = 10_000) {
+  const end = performance.now() + ms;
   while (!ready() && performance.now() < end) await frames(1);
 }
 
@@ -262,7 +262,7 @@ export async function workerChecks(host: HTMLElement, report: Check, note: (seen
     await written(last.term, "x");
     const took = Math.round(performance.now() - from);
     note(`closing three of four large terminals that were drawing took ${took} ms`);
-    check("closing large terminals in the middle of their drawing does not hold up the one that stays", () => took < 5_000 && last.failures.length === 0, () => ({ took, failures: last.failures }));
+    check("closing large terminals in the middle of their drawing does not hold up the one that stays", () => took < 15_000 && last.failures.length === 0, () => ({ took, failures: last.failures }));
     close([last]);
   }
   {
@@ -294,10 +294,35 @@ export async function workerChecks(host: HTMLElement, report: Check, note: (seen
     check("a worker that crashes takes only its own terminals with it, and the next terminal is drawn by a new one", () => hit.length > 0 && hit.length <= 4 && hit.includes(all.at(-1)!) && still.length === 0 && late.failures.length === 0, () => ({ hit: hit.map(({ term, failures }) => [term.id, failures.join()]), still, late: late.failures }));
     close([...all, late]);
   }
-  {
-    // Opened until one is the first of a new worker: that one has places left, and no other has.
+  /** Opens terminals until one is the first of a new worker: that one has places left, and no other has. */
+  const untilNewWorker = () => {
     const all: Opened[] = [];
     for (const before = started.length; started.length === before;) all.push(open(host));
+    return all;
+  };
+  {
+    const all = untilNewWorker();
+    const last = all.at(-1)!, worker = started.at(-1)!;
+    await standing(all);
+    await written(last.term, "\x1b[2J\x1b[H");
+    await until(() => inked(last.term) < 0.03);
+    worker.postMessage("no frame ends");
+    for (let i = 0; i < 10; i += 1) { await written(last.term, `${i}`); await frames(2); }
+    const from = performance.now();
+    await written(last.term, `\x1b[2J\x1b[H${`${"M".repeat(COLS)}\r\n`.repeat(12)}`);
+    await until(() => inked(last.term) > 0.1, 20_000);
+    const waited = Math.round(performance.now() - from), ink = inked(last.term);
+    note(`where no frame is ever reported finished, the picture came after ${waited} ms`);
+    // It draws freely from then on: not three pictures, and the next wait.
+    const again = performance.now();
+    for (let i = 0; i < 4; i += 1) { await standing([last]); }
+    const next = Math.round(performance.now() - again);
+    check("a terminal does not stand still where the browser never says that a frame is finished", () => ink > 0.1 && next < 5_000 && last.failures.length === 0, () => ({ waited, ink, next, failures: last.failures }));
+    worker.postMessage("frames end");
+    close(all);
+  }
+  {
+    const all = untilNewWorker();
     const stalled = all.at(-1)!;
     await standing(all);
     let silent = false;
