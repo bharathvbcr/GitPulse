@@ -369,6 +369,7 @@ export interface ChangeImpactSummary {
   walk_incomplete?: string;
   indexed_head?: string;
   stacked_overlay: boolean;
+  freshness?: ChangeContextBlastFreshness;
 }
 
 /**
@@ -449,7 +450,7 @@ export interface ChangeContext {
   impact: ChangeImpactSummary | null;
   impact_ok: boolean;
   impact_error: string;
-  /** Opt-in bounded DevMap blast summary; omitted unless `include_blast: true`. */
+  /** Legacy bounded DevMap blast projection derived from `impact`; omitted unless `include_blast: true`. */
   blast?: ChangeContextBlast;
   /** Whether the opt-in blast probe ran cleanly; omitted unless `include_blast: true`. */
   blast_ok?: boolean;

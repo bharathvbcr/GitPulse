@@ -704,7 +704,7 @@ tool_args! {
         repo_path: String = repo_spec(),
         worktree_path: Option<String> = path_spec("Worktree to describe; defaults to repo_path"),
         include_blast: Option<bool> = Spec::flag(
-            "When true, compute a bounded DevMap symbol blast summary and index freshness status for this worktree (default false; omitted or false runs zero DevMap queries)",
+            "When true, also include the legacy `blast` projection derived from the single bounded hunk-seeded DevMap `impact` probe (default false; `impact` and `impact.freshness` always run once without extra DevMap queries)",
         ),
     }
 }
@@ -3368,10 +3368,10 @@ fn ok_error_output(extra: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": names })
 }
 
-/// Opt-in bounded DevMap blast summary returned inside `waylode_change_context`
-/// when `include_blast: true`.
-fn change_context_blast_output() -> Value {
-    let freshness = json!({
+/// DevMap index freshness schema shared by `impact.freshness` and the legacy
+/// `blast.freshness` projection inside `waylode_change_context`.
+fn change_context_blast_freshness_output() -> Value {
+    json!({
         "type": "object",
         "properties": {
             "available": { "type": "boolean" },
@@ -3391,10 +3391,15 @@ fn change_context_blast_output() -> Value {
             "pending_count",
             "generation_id"
         ]
-    });
+    })
+}
+
+/// Legacy bounded DevMap blast projection returned inside
+/// `waylode_change_context` when `include_blast: true`.
+fn change_context_blast_output() -> Value {
     json!({
         "type": "object",
-        "description": "Opt-in bounded DevMap blast summary (`complete`, `unattributed`, impacted symbols, affected tests, and index `freshness`). Present only when `include_blast: true` and the store is available.",
+        "description": "Legacy bounded DevMap blast projection (`complete`, `unattributed`, impacted symbols, affected tests, and index `freshness`) derived from `impact` without extra DevMap queries. Present only when `include_blast: true` and the store is available.",
         "properties": {
             "change": { "type": "string" },
             "complete": { "type": "boolean" },
@@ -3406,7 +3411,7 @@ fn change_context_blast_output() -> Value {
             "unattributed": { "type": "array" },
             "affected_tests": { "type": "array" },
             "walk_incomplete": { "type": "string" },
-            "freshness": freshness
+            "freshness": change_context_blast_freshness_output()
         },
         "required": [
             "change",
@@ -3772,7 +3777,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_change_context",
             "Change context",
-            "In-flight context for one worktree: branch, dirty files, parked merge/rebase, bound task, collisions that involve it, and an optional bounded DevMap blast summary when `include_blast: true`.",
+            "In-flight context for one worktree: branch, dirty files, parked merge/rebase, bound task, collisions that involve it, a bounded hunk-seeded DevMap `impact` summary with index freshness, and an optional legacy `blast` projection when `include_blast: true`.",
             ChangeContextArgs::properties(),
             &ChangeContextArgs::required(),
             json!({
@@ -3797,7 +3802,7 @@ fn build_tools() -> Vec<Value> {
                     },
                     "impact": {
                         "type": ["object", "null"],
-                        "description": "Bounded DevMap blast impact summary for this worktree's dirty or branch changes, or null when `impact_ok` is false.",
+                        "description": "Bounded hunk-seeded DevMap blast impact summary and index freshness for this worktree's dirty or branch changes, or null when `impact_ok` is false.",
                         "properties": {
                             "change": { "type": "string" },
                             "complete": { "type": "boolean" },
@@ -3812,7 +3817,8 @@ fn build_tools() -> Vec<Value> {
                             "unattributed": { "type": "array" },
                             "walk_incomplete": { "type": "string" },
                             "indexed_head": { "type": "string" },
-                            "stacked_overlay": { "type": "boolean" }
+                            "stacked_overlay": { "type": "boolean" },
+                            "freshness": change_context_blast_freshness_output()
                         }
                     },
                     "impact_ok": { "type": "boolean" },
@@ -21528,6 +21534,59 @@ mod deferral_retry_tests {
             "{with_blast}"
         );
         assert!(with_blast.get("blast").is_none(), "{with_blast}");
+    }
+
+    #[test]
+    fn waylode_change_context_default_returns_impact_freshness_and_consistent_blast_projection() {
+        let (dir, _head) = crate::codeintel::blast::tests::multi_symbol_indexed_fixture();
+        let root = dir.path().to_str().unwrap();
+
+        let edited = "pub fn alpha() -> i32 {\n    2\n}\n\npub fn beta() -> i32 {\n    10\n}\n";
+        std::fs::write(dir.path().join("src/multi.rs"), edited).unwrap();
+
+        let default_res = handle_tool_call("waylode_change_context", &json!({ "repo_path": root }))
+            .expect("default waylode_change_context");
+        assert_eq!(default_res["impact_ok"], json!(true), "{default_res}");
+        assert_eq!(
+            default_res["impact"]["seed_count"],
+            json!(1),
+            "{default_res}"
+        );
+        let freshness = &default_res["impact"]["freshness"];
+        assert_eq!(freshness["available"], json!(true), "{default_res}");
+        assert!(freshness.get("is_fresh").is_some(), "{default_res}");
+        assert!(freshness.get("source_freshness").is_some(), "{default_res}");
+        assert!(
+            freshness.get("analyzer_freshness").is_some(),
+            "{default_res}"
+        );
+        assert!(freshness.get("pending_count").is_some(), "{default_res}");
+        assert_eq!(freshness["generation_id"], json!(1), "{default_res}");
+        assert!(default_res.get("blast").is_none(), "{default_res}");
+
+        let with_blast = handle_tool_call(
+            "waylode_change_context",
+            &json!({ "repo_path": root, "include_blast": true }),
+        )
+        .expect("include_blast waylode_change_context");
+        assert_eq!(with_blast["impact_ok"], json!(true), "{with_blast}");
+        assert_eq!(with_blast["blast_ok"], json!(true), "{with_blast}");
+        assert_eq!(
+            with_blast["blast"]["seeds_count"], with_blast["impact"]["seed_count"],
+            "{with_blast}"
+        );
+        assert_eq!(
+            with_blast["blast"]["impacted_count"], with_blast["impact"]["impacted_symbols_total"],
+            "{with_blast}"
+        );
+        assert_eq!(
+            with_blast["blast"]["unattributed_count"], with_blast["impact"]["unattributed_count"],
+            "{with_blast}"
+        );
+        assert_eq!(
+            with_blast["blast"]["freshness"], with_blast["impact"]["freshness"],
+            "{with_blast}"
+        );
     }
 
     #[test]
