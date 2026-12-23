@@ -1985,6 +1985,43 @@ fn a_refused_prune_exits_with_an_error_and_says_what_to_do() {
     assert!(lane.join("unsaved.txt").is_file());
 }
 
+/// A worktree that has to stay does not keep the others: they go, and the answer
+/// names the one that stays and why.
+#[test]
+fn a_prune_goes_on_past_a_worktree_that_stays() {
+    let f = Fixture::new();
+    for branch in ["feat/one", "feat/two", "feat/three"] {
+        f.lane(branch);
+        git(&f.repo, &["merge", "-q", "--no-edit", branch]);
+    }
+    let locked = own_place(&f.repo, "feat/two");
+    git(&f.repo, &["worktree", "lock", locked.to_str().unwrap()]);
+
+    let answer = run_cli(f.home.path(), &["--json", "prune", "--repo", f.repo()]);
+
+    assert_eq!(answer.status.code(), Some(1));
+    let answer: Value = serde_json::from_slice(&answer.stdout).unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(
+        answer["pruned_worktrees"].as_array().map(Vec::len),
+        Some(2),
+        "{answer}"
+    );
+    let kept = answer["kept_worktrees"].as_array().unwrap();
+    assert_eq!(kept.len(), 1, "{answer}");
+    assert!(
+        kept[0]["path"].as_str().unwrap().ends_with("two"),
+        "{answer}"
+    );
+    assert!(
+        answer["error"].as_str().unwrap().contains("locked"),
+        "{answer}"
+    );
+    assert!(locked.is_dir());
+    assert!(!own_place(&f.repo, "feat/one").exists());
+    assert!(!own_place(&f.repo, "feat/three").exists());
+}
+
 /// Merges `branch` under `gate`: it lands, the worktree stays, and the answer and
 /// stderr give the reason. Returns what they say.
 fn merge_that_keeps(f: &Fixture, gate: &Path, branch: &str) -> String {

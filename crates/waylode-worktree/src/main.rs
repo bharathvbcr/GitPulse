@@ -2228,6 +2228,9 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             let worktrees = list_worktrees(&repo).map_err(CommandError::into_message)?;
             let mut pruned = Vec::new();
             let mut reaped_pids = Vec::new();
+            // One that cannot go, because a program has it open, is no reason to
+            // leave the others.
+            let mut kept = Vec::new();
 
             for wt in worktrees {
                 if wt.is_main {
@@ -2269,19 +2272,28 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     if dry_run {
                         pruned.push(wt.path);
                     } else {
-                        remove_worktree(&repo, &wt.path, force)
-                            .map_err(CommandError::into_message)?;
-                        pruned.push(wt.path);
+                        match remove_worktree(&repo, &wt.path, force) {
+                            Ok(_) => pruned.push(wt.path),
+                            Err(why) => {
+                                kept.push(json!({"path": wt.path, "reason": why.into_message()}))
+                            }
+                        }
                     }
                 }
             }
             if !dry_run {
                 let _ = prune_worktree(&repo);
             }
+            let error = (!kept.is_empty()).then(|| {
+                let reasons: Vec<&str> = kept.iter().filter_map(|k| k["reason"].as_str()).collect();
+                format!("could not remove {}: {}", kept.len(), reasons.join("; "))
+            });
             Ok(json!({
-                "ok": true,
+                "ok": kept.is_empty(),
+                "error": error,
                 "dry_run": dry_run,
                 "pruned_worktrees": pruned,
+                "kept_worktrees": kept,
                 "reaped_pids": reaped_pids,
             }))
         }
