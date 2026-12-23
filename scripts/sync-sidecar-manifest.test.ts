@@ -7,7 +7,6 @@ import {
   buildDistManifest,
   canonicalSidecarManifestPayload,
   parseVerifyingKey,
-  parseVerifyingKeys,
   readVendoredSchemas,
   validateDistManifest,
   verifyAndConvertSignedManifest,
@@ -228,47 +227,5 @@ describe("sync-sidecar-manifest", () => {
         vendored,
       }),
     ).toThrow(/asset_url/i);
-  });
-
-  it("supports labeled active + rotation WAYLODE_SIDECAR_VERIFYING_KEYS lists and rejects private keys", () => {
-    const keyA = makeEd25519Pair();
-    const keyB = makeEd25519Pair();
-    const labeledList = `prod-2026-a=${keyA.publicHex},prod-2026-b=${keyB.publicBase64}`;
-    expect(parseVerifyingKeys(labeledList)).toHaveLength(2);
-
-    const signedByB = signManifest(
-      {
-        schema_version: 1,
-        tool: "manvi",
-        version: "v0.1.0",
-        devmap_store_schema: vendored.devmap_store_schema,
-        dc_store_schema: vendored.dc_store_schema,
-        workbench_schema: vendored.workbench_schema,
-        assets: [
-          {
-            target: "x86_64-unknown-linux-musl",
-            asset_name: "manvi-v0.1.0-linux-amd64",
-            asset_url:
-              "https://github.com/bharathvbcr/Manvi/releases/download/v0.1.0/manvi-v0.1.0-linux-amd64",
-            format: "raw",
-            sha256: "d".repeat(64),
-          },
-        ],
-      },
-      keyB.privateKey,
-    );
-
-    const pin = verifyAndConvertSignedManifest(signedByB, {
-      expectedTool: "manvi",
-      publicKeyRaw: labeledList,
-      vendored,
-    });
-    expect(pin.version).toBe("v0.1.0");
-    expect(() => parseVerifyingKeys("-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----")).toThrow(
-      /private key/i,
-    );
-    expect(() => parseVerifyingKeys(`dup=${keyA.publicHex},dup=${keyB.publicBase64}`)).toThrow(
-      /duplicate/i,
-    );
   });
 });

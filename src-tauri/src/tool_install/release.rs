@@ -266,6 +266,17 @@ pub const SIDECAR_MANIFEST_FILENAME: &str = "waylode-sidecar-manifest.json";
 /// Maximum accepted size of a fetched `waylode-sidecar-manifest.json` file.
 const MANIFEST_FETCH_CAP: usize = 256 * 1024;
 
+/// Embedded set of active Ed25519 verifying (public) keys (base64-encoded
+/// 32-byte raw public keys) trusted to sign `waylode-sidecar-manifest.json`.
+///
+/// Storing a list allows maintainers to rotate
+/// `WAYLODE_RELEASE_MANIFEST_SIGNING_KEY` by adding the new public key before
+/// retiring the old one without breaking existing desktop installs.
+///
+/// Empty until the production release signing keypair is provisioned in CI;
+/// verification fails closed when no trusted keys are configured.
+pub const TRUSTED_MANIFEST_VERIFYING_KEYS: &[&str] = &[];
+
 /// One compiled-in Ed25519 public verifying key trusted to sign
 /// `waylode-sidecar-manifest.json` release manifests.
 ///
@@ -281,7 +292,13 @@ pub struct SidecarVerifyingKey {
     pub bytes: [u8; 32],
 }
 
-include!(concat!(env!("OUT_DIR"), "/sidecar_verifying_keys.rs"));
+/// Compiled-in production Ed25519 verifying keys (active and optional rotation
+/// keys) for `waylode-sidecar-manifest.json`.
+///
+/// Populate with the public key(s) corresponding to the CI secret
+/// `WAYLODE_RELEASE_MANIFEST_SIGNING_KEY`. While empty, remote signed-manifest
+/// resolution fails closed without making network requests.
+pub const PRODUCTION_SIDECAR_VERIFYING_KEYS: &[SidecarVerifyingKey] = &[];
 
 /// One target entry inside a [`SignedReleaseManifest`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -582,10 +599,17 @@ fn validate_allowlisted_manifest_asset(
     Ok(format)
 }
 
-fn validate_signed_manifest_metadata(
+/// Verify a [`SignedReleaseManifest`] against `trusted_keys_b64` using strict
+/// Ed25519 verification (`verify_strict`), schema compatibility bounds, SemVer
+/// tag validation, and strict repository URL allowlisting.
+pub fn verify_signed_manifest_with_keys(
     manifest: &SignedReleaseManifest,
     expected_tool: ExternalTool,
+    trusted_keys_b64: &[&str],
 ) -> Result<(), String> {
+    if trusted_keys_b64.is_empty() {
+        return Err("no trusted manifest verifying keys configured".to_string());
+    }
     if manifest.schema_version != SIGNED_MANIFEST_SCHEMA_VERSION {
         return Err(format!(
             "unsupported manifest schema_version {} (expected {SIGNED_MANIFEST_SCHEMA_VERSION})",
@@ -610,21 +634,6 @@ fn validate_signed_manifest_metadata(
     for asset in &manifest.assets {
         validate_allowlisted_manifest_asset(asset, expected_tool, version)?;
     }
-    Ok(())
-}
-
-/// Verify a [`SignedReleaseManifest`] against `trusted_keys_b64` using strict
-/// Ed25519 verification (`verify_strict`), schema compatibility bounds, SemVer
-/// tag validation, and strict repository URL allowlisting.
-pub fn verify_signed_manifest_with_keys(
-    manifest: &SignedReleaseManifest,
-    expected_tool: ExternalTool,
-    trusted_keys_b64: &[&str],
-) -> Result<(), String> {
-    if trusted_keys_b64.is_empty() {
-        return Err("no trusted manifest verifying keys configured".to_string());
-    }
-    validate_signed_manifest_metadata(manifest, expected_tool)?;
 
     let sig_bytes = BASE64_STANDARD
         .decode(manifest.signature.trim())
@@ -651,32 +660,12 @@ pub fn verify_signed_manifest_with_keys(
     Err("manifest Ed25519 signature verification failed".to_string())
 }
 
-/// Verify a [`SignedReleaseManifest`] against a slice of [`SidecarVerifyingKey`]
-/// entries using strict Ed25519 verification (`verify_strict`), schema
-/// compatibility bounds, SemVer tag validation, and repository URL allowlisting.
-pub fn verify_signed_manifest_with_verifying_keys(
-    manifest: &SignedReleaseManifest,
-    expected_tool: ExternalTool,
-    verifying_keys: &[SidecarVerifyingKey],
-) -> Result<(), String> {
-    if verifying_keys.is_empty() {
-        return Err("no trusted manifest verifying keys configured".to_string());
-    }
-    validate_signed_manifest_metadata(manifest, expected_tool)?;
-    verify_sidecar_manifest_signature_with_keys(manifest, verifying_keys).map(|_| ())
-}
-
-/// Verify a [`SignedReleaseManifest`] against the single build-time-injected
-/// [`PRODUCTION_SIDECAR_VERIFYING_KEYS`] trust root.
+/// Verify a [`SignedReleaseManifest`] against [`TRUSTED_MANIFEST_VERIFYING_KEYS`].
 pub fn verify_signed_manifest(
     manifest: &SignedReleaseManifest,
     expected_tool: ExternalTool,
 ) -> Result<(), String> {
-    verify_signed_manifest_with_verifying_keys(
-        manifest,
-        expected_tool,
-        PRODUCTION_SIDECAR_VERIFYING_KEYS,
-    )
+    verify_signed_manifest_with_keys(manifest, expected_tool, TRUSTED_MANIFEST_VERIFYING_KEYS)
 }
 
 /// Parse JSON and verify the manifest against `trusted_keys_b64`.
@@ -4125,211 +4114,5 @@ mod tests {
         assert!(!is_valid_release_tag("0.2.5"));
         assert!(!is_valid_release_tag("v0.2.5-"));
         assert!(!is_valid_release_tag("v0.2.5-rc..1"));
-    }
-
-    use super::super::build_verifying_keys;
-
-    #[test]
-    fn build_verifying_keys_parses_active_and_rotation_keys_in_hex_and_base64() {
-        use ed25519_dalek::SigningKey;
-
-        // Empty or whitespace-only leaves local/fork builds unpinned.
-        assert!(build_verifying_keys::parse_verifying_keys("")
-            .unwrap()
-            .is_empty());
-        assert!(build_verifying_keys::parse_verifying_keys("   \n\t  ")
-            .unwrap()
-            .is_empty());
-
-        let key_a = SigningKey::from_bytes(&[0x31u8; 32])
-            .verifying_key()
-            .to_bytes();
-        let key_b = SigningKey::from_bytes(&[0x32u8; 32])
-            .verifying_key()
-            .to_bytes();
-        let hex_a: String = key_a.iter().map(|b| format!("{b:02x}")).collect();
-        let b64_b = BASE64_STANDARD.encode(key_b);
-
-        // Comma-separated active + rotation keys.
-        let parsed = build_verifying_keys::parse_verifying_keys(&format!(
-            "prod-2026-a={hex_a}, prod-2026-b={b64_b}"
-        ))
-        .expect("active + rotation keys should parse");
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].id, "prod-2026-a");
-        assert_eq!(parsed[0].bytes, key_a);
-        assert_eq!(parsed[1].id, "prod-2026-b");
-        assert_eq!(parsed[1].bytes, key_b);
-
-        // Newline-separated keys with trailing newline also parse cleanly.
-        let multiline = build_verifying_keys::parse_verifying_keys(&format!(
-            "prod-2026-a={hex_a}\n\nprod-2026-b={b64_b}\n"
-        ))
-        .expect("multiline verifying keys should parse");
-        assert_eq!(multiline, parsed);
-
-        // Generated Rust source contains both labels and PRODUCTION_SIDECAR_VERIFYING_KEYS.
-        let rendered = build_verifying_keys::render_verifying_keys_rs(&parsed);
-        assert!(rendered
-            .contains("pub const PRODUCTION_SIDECAR_VERIFYING_KEYS: &[SidecarVerifyingKey] = &["));
-        assert!(rendered.contains("id: \"prod-2026-a\""));
-        assert!(rendered.contains("id: \"prod-2026-b\""));
-
-        let empty_rendered = build_verifying_keys::render_verifying_keys_rs(&[]);
-        assert!(empty_rendered.contains(
-            "pub const PRODUCTION_SIDECAR_VERIFYING_KEYS: &[SidecarVerifyingKey] = &[];"
-        ));
-    }
-
-    #[test]
-    fn build_verifying_keys_rejects_malformed_wrong_length_private_and_duplicate_keys() {
-        use ed25519_dalek::SigningKey;
-
-        let valid_bytes = SigningKey::from_bytes(&[0x44u8; 32])
-            .verifying_key()
-            .to_bytes();
-        let valid_b64 = BASE64_STANDARD.encode(valid_bytes);
-        let valid_hex: String = valid_bytes.iter().map(|b| format!("{b:02x}")).collect();
-
-        // Unlabeled key.
-        assert!(build_verifying_keys::parse_verifying_keys(&valid_b64).is_err());
-        // Empty id or invalid id characters.
-        assert!(build_verifying_keys::parse_verifying_keys(&format!("={valid_b64}")).is_err());
-        assert!(
-            build_verifying_keys::parse_verifying_keys(&format!("bad id={valid_b64}")).is_err()
-        );
-        assert!(
-            build_verifying_keys::parse_verifying_keys(&format!("bad/id={valid_b64}")).is_err()
-        );
-        // Trailing comma / empty entry.
-        assert!(build_verifying_keys::parse_verifying_keys(&format!("k1={valid_b64},")).is_err());
-        // Wrong length (31 bytes base64, 33 bytes base64, 62 hex chars).
-        let short_b64 = BASE64_STANDARD.encode([0x55u8; 31]);
-        let long_b64 = BASE64_STANDARD.encode([0x55u8; 33]);
-        assert!(build_verifying_keys::parse_verifying_keys(&format!("k1={short_b64}")).is_err());
-        assert!(build_verifying_keys::parse_verifying_keys(&format!("k1={long_b64}")).is_err());
-        assert!(
-            build_verifying_keys::parse_verifying_keys(&format!("k1={}", "ab".repeat(31))).is_err()
-        );
-        // Non-canonical base64 padding bits (last char before '=' has non-zero low 2 bits).
-        let mut non_canonical = valid_b64.clone();
-        non_canonical.replace_range(42..43, "B");
-        assert!(
-            build_verifying_keys::parse_verifying_keys(&format!("k1={non_canonical}")).is_err()
-        );
-        // Invalid base64 characters.
-        assert!(build_verifying_keys::parse_verifying_keys(
-            "k1=not!valid!base64!at!all!!!!!!!!!!!!!!!!!="
-        )
-        .is_err());
-        // 64-byte keypair (private material) in hex or base64.
-        let keypair_b64 = BASE64_STANDARD.encode([0x66u8; 64]);
-        let err_kp =
-            build_verifying_keys::parse_verifying_keys(&format!("k1={keypair_b64}")).unwrap_err();
-        assert!(err_kp.contains("private keypair"), "{err_kp}");
-        let err_kp_hex =
-            build_verifying_keys::parse_verifying_keys(&format!("k1={}", "aa".repeat(64)))
-                .unwrap_err();
-        assert!(err_kp_hex.contains("private keypair"), "{err_kp_hex}");
-        // PEM private key block.
-        let err_pem = build_verifying_keys::parse_verifying_keys(
-            "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----",
-        )
-        .unwrap_err();
-        assert!(err_pem.contains("private key"), "{err_pem}");
-        // All-zero key bytes.
-        let zero_b64 = BASE64_STANDARD.encode([0u8; 32]);
-        assert!(build_verifying_keys::parse_verifying_keys(&format!("k1={zero_b64}")).is_err());
-        // Duplicate key id.
-        let other_b64 = BASE64_STANDARD.encode(
-            SigningKey::from_bytes(&[0x45u8; 32])
-                .verifying_key()
-                .to_bytes(),
-        );
-        assert!(build_verifying_keys::parse_verifying_keys(&format!(
-            "dup={valid_b64},dup={other_b64}"
-        ))
-        .is_err());
-        // Duplicate key material under different ids (hex vs base64).
-        assert!(build_verifying_keys::parse_verifying_keys(&format!(
-            "k1={valid_b64},k2={valid_hex}"
-        ))
-        .is_err());
-    }
-
-    #[test]
-    fn verify_signed_manifest_shares_single_production_trust_root() {
-        use ed25519_dalek::SigningKey;
-
-        let key_a = SigningKey::from_bytes(&[0x51u8; 32]);
-        let key_b = SigningKey::from_bytes(&[0x52u8; 32]);
-        let mut manifest = SignedReleaseManifest {
-            schema_version: 1,
-            tool: "devmap".to_string(),
-            version: "v0.3.0".to_string(),
-            devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
-            dc_store_schema: Some(dc_store::SCHEMA_VERSION),
-            workbench_schema: Some(dc_store::workbench::WORKBENCH_SCHEMA as u32),
-            signature: String::new(),
-            assets: vec![SignedManifestAsset {
-                target: "x86_64-unknown-linux-gnu".to_string(),
-                asset_name: "devmap-cli-x86_64-unknown-linux-gnu.tar.xz".to_string(),
-                asset_url: format!(
-                    "{PUBLIC_DEVMAP_REPO}/releases/download/v0.3.0/devmap-cli-x86_64-unknown-linux-gnu.tar.xz"
-                ),
-                sha256: "ab".repeat(32),
-                format: "tar.xz".to_string(),
-            }],
-        };
-        sign_manifest_for_test(&mut manifest, &key_a);
-
-        let keys = [
-            SidecarVerifyingKey {
-                id: "rot-b",
-                bytes: key_b.verifying_key().to_bytes(),
-            },
-            SidecarVerifyingKey {
-                id: "act-a",
-                bytes: key_a.verifying_key().to_bytes(),
-            },
-        ];
-        assert!(
-            verify_signed_manifest_with_verifying_keys(&manifest, ExternalTool::Devmap, &keys)
-                .is_ok()
-        );
-        assert!(
-            verify_signed_manifest_with_verifying_keys(&manifest, ExternalTool::Devmap, &[])
-                .is_err()
-        );
-
-        // When compiled without PRODUCTION_SIDECAR_VERIFYING_KEYS, verify_signed_manifest fails closed.
-        if PRODUCTION_SIDECAR_VERIFYING_KEYS.is_empty() {
-            assert!(verify_signed_manifest(&manifest, ExternalTool::Devmap).is_err());
-        }
-    }
-
-    #[test]
-    fn compiled_production_verifying_keys_smoke_test() {
-        // Every compiled production verifying key must be a valid Ed25519 point.
-        for entry in PRODUCTION_SIDECAR_VERIFYING_KEYS {
-            assert!(
-                !entry.id.is_empty(),
-                "compiled verifying key id must be non-empty"
-            );
-            VerifyingKey::from_bytes(&entry.bytes).unwrap_or_else(|e| {
-                panic!(
-                    "compiled PRODUCTION_SIDECAR_VERIFYING_KEYS entry {:?} is not a valid Ed25519 public key: {e}",
-                    entry.id
-                )
-            });
-        }
-        // Release CI sets WAYLODE_REQUIRE_SIDECAR_VERIFYING_KEYS=1 to prove non-empty
-        // build-time injection of PRODUCTION_SIDECAR_VERIFYING_KEYS.
-        if std::env::var("WAYLODE_REQUIRE_SIDECAR_VERIFYING_KEYS").as_deref() == Ok("1") {
-            assert!(
-                !PRODUCTION_SIDECAR_VERIFYING_KEYS.is_empty(),
-                "WAYLODE_REQUIRE_SIDECAR_VERIFYING_KEYS=1 requires non-empty compiled PRODUCTION_SIDECAR_VERIFYING_KEYS"
-            );
-        }
     }
 }

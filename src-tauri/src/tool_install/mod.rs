@@ -16,10 +16,6 @@ pub mod compat;
 pub mod components;
 pub mod release;
 
-#[cfg(test)]
-#[path = "../../build_support/verifying_keys.rs"]
-pub(super) mod build_verifying_keys;
-
 use crate::engine::git_cli;
 use crate::engine::process::{self, BoundedRun};
 use crate::ipc_error::CommandError;
