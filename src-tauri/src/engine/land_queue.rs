@@ -19565,6 +19565,23 @@ qa = "require_full_suite"
 
     #[test]
     fn governor_clamp_reason_and_post_land_restack_mode_resolution() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial).set(
+            crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
+            "1",
+        );
+        // Without the feature speculation is off, so there is nothing to clamp
+        // and no reason to report.
+        let assert_clamp_reason = |reason: Option<&str>, expected: &str| {
+            if cfg!(feature = "research-speculative-train") {
+                assert!(
+                    reason.unwrap_or_default().contains(expected),
+                    "expected {expected} clamp reason, got {reason:?}"
+                );
+            } else {
+                assert_eq!(reason, None);
+            }
+        };
         let dir = init_repo();
         let repo = dir.path();
 
@@ -19574,17 +19591,15 @@ qa = "require_full_suite"
             speculative_train_depth: 3,
             ..LandQueueConfig::default()
         })
-        .with_free_space(|_| crate::sysload::Reading::Value(0));
+        .with_free_space(|_| crate::sysload::Reading::Value(0))
+        .with_shed_override(|| crate::sysload::Shed {
+            background: false,
+            reactive: false,
+            cause: None,
+        });
         let eff = reg.effective_speculative_depth_with_reason(repo, "main");
         assert_eq!(eff.effective_depth, 1);
-        assert!(
-            eff.clamp_reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("LOW_DISK_FLOOR"),
-            "expected LOW_DISK_FLOOR clamp reason, got {:?}",
-            eff.clamp_reason
-        );
+        assert_clamp_reason(eff.clamp_reason.as_deref(), "LOW_DISK_FLOOR");
 
         // Host load governor shedding clamps depth to 1 with explicit reason.
         let shed_reg = LandQueueRegistry::new(LandQueueConfig {
@@ -19599,15 +19614,7 @@ qa = "require_full_suite"
         });
         let shed_eff = shed_reg.effective_speculative_depth_with_reason(repo, "main");
         assert_eq!(shed_eff.effective_depth, 1);
-        assert!(
-            shed_eff
-                .clamp_reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("governor"),
-            "expected governor clamp reason, got {:?}",
-            shed_eff.clamp_reason
-        );
+        assert_clamp_reason(shed_eff.clamp_reason.as_deref(), "governor");
 
         // Default post_land_restack mode is Suggest.
         assert_eq!(
