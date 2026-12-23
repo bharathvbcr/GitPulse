@@ -352,6 +352,7 @@ pub struct DeclarativeLandQueueConfig {
     pub speculative_train_enabled: Option<bool>,
     pub speculative_train_depth: Option<usize>,
     pub speculative_lookahead: Option<bool>,
+    pub post_land_restack: Option<crate::engine::land_queue::PostLandRestackMode>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -670,14 +671,42 @@ pub fn load_declarative_ci_config(
     repo_root: &Path,
 ) -> Result<Option<DeclarativeCiConfig>, CommandError> {
     let path = repo_root.join(".waylode").join("ci.toml");
-    if !path.is_file() {
-        return Ok(None);
+    // Only a file that is not there means "no configuration". One that is there
+    // and cannot be opened (a dangling link, a folder that may not be entered)
+    // may protect something.
+    match std::fs::metadata(&path) {
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) && std::fs::symlink_metadata(&path).is_err() =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("Failed to read {}: {e}", path.display()).into()),
     }
     crate::repository_trust::require(repo_root)?;
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    // Bounded and non-blocking: a pipe or an endless device under this name
+    // must not hang whoever asks whether a branch is protected.
+    use crate::fs_entry::BoundedRead;
+    let raw = crate::fs_entry::read_bounded_regular(&path, MAX_CI_TOML_BYTES).map_err(|e| {
+        let why = match e {
+            BoundedRead::Io(e) => e.to_string(),
+            BoundedRead::NotRegular => "it is not a regular file".into(),
+            BoundedRead::TooLarge | BoundedRead::Grew => {
+                format!("it is larger than {} KiB", MAX_CI_TOML_BYTES / 1024)
+            }
+        };
+        format!("Failed to read {}: {why}", path.display())
+    })?;
+    let raw = String::from_utf8(raw)
+        .map_err(|_| format!("Failed to read {}: it is not UTF-8 text", path.display()))?;
     parse_declarative_ci_toml(&raw).map(Some)
 }
+
+/// Far above any real configuration.
+const MAX_CI_TOML_BYTES: usize = 1024 * 1024;
 
 fn parse_toml_branch_key(raw: &str, line_no: usize) -> Result<String, CommandError> {
     let trimmed = raw.trim();
@@ -723,7 +752,25 @@ fn parse_policy_value(
     })
 }
 
+/// Parses the file; every error names the line it is about.
 fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandError> {
+    let mut line = 1;
+    parse_declarative_ci_lines(text, &mut line).map_err(|e| {
+        e.wrap(|words| {
+            if words.contains(&format!("on line {line} of")) {
+                words.to_string()
+            } else {
+                format!("{words} (line {line} of .waylode/ci.toml)")
+            }
+        })
+    })
+}
+
+/// `at` is the line being read or, for a `[[step]]` as a whole, its header.
+fn parse_declarative_ci_lines(
+    text: &str,
+    at: &mut usize,
+) -> Result<DeclarativeCiConfig, CommandError> {
     enum Section {
         TopLevel,
         Step(RawStepTable),
@@ -733,6 +780,7 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
 
     let mut cfg = DeclarativeCiConfig::default();
     let mut section = Section::TopLevel;
+    let mut header = 1;
 
     for (line_no, raw_line) in text.lines().enumerate() {
         let clean = strip_toml_comment(raw_line).trim();
@@ -741,8 +789,11 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
         }
         if clean.starts_with('[') {
             if let Section::Step(prev) = std::mem::replace(&mut section, Section::TopLevel) {
+                *at = header;
                 cfg.steps.push(finalize_step_table(prev)?);
             }
+            header = line_no + 1;
+            *at = header;
             match clean {
                 "[[step]]" | "[[steps]]" => {
                     section = Section::Step(RawStepTable::default());
@@ -767,6 +818,7 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
             }
             continue;
         }
+        *at = line_no + 1;
         let Some((key, val)) = clean.split_once('=') else {
             return Err(format!(
                 "Invalid assignment `{clean}` on line {} of .waylode/ci.toml",
@@ -852,6 +904,20 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
                             .into())
                         }
                     });
+                } else if key == "post_land_restack" {
+                    let raw = parse_toml_string(val)?;
+                    lq.post_land_restack = Some(match raw.as_str() {
+                        "off" => crate::engine::land_queue::PostLandRestackMode::Off,
+                        "suggest" => crate::engine::land_queue::PostLandRestackMode::Suggest,
+                        "auto" => crate::engine::land_queue::PostLandRestackMode::Auto,
+                        other => {
+                            return Err(format!(
+                                "Invalid [land_queue].post_land_restack `{other}` on line {} of .waylode/ci.toml (expected \"off\", \"suggest\", or \"auto\")",
+                                line_no + 1
+                            )
+                            .into())
+                        }
+                    });
                 } else if let Some(branch_raw) = key
                     .strip_prefix("target_branch_policies.")
                     .or_else(|| key.strip_prefix("branches."))
@@ -913,6 +979,7 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
         }
     }
     if let Section::Step(last) = section {
+        *at = header;
         cfg.steps.push(finalize_step_table(last)?);
     }
     Ok(cfg)

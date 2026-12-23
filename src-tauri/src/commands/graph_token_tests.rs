@@ -776,3 +776,66 @@ fn ref_cap_and_linear_collapse_options_invalidate_graph_token() {
         assert_eq!(expanded.rows.len(), 12);
     });
 }
+
+/// The app always asks for a window of rows, and "Auto" in Settings promises
+/// that a history of 5,000 commits or more is condensed. Asking for a window
+/// must not switch that off, for either of the two settings.
+#[test]
+fn a_windowed_load_of_a_long_history_is_condensed_in_auto() {
+    use crate::procguard::LockedSpawn;
+    use std::io::Write;
+
+    let commits = DEFAULT_COARSEN_THRESHOLD + 100;
+    let mut script = String::new();
+    for n in 1..=commits {
+        let at = 1_700_000_000 + n;
+        script.push_str(&format!(
+            "commit refs/heads/long\nmark :{n}\ncommitter T <t@example.com> {at} +0000\ndata 2\nc\n\n"
+        ));
+    }
+    script.push_str("done\n");
+    let repo = crate::test_support::git_repo();
+    let mut import = std::process::Command::new("git")
+        .args(["fast-import", "--quiet", "--done"])
+        .current_dir(repo.path())
+        .stdin(std::process::Stdio::piped())
+        .spawn_locked()
+        .expect("spawn git fast-import");
+    let mut stdin = import.stdin.take().expect("fast-import stdin");
+    stdin.write_all(script.as_bytes()).expect("write history");
+    drop(stdin);
+    assert!(import.wait().expect("fast-import").success());
+    crate::test_support::git_in(repo.path(), &["checkout", "-q", "long"]);
+    let root = repo.path().to_string_lossy().into_owned();
+
+    let rows = |coarsen: CoarsenMode, collapse_linear_runs: Option<bool>| {
+        super::commit_graph::commit_graph_page_full(
+            root.clone(),
+            commits + 10,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(coarsen),
+            None,
+            None,
+            None,
+            collapse_linear_runs,
+            None,
+            Some(250),
+        )
+        .expect("windowed load")
+        .total_rows
+        .expect("a windowed load counts its rows")
+    };
+    let full = rows(CoarsenMode::Off, Some(false));
+    assert_eq!(full, commits, "everything off draws every commit");
+    let coarsened = rows(CoarsenMode::Auto, Some(false));
+    assert!(coarsened < full, "Coarsen: Auto drew {coarsened} rows");
+    let collapsed = rows(CoarsenMode::Off, None);
+    assert!(
+        collapsed < full,
+        "Collapse linear runs: Auto drew {collapsed} rows"
+    );
+}

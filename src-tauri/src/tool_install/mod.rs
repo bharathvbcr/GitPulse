@@ -20,6 +20,10 @@ pub mod release;
 #[path = "../../build_support/sidecar_pins.rs"]
 mod build_sidecar_pins;
 
+#[cfg(test)]
+#[path = "../../build_support/verifying_keys.rs"]
+pub(super) mod build_verifying_keys;
+
 use crate::engine::git_cli;
 use crate::engine::process::{self, BoundedRun};
 use crate::ipc_error::CommandError;

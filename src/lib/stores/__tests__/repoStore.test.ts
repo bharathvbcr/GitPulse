@@ -6016,6 +6016,72 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
     }
     expect(sent).toEqual([]);
   });
+
+  it("forwards FetchOptions to cmd_fetch when provided and omits them on default fetch", async () => {
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_fetch: async (_cmd, args) => {
+          calls.push(args);
+          return { policy: null, output: "" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/fetch-opts");
+
+    // Default one-click fetch sends no options property.
+    await store.fetch();
+    expect(calls[0]).toEqual({ repoPath: "/r/fetch-opts", remote: undefined });
+    expect("options" in (calls[0] ?? {})).toBe(false);
+
+    // Explicit options are forwarded intact alongside the selected remote.
+    const opts = {
+      prune: true,
+      tags: true,
+      prune_tags: true,
+      deepen: 10,
+      unshallow: false,
+    };
+    await store.fetch("upstream", undefined, opts);
+    expect(calls[1]).toEqual({
+      repoPath: "/r/fetch-opts",
+      remote: "upstream",
+      options: opts,
+    });
+
+    // Unshallow with all remotes (remote = undefined) forwards options cleanly.
+    const unshallowOpts = {
+      prune: false,
+      tags: false,
+      prune_tags: false,
+      deepen: null,
+      unshallow: true,
+    };
+    await store.fetch(undefined, undefined, unshallowOpts);
+    expect(calls[2]).toEqual({
+      repoPath: "/r/fetch-opts",
+      remote: undefined,
+      options: unshallowOpts,
+    });
+  });
+
+  it("reads the tags a pruning fetch would delete, and rejects an unreadable list", async () => {
+    let answer: unknown = { remote: "origin", tags: ["mine"], total: 1, token: "t" };
+    const calls: unknown[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_fetch_prune_tags_preview: async (_cmd, args) => {
+          calls.push(args);
+          return answer as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/prune-tags");
+    expect(await store.pruneTagsPreview("origin")).toEqual(answer);
+    expect(calls).toEqual([{ repoPath: "/r/prune-tags", remote: "origin" }]);
+    answer = null;
+    await expect(store.pruneTagsPreview("origin")).rejects.toThrow("not readable");
+  });
 });
 
 describe("repositoryTrustRefused reads the kind, never the wording", () => {
