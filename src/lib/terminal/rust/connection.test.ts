@@ -210,7 +210,7 @@ describe("a web view", () => {
 
   it("runs the engine with a graphics card only, and says what is missing", async () => {
     expect(await refusalWhere(true, true)).toBeNull();
-    expect(await refusalWhere(false, true)).toMatch(/no graphics card/);
+    expect(await refusalWhere(false, true)).toMatch(/without a graphics card/);
     expect(await refusalWhere(false, false)).toMatch(/cannot draw with WebGL/);
   });
 });

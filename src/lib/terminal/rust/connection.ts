@@ -7,7 +7,7 @@ import { createAnswerWatch } from "./answerWatch";
 import type { TerminalPort } from "./rustTerminal";
 
 const NO_WEBGL = "this system's web view cannot draw with WebGL from a worker";
-const NO_CARD = "this system's web view has no graphics card to draw with";
+const NO_CARD = "this system's web view draws without a graphics card, which is too slow for this engine";
 
 /** Why this web view cannot run the engine, null when it can. Asked once; a reason means every session gets xterm. */
 let unable: string | null | undefined;

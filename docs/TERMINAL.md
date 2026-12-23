@@ -456,7 +456,8 @@ standard engine, and the one a terminal gets when
   terminals that are already open;
 - the web view has no worker, `OffscreenCanvas` or WebGL2 inside one;
 - the browser would draw WebGL without a graphics card, as on some virtual machines
-  and remote desktops. Chromium says so when it is asked, WebKit does not;
+  and remote desktops, or with a driver it blocks. Chromium says so when it is asked,
+  WebKit does not;
 - the engine failed.
 
 The same settings row says how many open terminals each engine draws and why Rust
