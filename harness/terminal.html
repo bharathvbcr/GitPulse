@@ -2029,9 +2029,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const early = Array.from({ length: 12 }, (_, i) => `fixture-${i + 2}`);
             const title = (id, text) => output(id, `\u001b]2;${text}\u0007`);
             const widthBefore = stripEl.scrollWidth;
-            // Until `arrived` and nothing has moved for three frames. The app learns of a tab's width with the next frame.
-            // Measuring the strip moves it at once, and if a tab shrinks before and grows after that in one frame, the app
-            // sees only that the strip was moved, as by a person. So it is measured once a frame, where the browser does.
+            // Until `arrived` and nothing has moved for three frames: the app learns of a tab's width with the next frame.
             const still = async (arrived) => {
               let last = "", same = 0;
               for (const end = performance.now() + 10_000; same < 3 && performance.now() < end;) {
@@ -2063,9 +2061,30 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const ownBefore = ownWidth();
             await ownNamed("a much longer title of the active tab");
             check("the active tab stays in view when its own title gets longer", () => inView() && ownWidth() > ownBefore + 10, () => JSON.stringify([ownBefore, ownWidth(), stripPlaces()]));
-            // The scroll and a tab that gets wider, in one frame: it is the scroll that took the active tab away.
+            // The tabs before it get narrower and as wide again in one frame, and the strip is measured in between: the
+            // browser pushes it back to the shorter end. All the app can see is that the strip moved, and nobody moved it.
+            {
+              const before = [...stripEl.querySelectorAll("[data-terminal-tab]")].filter((el) => !el.querySelector('[role="tab"][aria-selected="true"]')).slice(0, 8);
+              const from = stripEl.scrollLeft;
+              for (const el of before) { el.style.minWidth = "0"; el.style.maxWidth = "30px"; }
+              void stripEl.scrollWidth;
+              for (const el of before) { el.style.minWidth = ""; el.style.maxWidth = ""; }
+              const pushed = stripEl.scrollLeft, lost = !inView();
+              await still(inView);
+              check("the active tab comes back when the browser pushed the strip away", () => pushed < from && lost && inView(), () => JSON.stringify([from, pushed, lost, stripPlaces()]));
+            }
             const wider = stripEl.querySelector("[data-terminal-tab]");
-            stripEl.scrollLeft = 0; wider.style.minWidth = "260px"; await wait(400);
+            // The scroll button glides, and all the while a tab changes its width: the glide is the person's to its end.
+            stripEl.parentElement.querySelector('[aria-label="Scroll left"]').click();
+            for (let i = 0; i < 40; i += 1) { wider.style.minWidth = `${260 + i % 2}px`; await new Promise(requestAnimationFrame); }
+            await still(() => !inView());
+            check("the scroll button takes the strip away from the active tab, also while a tab gets wider", () => !inView(), () => JSON.stringify(stripPlaces()));
+            wider.style.minWidth = "";
+            stripEl.scrollLeft = stripEl.scrollWidth;
+            await still(inView);
+            // The scroll and a tab that gets wider, in one frame: it is the scroll that took the active tab away.
+            const wheel = (deltaY) => stripEl.dispatchEvent(new WheelEvent("wheel", { deltaY, bubbles: true, cancelable: true }));
+            wheel(-1e6); wider.style.minWidth = "260px"; await wait(400);
             check("a scroll by the person counts also when a tab gets wider in the same frame", () => stripEl.scrollLeft === 0 && !inView(), () => JSON.stringify([stripEl.scrollLeft, inView()]));
             wider.style.minWidth = ""; await wait(400);
             await named("x");

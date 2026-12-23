@@ -307,6 +307,7 @@
     stepSearchIndex,
   } from "../terminal/tabSearch";
   import { bindHorizontalWheel, observeOverflow, scrollChildIntoHorizontalView } from "../dom/overflowHint";
+  import { followStrip, type StripFollow } from "../dom/stripFollow";
   import { observeResize } from "../dom/observeResize";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -4464,14 +4465,12 @@
     return { offsetLeft: tab.left - scroller.getBoundingClientRect().left + scroller.scrollLeft, offsetWidth: tab.width };
   }
 
-  let activeTabInView = true;
-  let activeTabWas: { offsetLeft: number; offsetWidth: number } | null = null;
+  let stripFollow: StripFollow | null = null;
   function revealActiveTab(scroller: HTMLElement) {
     const box = activeTabBox(scroller);
     if (!box) return;
     scroller.scrollLeft = scrollChildIntoHorizontalView(scroller, box, TAB_STRIP_CUE_INSET_PX);
-    activeTabInView = true;
-    activeTabWas = box;
+    stripFollow?.revealed();
   }
 
   // The active tab, or one before it, can change its width (a late title, a badge), which pushes it out
@@ -4479,16 +4478,18 @@
   $effect(() => {
     const scroller = tabScroller;
     if (!scroller) return;
-    return observeOverflow(scroller, "x", () => untrack(() => {
+    const follow = followStrip(scroller, scroller.parentElement ?? scroller);
+    stripFollow = follow;
+    const stopLooking = observeOverflow(scroller, "x", () => untrack(() => {
       const box = activeTabBox(scroller);
       if (!box || !visible || mode !== "shell") return;
-      const inView = (at: typeof box) => Math.abs(scrollChildIntoHorizontalView(scroller, at) - scroller.scrollLeft) <= 1;
-      // Out of view, but not where it was before: the tab moved. Out of view there too: the strip was scrolled.
-      const pushedOut = !inView(box) && activeTabInView && activeTabWas !== null && inView(activeTabWas);
-      activeTabWas = box;
-      if (pushedOut) revealActiveTab(scroller);
-      else activeTabInView = inView(box);
+      if (follow.strayed(Math.abs(scrollChildIntoHorizontalView(scroller, box) - scroller.scrollLeft) <= 1)) revealActiveTab(scroller);
     }));
+    return () => {
+      stopLooking();
+      follow.stop();
+      if (stripFollow === follow) stripFollow = null;
+    };
   });
 
   async function splitActive(
