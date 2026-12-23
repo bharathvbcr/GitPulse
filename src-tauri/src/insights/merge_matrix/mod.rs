@@ -583,19 +583,71 @@ fn ask(repo: &Path, args: &[&str], stdin: &[u8], deadline: Instant) -> Result<Bo
         .map_err(|e| e.into_message())
 }
 
-/// Every commit any of `heads` reaches down to their nearest common ancestor,
-/// each before its parents. Every merge base two of them can have is among
-/// those: whatever lies below that ancestor is reached through it, so it is not
-/// a best one.
+/// Heads named to one git process. Windows starts none with a command line of more
+/// than 32,767 characters, and a commit's name takes up to 65 of them.
+const HEADS_PER_CALL: usize = 200;
+// Half of it stays for git's own path and what is put before the names.
+const _: () = assert!((HEADS_PER_CALL + 1) * 65 < 32_767 / 2);
+
+/// The nearest common ancestors of all `heads`, asked for `per_call` heads at a time.
+///
+/// Git finds them the same way when it is given every head at once: it goes from
+/// head to head and keeps, for each ancestor it has so far, the merge bases of that
+/// one and the next head. So a group can start from each ancestor the group before
+/// it left, as long as none is dropped in between. The ones that may be left out, and
+/// that git leaves out as well, are those that another one reaches: all they lead to
+/// is reached from that one.
+fn common_ancestors(
+    repo: &Path,
+    heads: &[Oid],
+    per_call: usize,
+    deadline: Instant,
+) -> Result<Vec<String>, String> {
+    let names: Vec<String> = heads.iter().map(ToString::to_string).collect();
+    let Some((first, rest)) = names.split_first() else {
+        return Ok(Vec::new());
+    };
+    let bases = |how: &[&str], commits: &[&str]| -> Result<Vec<String>, String> {
+        let args = [&["merge-base"], how, commits].concat();
+        let run = ask(repo, &args, b"", deadline)?;
+        // 1 is "none": the histories are unrelated.
+        if !matches!(run.status_code, 0 | 1) {
+            return Err(format!("git merge-base ended with {}", run.status_code));
+        }
+        let found = String::from_utf8_lossy(&run.stdout);
+        Ok(found.lines().map(str::to_string).collect())
+    };
+    let mut common = vec![first.clone()];
+    for group in rest.chunks(per_call) {
+        let mut next = Vec::new();
+        for ancestor in &common {
+            let mut commits = vec![ancestor.as_str()];
+            commits.extend(group.iter().map(String::as_str));
+            next.extend(bases(&["--octopus", "--all"], &commits)?);
+        }
+        next.sort_unstable();
+        next.dedup();
+        // Each ancestor was led on by itself, so one may reach another here. A
+        // longer list than one call takes is kept whole, which is right as well.
+        if (2..=HEADS_PER_CALL).contains(&next.len()) {
+            let found: Vec<&str> = next.iter().map(String::as_str).collect();
+            next = bases(&["--independent"], &found)?;
+            next.sort_unstable();
+        }
+        common = next;
+    }
+    Ok(common)
+}
+
+/// Every commit any of `heads` reaches down to a nearest common ancestor, each
+/// before its parents. Every merge base two of them can have is among those:
+/// whatever lies below that ancestor is reached through it, so it is not a best
+/// one. That holds for any common ancestor; a near one leaves less to read.
 fn history(repo: &Path, heads: &[Oid], deadline: Instant) -> Result<Vec<(Oid, Vec<Oid>)>, String> {
     let names: Vec<String> = heads.iter().map(ToString::to_string).collect();
     let mut stdin = names.join("\n");
-    let mut args = vec!["merge-base", "--octopus"];
-    args.extend(names.iter().map(String::as_str));
-    let common = ask(repo, &args, b"", deadline)?;
-    // Exit 1 is "none": the histories are unrelated and all of them is read.
-    let common = String::from_utf8_lossy(&common.stdout).trim().to_string();
-    if let Ok(common) = Oid::from_hex(common.as_bytes()) {
+    // Without one the histories are unrelated, and all of them is read.
+    if let Some(common) = common_ancestors(repo, heads, HEADS_PER_CALL, deadline)?.first() {
         stdin.push_str(&format!("\n^{common}^@"));
     }
     stdin.push('\n');

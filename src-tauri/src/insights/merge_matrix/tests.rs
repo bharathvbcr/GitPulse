@@ -1000,6 +1000,64 @@ fn disagreeing_merge_bases_get_the_verdict_git_gives_or_none() {
     );
 }
 
+/// Asked for a few heads at a time, the nearest common ancestors are the ones git
+/// names when it is given all heads at once, also where there are several.
+#[test]
+fn common_ancestors_are_the_same_however_many_heads_a_call_names() {
+    let mut random = Random::new(11);
+    let (mut several, mut none) = (0, 0);
+    for round in 0..12 {
+        let mut lab = Lab::new();
+        let mut ids: Vec<String> = Vec::new();
+        for at in 0..26 {
+            let mut parents: Vec<String> = Vec::new();
+            match round % 3 {
+                // Two histories that never meet.
+                0 if at > 1 => parents.push(ids[at - 2].clone()),
+                // Each commit merges two older ones that do not contain each other,
+                // so two neighbours have two nearest common ancestors.
+                1 if at > 2 => parents.extend([ids[at - 2].clone(), ids[at - 3].clone()]),
+                2 if at > 0 => {
+                    for _ in 0..1 + random.below(3) {
+                        let parent = &ids[at - 1 - random.below(at.min(5))];
+                        if !parents.contains(parent) {
+                            parents.push(parent.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let parents: Vec<&str> = parents.iter().map(String::as_str).collect();
+            ids.push(lab.commit(&files(&[("n", &format!("{at}\n"))]), &parents));
+        }
+        for count in [1, 2, 3, 5, 9] {
+            let heads = &ids[ids.len() - count..];
+            let mut args = vec!["merge-base", "--octopus", "--all"];
+            args.extend(heads.iter().map(String::as_str));
+            let limit = Duration::from_secs(60);
+            let run = git_captured_with_stdin_timeout(lab.path(), &args, b"", limit).unwrap();
+            let mut at_once: Vec<String> = String::from_utf8(run.stdout)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            at_once.sort_unstable();
+            several += usize::from(at_once.len() > 1);
+            none += usize::from(at_once.is_empty());
+            let heads: Vec<Oid> = heads
+                .iter()
+                .map(|id| Oid::from_hex(id.as_bytes()).unwrap())
+                .collect();
+            for per_call in [1, 2, 3, 7] {
+                let found =
+                    common_ancestors(lab.path(), &heads, per_call, Instant::now() + limit).unwrap();
+                assert_eq!(found, at_once, "{per_call} of {count} at a time");
+            }
+        }
+    }
+    assert!(several > 10 && none > 10, "{several} {none}");
+}
+
 #[test]
 fn merge_bases_are_the_ones_git_finds() {
     let mut random = Random::new(7);
