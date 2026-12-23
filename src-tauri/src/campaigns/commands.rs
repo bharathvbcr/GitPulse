@@ -13,21 +13,11 @@ use super::dag::{
 use super::replay_bundle::{
     export_replay_bundle, PolicyVerdictEntry, ReplayBundleRequest, ToolTraceEntry,
 };
-#[cfg(feature = "gui")]
-use super::runner::{
-    shared_campaign_runner, CampaignConsent, CampaignLaunch, MaviCampaignLauncher,
-};
-#[cfg(feature = "gui")]
 use crate::commands::off_thread;
 use crate::engine::git_cli::{git_text, validate_repo};
-use crate::ipc_error::CommandError;
-#[cfg(feature = "gui")]
-use crate::ipc_error::IpcError;
+use crate::ipc_error::{CommandError, IpcError};
 use crate::ledger::ids;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-#[cfg(feature = "gui")]
-use std::sync::Arc;
 
 /// Input node spec accepted by `cmd_campaign_create`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,10 +44,6 @@ pub struct CampaignNodeView {
     pub role: String,
     pub status: String,
     pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree_path: Option<String>,
 }
 
 /// Wire view of a Campaign DAG returned to the UI.
@@ -83,7 +69,6 @@ pub struct ReplayBundleExport {
     pub bundle_json: String,
 }
 
-#[cfg(feature = "gui")]
 fn parse_role(raw: &str) -> Result<NodeRole, CommandError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "author" => Ok(NodeRole::Author),
@@ -133,7 +118,7 @@ fn aggregate_campaign_status(sup: &CampaignDagSupervisor) -> &'static str {
     "pending"
 }
 
-pub fn to_dag_view(sup: &CampaignDagSupervisor) -> CampaignDagView {
+fn to_dag_view(sup: &CampaignDagSupervisor) -> CampaignDagView {
     let nodes = sup
         .dag
         .nodes
@@ -155,8 +140,6 @@ pub fn to_dag_view(sup: &CampaignDagSupervisor) -> CampaignDagView {
             role: role_label(n.role).to_string(),
             status: status_label(n.status).to_string(),
             error: n.error.clone(),
-            branch: n.branch.clone(),
-            worktree_path: n.worktree_path.clone(),
         })
         .collect();
     CampaignDagView {
@@ -174,7 +157,6 @@ pub fn to_dag_view(sup: &CampaignDagSupervisor) -> CampaignDagView {
     }
 }
 
-#[cfg(feature = "gui")]
 fn slug_campaign_id(title: &str, ms: u64) -> String {
     let mut slug: String = title
         .chars()
@@ -199,13 +181,8 @@ fn slug_campaign_id(title: &str, ms: u64) -> String {
 }
 
 /// Lists persisted Campaign DAGs for `repo_path`.
-#[cfg(feature = "gui")]
 #[tauri::command(async)]
-pub async fn cmd_campaign_list(
-    app: tauri::AppHandle,
-    repo_path: String,
-) -> Result<Vec<CampaignDagView>, IpcError> {
-    shared_campaign_runner().ensure_tauri_emitter(&app);
+pub async fn cmd_campaign_list(repo_path: String) -> Result<Vec<CampaignDagView>, IpcError> {
     off_thread(move || {
         let mut sups =
             list_supervisor_records(&repo_path).map_err(|e| CommandError::plain(e.to_string()))?;
@@ -219,16 +196,13 @@ pub async fn cmd_campaign_list(
 }
 
 /// Validates, initializes, and persists a new Campaign DAG on the Task Board.
-#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_campaign_create(
-    app: tauri::AppHandle,
     repo_path: String,
     title: String,
     max_parallel: usize,
     nodes: Vec<CampaignNodeSpec>,
 ) -> Result<CampaignDagView, IpcError> {
-    shared_campaign_runner().ensure_tauri_emitter(&app);
     off_thread(move || {
         let repo = validate_repo(&repo_path)?;
         let base_oid = git_text(&repo, &["rev-parse", "HEAD"])
@@ -256,8 +230,6 @@ pub async fn cmd_campaign_create(
                 error: None,
                 started_at_ms: None,
                 finished_at_ms: None,
-                branch: None,
-                worktree_path: None,
             });
         }
         let dag = CampaignDag {
@@ -279,181 +251,81 @@ pub async fn cmd_campaign_create(
     .await
 }
 
-/// Starts a persisted Campaign DAG in-process after verifying explicit launch
-/// consent, provisioning isolated worktrees for ready nodes and spawning Mavi
-/// sessions.
-#[cfg(feature = "gui")]
-#[tauri::command(async)]
-pub async fn cmd_campaign_start(
-    app: tauri::AppHandle,
-    mavi: tauri::State<'_, crate::mavi::MaviState>,
-    repo_path: String,
-    campaign_id: String,
-    acknowledged: Option<bool>,
-) -> Result<CampaignDagView, IpcError> {
-    shared_campaign_runner().ensure_tauri_emitter(&app);
-    let mavi = mavi.inner().clone();
-    off_thread(move || {
-        let consent = CampaignConsent::from_acknowledgement(acknowledged)?;
-        let launcher = Arc::new(MaviCampaignLauncher::new(app, mavi));
-        let sup = shared_campaign_runner().start_campaign_static(
-            &repo_path,
-            &campaign_id,
-            None,
-            CampaignLaunch { launcher, consent },
-        )?;
-        Ok(to_dag_view(&sup))
-    })
-    .await
-}
-
-/// Cancels a running/pending campaign node (or all active/pending nodes when
-/// `node_id` is omitted), terminating live agent handles, releasing write
-/// leases, blocking transitive dependents, and emitting `campaign-updated`.
-#[cfg(feature = "gui")]
-#[tauri::command(async)]
-pub async fn cmd_campaign_cancel(
-    app: tauri::AppHandle,
-    repo_path: String,
-    campaign_id: String,
-    node_id: Option<String>,
-) -> Result<CampaignDagView, IpcError> {
-    shared_campaign_runner().ensure_tauri_emitter(&app);
-    off_thread(move || {
-        let sup = shared_campaign_runner().cancel_node(
-            &repo_path,
-            &campaign_id,
-            node_id.as_deref(),
-            None,
-        )?;
-        Ok(to_dag_view(&sup))
-    })
-    .await
-}
-
-/// Lands a verified Campaign DAG onto `target_branch` (or the repository's
-/// current branch) via `global_land_queue().submit_static`, recording real
-/// commit OIDs and retiring temporary node worktrees and branches.
-#[cfg(feature = "gui")]
-#[tauri::command(async)]
-pub async fn cmd_campaign_land(
-    app: tauri::AppHandle,
-    repo_path: String,
-    campaign_id: String,
-    target_branch: Option<String>,
-) -> Result<CampaignDagView, IpcError> {
-    shared_campaign_runner().ensure_tauri_emitter(&app);
-    off_thread(move || {
-        let sup = shared_campaign_runner().land_campaign(
-            &repo_path,
-            &campaign_id,
-            target_branch.as_deref(),
-        )?;
-        Ok(to_dag_view(&sup))
-    })
-    .await
-}
-
-/// Exports a deterministic, `dc_redact`-scrubbed Replay Bundle for `node_id`,
-/// diffing the selected node's isolated worktree or branch against `base_oid`
-/// rather than the main repository checkout.
-pub fn export_campaign_replay_bundle_for_node(
-    repo_path: &str,
-    campaign_id: &str,
-    node_id: &str,
-) -> Result<ReplayBundleExport, CommandError> {
-    let repo = validate_repo(repo_path)?;
-    let sup = load_supervisor(repo_path, campaign_id)
-        .map_err(|e| CommandError::plain(e.to_string()))?
-        .ok_or_else(|| CommandError::plain(format!("campaign not found: {campaign_id}")))?;
-    let node = sup
-        .dag
-        .nodes
-        .iter()
-        .find(|n| n.id == node_id)
-        .ok_or_else(|| CommandError::plain(format!("campaign node not found: {node_id}")))?;
-
-    let diff_patch = if let Some(wt_path) = node.worktree_path.as_deref() {
-        if Path::new(wt_path).is_dir() {
-            git_text(Path::new(wt_path), &["diff", &sup.dag.base_oid]).unwrap_or_default()
-        } else if let Some(branch) = node.branch.as_deref() {
-            let range = format!("{}..refs/heads/{branch}", sup.dag.base_oid);
-            git_text(&repo, &["diff", &range]).unwrap_or_default()
-        } else {
-            String::new()
-        }
-    } else if let Some(branch) = node.branch.as_deref() {
-        let range = format!("{}..refs/heads/{branch}", sup.dag.base_oid);
-        git_text(&repo, &["diff", &range]).unwrap_or_default()
-    } else {
-        String::new()
-    };
-
-    let policy_verdicts = vec![PolicyVerdictEntry {
-        gate: "adversarial_verifier".to_string(),
-        status: status_label(node.status).to_string(),
-        reason: node
-            .error
-            .clone()
-            .unwrap_or_else(|| "no recorded error".to_string()),
-    }];
-    let tool_trace: Vec<ToolTraceEntry> = sup
-        .controller
-        .bulletin()
-        .entries()
-        .iter()
-        .filter(|e| e.author_lane == node.id || e.author_lane == sup.integrator_lane)
-        .map(|e| ToolTraceEntry {
-            seq: e.seq,
-            tool: format!("campaign.{}", e.kind),
-            args_summary: e.body.clone(),
-            outcome: if e.kind == "node_failed" {
-                "failed".to_string()
-            } else {
-                "ok".to_string()
-            },
-            latency_ms: 0,
-        })
-        .collect();
-
-    let bundle = export_replay_bundle(ReplayBundleRequest {
-        campaign_id: sup.dag.id.clone(),
-        node_id: node.id.clone(),
-        task_id: node.task_id.clone(),
-        prompt_spec: if node.title.is_empty() {
-            node.task_id.clone()
-        } else {
-            node.title.clone()
-        },
-        base_commit_sha: sup.dag.base_oid.clone(),
-        diff_patch,
-        verification_stdout: String::new(),
-        verification_stderr: node.error.clone().unwrap_or_default(),
-        policy_verdicts,
-        tool_trace,
-        created_at_utc: ids::iso8601_utc(sup.dag.updated_at_ms),
-    });
-    let bundle_json = serde_json::to_string_pretty(&bundle)
-        .map_err(|e| CommandError::plain(format!("serialize replay bundle: {e}")))?;
-
-    Ok(ReplayBundleExport {
-        bundle_id: bundle.deterministic_digest,
-        campaign_id: bundle.campaign_id,
-        node_id: bundle.node_id,
-        base_sha: bundle.base_commit_sha,
-        redacted_secrets_count: bundle.redaction_hits,
-        bundle_json,
-    })
-}
-
 /// Exports a deterministic, `dc_redact`-scrubbed Replay Bundle for a campaign node.
-#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_campaign_export_replay(
     repo_path: String,
     campaign_id: String,
     node_id: String,
 ) -> Result<ReplayBundleExport, IpcError> {
-    off_thread(move || export_campaign_replay_bundle_for_node(&repo_path, &campaign_id, &node_id))
-        .await
+    off_thread(move || {
+        let repo = validate_repo(&repo_path)?;
+        let sup = load_supervisor(&repo_path, &campaign_id)
+            .map_err(|e| CommandError::plain(e.to_string()))?
+            .ok_or_else(|| CommandError::plain(format!("campaign not found: {campaign_id}")))?;
+        let node = sup
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .ok_or_else(|| CommandError::plain(format!("campaign node not found: {node_id}")))?;
+
+        let diff_patch = git_text(&repo, &["diff", &sup.dag.base_oid]).unwrap_or_default();
+        let policy_verdicts = vec![PolicyVerdictEntry {
+            gate: "adversarial_verifier".to_string(),
+            status: status_label(node.status).to_string(),
+            reason: node
+                .error
+                .clone()
+                .unwrap_or_else(|| "no recorded error".to_string()),
+        }];
+        let tool_trace: Vec<ToolTraceEntry> = sup
+            .controller
+            .bulletin()
+            .entries()
+            .iter()
+            .filter(|e| e.author_lane == node.id || e.author_lane == sup.integrator_lane)
+            .map(|e| ToolTraceEntry {
+                seq: e.seq,
+                tool: format!("campaign.{}", e.kind),
+                args_summary: e.body.clone(),
+                outcome: if e.kind == "node_failed" {
+                    "failed".to_string()
+                } else {
+                    "ok".to_string()
+                },
+                latency_ms: 0,
+            })
+            .collect();
+
+        let bundle = export_replay_bundle(ReplayBundleRequest {
+            campaign_id: sup.dag.id.clone(),
+            node_id: node.id.clone(),
+            task_id: node.task_id.clone(),
+            prompt_spec: if node.title.is_empty() {
+                node.task_id.clone()
+            } else {
+                node.title.clone()
+            },
+            base_commit_sha: sup.dag.base_oid.clone(),
+            diff_patch,
+            verification_stdout: String::new(),
+            verification_stderr: node.error.clone().unwrap_or_default(),
+            policy_verdicts,
+            tool_trace,
+            created_at_utc: ids::iso8601_utc(sup.dag.updated_at_ms),
+        });
+        let bundle_json = serde_json::to_string_pretty(&bundle)
+            .map_err(|e| CommandError::plain(format!("serialize replay bundle: {e}")))?;
+
+        Ok(ReplayBundleExport {
+            bundle_id: bundle.deterministic_digest,
+            campaign_id: bundle.campaign_id,
+            node_id: bundle.node_id,
+            base_sha: bundle.base_commit_sha,
+            redacted_secrets_count: bundle.redaction_hits,
+            bundle_json,
+        })
+    })
+    .await
 }

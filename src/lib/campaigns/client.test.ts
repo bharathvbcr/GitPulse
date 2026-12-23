@@ -11,11 +11,8 @@ vi.mock("../ipc/invoke", () => ({
 import {
   applyBestOfNRaceUpdate,
   BEST_OF_N_PROVIDERS,
-  applyCampaignUpdate,
   BEST_OF_N_UPDATED_EVENT,
-  CAMPAIGN_UPDATED_EVENT,
   cancelBestOfNRace,
-  cancelCampaign,
   compareBestOfNRace,
   computeCampaignDagLayers,
   createCampaign,
@@ -25,7 +22,6 @@ import {
   getBestOfNCandidateCompareDiff,
   getBestOfNCandidateCompareFiles,
   getCandidatePromotionState,
-  landCampaign,
   listBestOfNRaces,
   listCampaigns,
   MAX_RACE_CANDIDATES,
@@ -33,14 +29,12 @@ import {
   normalizeCandidateSpecs,
   promoteBestOfNWinner,
   startBestOfNRace,
-  startCampaign,
   syncMatrixWithRaceUpdate,
   uncommittedLabel,
   verifyBestOfNCandidate,
   type BestOfNCandidateSpec,
   type BestOfNPromoteResponse,
   type BestOfNRaceView,
-  type CampaignDagView,
   type ComparisonMatrix,
   type PromotionReport,
 } from "./client";
@@ -94,50 +88,6 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       maxParallel: 2,
       nodes,
     });
-
-    invokeMock.mockResolvedValueOnce({ id: "c-1", status: "running", nodes });
-    await startCampaign("/repo", "c-1", true);
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_campaign_start", {
-      repoPath: "/repo",
-      campaignId: "c-1",
-      acknowledged: true,
-    });
-    await startCampaign("/repo", "c-1", false);
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_campaign_start", {
-      repoPath: "/repo",
-      campaignId: "c-1",
-      acknowledged: false,
-    });
-
-    invokeMock.mockResolvedValueOnce({ id: "c-1", status: "pending", nodes });
-    await cancelCampaign("/repo", "c-1", "n1");
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_campaign_cancel", {
-      repoPath: "/repo",
-      campaignId: "c-1",
-      nodeId: "n1",
-    });
-
-    invokeMock.mockResolvedValueOnce({ id: "c-1", status: "landed", nodes });
-    await landCampaign("/repo", "c-1", "main");
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_campaign_land", {
-      repoPath: "/repo",
-      campaignId: "c-1",
-      targetBranch: "main",
-    });
-
-    expect(CAMPAIGN_UPDATED_EVENT).toBe("campaign-updated");
-    const baseCamp: CampaignDagView = {
-      id: "c-1",
-      repo_path: "/repo",
-      title: "Ship",
-      status: "pending",
-      max_parallel: 2,
-      created_at: "2026-01-01T00:00:00Z",
-      nodes: [],
-    };
-    const updatedCamp: CampaignDagView = { ...baseCamp, status: "running" };
-    expect(applyCampaignUpdate([baseCamp], updatedCamp)).toEqual([updatedCamp]);
-    expect(applyCampaignUpdate([], updatedCamp)).toEqual([updatedCamp]);
 
     invokeMock.mockResolvedValueOnce({ bundle_id: "b-1", redacted_secrets_count: 1 });
     await exportCampaignReplayBundle("/repo", "c-1", "n1");

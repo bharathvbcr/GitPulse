@@ -454,8 +454,6 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 531 after pruning 7 commands nothing in the UI reached (cmd_research_runtime_status,
     // cmd_docs_rename, cmd_docs_status, cmd_non_standard_ref_inventory,
     // cmd_isolation_resign_and_push_lane, cmd_best_of_n_record_run, cmd_ledger_status).
-    // 535 with the in-process campaign runner (cmd_campaign_start, cmd_campaign_cancel,
-    // cmd_campaign_land); the count is the checker's own.
     // 537 with cmd_plan_restack and cmd_restack_unavailable, asked before a restack by hand.
     // 538 with cmd_stash_clear (guarded bulk stash clear).
     // 542 with batch discard and clean preview (cmd_discard_changes_batch,
@@ -464,9 +462,6 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // and with cmd_host_load_history.
     // This is the annotated-command count `bun run check:ipc` reports.
     expect(found.size).toBe(543);
-    expect(found.has("cmd_campaign_start")).toBe(true);
-    expect(found.has("cmd_campaign_cancel")).toBe(true);
-    expect(found.has("cmd_campaign_land")).toBe(true);
     expect(found.has("cmd_stash_clear")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);

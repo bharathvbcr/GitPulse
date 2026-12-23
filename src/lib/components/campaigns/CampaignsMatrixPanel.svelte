@@ -26,11 +26,8 @@
   import {
     applyBestOfNRaceUpdate,
     BEST_OF_N_PROVIDERS,
-    applyCampaignUpdate,
     BEST_OF_N_UPDATED_EVENT,
-    CAMPAIGN_UPDATED_EVENT,
     cancelBestOfNRace,
-    cancelCampaign,
     compareBestOfNRace,
     computeCampaignDagLayers,
     createCampaign,
@@ -40,7 +37,6 @@
     getBestOfNCandidateCompareDiff,
     getBestOfNCandidateCompareFiles,
     getCandidatePromotionState,
-    landCampaign,
     listBestOfNRaces,
     listCampaigns,
     MAX_RACE_CANDIDATES,
@@ -48,7 +44,6 @@
     normalizeCandidateSpecs,
     promoteBestOfNWinner,
     startBestOfNRace,
-    startCampaign,
     syncMatrixWithRaceUpdate,
     uncommittedLabel,
     verifyBestOfNCandidate,
@@ -57,7 +52,6 @@
     type BestOfNUpdatedEvent,
     type CampaignDagView,
     type CampaignNodeSpec,
-    type CampaignUpdatedEvent,
     type ComparisonMatrix,
     type ComparisonRow,
     type ReplayBundleExport,
@@ -110,12 +104,6 @@
   // Campaign creator state
   let campTitle = $state("");
   let campMaxParallel = $state(2);
-  // Per-campaign consent: every node agent runs preapproved, so each start
-  // needs its own explicit tick. Cleared before awaiting so it never carries over.
-  let campaignConsent = $state(false);
-  let startingCampaignId = $state<string | null>(null);
-  let cancellingCampaignKey = $state<string | null>(null);
-  let landingCampaignId = $state<string | null>(null);
   let draftNodes = $state<CampaignNodeSpec[]>([
     { id: "impl", title: "Implement change", task_id: null, depends_on: [], launcher: "claude", role: "author" },
     { id: "verify", title: "Adversarial review", task_id: null, depends_on: ["impl"], launcher: "codex", role: "verifier" },
@@ -167,10 +155,6 @@
     verifyingKey = null;
     comparingRaceId = null;
     cancellingRaceId = null;
-    startingCampaignId = null;
-    cancellingCampaignKey = null;
-    landingCampaignId = null;
-    campaignConsent = false;
     loading = false;
     busy = false;
     pendingPromotion = null;
@@ -232,13 +216,6 @@
     }
   }
 
-  function handleCampaignUpdated(payload: CampaignUpdatedEvent) {
-    const repo = $currentRepoPath;
-    const eventRepo = payload.repo_path || payload.campaign.repo_path;
-    if (!repo || eventRepo !== repo) return;
-    campaigns = applyCampaignUpdate(campaigns, payload.campaign);
-  }
-
   function handleBestOfNUpdated(payload: BestOfNUpdatedEvent) {
     const repo = $currentRepoPath;
     const eventRepo = payload.repo_path || payload.race.repo_path;
@@ -284,11 +261,6 @@
       })
         .then((unlisten) => listeners.track(unlisten))
         .catch(() => {});
-      void listen<CampaignUpdatedEvent>(CAMPAIGN_UPDATED_EVENT, (event) => {
-        handleCampaignUpdated(event.payload);
-      })
-        .then((unlisten) => listeners.track(unlisten))
-        .catch(() => {});
     }
     return () => {
       listeners.dispose();
@@ -318,24 +290,15 @@
     event.preventDefault();
     const repo = $currentRepoPath;
     if (!repo || !campTitle.trim()) return;
-    const acknowledged = campaignConsent;
-    campaignConsent = false;
     busy = true;
     error = null;
     notice = null;
     try {
       const created = await createCampaign(repo, campTitle.trim(), Math.max(1, campMaxParallel), draftNodes);
       if ($currentRepoPath !== repo) return;
-      campaigns = applyCampaignUpdate(campaigns, created);
+      campaigns = [created, ...campaigns];
       campTitle = "";
-      if (acknowledged) {
-        const started = await startCampaign(repo, created.id, acknowledged);
-        if ($currentRepoPath !== repo) return;
-        campaigns = applyCampaignUpdate(campaigns, started);
-        notice = `Started campaign "${started.title}" (${started.nodes.length} nodes).`;
-      } else {
-        notice = `Created campaign draft "${created.title}" (${created.nodes.length} nodes). Confirm launch consent and click Start to run.`;
-      }
+      notice = `Launched campaign "${created.title}" (${created.nodes.length} nodes).`;
     } catch (err) {
       if ($currentRepoPath === repo) {
         error = formatError(err);
@@ -343,83 +306,6 @@
     } finally {
       if ($currentRepoPath === repo) {
         busy = false;
-      }
-    }
-  }
-
-  async function handleStartCampaign(campaignId: string) {
-    const repo = $currentRepoPath;
-    if (!repo || !campaignConsent) return;
-    const acknowledged = campaignConsent;
-    campaignConsent = false;
-    busy = true;
-    startingCampaignId = campaignId;
-    error = null;
-    notice = null;
-    try {
-      const started = await startCampaign(repo, campaignId, acknowledged);
-      if ($currentRepoPath !== repo) return;
-      campaigns = applyCampaignUpdate(campaigns, started);
-      notice = `Started campaign "${started.title}" (${started.nodes.length} nodes).`;
-    } catch (err) {
-      if ($currentRepoPath === repo) {
-        error = formatError(err);
-      }
-    } finally {
-      if ($currentRepoPath === repo) {
-        busy = false;
-        startingCampaignId = null;
-      }
-    }
-  }
-
-  async function handleCancelCampaign(campaignId: string, nodeId?: string) {
-    const repo = $currentRepoPath;
-    if (!repo) return;
-    const key = nodeId ? `${campaignId}:${nodeId}` : campaignId;
-    busy = true;
-    cancellingCampaignKey = key;
-    error = null;
-    notice = null;
-    try {
-      const cancelled = await cancelCampaign(repo, campaignId, nodeId ?? null);
-      if ($currentRepoPath !== repo) return;
-      campaigns = applyCampaignUpdate(campaigns, cancelled);
-      notice = nodeId
-        ? `Cancelled node "${nodeId}" in campaign "${cancelled.title}".`
-        : `Cancelled campaign "${cancelled.title}".`;
-    } catch (err) {
-      if ($currentRepoPath === repo) {
-        error = formatError(err);
-      }
-    } finally {
-      if ($currentRepoPath === repo) {
-        busy = false;
-        cancellingCampaignKey = null;
-      }
-    }
-  }
-
-  async function handleLandCampaign(campaignId: string) {
-    const repo = $currentRepoPath;
-    if (!repo) return;
-    busy = true;
-    landingCampaignId = campaignId;
-    error = null;
-    notice = null;
-    try {
-      const landed = await landCampaign(repo, campaignId);
-      if ($currentRepoPath !== repo) return;
-      campaigns = applyCampaignUpdate(campaigns, landed);
-      notice = `Landed verified campaign "${landed.title}".`;
-    } catch (err) {
-      if ($currentRepoPath === repo) {
-        error = formatError(err);
-      }
-    } finally {
-      if ($currentRepoPath === repo) {
-        busy = false;
-        landingCampaignId = null;
       }
     }
   }
@@ -893,13 +779,6 @@
           </div>
         {/each}
       </div>
-      <Checkbox
-        label="Run campaign nodes preapproved for this launch"
-        description="Each node agent runs in an isolated worktree without asking before each step; the local command gate still applies. Applies to one campaign start."
-        checked={campaignConsent}
-        onchange={(next) => (campaignConsent = next)}
-        testId="campaign-consent-checkbox"
-      />
     </form>
 
     {#if campaigns.length === 0}
@@ -909,55 +788,12 @@
         {#each campaigns as campaign (campaign.id)}
           {@const layout = computeCampaignDagLayers(campaign.nodes)}
           <div class="gp-card p-3 bg-background/40 flex flex-col gap-2" data-testid="campaign-dag-card">
-            <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="flex items-center justify-between gap-2">
               <div class="text-xs font-medium text-textPrimary">
                 {campaign.title}
                 <span class="gp-chip ml-1.5" data-tone={statusTone(campaign.status)}>{campaign.status}</span>
               </div>
-              <div class="flex items-center gap-2">
-                <span class="text-micro text-textMuted font-mono">Max parallel: {campaign.max_parallel}</span>
-                {#if campaign.status === "pending"}
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-variant="primary"
-                    data-size="sm"
-                    disabled={busy || !campaignConsent}
-                    onclick={() => void handleStartCampaign(campaign.id)}
-                    data-testid="campaign-start-btn"
-                  >
-                    <Play size={10} />
-                    <span>{startingCampaignId === campaign.id ? "Starting…" : "Start"}</span>
-                  </button>
-                {/if}
-                {#if campaign.status === "running" || campaign.status === "pending"}
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-size="sm"
-                    disabled={busy}
-                    onclick={() => void handleCancelCampaign(campaign.id)}
-                    data-testid="campaign-cancel-btn"
-                  >
-                    <XCircle size={10} />
-                    <span>{cancellingCampaignKey === campaign.id ? "Cancelling…" : "Cancel"}</span>
-                  </button>
-                {/if}
-                {#if campaign.status === "verified"}
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-variant="primary"
-                    data-size="sm"
-                    disabled={busy}
-                    onclick={() => void handleLandCampaign(campaign.id)}
-                    data-testid="campaign-land-btn"
-                  >
-                    <ShieldCheck size={10} />
-                    <span>{landingCampaignId === campaign.id ? "Landing…" : "Land"}</span>
-                  </button>
-                {/if}
-              </div>
+              <span class="text-micro text-textMuted font-mono">Max parallel: {campaign.max_parallel}</span>
             </div>
             {#if layout.hasCycle || layout.missingDeps.length > 0}
               <div class="gp-notice text-micro" data-tone="warn">
@@ -981,32 +817,17 @@
                       {#if node.error}
                         <div role="alert" class="text-micro text-danger truncate" title={node.error}>{node.error}</div>
                       {/if}
-                      <div class="flex items-center gap-1 mt-0.5">
-                        {#if node.status === "running" || node.status === "pending"}
-                          <button
-                            type="button"
-                            class="gp-btn"
-                            data-size="sm"
-                            disabled={busy}
-                            onclick={() => void handleCancelCampaign(campaign.id, node.id)}
-                            data-testid="campaign-cancel-node-btn"
-                          >
-                            <XCircle size={10} />
-                            <span>{cancellingCampaignKey === `${campaign.id}:${node.id}` ? "Cancelling…" : "Cancel"}</span>
-                          </button>
-                        {/if}
-                        <button
-                          type="button"
-                          class="gp-btn"
-                          data-size="sm"
-                          disabled={busy}
-                          onclick={() => void handleExportReplay(campaign.id, node.id)}
-                          data-testid="campaign-export-replay-btn"
-                        >
-                          <Download size={10} />
-                          <span>Export Replay Bundle</span>
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        class="gp-btn mt-0.5"
+                        data-size="sm"
+                        disabled={busy}
+                        onclick={() => void handleExportReplay(campaign.id, node.id)}
+                        data-testid="campaign-export-replay-btn"
+                      >
+                        <Download size={10} />
+                        <span>Export Replay Bundle</span>
+                      </button>
                     </div>
                   {/each}
                 </div>
