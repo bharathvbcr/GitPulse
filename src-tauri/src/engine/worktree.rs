@@ -11,8 +11,8 @@
 //! write.
 
 use crate::engine::git_cli::{
-    git_text, git_text_with_timeout, resolve_git_common_dir, resolve_git_dir, validate_repo,
-    validate_repo_git_safe,
+    git_text, git_text_capped, git_text_with_timeout, resolve_git_common_dir, resolve_git_dir,
+    validate_repo, validate_repo_git_safe,
 };
 use crate::engine::git_writer::is_full_oid;
 use crate::engine::git_writer::validate_oid_or_revision;
@@ -21,7 +21,9 @@ use crate::engine::git_writer::{GitWriter, MergeMode, SquashFailure};
 use crate::engine::index_notes::{
     has_submodule_repositories, index_notes, named, submodule_advice, submodules_may_hold_work,
 };
-use crate::engine::process::plain_path_text;
+use crate::engine::process::{
+    is_slot_wait_timeout, is_timed_out, plain_path_text, MAX_OUTPUT_BYTES,
+};
 use crate::engine::worktree_undo::{refuse_if_worked_in, undo_new_worktree, MadeWorktree};
 use crate::harness::removal::{remove_unchanged, Absent};
 use crate::harness::{GateArgv, HostCommand, HostRoute};
@@ -7983,31 +7985,143 @@ fn parse_aside_name(name: &str) -> Option<(u32, u128)> {
     parts.next().is_none().then_some((pid, nanos))
 }
 
+/// What became of a try to move a worktree aside ([`try_rename_aside`]).
+enum Taken {
+    /// Its files are in the aside and Git no longer lists it.
+    Aside(TeardownAside),
+    /// Nothing was touched, and the removal is Git's.
+    ByGit(LeftToGit),
+}
+
+/// The cases in which a worktree is not moved aside but left to Git. Whatever else
+/// stands in the way keeps the worktree: a check that could not be made, or a folder
+/// that could not be moved, is no reason to delete it another way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftToGit {
+    /// Not a folder, or one that Git has no record of. Git says so.
+    NoWorktree,
+    /// Its record is locked. Git refuses.
+    Locked,
+    /// Not forced, and it has changes or repositories inside. Git refuses, or the
+    /// check before it does.
+    Unsaved,
+    /// Not forced, and it has a `.gitmodules` but no repository inside. Git removes it.
+    NoRepositoryInside,
+    /// Forced, and it has submodules, whose repositories are in the record. Git knows
+    /// what goes with them.
+    Submodules,
+    /// Forced, and Git cannot say what is in it: its index is broken, or it holds more
+    /// than Git may list, or can list in time. A person has to be able to get rid of
+    /// such a worktree.
+    Unlisted,
+    /// The repository's own folder for what is moved aside cannot be written.
+    NoHolding,
+    /// The folder is on another disk than its parent folder.
+    OtherDisk,
+    /// It is on another disk than the repository, and its name is too long to put
+    /// another folder with that name and a bit more beside it.
+    LongName,
+}
+
+impl LeftToGit {
+    /// Whether Git deletes the files. It refuses the others and touches nothing.
+    fn deletes(self) -> bool {
+        matches!(
+            self,
+            Self::NoRepositoryInside
+                | Self::Submodules
+                | Self::Unlisted
+                | Self::NoHolding
+                | Self::OtherDisk
+                | Self::LongName
+        )
+    }
+}
+
+/// How long to wait before each further try to move a folder that Windows will not
+/// let go of. A virus scanner or an indexer is done within that; a program that
+/// somebody works with is not. It is short, because the repository is locked.
+const HELD_BACKOFF: [Duration; 5] = [
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(160),
+];
+
+/// Whether this is how Windows answers while a program has the folder, or something in
+/// it, open: access denied, a sharing violation or a lock violation.
+fn is_held_open(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Moves a folder, and on Windows tries again for a moment while something holds it.
+fn move_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut waits = HELD_BACKOFF.iter();
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if is_held_open(&e) => match waits.next() {
+                Some(wait) => std::thread::sleep(*wait),
+                None => return Err(e),
+            },
+            other => return other,
+        }
+    }
+}
+
+/// What to say of a worktree whose folder could not be moved. A program is named
+/// only when it was found working in the folder; one that has just a file open
+/// cannot be found. "Access denied" can also mean that the person has no right to
+/// move the folder, so then the program is only the likely reason.
+fn kept_in_place(target: &Path, error: &std::io::Error) -> CommandError {
+    let folder = target.display();
+    if !is_held_open(error) {
+        return CommandError::plain(format!(
+            "The worktree was kept as it is, because its folder {folder} could not be moved: {error}"
+        ));
+    }
+    let at = target
+        .canonicalize()
+        .unwrap_or_else(|_| target.to_path_buf());
+    let found = crate::sysload::procscan::working_in(&at).unwrap_or_default();
+    let why = if !found.is_empty() {
+        let who = crate::terminal::foreground::describe_pids(&found);
+        format!("a program still has its folder {folder} or a file in it open ({who})")
+    } else if error.raw_os_error() == Some(5) {
+        format!(
+            "Windows does not let its folder {folder} be moved. \
+             Most likely a program still has it or a file in it open"
+        )
+    } else {
+        format!("a program still has its folder {folder} or a file in it open")
+    };
+    CommandError::plain(format!(
+        "The worktree was kept as it is, because {why}. \
+         Close that program and try again. Windows says: {error}"
+    ))
+}
+
 /// Takes the linked worktree at `target_text` out of the checkout by renaming
 /// its directory, then removes its record, so git no longer lists it. Caller
 /// holds the repository lock; the rename and the record removal are all that
 /// the lock is held for.
 ///
-/// `Ok(None)` is "this one is not for the rename path" and nothing was
-/// touched: not a directory, no record, a locked record, a submodule (git
-/// refuses those on remove and must be the one to say so), a worktree with
-/// uncommitted changes when `force` is off (same), an aside name that already
-/// exists, or a rename that failed (a mount point, another volume, a handle
-/// held open on Windows). The caller then removes it the way it always did.
-/// `Err` is only a rename that could not be finished and was put back.
+/// [`Taken::ByGit`] is one of the named cases ([`LeftToGit`]), and nothing was
+/// touched. `Err` keeps the worktree: nothing was touched either, or what was
+/// begun was undone, or the message says where the files are.
 fn try_rename_aside(
     repo: &Path,
     target_text: &str,
     force: bool,
     last_look: &mut LastLook<'_>,
-) -> Result<Option<TeardownAside>, CommandError> {
+) -> Result<Taken, CommandError> {
     try_rename_aside_with(
         repo,
         target_text,
         force,
         last_look,
         &mut remove_own_worktree_record,
-        &mut |from, to| std::fs::rename(from, to),
+        &mut move_folder,
     )
 }
 
@@ -8333,7 +8447,7 @@ struct Contents {
 }
 
 /// The [`Contents`] of the worktree with `record`, whose directory is at `at`.
-fn contents_at(repo: &Path, record: &Path, at: &Path) -> Result<Contents, CommandError> {
+fn contents_at(repo: &Path, record: &Path, at: &Path) -> Result<Option<Contents>, CommandError> {
     let text = |path: &Path| {
         path.to_str()
             .map(str::to_string)
@@ -8342,7 +8456,7 @@ fn contents_at(repo: &Path, record: &Path, at: &Path) -> Result<Contents, Comman
     let (record, tree) = (text(record)?, text(at)?);
     // Named outright: its `.git` file may be relative, and nothing may start a
     // file watcher on a directory that is on its way out.
-    let listed = git_text(
+    let (listed, cut) = git_text_capped(
         repo,
         &[
             "--no-optional-locks",
@@ -8362,7 +8476,11 @@ fn contents_at(repo: &Path, record: &Path, at: &Path) -> Result<Contents, Comman
             "--ignore-submodules=none",
             "--ignored=matching",
         ],
+        MAX_OUTPUT_BYTES,
     )?;
+    if cut.is_some() {
+        return Ok(None);
+    }
     let (ignored, changed) = listed
         .split('\0')
         .filter_map(|line| Some((line, line.get(3..)?)))
@@ -8378,7 +8496,24 @@ fn contents_at(repo: &Path, record: &Path, at: &Path) -> Result<Contents, Comman
             )
         })
         .partition(|(line, ..)| line.starts_with("!!"));
-    Ok(Contents { changed, ignored })
+    Ok(Some(Contents { changed, ignored }))
+}
+
+/// Whether the reason why a worktree's files could not be listed will be there next
+/// time too: Git ran out of time over them, or cannot read the index. One that never
+/// got its turn is not such a reason.
+fn never_to_be_listed(why: &str, record: &Path) -> bool {
+    (is_timed_out(why) && !is_slot_wait_timeout(why)) || index_is_broken(record)
+}
+
+/// Whether the index of a worktree is there and cannot be read, by its record.
+fn index_is_broken(record: &Path) -> bool {
+    let index = record.join("index");
+    let options = || gix::index::decode::Options::default();
+    index.is_file()
+        && [gix::hash::Kind::Sha1, gix::hash::Kind::Sha256]
+            .into_iter()
+            .all(|hash| gix::index::File::at(&index, hash, false, options()).is_err())
 }
 
 /// Keeps a worktree that was clean and has something in it now. `at` is where
@@ -8389,7 +8524,10 @@ fn refuse_changes_at(repo: &Path, worktree_text: &str, at: &Path) -> Result<(), 
     } else {
         let record = find_own_worktree_record(repo, worktree_text)?
             .ok_or_else(|| CommandError::plain("git no longer lists the worktree"))?;
-        contents_at(repo, &record, at)?.changed.len()
+        contents_at(repo, &record, at)?
+            .ok_or_else(|| CommandError::plain("it holds more files than can be listed"))?
+            .changed
+            .len()
     };
     if changed == 0 {
         return Ok(());
@@ -8415,83 +8553,107 @@ fn try_rename_aside_with(
     last_look: &mut LastLook<'_>,
     remove_record: &mut dyn FnMut(&Path, &str) -> Result<(), CommandError>,
     rename_back: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> Result<Option<TeardownAside>, CommandError> {
+) -> Result<Taken, CommandError> {
+    let left = |to_git: LeftToGit| Ok(Taken::ByGit(to_git));
+    let kept = |why: String| format!("The worktree was kept, because {why}");
     let target = Path::new(target_text);
     // A relative path would resolve against the working directory, here and
     // wherever a sweep later reads it back.
     if !target.is_absolute() || !std::fs::symlink_metadata(target).is_ok_and(|meta| meta.is_dir()) {
-        return Ok(None);
+        return left(LeftToGit::NoWorktree);
     }
-    let Some(record) = find_own_worktree_record(repo, target_text).ok().flatten() else {
-        return Ok(None);
+    let record = find_own_worktree_record(repo, target_text)
+        .map_err(|e| e.wrap(|e| kept(format!("its record could not be looked up: {e}"))))?;
+    let Some(record) = record else {
+        return left(LeftToGit::NoWorktree);
     };
-    if record.join("locked").exists()
-        || record.join("modules").exists()
-        || target.join(".gitmodules").exists()
-    {
-        return Ok(None);
+    if record.join("locked").exists() {
+        return left(LeftToGit::Locked);
     }
-    if !force
-        && !changed_paths_before_removal(target_text).is_ok_and(|(changed, _)| changed.is_empty())
-    {
-        return Ok(None);
+    if !force {
+        let (changed, _) = changed_paths_before_removal(target_text)
+            .map_err(|e| e.wrap(|e| kept(format!("it could not be checked for changes: {e}"))))?;
+        if !changed.is_empty() {
+            return left(LeftToGit::Unsaved);
+        }
+        // A repository in the worktree that was committed as a link shows no change
+        // and has none of the traces below. In place, the removal says why it stays.
+        let may = submodules_may_hold_work(target, &record)
+            .map_err(|e| kept(format!("it could not be checked for submodules: {e}")))?;
+        if may {
+            return left(LeftToGit::Unsaved);
+        }
     }
-    // A repository in the worktree that was committed as a link shows no change
-    // and has none of the traces above. In place, the removal says why it stays.
-    if !force && !submodules_may_hold_work(target, &record).is_ok_and(|may| !may) {
-        return Ok(None);
+    if record.join("modules").exists() || target.join(".gitmodules").exists() {
+        return left(if force {
+            LeftToGit::Submodules
+        } else {
+            LeftToGit::NoRepositoryInside
+        });
     }
     // What is there now is all that may be there once it was moved.
-    let Ok(before) = contents_at(repo, &record, target) else {
-        return Ok(None);
+    let before = match contents_at(repo, &record, target) {
+        Ok(Some(before)) => before,
+        Ok(None) if force => return left(LeftToGit::Unlisted),
+        Ok(None) => return Err(kept("it holds more files than can be listed".into()).into()),
+        Err(e) if force && never_to_be_listed(e.message(), &record) => {
+            return left(LeftToGit::Unlisted)
+        }
+        Err(e) => return Err(e.wrap(|e| kept(format!("its files could not be listed: {e}")))),
     };
     if !force && !before.changed.is_empty() {
-        return Ok(None);
+        return left(LeftToGit::Unsaved);
     }
-    let Ok(common) = resolve_git_common_dir(repo) else {
-        return Ok(None);
-    };
+    let common = resolve_git_common_dir(repo)
+        .map_err(|e| e.wrap(|e| kept(format!("the repository could not be read: {e}"))))?;
     let holding = common.join(TEARDOWN_DIR);
     if std::fs::create_dir_all(&holding).is_err() {
-        return Ok(None);
+        return left(LeftToGit::NoHolding);
     }
     let name = new_aside_name();
     let token = new_aside_token();
-    let (aside, marker) = match target.file_name() {
-        Some(_) if !same_device(target, &holding) => {
-            let Some(aside) = beside(target, &name) else {
-                return Ok(None);
-            };
-            let marker = holding.join(format!("{name}.sibling"));
-            // The aside's path, then the token the sentinel inside it repeats:
-            // the sweep deletes what a marker names only when both agree.
-            let text = format!("{}\n{token}", aside.to_string_lossy());
-            if std::fs::write(&marker, text.as_bytes()).is_err() {
-                return Ok(None);
-            }
-            (aside, Some(marker))
+    let (aside, marker) = if same_device(target, &holding) {
+        (holding.join(&name), None)
+    } else {
+        let aside = beside(target, &name)
+            .ok_or_else(|| kept("its folder has no folder above it".into()))?;
+        let marker = holding.join(format!("{name}.sibling"));
+        // The aside's path, then the token the sentinel inside it repeats:
+        // the sweep deletes what a marker names only when both agree.
+        let text = format!("{}\n{token}", aside.to_string_lossy());
+        if std::fs::write(&marker, text.as_bytes()).is_err() {
+            return left(LeftToGit::NoHolding);
         }
-        _ => (holding.join(&name), None),
+        (aside, Some(marker))
+    };
+    let undecided = holding.join(format!("{name}{UNDECIDED}"));
+    let forget_markers = || {
+        for marker in marker.iter().chain([&undecided]) {
+            let _ = std::fs::remove_file(marker);
+        }
     };
     // Unix `rename` replaces an empty directory, so a name already taken has
     // to be seen first.
     if std::fs::symlink_metadata(&aside).is_ok() {
-        if let Some(marker) = &marker {
-            let _ = std::fs::remove_file(marker);
-        }
-        return Ok(None);
+        forget_markers();
+        return Err(kept(format!("{} is taken already", aside.display())).into());
     }
-    let held = TeardownAside::register(aside, marker);
-    let undecided = holding.join(format!("{name}{UNDECIDED}"));
     let started_us = crate::sysload::procscan::process_start_us(std::process::id());
-    if write_undecided(&undecided, target, &held.path, started_us).is_err()
-        || std::fs::rename(target, &held.path).is_err()
-    {
-        let _ = std::fs::remove_file(&undecided);
-        if let Some(marker) = &held.marker {
-            let _ = std::fs::remove_file(marker);
+    if write_undecided(&undecided, target, &aside, started_us).is_err() {
+        forget_markers();
+        return left(LeftToGit::NoHolding);
+    }
+    let held = TeardownAside::register(aside.clone(), marker.clone());
+    if let Err(e) = move_folder(target, &held.path) {
+        forget_markers();
+        match e.kind() {
+            std::io::ErrorKind::CrossesDevices => return left(LeftToGit::OtherDisk),
+            std::io::ErrorKind::InvalidFilename => return left(LeftToGit::LongName),
+            _ => {}
         }
-        return Ok(None);
+        // A caller that knows more of what may be in the folder says it better.
+        last_look(target)?;
+        return Err(kept_in_place(target, &e));
     }
     let mut put_back = |why: String| -> String {
         match rename_back(&held.path, target) {
@@ -8522,7 +8684,7 @@ fn try_rename_aside_with(
     // Before the sentinel, which would be a file the worktree did not have. What
     // still runs in the directory moved with it and can go on writing there.
     let looked = last_look(&held.path).and_then(|()| {
-        if contents_at(repo, &record, &held.path)? == before {
+        if contents_at(repo, &record, &held.path)?.as_ref() == Some(&before) {
             Ok(())
         } else {
             Err("files in it changed while it was being removed".into())
@@ -8544,7 +8706,7 @@ fn try_rename_aside_with(
         Ok(false) => {
             // Decided. If this file stays, the aside is kept, not lost.
             let _ = std::fs::remove_file(&undecided);
-            Ok(Some(held))
+            Ok(Taken::Aside(held))
         }
         Ok(true) => Err(put_back(format!("git still lists {target_text}")).into()),
         Err(e) => Err(e.wrap(|why| put_back(why.to_string()))),
@@ -8554,15 +8716,17 @@ fn try_rename_aside_with(
 /// Removes a worktree with the repository lock held only across a rename: the
 /// directory is moved aside and its record removed, and the (slow) deletion of
 /// the files is left to [`finish_teardown`] once the caller has let the lock
-/// go. When the rename path is not available (see [`try_rename_aside`]),
-/// `fallback` removes it in place, under the lock, as removal always did. One
-/// owner for both the merge-and-teardown and the Worktrees panel's delete.
+/// go. In the cases that are Git's ([`LeftToGit`]), `fallback` removes it in place,
+/// under the lock. One owner for both the merge-and-teardown and the Worktrees
+/// panel's delete.
 ///
 /// Not judged exactly as run: the gate is asked about `worktree remove`, whose
 /// effect this has, and the rename itself is no git command.
 ///
 /// `Ok(Some(aside))` is a worktree that is gone from git's point of view and
 /// whose files are still to be deleted; `Ok(None)` one that is gone entirely.
+/// `Err` keeps it. One that a program holds open on Windows is kept also when the
+/// removal is forced: that gives up what is not saved, not half of the folder.
 fn remove_worktree_split(
     repo: &Path,
     target_text: &str,
@@ -8570,13 +8734,61 @@ fn remove_worktree_split(
     last_look: &mut LastLook<'_>,
     fallback: &mut dyn FnMut() -> Result<(), CommandError>,
 ) -> Result<Option<TeardownAside>, CommandError> {
-    match try_rename_aside(repo, target_text, force, last_look)? {
-        Some(aside) => Ok(Some(aside)),
-        None => {
-            last_look(Path::new(target_text))?;
-            fallback().map(|()| None)
-        }
+    let left = match try_rename_aside(repo, target_text, force, last_look)? {
+        Taken::Aside(aside) => return Ok(Some(aside)),
+        Taken::ByGit(left) => left,
+    };
+    let target = Path::new(target_text);
+    last_look(target)?;
+    if cfg!(windows) && left.deletes() {
+        refuse_held_folder(repo, target)?;
     }
+    fallback().map_err(|e| say_what_git_left(repo, target_text, e))?;
+    Ok(None)
+}
+
+/// Moves the folder of a worktree a step aside and back, which Windows does not allow
+/// while a program has something in it open. Git would then delete all it can, fail, and
+/// take the worktree off its list. Marked as undecided meanwhile, so that it also goes
+/// back when this process ends in between.
+fn refuse_held_folder(repo: &Path, target: &Path) -> Result<(), CommandError> {
+    let holding = resolve_git_common_dir(repo)?.join(TEARDOWN_DIR);
+    let name = new_aside_name();
+    let undecided = holding.join(format!("{name}{UNDECIDED}"));
+    let kept = |why: String| CommandError::plain(format!("The worktree was kept, because {why}"));
+    let aside =
+        beside(target, &name).ok_or_else(|| kept("its folder has no folder above it".into()))?;
+    let started_us = crate::sysload::procscan::process_start_us(std::process::id());
+    std::fs::create_dir_all(&holding)
+        .and_then(|()| write_undecided(&undecided, target, &aside, started_us))
+        .map_err(|e| kept(format!("{} could not be written: {e}", undecided.display())))?;
+    let held = TeardownAside::register(aside, None);
+    let moved = move_folder(target, &held.path);
+    if moved.is_ok() {
+        // The file stays when this fails, so the folder goes back as soon as it can.
+        move_folder(&held.path, target).map_err(|e| {
+            CommandError::plain(format!(
+                "The worktree was not removed, and its files are in {} now: they could not be put back: {e}",
+                held.path.display()
+            ))
+        })?;
+    }
+    let _ = std::fs::remove_file(&undecided);
+    moved.map_err(|e| kept_in_place(target, &e))
+}
+
+/// Adds to Git's error that it stopped half-way, when it did.
+fn say_what_git_left(repo: &Path, target_text: &str, error: CommandError) -> CommandError {
+    if path_is_gone(Path::new(target_text)) || !matches!(still_listed(repo, target_text), Ok(false))
+    {
+        return error;
+    }
+    error.wrap(|e| {
+        format!(
+            "{e}. Git no longer lists the worktree, but could not delete all of its folder: \
+             what is left is in {target_text}, and you can delete that folder yourself"
+        )
+    })
 }
 
 /// The production deleter for [`finish_teardown`]. A named function, not
@@ -18668,7 +18880,7 @@ some-future-field whatever
             );
             // A second try knows the file; only force takes it.
             let again = try_rename_aside(dir.path(), &lane, force, &mut |_| Ok(())).unwrap();
-            assert_eq!(again.is_some(), force);
+            assert_eq!(matches!(again, Taken::Aside(_)), force);
         }
     }
 
@@ -18704,7 +18916,7 @@ some-future-field whatever
                 Ok(())
             })
             .unwrap();
-            assert!(gone.is_some());
+            assert!(matches!(gone, Taken::Aside(_)));
         }
     }
 
@@ -18772,6 +18984,207 @@ some-future-field whatever
             aside.join("feature.txt").exists(),
             "the sweep took held files"
         );
+    }
+
+    /// The lane as it was: its files, its record, and nothing of a removal left behind.
+    fn assert_untouched(repo: &Path, lane: &Path, said: &CommandError) {
+        assert!(
+            said.message().contains("was kept") || said.message().contains("stays"),
+            "{}",
+            said.message()
+        );
+        assert_eq!(
+            std::fs::read_to_string(lane.join("feature.txt")).unwrap(),
+            "lane work\n",
+            "{}",
+            said.message()
+        );
+        assert!(is_listed(repo, lane), "{}", said.message());
+        assert!(teardown_entries(repo).is_empty(), "{}", said.message());
+    }
+
+    /// A look that could not be made is not one that found nothing in the way.
+    #[test]
+    fn a_worktree_whose_files_cannot_be_listed_is_kept_also_when_forced() {
+        for force in [false, true] {
+            let (dir, wt) = teardown_fixture(None);
+            let (repo, lane) = (dir.path().to_str().unwrap(), wt.path().to_str().unwrap());
+            let kept =
+                crate::engine::process::with_forced_spawn_failure_of("--ignored=matching", || {
+                    remove_worktree(repo, lane, force)
+                })
+                .expect_err("it was removed without a look");
+            assert_untouched(dir.path(), wt.path(), &kept);
+            assert!(kept.contains("could not be listed"), "{}", kept.message());
+            remove_worktree(repo, lane, force).unwrap();
+            assert!(!wt.path().exists() && !is_listed(dir.path(), wt.path()));
+        }
+    }
+
+    /// Git cannot say what is in it either, and a person has to get rid of it.
+    #[test]
+    fn a_worktree_with_a_broken_index_goes_when_forced() {
+        let (dir, wt) = teardown_fixture(None);
+        let (repo, lane) = (dir.path().to_str().unwrap(), wt.path().to_str().unwrap());
+        let record = find_own_worktree_record(dir.path(), lane).unwrap().unwrap();
+        std::fs::write(record.join("index"), "not an index").unwrap();
+        let kept = remove_worktree(repo, lane, false).expect_err("not without force");
+        assert_untouched(dir.path(), wt.path(), &kept);
+        remove_worktree(repo, lane, true).unwrap();
+        assert!(!wt.path().exists() && !is_listed(dir.path(), wt.path()));
+    }
+
+    #[test]
+    fn a_git_that_never_got_its_turn_says_nothing_about_a_worktree() {
+        let (dir, wt) = teardown_fixture(None);
+        let lane = wt.path().to_str().unwrap();
+        let record = find_own_worktree_record(dir.path(), lane).unwrap().unwrap();
+        for (why, lasting) in [
+            ("git status timed out after 30s", true),
+            (
+                "git status timed out after 30.000s waiting for a process slot",
+                false,
+            ),
+            ("the host is busy", false),
+        ] {
+            assert_eq!(never_to_be_listed(why, &record), lasting, "{why}");
+        }
+    }
+
+    /// The step aside that a removal by Git waits for on Windows: the folder is back in
+    /// its place afterwards, with nothing left to settle.
+    #[test]
+    fn a_folder_that_nothing_holds_steps_aside_and_back() {
+        let (dir, wt) = teardown_fixture(None);
+        refuse_held_folder(dir.path(), wt.path()).unwrap();
+        assert!(wt.path().join("feature.txt").exists() && is_listed(dir.path(), wt.path()));
+        assert!(teardown_entries(dir.path()).is_empty());
+    }
+
+    /// The files went with the look, and what is written at the place they had is not
+    /// theirs. It is there afterwards.
+    #[test]
+    fn what_is_written_where_a_worktree_was_stays() {
+        for force in [false, true] {
+            let (dir, wt) = teardown_fixture(None);
+            let late = wt.path().join("late.txt");
+            let mut asked = 0;
+            remove_worktree_with(
+                dir.path().to_str().unwrap(),
+                wt.path().to_str().unwrap(),
+                force,
+                &mut |aside: &Path| {
+                    asked += 1;
+                    std::fs::create_dir(wt.path()).unwrap();
+                    std::fs::write(&late, "late\n").unwrap();
+                    std::fs::remove_dir_all(aside)
+                },
+            )
+            .unwrap();
+            assert_eq!(asked, 1, "the files were deleted where they were");
+            assert_eq!(std::fs::read_to_string(&late).unwrap(), "late\n");
+        }
+    }
+
+    /// What holds a folder on Windows, and lets go when it is dropped or ended.
+    #[cfg(windows)]
+    enum Holder {
+        File(std::fs::File),
+        Program(std::process::Child),
+    }
+
+    #[cfg(windows)]
+    impl Holder {
+        /// A program reads a file of the lane and lets nobody delete it.
+        fn file(lane: &Path) -> Self {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            // Others may read and write, and not delete.
+            let file = options.read(true).share_mode(1 | 2);
+            Self::File(file.open(lane.join("feature.txt")).unwrap())
+        }
+
+        fn program(lane: &Path) -> Self {
+            Self::Program(
+                std::process::Command::new("git")
+                    .args(["hash-object", "--stdin"])
+                    .current_dir(lane)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .spawn_locked()
+                    .unwrap(),
+            )
+        }
+
+        fn let_go(self) {
+            match self {
+                Self::File(file) => drop(file),
+                Self::Program(mut program) => {
+                    drop(program.stdin.take());
+                    program.wait().unwrap();
+                }
+            }
+        }
+    }
+
+    /// Git would delete what it can, fail at the rest, and take the worktree off its
+    /// list. Nothing is touched instead, forced or not, and a later try works.
+    #[cfg(windows)]
+    #[test]
+    fn a_worktree_that_a_program_holds_open_is_not_touched() {
+        for force in [false, true] {
+            for submodules in [false, true] {
+                for hold in [Holder::file, Holder::program] {
+                    let (dir, wt) = teardown_fixture(None);
+                    let (repo, lane) = (dir.path().to_str().unwrap(), wt.path().to_str().unwrap());
+                    if submodules {
+                        // Such a worktree is removed by Git.
+                        std::fs::write(wt.path().join(".gitmodules"), "").unwrap();
+                        crate::test_support::git_in(wt.path(), &["add", "."]);
+                        crate::test_support::git_in(wt.path(), &["commit", "-m", "modules"]);
+                    }
+                    let holder = hold(wt.path());
+                    let named = match &holder {
+                        Holder::File(_) => "Close that program and try again".to_string(),
+                        Holder::Program(program) => format!("pid {}", program.id()),
+                    };
+                    let kept = remove_worktree(repo, lane, force)
+                        .expect_err("it went although a program holds it");
+                    assert_untouched(dir.path(), wt.path(), &kept);
+                    assert!(
+                        kept.contains("a program still has") && kept.contains(&named),
+                        "force {force}, submodules {submodules}: {}",
+                        kept.message()
+                    );
+                    holder.let_go();
+                    remove_worktree(repo, lane, force).unwrap();
+                    assert!(!wt.path().exists() && !is_listed(dir.path(), wt.path()));
+                }
+            }
+        }
+    }
+
+    /// The merge has happened and stands. Its worktree and branch stay, with the reason.
+    #[cfg(windows)]
+    #[test]
+    fn a_merge_whose_worktree_is_held_open_is_still_a_merge() {
+        let (dir, wt) = teardown_fixture(None);
+        let holder = Holder::file(wt.path());
+        let result = merge_and_teardown_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            false,
+            None,
+            &mut allow_all,
+        )
+        .expect("merged");
+        assert!(result.merged && !result.worktree_removed && !result.branch_deleted);
+        let why = result.removal_error.expect("why it stays");
+        assert!(why.contains("a program still has"), "{why}");
+        assert!(dir.path().join("feature.txt").exists(), "it landed");
+        assert!(wt.path().join("feature.txt").exists() && is_listed(dir.path(), wt.path()));
+        holder.let_go();
     }
 
     /// Moves the lane aside and stops there, as an app that dies would: the
@@ -19754,31 +20167,30 @@ some-future-field whatever
         assert!(teardown_entries(dir.path()).is_empty());
     }
 
-    /// 2. A worktree whose parent is read-only cannot be renamed out; it falls
-    ///    back to git's removal and leaves no aside or marker behind.
+    /// 2. A worktree whose parent is read-only cannot be renamed out, and Git could
+    ///    empty it but not remove it. It is kept whole, and nothing is left behind.
     #[cfg(unix)]
     #[test]
-    fn adv_a_read_only_parent_falls_back_and_leaves_nothing_behind() {
+    fn adv_a_worktree_in_a_read_only_folder_is_kept_whole() {
         use std::os::unix::fs::PermissionsExt;
         let (dir, _wt) = teardown_fixture(None);
         let parent = tempfile::tempdir().unwrap();
         let lane = parent.path().join("lane");
         add_lane_at(dir.path(), &lane, "ro-parent-lane");
         std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let files = |lane: &Path| std::fs::read_dir(lane).unwrap().count();
+        let before = files(&lane);
         let (result, asides) = remove_recording(dir.path(), &lane, true);
         std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        eprintln!(
-            "read-only parent: {result:?} asides={asides:?} dir={} listed={}",
-            lane.exists(),
-            is_listed(dir.path(), &lane)
-        );
+        let kept = result.expect_err("nothing in that folder can be removed");
+        assert!(kept.contains("could not be moved"), "{}", kept.message());
+        assert_eq!(files(&lane), before, "{}", kept.message());
+        assert!(is_listed(dir.path(), &lane), "{}", kept.message());
         assert!(
             asides.is_empty(),
             "renamed out of a read-only parent: {asides:?}"
         );
         assert!(teardown_entries(dir.path()).is_empty());
-        // Git's own removal (the unchanged fallback) unlists the lane before
-        // its rmdir fails: that half state is git's, as it was before the split.
     }
 
     /// 2/4. A read-only directory inside the worktree makes the delete fail
