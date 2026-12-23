@@ -145,10 +145,8 @@ fn read_tools_never_hand_a_caller_string_to_git_as_an_option() {
 #[cfg(unix)]
 mod marked {
     use super::*;
-    use crate::harness::host_route::tests::sent::{
-        recorder, recorder_unless, requests, HOST_ACTION, NOT_AN_AGENTS,
-    };
-    use crate::harness::sidecar::{bind_test_binary, test_serial};
+    use crate::harness::host_route::tests::sent::{recorder, requests, HOST_ACTION};
+    use crate::harness::sidecar::{bind_no_binary, bind_test_binary, test_serial};
     use std::path::Path;
 
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -373,11 +371,48 @@ mod marked {
         assert!(!root.join("pwned").exists());
     }
 
-    /// Undoing a whole operation moves branches the caller never named, so it is
-    /// never marked, forced or not, and Manvi's refusal changes nothing.
+    /// Asks to undo `op_ref`, plainly and forced, on a machine without a Manvi
+    /// and with one that would allow everything. Waylode itself says no each
+    /// time, before `state` changes and before anybody is asked.
+    fn refuses_to_undo(repo: &str, op_ref: &str, state: &dyn Fn() -> String) {
+        let serial = test_serial();
+        let before = state();
+        let harness = tempfile::tempdir().unwrap();
+        for installed in [false, true] {
+            let _binary = if installed {
+                bind_test_binary(&serial, recorder(harness.path(), HOST_ACTION))
+            } else {
+                bind_no_binary(&serial)
+            };
+            for force in [false, true] {
+                let answer = handle_tool_call(
+                    "waylode_checkpoint_restore",
+                    &json!({ "repo_path": repo, "op_snapshot_ref": op_ref, "force": force }),
+                );
+                let said = answer
+                    .expect_err("an agent undid a whole operation")
+                    .to_string();
+                assert!(said.contains("only a person may do it"), "{said}");
+                assert!(said.contains("HEAD moves"), "{said}");
+                assert!(!said.contains("git "), "{said}");
+                assert_eq!(state(), before);
+            }
+        }
+        assert_eq!(requests(harness.path()), Vec::<Value>::new());
+
+        let _binary = bind_no_binary(&serial);
+        let listed = handle_tool_call(
+            "waylode_checkpoint_restore",
+            &json!({ "repo_path": repo, "list_op_snapshots": true }),
+        )
+        .unwrap();
+        assert!(listed.to_string().contains(op_ref), "{listed}");
+    }
+
+    /// Undoing a whole operation moves branches the caller never named.
     #[test]
     fn undoing_a_whole_operation_is_left_to_a_person() {
-        let serial = test_serial();
+        let _serial = test_serial();
         let (dir, repo) = trusted_git_repo();
         let root = dir.path();
         std::fs::write(root.join(".git/info/exclude"), ".devcouncil/\n").unwrap();
@@ -391,30 +426,46 @@ mod marked {
         .unwrap();
         git(root, &["commit", "-q", "--allow-empty", "-m", "since"]);
         git(root, &["branch", "made-since"]);
-        let state = || git(root, &["for-each-ref"]) + &git(root, &["rev-parse", "HEAD"]);
-        let before = state();
-        let harness = tempfile::tempdir().unwrap();
-        // As the real one answers: `git switch` is anybody's, `update-ref` not.
-        let _binary = bind_test_binary(
-            &serial,
-            recorder_unless(harness.path(), HOST_ACTION, "update-ref", NOT_AN_AGENTS),
-        );
-        for force in [false, true] {
-            let answer = handle_tool_call(
-                "waylode_checkpoint_restore",
-                &json!({ "repo_path": repo, "op_snapshot_ref": snapshot.op_ref, "force": force }),
-            );
-            let said = format!("{answer:?}");
-            assert!(answer.is_err(), "{said}");
-            assert!(said.contains("only a person may do it"), "{said}");
-            assert_eq!(state(), before);
-        }
-        let sent = requests(harness.path());
-        assert!(!sent.is_empty());
-        assert!(
-            sent.iter().all(|r| r.get("host_argv").is_none()),
-            "{sent:?}"
-        );
+        refuses_to_undo(&repo, &snapshot.op_ref, &|| {
+            git(root, &["for-each-ref"]) + &git(root, &["rev-parse", "HEAD"])
+        });
+    }
+
+    /// The snapshot a restack records is one of these: the branches it moved are
+    /// not moved back for an agent, and a worktree that has one stays as it is.
+    #[test]
+    fn undoing_a_restack_is_left_to_a_person() {
+        let _serial = test_serial();
+        let (dir, repo) = trusted_git_repo();
+        let root = dir.path();
+        std::fs::write(root.join(".git/info/exclude"), ".devcouncil/\n").unwrap();
+        let empty = |at: &Path, name: &str| {
+            git(at, &["commit", "-q", "--allow-empty", "-m", name]);
+        };
+        // `two` on `one` on an earlier `main`, and `two` in a worktree.
+        git(root, &["switch", "-q", "-c", "one"]);
+        empty(root, "one");
+        git(root, &["switch", "-q", "main"]);
+        let lanes = tempfile::tempdir().unwrap();
+        let lane = lanes.path().join("two");
+        let at = lane.to_str().unwrap();
+        git(root, &["worktree", "add", "-q", "-b", "two", at, "one"]);
+        empty(&lane, "two");
+        empty(root, "landed");
+        let snapshot = crate::engine::GitWriter::record_op_snapshot(
+            &repo,
+            "waylode restack after landing into main",
+            None,
+            None,
+            &crate::engine::git_writer::OpAsk::default(),
+        )
+        .unwrap();
+        git(root, &["branch", "-f", "one", "main"]);
+        git(&lane, &["reset", "-q", "--hard", "main"]);
+        empty(&lane, "two again");
+        refuses_to_undo(&repo, &snapshot.op_ref, &|| {
+            git(root, &["for-each-ref"]) + &git(&lane, &["status", "-b", "--porcelain"])
+        });
     }
 
     /// A landed batch deletes its branches with `branch -D`, which Manvi gets as

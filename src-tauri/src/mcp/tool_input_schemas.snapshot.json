@@ -1752,7 +1752,7 @@
         "type": "boolean"
       },
       "op_snapshot_ref": {
-        "description": "Op snapshot ref (refs/gitpulse/ops/<seq>) or numeric seq to atomically undo via CAS (at most 256 bytes, UTF-8)",
+        "description": "Always refused: undoing a whole operation is left to a person, in the Waylode app under HEAD moves (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"

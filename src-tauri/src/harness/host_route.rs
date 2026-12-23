@@ -33,11 +33,12 @@ pub(crate) const FORCE_IN_APP: &str =
     "Forcing this skips a check for unsaved work, so only a person may do it. It can be done in \
      the Waylode app.";
 
-/// What a refusal adds to undoing a whole operation, which moves and deletes
-/// branches an agent did not name.
+/// The answer to an agent that asks to undo a whole operation, which moves and
+/// deletes branches it did not name. Waylode's own, so it needs no Manvi.
 pub(crate) const UNDO_IN_APP: &str =
-    "Undoing a whole operation moves every branch back and deletes the ones made since, so only a \
-     person may do it. It can be done in the Waylode app, in the reflog's list of snapshots.";
+    "Undoing a whole operation moves every branch and tag back and deletes the ones made since, so \
+     only a person may do it. Nothing was changed. It can be done in the Waylode app: open Graph, \
+     then HEAD moves, then Agent ops.";
 
 /// Permission to tell Manvi that a command is Waylode's own. Its fields are
 /// private and nothing outside this module builds one.

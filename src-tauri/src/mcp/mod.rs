@@ -2516,7 +2516,7 @@ tool_args! {
             "Overwrite uncommitted changes in the worktree (default false)",
         ),
         op_snapshot_ref: Option<String> = Spec::bytes(
-            "Op snapshot ref (refs/gitpulse/ops/<seq>) or numeric seq to atomically undo via CAS",
+            "Always refused: undoing a whole operation is left to a person, in the Waylode app under HEAD moves",
             1,
             256,
         ),
@@ -5637,8 +5637,8 @@ fn build_tools() -> Vec<Value> {
         ),
         destructive_tool(
             "waylode_checkpoint_restore",
-            "Restore a turn checkpoint or undo a Git op snapshot",
-            "Restore a worktree's tracked tree and index to a refs/gitpulse/turns/... turn checkpoint (recording a pre-restore op snapshot first), list recent refs/gitpulse/ops/* op snapshots (list_op_snapshots: true), or undo a whole op snapshot (op_snapshot_ref), which moves every branch and which Manvi leaves to a person in the Waylode app. Refuses dirty worktrees unless force: true",
+            "Restore a turn checkpoint or list Git op snapshots",
+            "Restore a worktree's tracked tree and index to a refs/gitpulse/turns/... turn checkpoint (recording a pre-restore op snapshot first), or list recent refs/gitpulse/ops/* op snapshots (list_op_snapshots: true). Undoing a whole operation from one moves every branch, so Waylode refuses it here, with or without force: a person does it in the Waylode app, under HEAD moves. Refuses dirty worktrees unless force: true",
             CheckpointRestoreArgs::properties(),
             &CheckpointRestoreArgs::required(),
             json!({
@@ -5646,7 +5646,7 @@ fn build_tools() -> Vec<Value> {
                 "properties": {
                     "ok": { "type": "boolean" },
                     "repo_path": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["turn_checkpoint_restore", "op_snapshot_list", "op_snapshot_undo"] },
+                    "mode": { "type": "string", "enum": ["turn_checkpoint_restore", "op_snapshot_list"] },
                     "restore": { "type": ["object", "null"] },
                     "op_snapshots": { "type": ["array", "null"] },
                     "op_undo": { "type": ["object", "null"] }
@@ -10503,10 +10503,16 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
 }
 
 fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> {
+    let list = a.list_op_snapshots.unwrap_or(false);
+    let undo = a.op_snapshot_ref.as_deref().unwrap_or_default().trim();
+    if !list && !undo.is_empty() {
+        // Forced or not, and before anything is read.
+        return Err(crate::harness::host_route::UNDO_IN_APP.to_string());
+    }
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
 
-    if a.list_op_snapshots.unwrap_or(false) {
+    if list {
         let list = crate::engine::GitWriter::list_op_snapshots(&a.repo_path, 25)
             .map_err(CommandError::into_message)?;
         return Ok(json!({
@@ -10521,41 +10527,6 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
 
     let force = a.force.unwrap_or(false);
     let route = HostRoute::tool(McpTool::CheckpointRestore, force);
-    if let Some(op_ref) = a
-        .op_snapshot_ref
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let seq_str = op_ref.strip_prefix("refs/gitpulse/ops/").unwrap_or(op_ref);
-        let seq: u64 = seq_str
-            .parse()
-            .map_err(|_| format!("invalid op_snapshot_ref {op_ref:?}: expected refs/gitpulse/ops/<seq> or numeric seq"))?;
-        let mut plan = crate::engine::GitWriter::prepare_op_undo(&a.repo_path, seq)
-            .map_err(CommandError::into_message)?;
-        plan.confirm_dirty = force;
-        let repo_for_gate = a.repo_path.clone();
-        let outcome = crate::engine::GitWriter::undo_op_snapshot_with_gate(
-            &a.repo_path,
-            &plan,
-            &mut |argv| {
-                // Never marked, forced or not: see UNDO_IN_APP.
-                HostRoute::PersonsOwn(crate::harness::host_route::UNDO_IN_APP)
-                    .guard(&repo_for_gate, argv)
-                    .map(|_| ())
-                    .map_err(CommandError::plain)
-            },
-        )
-        .map_err(CommandError::into_message)?;
-        return Ok(json!({
-            "ok": true,
-            "repo_path": a.repo_path,
-            "mode": "op_snapshot_undo",
-            "restore": Value::Null,
-            "op_snapshots": Value::Null,
-            "op_undo": outcome,
-        }));
-    }
 
     let Some(raw_cp) = a
         .checkpoint_ref
@@ -10563,9 +10534,7 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return Err(
-            "pass one of checkpoint_ref, op_snapshot_ref, or list_op_snapshots: true".to_string(),
-        );
+        return Err("pass checkpoint_ref or list_op_snapshots: true".to_string());
     };
     let wt_path = a.worktree_path.as_deref().unwrap_or(&a.repo_path);
     let full_ref = if raw_cp.starts_with("refs/gitpulse/turns/") {

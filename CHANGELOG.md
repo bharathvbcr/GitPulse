@@ -256,7 +256,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   what it did if a later step fails. Each branch or tag that goes back or is deleted
   keeps a backup under `refs/gitpulse/backups/`. Protected and locked-in branches stay
   where they are, and so do branches another worktree has checked out. Over MCP,
-  undoing a whole operation is left to a person; restoring a checkpoint works.
+  Waylode refuses to undo a whole operation, also when Manvi is not installed: a person
+  does that in the app. Listing the snapshots and restoring a checkpoint work.
 
 - **A merged lane is no longer removed by force over MCP.** Git itself keeps the
   worktree if there is anything unsaved or a submodule in it. The merge still counts,

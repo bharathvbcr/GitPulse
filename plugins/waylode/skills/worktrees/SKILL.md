@@ -24,7 +24,7 @@ Use Waylode's worktree tools instead of raw `git worktree` / `git rebase` plumbi
 | `waylode_worktree_commit` | write | Scoped, secret-gated commit inside a worktree without shelling out to raw git |
 | `waylode_worktree_prune` | write, destructive | 6-point verified worktree removal (`dry_run: true` first; honours locks, claims, and live sessions) |
 | `waylode_turn_checkpoints` | read | List per-turn worktree snapshots or read a bounded patch by `id` |
-| `waylode_checkpoint_restore` | write, destructive | Restore a worktree from a turn checkpoint or list/undo pre-op git snapshots |
+| `waylode_checkpoint_restore` | write, destructive | Restore a worktree from a turn checkpoint or list pre-op git snapshots |
 | `waylode_merge_conflicts` | read | Pairwise ODB-quarantined merge-conflict matrix across all worktrees |
 | `waylode_provenance` | read | Verification freshness (`verified`, `confidence`, `verification.verdict`) and base relation |
 | `waylode_stack_info` | read | Inspect branch stack parent/child topology and ahead/behind counts |
@@ -54,13 +54,13 @@ Prefer `waylode_worktree_commit` over raw `git add`/`git commit`:
 - Use `amend: true` only on unpushed local commits you own and never on a locked-in branch.
 - Returns `commit_sha`, `staged_paths`, and `output`.
 
-## 3. Turn checkpoints and pre-op undo
+## 3. Turn checkpoints and pre-op snapshots
 
 1. **Inspect checkpoints (`waylode_turn_checkpoints`):**
    - Read-only. Lists captured turn snapshots for a worktree (or pass `id` for a bounded patch). If `omissions.untracked_omitted > 0`, the snapshot is partial — report that before restoring.
-2. **Restore or undo (`waylode_checkpoint_restore`, destructive):**
-   - **List pre-op git snapshots:** call with `list_op_snapshots: true` first to inspect available `refs/gitpulse/ops/*` snapshots.
-   - **Undo a git mutation:** pass `op_snapshot_ref` (and optional `worktree_path`).
+2. **Restore or list (`waylode_checkpoint_restore`, destructive):**
+   - **List pre-op git snapshots:** call with `list_op_snapshots: true` to inspect available `refs/gitpulse/ops/*` snapshots.
+   - **Undoing a whole operation is left to a person.** `op_snapshot_ref` is refused, with or without `force`: it would move every branch and tag back and delete the ones made since. Tell the user which snapshot you mean; they undo it in the Waylode app under Graph › HEAD moves › Agent ops.
    - **Restore a turn checkpoint:** pass `checkpoint_ref` and `worktree_path`. Never pass `force: true` without telling the user what dirty edits will be overwritten and getting their confirmation.
 
 ## 4. Branch stacks and restacking
