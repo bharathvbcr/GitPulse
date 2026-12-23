@@ -669,9 +669,9 @@ fn scan_trailer_sessions(
 /// commit on [`SESSION_NOTES_REF`], so opening a repository does not put one
 /// commit per note in front of whoever runs `git log --all`.
 ///
-/// What has a note by now keeps it. `fast-import` moves the ref only when it is
-/// still where the commit started, so a note another process records in between
-/// makes this fail instead of being lost.
+/// What has a note by now keeps it, another program's included: when the notes
+/// move underneath, this starts over once and then leaves the rest to the next
+/// run.
 fn write_trailer_sessions(
     repo: &Path,
     mut report: TrailerHydrationReport,
@@ -684,23 +684,58 @@ fn write_trailer_sessions(
     let _guard = repo_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let existing = noted_commits(repo, SESSION_NOTES_REF)?;
-    let committer = crate::engine::git_cli::git_text(repo, &["var", "GIT_COMMITTER_IDENT"])?;
+    for _ in 0..2 {
+        let tip = session_notes_tip(repo)?;
+        if let Some(written) = add_trailer_notes(repo, tip.as_deref(), found)? {
+            report.hydrated += written;
+            report.skipped_existing += found.len() - written;
+            return Ok(report);
+        }
+    }
+    log::info!(
+        target: "provenance",
+        "session notes of {} are being written by another program; trailers wait for the next run",
+        repo.display()
+    );
+    Ok(report)
+}
+
+/// The commit [`SESSION_NOTES_REF`] is at, `None` when there is none yet.
+fn session_notes_tip(repo: &Path) -> Result<Option<String>, CommandError> {
+    let args = ["for-each-ref", "--format=%(objectname)", SESSION_NOTES_REF];
+    let listed = crate::engine::git_cli::git_text(repo, &args)?;
+    Ok(listed.lines().next().map(str::to_string))
+}
+
+/// Adds the notes `tip` does not have in one commit on top of it, and returns
+/// their number. `None` when the ref is no longer at `tip`: `fast-import` then
+/// leaves it alone. Both the listing and the parent are `tip` itself, never the
+/// ref's name, so nothing recorded in between can be overwritten.
+fn add_trailer_notes(
+    repo: &Path,
+    tip: Option<&str>,
+    found: &[(String, SessionEpisodeNote)],
+) -> Result<Option<usize>, CommandError> {
+    use crate::engine::git_cli::git_text;
+    let listed = match tip {
+        Some(tip) => git_text(repo, &["ls-tree", "-r", "--name-only", tip])?,
+        None => String::new(),
+    };
+    // Git spreads many notes over folders: `ab/cdef...` is the note of `abcdef...`.
+    let existing: std::collections::HashSet<String> =
+        listed.lines().map(|path| path.replace('/', "")).collect();
+    let committer = git_text(repo, &["var", "GIT_COMMITTER_IDENT"])?;
     let words = "Notes added by Waylode from commit trailers\n";
     let mut stream = format!(
         "commit {SESSION_NOTES_REF}\ncommitter {}\ndata {}\n{words}",
         committer.trim(),
         words.len()
     );
-    if !existing.is_empty() {
-        stream.push_str(&format!("from {SESSION_NOTES_REF}^0\n"));
+    if let Some(tip) = tip {
+        stream.push_str(&format!("from {tip}\n"));
     }
     let mut written = 0;
-    for (sha, note) in found {
-        if existing.contains_key(sha) {
-            report.skipped_existing += 1;
-            continue;
-        }
+    for (sha, note) in found.iter().filter(|(sha, _)| !existing.contains(sha)) {
         let mut hydrated = note.clone();
         hydrated.attribution = Some(ATTRIBUTION_TRAILER.to_string());
         hydrated.window_ms = None;
@@ -712,22 +747,24 @@ fn write_trailer_sessions(
         written += 1;
     }
     if written == 0 {
-        return Ok(report);
+        return Ok(Some(0));
     }
     let run = git_captured_with_stdin(
         repo,
         &["fast-import", "--quiet", "--date-format=raw"],
         stream.as_bytes(),
     )?;
-    if !run.success || run.incomplete.is_some() {
-        return Err(format!(
-            "git fast-import of session notes failed: {}",
-            String::from_utf8_lossy(&run.stderr).trim()
-        )
-        .into());
+    if run.success && run.incomplete.is_none() {
+        return Ok(Some(written));
     }
-    report.hydrated += written;
-    Ok(report)
+    if session_notes_tip(repo)?.as_deref() != tip {
+        return Ok(None);
+    }
+    Err(format!(
+        "git fast-import of session notes failed: {}",
+        String::from_utf8_lossy(&run.stderr).trim()
+    )
+    .into())
 }
 
 /// Reads a verification note for a commit. See [`read_note`] for what each
@@ -4842,6 +4879,46 @@ mod batch_tests {
         let kept = read_session_note(repo.as_str(), &sha).unwrap().unwrap();
         assert_eq!(kept.session_id, "sess-recorded");
         assert_eq!(kept.attribution.as_deref(), Some("recorded"));
+    }
+
+    /// Another program does not take this process's lock.
+    #[test]
+    fn a_note_added_between_the_listing_and_the_write_is_kept() {
+        let repo = Repo::new(1);
+        let first = trailer_commit(&repo, "one.txt", "sess-one");
+        let second = trailer_commit(&repo, "two.txt", "sess-two");
+        let (report, found) = scan_trailer_sessions(repo.path(), 10).unwrap();
+        assert_eq!(found.len(), 2);
+        let mut recorded = found[0].1.clone();
+        recorded.attribution = None;
+        recorded.session_id = "sess-recorded".into();
+
+        // The ref appears, then moves, after `tip` was read.
+        for (sha, tip) in [&first, &second].into_iter().zip([None, Some(())]) {
+            let tip = tip.and_then(|()| session_notes_tip(repo.path()).unwrap());
+            write_session_note(repo.as_str(), sha, &recorded).unwrap();
+            let now = repo.rev(SESSION_NOTES_REF);
+            let wrote = add_trailer_notes(repo.path(), tip.as_deref(), &found).unwrap();
+            assert_eq!(wrote, None, "the ref moved");
+            assert_eq!(repo.rev(SESSION_NOTES_REF), now);
+            let kept = read_session_note(repo.as_str(), sha).unwrap().unwrap();
+            assert_eq!(kept.session_id, "sess-recorded");
+        }
+        let report = write_trailer_sessions(repo.path(), report, &found).unwrap();
+        assert_eq!((report.hydrated, report.skipped_existing), (0, 2));
+    }
+
+    #[test]
+    fn trailers_are_noted_on_a_notes_ref_that_holds_no_note() {
+        let repo = Repo::new(1);
+        let sha = trailer_commit(&repo, "one.txt", "sess-one");
+        repo.git(&["notes", "--ref", SESSION_NOTES_REF, "add", "-m", "x", &sha]);
+        repo.git(&["notes", "--ref", SESSION_NOTES_REF, "remove", &sha]);
+
+        let report = hydrate_trailer_session_notes(repo.as_str(), None).unwrap();
+        assert_eq!(report.hydrated, 1);
+        let read = read_session_note(repo.as_str(), &sha).unwrap().unwrap();
+        assert_eq!(read.session_id, "sess-one");
     }
 }
 
