@@ -269,6 +269,24 @@ jobs:
           path: lcov.info
           if-no-files-found: error
 
+      # The two crates do not fit on the runner's disk together: the linker of the
+      # second one ended with a bus error at 0 MB free. What takes the room are
+      # src-tauri's own test programs, which its report no longer needs. The
+      # dependencies stay, for the cache.
+      - name: Make Room for the Worktree Crate
+        if: ${{ !cancelled() }}
+        run: |
+          df -h /
+          built=src-tauri/target/llvm-cov-target
+          if [ -d "$built/debug/build/waylode" ]; then
+            rm -rf "$built/debug/build/waylode"
+          else
+            echo "No test programs under $built/debug/build/waylode: removing all of $built"
+            rm -rf "$built"
+          fi
+          find src-tauri/target -name '*.profraw' -delete
+          df -h /
+
       - name: Generate Worktree Crate Coverage (LCOV + summary)
         if: ${{ !cancelled() }}
         run: |

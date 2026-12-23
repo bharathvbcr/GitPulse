@@ -291,6 +291,25 @@ describe("check:workflows", () => {
     expect(coverage).toMatch(/toolchain:\s*nightly-\d{4}-\d{2}-\d{2}/);
   });
 
+  // Both instrumented builds together filled the runner's disk. The first one's test
+  // programs may go only when its report and summary are written, checked and uploaded.
+  it("makes room between the two Rust coverage builds, after the first report is safe", () => {
+    const coverage = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
+      "utf8",
+    );
+    const at = (step: string) => {
+      const index = coverage.indexOf(`- name: ${step}\n`);
+      expect(index, step).toBeGreaterThan(0);
+      return index;
+    };
+    const room = at("Make Room for the Worktree Crate");
+    for (const step of ["Generate Rust Coverage (LCOV + summary)", "Enforce Coverage Floors and Validate LCOV", "Upload Rust Coverage Artifact"]) {
+      expect(at(step), step).toBeLessThan(room);
+    }
+    expect(room).toBeLessThan(at("Generate Worktree Crate Coverage (LCOV + summary)"));
+  });
+
   // The release gate refuses a commit unless this job is green on its push run, so a
   // limit the job can overrun is a limit nothing can release through. Measured on
   // 15 runs on 2026-12-03/04 that reached the Rust step: 8 finished green in 77-89
