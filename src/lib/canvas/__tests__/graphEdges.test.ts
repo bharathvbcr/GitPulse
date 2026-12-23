@@ -182,12 +182,34 @@ describe("collectLongEdges", () => {
     expect(collectLongEdges(rows, 60)).toBe(first);
   });
 
-  it("refuses a second threshold for the same payload instead of serving a stale cache", () => {
-    // Every production caller shares LOOKBACK_ROWS; a divergent threshold
-    // would silently return edges computed for the OTHER boundary, so the
-    // cache fails closed and loud.
-    const rows = rowsWith([conn({ to_row_offset: 100 })]);
-    collectLongEdges(rows, 60);
-    expect(() => collectLongEdges(rows, 30)).toThrow(/threshold/);
+  it("keys the memoization cache on (rows, lookbackRows, rowOffset, totalRows)", () => {
+    const rows = rowsWith([
+      conn({ to_row_offset: 40 }),
+      conn({ to_row_offset: 300 }),
+    ]);
+    const at60Default = collectLongEdges(rows, 60);
+    expect(at60Default).toEqual([]);
+    expect(collectLongEdges(rows, 60)).toBe(at60Default);
+
+    // Changing lookbackRows computes a fresh entry without serving stale edges.
+    const at30Default = collectLongEdges(rows, 30);
+    expect(at30Default).toEqual([
+      { child: 3, target: 43, fromLane: 0, toLane: 1, colorIndex: 2, isMerge: false },
+    ]);
+    expect(collectLongEdges(rows, 30)).toBe(at30Default);
+
+    // Changing totalRows exposes bottom-exiting long edges past rows.length.
+    const at60Total500 = collectLongEdges(rows, 60, 500, 0);
+    expect(at60Total500).toEqual([
+      { child: 3, target: 303, fromLane: 0, toLane: 1, colorIndex: 2, isMerge: false },
+    ]);
+    expect(collectLongEdges(rows, 60, 500, 0)).toBe(at60Total500);
+
+    // Changing rowOffset validates absolute targets against totalRows and caches separately.
+    const at60Offset250 = collectLongEdges(rows, 60, 500, 250);
+    expect(at60Offset250).toEqual([]); // 250 + 3 + 300 = 553 >= 500
+    expect(collectLongEdges(rows, 60, 600, 250)).toEqual([
+      { child: 3, target: 303, fromLane: 0, toLane: 1, colorIndex: 2, isMerge: false },
+    ]);
   });
 });
