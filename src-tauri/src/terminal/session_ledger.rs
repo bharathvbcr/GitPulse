@@ -5690,7 +5690,7 @@ mod tests {
             .collect();
         fs::write(dir.path().join(SESSION_LEDGER_FILE), lines.join("\n")).unwrap();
 
-        let ledger = SessionLedger::open(&dir.path().join(SESSION_LEDGER_DB_FILE));
+        let ledger = SessionLedger::open(dir.path().join(SESSION_LEDGER_DB_FILE));
         let state = ledger.state.read().unwrap();
         let kept: Vec<(&str, &str)> = state
             .entries
