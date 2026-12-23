@@ -1389,6 +1389,45 @@ fn a_landing_refused_at_any_question_changes_nothing() {
     assert_eq!(git(&sibling, &["status", "--porcelain"]), "");
 }
 
+/// Somebody switches a checkout while Manvi is asked: away from the target,
+/// where the landing would be staged on another branch, or to it, where the
+/// checkout would stay behind.
+#[test]
+fn a_landing_stops_when_other_checkouts_have_the_target_after_the_question() {
+    let (dir, _sibling_dir, sibling, _lane_dir, lane) = sibling_fixture();
+    let repo = dir.path();
+    let tip = || git(repo, &["rev-parse", "refs/heads/integ"]);
+    let before = tip();
+    let away: (&Path, &[&str]) = (&sibling, &["switch", "-q", "-c", "elsewhere"]);
+    let to: (&Path, &[&str]) = (repo, &["switch", "-q", "integ"]);
+    for (checkout, switch) in [away, to] {
+        let mut switched = false;
+        let error = merge(repo, &lane, "integ", false, &mut |argv| {
+            if !switched && argv.iter().any(|word| *word == "refs/heads/integ") {
+                git(checkout, switch);
+                switched = true;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(switched);
+        assert!(
+            format!("{error:?}").contains("integ changed while"),
+            "{error:?}"
+        );
+        assert_eq!(tip(), before);
+        assert_eq!(git(checkout, &["status", "--porcelain"]), "");
+        assert!(!checkout.join("y.txt").exists());
+        assert!(lane.exists() && branch_exists(repo, "feature-y"));
+    }
+    assert!(
+        merge(repo, &lane, "integ", false, &mut allow_all)
+            .unwrap()
+            .worktree_removed
+    );
+    assert!(repo.join("y.txt").exists());
+}
+
 /// The gate stops answering as soon as the branch has moved. The landing is
 /// whole all the same, only the lane stays, and the retry takes it away.
 #[test]

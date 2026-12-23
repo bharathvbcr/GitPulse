@@ -2049,13 +2049,13 @@ pub(crate) fn land_verified(
     let reads = trees
         .as_ref()
         .map(|(old_tree, new_tree)| (read_tree(old_tree, new_tree), read_tree(new_tree, old_tree)));
-    let safe_to_move = || match &trees {
+    let safe_to_move = |checkout: &CheckoutTouch| match &trees {
         Some((old_tree, new_tree)) => {
             refuse_unsafe_holders(repo, target, old_tree, new_tree, checkout)
         }
         None => Ok(()),
     };
-    safe_to_move()?;
+    safe_to_move(checkout)?;
     if trees.is_none() {
         // Nothing to move: the target has it. Its checkouts must have it too.
         let behind = crate::engine::left_behind::checkout_left_behind(repo, target, target_sha)
@@ -2092,8 +2092,23 @@ pub(crate) fn land_verified(
         }
     }
 
-    // Asking can take a while, so the checkouts are looked at once more.
-    safe_to_move()?;
+    // Asking can take a while, so the checkouts are looked at once more. One
+    // that is on another branch by now would get this landing staged there, and
+    // one that came to the target would stay behind.
+    if trees.is_some() {
+        let now = checkout_holders_for_target(repo, target)?;
+        let paths = |touch: &CheckoutTouch| -> std::collections::BTreeSet<PathBuf> {
+            touch.holders.iter().map(|h| h.path.clone()).collect()
+        };
+        if paths(&now) != paths(checkout) {
+            return Err(refused_text(format!(
+                "{} {branch} was being integrated: other checkouts have it now, so nothing was \
+                 written to refs/heads/{target}. Try again.",
+                target_changed(target)
+            )));
+        }
+        safe_to_move(&now)?;
+    }
     let mut pre_digests = Vec::with_capacity(followers.len());
     if let Some((old_tree, _)) = &trees {
         for Follower { holder, .. } in &followers {
