@@ -17,7 +17,7 @@ export interface MissingCoveragePipeline {
   toolReady: boolean;
   toolDetail: string;
   durationHint: string;
-  /** Rust workspace and Go module commands are cumulative; other ecosystem commands are alternatives. */
+  /** The scanner's `command_mode`: every step in order, or alternatives. */
   mode: "all" | "first_success";
   steps: CoveragePipelineStep[];
 }
@@ -28,12 +28,24 @@ function stringCommands(value: unknown): string[] {
 }
 
 /**
- * Rust workspace and Go module commands are cumulative (every module must
- * run). Other ecosystems expose alternative runners, so the pipeline stops
- * at the first success.
+ * Whether a family's commands must all run, in order.
+ *
+ * The scanner says so in `command_mode`, and that wins. This used to be
+ * inferred from the family name alone and listed only Rust and Go, so the
+ * C/C++ plan — configure, build, test, gcovr, each needing the one before —
+ * ran as four alternatives and stopped after `cmake -S` succeeded, having
+ * produced no report. The name is now only the fallback for a payload that
+ * carries no usable mode (a report cached before the field existed).
  */
-export function coverageCommandsAreCumulative(family: string): boolean {
-  return family === "rust" || family === "go";
+export function coverageCommandsAreCumulative(
+  family: CoverageFamilyStatus | string | null | undefined,
+): boolean {
+  if (family && typeof family === "object") {
+    if (family.command_mode === "all") return true;
+    if (family.command_mode === "first_success") return false;
+    return coverageCommandsAreCumulative(family.family);
+  }
+  return family === "rust" || family === "go" || family === "native";
 }
 
 /**
@@ -112,7 +124,8 @@ export interface CoverageFamilyView {
   /**
    * Generate commands offered as individual chips. Empty unless the toolchain
    * is ready — an individual command cannot stand in for a pipeline whose
-   * first step installs the tool it needs.
+   * first step installs the tool it needs. Empty too for the C/C++ pipeline,
+   * whose steps each need the one before: `ctest` alone has no build to test.
    */
   commands: string[];
   /** Why this family is not ready, whether or not anything is runnable. */
@@ -145,6 +158,11 @@ export function coverageFamilyViews(
     const toolDetail =
       !toolReady && typeof family.tool_detail === "string" ? family.tool_detail : "";
 
+    // Rust and Go are cumulative too, but each of their commands measures one
+    // workspace or module and stands alone. Only the native steps are a chain.
+    const stepsDependOnEachOther =
+      name === "native" && generate.length > 1 && coverageCommandsAreCumulative(family);
+
     let pipeline: MissingCoveragePipeline | null = null;
     if (!found && generate.length > 0) {
       const setup = toolReady ? [] : setupCoverageCommands(family);
@@ -154,7 +172,7 @@ export function coverageFamilyViews(
         toolReady,
         toolDetail,
         durationHint,
-        mode: coverageCommandsAreCumulative(name) ? "all" : "first_success",
+        mode: coverageCommandsAreCumulative(family) ? "all" : "first_success",
         steps: [
           ...setup.map((command) => ({ family: name, command, kind: "setup" as const })),
           ...generate.map((command) => ({ family: name, command, kind: "generate" as const })),
@@ -168,7 +186,7 @@ export function coverageFamilyViews(
       label: coverageFamilyRunLabel(name),
       found,
       pipeline,
-      commands: !found && toolReady ? generate : [],
+      commands: !found && toolReady && !stepsDependOnEachOther ? generate : [],
       toolDetail,
       durationHint,
     });
