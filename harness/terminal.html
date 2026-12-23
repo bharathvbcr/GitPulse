@@ -2736,35 +2736,56 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // (This page cannot drag a native window, so the same two things are driven: the
           // box and the events a real drag delivers beside it.)
           tabs()[0].click(); await wait(250);
-          root.style.maxWidth = "1300px"; await wait(360);
-          let mark = resizeLog.length;
-          // The grid the PTY held at the start of the gesture, and the screen that drew it.
-          // The settled tell is checked against these, not a fixed column count: a cell is
-          // 6 px in Consolas on Windows and wider on macOS, so a count tuned on one is
-          // wrong on the other.
-          const startPanel = shownPanels()[0];
-          const startScreen = boxOf(startPanel).querySelector(".xterm-screen").offsetWidth;
-          const started = performance.now();
-          let frames = 0;
-          for (let x = 1300; x >= 700; x -= 12) {
-            root.style.maxWidth = `${x}px`;
-            window.dispatchEvent(new Event("resize"));
-            await frame(); frames++;
-          }
-          const during = since(mark).length;
-          await wait(300);
-          const told = since(mark);
-          check(`a window live-resize tells no PTY while it is moving (${during} resizes in ${frames} frames, ${Math.round(performance.now() - started)} ms)`, () => during === 0);
+          const { FIT_WINDOW_SETTLE_MS, FIT_BURST_QUIET_MS } = await import("../src/lib/terminal/fitSchedule.ts");
+          const LATE_MS = Math.min(FIT_WINDOW_SETTLE_MS, FIT_BURST_QUIET_MS);
+          /** One drag, an event per frame. `lateAt`: that frame comes late while the page is free, as on a busy machine. */
+          const liveDrag = async (lateAt = -1) => {
+            root.style.maxWidth = "1300px"; await wait(360);
+            const mark = resizeLog.length;
+            // The grid the PTY held at the start of the gesture, and the screen that drew it.
+            // The settled tell is checked against these, not a fixed column count: a cell is
+            // 6 px in Consolas on Windows and wider on macOS, so a count tuned on one is
+            // wrong on the other.
+            const startScreen = boxOf(shownPanels()[0]).querySelector(".xterm-screen").offsetWidth;
+            const started = performance.now(), gaps = [];
+            let last = started;
+            for (let x = 1300; x >= 700; x -= 12) {
+              root.style.maxWidth = `${x}px`;
+              window.dispatchEvent(new Event("resize"));
+              if (gaps.length === lateAt) await wait(LATE_MS * 2.5);
+              await frame();
+              const now = performance.now(); gaps.push(now - last); last = now;
+            }
+            const during = since(mark).length, ms = Math.round(performance.now() - started);
+            await wait(300);
+            return { mark, startScreen, told: since(mark), during, ms, frames: gaps.length, longest: Math.round(Math.max(...gaps)), late: gaps.filter((gap) => gap >= LATE_MS).length };
+          };
+          // Events that stay away for LATE_MS end the gesture by the product's own rule, and the PTY hears
+          // the size of that moment. A drag with such a frame says nothing about a steady one: it is done
+          // again, and when none was steady the check fails. It does not pass on what it could not see.
+          const drags = [await liveDrag()];
+          while (drags.at(-1).late && drags.length < 3) drags.push(await liveDrag());
+          const { mark: dragMark, startScreen, told, during, late, longest, frames, ms } = drags.at(-1);
+          report.liveResize = drags.map((drag) => ({ during: drag.during, late: drag.late, longest: drag.longest, ms: drag.ms }));
+          check(late
+            ? `a window live-resize couldn't be judged: frames stalled in all ${drags.length} drags (longest ${drags.map((drag) => drag.longest).join(", ")} ms, the limit is ${LATE_MS})`
+            : `a window live-resize tells no PTY while it is moving (${during} resizes in ${frames} frames, ${ms} ms, longest ${longest} ms, drag ${drags.length})`, () => !late && during === 0);
           const settledScreen = boxOf(shownPanels()[0]).querySelector(".xterm-screen").offsetWidth;
-          const startCols = told.length ? resizeLog.slice(0, mark).filter((row) => row.id === told[0].id).at(-1)?.cols : undefined;
+          const startCols = told.length ? resizeLog.slice(0, dragMark).filter((row) => row.id === told[0].id).at(-1)?.cols : undefined;
           const expectedCols = startCols && startScreen ? startCols * settledScreen / startScreen : NaN;
           check(`and tells the visible session once, after it settles, at the settled width (${JSON.stringify(told)}; ${startCols} cols on a ${startScreen}px screen at the start, so ${expectedCols.toFixed(1)} on the settled ${settledScreen}px)`, () => told.length === 1 && Math.abs(told[0].cols - expectedCols) <= 1.5);
           const box = boxOf(shownPanels()[0]), screen = box.querySelector(".xterm-screen");
           check(`the last width of the live-resize is fitted at its end (gap ${(box.clientWidth - screen.offsetWidth).toFixed(1)} px)`, () => box.clientWidth - screen.offsetWidth < 30);
           restoreRoot(); await wait(360);
 
+          // What a person on a busy machine gets: a size more per late frame at the most, and the right one last.
+          const stalled = await liveDrag(25);
+          check(`a live-resize with a late frame ends at the right size, with no more sizes told than late frames and the last (${JSON.stringify(stalled.told.map((row) => row.cols))}; ${stalled.late} late, longest ${stalled.longest} ms)`,
+            () => stalled.late >= 1 && stalled.told.length >= 1 && stalled.told.length <= stalled.late + 1 && stalled.told.at(-1).cols === told.at(-1)?.cols);
+          restoreRoot(); await wait(360);
+
           // The font-size slider: one input event per step, each a new cell size.
-          mark = resizeLog.length;
+          let mark = resizeLog.length;
           for (let size = 12; size <= 20; size++) { interfaceStore.setTerminalFontSize(size); await wait(30); }
           const duringFont = since(mark).length;
           await wait(300);
