@@ -46,15 +46,21 @@ describe("sync-release-train-contracts", () => {
         expectedVersion: "1.0.1",
         expectedManifestDigest: upMan.digest,
         expectedSchemaVersionsDigest: upMan.files["schema-versions/v1.json"],
+        expectedReleaseTrainDigest: upMan.files["release-train/v1.json"],
       });
 
       expect(res.ok).toBe(true);
       expect(res.version).toBe("1.0.1");
       expect(res.digest).toBe(upMan.digest);
+      expect(res.release_train_digest).toBe(upMan.files["release-train/v1.json"]);
       expect(res.updated).toContain("packages/shared-contracts/manifest.json");
+      expect(res.updated).toContain("protocols/release-train/v1.json");
       expect(
         sha256Hex(fs.readFileSync(path.join(consumer, "protocols/schema-versions/v1.json"))),
       ).toBe(upMan.files["schema-versions/v1.json"]);
+      expect(
+        sha256Hex(fs.readFileSync(path.join(consumer, "protocols/release-train/v1.json"))),
+      ).toBe(upMan.files["release-train/v1.json"]);
 
       expect(() =>
         syncSharedContracts({

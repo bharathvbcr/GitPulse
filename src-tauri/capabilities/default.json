@@ -499,6 +499,7 @@
     "allow-cmd-worktree-merge-teardown",
     "allow-cmd-worktree-merge-batch",
     "allow-cmd-worktree-merge-queue-plan",
+    "allow-cmd-land-queue-status",
     "allow-cmd-worktree-routes",
     "allow-cmd-worktree-send-message",
     "allow-cmd-worktree-task",
