@@ -13,6 +13,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Terminals run on Waylode's own engine, written in Rust.** It reads the
+  output, keeps the history and draws on its own thread, so a busy program holds
+  up the window less. It is the default for new terminals. **Settings →
+  Appearance → Rust terminal engine** turns it off, and terminals opened after
+  that use xterm.js again. Waylode also uses xterm.js by itself where the system
+  cannot run the new engine, where GPU rendering is off or the screen-reader tree
+  is on, and when the engine fails. See [Terminal](docs/TERMINAL.md).
 - **Homebrew cask.** Publishing a stable or beta release runs `publish-homebrew.yml`,
   which checks that the DMG and the app are notarized and then opens a pull request
   for `Casks/waylode.rb`. This repository is the tap. It replaces the package-manifest step of
