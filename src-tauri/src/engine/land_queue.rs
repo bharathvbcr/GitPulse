@@ -1267,6 +1267,13 @@ struct SpeculativeJob {
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+#[cfg(feature = "research-speculative-train")]
+#[derive(Default)]
+struct ActiveSpeculationState {
+    lookahead: Option<Arc<SpeculativeJob>>,
+    train_stops: Vec<Arc<AtomicBool>>,
+}
+
 struct Lane {
     key: LaneKey,
     queue: Mutex<VecDeque<Arc<QueueEntry>>>,
@@ -1274,7 +1281,7 @@ struct Lane {
     max_size: Mutex<usize>,
     conflict_cache: Mutex<ConflictVerdictCache>,
     #[cfg(feature = "research-speculative-train")]
-    active_speculation: Mutex<Option<Arc<SpeculativeJob>>>,
+    active_speculation: Mutex<ActiveSpeculationState>,
 }
 
 struct LaneTrainState {
@@ -1451,6 +1458,8 @@ pub struct LandQueueRegistry {
     shed_override: Option<Arc<dyn Fn() -> crate::sysload::Shed + Send + Sync>>,
     #[cfg(test)]
     devmap_scorer: Option<DevMapImpactScorer>,
+    #[cfg(all(test, feature = "research-speculative-train"))]
+    speculative_train_active_override: bool,
     #[cfg(test)]
     test_selector: Option<TestSelector>,
     /// When `true` (only on [`LandQueueRegistry::global`]), speculative settings
@@ -1495,6 +1504,8 @@ impl LandQueueRegistry {
             shed_override: None,
             #[cfg(test)]
             devmap_scorer: None,
+            #[cfg(all(test, feature = "research-speculative-train"))]
+            speculative_train_active_override: false,
             #[cfg(test)]
             test_selector: None,
             use_runtime_config: false,
@@ -2438,7 +2449,13 @@ impl LandQueueRegistry {
         repo: &Path,
         target_branch: &str,
     ) -> ResolvedSpeculativeSettings {
-        if !crate::engine::research_runtime::is_speculative_train_active() {
+        #[cfg(all(test, feature = "research-speculative-train"))]
+        let speculative_train_active = self.speculative_train_active_override
+            || crate::engine::research_runtime::is_speculative_train_active();
+        #[cfg(not(all(test, feature = "research-speculative-train")))]
+        let speculative_train_active =
+            crate::engine::research_runtime::is_speculative_train_active();
+        if !speculative_train_active {
             return ResolvedSpeculativeSettings {
                 speculative_train_enabled: false,
                 speculative_train_depth: 1,
@@ -2692,7 +2709,7 @@ impl LandQueueRegistry {
                 .active_speculation
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *active = Some(job);
+            active.lookahead = Some(job);
         }
         Self::maybe_spawn_speculative_worker(registry, lane);
     }
@@ -2707,7 +2724,7 @@ impl LandQueueRegistry {
                 .active_speculation
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            active.as_ref().cloned()
+            active.lookahead.as_ref().cloned()
         };
         let Some(job) = job else {
             return;
@@ -3002,7 +3019,10 @@ impl LandQueueRegistry {
         #[cfg(feature = "research-speculative-train")]
         let mut prefetched_spec: Option<SpeculativePrepared> = None;
         #[cfg(feature = "research-speculative-train")]
-        let mut pending_invalidation_batch: Option<(Vec<Arc<QueueEntry>>, usize)> = None;
+        let mut pending_invalidation_batches: VecDeque<(Vec<Arc<QueueEntry>>, usize)> =
+            VecDeque::new();
+        #[cfg(feature = "research-speculative-train")]
+        let mut pipeline = SpeculativeTrainPipeline::new();
 
         loop {
             let started = Instant::now();
@@ -3012,16 +3032,28 @@ impl LandQueueRegistry {
                 let _lane_guard = exec_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                registry.execute_speculative_or_rebuild(&registry, &lane, spec)
-            } else if let Some((batch, invalidations)) = pending_invalidation_batch.take() {
+                registry.execute_speculative_or_rebuild(&registry, &lane, spec, &mut pipeline)
+            } else if let Some((batch, invalidations)) = pending_invalidation_batches.pop_front() {
+                guard.batch.clone_from(&batch);
                 let exec_lock = registry.lane_exec_lock(&lane.key);
                 let _lane_guard = exec_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                registry.execute_batch_with_speculation(&registry, &lane, batch, 0, invalidations)
+                registry.execute_batch_with_speculation(
+                    &registry,
+                    &lane,
+                    batch,
+                    0,
+                    invalidations,
+                    &mut pipeline,
+                )
             } else {
                 let Some(mut batch) = registry.collect_batch(&lane) else {
-                    disarm_speculation(&lane, true);
+                    pipeline.abort_and_drain(&lane);
+                    pipeline.drain_reclaimed_into(&mut pending_invalidation_batches);
+                    if !pending_invalidation_batches.is_empty() {
+                        continue;
+                    }
                     return;
                 };
                 guard.batch.clone_from(&batch);
@@ -3030,7 +3062,14 @@ impl LandQueueRegistry {
                 let _lane_guard = exec_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                registry.execute_batch_with_speculation(&registry, &lane, batch, 0, 0)
+                registry.execute_batch_with_speculation(
+                    &registry,
+                    &lane,
+                    batch,
+                    0,
+                    0,
+                    &mut pipeline,
+                )
             };
             #[cfg(not(feature = "research-speculative-train"))]
             let outcome = {
@@ -3049,20 +3088,14 @@ impl LandQueueRegistry {
             disarm_speculation(&lane, false);
             let took = started.elapsed();
 
+            #[cfg(feature = "research-speculative-train")]
+            pipeline.drain_reclaimed_into(&mut pending_invalidation_batches);
             match outcome {
                 BatchExecutionNext::None => {}
                 #[cfg(feature = "research-speculative-train")]
                 BatchExecutionNext::PromotedSpeculative(spec) => {
                     guard.batch.clone_from(&spec.batch);
                     prefetched_spec = Some(*spec);
-                }
-                #[cfg(feature = "research-speculative-train")]
-                BatchExecutionNext::InvalidatedSpeculative {
-                    batch,
-                    invalidations,
-                } => {
-                    guard.batch.clone_from(&batch);
-                    pending_invalidation_batch = Some((batch, invalidations));
                 }
             }
 
@@ -3080,12 +3113,15 @@ impl LandQueueRegistry {
     }
 
     /// Attempts to drain a batch from `lane.queue` without retiring the lane if
-    /// empty, waiting up to `stop_flag` or `window` for speculative coalescing.
+    /// empty, waiting up to `stop_waiting`, `abort_flag`, or `window` for
+    /// speculative coalescing. Canceled queued entries are skipped and delivered
+    /// `LandError::Canceled` after releasing `lane.queue`.
     #[cfg(feature = "research-speculative-train")]
     fn collect_speculative_batch(
         &self,
         lane: &Arc<Lane>,
-        stop_flag: &AtomicBool,
+        abort_flag: &AtomicBool,
+        stop_waiting: &AtomicBool,
     ) -> Option<Vec<Arc<QueueEntry>>> {
         let max_size = *lane
             .max_size
@@ -3097,7 +3133,10 @@ impl LandQueueRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         loop {
-            if stop_flag.load(Ordering::Acquire) || self.is_closed() {
+            if abort_flag.load(Ordering::Acquire) || self.is_closed() {
+                return None;
+            }
+            if stop_waiting.load(Ordering::Acquire) {
                 if q.is_empty() {
                     return None;
                 }
@@ -3137,6 +3176,10 @@ impl LandQueueRegistry {
             q = guard;
         }
 
+        if abort_flag.load(Ordering::Acquire) || self.is_closed() {
+            return None;
+        }
+
         if q.iter()
             .take(max_size)
             .any(|e| e.req.branch_wide_ticket || !e.req.hot_files.is_empty())
@@ -3144,19 +3187,34 @@ impl LandQueueRegistry {
             return None;
         }
 
-        let drain_n = q.len().min(max_size);
-        let mut batch = Vec::with_capacity(drain_n);
-        for _ in 0..drain_n {
-            if let Some(entry) = q.pop_front() {
-                let mut st = entry
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if *st == EntryState::Queued {
-                    *st = EntryState::Executing;
+        let mut batch = Vec::with_capacity(max_size);
+        let mut canceled_entries = Vec::new();
+        while batch.len() < max_size {
+            let Some(front) = q.front() else {
+                break;
+            };
+            if front.req.branch_wide_ticket || !front.req.hot_files.is_empty() {
+                break;
+            }
+            let Some(entry) = q.pop_front() else {
+                break;
+            };
+            let mut st = entry
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *st == EntryState::Queued {
+                *st = EntryState::Executing;
+                if entry.is_canceled() {
+                    canceled_entries.push(Arc::clone(&entry));
+                } else {
                     batch.push(Arc::clone(&entry));
                 }
             }
+        }
+        drop(q);
+        for entry in canceled_entries {
+            entry.deliver(Err(LandError::Canceled), LandPlanMeta::default());
         }
         if batch.is_empty() {
             None
@@ -3338,6 +3396,7 @@ impl LandQueueRegistry {
         reg_ref: &RegistryRef,
         lane: &Arc<Lane>,
         spec: SpeculativePrepared,
+        pipeline: &mut SpeculativeTrainPipeline,
     ) -> BatchExecutionNext {
         let SpeculativePrepared {
             batch,
@@ -3352,7 +3411,7 @@ impl LandQueueRegistry {
         let tip_matches = actual_tip.as_deref() == Ok(base_tip.as_str());
 
         if !tip_matches {
-            // Front tip moved unexpectedly — invalidate and rebuild cleanly.
+            // Front tip moved unexpectedly — invalidate downstream slots and rebuild cleanly.
             let branches: Vec<String> = batch.iter().map(|e| e.req.branch.clone()).collect();
             self.emit_train_transition(
                 &lane.key,
@@ -3372,12 +3431,23 @@ impl LandQueueRegistry {
                 0,
                 0,
             );
-            return self.execute_batch_with_speculation(reg_ref, lane, batch, 0, 1);
+            drop(prepared);
+            pipeline.abort_and_drain(lane);
+            return self.execute_batch_with_speculation(reg_ref, lane, batch, 0, 1, pipeline);
         }
 
         match prepared {
             SpeculativePrepOutcome::Ready(ready) => {
                 let mut ready = *ready;
+                // Never promote or migrate a speculative candidate if any member
+                // was canceled while in flight; drop the quarantine, invalidate
+                // downstream slots, and rebuild only the remaining active lanes.
+                if batch.iter().any(|e| e.is_canceled()) {
+                    drop(ready.quarantine);
+                    pipeline.abort_and_drain(lane);
+                    return self
+                        .execute_batch_with_speculation(reg_ref, lane, batch, 0, 1, pipeline);
+                }
                 // Fast-path speculative hit: migrate quarantined objects only
                 // now that the front batch has landed cleanly and this
                 // candidate is being promoted for commit.
@@ -3446,6 +3516,7 @@ impl LandQueueRegistry {
                 }
 
                 if ready.members.is_empty() {
+                    drop(ready.quarantine);
                     for (orig_idx, step_res) in ready.steps {
                         if !finalized_set.contains(&orig_idx) {
                             final_outcomes[orig_idx] = Some(step_res.to_result(
@@ -3481,7 +3552,19 @@ impl LandQueueRegistry {
                         #[cfg(test)]
                         &self.verdict_cache_hits,
                     );
-                    return BatchExecutionNext::None;
+                    return pipeline.promote_head_or_invalidate(
+                        reg_ref,
+                        lane,
+                        &repo,
+                        Some(&base_tip),
+                    );
+                }
+
+                if batch.iter().any(|e| e.is_canceled()) {
+                    drop(ready.quarantine);
+                    pipeline.abort_and_drain(lane);
+                    return self
+                        .execute_batch_with_speculation(reg_ref, lane, batch, 0, 1, pipeline);
                 }
 
                 if ready.quarantine.pack_and_migrate().is_err() {
@@ -3504,9 +3587,17 @@ impl LandQueueRegistry {
                         ready.tree_verify_cache_hits,
                         0,
                     );
-                    return self.execute_batch_with_speculation(reg_ref, lane, batch, 0, 1);
+                    pipeline.abort_and_drain(lane);
+                    return self
+                        .execute_batch_with_speculation(reg_ref, lane, batch, 0, 1, pipeline);
                 }
                 drop(ready.quarantine);
+
+                if batch.iter().any(|e| e.is_canceled()) {
+                    pipeline.abort_and_drain(lane);
+                    return self
+                        .execute_batch_with_speculation(reg_ref, lane, batch, 0, 1, pipeline);
+                }
 
                 let publish = self.publish_attempt(
                     &repo,
@@ -3591,7 +3682,7 @@ impl LandQueueRegistry {
                                 branches: slot_branches,
                                 state: "published".to_string(),
                                 base_tip: Some(base_tip),
-                                candidate_tip: Some(ready.cur_tip),
+                                candidate_tip: Some(ready.cur_tip.clone()),
                             }],
                             speculative_hits,
                             0,
@@ -3610,10 +3701,15 @@ impl LandQueueRegistry {
                             #[cfg(test)]
                             &self.verdict_cache_hits,
                         );
-                        BatchExecutionNext::None
+                        pipeline.promote_head_or_invalidate(
+                            reg_ref,
+                            lane,
+                            &repo,
+                            Some(&ready.cur_tip),
+                        )
                     }
                     // On LostCas, Rejected, or Failed during speculative publish,
-                    // invalidate and fall back cleanly to full bisecting execution.
+                    // invalidate downstream slots and fall back cleanly to full bisecting execution.
                     PublishOutcome::LostCas(_)
                     | PublishOutcome::Rejected(_)
                     | PublishOutcome::Failed(_) => {
@@ -3635,14 +3731,25 @@ impl LandQueueRegistry {
                             ready.tree_verify_cache_hits,
                             cas_attempts,
                         );
-                        self.execute_batch_with_speculation(reg_ref, lane, batch, 0, 1)
+                        pipeline.abort_and_drain(lane);
+                        self.execute_batch_with_speculation(reg_ref, lane, batch, 0, 1, pipeline)
                     }
                 }
             }
             // If speculative prep failed (e.g. verification failure requiring
-            // bisection), run the full bisecting path cleanly against base_tip.
+            // bisection or in-flight cancellation), invalidate downstream slots
+            // and run the full bisecting path cleanly against base_tip.
             SpeculativePrepOutcome::NeedsFullExecution => {
-                self.execute_batch_with_speculation(reg_ref, lane, batch, 0, 0)
+                let invalidations = usize::from(batch.iter().any(|e| e.is_canceled()));
+                pipeline.abort_and_drain(lane);
+                self.execute_batch_with_speculation(
+                    reg_ref,
+                    lane,
+                    batch,
+                    0,
+                    invalidations,
+                    pipeline,
+                )
             }
         }
     }
@@ -3654,6 +3761,7 @@ impl LandQueueRegistry {
         batch: Vec<Arc<QueueEntry>>,
         speculative_hits: usize,
         train_invalidations: usize,
+        #[cfg(feature = "research-speculative-train")] pipeline: &mut SpeculativeTrainPipeline,
     ) -> BatchExecutionNext {
         #[cfg(not(feature = "research-speculative-train"))]
         let _ = reg_ref;
@@ -3686,18 +3794,13 @@ impl LandQueueRegistry {
         let mut bisection_steps = 0usize;
         let mut tree_verify_cache_hits = 0usize;
         #[cfg(feature = "research-speculative-train")]
-        let mut spawned_spec: Option<(
-            Arc<AtomicBool>,
-            String,
-            std::thread::JoinHandle<Option<SpeculativePrepared>>,
-        )> = None;
-        #[cfg(feature = "research-speculative-train")]
         let mut front_succeeded_cleanly = false;
         #[cfg(feature = "research-speculative-train")]
         let mut front_published_tip: Option<String> = None;
         let depth_info = self.effective_speculative_depth_with_reason(&repo, &key.target_branch);
         #[cfg(feature = "research-speculative-train")]
         let allow_speculation = depth_info.effective_depth > 1
+            && !pipeline.has_reclaimed()
             && !batch
                 .iter()
                 .any(|e| e.req.branch_wide_ticket || !e.req.hot_files.is_empty());
@@ -4062,31 +4165,17 @@ impl LandQueueRegistry {
                 }
                 drop(attempt.quarantine);
 
-                // Launch bounded speculative train slot 1 on top of the in-flight
-                // candidate tip while the front full batch verifies!
+                // Launch bounded speculative train pipeline on top of the in-flight
+                // candidate tip while the front full batch verifies.
                 #[cfg(feature = "research-speculative-train")]
                 if allow_speculation
-                    && spawned_spec.is_none()
+                    && !pipeline.has_active_slots()
                     && sub.bisection_depth == 0
                     && pending.is_empty()
                     && planned_groups.is_empty()
                     && attempt.cur_tip != tip
                 {
-                    let stop_flag = Arc::new(AtomicBool::new(false));
-                    let stop_clone = Arc::clone(&stop_flag);
-                    let spec_tip = attempt.cur_tip.clone();
-                    let spec_tip_for_thread = spec_tip.clone();
-                    let reg_clone = reg_ref.clone();
-                    let lane_clone = Arc::clone(lane);
-                    let handle = std::thread::spawn(move || {
-                        reg_clone.run_speculative_slot(
-                            &lane_clone,
-                            &spec_tip_for_thread,
-                            1,
-                            &stop_clone,
-                        )
-                    });
-                    spawned_spec = Some((stop_flag, spec_tip, handle));
+                    pipeline.spawn_root_slot(reg_ref, lane, &repo, &attempt.cur_tip);
                 }
 
                 // verify_in_scratch runs the scratch verifier (CI:local by default)
@@ -4161,7 +4250,8 @@ impl LandQueueRegistry {
                         }
                         Err(err) => {
                             drop(ticket_guard);
-                            disarm_speculation(lane, true);
+                            #[cfg(feature = "research-speculative-train")]
+                            pipeline.abort_and_drain(lane);
                             auto_resolved_attempted.extend(&attempt.auto_resolved_members);
                             if attempt.members.len() > 1 && self.can_parallel_bisect(&repo) {
                                 finalize_prefix_and_queue_dependents(
@@ -4279,7 +4369,8 @@ impl LandQueueRegistry {
                     });
                     if !decision.allowed {
                         drop(ticket_guard);
-                        disarm_speculation(lane, true);
+                        #[cfg(feature = "research-speculative-train")]
+                        pipeline.abort_and_drain(lane);
                         auto_resolved_attempted.extend(&attempt.auto_resolved_members);
                         let err = LandError::Failed {
                             message: decision.reason_message().unwrap_or_else(|| {
@@ -4466,7 +4557,8 @@ impl LandQueueRegistry {
                         }
                     }
                     PublishOutcome::LostCas(reason) => {
-                        disarm_speculation(lane, true);
+                        #[cfg(feature = "research-speculative-train")]
+                        pipeline.abort_and_drain(lane);
                         sub.indices.retain(|idx| !finalized_set.contains(idx));
                         sub.rebuilds += 1;
                         if sub.rebuilds > self.config.max_rebuilds {
@@ -4520,7 +4612,8 @@ impl LandQueueRegistry {
                         pending.push_front(sub);
                     }
                     PublishOutcome::Rejected(reason) => {
-                        disarm_speculation(lane, true);
+                        #[cfg(feature = "research-speculative-train")]
+                        pipeline.abort_and_drain(lane);
                         let allow_bisect = attempt
                             .members
                             .iter()
@@ -4595,7 +4688,8 @@ impl LandQueueRegistry {
                         }
                     }
                     PublishOutcome::Failed(err) => {
-                        disarm_speculation(lane, true);
+                        #[cfg(feature = "research-speculative-train")]
+                        pipeline.abort_and_drain(lane);
                         bisect_or_fail_sub_batch(
                             &sub,
                             &attempt.members,
@@ -4639,75 +4733,24 @@ impl LandQueueRegistry {
             &self.verdict_cache_hits,
         );
 
-        // Reconcile any spawned speculative train slot against the front
+        // Reconcile the bounded speculative train pipeline against the front
         // batch's real outcome.
         #[cfg(feature = "research-speculative-train")]
-        if let Some((stop_flag, spec_tip, handle)) = spawned_spec {
-            stop_flag.store(true, Ordering::Release);
-            {
-                let _q = lane
-                    .queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                lane.cv.notify_all();
-            }
-            if let Ok(Some(spec)) = handle.join() {
-                let mut detail = std::collections::BTreeMap::new();
-                detail.insert("batch_len".to_string(), serde_json::json!(spec.batch.len()));
-                detail.insert(
-                    "target_branch".to_string(),
-                    serde_json::json!(key.target_branch),
-                );
-                if front_succeeded_cleanly && front_published_tip.as_deref() == Some(&spec_tip) {
-                    crate::engine::research_runtime::on_land_queue_speculative_event(
-                        &repo,
-                        "land_queue.speculative_train",
-                        "applied",
-                        0,
-                        0,
-                        detail,
-                    );
-                    return BatchExecutionNext::PromotedSpeculative(Box::new(spec));
-                }
-                let invalidated_branches: Vec<String> =
-                    spec.batch.iter().map(|e| e.req.branch.clone()).collect();
-                self.emit_train_transition(
-                    key,
-                    &repo,
-                    "invalidation",
-                    true,
-                    vec![LandQueueTrainSlot {
-                        slot_index: 1,
-                        branches: invalidated_branches,
-                        state: "invalidated".to_string(),
-                        base_tip: Some(spec_tip),
-                        candidate_tip: None,
-                    }],
-                    speculative_hits,
-                    train_invalidations + 1,
-                    bisection_steps,
-                    tree_verify_cache_hits,
-                    cas_attempts,
-                );
-                crate::engine::research_runtime::on_land_queue_speculative_event(
-                    &repo,
-                    "land_queue.speculative_train",
-                    "fallback",
-                    0,
-                    1,
-                    detail,
-                );
-                return BatchExecutionNext::InvalidatedSpeculative {
-                    batch: spec.batch,
-                    invalidations: 1,
-                };
-            }
+        {
+            let published_tip = if front_succeeded_cleanly {
+                front_published_tip.as_deref()
+            } else {
+                None
+            };
+            pipeline.promote_head_or_invalidate(reg_ref, lane, &repo, published_tip)
         }
-
-        BatchExecutionNext::None
+        #[cfg(not(feature = "research-speculative-train"))]
+        {
+            BatchExecutionNext::None
+        }
     }
 
-    #[cfg(feature = "research-speculative-train")]
+    #[cfg(all(test, feature = "research-speculative-train"))]
     fn run_speculative_slot(
         &self,
         lane: &Arc<Lane>,
@@ -4715,7 +4758,48 @@ impl LandQueueRegistry {
         slot_index: usize,
         stop_flag: &AtomicBool,
     ) -> Option<SpeculativePrepared> {
-        let mut batch = self.collect_speculative_batch(lane, stop_flag)?;
+        let stop_waiting = AtomicBool::new(false);
+        self.run_speculative_slot_in_pipeline(
+            None,
+            lane,
+            spec_base_tip,
+            slot_index,
+            Vec::new(),
+            stop_flag,
+            &stop_waiting,
+        )
+    }
+
+    #[cfg(feature = "research-speculative-train")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_speculative_slot_in_pipeline(
+        &self,
+        pipeline_ctx: Option<(
+            &RegistryRef,
+            &Arc<Mutex<SpeculativePipelineShared>>,
+            u64,
+            &SpeculativeCandidateChain,
+        )>,
+        lane: &Arc<Lane>,
+        spec_base_tip: &str,
+        slot_index: usize,
+        parent_quarantines: Vec<Arc<ObjectQuarantine>>,
+        abort_flag: &AtomicBool,
+        stop_waiting: &AtomicBool,
+    ) -> Option<SpeculativePrepared> {
+        let mut batch = self.collect_speculative_batch(lane, abort_flag, stop_waiting)?;
+        let aborted_or_canceled = |entries: &[Arc<QueueEntry>]| -> bool {
+            abort_flag.load(Ordering::Acquire)
+                || self.is_closed()
+                || entries.iter().any(|e| e.is_canceled())
+        };
+        if aborted_or_canceled(&batch) {
+            return Some(SpeculativePrepared {
+                batch,
+                base_tip: spec_base_tip.to_string(),
+                prepared: SpeculativePrepOutcome::NeedsFullExecution,
+            });
+        }
         self.order_batch_by_devmap(&lane.key, &mut batch);
         let repo = batch[0].req.repo.clone();
         if batch.iter().any(|e| !e.req.verify_in_scratch)
@@ -4724,6 +4808,13 @@ impl LandQueueRegistry {
                 .protected_branch_reason(&repo, &lane.key.target_branch)
                 .is_some()
         {
+            return Some(SpeculativePrepared {
+                batch,
+                base_tip: spec_base_tip.to_string(),
+                prepared: SpeculativePrepOutcome::NeedsFullExecution,
+            });
+        }
+        if aborted_or_canceled(&batch) {
             return Some(SpeculativePrepared {
                 batch,
                 base_tip: spec_base_tip.to_string(),
@@ -4761,7 +4852,14 @@ impl LandQueueRegistry {
                 }
             }
         }
-        let attempt = match self.run_quarantine_attempt(
+        if aborted_or_canceled(&batch) {
+            return Some(SpeculativePrepared {
+                batch,
+                base_tip: spec_base_tip.to_string(),
+                prepared: SpeculativePrepOutcome::NeedsFullExecution,
+            });
+        }
+        let attempt = match self.run_quarantine_attempt_with_parents(
             &repo,
             &lane.key.target_branch,
             spec_base_tip,
@@ -4772,6 +4870,7 @@ impl LandQueueRegistry {
             1,
             0,
             false,
+            parent_quarantines,
         ) {
             Ok(a) => a,
             Err(_) => {
@@ -4795,6 +4894,39 @@ impl LandQueueRegistry {
         // a temporary alternate ODB.
         attempt.quarantine.close_stream();
 
+        if aborted_or_canceled(&batch) {
+            drop(attempt.quarantine);
+            return Some(SpeculativePrepared {
+                batch,
+                base_tip: spec_base_tip.to_string(),
+                prepared: SpeculativePrepOutcome::NeedsFullExecution,
+            });
+        }
+
+        // Publish our candidate tip + quarantine chain so a successor slot
+        // (effective_speculative_depth >= 3) can chain on top of this candidate
+        // while we run scratch verification.
+        if !attempt.members.is_empty() && attempt.cur_tip != spec_base_tip {
+            if let Some((reg_ref, pipeline, generation, candidate_chain)) = pipeline_ctx {
+                let chain = attempt.quarantine.quarantine_chain();
+                {
+                    let mut slot_tip = candidate_chain
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *slot_tip = Some((attempt.cur_tip.clone(), chain.clone()));
+                }
+                SpeculativeTrainPipeline::try_spawn_successor_shared(
+                    pipeline,
+                    reg_ref,
+                    lane,
+                    &repo,
+                    generation,
+                    &attempt.cur_tip,
+                    chain,
+                );
+            }
+        }
+
         let has_auto_resolved = !attempt.auto_resolved_verdicts.is_empty();
         let candidate_tree_oid = attempt
             .cur_tree_oid
@@ -4812,6 +4944,14 @@ impl LandQueueRegistry {
                 .iter()
                 .any(|&idx| batch[idx].req.verify_in_scratch);
         if any_verify {
+            if aborted_or_canceled(&batch) {
+                drop(attempt.quarantine);
+                return Some(SpeculativePrepared {
+                    batch,
+                    base_tip: spec_base_tip.to_string(),
+                    prepared: SpeculativePrepOutcome::NeedsFullExecution,
+                });
+            }
             let spec_branches: Vec<String> = attempt
                 .members
                 .iter()
@@ -4835,8 +4975,6 @@ impl LandQueueRegistry {
                 tree_verify_cache_hits,
                 0,
             );
-        }
-        if any_verify {
             let policy = self
                 .config
                 .resolve_verification_policy(&repo, &lane.key.target_branch);
@@ -4879,6 +5017,25 @@ impl LandQueueRegistry {
                     ));
                 }
             } else {
+                if aborted_or_canceled(&batch) {
+                    drop(attempt.quarantine);
+                    return Some(SpeculativePrepared {
+                        batch,
+                        base_tip: spec_base_tip.to_string(),
+                        prepared: SpeculativePrepOutcome::NeedsFullExecution,
+                    });
+                }
+                let alt_env = match attempt.quarantine.alternate_objects_env() {
+                    Ok(env) => env,
+                    Err(_) => {
+                        drop(attempt.quarantine);
+                        return Some(SpeculativePrepared {
+                            batch,
+                            base_tip: spec_base_tip.to_string(),
+                            prepared: SpeculativePrepOutcome::NeedsFullExecution,
+                        });
+                    }
+                };
                 let mut gate = |args: &GateArgv<'_>| harness_policy_gate(&repo, args);
                 let mut verifier = |scratch: &Path, candidate: &str| {
                     let outcome =
@@ -4890,11 +5047,19 @@ impl LandQueueRegistry {
                     &repo,
                     &attempt.cur_tip,
                     slot_index,
-                    Some(attempt.quarantine.path()),
+                    Some(alt_env.as_os_str()),
                     &mut verifier,
                     &mut gate,
                 ) {
                     Ok(report) => {
+                        if aborted_or_canceled(&batch) {
+                            drop(attempt.quarantine);
+                            return Some(SpeculativePrepared {
+                                batch,
+                                base_tip: spec_base_tip.to_string(),
+                                prepared: SpeculativePrepOutcome::NeedsFullExecution,
+                            });
+                        }
                         if report.verified {
                             if let (Some(ref tree_oid), Some(outcome)) =
                                 (&candidate_tree_oid, verify_outcome)
@@ -4933,6 +5098,15 @@ impl LandQueueRegistry {
                     }
                 }
             }
+        }
+
+        if aborted_or_canceled(&batch) {
+            drop(attempt.quarantine);
+            return Some(SpeculativePrepared {
+                batch,
+                base_tip: spec_base_tip.to_string(),
+                prepared: SpeculativePrepOutcome::NeedsFullExecution,
+            });
         }
 
         if has_auto_resolved {
@@ -5825,15 +5999,49 @@ impl LandQueueRegistry {
         conflict_cache: &Mutex<ConflictVerdictCache>,
         batch: &[Arc<QueueEntry>],
         remaining: &[usize],
+        batch_size: usize,
+        quarantine_runs: usize,
+        cas_attempts: usize,
+        is_solo: bool,
+    ) -> Result<AttemptState, LandError> {
+        self.run_quarantine_attempt_with_parents(
+            repo,
+            target_branch,
+            tip,
+            conflict_cache,
+            batch,
+            remaining,
+            batch_size,
+            quarantine_runs,
+            cas_attempts,
+            is_solo,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_quarantine_attempt_with_parents(
+        &self,
+        repo: &Path,
+        target_branch: &str,
+        tip: &str,
+        conflict_cache: &Mutex<ConflictVerdictCache>,
+        batch: &[Arc<QueueEntry>],
+        remaining: &[usize],
         _batch_size: usize,
         _quarantine_runs: usize,
         _cas_attempts: usize,
         _is_solo: bool,
+        parent_quarantines: Vec<Arc<ObjectQuarantine>>,
     ) -> Result<AttemptState, LandError> {
         refuse_partial_clone(repo).map_err(|e| LandError::PermissionDenied {
             message: e.into_message(),
         })?;
-        let mut quarantine = QuarantineSession::open(repo, Instant::now() + DEFAULT_TIMEOUT)?;
+        let mut quarantine = QuarantineSession::open_with_parent_quarantines(
+            repo,
+            Instant::now() + DEFAULT_TIMEOUT,
+            parent_quarantines,
+        )?;
         let mut cur = tip.to_string();
         let mut cur_tree_oid: Option<String> = None;
         let mut identity_checked: Option<Result<(), String>> = None;
@@ -6761,16 +6969,42 @@ struct ScratchVerifyResult {
 }
 
 #[cfg(feature = "research-speculative-train")]
+fn register_train_stop(lane: &Lane, stop: &Arc<AtomicBool>) {
+    let mut active = lane
+        .active_speculation
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    active.train_stops.push(Arc::clone(stop));
+}
+
+#[cfg(feature = "research-speculative-train")]
+fn unregister_train_stop(lane: &Lane, stop: &Arc<AtomicBool>) {
+    let mut active = lane
+        .active_speculation
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    active
+        .train_stops
+        .retain(|existing| !Arc::ptr_eq(existing, stop));
+}
+
+#[cfg(feature = "research-speculative-train")]
 fn cancel_speculation_if_active(lane: &Lane) {
-    let job = {
+    let (job, stops) = {
         let active = lane
             .active_speculation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        active.as_ref().cloned()
+        (
+            active.lookahead.as_ref().cloned(),
+            active.train_stops.clone(),
+        )
     };
     if let Some(job) = job {
         job.cancel_discard.store(true, Ordering::Release);
+    }
+    for stop in stops {
+        stop.store(true, Ordering::Release);
     }
 }
 
@@ -6780,13 +7014,23 @@ fn cancel_speculation_if_active(_lane: &Lane) {}
 
 #[cfg(feature = "research-speculative-train")]
 fn disarm_speculation(lane: &Lane, discard: bool) {
-    let job = {
+    let (job, stops) = {
         let mut active = lane
             .active_speculation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        active.take()
+        let stops = if discard {
+            active.train_stops.clone()
+        } else {
+            Vec::new()
+        };
+        (active.lookahead.take(), stops)
     };
+    if discard {
+        for stop in stops {
+            stop.store(true, Ordering::Release);
+        }
+    }
     if let Some(job) = job {
         if discard {
             job.cancel_discard.store(true, Ordering::Release);
@@ -6914,15 +7158,401 @@ struct SpeculativePrepared {
     prepared: SpeculativePrepOutcome,
 }
 
+#[cfg(feature = "research-speculative-train")]
+type SpeculativeCandidateChain = Arc<Mutex<Option<(String, Vec<Arc<ObjectQuarantine>>)>>>;
+
+#[cfg(feature = "research-speculative-train")]
+struct SpeculativeSlotHandle {
+    slot_index: usize,
+    base_tip: String,
+    abort_flag: Arc<AtomicBool>,
+    stop_waiting: Arc<AtomicBool>,
+    candidate_chain: SpeculativeCandidateChain,
+    handle: std::thread::JoinHandle<Option<SpeculativePrepared>>,
+}
+
+#[cfg(feature = "research-speculative-train")]
+struct SpeculativePipelineShared {
+    generation: u64,
+    slots: VecDeque<SpeculativeSlotHandle>,
+}
+
+/// Bounded speculative merge-train coordinator owned by a lane worker across
+/// `run_lane`, `execute_batch_with_speculation`, and
+/// `execute_speculative_or_rebuild`.
+///
+/// Manages up to `effective_speculative_depth - 1` ordered speculative slot
+/// workers chained on top of in-flight candidate tips, unifies cancellation
+/// with `lane.active_speculation`, and preserves drained batches in FIFO order
+/// whenever slots are invalidated or aborted.
+#[cfg(feature = "research-speculative-train")]
+struct SpeculativeTrainPipeline {
+    shared: Arc<Mutex<SpeculativePipelineShared>>,
+    reclaimed_batches: VecDeque<(Vec<Arc<QueueEntry>>, usize)>,
+}
+
+#[cfg(feature = "research-speculative-train")]
+impl SpeculativeTrainPipeline {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(SpeculativePipelineShared {
+                generation: 0,
+                slots: VecDeque::new(),
+            })),
+            reclaimed_batches: VecDeque::new(),
+        }
+    }
+
+    fn has_active_slots(&self) -> bool {
+        let shared = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !shared.slots.is_empty()
+    }
+
+    fn has_reclaimed(&self) -> bool {
+        !self.reclaimed_batches.is_empty()
+    }
+
+    fn drain_reclaimed_into(&mut self, dest: &mut VecDeque<(Vec<Arc<QueueEntry>>, usize)>) {
+        while let Some(item) = self.reclaimed_batches.pop_front() {
+            dest.push_back(item);
+        }
+    }
+
+    fn spawn_root_slot(
+        &self,
+        reg_ref: &RegistryRef,
+        lane: &Arc<Lane>,
+        repo: &Path,
+        base_tip: &str,
+    ) {
+        let generation = {
+            let shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !shared.slots.is_empty() {
+                return;
+            }
+            shared.generation
+        };
+        Self::try_spawn_successor_shared(
+            &self.shared,
+            reg_ref,
+            lane,
+            repo,
+            generation,
+            base_tip,
+            Vec::new(),
+        );
+    }
+
+    fn try_spawn_successor_shared(
+        shared_arc: &Arc<Mutex<SpeculativePipelineShared>>,
+        reg_ref: &RegistryRef,
+        lane: &Arc<Lane>,
+        repo: &Path,
+        expected_generation: u64,
+        base_tip: &str,
+        parent_quarantines: Vec<Arc<ObjectQuarantine>>,
+    ) {
+        if reg_ref.is_closed() {
+            return;
+        }
+        let max_slots = reg_ref
+            .effective_speculative_depth(repo, &lane.key.target_branch)
+            .saturating_sub(1);
+        if max_slots == 0 {
+            return;
+        }
+        let mut shared = shared_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shared.generation != expected_generation || shared.slots.len() >= max_slots {
+            return;
+        }
+        let slot_index = (1..=MAX_SPECULATIVE_TRAIN_DEPTH.saturating_sub(1))
+            .find(|&idx| !shared.slots.iter().any(|s| s.slot_index == idx));
+        let Some(slot_index) = slot_index else {
+            return;
+        };
+
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let stop_waiting = Arc::new(AtomicBool::new(false));
+        let candidate_chain: SpeculativeCandidateChain = Arc::new(Mutex::new(None));
+        register_train_stop(lane, &abort_flag);
+
+        let abort_clone = Arc::clone(&abort_flag);
+        let stop_waiting_clone = Arc::clone(&stop_waiting);
+        let chain_clone = Arc::clone(&candidate_chain);
+        let shared_clone = Arc::clone(shared_arc);
+        let reg_clone = reg_ref.clone();
+        let lane_clone = Arc::clone(lane);
+        let spec_tip = base_tip.to_string();
+        let spec_tip_for_thread = spec_tip.clone();
+        let handle = std::thread::spawn(move || {
+            reg_clone.run_speculative_slot_in_pipeline(
+                Some((&reg_clone, &shared_clone, expected_generation, &chain_clone)),
+                &lane_clone,
+                &spec_tip_for_thread,
+                slot_index,
+                parent_quarantines,
+                &abort_clone,
+                &stop_waiting_clone,
+            )
+        });
+        shared.slots.push_back(SpeculativeSlotHandle {
+            slot_index,
+            base_tip: spec_tip,
+            abort_flag,
+            stop_waiting,
+            candidate_chain,
+            handle,
+        });
+    }
+
+    /// Signals every active speculative slot (and any lookahead job on
+    /// `lane.active_speculation`), wakes waiting collectors on `lane.cv`, joins
+    /// all doomed slot threads in FIFO order, and reclaims any drained batches
+    /// into `reclaimed_batches` so no queued requests are lost.
+    fn abort_and_drain(&mut self, lane: &Arc<Lane>) {
+        disarm_speculation(lane, true);
+        let doomed: Vec<SpeculativeSlotHandle> = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.generation = shared.generation.wrapping_add(1);
+            shared.slots.drain(..).collect()
+        };
+        if doomed.is_empty() {
+            return;
+        }
+        for slot in &doomed {
+            slot.abort_flag.store(true, Ordering::Release);
+            slot.stop_waiting.store(true, Ordering::Release);
+        }
+        {
+            let _q = lane
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            lane.cv.notify_all();
+        }
+        for slot in doomed {
+            unregister_train_stop(lane, &slot.abort_flag);
+            if let Ok(Some(spec)) = slot.handle.join() {
+                drop(spec.prepared);
+                if !spec.batch.is_empty() {
+                    let mut detail = std::collections::BTreeMap::new();
+                    detail.insert("batch_len".to_string(), serde_json::json!(spec.batch.len()));
+                    detail.insert(
+                        "target_branch".to_string(),
+                        serde_json::json!(lane.key.target_branch),
+                    );
+                    crate::engine::research_runtime::on_land_queue_speculative_event(
+                        &spec.batch[0].req.repo,
+                        "land_queue.speculative_train",
+                        "fallback",
+                        0,
+                        1,
+                        detail,
+                    );
+                    self.reclaimed_batches.push_back((spec.batch, 1));
+                }
+            }
+        }
+    }
+
+    /// Reconciles the head speculative slot after a front or promoted batch
+    /// finishes. On clean publication matching `head.base_tip`, promotes the
+    /// head slot as `BatchExecutionNext::PromotedSpeculative` and tops up
+    /// successor slots up to `effective_speculative_depth - 1` on top of the
+    /// tail candidate tip. On failure or tip mismatch, aborts and drains all
+    /// remaining slots in FIFO order.
+    fn promote_head_or_invalidate(
+        &mut self,
+        reg_ref: &RegistryRef,
+        lane: &Arc<Lane>,
+        repo: &Path,
+        published_tip: Option<&str>,
+    ) -> BatchExecutionNext {
+        let Some(published_tip) = published_tip else {
+            self.abort_and_drain(lane);
+            return BatchExecutionNext::None;
+        };
+        let head = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.slots.pop_front()
+        };
+        let Some(head) = head else {
+            return BatchExecutionNext::None;
+        };
+
+        head.stop_waiting.store(true, Ordering::Release);
+        {
+            let _q = lane
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            lane.cv.notify_all();
+        }
+        let joined = head.handle.join();
+        unregister_train_stop(lane, &head.abort_flag);
+
+        match joined {
+            Ok(Some(spec)) => {
+                let mut detail = std::collections::BTreeMap::new();
+                detail.insert("batch_len".to_string(), serde_json::json!(spec.batch.len()));
+                detail.insert(
+                    "target_branch".to_string(),
+                    serde_json::json!(lane.key.target_branch),
+                );
+                if spec.base_tip == published_tip && head.base_tip == published_tip {
+                    crate::engine::research_runtime::on_land_queue_speculative_event(
+                        repo,
+                        "land_queue.speculative_train",
+                        "applied",
+                        0,
+                        0,
+                        detail,
+                    );
+                    self.try_top_up_from_tail(reg_ref, lane, repo, &spec);
+                    BatchExecutionNext::PromotedSpeculative(Box::new(spec))
+                } else {
+                    let invalidated_branches: Vec<String> =
+                        spec.batch.iter().map(|e| e.req.branch.clone()).collect();
+                    reg_ref.emit_train_transition(
+                        &lane.key,
+                        repo,
+                        "invalidation",
+                        true,
+                        vec![LandQueueTrainSlot {
+                            slot_index: 1,
+                            branches: invalidated_branches,
+                            state: "invalidated".to_string(),
+                            base_tip: Some(spec.base_tip.clone()),
+                            candidate_tip: None,
+                        }],
+                        0,
+                        1,
+                        0,
+                        0,
+                        0,
+                    );
+                    crate::engine::research_runtime::on_land_queue_speculative_event(
+                        repo,
+                        "land_queue.speculative_train",
+                        "fallback",
+                        0,
+                        1,
+                        detail,
+                    );
+                    drop(spec.prepared);
+                    let mut trailing = VecDeque::new();
+                    if !spec.batch.is_empty() {
+                        trailing.push_back((spec.batch, 1));
+                    }
+                    self.abort_and_drain(lane);
+                    while let Some(item) = self.reclaimed_batches.pop_front() {
+                        trailing.push_back(item);
+                    }
+                    self.reclaimed_batches = trailing;
+                    BatchExecutionNext::None
+                }
+            }
+            _ => {
+                self.abort_and_drain(lane);
+                BatchExecutionNext::None
+            }
+        }
+    }
+
+    fn try_top_up_from_tail(
+        &self,
+        reg_ref: &RegistryRef,
+        lane: &Arc<Lane>,
+        repo: &Path,
+        promoted_head: &SpeculativePrepared,
+    ) {
+        if !self.reclaimed_batches.is_empty() {
+            return;
+        }
+        let max_slots = reg_ref
+            .effective_speculative_depth(repo, &lane.key.target_branch)
+            .saturating_sub(1);
+        if max_slots == 0 {
+            return;
+        }
+        let (generation, slots_len, tail_chain) = {
+            let shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tail_chain = shared.slots.back().and_then(|tail| {
+                tail.candidate_chain
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            });
+            (shared.generation, shared.slots.len(), tail_chain)
+        };
+        if slots_len >= max_slots {
+            return;
+        }
+        if let Some((tail_tip, chain)) = tail_chain {
+            Self::try_spawn_successor_shared(
+                &self.shared,
+                reg_ref,
+                lane,
+                repo,
+                generation,
+                &tail_tip,
+                chain,
+            );
+            return;
+        }
+        // If no successor slot is active yet and the promoted head is already
+        // Ready with a new candidate tip while more work is queued, spawn the
+        // next slot on top of the promoted head's candidate tip so consecutive
+        // clean batches keep chaining continuously.
+        if slots_len == 0 {
+            if let SpeculativePrepOutcome::Ready(ref ready) = promoted_head.prepared {
+                if !ready.members.is_empty() && ready.cur_tip != promoted_head.base_tip {
+                    let has_queued = {
+                        let q = lane
+                            .queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        !q.is_empty()
+                    };
+                    if has_queued {
+                        let chain = ready.quarantine.quarantine_chain();
+                        Self::try_spawn_successor_shared(
+                            &self.shared,
+                            reg_ref,
+                            lane,
+                            repo,
+                            generation,
+                            &ready.cur_tip,
+                            chain,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 enum BatchExecutionNext {
     None,
     #[cfg(feature = "research-speculative-train")]
     PromotedSpeculative(Box<SpeculativePrepared>),
-    #[cfg(feature = "research-speculative-train")]
-    InvalidatedSpeculative {
-        batch: Vec<Arc<QueueEntry>>,
-        invalidations: usize,
-    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7165,13 +7795,14 @@ fn verify_candidate_in_scratch_in_slot(
 }
 
 /// Checks the candidate out in scratch slot `slot_index` and runs `verifier`
-/// against it, optionally exposing a temporary quarantine object directory via
+/// against it, optionally exposing a temporary quarantine object directory (or
+/// platform-delimited list of chained quarantine directories) via
 /// `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
 fn verify_candidate_in_scratch_in_slot_with_alternates(
     repo: &Path,
     candidate: &str,
     slot_index: usize,
-    alternate_objects: Option<&Path>,
+    alternate_objects: Option<&std::ffi::OsStr>,
     verifier: &mut CandidateVerifier<'_>,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<ScratchReport, IntegrateFailure> {
@@ -8519,7 +9150,8 @@ fn write_loose_object_atomic(
 /// used for one batch rebuild attempt, packing newly written objects once.
 struct QuarantineSession {
     repo: PathBuf,
-    quarantine: ObjectQuarantine,
+    quarantine: Arc<ObjectQuarantine>,
+    parent_quarantines: Vec<Arc<ObjectQuarantine>>,
     common_objects: PathBuf,
     alternates: std::ffi::OsString,
     deadline: Instant,
@@ -8545,23 +9177,46 @@ impl Drop for QuarantinedMergeStream {
 
 impl QuarantineSession {
     fn open(repo: &Path, deadline: Instant) -> Result<Self, LandError> {
+        Self::open_with_parent_quarantines(repo, deadline, Vec::new())
+    }
+
+    fn open_with_parent_quarantines(
+        repo: &Path,
+        deadline: Instant,
+        parent_quarantines: Vec<Arc<ObjectQuarantine>>,
+    ) -> Result<Self, LandError> {
         let common_dir = resolve_git_common_dir(repo).map_err(|e| LandError::Failed {
             message: e.into_message(),
         })?;
         let common_objects = common_dir.join("objects");
-        let alternates =
-            std::env::join_paths([&common_objects]).map_err(|e| LandError::Failed {
-                message: format!("alternates: {e}"),
-            })?;
-        let quarantine = ObjectQuarantine::new(repo).map_err(|e| LandError::Failed {
-            message: e.to_string(),
+        let extra_paths: Vec<&Path> = parent_quarantines.iter().map(|q| q.path()).collect();
+        let mut alt_paths: Vec<&Path> = Vec::with_capacity(extra_paths.len() + 1);
+        alt_paths.extend(extra_paths.iter().copied());
+        alt_paths.push(&common_objects);
+        let alternates = std::env::join_paths(&alt_paths).map_err(|e| LandError::Failed {
+            message: format!("alternates: {e}"),
         })?;
-        let child_config = GitChildConfig::read(&quarantine, repo, deadline);
-        let gix =
-            QuarantineGix::try_open(repo, quarantine.path(), &common_dir, child_config.as_ref())?;
+        let quarantine = Arc::new(
+            ObjectQuarantine::new_with_extra_alternates(repo, &extra_paths).map_err(|e| {
+                LandError::Failed {
+                    message: e.to_string(),
+                }
+            })?,
+        );
+        // `QuarantineGix` only reads the current quarantine ODB and the repo's
+        // common object store. When chained speculative slots attach upstream
+        // `parent_quarantines`, fail closed and leave reads/writes to git
+        // children (which honor `GIT_ALTERNATE_OBJECT_DIRECTORIES`).
+        let gix = if parent_quarantines.is_empty() {
+            let child_config = GitChildConfig::read(&quarantine, repo, deadline);
+            QuarantineGix::try_open(repo, quarantine.path(), &common_dir, child_config.as_ref())?
+        } else {
+            None
+        };
         Ok(Self {
             repo: repo.to_path_buf(),
             quarantine,
+            parent_quarantines,
             common_objects,
             alternates,
             deadline,
@@ -8598,6 +9253,26 @@ impl QuarantineSession {
     #[cfg_attr(not(feature = "research-speculative-train"), allow(dead_code))]
     fn path(&self) -> &Path {
         self.quarantine.path()
+    }
+
+    #[cfg_attr(not(feature = "research-speculative-train"), allow(dead_code))]
+    fn quarantine_chain(&self) -> Vec<Arc<ObjectQuarantine>> {
+        let mut chain = Vec::with_capacity(self.parent_quarantines.len() + 1);
+        chain.push(Arc::clone(&self.quarantine));
+        chain.extend(self.parent_quarantines.iter().cloned());
+        chain
+    }
+
+    #[cfg_attr(not(feature = "research-speculative-train"), allow(dead_code))]
+    fn alternate_objects_env(&self) -> Result<std::ffi::OsString, LandError> {
+        let mut paths: Vec<&Path> = Vec::with_capacity(self.parent_quarantines.len() + 1);
+        paths.push(self.quarantine.path());
+        for parent in &self.parent_quarantines {
+            paths.push(parent.path());
+        }
+        std::env::join_paths(&paths).map_err(|e| LandError::Failed {
+            message: format!("alternates: {e}"),
+        })
     }
 
     #[cfg_attr(not(feature = "research-speculative-train"), allow(dead_code))]
@@ -9842,7 +10517,7 @@ fn submit_with_plan_inner_with_spawner(
                 max_size: Mutex::new(initial_size),
                 conflict_cache: Mutex::new(initial_cache),
                 #[cfg(feature = "research-speculative-train")]
-                active_speculation: Mutex::new(None),
+                active_speculation: Mutex::new(ActiveSpeculationState::default()),
             });
             inner.lanes.insert(key.clone(), Arc::clone(&created));
             (created, prev_key_state, true)
@@ -9948,7 +10623,7 @@ fn enqueue_entry(
             max_size: Mutex::new(initial_size),
             conflict_cache: Mutex::new(initial_cache),
             #[cfg(feature = "research-speculative-train")]
-            active_speculation: Mutex::new(None),
+            active_speculation: Mutex::new(ActiveSpeculationState::default()),
         });
         inner.lanes.insert(key.clone(), Arc::clone(&created));
         (created, prev_key_state, true)
@@ -15163,7 +15838,7 @@ qa = "require_full_suite"
             cv: Condvar::new(),
             max_size: Mutex::new(8),
             conflict_cache: Mutex::new(ConflictVerdictCache::new()),
-            active_speculation: Mutex::new(None),
+            active_speculation: Mutex::new(ActiveSpeculationState::default()),
         });
 
         {
@@ -18310,6 +18985,507 @@ qa = "require_full_suite"
                 "discarded speculative train commit {spec_oid} leaked into main ODB"
             );
         }
+    }
+
+    #[cfg(feature = "research-speculative-train")]
+    #[test]
+    fn speculative_slot_cancel_before_promotion_never_lands_and_peers_land() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_front = make_branch_commit(repo, "sc-front", "sc_front.txt", "front\n", &base);
+        let oid_peer = make_branch_commit(repo, "sc-peer", "sc_peer.txt", "peer\n", &base);
+        let oid_cancel = make_branch_commit(repo, "sc-cancel", "sc_cancel.txt", "cancel\n", &base);
+
+        let front_entered = Arc::new(AtomicBool::new(false));
+        let release_front = Arc::new(AtomicBool::new(false));
+        let spec_verified = Arc::new(AtomicBool::new(false));
+
+        let front_entered_v = Arc::clone(&front_entered);
+        let release_front_v = Arc::clone(&release_front);
+        let spec_verified_v = Arc::clone(&spec_verified);
+
+        let verifier: ScratchVerifier = Arc::new(move |scratch, _candidate| {
+            if scratch.join("sc_front.txt").exists()
+                && !scratch.join("sc_peer.txt").exists()
+                && !scratch.join("sc_cancel.txt").exists()
+            {
+                front_entered_v.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !release_front_v.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return Ok(());
+            }
+            if scratch.join("sc_front.txt").exists()
+                && scratch.join("sc_peer.txt").exists()
+                && scratch.join("sc_cancel.txt").exists()
+            {
+                spec_verified_v.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+
+        let mut reg = LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(40),
+                initial_max_size: 2,
+                hard_cap: 2,
+                speculative_train_enabled: true,
+                speculative_train_depth: 2,
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        );
+        reg.speculative_train_active_override = true;
+        let registry = Arc::new(reg);
+
+        let reg1 = Arc::clone(&registry);
+        let r1 = repo.to_path_buf();
+        let h_front = std::thread::spawn(move || {
+            reg1.submit(LandRequest::new(r1, "sc-front", "main", oid_front))
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(front_entered.load(Ordering::SeqCst));
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let reg2 = Arc::clone(&registry);
+        let r2 = repo.to_path_buf();
+        let h_peer = std::thread::spawn(move || {
+            reg2.submit(LandRequest::new(r2, "sc-peer", "main", oid_peer))
+        });
+
+        let reg3 = Arc::clone(&registry);
+        let r3 = repo.to_path_buf();
+        let cancel_req_flag = Arc::clone(&cancel_flag);
+        let h_cancel = std::thread::spawn(move || {
+            let mut req = LandRequest::new(r3, "sc-cancel", "main", oid_cancel);
+            req.cancel = Some(cancel_req_flag);
+            reg3.submit(req)
+        });
+
+        // Wait until the speculative slot has verified the combined (peer + canceled) batch.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !spec_verified.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            spec_verified.load(Ordering::SeqCst),
+            "speculative slot must verify (peer + canceled) before cancellation"
+        );
+
+        // Cancel one lane inside the ready speculative slot BEFORE front finishes and promotes it.
+        cancel_flag.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(20));
+        release_front.store(true, Ordering::SeqCst);
+
+        h_front.join().unwrap().expect("front batch must land");
+        let cancel_res = h_cancel.join().unwrap();
+        assert!(
+            matches!(cancel_res, Err(LandError::Canceled)),
+            "canceled speculative lane must return LandError::Canceled, got {cancel_res:?}"
+        );
+        let peer_res = h_peer
+            .join()
+            .unwrap()
+            .expect("non-canceled peer in speculative batch must still land");
+        assert!(peer_res.telemetry.train_invalidations >= 1);
+
+        assert_eq!(git(repo, &["show", "main:sc_front.txt"]), "front");
+        assert_eq!(git(repo, &["show", "main:sc_peer.txt"]), "peer");
+        let canceled_on_main = git_captured(repo, &["cat-file", "-e", "main:sc_cancel.txt"])
+            .unwrap()
+            .success;
+        assert!(
+            !canceled_on_main,
+            "canceled lane file sc_cancel.txt must never appear on target_branch"
+        );
+    }
+
+    #[cfg(feature = "research-speculative-train")]
+    #[test]
+    fn front_batch_failure_aborts_speculative_slot_before_parallel_bisect_without_pool_busy() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_good_a = make_branch_commit(repo, "pb-good-a", "pb_a.txt", "good a\n", &base);
+        let oid_bad_b = make_branch_commit(repo, "pb-bad-b", "pb_b.txt", "bad b\n", &base);
+        let oid_spec_c = make_branch_commit(repo, "pb-spec-c", "pb_c.txt", "spec c\n", &base);
+
+        let front_entered = Arc::new(AtomicBool::new(false));
+        let release_front = Arc::new(AtomicBool::new(false));
+        let spec_entered = Arc::new(AtomicBool::new(false));
+        let spec_finished = Arc::new(AtomicBool::new(false));
+        let bisect_saw_spec_still_running = Arc::new(AtomicBool::new(false));
+
+        let front_entered_v = Arc::clone(&front_entered);
+        let release_front_v = Arc::clone(&release_front);
+        let spec_entered_v = Arc::clone(&spec_entered);
+        let spec_finished_v = Arc::clone(&spec_finished);
+        let bisect_saw_running_v = Arc::clone(&bisect_saw_spec_still_running);
+
+        let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+            let has_a = scratch.join("pb_a.txt").exists();
+            let has_b = scratch.join("pb_b.txt").exists();
+            let has_c = scratch.join("pb_c.txt").exists();
+
+            // Front combined batch (a + b, without c): stall until speculative slot enters, then fail.
+            if has_a && has_b && !has_c {
+                front_entered_v.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !release_front_v.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return Err(format!("front combined batch failed at {candidate}"));
+            }
+
+            // Speculative slot 1 (a + b + c): hold scratch briefly and mark finished on exit.
+            if has_a && has_b && has_c {
+                spec_entered_v.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                spec_finished_v.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+
+            // Bisection halves: either solo a or solo b (without c).
+            if (has_a ^ has_b) && !has_c {
+                if !spec_finished_v.load(Ordering::SeqCst) {
+                    bisect_saw_running_v.store(true, Ordering::SeqCst);
+                }
+                if has_b {
+                    return Err(format!("pb_b fails solo bisection at {candidate}"));
+                }
+                return Ok(());
+            }
+
+            Ok(())
+        });
+
+        let mut reg = LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(40),
+                initial_max_size: 2,
+                hard_cap: 2,
+                scratch_pool_capacity: 2,
+                speculative_train_enabled: true,
+                speculative_train_depth: 2,
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        );
+        reg.speculative_train_active_override = true;
+        let registry = Arc::new(reg);
+
+        let reg_a = Arc::clone(&registry);
+        let r_a = repo.to_path_buf();
+        let h_a = std::thread::spawn(move || {
+            reg_a.submit(LandRequest::new(r_a, "pb-good-a", "main", oid_good_a))
+        });
+
+        let reg_b = Arc::clone(&registry);
+        let r_b = repo.to_path_buf();
+        let h_b = std::thread::spawn(move || {
+            reg_b.submit(LandRequest::new(r_b, "pb-bad-b", "main", oid_bad_b))
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(front_entered.load(Ordering::SeqCst));
+
+        let reg_c = Arc::clone(&registry);
+        let r_c = repo.to_path_buf();
+        let h_c = std::thread::spawn(move || {
+            reg_c.submit(LandRequest::new(r_c, "pb-spec-c", "main", oid_spec_c))
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !spec_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            spec_entered.load(Ordering::SeqCst),
+            "speculative slot must be in flight when front batch fails"
+        );
+
+        // Trigger front batch failure -> must abort & join speculative slot before parallel_bisect_halves.
+        release_front.store(true, Ordering::SeqCst);
+
+        let out_a = h_a
+            .join()
+            .unwrap()
+            .expect("good front member must land via bisection");
+        let res_b = h_b.join().unwrap();
+        assert!(
+            matches!(res_b, Err(LandError::Failed { .. })),
+            "bad front member must fail bisection, got {res_b:?}"
+        );
+        let out_c = h_c
+            .join()
+            .unwrap()
+            .expect("reclaimed speculative member must land cleanly");
+
+        assert!(
+            registry.parallel_bisect_runs.load(Ordering::Acquire) >= 1,
+            "front batch failure must execute parallel_bisect_halves"
+        );
+        assert!(
+            !bisect_saw_spec_still_running.load(Ordering::SeqCst),
+            "doomed speculative slot must be signaled and joined before parallel_bisect_halves starts"
+        );
+        let note_a = out_a.green_ref_note.as_deref().unwrap_or("");
+        assert!(
+            !note_a.to_ascii_lowercase().contains("pool busy"),
+            "bisection must not hit ScratchFallback::PoolBusy, got note: {note_a:?}"
+        );
+        assert!(out_c.telemetry.train_invalidations >= 1);
+        assert_eq!(git(repo, &["show", "main:pb_a.txt"]), "good a");
+        assert_eq!(git(repo, &["show", "main:pb_c.txt"]), "spec c");
+    }
+
+    #[cfg(feature = "research-speculative-train")]
+    #[test]
+    fn speculative_train_depth_3_chains_consecutive_clean_batches() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid1 = make_branch_commit(repo, "d3-b1", "d3_1.txt", "one\n", &base);
+        let oid2 = make_branch_commit(repo, "d3-b2", "d3_2.txt", "two\n", &base);
+        let oid3 = make_branch_commit(repo, "d3-b3", "d3_3.txt", "three\n", &base);
+
+        let front_entered = Arc::new(AtomicBool::new(false));
+        let release_front = Arc::new(AtomicBool::new(false));
+        let slot1_entered = Arc::new(AtomicBool::new(false));
+        let slot2_entered = Arc::new(AtomicBool::new(false));
+
+        let front_entered_v = Arc::clone(&front_entered);
+        let release_front_v = Arc::clone(&release_front);
+        let slot1_entered_v = Arc::clone(&slot1_entered);
+        let slot2_entered_v = Arc::clone(&slot2_entered);
+
+        let verifier: ScratchVerifier = Arc::new(move |scratch, _candidate| {
+            let has_1 = scratch.join("d3_1.txt").exists();
+            let has_2 = scratch.join("d3_2.txt").exists();
+            let has_3 = scratch.join("d3_3.txt").exists();
+            if has_1 && !has_2 && !has_3 {
+                front_entered_v.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !release_front_v.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else if has_1 && has_2 && !has_3 {
+                slot1_entered_v.store(true, Ordering::SeqCst);
+            } else if has_1 && has_2 && has_3 {
+                slot2_entered_v.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+
+        let mut reg = LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(15),
+                initial_max_size: 1,
+                hard_cap: 1,
+                speculative_train_enabled: true,
+                speculative_train_depth: 3,
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        );
+        reg.speculative_train_active_override = true;
+        let registry = Arc::new(reg);
+
+        let reg1 = Arc::clone(&registry);
+        let r1 = repo.to_path_buf();
+        let h1 =
+            std::thread::spawn(move || reg1.submit(LandRequest::new(r1, "d3-b1", "main", oid1)));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(front_entered.load(Ordering::SeqCst));
+
+        // Submit batch 2 and wait until slot 1 picks it up, then submit batch 3
+        // so slot 2 chains directly on top of slot 1's speculative candidate tip.
+        let reg2 = Arc::clone(&registry);
+        let r2 = repo.to_path_buf();
+        let h2 =
+            std::thread::spawn(move || reg2.submit(LandRequest::new(r2, "d3-b2", "main", oid2)));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !slot1_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            slot1_entered.load(Ordering::SeqCst),
+            "slot 1 must verify batch 2 on top of batch 1"
+        );
+
+        let reg3 = Arc::clone(&registry);
+        let r3 = repo.to_path_buf();
+        let h3 =
+            std::thread::spawn(move || reg3.submit(LandRequest::new(r3, "d3-b3", "main", oid3)));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !slot2_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            slot2_entered.load(Ordering::SeqCst),
+            "slot 2 must chain on top of slot 1 while front batch is still verifying"
+        );
+
+        release_front.store(true, Ordering::SeqCst);
+
+        let out1 = h1.join().unwrap().expect("batch 1 must land");
+        let out2 = h2.join().unwrap().expect("batch 2 must land via slot 1");
+        let out3 = h3.join().unwrap().expect("batch 3 must land via slot 2");
+
+        assert!(
+            out2.telemetry.speculative_train_hits >= 1,
+            "batch 2 must record speculative_train_hits > 0: {:?}",
+            out2.telemetry
+        );
+        assert!(
+            out3.telemetry.speculative_train_hits >= 1,
+            "batch 3 must chain continuously and record speculative_train_hits > 0: {:?}",
+            out3.telemetry
+        );
+        assert_eq!(out2.telemetry.train_invalidations, 0);
+        assert_eq!(out3.telemetry.train_invalidations, 0);
+        assert_ne!(out1.landed_oid, out2.landed_oid);
+        assert_ne!(out2.landed_oid, out3.landed_oid);
+        assert_eq!(git(repo, &["show", "main:d3_1.txt"]), "one");
+        assert_eq!(git(repo, &["show", "main:d3_2.txt"]), "two");
+        assert_eq!(git(repo, &["show", "main:d3_3.txt"]), "three");
+    }
+
+    #[cfg(feature = "research-speculative-train")]
+    #[test]
+    fn speculative_train_slot_1_invalidation_aborts_slot_2_and_delivers_all_outcomes() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid1 = make_branch_commit(repo, "inv-b1", "inv_1.txt", "one\n", &base);
+        let oid2 = make_branch_commit(repo, "inv-b2", "inv_2.txt", "two\n", &base);
+        let oid3 = make_branch_commit(repo, "inv-b3", "inv_3.txt", "three\n", &base);
+
+        let front_entered = Arc::new(AtomicBool::new(false));
+        let release_front = Arc::new(AtomicBool::new(false));
+        let slot1_entered = Arc::new(AtomicBool::new(false));
+        let slot2_entered = Arc::new(AtomicBool::new(false));
+
+        let front_entered_v = Arc::clone(&front_entered);
+        let release_front_v = Arc::clone(&release_front);
+        let slot1_entered_v = Arc::clone(&slot1_entered);
+        let slot2_entered_v = Arc::clone(&slot2_entered);
+
+        let verifier: ScratchVerifier = Arc::new(move |scratch, _candidate| {
+            let has_1 = scratch.join("inv_1.txt").exists();
+            let has_2 = scratch.join("inv_2.txt").exists();
+            let has_3 = scratch.join("inv_3.txt").exists();
+            if has_1 && !has_2 && !has_3 {
+                front_entered_v.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !release_front_v.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else if has_1 && has_2 && !has_3 {
+                slot1_entered_v.store(true, Ordering::SeqCst);
+            } else if has_1 && has_2 && has_3 {
+                slot2_entered_v.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+
+        let mut reg = LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(15),
+                initial_max_size: 1,
+                hard_cap: 1,
+                speculative_train_enabled: true,
+                speculative_train_depth: 3,
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        );
+        reg.speculative_train_active_override = true;
+        let registry = Arc::new(reg);
+
+        let reg1 = Arc::clone(&registry);
+        let r1 = repo.to_path_buf();
+        let h1 =
+            std::thread::spawn(move || reg1.submit(LandRequest::new(r1, "inv-b1", "main", oid1)));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(front_entered.load(Ordering::SeqCst));
+
+        let cancel_b2 = Arc::new(AtomicBool::new(false));
+        let reg2 = Arc::clone(&registry);
+        let r2 = repo.to_path_buf();
+        let cancel_b2_req = Arc::clone(&cancel_b2);
+        let h2 = std::thread::spawn(move || {
+            let mut req = LandRequest::new(r2, "inv-b2", "main", oid2);
+            req.cancel = Some(cancel_b2_req);
+            reg2.submit(req)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !slot1_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(slot1_entered.load(Ordering::SeqCst));
+
+        let reg3 = Arc::clone(&registry);
+        let r3 = repo.to_path_buf();
+        let h3 =
+            std::thread::spawn(move || reg3.submit(LandRequest::new(r3, "inv-b3", "main", oid3)));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !slot2_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            slot2_entered.load(Ordering::SeqCst),
+            "slot 2 must be active before slot 1 is invalidated"
+        );
+
+        // Invalidate slot 1 by canceling its entry while slot 2 is active, then release front.
+        cancel_b2.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(20));
+        release_front.store(true, Ordering::SeqCst);
+
+        h1.join().unwrap().expect("batch 1 must land");
+        let res2 = h2.join().unwrap();
+        assert!(
+            matches!(res2, Err(LandError::Canceled)),
+            "invalidated slot 1 entry must receive LandError::Canceled, got {res2:?}"
+        );
+        let out3 = h3
+            .join()
+            .unwrap()
+            .expect("reclaimed slot 2 entry must rebuild and land cleanly");
+        assert!(
+            out3.telemetry.train_invalidations >= 1,
+            "reclaimed slot 2 entry must record train_invalidations >= 1: {:?}",
+            out3.telemetry
+        );
+
+        assert_eq!(git(repo, &["show", "main:inv_1.txt"]), "one");
+        let b2_on_main = git_captured(repo, &["cat-file", "-e", "main:inv_2.txt"])
+            .unwrap()
+            .success;
+        assert!(!b2_on_main, "canceled slot 1 file must not land on main");
+        assert_eq!(git(repo, &["show", "main:inv_3.txt"]), "three");
     }
 
     #[test]
