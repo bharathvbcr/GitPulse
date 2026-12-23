@@ -470,6 +470,11 @@ impl ExternalTask {
             file_tasks::MAX_LABEL_BYTES,
             "labels",
         )?;
+        if let Some(label) = labels.iter().find(|label| is_wave_label(label)) {
+            return Err(format!(
+                "Waylode sets labels that start with {WAVE_LABEL_PREFIX:?} itself, on the cards of a wave it runs; file the task without the label {label:?}"
+            ));
+        }
         let criteria = bounded(
             &self.acceptance_criteria,
             file_tasks::MAX_TASK_CRITERIA,
@@ -505,6 +510,7 @@ impl ExternalTask {
                 file_tasks::MAX_TASK_LOGS
             ));
         }
+        check_no_wave_record("raw logs", logs)?;
         let mut fields = Map::new();
         fields.insert("title".into(), json!(title));
         fields.insert("description".into(), json!(description));
@@ -2082,9 +2088,55 @@ fn resend(item: &Value, id: &str, revision: i64, request: &str) -> Map<String, V
     input
 }
 
+/// Starts the labels Waylode puts on the cards of a wave it runs
+/// (`WAVE_LABEL_PREFIX` in `src/lib/workbench/waveStore.ts`).
+const WAVE_LABEL_PREFIX: &str = "wave:";
+/// Starts the log line in which Waylode keeps a wave's record on those cards
+/// (`WAVE_MARK` in `src/lib/workbench/waveStore.ts`).
+const WAVE_RECORD_MARK: &str = "[gitpulse-wave]";
+
+/// Whether `label` is one that only Waylode sets, for a wave.
+fn is_wave_label(label: &str) -> bool {
+    label
+        .trim_start()
+        .get(..WAVE_LABEL_PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(WAVE_LABEL_PREFIX))
+}
+
+/// Whether `line` is one that only Waylode writes, for a wave.
+fn is_wave_record(line: &str) -> bool {
+    line.trim_start().starts_with(WAVE_RECORD_MARK)
+}
+
+/// Refuses text for a card's logs that holds a line only Waylode writes.
+/// `what` names the text for the caller.
+fn check_no_wave_record(what: &str, text: &str) -> Result<(), String> {
+    if text.lines().any(is_wave_record) {
+        return Err(format!(
+            "{what} must not have a line that starts with {WAVE_RECORD_MARK:?}: Waylode keeps its own record of a wave there; leave that line out"
+        ));
+    }
+    Ok(())
+}
+
 /// `logs` with `block` appended as its own paragraph, or `None` when the
-/// result would not fit in a task's logs.
+/// result would not fit in a task's logs. A line in `block` that looks like a
+/// wave's record is quoted: a block is what somebody said, never that record.
 fn append_log(logs: &str, block: &str) -> Option<String> {
+    let quoted = block.lines().any(is_wave_record).then(|| {
+        block
+            .split('\n')
+            .map(|line| {
+                if is_wave_record(line) {
+                    format!("> {line}")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let block = quoted.as_deref().unwrap_or(block);
     let joined = if logs.trim().is_empty() {
         block.to_owned()
     } else {
@@ -2173,6 +2225,8 @@ pub(crate) fn complete_task(
             format!("The summary exceeds {MAX_SUMMARY_CHARS} characters."),
         ));
     }
+    check_no_wave_record("The summary", summary.unwrap_or_default())
+        .map_err(|message| WorkbenchError::new("invalid_input", message))?;
     let repository = board_repository(store, repo_path)?;
     let repository_id = repository["id"].as_str().unwrap_or_default().to_owned();
     let repository_identity = repository["identity_key"]
@@ -2365,6 +2419,8 @@ fn check_reason<'a>(reason: &'a str, doing: &str) -> Result<&'a str, WorkbenchEr
             format!("The reason exceeds {MAX_REASON_CHARS} characters."),
         ));
     }
+    check_no_wave_record("The reason", reason)
+        .map_err(|message| WorkbenchError::new("invalid_input", message))?;
     Ok(reason)
 }
 

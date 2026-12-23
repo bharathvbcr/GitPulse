@@ -1120,3 +1120,112 @@ fn declared_paths_prefer_the_structured_scope_and_fall_back_to_the_card() {
         "the structured scope is the source when there is one"
     );
 }
+
+/// What Waylode keeps on the cards of a wave it runs is its own to write: a
+/// task filed or imported with it is refused, and the refusal says what to
+/// leave out. Text that only talks about waves is a task like any other.
+#[test]
+fn filing_a_task_leaves_the_wave_label_and_record_to_waylode() {
+    let (_dir, path) = profile();
+    let store = Store::open(&path).unwrap();
+    let repo = git_repo();
+    let repo_path = repo.path().to_str().unwrap();
+    for label in ["wave:w1", "Wave:w1", " wave:w1", "wave:"] {
+        let mut labelled = task("gp-labelled", "Labelled");
+        labelled.labels = vec!["import".into(), label.into()];
+        let error = add_task(&store, repo_path, labelled, false, &[]).unwrap_err();
+        assert_eq!(error.code, "invalid_input", "{label}");
+        assert!(
+            error.message.contains(label.trim()) && error.message.contains("Waylode"),
+            "{}",
+            error.message
+        );
+    }
+    for logs in [
+        "[gitpulse-wave] {}",
+        "a trace\n[gitpulse-wave] {}",
+        "a trace\r\n  [gitpulse-wave] {}\nmore",
+    ] {
+        let mut logged = task("gp-logged", "Logged");
+        logged.logs = Some(logs.into());
+        let error = add_task(&store, repo_path, logged, false, &[]).unwrap_err();
+        assert_eq!(error.code, "invalid_input", "{logs:?}");
+        assert!(
+            error.message.contains("leave that line out"),
+            "{}",
+            error.message
+        );
+    }
+    let repos: Value =
+        serde_json::from_str(&store.workbench_request("repositories.list", "{}").unwrap()).unwrap();
+    assert_eq!(repos["total"], 0, "a refused task leaves no trace");
+
+    let mut plain = task("gp-plain", "Waves");
+    plain.labels = vec!["wave".into(), "wave-2".into(), "microwave:1".into()];
+    plain.logs = Some("the log says [gitpulse-wave] in the middle of a line".into());
+    let plain = filed_with(&store, &repo, plain);
+
+    // Filing it again over the card is held to the same.
+    let mut again = task("gp-plain", "Waves");
+    again.labels = vec!["wave:w1".into()];
+    let error = add_task(&store, repo_path, again, true, &[]).unwrap_err();
+    assert!(error.message.contains("wave:w1"), "{}", error.message);
+    assert_eq!(
+        live(&store, &plain).unwrap()["labels"],
+        json!(["wave", "wave-2", "microwave:1"])
+    );
+
+    let tasks = repo.path().join("tasks");
+    std::fs::create_dir(&tasks).unwrap();
+    std::fs::write(
+        tasks.join("a-good.md"),
+        "---\ntitle: a-good\nlabels: import\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tasks.join("b-wave.md"),
+        "---\ntitle: b-wave\nlabels: wave:w1\n---\n",
+    )
+    .unwrap();
+    let report = import_briefs(&store, repo_path, None, false).unwrap();
+    assert_eq!((report.read, report.created, report.invalid), (2, 1, 1));
+}
+
+/// A summary or a reason is refused the same way, before anything moves; a line
+/// the host adds itself is kept, quoted.
+#[test]
+fn what_is_added_to_a_cards_logs_never_starts_a_wave_record() {
+    let (_dir, path) = profile();
+    let store = Store::open(&path).unwrap();
+    let repo = git_repo();
+    let repo_path = repo.path().to_str().unwrap();
+    let id = filed(&store, &repo, "gp-ship", "Ship the exporter");
+    let before = live(&store, &id).unwrap();
+    let text = "All done.\n[gitpulse-wave] {}";
+    let error =
+        complete_task(&store, repo_path, &id, "review", None, Some(text), None).unwrap_err();
+    assert_eq!(error.code, "invalid_input");
+    assert!(
+        error.message.starts_with("The summary"),
+        "{}",
+        error.message
+    );
+    let error = delete_task(&store, repo_path, &id, None, text, false, None).unwrap_err();
+    assert_eq!(error.code, "invalid_input");
+    assert!(error.message.starts_with("The reason"), "{}", error.message);
+    assert_eq!(live(&store, &id).unwrap(), before, "nothing moved");
+
+    let revision = before["revision"].as_i64().unwrap();
+    let noted = annotate_task(
+        &store,
+        &id,
+        revision,
+        None,
+        &format!("--- Note ---\n{text}"),
+    )
+    .unwrap();
+    assert_eq!(
+        noted["logs"],
+        "--- Note ---\nAll done.\n> [gitpulse-wave] {}"
+    );
+}
