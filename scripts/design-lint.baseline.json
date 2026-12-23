@@ -127,6 +127,11 @@
       "name": "error-banner-role",
       "total": 0,
       "files": {}
+    },
+    "24": {
+      "name": "translucent-muted-text",
+      "total": 0,
+      "files": {}
     }
   }
 }

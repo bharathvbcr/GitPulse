@@ -451,10 +451,17 @@ interface ClosingSpans {
   child: number[];
 }
 
-const closingSpanCache = new WeakMap<object, Map<number, ClosingSpans>>();
+const closingSpanCache = new WeakMap<object, Map<string, Map<number, ClosingSpans>>>();
 
-function closingSpansByLane(rows: readonly VisualCommitRow[]): Map<number, ClosingSpans> {
-  const hit = closingSpanCache.get(rows as object);
+function closingSpansByLane(
+  rows: readonly VisualCommitRow[],
+  totalRows?: number,
+  rowOffset: number = 0,
+): Map<number, ClosingSpans> {
+  const effectiveTotalRows = totalRows ?? rowOffset + rows.length;
+  const cacheKey = `${rowOffset}:${effectiveTotalRows}`;
+  let byKey = closingSpanCache.get(rows as object);
+  const hit = byKey?.get(cacheKey);
   if (hit) return hit;
   const map = new Map<number, ClosingSpans>();
   for (let i = 0; i < rows.length; i++) {
@@ -464,8 +471,14 @@ function closingSpansByLane(rows: readonly VisualCommitRow[]): Map<number, Closi
       if (conn.is_dangling || conn.is_merge) continue;
       if (!Number.isFinite(conn.from_lane) || conn.from_lane < 0) continue;
       if (conn.from_lane === conn.to_lane) continue;
-      const target = connectionTargetIndex(i, conn.to_row_offset, rows.length);
-      if (target === null || target <= i + 1) continue;
+      const targetAbs = connectionTargetIndex(
+        i + rowOffset,
+        conn.to_row_offset,
+        effectiveTotalRows,
+      );
+      if (targetAbs === null) continue;
+      const targetLocal = targetAbs - rowOffset;
+      if (targetLocal <= i + 1) continue;
       let spans = map.get(conn.from_lane);
       if (!spans) {
         spans = { starts: [], ends: [], child: [] };
@@ -474,11 +487,15 @@ function closingSpansByLane(rows: readonly VisualCommitRow[]): Map<number, Closi
       // Build order ascends in child row, so starts are non-decreasing and
       // binary search needs no sort.
       spans.starts.push(i + 1);
-      spans.ends.push(target - 1);
+      spans.ends.push(targetLocal - 1);
       spans.child.push(i);
     }
   }
-  closingSpanCache.set(rows as object, map);
+  if (!byKey) {
+    byKey = new Map();
+    closingSpanCache.set(rows as object, byKey);
+  }
+  byKey.set(cacheKey, map);
   return map;
 }
 
@@ -655,6 +672,7 @@ export class GraphRenderer {
     avatarX: number | null = null,
     rowOffset: number = 0,
     crossingEdges?: readonly CrossingEdge[],
+    totalRows?: number,
   ): GraphHit | null {
     const { nodeRadius, mergeNodeRadius, rowHeight, lineWidth, originX, laneWidth } =
       this.config;
@@ -701,7 +719,11 @@ export class GraphRenderer {
         probeLane >= 0 &&
         Math.abs(x - this.getLaneX(probeLane)) <= slop
       ) {
-        const inFlight = findClosingConnector(closingSpansByLane(rows), localIdx, probeLane);
+        const inFlight = findClosingConnector(
+          closingSpansByLane(rows, totalRows, rowOffset),
+          localIdx,
+          probeLane,
+        );
         if (inFlight && inFlight.child >= 0 && inFlight.child < rows.length) {
           return {
             kind: "connector",
@@ -881,7 +903,7 @@ export class GraphRenderer {
       // …and children of long edges whose spans CROSS the window without
       // landing in it: their strokes are this pass's responsibility too,
       // and only reaching back to the child row draws them whole.
-      for (const e of collectLongEdges(rows, LOOKBACK_ROWS)) {
+      for (const e of collectLongEdges(rows, LOOKBACK_ROWS, totalRows, rowOffset)) {
         if (e.child < startIndex && e.target >= renderEnd && e.child < deepest) {
           deepest = e.child;
         }
@@ -1500,8 +1522,9 @@ export class GraphRenderer {
 
     const rowOffset = options?.rowOffset ?? 0;
     const sliceEnd = rowOffset + rows.length;
+    const totalRows = options?.totalRows ?? sliceEnd;
     const lo = Math.max(0, startIndex);
-    const hi = Math.min(options?.totalRows ?? sliceEnd, Math.max(endIndex, startIndex));
+    const hi = Math.min(totalRows, Math.max(endIndex, startIndex));
 
     // Every long edge whose span INTERSECTS the window — landing in it,
     // starting in it, or crossing clean through. Enumerating only edges
@@ -1519,6 +1542,20 @@ export class GraphRenderer {
       isMerge: boolean;
     };
     const edges: VisibleLongEdge[] = [];
+    const localLongEdges = collectLongEdges(rows, LOOKBACK_ROWS, totalRows, rowOffset);
+    const hasCrossingEdges = Boolean(options?.crossingEdges && options.crossingEdges.length > 0);
+    let derivedBottomExitingKeys: Set<string> | null = null;
+    if (hasCrossingEdges) {
+      derivedBottomExitingKeys = new Set<string>();
+      for (const e of localLongEdges) {
+        const targetAbs = e.target + rowOffset;
+        if (targetAbs >= sliceEnd) {
+          derivedBottomExitingKeys.add(
+            `${e.child + rowOffset}:${targetAbs}:${e.fromLane}:${e.toLane}`,
+          );
+        }
+      }
+    }
     if (options?.crossingEdges && options.crossingEdges.length > 0) {
       for (const ce of options.crossingEdges) {
         const isTopCrossing = ce.child_row < rowOffset;
@@ -1528,6 +1565,14 @@ export class GraphRenderer {
           ce.target_row >= sliceEnd &&
           ce.target_row - ce.child_row > LOOKBACK_ROWS;
         if (!isTopCrossing && !isBottomExitingLong) continue;
+        if (
+          isBottomExitingLong &&
+          derivedBottomExitingKeys?.has(
+            `${ce.child_row}:${ce.target_row}:${ce.from_lane}:${ce.to_lane}`,
+          )
+        ) {
+          continue;
+        }
         if (ce.child_row >= hi || ce.target_row < lo) continue;
         const yFrom = calcY(ce.child_row);
         const yTo = calcY(ce.target_row);
@@ -1549,7 +1594,7 @@ export class GraphRenderer {
         });
       }
     }
-    for (const e of collectLongEdges(rows, LOOKBACK_ROWS)) {
+    for (const e of localLongEdges) {
       const childAbs = e.child + rowOffset;
       const targetAbs = e.target + rowOffset;
       if (childAbs >= hi || targetAbs < lo) continue;
