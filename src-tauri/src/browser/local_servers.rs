@@ -282,6 +282,54 @@ pub fn loopback_answers(url: &url::Url) -> bool {
     }
 }
 
+/// How long a load waits to learn whether a site answers.
+pub const SITE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether anything answers where `url` points: on this machine
+/// ([`loopback_answers`]) or, for a website, on the network.
+pub fn answers(url: &url::Url) -> bool {
+    if super::policy::check_loopback(url.as_str()).is_ok() {
+        return loopback_answers(url);
+    }
+    match (url.host_str(), url.port_or_known_default()) {
+        (Some(host), Some(port)) => {
+            let host = host.trim_matches(['[', ']']).to_owned();
+            within(SITE_WAIT, move || site_answers(&host, port))
+        }
+        _ => true,
+    }
+}
+
+/// Whether `host` resolves and one of its first addresses accepts a connection.
+fn site_answers(host: &str, port: u16) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    const PER_ADDRESS: std::time::Duration = std::time::Duration::from_millis(900);
+    (host, port).to_socket_addrs().is_ok_and(|addresses| {
+        addresses
+            .take(4)
+            .any(|address| TcpStream::connect_timeout(&address, PER_ADDRESS).is_ok())
+    })
+}
+
+/// `check`'s answer, or `true` when it takes longer than `wait` or cannot run:
+/// name lookup has no timeout of its own, and a check that did not finish must
+/// not claim that nothing is there. The thread ends when the lookup does.
+fn within(wait: std::time::Duration, check: impl FnOnce() -> bool + Send + 'static) -> bool {
+    let (sent, received) = std::sync::mpsc::sync_channel(1);
+    let started = std::thread::Builder::new()
+        .name("browser-site-check".into())
+        .spawn(move || {
+            let _ = sent.send(check());
+        });
+    match started {
+        Ok(_) => received.recv_timeout(wait).unwrap_or(true),
+        Err(error) => {
+            log::warn!(target: "browser", "could not check whether a site answers: {error}");
+            true
+        }
+    }
+}
+
 fn port_from_url(url: &str) -> Option<u16> {
     super::policy::check_loopback(url)
         .ok()?
@@ -413,6 +461,25 @@ mod tests {
     fn closed_port() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn a_site_check_reports_what_it_finds_and_says_nothing_when_it_cannot_finish() {
+        use std::time::Duration;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(site_answers("127.0.0.1", port));
+        drop(listener);
+        assert!(!site_answers("127.0.0.1", port));
+        // Not a name at all, so no resolver is asked.
+        assert!(!site_answers("not a host", 443));
+
+        assert!(!within(Duration::from_secs(5), || false));
+        let (_hold, held) = std::sync::mpsc::channel::<()>();
+        assert!(
+            within(Duration::from_millis(20), move || held.recv().is_ok()),
+            "an unfinished check must not claim the site is down"
+        );
     }
 
     #[test]

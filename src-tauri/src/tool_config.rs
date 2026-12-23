@@ -860,6 +860,39 @@ fn is_default_idle_memory_mode(mode: &IdleMemoryMode) -> bool {
     *mode == IdleMemoryMode::default()
 }
 
+/// What a Browser session may open (`browser` in `tools.json`).
+///
+/// `local_only` is off by default: a session opens any `http` or `https`
+/// address. On, only this machine's own addresses open
+/// (`browser::policy::check_loopback`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserSettings {
+    #[serde(default)]
+    pub local_only: bool,
+}
+
+impl BrowserSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A block this cannot read is read as `local_only`: a limit somebody asked for
+/// must not be lifted by a typo in it.
+fn lenient_browser<'de, D>(deserializer: D) -> Result<BrowserSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "unreadable browser block, browser sessions stay on local addresses: {error}"
+        );
+        BrowserSettings { local_only: true }
+    }))
+}
+
 /// What the pressure-relief supervisor (`sysload::relief`, load-governor card
 /// 4) does when memory pressure bears down on agent trees. Stored as the
 /// top-level key `host_load_supervisor`, host-wide: a repository override is
@@ -2684,6 +2717,14 @@ pub struct ToolConfig {
         skip_serializing_if = "is_default_shared_checkout_guard"
     )]
     pub cross_worktree_claim_guard: SharedCheckoutGuardMode,
+    /// Whether Browser sessions are limited to this machine's own addresses.
+    /// Off by default.
+    #[serde(
+        default,
+        deserialize_with = "lenient_browser",
+        skip_serializing_if = "BrowserSettings::is_default"
+    )]
+    pub browser: BrowserSettings,
     #[serde(default)]
     pub desktop_chrome: DesktopChromeSettings,
     #[serde(default)]
@@ -2812,6 +2853,7 @@ impl Default for ToolConfig {
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
             cross_worktree_claim_guard: SharedCheckoutGuardMode::default(),
+            browser: BrowserSettings::default(),
             desktop_chrome: DesktopChromeSettings::default(),
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
@@ -4936,6 +4978,23 @@ pub fn save_idle_memory_settings(next: IdleMemorySettings) -> Result<IdleMemoryS
 /// Saves idle memory efficiency mode atomically to `tools.json`.
 pub fn save_idle_memory_mode(mode: IdleMemoryMode) -> Result<IdleMemoryMode, String> {
     Ok(save_idle_memory_settings(IdleMemorySettings { mode })?.mode)
+}
+
+/// What Browser sessions may open. A `tools.json` that cannot be read keeps them
+/// on local addresses, since it may hold that limit.
+pub fn browser_settings() -> BrowserSettings {
+    load()
+        .map(|cfg| cfg.browser)
+        .unwrap_or(BrowserSettings { local_only: true })
+}
+
+/// Saves what Browser sessions may open; returns what is now in force.
+pub fn save_browser_settings(next: BrowserSettings) -> Result<BrowserSettings, String> {
+    update(|cfg| {
+        cfg.browser = next;
+        Ok(())
+    })?;
+    Ok(browser_settings())
 }
 
 /// Stored lid-closed Keep Awake settings, or safe defaults.
@@ -7233,6 +7292,47 @@ mod tests {
             fs::write(path, r#"{"host_load_supervisor": 7}"#).unwrap();
             invalidate_cache();
             assert_eq!(host_load_supervisor(), SupervisorMode::Act);
+        });
+    }
+
+    #[test]
+    fn browser_sessions_open_any_site_unless_limited_and_an_unreadable_limit_holds() {
+        with_temp_config(|path| {
+            assert!(!browser_settings().local_only, "open by default");
+
+            let on = BrowserSettings { local_only: true };
+            assert_eq!(save_browser_settings(on).unwrap(), on);
+            invalidate_cache();
+            assert_eq!(browser_settings(), on);
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["browser"]["local_only"], true);
+
+            save_browser_settings(BrowserSettings::default()).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert!(stored.get("browser").is_none(), "the default is omitted");
+
+            for raw in [r#""yes""#, "true", r#"{"local_only":"yes"}"#] {
+                write_raw(
+                    path,
+                    &format!(r#"{{"version":1,"host_load":{{"enabled":false}},"browser":{raw}}}"#),
+                );
+                assert!(
+                    browser_settings().local_only,
+                    "{raw} must not lift the limit"
+                );
+                assert!(
+                    !host_load_settings().enabled,
+                    "an unreadable browser block ({raw}) must not discard other settings"
+                );
+            }
+
+            write_raw(path, "{ not json");
+            assert!(
+                browser_settings().local_only,
+                "an unreadable file must not lift it"
+            );
         });
     }
 

@@ -26,6 +26,7 @@ const {
   overlapsRect,
   paneShown,
   parsePageEvent,
+  refusedMessage,
   rememberAddress,
   sameBounds,
   samplePoints,
@@ -67,10 +68,24 @@ describe("page events from the backend", () => {
     expect(parsePageEvent({ id: "t1", kind: "unreachable" })).toBeNull();
   });
 
+  it("says why a page was refused: the setting for a website, the scheme for anything else", () => {
+    expect(refusedMessage("https://example.com/")).toBe("Blocked https://example.com/: browser sessions are limited to local addresses in Settings → Terminal → Browser.");
+    expect(refusedMessage("file:///etc/passwd")).toBe("Blocked file:///etc/passwd: browser sessions open only http and https addresses.");
+    expect(refusedMessage(`https://${"x".repeat(5_000)}`).length).toBeLessThan(400);
+  });
+
+  it("reads and saves what sessions may open", async () => {
+    invoke.mockClear();
+    await browserIpc.settings();
+    await browserIpc.saveSettings({ local_only: true });
+    expect(invoke.mock.calls).toEqual([["cmd_browser_settings"], ["cmd_browser_settings_save", { settings: { local_only: true } }]]);
+  });
+
   it("says where nothing answered, by host and port, and what to do", () => {
     expect(unreachableMessage("http://localhost:5173/app")).toBe("Nothing is answering at localhost:5173. Start the server, then reload.");
     expect(unreachableMessage("http://[::1]:4000/")).toBe("Nothing is answering at [::1]:4000. Start the server, then reload.");
-    expect(unreachableMessage("not a url")).toBe("Nothing is answering at not a url. Start the server, then reload.");
+    expect(unreachableMessage("https://example.com/a")).toBe("Nothing is answering at example.com. Check the address and your connection, then reload.");
+    expect(unreachableMessage("not a url")).toBe("Nothing is answering at not a url. Check the address and your connection, then reload.");
     expect(unreachableMessage("x".repeat(5_000)).length).toBeLessThan(300);
   });
 
@@ -170,12 +185,21 @@ describe("the address bar", () => {
     ["localhost:5173", "http://localhost:5173"],
     ["LOCALHOST", "http://LOCALHOST"],
     ["127.0.0.1:8080/x", "http://127.0.0.1:8080/x"],
+    ["192.168.1.20:3000", "http://192.168.1.20:3000"],
     ["[::1]:4000", "http://[::1]:4000"],
+    // A domain name is a website, over https.
+    ["example.com", "https://example.com"],
+    ["example.com:8443/a?b#c", "https://example.com:8443/a?b#c"],
+    ["example.com?q=1", "https://example.com?q=1"],
+    ["bücher.example", "https://bücher.example"],
+    // The local name must be the whole host.
+    ["localhost.evil.com", "https://localhost.evil.com"],
     ["  http://localhost:3000/  ", "http://localhost:3000/"],
-    // Not shortened forms: passed on for the backend to refuse.
-    ["example.com", "example.com"],
     ["https://example.com/", "https://example.com/"],
-    ["localhost.evil.com", "localhost.evil.com"],
+    // Not shortened forms: passed on for the backend to refuse.
+    ["file:///etc/passwd", "file:///etc/passwd"],
+    ["javascript:alert(1)", "javascript:alert(1)"],
+    ["two words.com", "two words.com"],
     ["123456", "123456"],
     ["", ""],
   ])("reads %j as %j", (typed, url) => {
@@ -197,6 +221,13 @@ describe("the address bar", () => {
       expect(lastAddress()).toBe(DEFAULT_ADDRESS);
       rememberAddress("http://localhost:5173/");
       expect(lastAddress()).toBe("http://localhost:5173/");
+    });
+
+    it("keeps a website's page but not its sign-in, query or fragment", () => {
+      rememberAddress("https://me:pw@example.com/docs?token=secret#access_token=secret");
+      expect(lastAddress()).toBe("https://example.com/docs");
+      rememberAddress("http://localhost:5173/app?tab=1#x");
+      expect(lastAddress()).toBe("http://localhost:5173/app?tab=1#x");
     });
 
     it("never stores or offers an oversized one", () => {
