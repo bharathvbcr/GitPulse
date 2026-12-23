@@ -4643,6 +4643,12 @@ done
 
     #[test]
     fn sidecar_env_allowlist_keeps_config_and_drops_credentials() {
+        // An absolute folder on Windows starts with a drive or a share.
+        let bin_dir = if cfg!(windows) {
+            r"C:\Program Files\Waylode\bin"
+        } else {
+            "/opt/waylode/bin"
+        };
         let ambient = [
             ("HOME", "/h"),
             ("LC_ALL", "C"),
@@ -4659,7 +4665,7 @@ done
                 "/opt/waylode/bin/manvi-proxy-bridge",
             ),
             ("MANVI_PROXY_BRIDGE_BIN", "/opt/waylode/bin/legacy-bridge"),
-            ("WAYLODE_BIN_DIR", "/opt/waylode/bin"),
+            ("WAYLODE_BIN_DIR", bin_dir),
             // Only the app names the credential descriptor; an inherited one
             // would point Manvi at whatever that number is here.
             ("MANVI_CREDENTIAL_FD", "9"),
@@ -4698,19 +4704,19 @@ done
             ]
         );
 
-        // Relative WAYLODE_BIN_DIR must never be forwarded.
-        let rel_kept: Vec<String> = sidecar_ambient_env(
-            [("WAYLODE_BIN_DIR", "./rel-bin")]
-                .iter()
-                .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v))),
-        )
-        .into_iter()
-        .map(|(k, _)| k.to_string_lossy().into_owned())
-        .collect();
-        assert!(
-            rel_kept.is_empty(),
-            "relative WAYLODE_BIN_DIR leaked: {rel_kept:?}"
-        );
+        // Relative WAYLODE_BIN_DIR must never be forwarded. On Windows that
+        // includes a folder on whichever drive is current.
+        let mut relative = vec!["./rel-bin", "rel-bin", ".", ""];
+        if cfg!(windows) {
+            relative.extend(["/opt/waylode/bin", r"\opt\waylode\bin", r"C:rel-bin"]);
+        }
+        for dir in relative {
+            let kept = sidecar_ambient_env(std::iter::once((
+                std::ffi::OsString::from("WAYLODE_BIN_DIR"),
+                std::ffi::OsString::from(dir),
+            )));
+            assert!(kept.is_empty(), "relative WAYLODE_BIN_DIR leaked: {kept:?}");
+        }
     }
 
     #[cfg(target_os = "linux")]
