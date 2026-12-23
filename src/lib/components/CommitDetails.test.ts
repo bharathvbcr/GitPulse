@@ -160,7 +160,7 @@ describe("CommitDetails provenance detail strip", () => {
     expect(source).toContain("{#if provenance?.session}");
     expect(source).toContain("sess.actor_kind");
     expect(source).toContain("sess.session_id");
-    expect(source).toContain("sess.attribution");
+    expect(source).toContain("{sessionAttributionLabel(sess.attribution)}");
     expect(source).toContain("{#if sess.summary}");
     expect(source).toContain("{#if sess.transcript_path}");
   });

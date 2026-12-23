@@ -17,6 +17,12 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Exit status of an answer that says part of itself could not be
+/// established: the number `waylode-mcp` and `waylode-worktree` use for an
+/// incomplete answer. 1 stays a failure, 2 a usage error or an untrusted
+/// repository.
+const EXIT_INCOMPLETE: i32 = 3;
+
 pub const PROVENANCE_USAGE: &str = "\
 wl provenance — Inspect commit verification freshness and agent attribution, or hydrate trailer notes
 
@@ -33,6 +39,12 @@ OPTIONS:
     --repo <path>        Repository path (defaults to current git checkout)
     --json               Emit machine-readable JSON matching waylode_provenance
     -h, --help           Print this help message
+
+EXIT STATUS:
+    0  the commit's provenance was read (it may still be unverified: see `verified`)
+    1  failure
+    2  usage error, or the repository is not trusted
+    3  part of it could not be established; the reason is printed
 ";
 
 pub const LANDED_USAGE: &str = "\
@@ -46,6 +58,12 @@ OPTIONS:
     --repo <path>        Repository path (defaults to current git checkout)
     --json               Emit machine-readable JSON matching waylode_landed
     -h, --help           Print this help message
+
+EXIT STATUS:
+    0  answered, with yes or no: read `landed`, a \"no\" is 0 as well
+    1  failure
+    2  usage error, or the repository is not trusted
+    3  unknown, or how it landed could not be established; the reason is printed
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,6 +369,32 @@ fn write_json(value: &impl serde::Serialize) -> i32 {
     }
 }
 
+/// `answered` unless the JSON could not be written.
+fn write_json_exit(value: &impl serde::Serialize, answered: i32) -> i32 {
+    match write_json(value) {
+        0 => answered,
+        failed => failed,
+    }
+}
+
+/// 0 only when the notes, the distance and the place on the base were all read.
+fn freshness_exit(f: &ProvenanceFreshness) -> i32 {
+    if f.notes_readable && f.unmeasured_reason.is_empty() && f.base_relation_reason.is_empty() {
+        0
+    } else {
+        EXIT_INCOMPLETE
+    }
+}
+
+/// 0 only for a plain yes or no.
+fn landed_exit(l: &Landed) -> i32 {
+    if l.landed.is_some() && l.error.is_empty() {
+        0
+    } else {
+        EXIT_INCOMPLETE
+    }
+}
+
 fn write_freshness_human(f: &ProvenanceFreshness) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "commit: {}", f.commit_sha);
@@ -390,6 +434,9 @@ fn write_freshness_human(f: &ProvenanceFreshness) {
     }
     if !f.unmeasured_reason.is_empty() {
         let _ = writeln!(out, "unmeasured_reason: {}", f.unmeasured_reason);
+    }
+    if !f.base_relation_reason.is_empty() && f.base_relation_reason != f.unmeasured_reason {
+        let _ = writeln!(out, "base_relation_reason: {}", f.base_relation_reason);
     }
 }
 
@@ -449,11 +496,12 @@ pub fn run_provenance(cmd: ProvenanceCommand) -> i32 {
                 }
             };
             let freshness = compute_freshness(&repo_path, &commit, base.as_deref());
+            let exit = freshness_exit(&freshness);
             if json {
-                write_json(&freshness)
+                write_json_exit(&freshness, exit)
             } else {
                 write_freshness_human(&freshness);
-                0
+                exit
             }
         }
         ProvenanceCommand::Hydrate {
@@ -515,11 +563,12 @@ pub fn run_landed(cmd: LandedCommand) -> i32 {
                 }
             };
             let result = landed(&repo_path, &commit, base.as_deref());
+            let exit = landed_exit(&result);
             if json {
-                write_json(&result)
+                write_json_exit(&result, exit)
             } else {
                 write_landed_human(&result);
-                0
+                exit
             }
         }
     }
@@ -606,5 +655,47 @@ mod tests {
         assert!(parse_landed(&os(&[])).is_err());
         assert!(parse_landed(&os(&["--json"])).is_err());
         assert!(parse_landed(&os(&["abc", "def"])).is_err());
+    }
+
+    /// `wl landed X && ...` must not go on when the answer was "could not
+    /// tell", in text or in JSON.
+    #[test]
+    fn an_answer_that_is_unknown_exits_three_and_a_plain_one_zero() {
+        let repo = crate::test_support::git_repo();
+        let git = |args: &[&str]| crate::test_support::git_in(repo.path(), args);
+        git(&["commit", "--allow-empty", "-m", "one"]);
+        git(&["checkout", "-q", "-b", "ahead"]);
+        std::fs::write(repo.path().join("new.txt"), "x\n").unwrap();
+        git(&["add", "new.txt"]);
+        git(&["commit", "-m", "two"]);
+        let repo_arg = Some(repo.path().to_string_lossy().into_owned());
+
+        for json in [false, true] {
+            let landed = |commit: &str, base: &str| {
+                run_landed(LandedCommand::Check {
+                    commit: commit.into(),
+                    base: Some(base.into()),
+                    repo: repo_arg.clone(),
+                    json,
+                })
+            };
+            let inspect = |commit: &str, base: &str| {
+                run_provenance(ProvenanceCommand::Inspect {
+                    commit: commit.into(),
+                    base: Some(base.into()),
+                    repo: repo_arg.clone(),
+                    json,
+                })
+            };
+            assert_eq!(landed("no-such-commit", "main"), 3, "json: {json}");
+            assert_eq!(landed("main", "no-such-base"), 3, "json: {json}");
+            assert_eq!(inspect("no-such-commit", "main"), 3, "json: {json}");
+            assert_eq!(inspect("main", "no-such-base"), 3, "json: {json}");
+
+            assert_eq!(landed("main", "main"), 0, "yes, json: {json}");
+            assert_eq!(landed("ahead", "main"), 0, "no, json: {json}");
+            assert_eq!(inspect("main", "main"), 0, "json: {json}");
+            assert_eq!(inspect("ahead", "main"), 0, "json: {json}");
+        }
     }
 }

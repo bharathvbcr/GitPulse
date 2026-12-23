@@ -9,6 +9,7 @@ import {
   isNoteworthy,
   NARROWED_VERDICTS,
   PASS_VERDICTS,
+  sessionAttributionLabel,
   sessionBadge,
   type FreshnessKind,
 } from "./badge";
@@ -353,9 +354,23 @@ describe("sessionBadge", () => {
     expect(s!.attribution).toBe("recorded_trailer");
     expect(s!.actorKind).toBe("claude-code");
     expect(s!.sessionId).toBe("ses_94a1f");
-    expect(s!.detail).toContain("recorded via commit trailer");
+    expect(s!.detail).toContain("the commit message says it is from agent session");
     expect(s!.detail).toContain("ses_94a1f");
     expect(s!.detail).toContain("claude-code");
+  });
+
+  it("says how a session was tied to the commit in words, and never calls a claim recorded", () => {
+    expect(sessionAttributionLabel(null)).toBe("recorded");
+    expect(sessionAttributionLabel("recorded")).toBe("recorded");
+    expect(sessionAttributionLabel("inferred")).toBe("inferred");
+    expect(sessionAttributionLabel("recorded_trailer")).toBe("claimed in the commit message");
+    expect(sessionAttributionLabel("something_new")).toBe("source not known");
+
+    const unknown = fresh({ verification: note("passed"), session: { ...session(), attribution: "something_new" } });
+    expect(sessionBadge(unknown)?.attribution).toBe("unrecognised");
+    const claimed = fresh({ session: { ...session(), attribution: "recorded_trailer" } });
+    expect(freshnessBadge(claimed).detail).toContain("its commit message says it is from agent session S1");
+    expect(freshnessBadge(claimed).detail).not.toContain("written in agent session");
   });
 
   it("formats recorded, inferred, and generic agent actor kinds", () => {

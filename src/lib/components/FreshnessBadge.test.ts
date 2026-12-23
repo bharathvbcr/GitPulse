@@ -129,7 +129,7 @@ describe("DiffHistoryGraph hover card session provenance", () => {
     expect(graphSource).toContain("data-card-session");
     expect(graphSource).toContain("sess.actor_kind");
     expect(graphSource).toContain("sess.session_id");
-    expect(graphSource).toContain("sess.attribution");
+    expect(graphSource).toContain("{sessionAttributionLabel(sess.attribution)}");
     expect(graphSource).toContain("{#if sess.summary}");
   });
 });
