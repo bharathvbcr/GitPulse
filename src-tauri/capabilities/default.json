@@ -176,6 +176,7 @@
     "allow-cmd-external-tool-uninstall",
     "allow-cmd-external-tools-status",
     "allow-cmd-fetch",
+    "allow-cmd-fetch-prune-tags-preview",
     "allow-cmd-firebase-backends",
     "allow-cmd-firebase-create-rollout",
     "allow-cmd-firebase-rollouts",

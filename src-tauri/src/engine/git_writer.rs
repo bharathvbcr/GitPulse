@@ -536,6 +536,84 @@ impl CloneOptions {
     }
 }
 
+/// Options for [`GitWriter::fetch_with`]. The default preserves legacy fetch
+/// behavior (`git fetch --all --prune` when no remote is set, or
+/// `git fetch <remote>` for a single remote).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FetchOptions {
+    /// Override `--prune`. `None` prunes when fetching all remotes and does not
+    /// prune a single remote; `Some(true)` forces `--prune`; `Some(false)` omits
+    /// `--prune` unless `prune_tags` is also enabled.
+    pub prune: Option<bool>,
+    /// Fetch all tags from the remote (`--tags`).
+    pub tags: bool,
+    /// Prune local tags that no longer exist on the remote (`--prune-tags`).
+    /// Always implies `--prune` because Git ignores `--prune-tags` without it.
+    /// Needs one named remote and, when it would delete anything,
+    /// `confirmed_prune_tags`.
+    pub prune_tags: bool,
+    /// The [`crate::engine::remotes::PruneTagsPreview::token`] of the tags the
+    /// person agreed to delete. Not a Git flag.
+    pub confirmed_prune_tags: Option<String>,
+    /// Deepen a shallow repository's history by this many commits (`--deepen <N>`).
+    pub deepen: Option<u32>,
+    /// Convert a shallow repository into a complete one (`--unshallow`).
+    pub unshallow: bool,
+}
+
+impl FetchOptions {
+    /// Rejects invalid or contradictory fetch flags before spawning Git.
+    pub fn validate(&self) -> Result<(), CommandError> {
+        if self.deepen.is_some() && self.unshallow {
+            return Err("Cannot combine deepen with unshallow in the same fetch".into());
+        }
+        if let Some(deepen) = self.deepen {
+            if deepen == 0 || deepen > MAX_CLONE_DEPTH {
+                return Err(format!("Fetch deepen must be between 1 and {MAX_CLONE_DEPTH}").into());
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::validate`], plus what depends on where the fetch goes. Pruning
+    /// tags against all remotes would let each one delete the tags only another
+    /// one has, so it is refused without a named remote.
+    pub fn validate_for(&self, remote: Option<&str>) -> Result<(), CommandError> {
+        self.validate()?;
+        if self.prune_tags && remote.is_none() {
+            return Err("Choose one remote to prune tags. With all remotes, each one would delete the tags only another one has.".into());
+        }
+        Ok(())
+    }
+
+    /// Refuses a tag-pruning fetch from `remote` unless the tags it would
+    /// delete now are the ones that were confirmed. Nothing to delete needs no
+    /// confirmation.
+    fn require_confirmed_prune(&self, repo: &Path, remote: &str) -> Result<(), CommandError> {
+        if !self.prune_tags {
+            return Ok(());
+        }
+        let now = crate::engine::remotes::tags_to_prune(repo, remote)?;
+        if now.total == 0 || self.confirmed_prune_tags.as_deref() == Some(now.token.as_str()) {
+            return Ok(());
+        }
+        let tags = if now.total == 1 { "tag" } else { "tags" };
+        Err(if self.confirmed_prune_tags.is_some() {
+            format!(
+                "The tags to delete changed since you confirmed: it is now {} local {tags} that '{remote}' does not have. Nothing was fetched. Fetch again to review them.",
+                now.total
+            )
+        } else {
+            format!(
+                "This fetch would delete {} local {tags} that '{remote}' does not have. Nothing was fetched. Review them and confirm first.",
+                now.total
+            )
+        }
+        .into())
+    }
+}
+
 /// One step of a clone as git reports it: `Receiving objects` at 45%.
 /// `percent` is `None` for a step git does not count (`Cloning into …`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3790,7 +3868,43 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
     }
 
-    pub fn fetch(repo_path: &str, remote: Option<&str>) -> Result<String, CommandError> {
+    /// Builds the exact `git fetch` argv shared by the command gate and
+    /// [`Self::fetch_with`], so what is judged is what is spawned.
+    pub fn fetch_argv(remote: Option<&str>, options: &FetchOptions) -> Vec<String> {
+        let mut argv = vec!["git".to_string(), "fetch".to_string()];
+        if remote.is_none() {
+            argv.push("--all".to_string());
+        }
+        let prune = options.prune.unwrap_or(remote.is_none()) || options.prune_tags;
+        if prune {
+            argv.push("--prune".to_string());
+        }
+        if options.tags {
+            argv.push("--tags".to_string());
+        }
+        if options.prune_tags {
+            argv.push("--prune-tags".to_string());
+        }
+        if let Some(deepen) = options.deepen {
+            argv.push("--deepen".to_string());
+            argv.push(deepen.to_string());
+        }
+        if options.unshallow {
+            argv.push("--unshallow".to_string());
+        }
+        if let Some(r) = remote {
+            argv.push(r.to_string());
+        }
+        argv
+    }
+
+    /// Runs `git fetch` with explicit [`FetchOptions`] after validating them.
+    pub fn fetch_with(
+        repo_path: &str,
+        remote: Option<&str>,
+        options: &FetchOptions,
+    ) -> Result<String, CommandError> {
+        options.validate_for(remote)?;
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -3799,10 +3913,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if let Some(r) = remote {
             crate::engine::remotes::require_configured(&repo, r)?;
             validate_ref_name(r)?;
-            git_text_network(&repo, &["fetch", r])
-        } else {
-            git_text_network(&repo, &["fetch", "--all", "--prune"])
+            options.require_confirmed_prune(&repo, r)?;
         }
+        let argv = Self::fetch_argv(remote, options);
+        let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+        git_text_network(&repo, &args)
+    }
+
+    pub fn fetch(repo_path: &str, remote: Option<&str>) -> Result<String, CommandError> {
+        Self::fetch_with(repo_path, remote, &FetchOptions::default())
     }
 
     /// The line a confirmed commit-graph write runs, program included: the one
@@ -13558,6 +13677,429 @@ mod tests {
         assert_ne!(
             git_text(local.path(), &["rev-parse", "origin/main"]).unwrap(),
             before
+        );
+    }
+
+    #[test]
+    fn fetch_options_validate_rejects_invalid_and_contradictory_flags() {
+        assert!(FetchOptions::default().validate().is_ok());
+        assert!(FetchOptions {
+            deepen: Some(1),
+            ..FetchOptions::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(FetchOptions {
+            deepen: Some(MAX_CLONE_DEPTH),
+            ..FetchOptions::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(FetchOptions {
+            unshallow: true,
+            ..FetchOptions::default()
+        }
+        .validate()
+        .is_ok());
+
+        assert!(FetchOptions {
+            deepen: Some(0),
+            ..FetchOptions::default()
+        }
+        .validate()
+        .is_err());
+        assert!(FetchOptions {
+            deepen: Some(MAX_CLONE_DEPTH + 1),
+            ..FetchOptions::default()
+        }
+        .validate()
+        .is_err());
+        assert!(FetchOptions {
+            deepen: Some(5),
+            unshallow: true,
+            ..FetchOptions::default()
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn fetch_argv_preserves_defaults_and_maps_all_five_options() {
+        assert_eq!(
+            GitWriter::fetch_argv(None, &FetchOptions::default()),
+            ["git", "fetch", "--all", "--prune"]
+        );
+        assert_eq!(
+            GitWriter::fetch_argv(Some("origin"), &FetchOptions::default()),
+            ["git", "fetch", "origin"]
+        );
+        assert_eq!(
+            GitWriter::fetch_argv(
+                None,
+                &FetchOptions {
+                    prune: Some(false),
+                    ..FetchOptions::default()
+                },
+            ),
+            ["git", "fetch", "--all"]
+        );
+        // Git ignores --prune-tags unless --prune is also present.
+        assert_eq!(
+            GitWriter::fetch_argv(
+                Some("origin"),
+                &FetchOptions {
+                    prune: Some(false),
+                    prune_tags: true,
+                    ..FetchOptions::default()
+                },
+            ),
+            ["git", "fetch", "--prune", "--prune-tags", "origin"]
+        );
+        assert_eq!(
+            GitWriter::fetch_argv(
+                Some("origin"),
+                &FetchOptions {
+                    prune: Some(true),
+                    tags: true,
+                    prune_tags: true,
+                    deepen: Some(10),
+                    unshallow: false,
+                    // A confirmation is the app's own check, never a Git flag.
+                    confirmed_prune_tags: Some("agreed".into()),
+                },
+            ),
+            [
+                "git",
+                "fetch",
+                "--prune",
+                "--tags",
+                "--prune-tags",
+                "--deepen",
+                "10",
+                "origin"
+            ]
+        );
+        assert_eq!(
+            GitWriter::fetch_argv(
+                Some("origin"),
+                &FetchOptions {
+                    unshallow: true,
+                    ..FetchOptions::default()
+                },
+            ),
+            ["git", "fetch", "--unshallow", "origin"]
+        );
+    }
+
+    #[test]
+    fn fetch_options_serde_defaults_and_denies_unknown_fields() {
+        let parsed: FetchOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, FetchOptions::default());
+
+        let full: FetchOptions = serde_json::from_str(
+            r#"{"prune":true,"tags":true,"prune_tags":true,"deepen":3,"unshallow":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            full,
+            FetchOptions {
+                prune: Some(true),
+                tags: true,
+                prune_tags: true,
+                deepen: Some(3),
+                unshallow: false,
+                confirmed_prune_tags: None,
+            }
+        );
+
+        assert!(serde_json::from_str::<FetchOptions>(r#"{"unknown_flag":true}"#).is_err());
+    }
+
+    #[test]
+    fn fetch_with_deepen_and_unshallow_expand_shallow_clone() {
+        let src = init_repo_with_commit();
+        write_commit(&src, "two.txt", "2\n", "two");
+        write_commit(&src, "three.txt", "3\n", "three");
+        write_commit(&src, "four.txt", "4\n", "four");
+        let parent = tempfile::TempDir::new().unwrap();
+        let url = format!("file://{}", src.path().display());
+        let cloned = GitWriter::clone_repo_with(
+            &url,
+            parent.path().join("shallow").to_str().unwrap(),
+            &CloneOptions {
+                depth: Some(1),
+                ..CloneOptions::default()
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        let cloned_path = Path::new(&cloned);
+        crate::test_support::trust_repo(cloned_path);
+
+        assert_eq!(
+            git_text(cloned_path, &["rev-list", "--count", "HEAD"])
+                .unwrap()
+                .trim(),
+            "1"
+        );
+
+        // Invalid options fail before spawning Git.
+        assert!(GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                deepen: Some(0),
+                ..FetchOptions::default()
+            },
+        )
+        .is_err());
+        assert!(GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                deepen: Some(1),
+                unshallow: true,
+                ..FetchOptions::default()
+            },
+        )
+        .is_err());
+
+        // Deepen by 1 commit: 1 -> 2 commits.
+        GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                deepen: Some(1),
+                ..FetchOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            git_text(cloned_path, &["rev-list", "--count", "HEAD"])
+                .unwrap()
+                .trim(),
+            "2"
+        );
+
+        // Unshallow brings the remaining commits: 2 -> 4 commits.
+        GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                unshallow: true,
+                ..FetchOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            git_text(cloned_path, &["rev-list", "--count", "HEAD"])
+                .unwrap()
+                .trim(),
+            "4"
+        );
+        assert!(
+            !cloned_path.join(".git/shallow").exists(),
+            "unshallow removes .git/shallow"
+        );
+    }
+
+    #[test]
+    fn fetch_with_tags_and_prune_tags_syncs_and_prunes_tags() {
+        let src = init_repo_with_commit();
+        git_in(src.path(), &["tag", "v1.0"]);
+        let parent = tempfile::TempDir::new().unwrap();
+        let url = format!("file://{}", src.path().display());
+        let cloned = GitWriter::clone_repo_with(
+            &url,
+            parent.path().join("tags").to_str().unwrap(),
+            &CloneOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let cloned_path = Path::new(&cloned);
+        crate::test_support::trust_repo(cloned_path);
+
+        // Add an unreferenced-by-branch tag on a detached commit so --tags is needed.
+        git_in(src.path(), &["checkout", "--detach"]);
+        write_commit(&src, "detached.txt", "d\n", "detached");
+        git_in(src.path(), &["tag", "v2.0-detached"]);
+        git_in(src.path(), &["checkout", "main"]);
+
+        GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                tags: true,
+                ..FetchOptions::default()
+            },
+        )
+        .unwrap();
+        let tags_after_fetch = git_text(cloned_path, &["tag", "-l"]).unwrap();
+        assert!(
+            tags_after_fetch.lines().any(|t| t == "v2.0-detached"),
+            "expected v2.0-detached in {tags_after_fetch:?}"
+        );
+
+        // Delete v1.0 on the remote and fetch with prune_tags (even with prune: Some(false)).
+        git_in(src.path(), &["tag", "-d", "v1.0"]);
+        let preview = crate::engine::remotes::prune_tags_preview(&cloned, "origin").unwrap();
+        assert_eq!(preview.tags, ["v1.0"]);
+        GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                prune: Some(false),
+                prune_tags: true,
+                confirmed_prune_tags: Some(preview.token),
+                ..FetchOptions::default()
+            },
+        )
+        .unwrap();
+        let tags_after_prune = git_text(cloned_path, &["tag", "-l"]).unwrap();
+        assert!(
+            !tags_after_prune.lines().any(|t| t == "v1.0"),
+            "v1.0 should have been pruned: {tags_after_prune:?}"
+        );
+    }
+
+    /// A clone of a repository tagged `shared`, holding `never-pushed` as well.
+    fn clone_with_a_tag_only_it_has() -> (tempfile::TempDir, tempfile::TempDir, String) {
+        let src = init_repo_with_commit();
+        git_in(src.path(), &["tag", "shared"]);
+        let parent = tempfile::TempDir::new().unwrap();
+        let cloned = GitWriter::clone_repo_with(
+            &format!("file://{}", src.path().display()),
+            parent.path().join("clone").to_str().unwrap(),
+            &CloneOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        crate::test_support::trust_repo(Path::new(&cloned));
+        git_in(Path::new(&cloned), &["tag", "never-pushed"]);
+        (src, parent, cloned)
+    }
+
+    fn tag_names(repo: &str) -> Vec<String> {
+        git_text(Path::new(repo), &["tag", "-l"])
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn prune_tags_only() -> FetchOptions {
+        FetchOptions {
+            prune_tags: true,
+            ..FetchOptions::default()
+        }
+    }
+
+    /// One checkbox deleted every local tag the remote did not have, the ones
+    /// never pushed anywhere included, and a deleted tag leaves no reflog.
+    #[test]
+    fn a_tag_pruning_fetch_nobody_confirmed_deletes_no_tag() {
+        let (_src, _parent, cloned) = clone_with_a_tag_only_it_has();
+        let answer = GitWriter::fetch_with(&cloned, Some("origin"), &prune_tags_only());
+        assert_eq!(tag_names(&cloned), ["never-pushed", "shared"]);
+        let refusal = answer.expect_err("the fetch must be refused, not half done");
+        assert!(
+            refusal
+                .message()
+                .contains("1 local tag that 'origin' does not have"),
+            "{}",
+            refusal.message()
+        );
+    }
+
+    /// Each remote would delete the tags only another one has.
+    #[test]
+    fn pruning_tags_is_refused_for_all_remotes() {
+        let (_src, _parent, cloned) = clone_with_a_tag_only_it_has();
+        let answer = GitWriter::fetch_with(&cloned, None, &prune_tags_only());
+        assert_eq!(tag_names(&cloned), ["never-pushed", "shared"]);
+        let refusal = answer.expect_err("no remote was named");
+        assert!(refusal.message().contains("Choose one remote"));
+    }
+
+    #[test]
+    fn a_confirmed_tag_pruning_fetch_deletes_exactly_the_previewed_tags() {
+        let (_src, _parent, cloned) = clone_with_a_tag_only_it_has();
+        let preview = crate::engine::remotes::prune_tags_preview(&cloned, "origin").unwrap();
+        assert_eq!(preview.total, 1);
+        assert_eq!(preview.tags, ["never-pushed"]);
+
+        // A tag made after the person looked is not one they agreed to lose.
+        git_in(Path::new(&cloned), &["tag", "made-later"]);
+        let confirmed = |token: &str| FetchOptions {
+            confirmed_prune_tags: Some(token.to_string()),
+            ..prune_tags_only()
+        };
+        let refusal =
+            GitWriter::fetch_with(&cloned, Some("origin"), &confirmed(&preview.token)).unwrap_err();
+        assert!(refusal.message().contains("changed since you confirmed"));
+        assert_eq!(tag_names(&cloned), ["made-later", "never-pushed", "shared"]);
+
+        let again = crate::engine::remotes::prune_tags_preview(&cloned, "origin").unwrap();
+        GitWriter::fetch_with(&cloned, Some("origin"), &confirmed(&again.token)).unwrap();
+        assert_eq!(tag_names(&cloned), ["shared"]);
+
+        // Nothing left to delete, so nothing to confirm.
+        GitWriter::fetch_with(&cloned, Some("origin"), &prune_tags_only()).unwrap();
+        assert_eq!(tag_names(&cloned), ["shared"]);
+    }
+
+    /// An unreachable remote is an error. An empty list would read as "nothing
+    /// will be deleted".
+    #[test]
+    fn a_tag_comparison_that_could_not_run_is_an_error() {
+        let (src, _parent, cloned) = clone_with_a_tag_only_it_has();
+        drop(src);
+        assert!(crate::engine::remotes::prune_tags_preview(&cloned, "origin").is_err());
+        assert!(crate::engine::remotes::prune_tags_preview(&cloned, "nowhere").is_err());
+        assert!(GitWriter::fetch_with(&cloned, Some("origin"), &prune_tags_only()).is_err());
+        assert_eq!(tag_names(&cloned), ["never-pushed", "shared"]);
+    }
+
+    #[test]
+    fn fetch_with_single_remote_prune_removes_stale_tracking_branch() {
+        let src = init_repo_with_commit();
+        git_in(src.path(), &["branch", "ephemeral"]);
+        let parent = tempfile::TempDir::new().unwrap();
+        let url = format!("file://{}", src.path().display());
+        let cloned = GitWriter::clone_repo_with(
+            &url,
+            parent.path().join("prune").to_str().unwrap(),
+            &CloneOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let cloned_path = Path::new(&cloned);
+        crate::test_support::trust_repo(cloned_path);
+
+        git_in(src.path(), &["branch", "-D", "ephemeral"]);
+
+        // Default single-remote fetch does not prune.
+        GitWriter::fetch(&cloned, Some("origin")).unwrap();
+        let refs_default = git_text(cloned_path, &["branch", "-r"]).unwrap();
+        assert!(
+            refs_default.contains("origin/ephemeral"),
+            "default single-remote fetch must not prune: {refs_default:?}"
+        );
+
+        // Explicit prune: Some(true) removes the stale tracking ref.
+        GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                prune: Some(true),
+                ..FetchOptions::default()
+            },
+        )
+        .unwrap();
+        let refs_pruned = git_text(cloned_path, &["branch", "-r"]).unwrap();
+        assert!(
+            !refs_pruned.contains("origin/ephemeral"),
+            "prune: Some(true) should remove stale tracking ref: {refs_pruned:?}"
         );
     }
 

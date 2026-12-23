@@ -847,6 +847,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_tag_cleanup_plan,
             cmd_review_outgoing_commits,
             cmd_fetch,
+            cmd_fetch_prune_tags_preview,
             cmd_auto_fetch,
             cmd_pull,
             cmd_pull_rebase_config,

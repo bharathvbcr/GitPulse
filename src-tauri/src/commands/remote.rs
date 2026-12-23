@@ -176,24 +176,35 @@ pub async fn cmd_set_git_identity(
     .await
 }
 
+/// The local tags a fetch from `remote` with "Prune tags" would delete, for the
+/// person to confirm. Read-only and ungated; it asks the remote, so it is
+/// admitted as the click it follows. The fetch itself is the guarded
+/// [`cmd_fetch`], which refuses any other set of tags.
+#[tauri::command(async)]
+pub async fn cmd_fetch_prune_tags_preview(
+    repo_path: String,
+    remote: String,
+) -> Result<crate::engine::remotes::PruneTagsPreview, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        crate::engine::remotes::prune_tags_preview(&repo_path, &remote)
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_fetch(
     repo_path: String,
     remote: Option<String>,
+    options: Option<FetchOptions>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let argv: Vec<String> = match remote.as_deref() {
-            Some(remote) => vec!["git".into(), "fetch".into(), remote.into()],
-            None => vec![
-                "git".into(),
-                "fetch".into(),
-                "--all".into(),
-                "--prune".into(),
-            ],
-        };
+        let options = options.unwrap_or_default();
+        options.validate_for(remote.as_deref())?;
+        let argv = GitWriter::fetch_argv(remote.as_deref(), &options);
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = GitWriter::fetch(&repo_path, remote.as_deref())?;
+        let output = GitWriter::fetch_with(&repo_path, remote.as_deref(), &options)?;
         spawn_background_trailer_hydration(repo_path);
         Ok(Guarded { policy, output })
     })

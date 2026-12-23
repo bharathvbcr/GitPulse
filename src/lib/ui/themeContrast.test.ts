@@ -60,18 +60,32 @@ describe("light-theme contrast contract", () => {
   });
 
   it("emits no translucent muted or accent text, which the light theme used to patch up with a remap", () => {
-    // `text-textMuted/60` is the muted colour at 60% alpha: below 4.5:1 on a
-    // light surface by construction. Text that wants to be quieter than
+    // Translucent muted text (e.g. `text-textMuted/65` or `color: rgb(var(--c-text-muted) / 0.7)`)
+    // drops below 4.5:1 by construction. Text that wants to be quieter than
     // muted uses `text-faint`, which is opaque and held to 4.5:1 below.
+    const parseAlpha = (raw: string, isTailwindBare: boolean): number => {
+      const inner = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1).trim() : raw.trim();
+      if (/^\d*\.?\d+%$/.test(inner)) return Number.parseFloat(inner) / 100;
+      if (/^\d*\.?\d+$/.test(inner)) return isTailwindBare ? Number.parseFloat(inner) / 100 : Number.parseFloat(inner);
+      return Number.NaN;
+    };
     const offenders: string[] = [];
     const walk = (dir: URL) => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const child = new URL(entry.name + (entry.isDirectory() ? "/" : ""), dir);
         if (entry.isDirectory()) walk(child);
-        else if (/\.(svelte|ts)$/.test(entry.name) && !/\.test\.ts$/.test(entry.name)) {
+        else if (/\.(svelte|ts|css)$/.test(entry.name) && !/\.test\.ts$/.test(entry.name)) {
           const text = readFileSync(child, "utf8");
-          const hit = text.match(/(?<![\w\-/[])(?:placeholder:)?text-(?:textMuted\/(?:40|50|60|70|80)|accent\/(?:60|70|80))(?![\w/])/);
-          if (hit) offenders.push(`${entry.name}: ${hit[0]}`);
+          for (const hit of text.matchAll(/(?<![\w\-/[])(?:[\w-]+:)*text-textMuted\/(\d+(?:\.\d+)?|\[[^\]]+\])(?![\w/])/g)) {
+            const alpha = parseAlpha(hit[1], !hit[1].startsWith("["));
+            if (!Number.isFinite(alpha) || alpha < 1) offenders.push(`${entry.name}: ${hit[0]}`);
+          }
+          const accentHit = text.match(/(?<![\w\-/[])(?:placeholder:)?text-accent\/(?:60|70|80)(?![\w/])/);
+          if (accentHit) offenders.push(`${entry.name}: ${accentHit[0]}`);
+          for (const hit of text.matchAll(/(?<![-\w])color\s*:\s*rgba?\(\s*var\(\s*--c-text-muted\s*\)\s*\/\s*([^)\s]+)\s*\)/gi)) {
+            const alpha = parseAlpha(hit[1], false);
+            if (!Number.isFinite(alpha) || alpha < 1) offenders.push(`${entry.name}: ${hit[0]}`);
+          }
         }
       }
     };
