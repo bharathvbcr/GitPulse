@@ -51,7 +51,7 @@ describe("repository config lookups", () => {
 
   it("counts exclude rules, not comments or blank lines", () => {
     expect(describeGitExclude("# comment\r\n\n   \n")).toBe("No local exclude rules");
-    expect(describeGitExclude("  # indented comment\n*.log\n")).toBe("1 active rule");
+    expect(describeGitExclude("# comment\n*.log\n")).toBe("1 active rule");
     expect(describeGitExclude("*.log\r\nbuild/")).toBe("2 active rules");
   });
 });

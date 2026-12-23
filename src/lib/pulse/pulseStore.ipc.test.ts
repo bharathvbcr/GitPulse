@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import { createPulseStore, DEFAULT_PULSE_WINDOW } from "./pulseStore";
@@ -22,6 +22,7 @@ function host(saveFails = false) {
 }
 const callsTo = (command: string) => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === command).map(([, args]) => args);
 
+afterEach(() => { vi.useRealTimers(); });
 beforeEach(() => { vi.mocked(invoke).mockReset(); });
 
 describe("pulse store against the host commands", () => {
@@ -74,7 +75,6 @@ describe("pulse store against the host commands", () => {
     ]);
     expect(callsTo("cmd_get_pulse_snapshots")).toHaveLength(before + 1);
     expect(get(store).snapshotsError).toBeNull();
-    vi.useRealTimers();
   });
 
   it("says a snapshot that did not persist failed", async () => {

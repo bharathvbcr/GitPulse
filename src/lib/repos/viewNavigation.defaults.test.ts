@@ -3,9 +3,11 @@
 
 /** The defaults the app runs with: the refusal notice, the graph store, and the commit form's setters. */
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { get } from "svelte/store";
 import { createViewNavigation, type ViewNavigationDeps } from "./viewNavigation";
 import { graphStore } from "../stores/graphStore";
 import { toastStore } from "../stores/toastStore";
+import { historySelectionLabel } from "../views/historyList";
 import type { RepoSession } from "./storeTypes";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => ({ text: "", truncated: false })) }));
@@ -53,8 +55,11 @@ describe("view navigation defaults", () => {
     const { nav } = setup({});
     nav.selectHistoryCommit("");
     expect(graphStore.selectCommitById).not.toHaveBeenCalled();
-    nav.selectHistoryCommit("abc", { summary: "Suspect #1", pin: true });
+    nav.selectHistoryCommit("abc", { summary: "Suspect #1", pin: true, label: "HEAD@{3}" });
     expect(graphStore.selectCommitById).toHaveBeenCalledWith("abc", { summary: "Suspect #1", pin: true });
+    expect(get(historySelectionLabel)).toEqual({ commitId: "abc", label: "HEAD@{3}" });
+    nav.selectHistoryCommit("def");
+    expect(get(historySelectionLabel)).toBeNull();
   });
 
   it("reloads a merge commit's details against the chosen parent, once per change", () => {

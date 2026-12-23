@@ -279,8 +279,6 @@ describe("withVerdict", () => {
   it("appends the gate's verdict only when there is one", () => {
     expect(withVerdict("Checked out", null)).toBe("Checked out");
     expect(withVerdict("Checked out", undefined)).toBe("Checked out");
-    const labelled = withVerdict("Checked out", { decision: "allow", reasons: [] } as never);
-    expect(labelled.startsWith("Checked out — ")).toBe(true);
-    expect(labelled.length).toBeGreaterThan("Checked out — ".length);
+    expect(withVerdict("Checked out", { status: "allowed" } as never)).toBe("Checked out — Policy: clean");
   });
 });

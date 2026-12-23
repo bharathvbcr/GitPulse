@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /** The conflict commands the views send, and the stored-draft checks that reject a damaged record. */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import {
   autoResolveAllConflicts,
@@ -17,6 +17,7 @@ import {
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
+afterEach(() => { vi.useRealTimers(); });
 beforeEach(() => { vi.mocked(invoke).mockReset(); });
 
 describe("conflict commands", () => {
@@ -79,7 +80,6 @@ describe("stored draft validation", () => {
     const restored = reload(persisted());
     expect(restored.warning).toBeNull();
     expect(restored.get("/repo", "file")?.redo).toHaveLength(1);
-    vi.useRealTimers();
   });
 
   it.each<[string, (draft: StoredDraft) => void]>([
@@ -96,6 +96,5 @@ describe("stored draft validation", () => {
     const restored = reload(JSON.stringify(file));
     expect(restored.warning).toContain("couldn't be read");
     expect(restored.get("/repo", "file")).toBeNull();
-    vi.useRealTimers();
   });
 });
