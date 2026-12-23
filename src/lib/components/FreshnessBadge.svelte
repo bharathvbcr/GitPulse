@@ -2,7 +2,12 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { freshnessBadge, isNoteworthy, type FreshnessTone } from "../provenance/badge";
+  import {
+    freshnessBadge,
+    isNoteworthy,
+    sessionBadge,
+    type FreshnessTone,
+  } from "../provenance/badge";
   import type { ProvenanceFreshness } from "../provenance/types";
 
   let {
@@ -16,6 +21,26 @@
   } = $props();
 
   const badge = $derived(freshness ? freshnessBadge(freshness) : null);
+  const session = $derived(freshness ? sessionBadge(freshness) : null);
+  /** Show the separate agent chip whenever a session is present and the primary
+   *  badge is not already the unverified-agent state (which names the session itself). */
+  const showSessionChip = $derived(
+    Boolean(badge && session && badge.kind !== "agent"),
+  );
+  const compactLabel = $derived(
+    badge && showSessionChip && session
+      ? `${badge.label} · ${session.label}: ${badge.detail}; ${session.detail}`
+      : badge
+        ? `${badge.label}: ${badge.detail}`
+        : "",
+  );
+  const compactTitle = $derived(
+    badge && showSessionChip && session
+      ? `${badge.label} · ${session.label} — ${badge.detail}; ${session.detail}`
+      : badge
+        ? `${badge.label} — ${badge.detail}`
+        : "",
+  );
 
   /**
    * Tone is a property of the claim, never of the kind's name: `unknown` and
@@ -47,11 +72,33 @@
     <span
       class="w-1.5 h-1.5 rounded-full shrink-0 {DOT[badge.tone]}"
       role="img"
-      aria-label="{badge.label}: {badge.detail}"
-      title="{badge.label} — {badge.detail}"
+      aria-label={compactLabel}
+      title={compactTitle}
       data-testid="freshness-dot"
       data-kind={badge.kind}
+      data-session-attribution={session?.attribution}
     ></span>
+  {:else if showSessionChip && session}
+    <span class="inline-flex items-center gap-1.5 shrink-0">
+      <span
+        class="gp-chip shrink-0 whitespace-nowrap"
+        data-tone={CHIP_TONE[badge.tone]}
+        title={badge.detail}
+        data-testid="freshness-badge"
+        data-kind={badge.kind}
+      >
+        {badge.label}
+      </span>
+      <span
+        class="gp-chip shrink-0 whitespace-nowrap"
+        data-tone="accent"
+        title={session.detail}
+        data-testid="session-badge"
+        data-attribution={session.attribution}
+      >
+        {session.label}
+      </span>
+    </span>
   {:else}
     <span
       class="gp-chip shrink-0 whitespace-nowrap"

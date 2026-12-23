@@ -58,7 +58,7 @@ use crate::engine::object_quarantine::{
 use crate::engine::process::{StreamingChild, DEFAULT_TIMEOUT};
 use crate::engine::provenance::{
     read_commit_trailer_session, read_session_note, write_session_note, SessionEpisodeNote,
-    SESSION_NOTES_REF,
+    ATTRIBUTION_TRAILER, SESSION_NOTES_REF,
 };
 use crate::engine::sqlite_wal::{enter_wal, LEDGER_WAL_PATIENCE};
 use crate::harness::GateArgv;
@@ -391,6 +391,124 @@ impl LandQueueConfig {
     }
 }
 
+/// What `.waylode/ci.toml` `[land_queue]` protects for one checkout.
+///
+/// In a linked worktree the main checkout's file counts as well as the
+/// worktree's own: a lane on a commit older than an entry would otherwise not
+/// be bound by it.
+pub(crate) struct CiProtection {
+    /// Each file's section, with the main checkout's path for that one.
+    files: Vec<(crate::ci_local::DeclarativeLandQueueConfig, Option<PathBuf>)>,
+    ignore_case: bool,
+}
+
+impl CiProtection {
+    /// `Err` when either file is there but untrusted, unreadable or invalid, so
+    /// callers fail closed.
+    pub(crate) fn load(repo: &Path) -> Result<Self, CommandError> {
+        let mut files = Vec::new();
+        let mut add = |checkout: &Path, main: Option<PathBuf>| -> Result<(), CommandError> {
+            let config = crate::ci_local::load_declarative_ci_config(checkout)?;
+            files.extend(config.and_then(|c| c.land_queue).map(|lq| (lq, main)));
+            Ok(())
+        };
+        add(repo, None)?;
+        let common_dir = common_dir_of_checkout(repo)?;
+        // A `.git` directory belongs to the checkout around it; a bare
+        // repository or a submodule's store has none.
+        let main = common_dir
+            .as_deref()
+            .filter(|dir| dir.file_name().is_some_and(|name| name == ".git"))
+            .and_then(Path::parent)
+            .filter(|_| !repo.join(".git").is_dir());
+        if let Some(main) = main {
+            add(main, Some(main.to_path_buf())).map_err(|e| {
+                e.wrap(|words| format!("in the main checkout {}: {words}", main.display()))
+            })?;
+        }
+        Ok(Self {
+            files,
+            ignore_case: common_dir.as_deref().is_some_and(ignores_case),
+        })
+    }
+
+    /// The entry that protects `branch` (`target_branch_policies` / `branches`
+    /// or a `protected_branches` pattern), in words.
+    pub(crate) fn reason(&self, branch: &str) -> Option<String> {
+        let fold = |name: &str| {
+            let name = normalize_branch_name(name.trim());
+            if self.ignore_case {
+                name.to_lowercase()
+            } else {
+                name.to_string()
+            }
+        };
+        let branch = fold(branch);
+        self.files.iter().find_map(|(lq, main)| {
+            let entry = if lq.target_branch_policies.keys().any(|k| fold(k) == branch) {
+                " branch policy"
+            } else if lq
+                .protected_branches
+                .iter()
+                .any(|pattern| branch_matches_pattern(&branch, &fold(pattern)))
+            {
+                ".protected_branches"
+            } else {
+                return None;
+            };
+            let place = main.as_ref().map_or(String::new(), |main| {
+                format!(" in the main checkout {}", main.display())
+            });
+            Some(format!(
+                "protected by .waylode/ci.toml [land_queue]{entry}{place}"
+            ))
+        })
+    }
+
+    /// The protected names written out in full, without the `*` patterns.
+    pub(crate) fn plain_names(&self) -> impl Iterator<Item = &str> {
+        self.files
+            .iter()
+            .flat_map(|(lq, _)| {
+                lq.target_branch_policies
+                    .keys()
+                    .chain(&lq.protected_branches)
+            })
+            .map(|name| normalize_branch_name(name.trim()))
+            .filter(|name| !name.is_empty() && !name.contains('*'))
+    }
+}
+
+/// The common Git directory of a checkout, from metadata alone. `None` where
+/// `repo` is not the root of one.
+fn common_dir_of_checkout(repo: &Path) -> Result<Option<PathBuf>, CommandError> {
+    let dot_git = repo.join(".git");
+    if dot_git.is_dir() {
+        return Ok(Some(dot_git));
+    }
+    if !dot_git.exists() {
+        return Ok(None);
+    }
+    let (_, common) = crate::repository_trust::git_directories(repo)?;
+    Ok(Some(common.canonicalize().unwrap_or(common)))
+}
+
+/// Whether the disk finds `HEAD` under another case. There `git branch -D MAIN`
+/// deletes `main`.
+fn ignores_case(common_dir: &Path) -> bool {
+    common_dir.join("HEAD").exists() && common_dir.join("head").exists()
+}
+
+/// Whether two spellings of a branch name that differ only in case are one
+/// branch in `repo`. A checkout that cannot be read counts as one, which
+/// protects more rather than less.
+pub(crate) fn branch_names_ignore_case(repo: &Path) -> bool {
+    match common_dir_of_checkout(repo) {
+        Ok(dir) => dir.as_deref().is_some_and(ignores_case),
+        Err(_) => true,
+    }
+}
+
 /// Checks whether `branch` is protected by `.waylode/ci.toml` `[land_queue]`
 /// (`protected_branches` patterns or `target_branch_policies` / `branches`).
 ///
@@ -401,35 +519,14 @@ pub(crate) fn ci_toml_protected_branch_reason(
     repo: &Path,
     branch: &str,
 ) -> Result<Option<String>, CommandError> {
-    let normalized = normalize_branch_name(branch);
-    let Some(ci_cfg) = crate::ci_local::load_declarative_ci_config(repo)? else {
-        return Ok(None);
-    };
-    if let Some(lq) = ci_cfg.land_queue {
-        if lq.target_branch_policies.contains_key(normalized) {
-            return Ok(Some(
-                "protected by .waylode/ci.toml [land_queue] branch policy".to_string(),
-            ));
-        }
-        if lq
-            .protected_branches
-            .iter()
-            .any(|pat| branch_matches_pattern(normalized, pat))
-        {
-            return Ok(Some(
-                "protected by .waylode/ci.toml [land_queue].protected_branches".to_string(),
-            ));
-        }
-    }
-    Ok(None)
+    Ok(CiProtection::load(repo)?.reason(branch))
 }
 
 fn normalize_branch_name(branch: &str) -> &str {
     branch.strip_prefix("refs/heads/").unwrap_or(branch)
 }
 
-fn branch_matches_pattern(branch: &str, pattern: &str) -> bool {
-    let pat = normalize_branch_name(pattern.trim());
+fn branch_matches_pattern(branch: &str, pat: &str) -> bool {
     if pat.is_empty() {
         return false;
     }
@@ -1769,8 +1866,11 @@ impl LandQueueRegistry {
         );
         let raw_message =
             format!("{subject}\n\nResolver: {resolver}\nRequested-By: {requested_by}");
-        let message =
-            apply_provenance_trailers(&req.repo, &raw_message, effective_session.as_ref());
+        let message = apply_provenance_trailers(
+            &req.repo,
+            &raw_message,
+            effective_session.as_ref().map(|session| &session.context),
+        );
 
         // The commit below runs no hook, so like any other landing it is refused
         // where one is set up. The proposal stays.
@@ -1911,9 +2011,9 @@ impl LandQueueRegistry {
             pkg.summary.source_commit_oid.clone(),
             candidate_commit_oid.clone(),
         )];
-        let session_notes: Vec<(String, CommitSessionContext)> = effective_session
+        let session_notes: Vec<(String, LandingSession)> = effective_session
             .into_iter()
-            .map(|ctx| (candidate_commit_oid.clone(), ctx))
+            .map(|session| (candidate_commit_oid.clone(), session))
             .collect();
         let publish = self.publish_attempt(
             &req.repo,
@@ -5139,7 +5239,7 @@ impl LandQueueRegistry {
         let mut member_count_before: HashMap<usize, usize> = HashMap::new();
         let mut landed_as: HashMap<String, String> = HashMap::new();
         let mut recorded_identities: Vec<(String, String)> = Vec::new();
-        let mut recorded_sessions: Vec<(String, CommitSessionContext)> = Vec::new();
+        let mut recorded_sessions: Vec<(String, LandingSession)> = Vec::new();
         let mut steps: Vec<(usize, StepResult)> = Vec::with_capacity(remaining.len());
         let mut discovered_conflicts: Vec<devmap_query::ExternalConflictPair> = Vec::new();
         let mut auto_resolved_verdicts: Vec<FileResolutionVerdict> = Vec::new();
@@ -5395,7 +5495,7 @@ impl LandQueueRegistry {
                 let message = apply_provenance_trailers_with_enabled(
                     enabled,
                     &raw_message,
-                    effective_session.as_ref(),
+                    effective_session.as_ref().map(|session| &session.context),
                 );
                 let second = if req.squash {
                     None
@@ -5414,9 +5514,9 @@ impl LandQueueRegistry {
             members.push(orig_idx);
             landed_as.insert(req.source_oid.clone(), cur.clone());
             recorded_identities.push((req.source_oid.clone(), cur.clone()));
-            if let Some(session_ctx) = effective_session {
+            if let Some(session) = effective_session {
                 if cur != req.source_oid || req.session.is_some() {
-                    recorded_sessions.push((cur.clone(), session_ctx));
+                    recorded_sessions.push((cur.clone(), session));
                 }
             }
             steps.push((
@@ -5450,7 +5550,7 @@ impl LandQueueRegistry {
         expected_tip: &str,
         candidate_tip: &str,
         identities: &[(String, String)],
-        session_notes: &[(String, CommitSessionContext)],
+        session_notes: &[(String, LandingSession)],
         member_count: usize,
         verified_tip: Option<&str>,
         is_solo_fallback: bool,
@@ -5538,8 +5638,8 @@ impl LandQueueRegistry {
             Ok(landed) => {
                 if !session_notes.is_empty() {
                     let repo_str = repo.to_string_lossy();
-                    for (landed_oid, session_ctx) in session_notes {
-                        if let Some(note) = session_ctx.to_note() {
+                    for (landed_oid, session) in session_notes {
+                        if let Some(note) = session.to_note() {
                             if let Err(err) = write_session_note(&repo_str, landed_oid, &note) {
                                 log::warn!(
                                     "LandQueue confirmed CAS but failed to write session note for {landed_oid}: {}",
@@ -5570,42 +5670,68 @@ impl LandQueueRegistry {
     }
 }
 
+/// A session a landing carries from its source to the commit it creates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LandingSession {
+    context: CommitSessionContext,
+    /// Only a commit trailer names it. Anyone can write one, so the landed
+    /// commit's note has to say so too and not call it `recorded`.
+    trailer_claim: bool,
+}
+
+impl LandingSession {
+    /// A session the caller vouches for, if it names one.
+    fn from_caller(context: &CommitSessionContext) -> Option<Self> {
+        (!context.session_id.trim().is_empty()).then(|| Self {
+            context: context.clone(),
+            trailer_claim: false,
+        })
+    }
+
+    /// The session a commit's note or trailer records, if it names one.
+    fn from_note(note: SessionEpisodeNote) -> Option<Self> {
+        let trailer_claim = note.is_trailer_claim();
+        let session_id = note.session_id.trim();
+        if session_id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            context: CommitSessionContext {
+                session_id: session_id.to_string(),
+                actor_kind: note.actor_kind,
+                transcript_path: note.transcript_path,
+                summary: note.summary,
+            },
+            trailer_claim,
+        })
+    }
+
+    /// The note the landed commit gets.
+    fn to_note(&self) -> Option<SessionEpisodeNote> {
+        let mut note = self.context.to_note()?;
+        if self.trailer_claim {
+            note.attribution = Some(ATTRIBUTION_TRAILER.to_string());
+        }
+        Some(note)
+    }
+}
+
 /// [`resolve_request_session`] reading the note through the batch's
 /// in-process reader when it can answer, and through git when it cannot.
 fn resolve_request_session_in_quarantine(
     repo: &Path,
     quarantine: &QuarantineSession,
     req: &LandRequest,
-) -> Option<CommitSessionContext> {
-    if let Some(ctx) = explicit_request_session(req) {
-        return Some(ctx);
+) -> Option<LandingSession> {
+    if let Some(session) = req.session.as_ref().and_then(LandingSession::from_caller) {
+        return Some(session);
     }
     match quarantine.read_session_note(&req.source_oid) {
-        Some(note) => note.and_then(session_context_from_note),
+        Some(note) => note
+            .or_else(|| read_commit_trailer_session(repo, &req.source_oid))
+            .and_then(LandingSession::from_note),
         None => resolve_request_session(repo, req),
     }
-}
-
-/// `req.session` when it names a session.
-fn explicit_request_session(req: &LandRequest) -> Option<CommitSessionContext> {
-    req.session
-        .as_ref()
-        .filter(|ctx| !ctx.session_id.trim().is_empty())
-        .cloned()
-}
-
-/// The commit provenance a `SessionEpisodeNote` records, if it names a session.
-fn session_context_from_note(note: SessionEpisodeNote) -> Option<CommitSessionContext> {
-    let sid = note.session_id.trim();
-    if sid.is_empty() {
-        return None;
-    }
-    Some(CommitSessionContext {
-        session_id: sid.to_string(),
-        actor_kind: note.actor_kind,
-        transcript_path: note.transcript_path,
-        summary: note.summary,
-    })
 }
 
 /// Resolves the effective session provenance for a conflict-resolved proposal
@@ -5620,36 +5746,18 @@ fn resolve_proposal_session(
     explicit_session: Option<&CommitSessionContext>,
     resolver_session: Option<&CommitSessionContext>,
     resolver: &str,
-) -> Option<CommitSessionContext> {
-    let base_from_explicit = explicit_session
-        .filter(|ctx| !ctx.session_id.trim().is_empty())
-        .cloned();
-    let base = base_from_explicit
+) -> Option<LandingSession> {
+    let base = explicit_session
+        .and_then(LandingSession::from_caller)
         .or_else(|| {
             let repo_str = repo.to_string_lossy();
             read_session_note(&repo_str, source_commit_oid)
                 .ok()
                 .flatten()
                 .or_else(|| read_commit_trailer_session(repo, source_commit_oid))
-                .and_then(|note| {
-                    let sid = note.session_id.trim();
-                    if sid.is_empty() {
-                        None
-                    } else {
-                        Some(CommitSessionContext {
-                            session_id: sid.to_string(),
-                            actor_kind: note.actor_kind,
-                            transcript_path: note.transcript_path,
-                            summary: note.summary,
-                        })
-                    }
-                })
+                .and_then(LandingSession::from_note)
         })
-        .or_else(|| {
-            resolver_session
-                .filter(|ctx| !ctx.session_id.trim().is_empty())
-                .cloned()
-        })?;
+        .or_else(|| resolver_session.and_then(LandingSession::from_caller))?;
 
     let mut enriched = base;
     let resolver_name = resolver.trim();
@@ -5672,7 +5780,8 @@ fn resolve_proposal_session(
             }
         }
     };
-    enriched.summary = match enriched
+    enriched.context.summary = match enriched
+        .context
         .summary
         .as_deref()
         .map(str::trim)
@@ -5689,15 +5798,16 @@ fn resolve_proposal_session(
 /// recorded `SessionEpisodeNote` on `req.source_oid` so commits authored via
 /// `waylode_worktree_commit` retain deterministic attribution across merge and
 /// squash landings (never copying `VerificationNote` per owner decision 10).
-fn resolve_request_session(repo: &Path, req: &LandRequest) -> Option<CommitSessionContext> {
-    if let Some(ctx) = explicit_request_session(req) {
-        return Some(ctx);
+fn resolve_request_session(repo: &Path, req: &LandRequest) -> Option<LandingSession> {
+    if let Some(session) = req.session.as_ref().and_then(LandingSession::from_caller) {
+        return Some(session);
     }
     let repo_str = repo.to_string_lossy();
     read_session_note(&repo_str, &req.source_oid)
         .ok()
         .flatten()
-        .and_then(session_context_from_note)
+        .or_else(|| read_commit_trailer_session(repo, &req.source_oid))
+        .and_then(LandingSession::from_note)
 }
 
 struct AttemptState {
@@ -5707,7 +5817,7 @@ struct AttemptState {
     members: Vec<usize>,
     member_count_before: HashMap<usize, usize>,
     recorded_identities: Vec<(String, String)>,
-    recorded_sessions: Vec<(String, CommitSessionContext)>,
+    recorded_sessions: Vec<(String, LandingSession)>,
     steps: Vec<(usize, StepResult)>,
     discovered_conflicts: Vec<devmap_query::ExternalConflictPair>,
     auto_resolved_verdicts: Vec<FileResolutionVerdict>,
@@ -6178,7 +6288,7 @@ struct PreparedAttempt {
     members: Vec<usize>,
     member_count_before: HashMap<usize, usize>,
     recorded_identities: Vec<(String, String)>,
-    recorded_sessions: Vec<(String, CommitSessionContext)>,
+    recorded_sessions: Vec<(String, LandingSession)>,
     steps: Vec<(usize, StepResult)>,
     verified_tip: Option<String>,
     verify_outcome: Option<ScratchVerifyOutcome>,
@@ -19307,5 +19417,98 @@ qa = "require_full_suite"
             (1..=3).contains(&calls),
             "{calls} extractions ran for {FILES} files against a budget of two deadlines"
         );
+    }
+
+    #[test]
+    fn resolve_request_session_falls_back_to_commit_trailer_before_hydration() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.name", "Test"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::trust_repo(repo);
+
+        std::fs::write(repo.join("f.txt"), "hello\n").unwrap();
+        git(repo, &["add", "f.txt"]);
+        git(
+            repo,
+            &[
+                "commit",
+                "-m",
+                "feat: trailer only\n\nWaylode-Session: ses_trailer_lq\nWaylode-Actor: claude-code",
+            ],
+        );
+        let oid = git(repo, &["rev-parse", "HEAD"]);
+
+        let req = LandRequest::new(repo, "feat/trailer", "main", &oid);
+
+        let resolved = resolve_request_session(repo, &req)
+            .expect("resolve_request_session must fall back to Waylode-Session trailer");
+        assert_eq!(resolved.context.session_id, "ses_trailer_lq");
+        assert_eq!(resolved.context.actor_kind, "claude-code");
+        assert_eq!(resolved.context.summary, None);
+        assert!(resolved.trailer_claim);
+
+        // A conflict proposal takes the same route, and the resolver's line in
+        // the summary makes the claim no better.
+        let proposal = resolve_proposal_session(repo, &oid, None, None, "resolver-bot")
+            .expect("the trailer names a session");
+        assert!(proposal.trailer_claim);
+        // A session the caller names is its own record.
+        let named = CommitSessionContext::new("caller-session", "codex");
+        let explicit =
+            resolve_proposal_session(repo, &oid, Some(&named), None, "").expect("named session");
+        assert!(!explicit.trailer_claim);
+    }
+
+    /// Anyone can write `Waylode-Session:` into a commit message. Landing such
+    /// a commit used to write a note calling the session `recorded`, whether
+    /// the trailer was read directly or from the note it had been copied to.
+    #[test]
+    fn a_session_only_a_trailer_names_is_not_called_recorded_after_landing() {
+        for hydrated in [false, true] {
+            let dir = init_repo();
+            let repo = dir.path();
+            let repo_str = repo.to_string_lossy().into_owned();
+            // Not `main`: a default protected branch refuses an unverified landing.
+            git(repo, &["branch", "integration"]);
+            git(repo, &["checkout", "-q", "-b", "feat/claimed"]);
+            std::fs::write(repo.join("claimed.txt"), "x\n").unwrap();
+            git(repo, &["add", "claimed.txt"]);
+            git(
+                repo,
+                &[
+                    "commit",
+                    "-q",
+                    "-m",
+                    "feat: claimed\n\nWaylode-Session: anyone\nWaylode-Actor: claude-code",
+                ],
+            );
+            let source = git(repo, &["rev-parse", "HEAD"]);
+            git(repo, &["checkout", "-q", "main"]);
+            if hydrated {
+                let report = GitWriter::hydrate_trailer_session_notes(&repo_str, None).unwrap();
+                assert_eq!(report.hydrated, 1);
+            }
+
+            let mut req = LandRequest::new(repo, "feat/claimed", "integration", &source);
+            req.verify_in_scratch = false;
+            req.squash = true;
+            let landed = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()))
+                .submit(req)
+                .expect("the squash lands")
+                .landed_oid;
+            assert_ne!(landed, source);
+
+            let note = read_session_note(&repo_str, &landed)
+                .unwrap()
+                .expect("the landed commit carries the session");
+            assert_eq!(note.session_id, "anyone");
+            assert_eq!(
+                note.attribution.as_deref(),
+                Some("recorded_trailer"),
+                "hydrated first: {hydrated}"
+            );
+        }
     }
 }

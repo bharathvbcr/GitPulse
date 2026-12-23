@@ -651,6 +651,9 @@ fn reclaim_unshed(
             ),
         ));
     }
+    if let Some(why) = crate::harness::branch_protection::lane_hold(&main, &branch) {
+        return Some(Reclaimed::kept(&path, &branch, why));
+    }
     let remove = crate::engine::worktree::remove_worktree_argv(&path, false);
     let refs: Vec<&str> = remove.iter().map(String::as_str).collect();
     let removal = match crate::harness::guard_command(&source, &refs)
@@ -1612,6 +1615,37 @@ mod tests {
             .map(|d| d.flatten().map(|e| e.file_name()).collect())
             .unwrap_or_default();
         assert!(leftovers.is_empty(), "left beside the lane: {leftovers:?}");
+    }
+
+    #[test]
+    fn an_unclaimed_lane_is_kept_whole_when_its_branch_may_not_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = repo_with_cache(dir.path());
+        let made = provision_with(
+            root.to_str().unwrap(),
+            "bc-held-1",
+            "Held lane",
+            false,
+            &with_reader(plenty),
+        )
+        .unwrap();
+        let lane = Path::new(&made.path);
+        std::fs::create_dir_all(root.join(".waylode")).unwrap();
+        std::fs::write(
+            root.join(".waylode/ci.toml"),
+            "[land_queue]\nnonsense = 1\n",
+        )
+        .unwrap();
+
+        let run = unclaimed_run(&root, "Held lane", "bc-held-1", lane);
+        let kept = super::reclaim_unshed(&run, &|_| Ok(())).expect("an unclaimed lane");
+        assert!(!kept.removed && !kept.branch_deleted);
+        assert!(lane.is_dir());
+        assert!(kept.describe().contains("line 2"), "{}", kept.describe());
+
+        std::fs::remove_file(root.join(".waylode/ci.toml")).unwrap();
+        let gone = super::reclaim_unshed(&run, &|_| Ok(())).expect("an unclaimed lane");
+        assert!(gone.removed && gone.branch_deleted, "{}", gone.describe());
     }
 
     /// A lane whose `target/` is a link to a shared `CARGO_TARGET_DIR` (the

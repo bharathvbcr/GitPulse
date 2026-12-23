@@ -28,6 +28,7 @@ use super::snapshot::{self, PublishedVerdict, Snapshot, TickStats, Writer, Write
 use super::trace::{self, PreviousBoot, TraceFeed, TraceRecord};
 use super::{Clock, Platform, SensorReport, SensorState, CADENCE_MS};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -52,10 +53,15 @@ pub const CALM_ACTIVE_CADENCE_MS: u64 = 6_000;
 /// observed promptly before `procscan` sees their child PIDs.
 pub const LAUNCH_BURST_WAKE_WINDOW: Duration = Duration::from_secs(10);
 
-/// Maximum interval between lightweight `stat(2)` mtime checks on the build
-/// lease directory while sleeping in a relaxed cadence, so out-of-process
-/// `waylode-hook` lease acquisitions wake the sampler promptly.
-const LEASE_MTIME_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How often a sampler asleep at a relaxed cadence looks at the build-lease
+/// directory. Nothing signals a lease another program takes, so without this
+/// one is noticed only at the next tick, up to [`HIBERNATED_CADENCE_MS`] later.
+/// Two `stat` calls, made with the wake mutex released.
+const LEASE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Maximum number of recent host-load pulses kept in the sampler's bounded
+/// in-memory ring buffer for on-demand Health / popover reads.
+pub const MAX_PULSE_HISTORY: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SleepMode {
@@ -720,6 +726,169 @@ pub fn pulse_of(status: &HostLoadStatus) -> HostLoadPulse {
     }
 }
 
+fn is_live_pulse(pulse: &HostLoadPulse) -> bool {
+    pulse.enabled && pulse.state.governs()
+}
+
+fn push_pulse_history(
+    history: &mut VecDeque<HostLoadPulse>,
+    last_reader_seq: &mut Option<u64>,
+    pulse: HostLoadPulse,
+) {
+    let live = is_live_pulse(&pulse);
+    let seq = if pulse.role == Role::Reader {
+        pulse.snapshot_seq
+    } else {
+        None
+    };
+
+    if live {
+        if let Some(s) = seq {
+            if *last_reader_seq == Some(s) {
+                return;
+            }
+            *last_reader_seq = Some(s);
+        }
+    } else {
+        *last_reader_seq = None;
+        if history.back().is_some_and(|prev| !is_live_pulse(prev)) {
+            return;
+        }
+    }
+
+    if history.len() >= MAX_PULSE_HISTORY {
+        history.pop_front();
+    }
+    history.push_back(pulse);
+}
+
+fn rounded_f64_key(value: Option<f64>, scale: f64) -> Option<i64> {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| (v * scale).round() as i64)
+}
+
+fn compact_size_key(value: Option<u64>) -> Option<(u8, u64)> {
+    const MIB: f64 = (1u64 << 20) as f64;
+    const GIB: f64 = (1u64 << 30) as f64;
+    const TIB: f64 = (1u64 << 40) as f64;
+    let v = value? as f64;
+    if v >= TIB {
+        Some((4, ((v / TIB) * 10.0).round() as u64))
+    } else if v >= 10.0 * GIB {
+        Some((3, (v / GIB).round() as u64))
+    } else if v >= GIB {
+        Some((2, ((v / GIB) * 10.0).round() as u64))
+    } else if v >= MIB {
+        Some((1, (v / MIB).round() as u64))
+    } else {
+        Some((0, value?))
+    }
+}
+
+fn ratio_pct_key(part: Option<u64>, total: Option<u64>) -> Option<u8> {
+    let part = part?;
+    let total = total.filter(|t| *t > 0)?;
+    Some(
+        ((part as f64 / total as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8,
+    )
+}
+
+fn mem_severity_bucket(used: Option<u64>, total: Option<u64>) -> u8 {
+    let (Some(u), Some(t)) = (used, total.filter(|t| *t > 0)) else {
+        return 0;
+    };
+    let ratio = u as f64 / t as f64;
+    if ratio >= 0.92 {
+        2
+    } else if ratio >= 0.82 {
+        1
+    } else {
+        0
+    }
+}
+
+fn disk_severity_bucket(free: Option<u64>, total: Option<u64>) -> u8 {
+    let (Some(f), Some(t)) = (free, total.filter(|t| *t > 0)) else {
+        return 0;
+    };
+    let ratio = f as f64 / t as f64;
+    if ratio < 0.08 {
+        2
+    } else if ratio < 0.15 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Returns `true` when `next` changes any status-bar display metric, sensor
+/// visibility/pressure state, or governor refusal / notice state relative to
+/// `prev`, so steady-state ticks emit zero redundant `host-load-pulse` IPC
+/// broadcasts while never dropping refusal notices or forced-visibility changes.
+pub fn should_emit_pulse(prev: Option<&HostLoadPulse>, next: &HostLoadPulse) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+
+    if prev.enabled != next.enabled
+        || prev.state != next.state
+        || prev.role != next.role
+        || prev.pressure != next.pressure
+        || prev.level != next.level
+        || prev.compressor_thrash != next.compressor_thrash
+        || prev.power != next.power
+        || prev.thermal != next.thermal
+    {
+        return true;
+    }
+
+    let pg = &prev.governor;
+    let ng = &next.governor;
+    if pg.admit != ng.admit
+        || pg.shed_background != ng.shed_background
+        || pg.shed_reactive != ng.shed_reactive
+        || pg.binding != ng.binding
+        || pg.notice != ng.notice
+        || pg.overridden != ng.overridden
+        || pg.largest_foreign != ng.largest_foreign
+    {
+        return true;
+    }
+    if (!ng.admit || ng.notice || !pg.admit || pg.notice) && pg.refusing_for_s != ng.refusing_for_s
+    {
+        return true;
+    }
+
+    if rounded_f64_key(prev.cpu_pct, 1.0) != rounded_f64_key(next.cpu_pct, 1.0)
+        || rounded_f64_key(prev.load_per_core, 10.0) != rounded_f64_key(next.load_per_core, 10.0)
+        || rounded_f64_key(prev.gpu_pct, 1.0) != rounded_f64_key(next.gpu_pct, 1.0)
+        || rounded_f64_key(prev.thermal_temp_c, 1.0) != rounded_f64_key(next.thermal_temp_c, 1.0)
+    {
+        return true;
+    }
+
+    if compact_size_key(prev.mem_used_bytes) != compact_size_key(next.mem_used_bytes)
+        || ratio_pct_key(prev.mem_used_bytes, prev.mem_total_bytes)
+            != ratio_pct_key(next.mem_used_bytes, next.mem_total_bytes)
+        || mem_severity_bucket(prev.mem_used_bytes, prev.mem_total_bytes)
+            != mem_severity_bucket(next.mem_used_bytes, next.mem_total_bytes)
+    {
+        return true;
+    }
+
+    if compact_size_key(prev.disk_free_bytes) != compact_size_key(next.disk_free_bytes)
+        || disk_severity_bucket(prev.disk_free_bytes, prev.disk_total_bytes)
+            != disk_severity_bucket(next.disk_free_bytes, next.disk_total_bytes)
+    {
+        return true;
+    }
+
+    false
+}
+
 /// Predicate checking whether active managed runs, builds, or launched agents are running.
 pub type ActiveWorkCheck = Box<dyn Fn(Option<&ProcView>) -> bool + Send>;
 
@@ -870,6 +1039,8 @@ impl ActivityHold {
 struct Shared {
     dir: PathBuf,
     status: Mutex<Option<HostLoadStatus>>,
+    /// Bounded 60-sample ring buffer of recent pulses for on-demand reads.
+    history: Mutex<VecDeque<HostLoadPulse>>,
     /// Read once when the sampler starts; refreshed when the trace rotates.
     previous_boot: Mutex<Option<PreviousBoot>>,
     /// This sampler's governor. Only the app's is registered for the rest
@@ -907,6 +1078,17 @@ impl StopHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Recent bounded pulse history collected by this sampler.
+    pub fn history(&self) -> Vec<HostLoadPulse> {
+        self.shared
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
     }
 }
 
@@ -958,6 +1140,7 @@ pub fn start(options: SamplerOptions) -> Result<StopHandle, String> {
     let shared = Arc::new(Shared {
         dir: options.dir.clone(),
         status: Mutex::new(None),
+        history: Mutex::new(VecDeque::with_capacity(MAX_PULSE_HISTORY)),
         previous_boot: Mutex::new(None),
         governor: Arc::new(Mutex::new(Governor::default())),
         stop: AtomicBool::new(false),
@@ -1045,6 +1228,21 @@ pub fn status() -> HostLoadStatus {
             previous_boot: None,
         },
     }
+}
+
+/// Recent bounded pulse history from the app's sampler, fetched on demand when
+/// the host-load popover opens or Health mounts.
+pub fn history() -> Vec<HostLoadPulse> {
+    if let Some(shared) = APP_SAMPLER.get() {
+        return shared
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+    }
+    Vec::new()
 }
 
 /// The user's `host_load_profile`, as stored.
@@ -1265,6 +1463,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
     let mut last_webcontent: Option<Instant> = None;
     let mut last_lease_mtime = lease_dir_mtime(&shared.dir);
     let mut lease_burst_until: Option<Instant> = None;
+    let mut last_history_reader_seq: Option<u64> = None;
     *shared
         .previous_boot
         .lock()
@@ -1557,6 +1756,13 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(HostLoadStatus { tick, ..status });
+        {
+            let mut ring = shared
+                .history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            push_pulse_history(&mut ring, &mut last_history_reader_seq, pulse);
+        }
         if let Some(on_tick) = &options.on_tick {
             on_tick(pulse);
         }
@@ -1582,30 +1788,41 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             was_hibernated_idle = true;
             let sleep_cadence = post_mode.cadence(cadence, calm_active_cadence, hibernated_cadence);
             let deadline = Instant::now() + sleep_cadence;
-            let lease_poll = cadence.min(LEASE_MTIME_POLL_INTERVAL);
-            let (lock, cvar) = wake_signal();
-            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            while !shared.stop.load(Ordering::Acquire)
-                && *guard == wake_gen
-                && !(options.launch_burst)()
-                && (post_mode == SleepMode::VisibleIdle || (options.hibernated)())
-                && !(options.awake_active)()
-            {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
+            loop {
+                // Read before the wake mutex is taken, so no file system call
+                // ever holds up a signal.
                 let current_lease_mtime = lease_dir_mtime(&shared.dir);
                 if current_lease_mtime != last_lease_mtime {
                     last_lease_mtime = current_lease_mtime;
                     lease_burst_until = Some(Instant::now() + options.launch_burst_window);
                     break;
                 }
-                let wait_for = (deadline - now).min(lease_poll);
-                let (next_guard, _) = cvar
-                    .wait_timeout(guard, wait_for)
-                    .unwrap_or_else(PoisonError::into_inner);
-                guard = next_guard;
+                let next_check = deadline.min(Instant::now() + LEASE_CHECK_INTERVAL);
+                let (lock, cvar) = wake_signal();
+                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                // Every reason to wake is asked again under the mutex: a signal
+                // sent during the lease check has already moved `wake_gen` on.
+                let sleep_on = loop {
+                    let asleep = !shared.stop.load(Ordering::Acquire)
+                        && *guard == wake_gen
+                        && !(options.launch_burst)()
+                        && (post_mode == SleepMode::VisibleIdle || (options.hibernated)())
+                        && !(options.awake_active)();
+                    let now = Instant::now();
+                    if !asleep || now >= deadline {
+                        break false;
+                    }
+                    if now >= next_check {
+                        break true;
+                    }
+                    let (next_guard, _) = cvar
+                        .wait_timeout(guard, next_check - now)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard = next_guard;
+                };
+                if !sleep_on {
+                    break;
+                }
             }
             origin = Instant::now();
             slot = 0;
@@ -3787,6 +4004,232 @@ mod tests {
         );
 
         sampler.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hibernated_idle_does_not_tick_for_a_lease_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let ticks = Arc::new(AtomicU64::new(0));
+        let ticks_counter = ticks.clone();
+        let mut options = SamplerOptions::new(dir.path().to_path_buf());
+        options.cadence = Duration::from_millis(80);
+        options.calm_active_cadence = Duration::from_millis(4_000);
+        options.hibernated_cadence = Duration::from_millis(HIBERNATED_CADENCE_MS);
+        options.hibernated = Box::new(|| true);
+        options.awake_active = Box::new(|| false);
+        options.active_work = Box::new(|_| false);
+        options.launch_burst = Box::new(|| false);
+        options.on_tick = Some(Box::new(move |_| {
+            ticks_counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        options.thresholds = Box::new(|| {
+            use super::super::thresholds::{InputMode, Thresholds};
+            let mut t = Thresholds::default();
+            t.swap.mode = InputMode::Off;
+            t.compressor_segments.mode = InputMode::Off;
+            t.load.mode = InputMode::Off;
+            t.thermal.mode = InputMode::Off;
+            t.battery.mode = InputMode::Off;
+            t.disk.mode = InputMode::Off;
+            t.disk_guard.fill.mode = InputMode::Off;
+            t.disk_guard.coverage.mode = InputMode::Off;
+            t
+        });
+        options.sensor_factory = Some(Box::new(|_| {
+            Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                pressure: Reading::Value(Level::Normal),
+                ..HostSample::default()
+            }]))
+        }));
+
+        let sampler = start(options).unwrap();
+        let reached_hibernated_idle =
+            crate::test_support::wait_until(Duration::from_secs(10), || {
+                sampler
+                    .status()
+                    .and_then(|s| s.snapshot)
+                    .is_some_and(|sn| sn.cadence_ms == HIBERNATED_CADENCE_MS as u32)
+            });
+        assert!(
+            reached_hibernated_idle,
+            "hibernated sampler must reach HIBERNATED_CADENCE_MS"
+        );
+
+        // The wake signal is process-wide and tests running beside this one
+        // send it too, each good for one tick; the pause lets a tick already
+        // on its way land before the count starts.
+        let signals = || {
+            *wake_signal()
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let signals_before = signals();
+        std::thread::sleep(Duration::from_millis(500));
+        let before = ticks.load(Ordering::SeqCst);
+        // Longer than LEASE_CHECK_INTERVAL, so a check has run: it finds
+        // nothing, and finding nothing costs two `stat` calls, not a tick.
+        std::thread::sleep(Duration::from_millis(2_300));
+        let own_ticks = ticks.load(Ordering::SeqCst) - before;
+        let signalled = signals() - signals_before;
+        assert!(
+            own_ticks <= signalled,
+            "hibernated idle sampler ticked {own_ticks} times for {signalled} signals during the 20 s sleep window"
+        );
+        assert!(
+            !sampler.history().is_empty(),
+            "sampler must record recent pulses in its bounded history ring"
+        );
+
+        sampler.stop();
+    }
+
+    #[test]
+    fn pulse_history_ring_buffer_caps_at_max_and_deduplicates_reader_ticks() {
+        let mut ring = VecDeque::with_capacity(MAX_PULSE_HISTORY);
+        let mut last_seq = None;
+        let base = HostLoadPulse {
+            state: SensorState::Fresh,
+            pressure: PressureInput::Normal,
+            level: Some(Level::Normal),
+            age_ms: Some(100),
+            enabled: true,
+            compressor_thrash: false,
+            role: Role::Writer,
+            governor: GovernorPulse {
+                admit: true,
+                shed_background: false,
+                shed_reactive: false,
+                binding: None,
+                refusing_for_s: None,
+                notice: false,
+                overridden: false,
+                largest_foreign: None,
+            },
+            power: Some(Power::Ac),
+            thermal: Some(Thermal::Nominal),
+            load_per_core: Some(0.5),
+            cpu_pct: Some(20.0),
+            gpu_pct: Some(5.0),
+            mem_used_bytes: Some(16 << 30),
+            mem_total_bytes: Some(32 << 30),
+            swap_used_bytes: Some(0),
+            thermal_temp_c: Some(50.0),
+            disk_free_bytes: Some(100 << 30),
+            disk_total_bytes: Some(500 << 30),
+            disk_write_rate: None,
+            disk_fill_rate: None,
+            snapshot_seq: Some(1),
+        };
+
+        for i in 0..(MAX_PULSE_HISTORY + 15) {
+            let mut p = base;
+            p.cpu_pct = Some(i as f64);
+            p.snapshot_seq = Some(i as u64);
+            push_pulse_history(&mut ring, &mut last_seq, p);
+        }
+        assert_eq!(ring.len(), MAX_PULSE_HISTORY);
+        assert_eq!(ring.front().and_then(|p| p.cpu_pct), Some(15.0));
+        assert_eq!(
+            ring.back().and_then(|p| p.cpu_pct),
+            Some((MAX_PULSE_HISTORY + 14) as f64)
+        );
+
+        // Reader ticks with unchanged snapshot_seq are deduplicated.
+        let mut reader_ring = VecDeque::with_capacity(MAX_PULSE_HISTORY);
+        let mut reader_seq = None;
+        let mut r1 = base;
+        r1.role = Role::Reader;
+        r1.snapshot_seq = Some(42);
+        push_pulse_history(&mut reader_ring, &mut reader_seq, r1);
+        push_pulse_history(&mut reader_ring, &mut reader_seq, r1);
+        assert_eq!(reader_ring.len(), 1);
+
+        // Repeated non-live ticks collapse to a single gap entry.
+        let mut dead = base;
+        dead.state = SensorState::Dead;
+        push_pulse_history(&mut reader_ring, &mut reader_seq, dead);
+        push_pulse_history(&mut reader_ring, &mut reader_seq, dead);
+        assert_eq!(reader_ring.len(), 2);
+    }
+
+    #[test]
+    fn should_emit_pulse_suppresses_steady_ticks_and_emits_on_display_or_governor_changes() {
+        let base = HostLoadPulse {
+            state: SensorState::Fresh,
+            pressure: PressureInput::Normal,
+            level: Some(Level::Normal),
+            age_ms: Some(100),
+            enabled: true,
+            compressor_thrash: false,
+            role: Role::Writer,
+            governor: GovernorPulse {
+                admit: true,
+                shed_background: false,
+                shed_reactive: false,
+                binding: None,
+                refusing_for_s: None,
+                notice: false,
+                overridden: false,
+                largest_foreign: None,
+            },
+            power: Some(Power::Ac),
+            thermal: Some(Thermal::Nominal),
+            load_per_core: Some(0.50),
+            cpu_pct: Some(25.1),
+            gpu_pct: Some(12.2),
+            mem_used_bytes: Some(18 << 30),
+            mem_total_bytes: Some(36 << 30),
+            swap_used_bytes: Some(0),
+            thermal_temp_c: Some(54.1),
+            disk_free_bytes: Some(180 << 30),
+            disk_total_bytes: Some(500 << 30),
+            disk_write_rate: Some(1024),
+            disk_fill_rate: Some(0),
+            snapshot_seq: Some(1),
+        };
+
+        // First pulse always emits.
+        assert!(should_emit_pulse(None, &base));
+
+        // Steady tick with updated age_ms, snapshot_seq, sub-rounding jitter,
+        // and non-status-bar metrics must NOT emit.
+        let mut steady = base;
+        steady.age_ms = Some(2_100);
+        steady.snapshot_seq = Some(2);
+        steady.cpu_pct = Some(25.3);
+        steady.gpu_pct = Some(12.4);
+        steady.thermal_temp_c = Some(54.4);
+        steady.swap_used_bytes = Some(64 << 20);
+        steady.disk_write_rate = Some(4096);
+        assert!(!should_emit_pulse(Some(&base), &steady));
+
+        // Governor admission refusal (StatusBar forced-visibility override) emits immediately.
+        let mut refused = base;
+        refused.governor.admit = false;
+        assert!(should_emit_pulse(Some(&base), &refused));
+
+        // Governor refusal notice emits immediately.
+        let mut notice = refused;
+        notice.governor.notice = true;
+        assert!(should_emit_pulse(Some(&refused), &notice));
+
+        // Governor override toggle emits immediately.
+        let mut overridden = refused;
+        overridden.governor.overridden = true;
+        assert!(should_emit_pulse(Some(&refused), &overridden));
+
+        // Pressure / level tier change emits immediately.
+        let mut warn_level = base;
+        warn_level.level = Some(Level::Warn);
+        warn_level.pressure = PressureInput::Warn;
+        assert!(should_emit_pulse(Some(&base), &warn_level));
+
+        // Displayed CPU % change emits immediately.
+        let mut cpu_moved = base;
+        cpu_moved.cpu_pct = Some(26.0);
+        assert!(should_emit_pulse(Some(&base), &cpu_moved));
     }
 
     #[test]

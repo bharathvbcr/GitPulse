@@ -192,6 +192,23 @@ fn discard_is_never_shed_under_memory_pressure() {
     );
 }
 
+/// Restores `README.md` over an edit, the way the interface does: the first
+/// call names what would be lost, the second confirms it.
+fn restore_readme_confirmed(root: &str, commit: &str) -> Result<(), crate::ipc_error::IpcError> {
+    let restore = |confirmed: Option<String>| {
+        tauri::async_runtime::block_on(cmd_restore_file_from_commit(
+            root.to_string(),
+            commit.to_string(),
+            "README.md".to_string(),
+            Some(false),
+            confirmed,
+        ))
+    };
+    let loss = restore(None)?.output.expect("an edit is asked about");
+    assert_eq!(restore(Some(loss.token))?.output, None);
+    Ok(())
+}
+
 #[test]
 fn restore_file_from_commit_is_never_shed_under_memory_pressure() {
     use crate::sysload::{GovernorInput, Level};
@@ -203,12 +220,7 @@ fn restore_file_from_commit_is_never_shed_under_memory_pressure() {
         .to_string();
     std::fs::write(dir.path().join("README.md"), "# edited\n").unwrap();
     let _pressed = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
-    let result = tauri::async_runtime::block_on(cmd_restore_file_from_commit(
-        root.clone(),
-        head,
-        "README.md".to_string(),
-        Some(false),
-    ));
+    let result = restore_readme_confirmed(&root, &head);
     assert!(
         result.is_ok(),
         "restore from commit was refused under pressure: {:?}",
@@ -235,6 +247,7 @@ fn restore_file_from_commit_rejects_invalid_inputs_at_ipc_boundary() {
         "--source=HEAD".to_string(),
         "README.md".to_string(),
         Some(false),
+        None,
     ));
     assert!(bad_oid.is_err(), "invalid oid must be rejected");
 
@@ -243,6 +256,7 @@ fn restore_file_from_commit_rejects_invalid_inputs_at_ipc_boundary() {
         head,
         "../outside.txt".to_string(),
         Some(false),
+        None,
     ));
     assert!(bad_path.is_err(), "escaping path must be rejected");
 }
@@ -259,12 +273,7 @@ fn restore_file_from_commit_latency_ten_runs() {
     for i in 0..10 {
         std::fs::write(dir.path().join("README.md"), format!("# dirty {i}\n")).unwrap();
         let start = std::time::Instant::now();
-        let result = tauri::async_runtime::block_on(cmd_restore_file_from_commit(
-            root.clone(),
-            head.clone(),
-            "README.md".to_string(),
-            Some(false),
-        ));
+        let result = restore_readme_confirmed(&root, &head);
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         assert!(result.is_ok(), "run {i} failed: {:?}", result.err());
         samples_ms.push(elapsed_ms);

@@ -5,6 +5,86 @@
 
 use super::*;
 use crate::ipc_error::CommandError;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+
+/// Tracks repository paths currently running a background trailer hydration
+/// pass so rapid open/fetch events do not queue duplicate scans for the same repo.
+fn active_hydration_repos() -> &'static Mutex<HashSet<String>> {
+    static ACTIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Schedules a bounded background pass of [`GitWriter::hydrate_trailer_session_notes`]
+/// so cloned, opened, or fetched repositories materialize `Waylode-Session` trailers
+/// into local `refs/notes/gitpulse/sessions` notes without blocking user actions.
+///
+/// Deduplicates concurrent requests for the same repository path, runs under
+/// `Admission::Background` so user-initiated commands keep priority, and relies on
+/// `hydrate_trailer_session_notes` to enforce repository trust and `repo_mutation_lock`.
+pub(crate) fn spawn_background_trailer_hydration(repo_path: String) {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let key = trimmed.to_string();
+    {
+        let mut active = active_hydration_repos()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !active.insert(key.clone()) {
+            return;
+        }
+    }
+
+    let spawn_result = std::thread::Builder::new()
+        .name("waylode-trailer-hydrate".to_string())
+        .spawn(move || {
+            struct ActiveGuard(String);
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    let mut active = active_hydration_repos()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    active.remove(&self.0);
+                }
+            }
+            let _guard = ActiveGuard(key.clone());
+
+            let outcome = crate::engine::process::with_background_processes(|| {
+                GitWriter::hydrate_trailer_session_notes(
+                    &key,
+                    Some(crate::engine::provenance::DEFAULT_TRAILER_HYDRATION_LIMIT),
+                )
+            });
+            match outcome {
+                Ok(report) if report.hydrated > 0 => {
+                    log::debug!(
+                        "hydrated {} trailer session note(s) for {} (scanned {}, skipped {})",
+                        report.hydrated,
+                        key,
+                        report.scanned,
+                        report.skipped_existing
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    log::debug!(
+                        "background trailer hydration skipped for {key}: {}",
+                        err.message()
+                    );
+                }
+            }
+        });
+
+    if let Err(err) = spawn_result {
+        let mut active = active_hydration_repos()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.remove(trimmed);
+        log::debug!("could not spawn background trailer hydration thread: {err}");
+    }
+}
 
 /// One step of a clone, sent as the `clone-progress` event while
 /// [`cmd_clone_repo`] runs. `id` is the caller's, so a window can tell its
@@ -38,7 +118,10 @@ pub async fn cmd_clone_repo(
                 }
             }
         };
-        GitWriter::clone_repo_with(&url, &target_dir, &options, &mut on_progress)
+        let cloned_path =
+            GitWriter::clone_repo_with(&url, &target_dir, &options, &mut on_progress)?;
+        spawn_background_trailer_hydration(cloned_path.clone());
+        Ok(cloned_path)
     })
     .await
 }
@@ -93,24 +176,36 @@ pub async fn cmd_set_git_identity(
     .await
 }
 
+/// The local tags a fetch from `remote` with "Prune tags" would delete, for the
+/// person to confirm. Read-only and ungated; it asks the remote, so it is
+/// admitted as the click it follows. The fetch itself is the guarded
+/// [`cmd_fetch`], which refuses any other set of tags.
+#[tauri::command(async)]
+pub async fn cmd_fetch_prune_tags_preview(
+    repo_path: String,
+    remote: String,
+) -> Result<crate::engine::remotes::PruneTagsPreview, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        crate::engine::remotes::prune_tags_preview(&repo_path, &remote)
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_fetch(
     repo_path: String,
     remote: Option<String>,
+    options: Option<FetchOptions>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let argv: Vec<String> = match remote.as_deref() {
-            Some(remote) => vec!["git".into(), "fetch".into(), remote.into()],
-            None => vec![
-                "git".into(),
-                "fetch".into(),
-                "--all".into(),
-                "--prune".into(),
-            ],
-        };
+        let options = options.unwrap_or_default();
+        options.validate_for(remote.as_deref())?;
+        let argv = GitWriter::fetch_argv(remote.as_deref(), &options);
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = GitWriter::fetch(&repo_path, remote.as_deref())?;
+        let output = GitWriter::fetch_with(&repo_path, remote.as_deref(), &options)?;
+        spawn_background_trailer_hydration(repo_path);
         Ok(Guarded { policy, output })
     })
     .await
@@ -124,6 +219,9 @@ pub async fn cmd_auto_fetch(repo_path: String) -> Result<Guarded<AutoFetchOutcom
     off_thread(move || {
         let policy = guard_background(&repo_path, &crate::engine::git_writer::AUTO_FETCH_ARGV)?;
         let output = GitWriter::auto_fetch(&repo_path)?;
+        if matches!(output, AutoFetchOutcome::Fetched) {
+            spawn_background_trailer_hydration(repo_path);
+        }
         Ok(Guarded { policy, output })
     })
     .await

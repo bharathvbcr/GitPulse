@@ -64,13 +64,19 @@ export async function runBootSequence(
     }
   };
 
-  // Run native-shell listener registration concurrently with the coalesced boot
-  // snapshot so five native shell IPCs never block `cmd_boot_snapshot`.
+  // Run native-shell listener registration, repo-changed listener registration,
+  // and the coalesced boot snapshot concurrently so independent IPCs never
+  // serialize before `cmd_main_ready`.
   // A failed native-shell subscription unwinds its own listeners before
   // rethrowing; skipping the rest of boot would lose the persisted session.
   let snapshot: BootSnapshot | null = null;
   const nativeShellTask = guarded("native-shell", async () => {
     deps.track(await deps.subscribeNativeShell(handlers));
+  });
+  const repoChangedListenTask = guarded("repo-changed-listen", async () => {
+    deps.track(
+      await deps.listenRepoChanged((path, change) => deps.handleRepoChanged(path, change)),
+    );
   });
   const bootSnapshotTask = deps.bootSnapshot
     ? guarded("boot-snapshot", async () => {
@@ -94,7 +100,7 @@ export async function runBootSequence(
         deps.applyBootSnapshot?.(snapshot);
       })
     : Promise.resolve();
-  await Promise.all([nativeShellTask, bootSnapshotTask]);
+  await Promise.all([nativeShellTask, repoChangedListenTask, bootSnapshotTask]);
 
   // Pending open is captured BEFORE restore so an external open intent is
   // not clobbered by hydration, and applied AFTER restore so hydration wins
@@ -129,14 +135,14 @@ export async function runBootSequence(
     if (pending) await deps.openRepo(pending);
   });
 
-  await guarded("recent-menu", async () => {
-    await deps.syncRecentMenu(recentPaths);
-  });
-
-  // Registered last but reached even when every earlier step threw.
-  await guarded("repo-changed-listen", async () => {
-    deps.track(
-      await deps.listenRepoChanged((path, change) => deps.handleRepoChanged(path, change)),
-    );
-  });
+  // Menu synchronization is non-critical for window interactivity: launch it
+  // asynchronously so it never blocks `bootPromise` or `cmd_main_ready`, while
+  // still routing any failure through `onError("recent-menu", err)`.
+  void (async () => {
+    try {
+      await deps.syncRecentMenu(recentPaths);
+    } catch (err) {
+      deps.onError("recent-menu", err);
+    }
+  })();
 }

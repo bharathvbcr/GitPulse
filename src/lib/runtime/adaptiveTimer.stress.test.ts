@@ -157,6 +157,86 @@ describe("createAdaptiveTimer", () => {
     expect(env.pending).toBe(0);
     expect(ticks).toBeGreaterThan(0);
   });
+
+  it("coalesces multiple panels sharing 1s or 30s cadence onto one timer handle and stops when hidden or inactive", () => {
+    const env = fakeHost();
+    let ticks1a = 0;
+    let ticks1b = 0;
+    let ticks30a = 0;
+    let ticks30b = 0;
+    let surfaceActive = true;
+
+    const d1a = createAdaptiveTimer(() => (ticks1a += 1), 1_000, env.host, {
+      isActive: () => surfaceActive,
+    });
+    const d1b = createAdaptiveTimer(() => (ticks1b += 1), 1_000, env.host);
+    const d30a = createAdaptiveTimer(() => (ticks30a += 1), 30_000, env.host);
+    const d30b = createAdaptiveTimer(() => (ticks30b += 1), 30_000, env.host);
+
+    // Four registrations across two cadences share exactly 2 timer handles and 1 foreground listener.
+    expect(env.pending).toBe(2);
+    expect(env.delays()).toEqual([1_000, 30_000]);
+    expect(env.listenerCount()).toBe(1);
+
+    env.fireAll();
+    expect([ticks1a, ticks1b, ticks30a, ticks30b]).toEqual([1, 1, 1, 1]);
+    expect(env.pending).toBe(2);
+
+    // Pausing an inactive surface skips its callback without breaking active siblings.
+    surfaceActive = false;
+    env.fireAll();
+    expect([ticks1a, ticks1b, ticks30a, ticks30b]).toEqual([1, 2, 2, 2]);
+
+    // Hiding the window stops every bucket completely.
+    env.setHidden(true);
+    expect(env.pending).toBe(0);
+
+    // Returning to foreground catches up active callbacks once and re-arms both buckets.
+    env.setHidden(false);
+    expect([ticks1a, ticks1b, ticks30a, ticks30b]).toEqual([1, 3, 3, 3]);
+    expect(env.pending).toBe(2);
+
+    // Disposing all timers clears every handle and detaches listeners.
+    d1a();
+    d1b();
+    expect(env.pending).toBe(1);
+    expect(env.delays()).toEqual([30_000]);
+    d30a();
+    d30b();
+    expect(env.pending).toBe(0);
+    expect(env.listenerCount()).toBe(0);
+  });
+
+  it("isolates exceptions so a failing callback does not break sibling panels in the same bucket", () => {
+    const env = fakeHost();
+    let siblingBefore = 0;
+    let siblingAfter = 0;
+    let shouldFail = true;
+
+    const d1 = createAdaptiveTimer(() => (siblingBefore += 1), 1_000, env.host);
+    const d2 = createAdaptiveTimer(() => {
+      if (shouldFail) {
+        shouldFail = false;
+        throw new Error("panel boom");
+      }
+    }, 1_000, env.host);
+    const d3 = createAdaptiveTimer(() => (siblingAfter += 1), 1_000, env.host);
+
+    expect(env.pending).toBe(1);
+    expect(() => env.fireNext()).toThrow(/panel boom/);
+    expect(siblingBefore).toBe(1);
+    expect(siblingAfter).toBe(1);
+    expect(env.pending).toBe(1);
+
+    // Subsequent tick runs cleanly for all callbacks.
+    env.fireNext();
+    expect(siblingBefore).toBe(2);
+    expect(siblingAfter).toBe(2);
+
+    d1();
+    d2();
+    d3();
+  });
 });
 
 describe("browser adaptive host", () => {

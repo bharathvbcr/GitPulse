@@ -13,6 +13,7 @@
 //! pushes and rebases, and every unguarded action is reported as unguarded.
 
 pub(crate) mod anthropic_account;
+pub(crate) mod branch_protection;
 pub(crate) mod claude_key;
 pub use claude_key::declare_headless_key_owner;
 pub mod host_command;
@@ -172,6 +173,18 @@ fn judge_command_allowing(
         );
         return Ok(*refused);
     }
+    if let Some(refused) = branch_protection::gate_argv(repo_path, argv, &command) {
+        let action = crate::ledger::action_for_argv(argv);
+        record_gate(
+            repo_path,
+            address.as_ref().ok(),
+            &action,
+            &command,
+            serde_json::to_string(argv).ok(),
+            &refused,
+        );
+        return Ok(refused);
+    }
     let verdict = match scope_at(&address) {
         Ok(scope) => check_command_allowing(repo_path, &command, scope.as_ref(), allowed),
         Err(failure) if failure.kind == ScopeFailureKind::Missing => {
@@ -239,6 +252,13 @@ pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str)
             bound: false,
             unscoped: None,
             verdict: protected_agent_write_verdict(command, &protected),
+        };
+    }
+    if let Some(refused) = branch_protection::gate_shell_command(repo_path, command) {
+        return ScopedVerdict {
+            bound: false,
+            unscoped: None,
+            verdict: refused,
         };
     }
     let ask =
@@ -4165,5 +4185,114 @@ mod security_hardening_tests {
                 "read command {read_cmd:?} must not be treated as protected write"
             );
         }
+    }
+
+    #[test]
+    fn judge_command_and_hooks_enforce_ci_toml_branch_protection_and_record_ledger() {
+        let dir = crate::test_support::git_repo();
+        let root = dir.path();
+        std::fs::write(root.join("README.md"), "seed\n").unwrap();
+        crate::test_support::git_in(root, &["add", "README.md"]);
+        crate::test_support::git_in(root, &["commit", "-q", "-m", "init"]);
+        crate::test_support::git_in(root, &["branch", "release/1.0"]);
+        crate::test_support::git_in(root, &["branch", "feat/free"]);
+        std::fs::create_dir_all(root.join(".waylode")).unwrap();
+        std::fs::write(
+            root.join(".waylode/ci.toml"),
+            "[land_queue]\nprotected_branches = [\"release/*\"]\n",
+        )
+        .unwrap();
+        let root_str = root.to_str().unwrap();
+
+        // 1. IPC path: judge_command / guard_command blocks and records in gate ledger.
+        let before = crate::ledger::tail(root_str, 0, 100)
+            .unwrap_or_default()
+            .last()
+            .map_or(0, |e| e.id);
+        let verdict = judge_command(root_str, &["git", "branch", "-D", "release/1.0"])
+            .expect("judge_command returns blocked verdict");
+        assert_eq!(verdict.status, PolicyStatus::Blocked);
+        assert!(verdict.checked);
+        assert_eq!(verdict.rule, branch_protection::RULE_PROTECTED_BRANCH);
+        assert!(
+            verdict.reason.contains(".waylode/ci.toml"),
+            "reason: {}",
+            verdict.reason
+        );
+
+        let err = guard_command(root_str, &["git", "branch", "-m", "release/1.0", "old"])
+            .expect_err("guard_command must refuse protected branch rename");
+        assert!(
+            err.contains(branch_protection::RULE_PROTECTED_BRANCH),
+            "{err}"
+        );
+
+        let rows = crate::ledger::tail(root_str, before, 20).expect("ledger tail");
+        assert!(
+            rows.len() >= 2,
+            "expected at least 2 recorded gate rows, got {}",
+            rows.len()
+        );
+        for row in &rows {
+            assert_eq!(
+                row.outcome, "blocked",
+                "expected blocked ledger row: {row:?}"
+            );
+            let saved: PolicyVerdict =
+                serde_json::from_str(row.verdict_json.as_deref().expect("verdict_json"))
+                    .expect("parse verdict_json");
+            assert_eq!(saved.rule, branch_protection::RULE_PROTECTED_BRANCH);
+            assert_eq!(saved.status, PolicyStatus::Blocked);
+        }
+
+        // 2. Hook path: check_command_in_scope, hooks::judge_command, and hooks::serve_gate
+        //    produce identical blocked verdicts without invoking the sidecar.
+        for cmd in [
+            "git branch -D release/1.0",
+            "git branch -m release/1.0 old-rel",
+            "git branch -f release/1.0 HEAD",
+            "git update-ref -d refs/heads/release/1.0",
+        ] {
+            let scoped = check_command_in_scope(Lane::Shared, root_str, cmd);
+            assert_eq!(scoped.verdict.status, PolicyStatus::Blocked, "{cmd}");
+            assert!(scoped.verdict.checked, "{cmd}");
+            assert_eq!(
+                scoped.verdict.rule,
+                branch_protection::RULE_PROTECTED_BRANCH,
+                "{cmd}"
+            );
+
+            let hook_judged = crate::hooks::judge_command(Lane::Shared, root_str, cmd);
+            assert_eq!(hook_judged.verdict.status, PolicyStatus::Blocked, "{cmd}");
+            assert_eq!(
+                hook_judged.verdict.rule,
+                branch_protection::RULE_PROTECTED_BRANCH,
+                "{cmd}"
+            );
+
+            let served = crate::hooks::serve_gate(root_str, cmd)
+                .unwrap_or_else(|e| panic!("serve_gate must reply for {cmd}: {e}"));
+            assert_eq!(served["verdict"]["status"], "blocked", "{cmd}");
+            assert_eq!(
+                served["verdict"]["rule"],
+                branch_protection::RULE_PROTECTED_BRANCH,
+                "{cmd}"
+            );
+        }
+
+        // 3. Untrusted repo WITHOUT `.waylode/ci.toml` preserves HookScope::Untrusted.
+        let untrusted_dir = tempfile::tempdir().unwrap();
+        let untrusted_root = untrusted_dir.path();
+        crate::test_support::git_in(untrusted_root, &["init", "-q", "-b", "main"]);
+        let untrusted_str = untrusted_root.to_str().unwrap();
+        let _ = crate::repository_trust::revoke(untrusted_str);
+        assert!(
+            branch_protection::gate_shell_command(untrusted_str, "git status").is_none(),
+            "unrelated shell commands must not be blocked in untrusted repo"
+        );
+        assert!(
+            matches!(hook_scope(untrusted_str), HookScope::Untrusted),
+            "untrusted repo without ci.toml must remain HookScope::Untrusted"
+        );
     }
 }
