@@ -13,7 +13,16 @@ function hasRender(events: unknown): events is { render: { on(run: () => void): 
   return typeof events === "object" && events !== null && "render" in events;
 }
 
+/** The lines, from 1, whose links the engine has been told since this was last emptied: by then it has shown one, or not. */
+export const answeredLines: number[] = [];
+
 export function mirrorRustRows(): void {
+  const register = RustTerminal.prototype.registerLinkProvider;
+  RustTerminal.prototype.registerLinkProvider = function (this: RustTerminal, provider) {
+    return register.call(this, {
+      provideLinks: (line, tell) => provider.provideLinks(line, (links) => { tell(links); answeredLines.push(line); }),
+    });
+  };
   const open = RustTerminal.prototype.open;
   RustTerminal.prototype.open = function (this: RustTerminal, host: HTMLElement) {
     open.call(this, host);
@@ -31,6 +40,7 @@ export function mirrorRustRows(): void {
         again = false;
         const top = this.buffer.active.viewportY;
         await this.load(top, top + this.rows);
+        rows.dataset.top = String(top);
         const { width, height } = this.dimensions.css.cell;
         while (rows.childElementCount > this.rows) rows.lastElementChild?.remove();
         while (rows.childElementCount < this.rows) rows.append(document.createElement("div"));

@@ -440,7 +440,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       /** The Rust engine is on in the settings and this web view cannot run it: what the person gets then is checked. */
       const fallback = rustWanted && !workerGl;
       const rustEngine = rustWanted && !fallback;
-      if (rustEngine) (await import("./rustRowsMirror.ts")).mirrorRustRows();
+      /** The lines the Rust engine has looked for links in; xterm does it while the pointer moves. */
+      let answeredLines = null;
+      if (rustEngine) {
+        const mirror = await import("./rustRowsMirror.ts");
+        mirror.mirrorRustRows();
+        ({ answeredLines } = mirror);
+      }
       /** The terminal workers the page started, so that one can be made to fall silent. */
       const terminalWorkers = [];
       // `?only=loss&loss=` is how the engine is lost: `hang` (the gate's) or `trap` in a redraw, `crash` for an error
@@ -536,8 +542,22 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         await mouse("mouseup", at);
       };
       const clickLink = async (needle, offset, modifiers) => { await hover(needle, offset, modifiers); await click(needle, offset, modifiers); };
-      /** Clicks what must not be a link, so there is none to wait for. */
-      const clickText = async (needle, offset) => { await point(needle, offset); await click(needle, offset); };
+      /**
+       * To what must not be a link, so there is none to wait for: waits until the engine has looked at that line.
+       * Without it a check would pass because nothing had been answered yet. The next move drops a question that
+       * is still open, so a link that is shown afterwards says nothing about this one.
+       */
+      const pointAtText = async (needle, offset) => {
+        const line = () => { const row = visible(".xterm-rows > div").find((el) => el.textContent.includes(needle)); return Number(row.parentElement.dataset.top) + [...row.parentElement.children].indexOf(row) + 1; };
+        const end = performance.now() + 10_000;
+        for (;;) {
+          if (answeredLines) answeredLines.length = 0;
+          await point(needle, offset);
+          if (!answeredLines || await settled(() => answeredLines.includes(line()), 1000)) return;
+          if (performance.now() > end) throw new Error(`the engine never looked for links in the line of ${needle}: ${JSON.stringify([line(), answeredLines])}`);
+        }
+      };
+      const clickText = async (needle, offset) => { await pointAtText(needle, offset); await click(needle, offset); };
       /**
        * The session's status row, which is where a hovered link's target is
        * shown. Scoped to that element deliberately: the tab panel's text
@@ -770,7 +790,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             await hover("https://bank.example", 3);
             check("hovering a link the program marked names where it goes, not what it shows",
               () => footer().includes("Open https://elsewhere.example/login in your browser") && !footer().includes("bank.example"), footer);
-            await point("marked", 3);
+            await pointAtText("marked", 3);
             check("and leaving it takes the target away again", () => !footer().includes("elsewhere.example"), footer);
             const longLabel = (name) => "abcdefghij".repeat(6) + name;
             const longHost = `bank.example.${Array.from({ length: 12 }, (_, i) => longLabel(i)).join(".")}.evil.example`;
@@ -816,11 +836,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const file = visible("[data-terminal-link] [data-cut-box]")[0]?.parentElement;
             check("a file, which has no host, has no mark of a cut", () => footer().includes("Open src/lib/terminal/links.ts") && !(file && getComputedStyle(file, "::before").content.includes("…")), () => `${hovered("src/lib/terminal/links.ts:240:5", 3)} ${file?.outerHTML}`);
           }
-          await point("file:///etc/passwd", 3);
+          await pointAtText("file:///etc/passwd", 3);
           check("a refused scheme is not a link at all",
             () => !footer().includes("file:///etc/passwd")
               && !visible(".xterm-screen")[0].classList.contains("xterm-cursor-pointer"));
-          await point("../../etc/passwd:1", 3);
+          await pointAtText("../../etc/passwd:1", 3);
           // Asserted on the decoration, not on the hover text. The hover text
           // for a refused span never begins "Open …" whether or not the span
           // was linkified, so a check written against it passes either way —
@@ -835,7 +855,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             () => opened.length === openedBefore + 1 && opened.at(-1) === "https://example.com/a?b=1");
           await clickText("file:///etc/passwd", 3);
           await clickText("../../etc/passwd:1", 3);
-          check("a refused span never reaches the opener", () => opened.length === openedBefore + 1);
+          // What is opened is opened in order: once a link clicked afterwards is, the refused ones would have been.
+          await clickLink("https://example.com/a?b=1", 3);
+          await settled(() => opened.length > openedBefore + 1, 5000);
+          check("a refused span never reaches the opener", () => opened.length === openedBefore + 2 && opened.slice(openedBefore).every((url) => url === "https://example.com/a?b=1"), () => JSON.stringify(opened.slice(openedBefore)));
 
           // On a host that offers browser sessions, a local dev server's
           // address opens in one beside this terminal instead of the system
@@ -2006,20 +2029,26 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const early = Array.from({ length: 12 }, (_, i) => `fixture-${i + 2}`);
             const title = (id, text) => output(id, `\u001b]2;${text}\u0007`);
             const widthBefore = stripEl.scrollWidth;
-            // The app learns of a tab's width with the next frame. Measuring the strip moves it at once, and where a frame
-            // takes long the app would see only that it was moved, as by a person.
-            const drawn = async () => { for (let i = 0; i < 2; i += 1) await new Promise(requestAnimationFrame); await wait(100); };
+            // Until `arrived` and nothing has moved for three frames. The app learns of a tab's width with the next frame.
+            // Measuring the strip moves it at once, and if a tab shrinks before and grows after that in one frame, the app
+            // sees only that the strip was moved, as by a person. So it is measured once a frame, where the browser does.
+            const still = async (arrived) => {
+              let last = "", same = 0;
+              for (const end = performance.now() + 10_000; same < 3 && performance.now() < end;) {
+                await new Promise(requestAnimationFrame);
+                const now = JSON.stringify(stripPlaces());
+                same = now === last && arrived() ? same + 1 : 0;
+                last = now;
+              }
+            };
             /** Gives them all this title, and waits until the strip has them all and nothing moves any more. */
             const named = async (text) => {
               const count = () => [...stripEl.querySelectorAll('[role="tab"]')].filter((el) => el.textContent.includes(text)).length;
               const others = count();
               for (const id of early) await title(id, text);
-              let last = "";
-              await settled(() => { const now = JSON.stringify([count(), stripPlaces()]), still = now === last; last = now; return still && count() >= Math.max(others, early.length - 1); }, 5000);
-              await drawn();
+              await still(() => count() >= Math.max(others, early.length - 1));
             };
             await named("x");
-            await wait(400);
             const narrow = stripEl.scrollWidth;
             await named("a much longer title of this tab");
             check("the active tab stays in view when tabs before it get a longer title late", () => inView() && stripEl.scrollWidth > narrow + 40, () => JSON.stringify([widthBefore, narrow, stripPlaces()]));
@@ -2027,10 +2056,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const own = `fixture-${report.spawned}`;
             const ownNamed = async (text) => {
               await title(own, text);
-              let last = "";
-              await settled(() => { const now = JSON.stringify(stripPlaces()), still = now === last; last = now; return still && visible('[role="tab"][aria-selected="true"]')[0].textContent.includes(text); }, 5000);
-              await drawn();
-              await wait(200);
+              await still(() => visible('[role="tab"][aria-selected="true"]')[0].textContent.includes(text));
             };
             const ownWidth = () => { const { tab } = stripPlaces(); return tab[1] - tab[0]; };
             await ownNamed("y");
