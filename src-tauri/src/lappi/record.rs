@@ -997,9 +997,9 @@ mod tests {
 
     #[test]
     fn days_cannot_name_a_path() {
-        assert!(is_day("2026-10-06"));
+        assert!(dc_lappi::is_day("2026-10-06"));
         for bad in ["2026-10-6", "../../etc", "2026/10/06", "2026-10-06x", ""] {
-            assert!(!is_day(bad), "{bad}");
+            assert!(!dc_lappi::is_day(bad), "{bad}");
         }
     }
 
@@ -1048,7 +1048,7 @@ mod tests {
             0o600
         );
         assert_eq!(
-            scan_store(&store_dir).expect("scan_store"),
+            dc_lappi::record::scan_store(&store_dir).expect("scan_store"),
             0,
             "pending index files must not count toward .jsonl bytes"
         );
