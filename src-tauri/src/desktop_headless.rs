@@ -21,6 +21,7 @@ pub mod awake;
 pub mod bridge_migration;
 #[path = "desktop/identity_migration.rs"]
 pub mod identity_migration;
+#[cfg(unix)]
 #[path = "desktop/instance.rs"]
 pub mod instance;
 #[path = "desktop/launch_agent.rs"]

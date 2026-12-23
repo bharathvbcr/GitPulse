@@ -3187,6 +3187,7 @@ fn a_desktop_reply_with_no_outcome_is_not_reported_as_a_wake() {
     crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
 }
 
+#[cfg(unix)]
 #[test]
 fn unix_agent_deliver_wakes_live_desktop_owner_and_falls_back_to_mailbox_when_absent() {
     use crate::desktop::instance::{claim, Claim, Request};

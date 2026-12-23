@@ -722,27 +722,17 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
             attach_land_queue_event_sink(app.handle());
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(all(unix, not(target_os = "macos")))]
             {
                 if let Some(dir) = path_layout::runtime_dir() {
                     if let desktop::instance::Claim::Primary(primary) =
                         desktop::instance::claim(&dir, desktop::instance::CLAIM_DEADLINE)
                     {
-                        let orchestrate_app = app.handle().clone();
-                        primary.attach_terminal_orchestrate(std::sync::Arc::new(move |call| {
-                            use tauri::Manager as _;
-                            let terminals =
-                                orchestrate_app.state::<crate::terminal::TerminalSessions>();
-                            let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(
-                                orchestrate_app.clone(),
-                            );
-                            crate::terminal::orchestrate::execute(&terminals, &ui, call)
-                        }));
                         let deliver_app = app.handle().clone();
                         primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
                             desktop::serve_agent_deliver(&deliver_app, request)
                         }));
-                        let _ = DESKTOP_INSTANCE_PRIMARY.set(primary);
+                        let _ = UNIX_INSTANCE_PRIMARY.set(primary);
                     }
                 }
             }
@@ -1302,8 +1292,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
-                #[cfg(not(target_os = "macos"))]
-                if let Some(primary) = DESKTOP_INSTANCE_PRIMARY.get() {
+                #[cfg(all(unix, not(target_os = "macos")))]
+                if let Some(primary) = UNIX_INSTANCE_PRIMARY.get() {
                     primary.shutdown();
                 }
                 if let Some(reaper) = app.try_state::<idle_trim::RuntimeResourceReaper>() {
@@ -1318,6 +1308,6 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
         });
 }
 
-#[cfg(all(feature = "gui", not(target_os = "macos")))]
-static DESKTOP_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
+#[cfg(all(feature = "gui", unix, not(target_os = "macos")))]
+static UNIX_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
     std::sync::OnceLock::new();
