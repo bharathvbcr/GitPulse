@@ -2881,9 +2881,18 @@ fn check_not_symlink(dir: &Path) -> Result<(), String> {
 
 /// The ledger refuses a symlinked ancestor on top of what
 /// [`crate::fs_entry::ensure_private_dir`] guarantees for the directory.
+///
+/// The inner error from `fs_entry::ensure_private_dir` is replaced with a
+/// static-format diagnostic so numeric OS UIDs (`meta.uid()`) are never
+/// propagated into `SessionLedger::open`'s warning log.
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     check_not_symlink(dir)?;
-    crate::fs_entry::ensure_private_dir(dir)
+    crate::fs_entry::ensure_private_dir(dir).map_err(|_| {
+        format!(
+            "session ledger directory {} is not a private directory owned by this user",
+            dir.display()
+        )
+    })
 }
 
 const SESSION_LEDGER_SCHEMA_SQL: &str = "

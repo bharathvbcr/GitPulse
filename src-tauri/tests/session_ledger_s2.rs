@@ -466,3 +466,30 @@ fn s2_07_refuses_raw_flags_checks_locators_and_blocks_hook_argv() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn open_foreign_owned_dir_does_not_leak_uid_in_error() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let my_uid = fs::metadata(tmp.path()).unwrap().uid();
+    let root_uid = fs::metadata("/").unwrap().uid();
+    if my_uid == root_uid {
+        return;
+    }
+
+    let ledger = SessionLedger::open(Path::new("/waylode-foreign-owner-test.sqlite"));
+    let view = ledger.view();
+    let corrupt = view
+        .offers
+        .iter()
+        .find(|o| o.row_id == "corrupt-ledger-file")
+        .expect("opening ledger in foreign-owned directory must record a load error");
+    let detail = corrupt.last_error.as_deref().unwrap_or("");
+    assert!(!detail.is_empty(), "expected non-empty load_error detail");
+    assert!(
+        !detail.contains("uid"),
+        "ledger open error must not expose numeric uid"
+    );
+}
