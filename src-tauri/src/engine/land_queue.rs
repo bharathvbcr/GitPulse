@@ -16880,8 +16880,8 @@ qa = "require_full_suite"
             passing_scratch_verifier(),
         ));
         let results = reg.submit_batch_with_plan(vec![
-            LandRequest::new(repo, "feat/caller-body", "main", &caller_oid),
-            LandRequest::new(repo, "feat/callee-body", "main", &callee_oid),
+            app_request(repo, "feat/caller-body", "main", &caller_oid),
+            app_request(repo, "feat/callee-body", "main", &callee_oid),
         ]);
         assert_eq!(results.len(), 2);
         let (caller_res, caller_meta) = &results[0];
@@ -16951,8 +16951,8 @@ qa = "require_full_suite"
             passing_scratch_verifier(),
         ));
         let results = reg.submit_batch_with_plan(vec![
-            LandRequest::new(repo, "feat/caller-edit", "main", &caller_oid),
-            LandRequest::new(repo, "feat/callee-comment", "main", &callee_comment_oid),
+            app_request(repo, "feat/caller-edit", "main", &caller_oid),
+            app_request(repo, "feat/callee-comment", "main", &callee_comment_oid),
         ]);
         assert_eq!(results.len(), 2);
         let (caller_res, caller_meta) = &results[0];
