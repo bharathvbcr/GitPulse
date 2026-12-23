@@ -124,7 +124,7 @@ const TOOLS: &[(McpTool, &str, &[&str])] = &[
     (
         McpTool::WorktreePrune,
         "waylode_worktree_prune",
-        &["worktree remove"],
+        &["worktree remove", "update-ref"],
     ),
     (McpTool::WorktreeMerge, "waylode_worktree_merge", LANDING),
     (

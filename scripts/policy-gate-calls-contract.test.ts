@@ -208,7 +208,7 @@ const LIST: Record<string, Row[]> = {
     ["open_repo", "guard_command", 1, "own", "Checks that the gate answers; the tool's own checks decide."],
   ],
   "mcp/mod.rs": [
-    ["prune_one", "guard_command", 1, "own", "git branch -D once the worktree is gone."],
+    ["delete_pruned_branch", "guard_command", 1, "own", "git branch -D once the worktree is gone and its commit is kept."],
     ["waylode_worktree_create", "guard_command", 1, "foreign", "The command an agent asks to run in the new worktree."],
     ["waylode_worktree_isolate", "guard_command", 1, "own", "Checks that the gate answers; the tool's own checks decide."],
     ["waylode_worktree_claim", "guard_command", 1, "own", "Checks that the gate answers; the tool's own checks decide."],

@@ -357,6 +357,8 @@ struct PruneOutcome {
     status: &'static str,
     reason: Option<String>,
     branch_deleted: Option<bool>,
+    /// Where the commit of a branch is kept that git itself would not have deleted.
+    backup_ref: Option<String>,
     reaped: Vec<i32>,
     /// Processes the reaper leaves running (agent sessions, interactive
     /// shells, supervisor-owned launches), still working in the worktree.
@@ -370,6 +372,7 @@ impl PruneOutcome {
             status,
             reason,
             branch_deleted: None,
+            backup_ref: None,
             reaped: Vec::new(),
             spared: Vec::new(),
             cleanup_error: None,
@@ -383,6 +386,47 @@ impl PruneOutcome {
 struct PruneContext<'a> {
     anchor: &'a std::path::Path,
     default_base: &'a str,
+}
+
+/// Deletes the branch of a pruned worktree. When its commit is not in the default
+/// branch's history, only our own check says that it is integrated, so the commit is
+/// kept under a ref first, whose name goes to `backup_ref`. No ref, no deletion.
+/// `Ok` can carry a note about a commit made meanwhile.
+fn delete_pruned_branch(
+    repo_path: &str,
+    ctx: PruneContext<'_>,
+    route: HostRoute,
+    branch: &str,
+    backup_ref: &mut Option<String>,
+) -> Result<Option<String>, CommandError> {
+    let tip = crate::engine::git_cli::git_text(
+        ctx.anchor,
+        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+    )?;
+    let tip = tip.trim();
+    let in_history = crate::engine::git_cli::git_captured(
+        ctx.anchor,
+        &["merge-base", "--is-ancestor", tip, ctx.default_base],
+    )
+    .is_ok_and(|run| run.status_code == 0);
+    if !in_history {
+        let kept_at = crate::engine::worktree::create_branch_backup_ref(
+            ctx.anchor,
+            branch,
+            tip,
+            &mut |argv| {
+                route
+                    .guard(repo_path, argv)
+                    .map(drop)
+                    .map_err(CommandError::plain)
+            },
+        )
+        .map_err(|e| e.wrap(|e| format!("its commit could not be kept under a ref: {e}")))?;
+        *backup_ref = Some(kept_at);
+    }
+    crate::harness::guard_command(repo_path, &["git", "branch", "-D", branch])
+        .map_err(|e| CommandError::plain(format!("refused by the command gate: {e}")))?;
+    crate::engine::GitWriter::delete_landed_branch(repo_path, branch, true, tip)
 }
 
 fn prune_one(
@@ -495,19 +539,15 @@ fn prune_one(
     out.reaped = reaped;
     out.cleanup_error = removal.cleanup_error;
     if let Some(br) = wt.branch.as_deref() {
-        let deleted = crate::harness::guard_command(repo_path, &["git", "branch", "-D", br])
-            .map_err(|e| format!("refused by the command gate: {e}"))
-            .and_then(|_| {
-                crate::engine::git_cli::git_text(anchor, &["branch", "-D", br])
-                    .map(drop)
-                    .map_err(|e| e.message().to_string())
-            });
-        match deleted {
-            Ok(()) => out.branch_deleted = Some(true),
+        match delete_pruned_branch(repo_path, ctx, route, br, &mut out.backup_ref) {
+            Ok(later) => {
+                out.branch_deleted = Some(true);
+                out.reason = later;
+            }
             Err(reason) => {
                 out.status = "removed_branch_kept";
                 out.branch_deleted = Some(false);
-                out.reason = Some(format!("branch {br} was kept: {reason}"));
+                out.reason = Some(format!("branch {br} was kept: {}", reason.message()));
             }
         }
     }
@@ -4145,6 +4185,7 @@ fn build_tools() -> Vec<Value> {
                                 "status": { "type": "string", "enum": ["removed", "would_remove", "removed_branch_kept", "skipped", "failed"] },
                                 "reason": { "type": ["string", "null"] },
                                 "branch_deleted": { "type": ["boolean", "null"] },
+                                "backup_ref": { "type": ["string", "null"], "description": "The ref that keeps the commit of a deleted branch whose commit is not in the default branch's history" },
                                 "reaped_pids": { "type": "array", "items": { "type": "integer" } },
                                 "spared_pids": { "type": "array", "items": { "type": "integer" }, "description": "Processes the reaper leaves running (agent sessions, interactive shells, supervisor-owned launches) that still work in the worktree; any of them keeps the worktree and its branch" },
                                 "cleanup_error": { "type": ["string", "null"] }
@@ -7500,6 +7541,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     "status": outcome.status,
                     "reason": outcome.reason,
                     "branch_deleted": outcome.branch_deleted,
+                    "backup_ref": outcome.backup_ref,
                     "reaped_pids": outcome.reaped,
                     "spared_pids": outcome.spared,
                     "cleanup_error": outcome.cleanup_error
@@ -19921,6 +19963,39 @@ mod tests {
             out["ok"], false,
             "a kept branch is not a clean prune: {out}"
         );
+    }
+
+    /// Its change is in main and its commit is not, so git's own `branch -d` would
+    /// refuse. A branch whose commit is in main needs no ref.
+    #[test]
+    fn a_pruned_branch_whose_commit_is_not_in_the_history_leaves_a_ref() {
+        let (_sandbox, repo) = honesty_repo();
+        let plain = create_lane(&repo, "feat/plain");
+        let lane = create_lane(&repo, "feat/copied");
+        std::fs::write(std::path::Path::new(&lane).join("copied.txt"), "x\n").unwrap();
+        git_ok(&["-C", &lane, "add", "copied.txt"]);
+        git_ok(&["-C", &lane, "commit", "-q", "-m", "copied"]);
+        let read = |args: &[&str]| {
+            let text = crate::engine::git_cli::git_text(std::path::Path::new(&repo), args);
+            text.expect("git").trim().to_string()
+        };
+        let tip = read(&["rev-parse", "feat/copied"]);
+        std::fs::write(std::path::Path::new(&repo).join("copied.txt"), "x\n").unwrap();
+        git_ok(&["-C", &repo, "add", "copied.txt"]);
+        git_ok(&["-C", &repo, "commit", "-q", "-m", "the same on main"]);
+
+        let prune = || tool_json("waylode_worktree_prune", json!({ "repo_path": repo }));
+        let (err, out) = once_placed(prune(), prune);
+
+        assert!(!err, "{out}");
+        let copied = outcome_for(&out, &lane);
+        assert_eq!(copied["branch_deleted"], true, "{out}");
+        let kept_at = copied["backup_ref"].as_str().expect("the ref's name");
+        assert_eq!(read(&["rev-parse", "--verify", kept_at]), tip, "{out}");
+        assert!(!branch_exists(&repo, "feat/copied"));
+        let plain = outcome_for(&out, &plain);
+        assert_eq!(plain["branch_deleted"], true, "{out}");
+        assert_eq!(plain["backup_ref"], Value::Null, "{out}");
     }
 
     #[test]
