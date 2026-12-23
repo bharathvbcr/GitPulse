@@ -19158,10 +19158,9 @@ mod tests {
                 std::fs::create_dir_all(&folder).expect("mkdir");
                 std::fs::write(folder.join("ci.toml"), text).expect("write");
             }
-            let (err, out) = tool_json(
-                "waylode_worktree_prune",
-                json!({ "repo_path": repo, "force": true }),
-            );
+            // Without `force`, which Manvi refuses to agent tools: the lane is
+            // clean and on main's commit, so only its branch can hold it.
+            let (err, out) = tool_json("waylode_worktree_prune", json!({ "repo_path": repo }));
             assert!(!err, "{out}");
             let outcome = outcome_for(&out, &lane);
             let there = std::path::Path::new(&lane).is_dir();
