@@ -3869,15 +3869,23 @@ pub enum PrMergeMethod {
     Rebase,
 }
 
-/// Side of a pull-request diff an inline review comment attaches to, matching
-/// the GitHub REST Pull Request Reviews API (`LEFT` for deletions, `RIGHT` for
-/// additions and context lines).
+/// Side of a pull-request diff an inline review comment attaches to (`left` for
+/// deletions, `right` for additions and context lines). Serialized as `LEFT` /
+/// `RIGHT` in the GitHub REST Pull Request Reviews API payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PrReviewCommentSide {
-    #[serde(rename = "LEFT")]
     Left,
-    #[serde(rename = "RIGHT")]
     Right,
+}
+
+impl PrReviewCommentSide {
+    fn as_github_str(self) -> &'static str {
+        match self {
+            Self::Left => "LEFT",
+            Self::Right => "RIGHT",
+        }
+    }
 }
 
 /// One line- or range-anchored inline comment submitted with a pull-request
@@ -4147,7 +4155,7 @@ pub fn pr_action_stdin(action: &PrAction) -> Result<Option<Vec<u8>>, CommandErro
             obj.insert("line".into(), Value::Number(comment.line.into()));
             obj.insert(
                 "side".into(),
-                serde_json::to_value(comment.side).unwrap_or(Value::String("RIGHT".into())),
+                Value::String(comment.side.as_github_str().into()),
             );
             obj.insert("body".into(), Value::String(comment.body.clone()));
             if let Some(start_line) = comment.start_line {
@@ -4155,7 +4163,7 @@ pub fn pr_action_stdin(action: &PrAction) -> Result<Option<Vec<u8>>, CommandErro
                 let start_side = comment.start_side.unwrap_or(comment.side);
                 obj.insert(
                     "start_side".into(),
-                    serde_json::to_value(start_side).unwrap_or(Value::String("RIGHT".into())),
+                    Value::String(start_side.as_github_str().into()),
                 );
             }
             Value::Object(obj)

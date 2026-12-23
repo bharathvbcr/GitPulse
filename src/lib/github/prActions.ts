@@ -140,12 +140,12 @@ const METHOD_LABEL = {
 } as const;
 
 /**
- * Maps Waylode's local diff side (`old`, `new`, `ctx`) to the GitHub Pull
- * Request Reviews API side (`LEFT` for deletions, `RIGHT` for additions and
- * context lines).
+ * Maps Waylode's local diff side (`old`, `new`, `ctx`) to the IPC
+ * `PrReviewCommentSide` (`left` for deletions, `right` for additions and
+ * context lines), which the backend serializes as `LEFT` / `RIGHT` for GitHub.
  */
 export function mapReviewCommentSide(side: ReviewCommentSide): PrReviewCommentSide {
-  return side === "old" ? "LEFT" : "RIGHT";
+  return side === "old" ? "left" : "right";
 }
 
 /**

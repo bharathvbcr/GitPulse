@@ -92,8 +92,8 @@ describe("describePrAction", () => {
         body: "",
         commit_id: "6b162b8ea8901228e2e6eca384eed34c40fbf3a7",
         comments: [
-          { path: "src/auth.ts", line: 11, side: "RIGHT", body: "Use typed DomainError" },
-          { path: "src/auth.ts", line: 18, side: "RIGHT", body: "Guard empty payload" },
+          { path: "src/auth.ts", line: 11, side: "right", body: "Use typed DomainError" },
+          { path: "src/auth.ts", line: 18, side: "right", body: "Guard empty payload" },
         ],
       },
       "acme/gitpulse",
@@ -112,7 +112,7 @@ describe("describePrAction", () => {
         verdict: "comment",
         body: "Looks close",
         commit_id: pr.head_oid,
-        comments: [{ path: "src/auth.ts", line: 9, side: "LEFT", body: "Why removed?" }],
+        comments: [{ path: "src/auth.ts", line: 9, side: "left", body: "Why removed?" }],
       },
       "acme/gitpulse",
       { pr },
@@ -123,10 +123,10 @@ describe("describePrAction", () => {
 });
 
 describe("mapReviewCommentsToGitHub", () => {
-  it("maps old to LEFT, new and ctx to RIGHT, and expands multi-line ranges", () => {
-    expect(mapReviewCommentSide("old")).toBe("LEFT");
-    expect(mapReviewCommentSide("new")).toBe("RIGHT");
-    expect(mapReviewCommentSide("ctx")).toBe("RIGHT");
+  it("maps old to left, new and ctx to right, and expands multi-line ranges", () => {
+    expect(mapReviewCommentSide("old")).toBe("left");
+    expect(mapReviewCommentSide("new")).toBe("right");
+    expect(mapReviewCommentSide("ctx")).toBe("right");
 
     const comments: ReviewComment[] = [
       {
@@ -168,21 +168,21 @@ describe("mapReviewCommentsToGitHub", () => {
       {
         path: "src/auth.ts",
         line: 9,
-        side: "LEFT",
+        side: "left",
         body: "Why remove this check?",
       },
       {
         path: "src/auth.ts",
         line: 11,
-        side: "RIGHT",
+        side: "right",
         body: "Use typed error",
       },
       {
         path: "src/auth.ts",
         start_line: 14,
-        start_side: "RIGHT",
+        start_side: "right",
         line: 16,
-        side: "RIGHT",
+        side: "right",
         body: "Extract helper for this range",
       },
     ]);
