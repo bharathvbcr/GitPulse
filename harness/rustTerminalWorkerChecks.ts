@@ -248,6 +248,24 @@ export async function workerChecks(host: HTMLElement, report: Check, note: (seen
     close(all);
   }
   {
+    // Four large ones that change in every frame, closed at once: their worker must not be busy for long with
+    // frames that nobody will see.
+    const large = Array.from({ length: 4 }, () => open(host, 300, 100));
+    for (let k = 0; k < 40; k += 1) {
+      for (const { term } of large) void written(term, `\x1b[H${String.fromCharCode(65 + (k % 26)).repeat(300 * 99)}`);
+      await frames(1);
+    }
+    const last = large.pop()!;
+    const from = performance.now();
+    close(large);
+    // Answered once the worker has closed the three.
+    await written(last.term, "x");
+    const took = Math.round(performance.now() - from);
+    note(`closing three of four large terminals that were drawing took ${took} ms`);
+    check("closing large terminals in the middle of their drawing does not hold up the one that stays", () => took < 5_000 && last.failures.length === 0, () => ({ took, failures: last.failures }));
+    close([last]);
+  }
+  {
     // One that fails as it opens has had its place all the same.
     const stay = Array.from({ length: 3 }, () => open(host));
     const still = await standing(stay);
@@ -474,6 +492,14 @@ export async function workerChecks(host: HTMLElement, report: Check, note: (seen
     else check("and its output is all taken, in order", () => done && busy.buffer.active.getLine(length - 1)?.translateToString(true) === "the end", () => ({ done, length }));
     busy.dispose();
     term.dispose();
+    // The worker is everybody's: frames handed over faster than they are drawn must not hold up the next terminal.
+    const closed = performance.now();
+    const { term: next, failures } = open(host);
+    await written(next, " ");
+    const waited = Math.round(performance.now() - closed);
+    note(`after a busy terminal the next one waited ${waited} ms`);
+    check("the terminal opened after it does not wait for what was left to draw", () => failures.length === 0 && waited < 8_000, () => ({ waited, failures }));
+    next.dispose();
   }
 
   {

@@ -740,6 +740,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const long = await first;
             check("the card that goes from a short host to a long one says at once that its start is cut off", () => !short.includes("…") && long.includes("…"), () => JSON.stringify({ short, long }));
             await hover("src/lib/terminal/links.ts:240:5", 3);
+            await settled(() => footer().includes("Open src/lib/terminal/links.ts"), 5000);
             const file = visible("[data-terminal-link] [data-cut-box]")[0]?.parentElement;
             check("a file, which has no host, has no mark of a cut", () => footer().includes("Open src/lib/terminal/links.ts") && !(file && getComputedStyle(file, "::before").content.includes("…")), () => file?.outerHTML);
           }

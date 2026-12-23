@@ -73,6 +73,8 @@ class Pane {
   private waitingForContext: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
   private sent = "";
+  /** The size the canvas gets with the next picture. */
+  private box: { width: number; height: number } | null = null;
   drawnAt = -Infinity;
   /** The write whose output is not all taken yet, and what has to wait for it. */
   taking: number | null = null;
@@ -103,11 +105,16 @@ class Pane {
   }
 
   setBox(width: number, height: number) {
-    this.canvas.width = Math.max(1, width);
-    this.canvas.height = Math.max(1, height);
-    this.engine.x.pane_invalidate(this.at);
-    // Resizing clears the canvas: draw in this task, so an empty one is never shown.
+    this.box = { width: Math.max(1, width), height: Math.max(1, height) };
     this.draw(performance.now());
+  }
+
+  /** Resizing clears the canvas. Only what draws in the same task does it, so that an empty one is never shown. */
+  private takeBox() {
+    if (!this.box) return;
+    Object.assign(this.canvas, this.box);
+    this.box = null;
+    this.engine.x.pane_invalidate(this.at);
   }
 
   setShown(shown: boolean) {
@@ -170,11 +177,15 @@ class Pane {
     send({ t: "state", id: this.id, state });
   }
 
+  /** Brings the picture up to date, unless earlier ones are still being drawn: then the next beat asks again. */
   draw(now: number) {
     clearTimeout(this.wake);
     this.drawnAt = now;
     const { x } = this.engine;
-    const seen = this.shown && this.gl !== null;
+    const drawable = this.shown && this.gl !== null;
+    const behind = drawable && this.gl!.behind();
+    const seen = drawable && !behind;
+    if (seen) this.takeBox();
     if (this.gl && seen && x.pane_frame(this.at, now)) {
       const { epoch, crowded, glyphs } = this.engine.requests(this.at, this.metrics);
       if (epoch !== this.epoch) { this.epoch = epoch; this.gl.setMetrics(this.metrics, this.baseline); }
@@ -191,7 +202,7 @@ class Pane {
     const next = seen ? x.pane_wake(this.at, now) : x.pane_idle(this.at, now);
     this.report(true);
     if (x.pane_busy(this.at)) goOn(this);
-    if (next === 0) schedule(this);
+    if (next === 0 || behind) schedule(this);
     else if (next > 0) this.wake = setTimeout(() => schedule(this), next);
   }
 

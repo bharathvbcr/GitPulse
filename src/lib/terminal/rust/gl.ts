@@ -12,6 +12,7 @@
  * the cells it has nothing to draw in.
  */
 
+import { createFramesAhead } from "./framesAhead";
 import { CONTEXT_NEEDS } from "./protocol";
 
 export const INSTANCE_BYTES = 16;
@@ -169,6 +170,8 @@ export interface GlRenderer {
   /** A colour glyph (emoji), premultiplied RGBA of the same size. */
   uploadInk(slot: number, rgba: Uint8Array): void;
   draw(frame: Frame): void;
+  /** Whether the frames before are still being drawn, so that another one would only wait. */
+  behind(): boolean;
   /** The context is gone: stop asking for one that `restore` brings back. */
   forget(): void;
   isLost(): boolean;
@@ -239,6 +242,7 @@ export function createGlRenderer(canvas: OffscreenCanvas | HTMLCanvasElement): G
   let ink: WebGLTexture | null = null;
   const rows = new Int32Array(MAX_SLOTS);
   let gone = false;
+  const ahead = createFramesAhead(gl);
 
   function texture(unit: number, internal: number): WebGLTexture {
     const made = gl!.createTexture();
@@ -375,7 +379,9 @@ export function createGlRenderer(canvas: OffscreenCanvas | HTMLCanvasElement): G
 
       drawBoxes(frame, line);
       gl.disable(gl.SCISSOR_TEST);
+      ahead.drawn();
     },
+    behind: () => ahead.full(),
     gpuBytes() {
       const atlas = metrics ? metrics.atlasPx ** 2 : 0;
       return bufferBytes + (mask ? atlas : 0) + (ink ? atlas * 4 : 0);

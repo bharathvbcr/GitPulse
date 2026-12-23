@@ -193,6 +193,42 @@ describe("the picture", () => {
   });
 });
 
+describe("a graphics card that does not keep up", () => {
+  it("gets three frames ahead and no more; output goes on, and the picture is whole once it can be drawn", async () => {
+    const t = await start({ beats: false });
+    holdTime();
+    const canvas = t.open();
+    t.tell({ t: "beat", id: null });
+    canvas.gl!.slow = true;
+    const before = passes(canvas);
+    for (let i = 0; i < 10; i += 1) { t.write(`${i}`); vi.advanceTimersByTime(20); t.tell({ t: "beat", id: null }); }
+    expect([passes(canvas) - before, t.acked().length]).toEqual([3, 10]);
+    expect(t.of("state").at(-1)?.state.cursorX).toBe(10);
+    canvas.gl!.slow = false;
+    vi.advanceTimersByTime(20);
+    t.tell({ t: "beat", id: null });
+    expect(screen(canvas.gl!)[0]).toBe("0123456789");
+  });
+
+  it("keeps the picture it shows until there is one of the new size", async () => {
+    const t = await start({ beats: false });
+    holdTime();
+    const canvas = t.open();
+    t.write("text");
+    t.tell({ t: "beat", id: null });
+    canvas.gl!.slow = true;
+    for (let i = 0; i < 4; i += 1) { t.write("."); vi.advanceTimersByTime(20); t.tell({ t: "beat", id: null }); }
+    const size = [canvas.width, canvas.height];
+    t.tell({ t: "box", id: 1, width: 300, height: 120 });
+    expect([canvas.width, canvas.height]).toEqual(size);
+    canvas.gl!.slow = false;
+    vi.advanceTimersByTime(20);
+    const drawn = passes(canvas);
+    t.tell({ t: "beat", id: null });
+    expect([canvas.width, canvas.height, passes(canvas)]).toEqual([300, 120, drawn + 1]);
+  });
+});
+
 describe("losing the drawing", () => {
   it("a context the browser takes back is drawn again when it returns, without a word", async () => {
     const t = await start();

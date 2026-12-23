@@ -158,6 +158,10 @@ export class FakeGl {
   viewport: number[] = [];
   lost = false;
   linkError: string | null = null;
+  /** Frames handed over that are not drawn yet stay unfinished while this is so. */
+  slow = false;
+  /** How many frames it was asked to say the end of, and did not finish. */
+  unfinished = 0;
   private readonly bound = new Map<number, FakeTexture>();
   private unit = 0;
   private program: FakeProgram = { sources: [], uniforms: {} };
@@ -201,6 +205,8 @@ export class FakeGl {
       scissor: (...box: number[]) => { this.scissorBox = box; if (this.scissor) this.scissor = box; },
       drawArraysInstanced: (_: string, _first: number, _count: number, count: number) => this.drew(count, true),
       drawArrays: () => this.drew(1, false),
+      fenceSync: () => { if (this.slow) this.unfinished += 1; return { slow: this.slow }; },
+      getSyncParameter: (fence: { slow: boolean }) => (fence.slow && this.slow ? "UNSIGNALED" : "SIGNALED"),
     };
     this.context = new Proxy(calls, {
       get: (known, name) => {
