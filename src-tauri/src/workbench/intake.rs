@@ -400,7 +400,13 @@ impl ExternalTask {
 
     /// The fields an `items.put` carries, checked against the board's rules
     /// here so a refusal names the field rather than surfacing as a store code.
-    fn item_fields(&self, repository_name: &str) -> Result<Map<String, Value>, String> {
+    /// `own` is what the card being replaced holds for a wave already: sent
+    /// back as it was, it is not refused.
+    fn item_fields(
+        &self,
+        repository_name: &str,
+        own: &WaveMarks,
+    ) -> Result<Map<String, Value>, String> {
         file_tasks::validate_task_key(&self.key)?;
         let title = file_tasks::validate_title(&self.title)?;
         let status = match &self.status {
@@ -470,7 +476,10 @@ impl ExternalTask {
             file_tasks::MAX_LABEL_BYTES,
             "labels",
         )?;
-        if let Some(label) = labels.iter().find(|label| is_wave_label(label)) {
+        if let Some(label) = labels
+            .iter()
+            .find(|label| is_wave_label(label) && !own.labels.contains(label))
+        {
             return Err(format!(
                 "Waylode sets labels that start with {WAVE_LABEL_PREFIX:?} itself, on the cards of a wave it runs; file the task without the label {label:?}"
             ));
@@ -510,7 +519,7 @@ impl ExternalTask {
                 file_tasks::MAX_TASK_LOGS
             ));
         }
-        check_no_wave_record("raw logs", logs)?;
+        check_no_wave_record("raw logs", &own.without_lines(logs))?;
         let mut fields = Map::new();
         fields.insert("title".into(), json!(title));
         fields.insert("description".into(), json!(description));
@@ -918,6 +927,36 @@ fn linked_board_item(
     Ok(get_item(store, key)?.filter(|item| links(item, repository_id)))
 }
 
+/// The live card a filed key names in this repository: the one filed under it,
+/// or the board's own card with that id.
+fn card_named(
+    store: &Store,
+    repository_id: &str,
+    key: &str,
+) -> Result<Option<Value>, WorkbenchError> {
+    match get_item(store, &item_id(repository_id, key))? {
+        Some(card) => Ok(Some(card).filter(|card| links(card, repository_id))),
+        None => linked_board_item(store, repository_id, key),
+    }
+}
+
+/// What the card this task would replace holds for a wave: nothing when it
+/// replaces none.
+fn wave_marks_kept(
+    store: &Store,
+    repository_id: &str,
+    key: &str,
+    replace: bool,
+) -> Result<WaveMarks, WorkbenchError> {
+    if !replace {
+        return Ok(WaveMarks::default());
+    }
+    Ok(card_named(store, repository_id, key)?
+        .as_ref()
+        .map(WaveMarks::of)
+        .unwrap_or_default())
+}
+
 /// Put one task on the board under `repository` (a registered record).
 pub(crate) fn place(
     store: &Store,
@@ -973,8 +1012,9 @@ fn place_once(
         .as_str()
         .ok_or_else(|| WorkbenchError::new("protocol_error", "Repository record has no id."))?;
     let repository_name = repository["name"].as_str().unwrap_or_default();
+    let own = wave_marks_kept(store, repository_id, &task.key, replace)?;
     let mut fields = task
-        .item_fields(repository_name)
+        .item_fields(repository_name, &own)
         .map_err(|message| WorkbenchError::new("invalid_input", message))?;
     let id = item_id(repository_id, &task.key);
     let current = get_item(store, &id)?;
@@ -1014,6 +1054,9 @@ fn place_once(
         },
         current => (id, current),
     };
+    if let Some(card) = current.as_ref().filter(|_| replace) {
+        keep_wave_marks(&mut fields, card)?;
+    }
 
     // The caller's revision, when it sent one, is checked against the card
     // this call is about to replace — the one just read — and refused before
@@ -1559,8 +1602,19 @@ fn add_task_once(
     check_reviewed_len(reviewed_related)?;
     check_expected_revision(expected_revision, replace)?;
     let local = resolve_for_agent(repo_path)?;
+    // One lookup serves the parent check and the creation checks below.
+    let known_repository = find(store, &local.identity)?;
     // Validate before registering, so a bad request leaves no trace.
-    task.item_fields(&local.name)
+    let own = match &known_repository {
+        Some(repository) => wave_marks_kept(
+            store,
+            repository["id"].as_str().unwrap_or_default(),
+            &task.key,
+            replace,
+        )?,
+        None => WaveMarks::default(),
+    };
+    task.item_fields(&local.name, &own)
         .map_err(|message| WorkbenchError::new("invalid_input", message))?;
     let mut related_seen = None;
     let mut scan_sequence = None;
@@ -1568,8 +1622,6 @@ fn add_task_once(
     // scanned. A repository the board has never seen has no task to be a
     // parent of.
     let mut parent_item = None;
-    // One lookup serves the parent check and the creation checks below.
-    let known_repository = find(store, &local.identity)?;
     match (&known_repository, &task.parent) {
         (Some(repository), Some(reference)) => {
             let repository_id = repository["id"].as_str().unwrap_or_default();
@@ -2132,6 +2184,114 @@ fn is_wave_record(line: &str) -> bool {
 /// Whether `text` has a line that only Waylode writes, for a wave.
 fn has_wave_record(text: &str) -> bool {
     text.split(ends_line).any(is_wave_record)
+}
+
+/// What Waylode keeps on a card for a wave: its label, and its line in the logs.
+#[derive(Debug, Default)]
+struct WaveMarks {
+    labels: Vec<String>,
+    lines: Vec<String>,
+}
+
+impl WaveMarks {
+    fn of(card: &Value) -> Self {
+        Self {
+            labels: labels_of(card)
+                .into_iter()
+                .filter(|label| is_wave_label(label))
+                .collect(),
+            lines: logs_of(card)
+                .split('\n')
+                .filter(|line| is_wave_record(line))
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    /// `text` without these very lines, and as it is when it has none of them.
+    fn without_lines(&self, text: &str) -> String {
+        if !text
+            .split('\n')
+            .any(|line| self.lines.iter().any(|own| own == line))
+        {
+            return text.to_owned();
+        }
+        let kept: Vec<&str> = text
+            .split('\n')
+            .filter(|line| !self.lines.iter().any(|own| own == line))
+            .collect();
+        kept.join("\n").trim_end_matches('\n').to_owned()
+    }
+}
+
+fn labels_of(item: &Value) -> Vec<String> {
+    item["labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|label| label.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn logs_of(item: &Value) -> &str {
+    item["logs"].as_str().unwrap_or_default()
+}
+
+/// Replacing a card's content leaves what Waylode keeps on it for a wave, as it
+/// is on the card now, whatever of it was sent.
+fn keep_wave_marks(fields: &mut Map<String, Value>, card: &Value) -> Result<(), WorkbenchError> {
+    let own = WaveMarks::of(card);
+    let refused = |message: String| WorkbenchError::new("invalid_input", message);
+    let plain = |labels: Vec<String>| -> Vec<String> {
+        labels
+            .into_iter()
+            .filter(|label| !is_wave_label(label))
+            .collect()
+    };
+    let sent = Value::Object(fields.clone());
+    // `item_fields` judged the text against the card as it was a read earlier.
+    if logs_of(&sent) != logs_of(card) {
+        check_no_wave_record("raw logs", &own.without_lines(logs_of(&sent))).map_err(refused)?;
+    }
+    if fields.contains_key("labels") || !own.labels.is_empty() {
+        let mut labels = plain(labels_of(&sent));
+        if labels == plain(labels_of(card)) {
+            labels = labels_of(card);
+        } else {
+            labels.extend(own.labels.iter().cloned());
+            if labels.len() > file_tasks::MAX_TASK_LABELS {
+                return Err(refused(format!(
+                    "labels has {} items with the label of the wave this task is in; at most {}",
+                    labels.len(),
+                    file_tasks::MAX_TASK_LABELS
+                )));
+            }
+        }
+        fields.insert("labels".into(), json!(labels));
+    }
+    if !own.lines.is_empty() {
+        let logs = own.without_lines(logs_of(&sent));
+        let logs = if logs == own.without_lines(logs_of(card)) {
+            logs_of(card).to_owned()
+        } else {
+            let mut lines: Vec<&str> = if logs.is_empty() {
+                Vec::new()
+            } else {
+                logs.split('\n').collect()
+            };
+            lines.extend(own.lines.iter().map(String::as_str));
+            let logs = lines.join("\n");
+            if logs.len() > file_tasks::MAX_TASK_LOGS {
+                return Err(refused(format!(
+                    "raw logs exceed {} bytes with the record of the wave this task is in",
+                    file_tasks::MAX_TASK_LOGS
+                )));
+            }
+            logs
+        };
+        fields.insert("logs".into(), json!(logs));
+    }
+    Ok(())
 }
 
 /// Refuses text for a card's logs that holds a line only Waylode writes.
