@@ -42,15 +42,17 @@ export const pageOf = (/** @type {string} */ harness) => (harness === "terminal-
  * checks that watch the board for flicker (`harness/tasksChecks.js`, "A change
  * must not make the board blink") wait out refusals and the product's own
  * 1.5 s spacing on purpose and add about 45-60 s: 200 s of the old 300 on a
- * loaded development Mac, so `tasks` has 360. `repo-tabs`
+ * loaded development Mac, and an estimated 320 s on the Linux runner, so `tasks`
+ * has 480. `repo-tabs`
  * runs 191 sequential checks plus a 12-phase rAF measurement loop (~45-62 s on
- * headless software WebKitGTK), and `terminal` reaches ~188-206 s under software
- * WebKitGTK. A page that is long by design gets
+ * headless software WebKitGTK), and `terminal` took 243-270 s under software
+ * WebKitGTK before about 58 checks were added, so it and `terminal-rust` have 480.
+ * A page that is long by design gets
  * its own number here; the rest keep the minute, so a hang anywhere else is
  * still caught as fast.
  */
 export const DEFAULT_DEADLINE_SECONDS = 60;
-export const HARNESS_DEADLINE_SECONDS = Object.freeze(/** @type {Record<string, number>} */ ({ tasks: 360, health: 120, "tab-switch": 120, terminal: 300, "terminal-rust": 300, "terminal-shift": 120, coverage: 120, "repo-tabs": 120 }));
+export const HARNESS_DEADLINE_SECONDS = Object.freeze(/** @type {Record<string, number>} */ ({ tasks: 480, health: 120, "tab-switch": 120, terminal: 480, "terminal-rust": 480, "terminal-shift": 120, coverage: 120, "repo-tabs": 120 }));
 
 /**
  * @param {string} harness

@@ -292,8 +292,9 @@
             await repoStore.openRepo(root); await settle();
             }
           } catch (e) { stopped(e); }
-          check("no browser crashes", () => crashes.length === 0);
-          check(`all IPC calls explicitly configured (${[...new Set(unexpected)].join(", ") || "none"})`, () => unexpected.length === 0);
+          // A check that fails throws: caught here, so the page still reports.
+          try { check("no browser crashes", () => crashes.length === 0); } catch (e) { stopped(e); }
+          try { check(`all IPC calls explicitly configured (${[...new Set(unexpected)].join(", ") || "none"})`, () => unexpected.length === 0); } catch (e) { stopped(e); }
           window.__gpResult = { results, crashes, unexpected, pass: results.every(r => r.pass) };
           document.querySelector("#result").textContent = `${results.filter(r => r.pass).length}/${results.length} passed`;
           document.querySelector("#result").title = JSON.stringify(window.__gpResult);
