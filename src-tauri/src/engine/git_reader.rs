@@ -4909,6 +4909,8 @@ pub(crate) fn default_base(repo: &Path) -> DefaultBase {
         .unwrap_or_else(PoisonError::into_inner)
         .get(repo)
         .map_or(0, |entry| entry.generation);
+    #[cfg(test)]
+    default_base_counter::asked(repo);
     let turn = {
         let mut turns = TURNS
             .get_or_init(|| Mutex::new(HashMap::new()))
@@ -5002,7 +5004,49 @@ fn compute_default_base_with(repo: &Path, reads: Reads) -> DefaultBase {
 mod default_base_counter {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+    use std::time::Duration;
+
+    /// Per held repository: the callers its first lookup waits for, and those
+    /// that have asked so far.
+    type Holds = HashMap<PathBuf, (usize, usize)>;
+
+    fn holds() -> &'static (Mutex<Holds>, Condvar) {
+        static HOLDS: OnceLock<(Mutex<Holds>, Condvar)> = OnceLock::new();
+        HOLDS.get_or_init(Default::default)
+    }
+
+    /// Keeps the next lookup of `repo` running until `callers` have asked for
+    /// the answer, itself included.
+    pub(super) fn hold_until_asked_by(repo: &Path, callers: usize) {
+        let mut held = holds().0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.insert(repo.to_path_buf(), (callers, 0));
+    }
+
+    /// A caller has read what was computed before it, and queues for its turn.
+    pub(super) fn asked(repo: &Path) {
+        let (held, changed) = holds();
+        let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, asked)) = held.get_mut(repo) {
+            *asked += 1;
+            changed.notify_all();
+        }
+    }
+
+    fn wait_while_held(repo: &Path) {
+        let (held, changed) = holds();
+        let held = held.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut held, _) = changed
+            .wait_timeout_while(held, Duration::from_secs(20), |held| {
+                held.get(repo)
+                    .is_some_and(|(callers, asked)| asked < callers)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((callers, asked)) = held.remove(repo) {
+            drop(held);
+            assert!(asked >= callers, "{asked} of {callers} callers asked");
+        }
+    }
 
     fn map() -> &'static Mutex<HashMap<PathBuf, usize>> {
         static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
@@ -5013,6 +5057,8 @@ mod default_base_counter {
         let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
         let mut guard = map().lock().unwrap_or_else(PoisonError::into_inner);
         *guard.entry(key).or_insert(0) += 1;
+        drop(guard);
+        wait_while_held(repo);
     }
 
     pub(crate) fn count(repo: &Path) -> usize {
@@ -10926,24 +10972,25 @@ mod tests {
     }
 
     /// What `hydrate` actually does: the three readers at the same instant on a
-    /// repository nobody has asked about yet.
+    /// repository nobody has asked about yet. What is guaranteed is that a
+    /// caller who asks while a lookup runs shares its answer, so the lookup is
+    /// held until all three have asked. Starting them together is not enough: a
+    /// fast machine finishes the first before the last one asks, and that caller
+    /// rightly looks again, because an answer from inside the ref cache's racy
+    /// window is not served to anyone later (see [`default_base`]).
     #[test]
     fn concurrent_first_asks_resolve_the_default_base_once() {
         let dir = init_repo_with_remotes(&["origin"], "main");
         let repo = dir.path().canonicalize().unwrap();
         let path = repo.to_string_lossy().into_owned();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        default_base_counter::hold_until_asked_by(&repo, 3);
         let callers: Vec<std::thread::JoinHandle<()>> = (0..3)
             .map(|which| {
                 let path = path.clone();
-                let barrier = std::sync::Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    match which {
-                        0 => drop(GitReader::list_branches(&path).expect("branches")),
-                        1 => drop(GitReader::list_tags(&path).expect("tags")),
-                        _ => drop(GitReader::branch_stats(&path).expect("stats")),
-                    }
+                std::thread::spawn(move || match which {
+                    0 => drop(GitReader::list_branches(&path).expect("branches")),
+                    1 => drop(GitReader::list_tags(&path).expect("tags")),
+                    _ => drop(GitReader::branch_stats(&path).expect("stats")),
                 })
             })
             .collect();
