@@ -6644,6 +6644,10 @@ impl LandQueueRegistry {
             let next_cur = if !req.squash && fast_forward && step_auto_verdicts.is_empty() {
                 req.source_oid.clone()
             } else if req.squash && merged_tree == cur_tree {
+                if let Some(behind) = left_behind_step(repo, target_branch, tip)? {
+                    steps.push((orig_idx, behind));
+                    continue;
+                }
                 steps.push((
                     orig_idx,
                     StepResult::AlreadyLanded {
@@ -11662,6 +11666,38 @@ mod tests {
         assert!(message.contains("feature.txt"), "{message}");
 
         git(repo, &["restore", "--staged", "--worktree", "--", "."]);
+        assert!(registry.submit(req).unwrap().already_landed);
+    }
+
+    /// The same without a record of the landing: only the squash, which would
+    /// change nothing, tells that it is there.
+    #[test]
+    fn a_squash_the_target_has_already_is_not_done_while_the_checkout_is_behind() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let source_oid = make_branch_commit(repo, "lane-s", "feature.txt", "feature\n", &base);
+        std::fs::write(repo.join("feature.txt"), "feature\n").unwrap();
+        git(repo, &["add", "feature.txt"]);
+        git(
+            repo,
+            &["commit", "-q", "-m", "landed, and nothing noted it"],
+        );
+        git(repo, &["read-tree", &base]);
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            passing_scratch_verifier(),
+        ));
+        let mut req = app_request(repo, "lane-s", "main", &source_oid);
+        req.squash = true;
+
+        let refused = registry.submit(req.clone()).unwrap_err();
+        let LandError::Held { message, .. } = &refused else {
+            panic!("{refused:?}");
+        };
+        assert!(message.contains("feature.txt"), "{message}");
+
+        git(repo, &["read-tree", "HEAD"]);
         assert!(registry.submit(req).unwrap().already_landed);
     }
 
