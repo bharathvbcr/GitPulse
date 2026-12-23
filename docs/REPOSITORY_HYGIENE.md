@@ -375,8 +375,10 @@ active work. A single `CARGO_TARGET_DIR` also mixes final binaries from differen
 projects and invalidation contexts. Give each concurrent lane its own target
 directory (`<repo>/.gitpulse/scratch/target-<label>`, `CARGO_INCREMENTAL=0` for
 throwaway builds) and remove it when the lane ends; never point two concurrent
-lanes at one target. Waylode does not install a compiler cache, set
-`RUSTC_WRAPPER`, or rewrite shell/Cargo configuration. Cargo's newer
+lanes at one target. Waylode does not rewrite shell or Cargo configuration. In the
+agent terminals it starts, it sets `RUSTC_WRAPPER` to its own compiler cache,
+`waylode-rustc`, when that program is installed and you have not set
+`RUSTC_WRAPPER` yourself, and then `CARGO_INCREMENTAL=0` unless you set that. Cargo's newer
 `build.build-dir` can separate intermediates from final artifacts, but any
 shared-directory policy must use distinct workspace paths and explicit retention.
 See [Cargo build cache](https://doc.rust-lang.org/cargo/reference/build-cache.html).
