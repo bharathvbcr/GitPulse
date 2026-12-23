@@ -19950,7 +19950,7 @@ mod tests {
         };
         let kept = land();
         assert!(stop(child), "it was not touched: {kept}");
-        assert_eq!(kept["ok"], true, "{kept}");
+        assert_eq!(kept["status"], "landed", "{kept}");
         assert_eq!(kept["worktree_removed"], false, "{kept}");
         assert_eq!(kept["branch_deleted"], false, "{kept}");
         assert!(kept.to_string().contains(&pid.to_string()), "{kept}");
