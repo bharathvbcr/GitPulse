@@ -50,6 +50,30 @@ describe("warmLazyChunks", () => {
   });
 });
 
+describe("the default warm-up schedule", () => {
+  it("fetches only when the webview's idle callback, or the fallback timer, fires", () => {
+    vi.useFakeTimers();
+    try {
+      const load = vi.fn(async () => ({ default: {} as never }));
+      let idle: () => void = () => {};
+      vi.stubGlobal("requestIdleCallback", (run: () => void) => (idle = run));
+      warmLazyChunks(undefined, [load]);
+      expect(load).not.toHaveBeenCalled();
+      idle();
+      expect(load).toHaveBeenCalledTimes(1);
+      vi.stubGlobal("requestIdleCallback", undefined);
+      warmLazyChunks(undefined, [load]);
+      vi.advanceTimersByTime(1499);
+      expect(load).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1);
+      expect(load).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("one loader per deferred component", () => {
   it("has every call site import the shared loader instead of declaring its own", () => {
     // A private `() => import(...)` would be a different cache key, so the warm-up

@@ -10,12 +10,16 @@ import {
   loadIdleMemoryMode,
   loadIdleMemoryStatus,
   resetIdleMemoryStateForTests,
+  seedIdleMemoryMode,
   saveIdleMemoryMode,
   startIdleShedder,
   stopIdleShedder,
   type InvokeLike,
 } from "./idleShedderWiring";
 import type { PressureInput } from "../stores/hostLoadStore";
+import { filterStore } from "../stores/filterStore";
+import { harnessStore } from "../stores/harnessStore";
+import { repoStore } from "../stores/repoStore";
 import { recordEditorDrafts } from "../files/editorDraftRegistry";
 
 function fakeClock() {
@@ -386,6 +390,125 @@ describe("idleShedderWiring", () => {
     modal = false;
     expect(await shedder.tryHibernateNow()).toBe(true);
     expect(invokeSpy).toHaveBeenCalledWith("cmd_main_hibernate", expect.any(Object));
+    stopIdleShedder();
+  });
+});
+
+describe("idleShedderWiring reading the real stores", () => {
+  beforeEach(() => {
+    resetForegroundFocus();
+    resetIdleMemoryStateForTests();
+    vi.restoreAllMocks();
+  });
+
+  const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+  const fakes = () => ({
+    gpu: { policy: { hideGraceMs: 1 }, slots: { setCap: vi.fn(), releaseIdle: vi.fn(() => 0), setSuspended: vi.fn() } },
+    graph: {
+      setCacheLimit: vi.fn(),
+      shedAll: vi.fn(() => 0),
+      showRepo: vi.fn(),
+      loadGraph: vi.fn(async () => {
+        throw new Error("graph gone");
+      }),
+    },
+  });
+  const repoState = (trustRequired: boolean) => {
+    const state = {
+      currentPath: "/a",
+      openTabs: [{ path: "/a" }, { path: "/b" }],
+      trustRequired,
+      terminalOpen: false,
+    };
+    vi.spyOn(repoStore, "subscribe").mockImplementation((run) => {
+      run(state as never);
+      return () => {};
+    });
+  };
+
+  it.each([
+    [false, 1],
+    [true, 0],
+  ])("sheds other tabs and reloads the graph on return (trust required: %s)", async (trustRequired, reloads) => {
+    repoState(trustRequired);
+    const evict = vi.spyOn(harnessStore, "evictInactiveRepositories").mockReturnValue(0);
+    filterStore.setSearch("needle");
+    const { timers, advance } = fakeClock();
+    const host = fakeHost();
+    const { gpu, graph } = fakes();
+    const invalidated: unknown[] = [];
+    const hints: { savedAt: number }[] = [];
+    const sent: string[] = [];
+    const invoke = (async (cmd: string) => {
+      sent.push(cmd);
+      // Both the low-memory hint and the graph reload fail; neither may surface.
+      if (cmd === "cmd_webview_idle_hint") throw new Error("no webview");
+      return true;
+    }) as unknown as InvokeLike;
+
+    const shedder = startIdleShedder({
+      initialMode: "balanced",
+      isTauri: () => true,
+      invoke,
+      doc: host.doc,
+      win: host.win,
+      timers,
+      gpu,
+      graph,
+      invalidateListing: (path) => invalidated.push(path),
+      publishStage: () => {},
+      writeWakeHint: (hint) => hints.push(hint),
+    });
+
+    host.blur();
+    advance(IDLE_MEMORY_SCHEDULES.balanced.softShedMs);
+    expect(invalidated).toEqual(["/b"]);
+    expect(evict).toHaveBeenCalledTimes(1);
+
+    host.hide();
+    advance(IDLE_MEMORY_SCHEDULES.balanced.deepShedMs);
+    expect(sent).toContain("cmd_webview_idle_hint");
+
+    host.show();
+    await flush();
+    expect(graph.loadGraph).toHaveBeenCalledTimes(reloads);
+    if (reloads) {
+      expect(graph.showRepo).toHaveBeenCalledExactlyOnceWith("/a");
+      expect(graph.loadGraph).toHaveBeenCalledWith("/a", "needle", null, { refScope: "named" });
+    }
+
+    host.hide();
+    await shedder.tryHibernateNow();
+    // Without an explicit clock source, the hint is stamped by the injected timers.
+    expect(hints.at(-1)!.savedAt).toBe(timers.now());
+    stopIdleShedder();
+    filterStore.clear();
+  });
+
+  it("a mode seeded from the boot snapshot reaches the running shedder", () => {
+    repoState(false);
+    const { timers, advance } = fakeClock();
+    const host = fakeHost();
+    const { gpu, graph } = fakes();
+    startIdleShedder({ skipInitialLoad: true, isTauri: () => false, doc: host.doc, win: host.win, timers, gpu, graph });
+    expect(seedIdleMemoryMode("off")).toBe("off");
+    expect(get(idleMemoryMode)).toBe("off");
+    host.blur();
+    advance(IDLE_MEMORY_SCHEDULES.balanced.softShedMs);
+    expect(gpu.slots.releaseIdle).not.toHaveBeenCalled();
+    expect(seedIdleMemoryMode("nonsense")).toBe("balanced");
+  });
+
+  it("keeps the current mode when the first settings read fails", async () => {
+    const invoke = vi.fn(async () => {
+      throw new Error("ipc down");
+    });
+    const { timers } = fakeClock();
+    const host = fakeHost();
+    startIdleShedder({ isTauri: () => true, invoke: invoke as unknown as InvokeLike, doc: host.doc, win: host.win, timers, ...fakes() });
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("cmd_idle_memory_settings");
+    expect(get(idleMemoryMode)).toBe("balanced");
     stopIdleShedder();
   });
 });
