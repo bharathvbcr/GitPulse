@@ -5476,6 +5476,15 @@ pub(crate) fn list_reconciled_peers_from_observation(
     .map(|listing| listing.peers)
 }
 
+/// The start of a scanned process as a caller's own is read (`birth_ns`), so that the two can be
+/// compared exactly. The scan counts in microseconds and Windows in tenths of one: the finer
+/// reading is taken only when it is of the start the scan saw, never that of a reused pid.
+fn scanned_start_ns(pid: u32, start_us: u64, birth_ns: impl Fn(u32) -> Option<u64>) -> u64 {
+    birth_ns(pid)
+        .filter(|ns| ns / 1_000 == start_us)
+        .unwrap_or_else(|| start_us.saturating_mul(1_000))
+}
+
 /// The parent of `pid` and the parent's start time in microseconds, from the process table.
 fn procscan_parent_of(pid: u32) -> Option<(u32, u64)> {
     let pid = i32::try_from(pid).ok()?;
@@ -5834,7 +5843,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
         if let Some(pid) = peer.pid {
             let same_live_proc = live_by_pid.get(&pid).is_some_and(|(sess, _)| {
                 match (peer.proc_start_ns, sess.start_us) {
-                    (Some(stored_ns), Some(live_us)) => stored_ns == live_us.saturating_mul(1000),
+                    (Some(stored_ns), Some(live_us)) => stored_ns / 1_000 == live_us,
                     (Some(_), None) => is_alive,
                     (None, _) => true,
                 }
@@ -5960,7 +5969,13 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 },
                 auto_wake: false,
                 pid: Some(sess.pid),
-                proc_start_ns: sess.start_us.map(|us| us.saturating_mul(1000)),
+                proc_start_ns: sess.start_us.map(|us| {
+                    scanned_start_ns(
+                        sess.pid,
+                        us,
+                        crate::workbench::process_birth::started_unix_nanos,
+                    )
+                }),
                 proc_identity: None,
                 transcript_path: None,
                 updated_at_ms: now_epoch_ms(),
@@ -13875,6 +13890,27 @@ mod tests {
             .unwrap();
         assert_eq!(p.liveness, "resumable");
         assert_eq!(p.liveness_reason.as_deref(), Some("last active 3d 5h ago"));
+    }
+
+    /// Windows gives a start in tenths of a microsecond, which the scan rounds down.
+    #[test]
+    fn a_scanned_process_has_the_start_its_own_caller_reads() {
+        let (us, exact) = (1_766_448_000_123_456, 1_766_448_000_123_456_700);
+        assert_eq!(scanned_start_ns(7, us, |_| Some(exact)), exact);
+        let whole = us * 1_000;
+        assert_eq!(scanned_start_ns(7, us, |_| Some(whole)), whole);
+        // The process is gone, or its number belongs to another one by now.
+        assert_eq!(scanned_start_ns(7, us, |_| None), whole);
+        assert_eq!(scanned_start_ns(7, us, |_| Some(exact + 1_000)), whole);
+
+        let me = std::process::id();
+        let mine = crate::workbench::process_birth::started_unix_nanos(me).unwrap();
+        let scanned = scanned_start_ns(
+            me,
+            mine / 1_000,
+            crate::workbench::process_birth::started_unix_nanos,
+        );
+        assert_eq!(scanned, mine);
     }
 
     fn reconciled(id: &str, provider: &str, liveness: &str, role: Option<&str>) -> ReconciledPeer {
