@@ -713,7 +713,6 @@ fn pr_execute_plan_refuses_an_untrusted_repo_on_every_surface() {
         None,
         None,
         None,
-        Default::default(),
         Some(pins.clone()),
         Some(0),
         None,
