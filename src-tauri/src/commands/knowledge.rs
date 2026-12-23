@@ -191,8 +191,7 @@ pub async fn cmd_delete_path(
         let fold = VerdictFold::default();
         let output = GitWriter::delete_path(&repo_path, &path, |plan| {
             for argv in plan {
-                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-                fold.record(guard(&repo_path, &refs)?);
+                fold.record(guard_argv(&repo_path, &argv.line())?);
             }
             Ok(())
         })?;

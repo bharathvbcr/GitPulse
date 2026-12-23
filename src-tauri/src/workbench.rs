@@ -5,6 +5,7 @@
 //! Data reads never start a model, watcher or execution lease holder. Resuming
 //! saved automatic work uses an explicit, bounded wake request to the Go host.
 
+use crate::harness::HostRoute;
 use crate::ipc_error::CommandError;
 use dc_store::Store;
 use serde::{Deserialize, Serialize};
@@ -236,7 +237,7 @@ struct Admission {
     queued: usize,
 }
 
-struct Reservation(Arc<Inner>);
+pub(crate) struct Reservation(Arc<Inner>);
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut slots = self
@@ -657,7 +658,7 @@ impl WorkbenchState {
     /// [`Self::reserve_within`] off the async runtime: a queued request holds
     /// a blocking-pool thread, never an async worker.
     #[cfg(feature = "gui")]
-    async fn admit(&self) -> Result<Reservation, WorkbenchError> {
+    pub(crate) async fn admit(&self) -> Result<Reservation, WorkbenchError> {
         // A free slot, or a closed host, is answered here: only a request that
         // must wait costs a blocking-pool thread.
         match self.reserve_within(Duration::ZERO) {
@@ -842,6 +843,33 @@ impl WorkbenchState {
     }
 
     pub(crate) fn request(&self, method: &str, input: &str) -> Result<Value, WorkbenchError> {
+        self.request_on(HostRoute::Unmarked, method, input)
+    }
+
+    /// The request as the app's window sends it.
+    #[cfg(test)]
+    pub(crate) fn request_from_app(
+        &self,
+        method: &str,
+        input: &str,
+    ) -> Result<Value, WorkbenchError> {
+        #[cfg(feature = "gui")]
+        {
+            crate::commands::request_from_window(self, method, input)
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            self.request(method, input)
+        }
+    }
+
+    /// [`Self::request`] for a caller whose own git commands may be marked.
+    pub(crate) fn request_on(
+        &self,
+        route: HostRoute,
+        method: &str,
+        input: &str,
+    ) -> Result<Value, WorkbenchError> {
         self.check_open()?;
         if input.len() > MAX_INPUT || method.len() > 64 {
             return Err(WorkbenchError::new(
@@ -902,7 +930,7 @@ impl WorkbenchState {
             ));
         }
         if method == "runs.prepare_terminal" {
-            return terminal_launch::prepare(self, input);
+            return terminal_launch::prepare(self, route, input);
         }
         #[cfg(feature = "github-sync")]
         if method == "github_sync.poll" {
@@ -913,7 +941,7 @@ impl WorkbenchState {
             return github_sync::deliver(self, input);
         }
         if method == "runs.prepare_managed" {
-            return terminal_launch::prepare_managed(self, input);
+            return terminal_launch::prepare_managed(self, route, input);
         }
         if method == "runs.launch_managed" {
             return managed_run::launch(self, input);
@@ -928,7 +956,7 @@ impl WorkbenchState {
             return terminal_launch::bind_terminal_thread(self, input);
         }
         if method == "runs.cancel" {
-            return terminal_launch::cancel(self, input);
+            return terminal_launch::cancel(self, route, input);
         }
         if method == "runs.release" {
             return reconcile::release(self, input);
@@ -1768,7 +1796,7 @@ pub(super) fn query(store: &Store, method: &str, input: &str) -> Result<Value, W
 }
 
 #[cfg(feature = "gui")]
-fn announce<R: tauri::Runtime>(app: &tauri::AppHandle<R>, response: &Value) {
+pub(crate) fn announce<R: tauri::Runtime>(app: &tauri::AppHandle<R>, response: &Value) {
     if let Some(sequence) = response["sequence"].as_u64() {
         // The durable event is already committed. A lost wake-up is repaired by
         // reload/focus; returning a write failure here would invite duplication.
@@ -1798,26 +1826,6 @@ pub async fn cmd_workbench_launch_terminal(
     })
     .await
     .map_err(|e| WorkbenchError::new("worker_error", e.to_string()))?
-}
-
-#[cfg(feature = "gui")]
-#[tauri::command]
-pub async fn cmd_workbench_request(
-    state: State<'_, WorkbenchState>,
-    app: tauri::AppHandle,
-    method: String,
-    input: String,
-) -> Result<String, WorkbenchError> {
-    let reservation = state.admit().await?;
-    let state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        let _reservation = reservation;
-        state.request(&method, &input)
-    })
-    .await
-    .map_err(|e| WorkbenchError::new("worker_error", e.to_string()))??;
-    announce(&app, &response);
-    Ok(response.to_string())
 }
 
 #[cfg(feature = "gui")]

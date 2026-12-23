@@ -68,6 +68,7 @@
 //!   lock, so a long capture never blocks a user's commit. A second request for
 //!   a worktree whose capture is running is answered `coalesced`.
 
+use crate::harness::HostCommand;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1600,18 +1601,24 @@ fn ensure_no_parked_op(worktree: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Restores `worktree_path`'s tracked tree and index to `checkpoint_ref` while
-/// keeping `HEAD` attached to its branch.
-///
-/// Refuses non-`refs/gitpulse/turns/` refs, parked multi-step operations, and
-/// dirty worktrees unless `force == true`. Records a pre-restore op snapshot
-/// under `refs/gitpulse/ops/*` before mutating so the restore is undoable.
-pub fn restore_turn_checkpoint(
+/// `git read-tree --reset -u <checkpoint_ref>`: the line a restore is judged by.
+pub(crate) fn restore_command(checkpoint_ref: &str) -> HostCommand {
+    HostCommand::git(["read-tree", "--reset", "-u"]).checked_reference(
+        checkpoint_ref,
+        validate_turn_checkpoint_ref(checkpoint_ref).is_ok(),
+    )
+}
+
+/// Everything a restore requires, read without changing anything: a real turn
+/// checkpoint, a worktree of this repository, no operation in progress, and,
+/// unless `force`, no unsaved work. Asked before the command is judged, so what
+/// is judged is a restore that could happen, and again inside the restore.
+pub(crate) fn check_restore(
     repo: &Path,
     worktree_path: &Path,
     checkpoint_ref: &str,
     force: bool,
-) -> Result<TurnCheckpointRestore, CommandError> {
+) -> Result<(PathBuf, PathBuf), CommandError> {
     validate_turn_checkpoint_ref(checkpoint_ref)?;
 
     let repo_str = repo
@@ -1641,6 +1648,22 @@ pub fn restore_turn_checkpoint(
             "working tree has uncommitted changes; pass force=true to overwrite them",
         ));
     }
+    Ok((repo_canon, wt_canon))
+}
+
+/// Restores `worktree_path`'s tracked tree and index to `checkpoint_ref` while
+/// keeping `HEAD` attached to its branch.
+///
+/// Refuses non-`refs/gitpulse/turns/` refs, parked multi-step operations, and
+/// dirty worktrees unless `force == true`. Records a pre-restore op snapshot
+/// under `refs/gitpulse/ops/*` before mutating so the restore is undoable.
+pub fn restore_turn_checkpoint(
+    repo: &Path,
+    worktree_path: &Path,
+    checkpoint_ref: &str,
+    force: bool,
+) -> Result<TurnCheckpointRestore, CommandError> {
+    let (repo_canon, wt_canon) = check_restore(repo, worktree_path, checkpoint_ref, force)?;
 
     // `record_op_snapshot_with_limits` acquires `repo_mutation_lock` itself, so
     // record the pre-restore snapshot before taking our own guard, then re-verify
@@ -1678,7 +1701,8 @@ pub fn restore_turn_checkpoint(
     let branch_before = resolve_branch(&wt_canon)?;
     let head_before = resolve_head(&wt_canon)?;
 
-    run_ok(&wt_canon, &["read-tree", "--reset", "-u", &tree])?;
+    // The line the caller had judged, by the checkpoint's own name.
+    run_ok(&wt_canon, &restore_command(checkpoint_ref).args())?;
 
     let branch_after = resolve_branch(&wt_canon)?;
     let head_after = resolve_head(&wt_canon)?;

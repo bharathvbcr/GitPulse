@@ -808,6 +808,35 @@ fn work_in_a_removed_worktree_is_discarded_as_claude_code_confirmed_and_said() {
     }
 }
 
+/// Creation is marked as Waylode's own; a removal is not, forced or otherwise:
+/// Manvi gets it as plain words, and its refusal keeps the worktree and the work.
+#[cfg(unix)]
+#[test]
+fn a_forced_removal_reaches_manvi_as_plain_words_and_a_refusal_keeps_the_work() {
+    use crate::harness::host_route::tests::sent::{recorder, requests, NOT_AN_AGENTS};
+    use crate::harness::sidecar::{bind_test_binary, test_serial};
+    let fixture = fixture();
+    let path = created(&fixture, "kept");
+    fs::write(path.join("new.txt"), "work\n").unwrap();
+    let serial = test_serial();
+    let harness = tempfile::tempdir().unwrap();
+    let _binary = bind_test_binary(&serial, recorder(harness.path(), NOT_AN_AGENTS));
+
+    let finished = answer(REMOVE, &input_for_remove(&path, false), &progress());
+
+    assert_ne!(finished.exit_code, EXIT_DONE, "{finished:?}");
+    assert_eq!(fs::read_to_string(path.join("new.txt")).unwrap(), "work\n");
+    head(&fixture.root, "refs/heads/worktree-kept");
+    let asked = requests(harness.path());
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let command = asked[0]["command"].as_str().unwrap();
+    assert!(
+        command.starts_with("git worktree remove --force "),
+        "{command}"
+    );
+    assert!(asked[0].get("host_argv").is_none(), "{asked:?}");
+}
+
 #[test]
 fn a_work_check_that_cannot_run_is_never_read_as_nothing_to_lose() {
     // Not a repository: status cannot be read, so there is no answer.

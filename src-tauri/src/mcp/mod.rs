@@ -93,6 +93,7 @@ pub mod validate;
 #[cfg(all(test, unix))]
 mod worktree_seed_tests;
 
+use crate::harness::{HostCommand, HostRoute, McpTool};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -444,8 +445,8 @@ fn prune_one(
         }
     }
     let remove_argv = crate::engine::worktree::remove_worktree_argv(&wt.path, force);
-    let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
-    if let Err(e) = crate::harness::guard_command(repo_path, &remove_refs) {
+    let route = HostRoute::tool(McpTool::WorktreePrune, force);
+    if let Err(e) = route.guard(repo_path, &remove_argv.line()) {
         return PruneOutcome::new("failed", Some(format!("refused by the command gate: {e}")));
     }
     let mut reaped = Vec::new();
@@ -5637,7 +5638,7 @@ fn build_tools() -> Vec<Value> {
         destructive_tool(
             "waylode_checkpoint_restore",
             "Restore a turn checkpoint or undo a Git op snapshot",
-            "Restore a worktree's tracked tree and index to a refs/gitpulse/turns/... turn checkpoint (recording a pre-restore op snapshot first), list recent refs/gitpulse/ops/* op snapshots (list_op_snapshots: true), or atomically undo an op snapshot via CAS (op_snapshot_ref). Refuses dirty worktrees unless force: true",
+            "Restore a worktree's tracked tree and index to a refs/gitpulse/turns/... turn checkpoint (recording a pre-restore op snapshot first), list recent refs/gitpulse/ops/* op snapshots (list_op_snapshots: true), or undo a whole op snapshot (op_snapshot_ref), which moves every branch and which Manvi leaves to a person in the Waylode app. Refuses dirty worktrees unless force: true",
             CheckpointRestoreArgs::properties(),
             &CheckpointRestoreArgs::required(),
             json!({
@@ -7036,8 +7037,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 a.base.as_deref(),
                 false,
             );
-            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            crate::harness::guard_command(&a.repo_path, &argv_refs)?;
+            let route = HostRoute::tool(McpTool::WorktreeCreate, false);
+            route.guard(&a.repo_path, &argv.line())?;
             // The command is judged before anything exists, so a refusal
             // leaves no worktree, branch or cache behind.
             #[cfg(unix)]
@@ -7061,7 +7062,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             }
 
             let mut gate = |args: &crate::harness::GateArgv<'_>| -> Result<(), CommandError> {
-                crate::harness::guard_argv(&a.repo_path, args)
+                route
+                    .guard(&a.repo_path, args)
                     .map(|_| ())
                     .map_err(CommandError::plain)
             };
@@ -7265,8 +7267,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     a.base.as_deref(),
                     false,
                 );
-                let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-                crate::harness::guard_command(&a.repo_path, &argv_refs)?;
+                HostRoute::tool(McpTool::WorktreeSwitch, false)
+                    .guard(&a.repo_path, &argv.line())?;
                 crate::engine::worktree::ensure_gitpulse_lane_excluded(std::path::Path::new(
                     &a.repo_path,
                 ))
@@ -7490,7 +7492,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: WorktreeMergeArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
-            let res = crate::engine::worktree::merge_worktree_pipeline(
+            let res = crate::engine::worktree::merge_worktree_pipeline_on(
+                HostRoute::tool(McpTool::WorktreeMerge, false),
                 &a.repo_path,
                 &a.source_branch,
                 a.target_branch.as_deref(),
@@ -8218,8 +8221,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     let argv = crate::engine::worktree::add_worktree_argv(
                         target_str, new_br, start_pt, false,
                     );
-                    let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-                    crate::harness::guard_command(&a.repo_path, &argv_refs)?;
+                    HostRoute::tool(McpTool::KickoffAgent, false)
+                        .guard(&a.repo_path, &argv.line())?;
                     crate::engine::worktree::ensure_gitpulse_lane_excluded(repo_dir)
                         .map_err(CommandError::into_message)?;
                     let created_path = crate::engine::worktree::add_worktree(
@@ -9587,6 +9590,7 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
 }
 
 fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, String> {
+    let route = HostRoute::tool(McpTool::WorktreeMergeBatch, false);
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     let repo =
@@ -9723,6 +9727,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
         req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
+        req.route = route;
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -9820,9 +9825,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                                     let rm_argv = crate::engine::worktree::remove_worktree_argv(
                                         wt_path, false,
                                     );
-                                    let rm_refs: Vec<&str> =
-                                        rm_argv.iter().map(String::as_str).collect();
-                                    match crate::harness::guard_command(&a.repo_path, &rm_refs) {
+                                    match route.guard(&a.repo_path, &rm_argv.line()) {
                                         Ok(_) => match crate::engine::worktree::remove_worktree(
                                             &a.repo_path,
                                             wt_path,
@@ -9848,6 +9851,12 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                                 &repo,
                                 branch,
                                 &landed.source_oid,
+                                &mut |argv| {
+                                    route
+                                        .guard(&a.repo_path, argv)
+                                        .map(drop)
+                                        .map_err(CommandError::plain)
+                                },
                             ) {
                                 Ok(ref_name) => {
                                     backup_ref = Some(ref_name);
@@ -10012,6 +10021,7 @@ fn handle_merge_queue_plan(a: MergeQueuePlanArgs) -> Result<Value, String> {
 }
 
 fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
+    let route = HostRoute::tool(McpTool::LandProposals, false);
     use crate::engine::land_proposals as lp;
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -10138,9 +10148,13 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                     .ok_or("action 'drop' requires ref_name or both branch and source_oid")?;
                 lp::proposal_ref_name(branch, oid).map_err(CommandError::into_message)?
             };
-            crate::harness::guard_command(&a.repo_path, &["git", "update-ref", "-d", &exact_ref])?;
-            let dropped =
-                lp::drop_proposal_by_ref(&repo, &exact_ref).map_err(CommandError::into_message)?;
+            let dropped = lp::drop_proposal_with_gate(&repo, &exact_ref, &mut |argv| {
+                route
+                    .guard(&a.repo_path, argv)
+                    .map(drop)
+                    .map_err(CommandError::plain)
+            })
+            .map_err(CommandError::into_message)?;
             Ok(json!({
                 "ok": true,
                 "action": "drop",
@@ -10187,7 +10201,12 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
             };
 
             let target_ref = format!("refs/heads/{target_branch}");
-            crate::harness::guard_command(&a.repo_path, &["git", "update-ref", &target_ref])?;
+            route.guard(
+                &a.repo_path,
+                &HostCommand::git(["update-ref"])
+                    .reference(&target_ref)
+                    .line(),
+            )?;
 
             let pkg = lp::read_proposal_by_ref(&repo, &exact_ref)
                 .map_err(CommandError::into_message)?
@@ -10315,6 +10334,7 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 commit_message: a.commit_message,
                 session: None,
                 resolver_session: None,
+                route,
                 cancel: None,
             }) {
                 Ok(outcome) => Ok(json!({
@@ -10499,6 +10519,8 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
         }));
     }
 
+    let force = a.force.unwrap_or(false);
+    let route = HostRoute::tool(McpTool::CheckpointRestore, force);
     if let Some(op_ref) = a
         .op_snapshot_ref
         .as_deref()
@@ -10511,13 +10533,15 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
             .map_err(|_| format!("invalid op_snapshot_ref {op_ref:?}: expected refs/gitpulse/ops/<seq> or numeric seq"))?;
         let mut plan = crate::engine::GitWriter::prepare_op_undo(&a.repo_path, seq)
             .map_err(CommandError::into_message)?;
-        plan.confirm_dirty = a.force.unwrap_or(false);
+        plan.confirm_dirty = force;
         let repo_for_gate = a.repo_path.clone();
         let outcome = crate::engine::GitWriter::undo_op_snapshot_with_gate(
             &a.repo_path,
             &plan,
             &mut |argv| {
-                crate::harness::guard_argv(&repo_for_gate, argv)
+                // Never marked, forced or not: see UNDO_IN_APP.
+                HostRoute::PersonsOwn(crate::harness::host_route::UNDO_IN_APP)
+                    .guard(&repo_for_gate, argv)
                     .map(|_| ())
                     .map_err(CommandError::plain)
             },
@@ -10558,14 +10582,26 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
         format!("refs/gitpulse/turns/{}/{}", listed.key, entry.id)
     };
 
-    crate::harness::guard_command(wt_path, &["git", "read-tree", "--reset", "-u", &full_ref])?;
+    // Every check first: what is judged is a restore that could happen, of this
+    // repository's own checkpoint, over no unsaved work unless it was forced.
+    crate::engine::turn_checkpoint::check_restore(
+        std::path::Path::new(&a.repo_path),
+        std::path::Path::new(wt_path),
+        &full_ref,
+        force,
+    )
+    .map_err(CommandError::into_message)?;
+    route.guard(
+        wt_path,
+        &crate::engine::turn_checkpoint::restore_command(&full_ref).line(),
+    )?;
     let restored = crate::engine::turn_checkpoint::restore_turn_checkpoint(
         std::path::Path::new(&a.repo_path),
         std::path::Path::new(wt_path),
         &full_ref,
-        a.force.unwrap_or(false),
+        force,
     )
-    .map_err(crate::ipc_error::CommandError::into_message)?;
+    .map_err(CommandError::into_message)?;
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
@@ -11059,6 +11095,8 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::harness::host_route::tests::sent::{recorder, HOST_ACTION};
     use crate::procguard::LockedSpawn;
 
     /// Pruning asks who uses the worktree: a process standing elsewhere whose
@@ -19518,6 +19556,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prune_with_reap_keeps_a_worktree_whose_process_the_reaper_spared() {
+        use crate::harness::host_route::tests::sent::{recorder, HOST_ACTION};
+        let serial = crate::harness::sidecar::test_serial();
+        let harness = tempfile::tempdir().unwrap();
+        // One that allows everything: this is about the process, not the policy.
+        let _binary = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            recorder(harness.path(), HOST_ACTION),
+        );
         for force in [false, true] {
             let (_sandbox, repo) = honesty_repo();
             let wt = create_lane(&repo, "feat/spared");
@@ -19550,6 +19596,47 @@ mod tests {
                 "force={force}: the answer must name the spared pid {pid}: {out}"
             );
         }
+    }
+
+    /// A forced prune is not Waylode's own command. Manvi refuses it from an
+    /// agent, the worktree and its branch stay, and the answer says who may.
+    #[cfg(unix)]
+    #[test]
+    fn a_forced_prune_manvi_refuses_removes_nothing_and_says_who_may() {
+        use crate::harness::host_route::tests::sent::{
+            recorder_unless, requests, HOST_ACTION, NOT_AN_AGENTS,
+        };
+        let (_sandbox, repo) = honesty_repo();
+        let wt = create_lane(&repo, "feat/forced");
+        std::fs::write(std::path::Path::new(&wt).join("unsaved.txt"), "work\n").unwrap();
+        let serial = crate::harness::sidecar::test_serial();
+        let harness = tempfile::tempdir().unwrap();
+        let _binary = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            recorder_unless(
+                harness.path(),
+                HOST_ACTION,
+                "worktree remove",
+                NOT_AN_AGENTS,
+            ),
+        );
+        let (_, out) = tool_json(
+            "waylode_worktree_prune",
+            json!({ "repo_path": repo, "force": true }),
+        );
+        assert!(out.to_string().contains("in the Waylode app"), "{out}");
+        assert!(
+            std::path::Path::new(&wt).join("unsaved.txt").is_file(),
+            "{out}"
+        );
+        assert!(branch_exists(&repo, "feat/forced"), "{out}");
+        let asked = requests(harness.path());
+        let forced = |r: &Value| r["command"].as_str().is_some_and(|c| c.contains("--force"));
+        assert!(asked.iter().any(forced), "{asked:?}");
+        assert!(
+            asked.iter().all(|r| r.get("host_argv").is_none()),
+            "{asked:?}"
+        );
     }
 
     /// A dry run answers what a real run would: a spared process keeps the
@@ -19739,6 +19826,16 @@ mod tests {
 
     #[test]
     fn prune_never_removes_a_locked_in_branch_even_with_force() {
+        // A harness that allows everything, so what keeps the locked-in branch
+        // is Waylode's own check on any machine.
+        #[cfg(unix)]
+        let _harness = {
+            let serial = crate::harness::sidecar::test_serial();
+            let dir = tempfile::tempdir().expect("harness");
+            let path = recorder(dir.path(), HOST_ACTION);
+            let binding = crate::harness::sidecar::bind_test_binary(&serial, path);
+            (binding, dir, serial)
+        };
         let (_sandbox, repo) = honesty_repo();
         let kept = create_lane(&repo, "labs/geek");
         let other = create_lane(&repo, "feat/other");
@@ -19822,6 +19919,48 @@ mod tests {
                 None => assert_eq!(outcome["status"], "removed", "{out}"),
             }
         }
+    }
+
+    /// Forcing over MCP is refused, says who may do it, and leaves the unsaved
+    /// work, the worktree and the branch where they were.
+    #[cfg(unix)]
+    #[test]
+    fn a_forced_prune_over_mcp_is_refused_and_removes_nothing() {
+        let serial = crate::harness::sidecar::test_serial();
+        let dir = tempfile::tempdir().expect("harness");
+        let (_sandbox, repo) = honesty_repo();
+        let lane = {
+            let path = recorder(dir.path(), HOST_ACTION);
+            let _binding = crate::harness::sidecar::bind_test_binary(&serial, path);
+            create_lane(&repo, "feat/other")
+        };
+        std::fs::write(std::path::Path::new(&lane).join("unsaved"), "x").expect("write");
+        let path = recorder(
+            dir.path(),
+            r#"{"action":"deny","rule":"command.git_read_argument","severity":"hard","reason":"removes a worktree","target":"","task_id":"","demoted":""}"#,
+        );
+        let _binding = crate::harness::sidecar::bind_test_binary(&serial, path);
+        let (_, out) = tool_json(
+            "waylode_worktree_prune",
+            json!({ "repo_path": repo, "branch": "feat/other", "force": true }),
+        );
+        assert!(
+            out.to_string()
+                .contains(crate::harness::host_route::FORCE_IN_APP),
+            "{out}"
+        );
+        assert!(
+            std::path::Path::new(&lane).join("unsaved").is_file(),
+            "{out}"
+        );
+        git_ok(&[
+            "-C",
+            &repo,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/heads/feat/other",
+        ]);
     }
 
     #[test]

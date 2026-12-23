@@ -87,7 +87,7 @@ const DERIVED_ARGV = Object.freeze({
   cmd_deadbranch_restore: "restore_backup_with_gate authorizes each git branch <name> <sha> from the backup file before the first restore",
   cmd_restack: "engine::stack_restack::apply hands the gate each HostCommand value before it runs that same value; stack_restack_tests pins their forms and compares shown with run",
   cmd_undo_post_land_restack: "GitWriter::plan_moves builds every argv of the move, the ones that put it back included; the gate judges those HostCommand values and BranchMoves::run runs the same ones",
-  cmd_undo_op_snapshot: "GitWriter::undo_op_snapshot_with_gate authorizes the CAS git update-ref --stdin (and working-tree reset if HEAD moved) argv before writing any ref",
+  cmd_undo_op_snapshot: "GitWriter::undo_op_snapshot_with_gate builds every line it may run (git switch, update-ref --stdin, stash apply, reset) and authorizes all of them before the first change",
   cmd_write_file_content: "writes through the sandbox, gated by path not command",
   cmd_create_file: "creates through the sandbox, gated by path not command",
   cmd_discard_changes: "gated by path not command; covered by file-gate-fidelity-contract",
@@ -178,9 +178,10 @@ function literalArgvCommands(): { compared: GuardedCommand[]; derived: string[] 
     const delegates = [
       ...new Set([...body.matchAll(/GitWriter::(\w+)/g)].map((d) => d[1])),
     ].filter((delegate) => fnBody(PRODUCTION_WRITER, delegate) !== null);
-    // A literal `"git"` in the body is what marks a hand-built argv.
+    // A literal `"git"` in the body, or `HostCommand::git([…])` with its literal
+    // words, is what marks a hand-built argv.
     const handsGate = HANDS_GATE.test(body);
-    if (!(/"git"/.test(body) || handsGate) || delegates.length === 0) {
+    if (!(/"git"|\bHostCommand::git\(/.test(body) || handsGate) || delegates.length === 0) {
       derived.push(name);
       continue;
     }

@@ -23,7 +23,8 @@ use crate::engine::index_notes::{
 };
 use crate::engine::process::plain_path_text;
 use crate::engine::worktree_undo::{refuse_if_worked_in, undo_new_worktree, MadeWorktree};
-use crate::harness::{GateArgv, HostCommand};
+use crate::harness::removal::{remove_unchanged, Absent};
+use crate::harness::{GateArgv, HostCommand, HostRoute};
 use crate::ipc_error::CommandError;
 use crate::lru_map::LruMap;
 use serde::{Deserialize, Serialize};
@@ -4358,6 +4359,113 @@ fn validate_target_path(target: &str) -> Result<(), String> {
     if !Path::new(target).is_absolute() {
         return Err("Worktree path must be absolute".into());
     }
+    if target
+        .split(std::path::is_separator)
+        .any(|part| part == "." || part == "..")
+    {
+        return Err(
+            "Worktree path must not have a `.` or `..` part: name the folder itself".into(),
+        );
+    }
+    Ok(())
+}
+
+/// What git, or Waylode, keeps in a git directory, in lower case.
+const GIT_DIRECTORY_NAMES: &[&str] = &[
+    "annex",
+    "branches",
+    "commondir",
+    "config",
+    "config.worktree",
+    "description",
+    "gitdir",
+    "gitpulse",
+    "hooks",
+    "index",
+    "info",
+    "lfs",
+    "locked",
+    "logs",
+    "modules",
+    "objects",
+    "packed-refs",
+    "rebase-apply",
+    "rebase-merge",
+    "refs",
+    "reftable",
+    "rr-cache",
+    "sequencer",
+    "shallow",
+    "svn",
+    "waylode",
+    "worktrees",
+];
+
+/// Whether `place`, inside the git directory `git_dir`, is one of the worktrees
+/// people keep beside git's own files in a bare repository, or in one.
+fn beside_gits_own_files(git_dir: &Path, place: &Path) -> bool {
+    let Some(first) = place
+        .strip_prefix(git_dir)
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .and_then(|part| part.as_os_str().to_str())
+    else {
+        return false;
+    };
+    let name = first.to_ascii_lowercase();
+    crate::repository_trust::core_bare_of(git_dir) == Some(true)
+        && !GIT_DIRECTORY_NAMES.contains(&name.as_str())
+        && !name.ends_with("head")
+        && !name.ends_with(".lock")
+}
+
+/// Refuses a new worktree where git would write into a git directory or into a
+/// checkout's agent settings. The place is read from the disk, so it is where
+/// the folder will be, whatever the path is called. Asked right before git
+/// starts; a folder replaced after that is not seen.
+fn refuse_misplaced_worktree(target: &str) -> Result<(), CommandError> {
+    let refused = |why: &str| {
+        Err(CommandError::plain(format!(
+            "Waylode will not create a worktree at {target}: {why}"
+        )))
+    };
+    let target = Path::new(target);
+    let mut place = None;
+    for dir in target.ancestors() {
+        match std::fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if dir == target && meta.is_symlink() => return refused("that is a link"),
+            _ => {}
+        }
+        let real = match dir.canonicalize() {
+            Ok(real) => real,
+            Err(e) => return refused(&format!("{} could not be read: {e}", dir.display())),
+        };
+        let missing = target.strip_prefix(dir).unwrap_or(Path::new(""));
+        place = Some(real.join(missing));
+        break;
+    }
+    let Some(place) = place else {
+        return refused("no folder on the way there exists");
+    };
+    for dir in place.ancestors() {
+        let named = |name: &str| {
+            dir.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        };
+        if named(".git")
+            || crate::engine::git_cli::is_git_directory(dir) && !beside_gits_own_files(dir, &place)
+        {
+            return refused("it is inside a git directory");
+        }
+        let in_checkout = dir.parent().is_some_and(|p| p.join(".git").exists());
+        if named(".claude")
+            && in_checkout
+            && place.parent() != Some(dir.join(WORKTREES_SEGMENT).as_path())
+        {
+            return refused("it is inside a repository's agent settings");
+        }
+    }
     Ok(())
 }
 
@@ -4443,6 +4551,7 @@ fn add_worktree_noting(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     validate_target_path(target_path)?;
+    refuse_misplaced_worktree(target_path)?;
     if let Some(branch) = new_branch {
         validate_ref_name(branch)?;
     }
@@ -4461,6 +4570,7 @@ fn add_worktree_noting(
         dir => Some(claim_target_dir(target, dir)?),
     };
     let mut git_made_it = || {
+        record_created(target, new_branch);
         if let Some(found_dir) = found_dir {
             *made = Some(MadeWorktree::new(target_path, found_dir));
         }
@@ -6172,6 +6282,36 @@ impl From<CommandError> for MergeTeardownError {
 /// branch it was cut from and that branch's tip then, as `<branch>\n<oid>\n`.
 pub const BASE_RECORD: &str = "gitpulse-base";
 
+/// In a worktree's private git directory: Waylode created it, on this branch.
+/// `git worktree remove` takes it with the rest of that directory.
+const CREATED_RECORD: &str = "waylode-created";
+
+/// Records that Waylode created `worktree`. Best effort: without it the
+/// worktree is only never taken back on a timer.
+fn record_created(worktree: &Path, branch: Option<&str>) {
+    let Some(branch) = branch else { return };
+    let written = resolve_git_dir(worktree).and_then(|dir| {
+        std::fs::write(dir.join(CREATED_RECORD), format!("{branch}\n"))
+            .map_err(|e| CommandError::from(e.to_string()))
+    });
+    if let Err(error) = written {
+        log::warn!(
+            "{} was created but could not be recorded as Waylode's: {}",
+            worktree.display(),
+            error.message()
+        );
+    }
+}
+
+/// The branch [`record_created`] wrote, when the worktree is still on it.
+pub(crate) fn created_record(worktree: &Path) -> Option<String> {
+    let dir = resolve_git_dir(worktree).ok()?;
+    let text = std::fs::read_to_string(dir.join(CREATED_RECORD)).ok()?;
+    let branch = text.trim();
+    let on = crate::engine::git_reader::head_branch(worktree).ok()??;
+    (!branch.is_empty() && on == branch).then(|| branch.to_string())
+}
+
 /// Records where `worktree` was cut from, next to the other per-worktree
 /// state, never in its files where `git status` would show it.
 pub fn write_base_record(worktree: &Path, branch: &str, oid: &str) -> Result<(), CommandError> {
@@ -6619,19 +6759,21 @@ pub(crate) fn merge_and_teardown_configured(
     // whole then.
     let after_error =
         after_error.or_else(|| crate::harness::branch_protection::lane_hold(&repo, &branch));
-    let remove = remove_worktree_argv(&worktree_text, true);
     // The gate is asked about `worktree remove --force <wt>` and not about the
     // rename: the effect is the same (the lane is gone from the checkout and
     // from git's list) and no new git verb runs.
     let removal = match after_error {
         Some(kept) => Err(CommandError::from(kept)),
-        None => gate(&remove.args())
-            .and_then(|()| unchanged_since_merge(&repo, true))
-            .and_then(|()| {
+        None => remove_unchanged(
+            &worktree_text,
+            gate,
+            &|| unchanged_since_merge(&repo, true),
+            || {
                 remove_worktree_split(&repo, &worktree_text, true, &mut |_| Ok(()), &mut || {
                     remove_with_retry(&repo, &worktree_text, sleep)
                 })
-            }),
+            },
+        ),
     };
     let (worktree_removed, removal_error, aside) = match removal {
         Ok(aside) => (true, None, aside),
@@ -8893,10 +9035,9 @@ pub fn remove_worktree_with(
     )
 }
 
-/// A forced [`remove_worktree`] that nobody confirmed for what the worktree
-/// holds. `check` is asked with the worktree's path, still in its place, under
-/// the repository lock and as the last thing before the removal begins. Its
-/// error keeps the worktree.
+/// An unforced [`remove_worktree`]. `check` is asked with the worktree's path,
+/// still in its place, under the repository lock and as the last thing before
+/// the removal begins. Its error keeps the worktree.
 fn remove_worktree_after_check(
     repo_path: &str,
     target_path: &str,
@@ -8905,7 +9046,7 @@ fn remove_worktree_after_check(
     remove_worktree_inner(
         repo_path,
         target_path,
-        true,
+        false,
         check,
         &mut |_| Ok(()),
         &mut delete_dir_tree,
@@ -10024,6 +10165,8 @@ pub fn merge_worktree_pipeline(
     commit_message: Option<&str>,
     remove_wt: bool,
 ) -> Result<WorktreeMergeResult, CommandError> {
+    // The command line tool: only `git merge` and what follows the landing are
+    // judged, as before. It has no route to mark the landing's own commands on.
     merge_worktree_pipeline_verified(
         repo_path,
         source_branch,
@@ -10032,7 +10175,42 @@ pub fn merge_worktree_pipeline(
         commit_message,
         remove_wt,
         None,
+        HostRoute::Unmarked,
         &mut |_| Ok(()),
+    )
+}
+
+/// [`merge_worktree_pipeline`] for a caller with a route: every command the
+/// landing runs is judged on it, as it runs.
+pub(crate) fn merge_worktree_pipeline_on(
+    route: HostRoute,
+    repo_path: &str,
+    source_branch: &str,
+    target_branch: Option<&str>,
+    squash: bool,
+    commit_message: Option<&str>,
+    remove_wt: bool,
+) -> Result<WorktreeMergeResult, CommandError> {
+    // Where the landing runs, whichever of its worktrees was named.
+    let anchor = resolve_worktree_family(repo_path, repo_path)?.anchor;
+    let anchor = anchor
+        .to_str()
+        .ok_or_else(|| CommandError::plain("repository anchor path is not valid UTF-8"))?;
+    merge_worktree_pipeline_verified(
+        repo_path,
+        source_branch,
+        target_branch,
+        squash,
+        commit_message,
+        remove_wt,
+        None,
+        route,
+        &mut |argv| {
+            route
+                .guard(anchor, argv)
+                .map(drop)
+                .map_err(CommandError::plain)
+        },
     )
 }
 
@@ -10088,7 +10266,24 @@ pub fn create_branch_backup_ref(
     repo: &Path,
     branch: &str,
     commit_oid: &str,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<String, CommandError> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup_ref = format!("refs/gitpulse/backups/{}-{ts}", backup_label(branch));
+    validate_ref_name(&backup_ref)?;
+    let create = HostCommand::git(["update-ref"])
+        .reference(&backup_ref)
+        .oid(commit_oid);
+    gate(&create.args())?;
+    git_text(repo, &create.args())?;
+    Ok(backup_ref)
+}
+
+/// `branch` as one component of a backup ref's name.
+pub(crate) fn backup_label(branch: &str) -> String {
     let safe_branch: String = branch
         .chars()
         .map(|c| {
@@ -10100,19 +10295,12 @@ pub fn create_branch_backup_ref(
         })
         .collect();
     let trimmed = safe_branch.trim_matches(['-', '.']);
-    let label = if trimmed.is_empty() {
+    if trimmed.is_empty() {
         "branch"
     } else {
         trimmed
-    };
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let backup_ref = format!("refs/gitpulse/backups/{label}-{ts}");
-    validate_ref_name(&backup_ref)?;
-    git_text(repo, &["update-ref", &backup_ref, commit_oid])?;
-    Ok(backup_ref)
+    }
+    .to_string()
 }
 
 fn map_pipeline_integrate_error(
@@ -10163,8 +10351,46 @@ fn merge_worktree_pipeline_with_gate(
         commit_message,
         remove_wt,
         None,
+        HostRoute::Unmarked,
         gate,
     )
+}
+
+const DIRTY_OR_UNREADABLE: &str = "it has uncommitted changes, or its status could not be read";
+
+/// Removes a merged branch's worktree, never by force: what is written there
+/// after the last check, or a submodule in it, keeps it. `to_keep` says why it
+/// has to stay, if it has to. It is asked after the gate has answered and `hold`
+/// has stopped what was running there, and once more under the repository's lock
+/// before the removal: what was just stopped may have written something on its
+/// way out. `Err` is why the worktree was kept.
+fn remove_merged_worktree(
+    anchor: &str,
+    wt_path: &str,
+    route: HostRoute,
+    hold: &dyn Fn() -> Option<String>,
+    to_keep: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    route
+        .guard(anchor, &remove_worktree_argv(wt_path, false).line())
+        .map_err(|e| format!("refused by the command gate: {e}"))?;
+    if let Some(why) = hold().or_else(|| to_keep(wt_path)) {
+        return Err(why);
+    }
+    let mut late = None;
+    let removed = remove_worktree_after_check(anchor, wt_path, &mut |at| match to_keep(at) {
+        None => Ok(()),
+        Some(why) => {
+            late = Some(why.clone());
+            Err(CommandError::plain(why))
+        }
+    });
+    let removal = removed
+        .map_err(|e| late.unwrap_or_else(|| format!("git did not remove it: {}", e.message())))?;
+    if let Some(left) = removal.cleanup_error {
+        log::warn!("{wt_path} was removed, but its files were not all deleted: {left}");
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10176,6 +10402,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
     commit_message: Option<&str>,
     remove_wt: bool,
     verify: Option<&mut crate::engine::merge_tree::CandidateVerifier<'_>>,
+    route: HostRoute,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<WorktreeMergeResult, CommandError> {
     let family = resolve_worktree_family(repo_path, repo_path)?;
@@ -10314,9 +10541,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
                 let clean = user_changed_paths_before_removal(wt_path)
                     .is_ok_and(|(dirty, _)| dirty.is_empty());
                 if !clean {
-                    return Some(
-                        "it has uncommitted changes, or its status could not be read".to_string(),
-                    );
+                    return Some(DIRTY_OR_UNREADABLE.to_string());
                 }
                 if let Err(e) = refuse_submodule_work(&anchor, wt_path) {
                     return Some(e.into_message());
@@ -10330,76 +10555,43 @@ pub(crate) fn merge_worktree_pipeline_verified(
             };
             if safe_to_delete_branch {
                 if let Some(ref wt_path) = source_wt_path {
-                    let keep = to_keep(wt_path);
-                    if keep.is_none() {
-                        let remove_argv = remove_worktree_argv(wt_path, true);
-                        match crate::harness::guard_argv(anchor_str, &remove_argv.line()) {
-                            Ok(_) => {
-                                // The merge is done and stays done. Whatever is
-                                // still working in the lane keeps its worktree
-                                // and its branch; nothing is signalled before an
-                                // agent attributed to the lane has been ruled out.
-                                let hold =
-                                    agent_hold(anchor_str, wt_path, Some(source_branch), false)
-                                        .or_else(|| {
-                                            match reap_then_hold(Path::new(wt_path), false) {
-                                                Ok(reaped) => reaped.hold,
-                                                Err(e) => Some(format!(
-                                                    "could not check or reap its processes: {}",
-                                                    e.message()
-                                                )),
-                                            }
-                                        });
-                                match hold {
-                                    Some(reason) => {
-                                        kept_reason = Some(reason);
-                                        safe_to_delete_branch = false;
-                                    }
-                                    None => {
-                                        // Once more: what was just stopped may have
-                                        // written something on its way out.
-                                        let mut late = None;
-                                        let removal = remove_worktree_after_check(
-                                            anchor_str,
-                                            wt_path,
-                                            &mut |at| match to_keep(at) {
-                                                None => Ok(()),
-                                                Some(why) => {
-                                                    late = Some(why.clone());
-                                                    Err(CommandError::plain(why))
-                                                }
-                                            },
-                                        );
-                                        match removal {
-                                            Ok(_) => wt_removed = true,
-                                            Err(e) => {
-                                                kept_reason = Some(late.unwrap_or_else(|| {
-                                                    format!(
-                                                        "git could not remove it: {}",
-                                                        e.message()
-                                                    )
-                                                }));
-                                                safe_to_delete_branch = false;
-                                            }
-                                        }
-                                    }
-                                }
+                    // The merge is done and stays done. Whatever is still
+                    // working in the lane keeps its worktree and its branch;
+                    // nothing is signalled before the gate has answered and an
+                    // agent attributed to the lane has been ruled out.
+                    let hold = || {
+                        agent_hold(anchor_str, wt_path, Some(source_branch), false).or_else(|| {
+                            match reap_then_hold(Path::new(wt_path), false) {
+                                Ok(reaped) => reaped.hold,
+                                Err(e) => Some(format!(
+                                    "could not check or reap its processes: {}",
+                                    e.message()
+                                )),
                             }
-                            Err(e) => {
-                                kept_reason = Some(format!("refused by the command gate: {e}"));
-                                safe_to_delete_branch = false;
-                            }
+                        })
+                    };
+                    let removed = match to_keep(wt_path) {
+                        Some(why) => Err(why),
+                        None => remove_merged_worktree(anchor_str, wt_path, route, &hold, &to_keep),
+                    };
+                    match removed {
+                        Ok(()) => wt_removed = true,
+                        Err(why) => {
+                            kept_reason = Some(why);
+                            safe_to_delete_branch = false;
                         }
-                    } else {
-                        kept_reason = keep;
-                        safe_to_delete_branch = false;
                     }
                 }
             }
             if safe_to_delete_branch {
                 let del_flag = if squash { "-D" } else { "-d" };
                 let backup_ok = if squash {
-                    match create_branch_backup_ref(&anchor, source_branch, &current_source_sha) {
+                    match create_branch_backup_ref(
+                        &anchor,
+                        source_branch,
+                        &current_source_sha,
+                        gate,
+                    ) {
                         Ok(_) => true,
                         Err(err) => {
                             kept_reason = Some(format!(
@@ -10797,6 +10989,7 @@ fn add_sparse_worktree_zero_copy_optional_branch(
 ) -> Result<SparseWorktreeCreated, CommandError> {
     let repo = validate_repo(repo_path)?;
     validate_target_path(target_path)?;
+    refuse_misplaced_worktree(target_path)?;
     if let Some(branch) = new_branch {
         validate_ref_name(branch)?;
     }
@@ -10830,7 +11023,10 @@ fn add_sparse_worktree_zero_copy_optional_branch(
 
         let add = add_worktree_argv_configured(&target_plain, new_branch, base, detach, true);
         gate(&add.args())?;
+        let absent = Absent::at(&target_plain);
         git_text(&repo, &add.args())?;
+        let made = absent.and_then(Absent::created);
+        record_created(target, new_branch);
 
         // `git sparse-checkout init` enables `extensions.worktreeConfig` itself
         // when it must keep the cone per worktree: GitPulse writes no repository
@@ -10848,20 +11044,19 @@ fn add_sparse_worktree_zero_copy_optional_branch(
         let setup = (|| -> Result<String, CommandError> {
             if !worktree_config_already_enabled || cone_dirs.is_empty() {
                 let init = HostCommand::git(["sparse-checkout", "init", "--cone"]);
-                gate(&init.args())?;
-                git_text(target, &init.args())?;
+                init.args().judged_in(target, gate)?.run(git_text)?;
             }
             if !cone_dirs.is_empty() {
                 let set = cone_dirs.iter().fold(
                     HostCommand::git(["sparse-checkout", "set", "--cone", "--"]),
                     |set, dir| set.path(dir),
                 );
-                gate(&set.args())?;
-                git_text(target, &set.args())?;
+                set.args().judged_in(target, gate)?.run(git_text)?;
             }
             let checkout: &[&str] = &["checkout", "-q", "HEAD"];
-            gate(&GateArgv::plain_args(checkout))?;
-            git_text(target, checkout)?;
+            GateArgv::plain_args(checkout)
+                .judged_in(target, gate)?
+                .run(git_text)?;
             git_text(target, &["rev-parse", "--verify", "HEAD"]).map(|s| s.trim().to_string())
         })();
 
@@ -10874,14 +11069,23 @@ fn add_sparse_worktree_zero_copy_optional_branch(
                 // Roll back, judging each undo like any other write, and say
                 // what is still there when an undo is refused or fails.
                 let mut left_behind = Vec::new();
-                let remove = remove_worktree_argv(&target_plain, true);
                 // Forced, because git counts every file the checkout had not
                 // reached yet as a deletion and would refuse; so what somebody
                 // has put there meanwhile is looked for here.
-                if let Err(e) = gate(&remove.args())
-                    .and_then(|()| refuse_if_worked_in(target))
-                    .and_then(|()| git_text(&repo, &remove.args()).map(drop))
-                {
+                let removed = match &made {
+                    Some(made) => made.remove(
+                        gate,
+                        || refuse_if_worked_in(target),
+                        |remove| git_text(&repo, &remove.args()),
+                    ),
+                    None => {
+                        let remove = remove_worktree_argv(&target_plain, true);
+                        gate(&remove.args())
+                            .and_then(|()| refuse_if_worked_in(target))
+                            .and_then(|()| git_text(&repo, &remove.args()).map(drop))
+                    }
+                };
+                if let Err(e) = removed {
                     left_behind.push(format!(
                         "worktree {target_plain} was not removed: {}",
                         e.message()
@@ -11175,6 +11379,134 @@ mod tests {
         assert!(res_cherry.is_integrated);
     }
 
+    /// A lane `feat/lane` with one commit, beside its repository.
+    #[cfg(unix)]
+    fn merged_lane_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (repo, lane) = (root.join("repo"), root.join("lane"));
+        std::fs::create_dir(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test User"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "user@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "base"]);
+        crate::test_support::trust_repo(&repo);
+        add_worktree(
+            repo.to_str().unwrap(),
+            lane.to_str().unwrap(),
+            Some("feat/lane"),
+            Some("main"),
+            false,
+        )
+        .unwrap();
+        crate::test_support::trust_repo(&lane);
+        std::fs::write(lane.join("work.txt"), "work\n").unwrap();
+        crate::test_support::git_in(&lane, &["add", "."]);
+        crate::test_support::git_in(&lane, &["commit", "-q", "-m", "work"]);
+        (dir, repo, lane)
+    }
+
+    /// The landing's own commands used to run without being asked about. Now
+    /// each is judged as it runs, Waylode's are marked, and what deletes the
+    /// branch goes to Manvi as plain words.
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_over_mcp_runs_only_what_was_judged_and_forces_nothing() {
+        use crate::harness::host_route::tests::sent::{recorder, requests, HOST_ACTION};
+        let serial = crate::harness::sidecar::test_serial();
+        let (_dir, repo, lane) = merged_lane_fixture();
+        let harness = tempfile::tempdir().unwrap();
+        let _binary = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            recorder(harness.path(), HOST_ACTION),
+        );
+
+        let (merged, seen) = crate::harness::same_folder::during(|| {
+            merge_worktree_pipeline_on(
+                merge_tool(),
+                repo.to_str().unwrap(),
+                "feat/lane",
+                Some("main"),
+                true,
+                Some("feat: lane"),
+                true,
+            )
+        });
+        let merged = merged.unwrap();
+        assert!(merged.worktree_removed, "{merged:?}");
+        assert!(!lane.exists() && !branch_exists(&repo, "feat/lane"));
+
+        let asked = requests(harness.path());
+        let find = |start: &str| {
+            asked
+                .iter()
+                .find(|r| r["command"].as_str().is_some_and(|c| c.starts_with(start)))
+                .unwrap_or_else(|| panic!("{start}: {asked:?}"))
+        };
+        for marked in [
+            "git update-ref refs/heads/main ",
+            "git update-ref refs/gitpulse/backups/feat-lane-",
+            "git worktree remove ",
+        ] {
+            assert!(find(marked).get("host_argv").is_some(), "{marked}");
+        }
+        assert!(find("git branch -D feat/lane").get("host_argv").is_none());
+        assert!(
+            !asked
+                .iter()
+                .any(|r| r["command"].as_str().unwrap().contains("--force")),
+            "{asked:?}"
+        );
+        // Deleting the branch is asked for with its own words and done by the
+        // branch writer, which adds nothing that discards more.
+        let landing = crate::harness::same_folder::Seen {
+            started: seen
+                .started
+                .iter()
+                .filter(|line| !line.starts_with("branch ") && !line.contains(" refs/gitpulse/"))
+                .cloned()
+                .collect(),
+            allowed: seen.allowed,
+        };
+        landing.assert_only_what_was_allowed_ran();
+    }
+
+    /// A file written after the last look: git finds it itself, because the
+    /// removal is not forced.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_written_after_the_last_check_keeps_the_merged_lane() {
+        let (_dir, repo, lane) = merged_lane_fixture();
+        let looked = std::cell::Cell::new(0);
+        let kept = remove_merged_worktree(
+            repo.to_str().unwrap(),
+            lane.to_str().unwrap(),
+            merge_tool(),
+            &|| None,
+            &|at| {
+                looked.set(looked.get() + 1);
+                if looked.get() == 2 {
+                    std::fs::write(Path::new(at).join("late.txt"), "late\n").unwrap();
+                }
+                None
+            },
+        );
+        assert_eq!(looked.get(), 2);
+        assert!(kept.is_err(), "the late file was removed with the lane");
+        assert_eq!(
+            std::fs::read_to_string(lane.join("late.txt")).unwrap(),
+            "late\n"
+        );
+        assert!(branch_exists(&repo, "feat/lane"));
+    }
+
+    /// The route `waylode_worktree_merge` runs on.
+    fn merge_tool() -> HostRoute {
+        HostRoute::tool(crate::harness::host_route::McpTool::WorktreeMerge, false)
+    }
+
     #[test]
     fn test_merge_worktree_pipeline_preserves_divergent_target_and_refuses_dirty_or_conflicting_lanes(
     ) {
@@ -11213,9 +11545,16 @@ mod tests {
 
         // Uncommitted file in `wt_clean` must block merge_worktree_pipeline.
         std::fs::write(wt_clean.join("uncommitted.txt"), "wip").unwrap();
-        let dirty_err =
-            merge_worktree_pipeline(repo_str, "feat/clean", Some("main"), true, None, true)
-                .expect_err("dirty worktree must be refused");
+        let dirty_err = merge_worktree_pipeline_on(
+            merge_tool(),
+            repo_str,
+            "feat/clean",
+            Some("main"),
+            true,
+            None,
+            true,
+        )
+        .expect_err("dirty worktree must be refused");
         assert!(
             dirty_err.message().contains("uncommitted"),
             "{}",
@@ -11225,7 +11564,8 @@ mod tests {
 
         // Clean squash merge preserves BOTH `main_progress.txt` and `agent_feature.txt`
         // AND keeps `main`'s working tree/index clean!
-        let merged = merge_worktree_pipeline(
+        let merged = merge_worktree_pipeline_on(
+            merge_tool(),
             repo_str,
             "feat/clean",
             Some("main"),
@@ -11275,9 +11615,16 @@ mod tests {
         crate::test_support::git_in(repo, &["add", "shared.txt"]);
         crate::test_support::git_in(repo, &["commit", "-m", "conflict side B"]);
 
-        let conflict_err =
-            merge_worktree_pipeline(repo_str, "feat/conflict", Some("main"), true, None, true)
-                .expect_err("conflicting merge must fail closed");
+        let conflict_err = merge_worktree_pipeline_on(
+            merge_tool(),
+            repo_str,
+            "feat/conflict",
+            Some("main"),
+            true,
+            None,
+            true,
+        )
+        .expect_err("conflicting merge must fail closed");
         assert!(
             conflict_err.message().contains("conflicting"),
             "{}",
@@ -11338,7 +11685,8 @@ mod tests {
                 true,
             );
             let before = rev(repo, "refs/heads/main");
-            let err = merge_worktree_pipeline(
+            let err = merge_worktree_pipeline_on(
+                merge_tool(),
                 repo.to_str().unwrap(),
                 "feat/hook",
                 Some("main"),
@@ -11369,7 +11717,8 @@ mod tests {
             std::fs::write(repo.join("dirty.txt"), "staged\n").unwrap();
             crate::test_support::git_in(repo, &["add", "dirty.txt"]);
             let before = rev(repo, "refs/heads/main");
-            let err = merge_worktree_pipeline(
+            let err = merge_worktree_pipeline_on(
+                merge_tool(),
                 repo.to_str().unwrap(),
                 "feat/hook",
                 Some("main"),
@@ -11397,7 +11746,8 @@ mod tests {
                 ),
                 true,
             );
-            let res = merge_worktree_pipeline(
+            let res = merge_worktree_pipeline_on(
+                merge_tool(),
                 repo.to_str().unwrap(),
                 "feat/hook",
                 Some("main"),
@@ -11524,7 +11874,8 @@ mod tests {
         crate::test_support::git_in(repo, &["commit", "-m", "main2"]);
 
         // Merge with remove_wt = false and custom commit_message: branch is kept.
-        let kept = merge_worktree_pipeline(
+        let kept = merge_worktree_pipeline_on(
+            merge_tool(),
             repo.to_str().unwrap(),
             "feat/headless",
             Some("main"),
@@ -11552,7 +11903,8 @@ mod tests {
         std::fs::write(repo.join("main3.txt"), "main3\n").unwrap();
         crate::test_support::git_in(repo, &["add", "main3.txt"]);
         crate::test_support::git_in(repo, &["commit", "-m", "main3"]);
-        let deleted = merge_worktree_pipeline(
+        let deleted = merge_worktree_pipeline_on(
+            merge_tool(),
             repo.to_str().unwrap(),
             "feat/headless-rm",
             Some("main"),
@@ -11577,7 +11929,8 @@ mod tests {
         .unwrap();
         crate::test_support::trust_repo(&wt_bad_base);
         write_base_record(&wt_bad_base, "other-branch", &rev(repo, "refs/heads/main")).unwrap();
-        let base_err = merge_worktree_pipeline(
+        let base_err = merge_worktree_pipeline_on(
+            merge_tool(),
             repo.to_str().unwrap(),
             "feat/bad-base",
             Some("main"),
@@ -11633,6 +11986,7 @@ mod tests {
             Some("feat: verified"),
             true,
             Some(&mut fail_verify),
+            merge_tool(),
             &mut |_| Ok(()),
         )
         .expect_err("failing verifier must abort merge_worktree_pipeline_verified");
@@ -11651,7 +12005,8 @@ mod tests {
 
         // 2. Policy-gated verifyOnMerge without CI manifests must fail closed via default pipeline.
         crate::test_support::git_in(repo, &["config", "waylode.verifyOnMerge", "true"]);
-        let policy_err = merge_worktree_pipeline(
+        let policy_err = merge_worktree_pipeline_on(
+            merge_tool(),
             repo_str,
             "feat/verified-pipe",
             Some("main"),
@@ -11685,6 +12040,7 @@ mod tests {
             Some("feat: verified"),
             true,
             Some(&mut pass_verify),
+            merge_tool(),
             &mut |_| Ok(()),
         )
         .expect("passing verifier must land cleanly");
@@ -11753,6 +12109,18 @@ mod tests {
             remove_worktree(repo.to_str().unwrap(), wt_unforced.to_str().unwrap(), false).is_err(),
             "non-forced removal must still refuse initialized submodule worktree"
         );
+        // The lane of a merge is not forced away either, though the check before
+        // finds nothing to keep it for, and the answer says what kept it.
+        let kept = remove_merged_worktree(
+            repo.to_str().unwrap(),
+            wt_unforced.to_str().unwrap(),
+            merge_tool(),
+            &|| None,
+            &|_| None,
+        )
+        .unwrap_err();
+        assert!(kept.contains("submodules"), "{kept}");
+        assert!(wt_unforced.join("libs/sub/lib.txt").exists());
         remove_worktree(repo.to_str().unwrap(), wt_unforced.to_str().unwrap(), true)
             .expect("forced removal must tear down initialized submodule worktree");
         assert!(!wt_unforced.exists());
@@ -11783,7 +12151,8 @@ mod tests {
         crate::test_support::git_in(&wt_merge, &["add", "feature.txt"]);
         crate::test_support::git_in(&wt_merge, &["commit", "-m", "sub lane commit"]);
 
-        let merged = merge_worktree_pipeline(
+        let merged = merge_worktree_pipeline_on(
+            merge_tool(),
             repo.to_str().unwrap(),
             "feat/sub-merge",
             Some("main"),
@@ -12312,6 +12681,19 @@ some-future-field whatever
         assert!(validate_target_path(absolute).is_ok());
         assert!(validate_target_path("--force").is_err());
         assert!(validate_target_path("relative/path").is_err());
+        for (path, ok) in [
+            ("a/../b", false),
+            ("a/./b", false),
+            ("a/..", false),
+            ("a/.", false),
+            ("v1..v2", true),
+            (".hidden/b", true),
+        ] {
+            let path = std::env::temp_dir().join("x").display().to_string()
+                + std::path::MAIN_SEPARATOR_STR
+                + path;
+            assert_eq!(validate_target_path(&path).is_ok(), ok, "{path}");
+        }
         assert!(validate_target_path("").is_err());
     }
 
@@ -21247,6 +21629,84 @@ some-future-field whatever
             count, 1,
             "info/exclude must list /.claude-account once: {exclude}"
         );
+    }
+
+    /// Both ways of adding one read where the folder will really be.
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_is_not_created_in_a_git_directory_or_agent_settings() {
+        let sandbox = tempfile::TempDir::new().unwrap();
+        let base = sandbox.path().canonicalize().unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "user.name", "Test"]);
+        git_in(&repo, &["config", "user.email", "test@example.com"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        crate::test_support::trust_repo(&repo);
+        let bare = base.join("server");
+        std::fs::create_dir(&bare).unwrap();
+        git_in(&bare, &["init", "-q", "--bare"]);
+        std::fs::remove_dir_all(bare.join("hooks")).ok();
+        std::fs::create_dir(repo.join(".claude")).unwrap();
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let link = |to: &Path, name: &str| {
+            let at = base.join(name);
+            std::os::unix::fs::symlink(to, &at).unwrap();
+            at
+        };
+        let gone = link(&base.join("nowhere"), "gone");
+        let refused = [
+            link(&repo.join("src"), "src-link").join("../.claude/x"),
+            link(&repo.join(".claude"), "settings").join("x"),
+            link(&repo.join(".git"), "git-link").join("hooks2"),
+            repo.join(".git/hooks2"),
+            repo.join(".claude/x"),
+            repo.join(".claude/worktrees/a/b"),
+            bare.join("hooks"),
+            bare.join("Refs/x"),
+            bare.join("ORIG_HEAD"),
+            bare.join("gitpulse/x"),
+            gone.clone(),
+            gone.join("x"),
+        ];
+        let repo_s = repo.to_str().unwrap();
+        for target in &refused {
+            let target = target.to_str().unwrap();
+            let plain = add_worktree(repo_s, target, Some("feat/a"), None, false);
+            assert!(plain.is_err(), "{target}: {plain:?}");
+            let sparse = add_sparse_worktree_zero_copy(
+                repo_s,
+                target,
+                "feat/a",
+                None,
+                &["src".into()],
+                false,
+                &mut |_| panic!("asked about {target}"),
+            );
+            assert!(sparse.is_err(), "{target}");
+        }
+        assert!(!bare.join("hooks").exists() && !base.join("nowhere").exists());
+        assert!(std::fs::read_dir(repo.join(".claude"))
+            .unwrap()
+            .next()
+            .is_none());
+        let branches = git_text(&repo, &["branch", "--list", "feat/a"]).unwrap();
+        assert_eq!(branches.trim(), "", "a refused worktree leaves no branch");
+
+        for (at, target) in [
+            bare.join("feat"),
+            repo.join(".claude/worktrees/a"),
+            base.join("v1..v2"),
+            link(&base.join("repo"), "alias").join("nested"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let branch = format!("ok/{at}");
+            add_worktree(repo_s, target.to_str().unwrap(), Some(&branch), None, false)
+                .unwrap_or_else(|e| panic!("{}: {e:?}", target.display()));
+        }
     }
 
     #[cfg(unix)]

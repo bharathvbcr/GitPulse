@@ -1019,7 +1019,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
 
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
-fn serve_kickoff_spawn<R: tauri::Runtime>(
+pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     repo: &str,
     request_id: &str,
@@ -1132,7 +1132,11 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "worktree": !already_linked_wt,
             });
             let prepared = wb
-                .request("runs.prepare_managed", &prepare_body.to_string())
+                .request_on(
+                    crate::harness::HostRoute::tool(crate::harness::McpTool::KickoffAgent, false),
+                    "runs.prepare_managed",
+                    &prepare_body.to_string(),
+                )
                 .map_err(|e| format!("{}: {}", e.code, e.message))?;
             let effective_cwd = prepared["item"]["cwd"]
                 .as_str()

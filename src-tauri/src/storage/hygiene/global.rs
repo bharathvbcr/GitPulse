@@ -4,6 +4,7 @@
 //! App-wide policy, durable scheduling, bounded runs and shared UI state.
 //! No UI timer owns deletion; the native worker survives page changes.
 use super::{discovery, tree};
+use crate::harness::removal::{Idle, IdleWorktree};
 use crate::ipc_error::{CommandError, IpcErrorKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -677,6 +678,18 @@ struct Reset<'a>(&'a AtomicBool);
 impl Drop for Reset<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The worktree an unforced `git worktree remove` line names.
+fn unforced_removal(argv: &[String]) -> Option<&str> {
+    match argv {
+        [git, worktree, remove, path]
+            if git == "git" && worktree == "worktree" && remove == "remove" =>
+        {
+            Some(path)
+        }
+        _ => None,
     }
 }
 
@@ -1985,7 +1998,20 @@ impl Cleaner {
             return self.perform_with_gate(config, run, gate);
         }
         self.perform_with_gate(config, run, |repo, argv, path| {
-            if let Some(argv) = argv {
+            if let Some(worktree) = argv.and_then(unforced_removal) {
+                // Nobody is watching this run, so what it takes back is held to
+                // more than git's own refusal of a dirty worktree.
+                match IdleWorktree::check(repo, worktree) {
+                    Idle::Yes(idle) => idle.guard(repo)?,
+                    Idle::Busy(why) => {
+                        return Err(format!("The worktree was kept: {why}").into());
+                    }
+                    Idle::NotOurs => crate::harness::guard_command(
+                        repo,
+                        &["git", "worktree", "remove", worktree],
+                    )?,
+                };
+            } else if let Some(argv) = argv {
                 crate::harness::guard_command(
                     repo,
                     &argv.iter().map(String::as_str).collect::<Vec<_>>(),

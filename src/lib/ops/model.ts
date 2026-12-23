@@ -246,6 +246,8 @@ export interface OpUndoOutcome {
   restored_refs: number;
   head_before: string | null;
   head_after: string | null;
+  /** The branches made since the snapshot that stay, each with the reason. */
+  kept: string[];
 }
 
 export interface NonStandardRefSample {

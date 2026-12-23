@@ -54,6 +54,8 @@ use super::WorkbenchError;
 use crate::engine::git_cli::{git_text, resolve_git_common_dir, resolve_git_dir};
 use crate::engine::worktree::{gitpulse_lane_container, GITPULSE_LANE_DIR as EXCLUDED};
 use crate::engine::worktree_undo::{undo_new_worktree, MadeWorktree};
+use crate::harness::removal::{Idle, IdleWorktree};
+use crate::harness::HostRoute;
 use crate::ipc_error::CommandError;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -78,6 +80,17 @@ pub(super) struct Provisioned {
     /// What was made, for [`discard`]. `None` when a retry found the worktree
     /// this attempt already made.
     made: Option<MadeWorktree>,
+    /// Who asked for it.
+    route: HostRoute,
+}
+
+/// Who asks for a worktree to be given back.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Reclaim {
+    /// A person, or a tool acting for one, cancelled the attempt.
+    Asked(HostRoute),
+    /// The sweep at launch found it expired.
+    Unattended,
 }
 
 /// What a refusal adds when the worktree made for it is still there.
@@ -194,7 +207,7 @@ fn kept_because(path: &Path) -> Option<String> {
 /// anybody. The branch goes with `-d`, which keeps one with commits.
 fn remove_half_made(found: &Provisioned) -> Result<(), CommandError> {
     let remove = crate::engine::worktree::remove_worktree_argv(&found.path, true);
-    crate::harness::guard_argv(&found.source, &remove.line())?;
+    found.route.guard(&found.source, &remove.line())?;
     let removal = crate::engine::worktree::remove_worktree(&found.source, &found.path, true)?;
     finish_removal(found, &removal)
 }
@@ -208,12 +221,14 @@ pub(super) fn provision(
     run_id: &str,
     title: &str,
     accepted: bool,
+    route: HostRoute,
 ) -> Result<Provisioned, WorkbenchError> {
     provision_with(
         selected,
         run_id,
         title,
         accepted,
+        route,
         &crate::engine::cow_clone::CacheSelection::for_new_worktree(),
     )
 }
@@ -224,6 +239,7 @@ fn provision_with(
     run_id: &str,
     title: &str,
     accepted: bool,
+    route: HostRoute,
     caches: &crate::engine::cow_clone::CacheSelection,
 ) -> Result<Provisioned, WorkbenchError> {
     let source = Path::new(selected);
@@ -247,6 +263,7 @@ fn provision_with(
             path: path_text.clone(),
             branch: branch.clone(),
             made: None,
+            route,
         };
         if accepted || setup_complete(&path) {
             return Ok(found);
@@ -276,8 +293,8 @@ fn provision_with(
         )));
     }
     let argv = crate::engine::worktree::add_worktree_argv(&path_text, Some(&branch), None, false);
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    crate::harness::guard_command(selected, &refs)
+    route
+        .guard(selected, &argv.line())
         .map_err(|e| WorkbenchError::new("policy_refused", e))?;
     // Provision the lane's DevMap store via `DevmapMode::Stacked`, which
     // publishes an immutable `0444` shared base snapshot + `stack_lease.json`
@@ -305,6 +322,7 @@ fn provision_with(
         path: path_text,
         branch,
         made,
+        route,
     };
     let created =
         created.map_err(|e| refused(format!("{}{}", e.message(), cleanup_note(&provisioned))))?;
@@ -600,18 +618,20 @@ fn made_for(run: &Value) -> Option<(PathBuf, String, String)> {
 /// that has commits of its own.
 pub(super) fn reclaim(
     run: &Value,
+    asked: Reclaim,
     open_files: &dyn Fn(&Path) -> Result<(), CommandError>,
 ) -> Option<Reclaimed> {
     // Cancel and release give a tree back; under memory pressure that is the
     // last work to defer, so its git children run as the user action they
     // are, never shed with the refreshes (`sysload::governor`).
     crate::engine::process::with_admission(crate::engine::process::Admission::Interactive, || {
-        reclaim_unshed(run, open_files)
+        reclaim_unshed(run, asked, open_files)
     })
 }
 
 fn reclaim_unshed(
     run: &Value,
+    asked: Reclaim,
     open_files: &dyn Fn(&Path) -> Result<(), CommandError>,
 ) -> Option<Reclaimed> {
     if !run["owner_id"].is_null() {
@@ -655,8 +675,17 @@ fn reclaim_unshed(
         return Some(Reclaimed::kept(&path, &branch, why));
     }
     let remove = crate::engine::worktree::remove_worktree_argv(&path, false);
-    let refs: Vec<&str> = remove.iter().map(String::as_str).collect();
-    let removal = match crate::harness::guard_command(&source, &refs)
+    let judged = match asked {
+        Reclaim::Asked(route) => route.guard(&source, &remove.line()),
+        // Asked before anything is judged: with nobody watching, a tree with
+        // work in it, or a branch not merged yet, is left where it is.
+        Reclaim::Unattended => match IdleWorktree::check(&source, &path) {
+            Idle::Yes(idle) => idle.guard(&source),
+            Idle::Busy(why) => return Some(Reclaimed::kept(&path, &branch, why)),
+            Idle::NotOurs => crate::harness::guard_argv(&source, &remove.line()),
+        },
+    };
+    let removal = match judged
         .map_err(CommandError::from)
         .and_then(|_| crate::engine::worktree::remove_worktree(&source, &path, false))
     {
@@ -703,7 +732,10 @@ pub(super) fn discard(provisioned: &Provisioned) -> Result<(), CommandError> {
         .map_err(|e| e.wrap(|why| format!("it could not be marked as kept first: {why}")))?;
     let branch = Some(provisioned.branch.as_str());
     let undone = undo_new_worktree(&provisioned.source, made, branch, &mut |command| {
-        crate::harness::guard_argv(&provisioned.source, &command.line()).map(drop)
+        provisioned
+            .route
+            .guard(&provisioned.source, &command.line())
+            .map(drop)
     });
     match undone {
         Ok(removal) => finish_removal(provisioned, &removal),
@@ -741,6 +773,11 @@ mod tests {
     use crate::engine::git_cli::{git_global, git_text};
     use crate::sysload::{Advisory, LowDiskCause, Reading, Why};
     use std::path::Path;
+
+    /// The route a task's own worktree is made on.
+    fn kickoff() -> HostRoute {
+        HostRoute::tool(crate::harness::host_route::McpTool::KickoffAgent, false)
+    }
 
     fn plenty(_: &Path) -> Reading<u64> {
         Reading::Value(500 << 30)
@@ -799,6 +836,7 @@ mod tests {
             "d15c0000-1",
             "Low disk lane",
             false,
+            kickoff(),
             &with_reader(nearly_full),
         )
         .expect("low disk must never refuse a worktree");
@@ -827,6 +865,7 @@ mod tests {
             "d15c0000-2",
             "Roomy lane",
             false,
+            kickoff(),
             &with_reader(plenty),
         )
         .unwrap();
@@ -847,6 +886,7 @@ mod tests {
             "d15c0000-3",
             "Unknown lane",
             false,
+            kickoff(),
             &with_reader(unreadable),
         )
         .unwrap();
@@ -880,6 +920,7 @@ mod tests {
             "d15c0000-4",
             "Cache error lane",
             false,
+            kickoff(),
             &selection,
         )
         .expect("a cache error must not refuse a worktree");
@@ -922,8 +963,13 @@ mod tests {
             ],
         )
         .unwrap();
-        let Err(refused) = provision(root.to_str().unwrap(), "f00dcafe-1", "Preserve E42", false)
-        else {
+        let Err(refused) = provision(
+            root.to_str().unwrap(),
+            "f00dcafe-1",
+            "Preserve E42",
+            false,
+            kickoff(),
+        ) else {
             panic!("an agent worktree whose setup hook failed was provisioned");
         };
         assert_eq!(refused.code, "worktree_unavailable", "{}", refused.message);
@@ -968,8 +1014,13 @@ mod tests {
 
     #[cfg(unix)]
     fn refused_lane(root: &Path) -> (std::path::PathBuf, String) {
-        let Err(refused) = provision(root.to_str().unwrap(), "f00dcafe-1", "Preserve E42", false)
-        else {
+        let Err(refused) = provision(
+            root.to_str().unwrap(),
+            "f00dcafe-1",
+            "Preserve E42",
+            false,
+            kickoff(),
+        ) else {
             panic!("an agent worktree whose setup hook failed was provisioned");
         };
         let lane =
@@ -1026,10 +1077,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = repo_with_hook(dir.path(), "true");
         let text = root.to_str().unwrap();
-        let made = provision(text, "f00dcafe-1", "Preserve E42", false).unwrap();
+        let made = provision(text, "f00dcafe-1", "Preserve E42", false, kickoff()).unwrap();
         let gitdir = resolve_git_dir(Path::new(&made.path)).unwrap();
         std::fs::remove_file(gitdir.join(SETUP_COMPLETE)).unwrap();
-        provision(text, "f00dcafe-1", "Preserve E42", false).expect("rebuilt");
+        provision(text, "f00dcafe-1", "Preserve E42", false, kickoff()).expect("rebuilt");
         assert!(setup_complete(Path::new(&made.path)));
         assert!(Path::new(&made.path).join(".env").is_file());
     }
@@ -1065,6 +1116,7 @@ mod tests {
             "c0ffee00-1",
             "Fix the watcher",
             false,
+            kickoff(),
         )
         .unwrap();
         assert!(std::path::Path::new(&made.path).is_dir(), "{}", made.path);
@@ -1185,6 +1237,7 @@ mod tests {
             "d15c0000-8",
             "Stale seed lane",
             false,
+            kickoff(),
             &with_reader(plenty),
         )
         .expect("an indexed checkout must still give a lane");
@@ -1238,6 +1291,7 @@ mod tests {
             "d15c0000-7",
             "Indexed lane",
             false,
+            kickoff(),
             &with_reader(plenty),
         )
         .expect("an indexed checkout must still give a lane");
@@ -1351,6 +1405,7 @@ mod tests {
             "57ac0001-lease",
             "Stacked lease lane",
             false,
+            kickoff(),
             &with_reader(plenty),
         )
         .expect("committed indexed checkout must provision a stacked lane");
@@ -1402,6 +1457,7 @@ mod tests {
             "d15c0000-multigen",
             "Multi generation lane",
             false,
+            kickoff(),
             &with_reader(plenty),
         )
         .expect("an indexed checkout must still give a lane");
@@ -1472,6 +1528,7 @@ mod tests {
                 "adv-panic-1",
                 "Panic lane",
                 false,
+                kickoff(),
                 &with_reader(panicking_reader),
             )
         }));
@@ -1506,6 +1563,7 @@ mod tests {
                 "adv-both-1",
                 "Both lane",
                 false,
+                kickoff(),
                 &selection,
             )
         })
@@ -1595,6 +1653,7 @@ mod tests {
             "bc-leak-1",
             "Build lane",
             false,
+            kickoff(),
             &with_reader(plenty),
         )
         .unwrap();
@@ -1603,7 +1662,12 @@ mod tests {
         assert!(tree_bytes(&lane.join("target")) > 40 * 4096);
 
         let run = unclaimed_run(&root, "Build lane", "bc-leak-1", lane);
-        let outcome = super::reclaim_unshed(&run, &|_| Ok(())).expect("an unclaimed lane");
+        let outcome = super::reclaim_unshed(
+            &run,
+            Reclaim::Asked(crate::harness::host_route::app_route_for_tests()),
+            &|_| Ok(()),
+        )
+        .expect("an unclaimed lane");
         assert!(outcome.removed, "{}", outcome.describe());
         assert_eq!(outcome.cleanup_error, None);
         assert!(
@@ -1663,6 +1727,7 @@ mod tests {
             "bc-leak-2",
             "Shared lane",
             false,
+            kickoff(),
             &with_reader(plenty),
         )
         .unwrap();
@@ -1673,7 +1738,12 @@ mod tests {
         std::os::unix::fs::symlink(&shared, lane.join("target")).unwrap();
 
         let run = unclaimed_run(&root, "Shared lane", "bc-leak-2", lane);
-        let outcome = super::reclaim_unshed(&run, &|_| Ok(())).expect("an unclaimed lane");
+        let outcome = super::reclaim_unshed(
+            &run,
+            Reclaim::Asked(crate::harness::host_route::app_route_for_tests()),
+            &|_| Ok(()),
+        )
+        .expect("an unclaimed lane");
         assert!(outcome.removed, "{}", outcome.describe());
         assert!(std::fs::symlink_metadata(lane).is_err());
         assert_eq!(

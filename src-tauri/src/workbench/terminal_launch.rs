@@ -5,8 +5,10 @@
 //! owns the snapshot and capacity transaction; this adapter supplies observed
 //! checkout identity. Preparation neither spawns a process nor grants access.
 
+use super::agent_worktree::Reclaim;
 use super::{query, WorkbenchError, WorkbenchState};
 use crate::engine::git_cli::{git_captured, resolve_git_common_dir, resolve_git_dir, resolve_repo};
+use crate::harness::HostRoute;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -248,15 +250,20 @@ pub(super) fn checkout_identity(input: &str) -> Result<Value, WorkbenchError> {
     }))
 }
 
-pub(super) fn prepare(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
-    prepare_kind(state, input, "external_terminal")
+pub(super) fn prepare(
+    state: &WorkbenchState,
+    route: HostRoute,
+    input: &str,
+) -> Result<Value, WorkbenchError> {
+    prepare_kind(state, route, input, "external_terminal")
 }
 
 pub(super) fn prepare_managed(
     state: &WorkbenchState,
+    route: HostRoute,
     input: &str,
 ) -> Result<Value, WorkbenchError> {
-    prepare_kind(state, input, "managed")
+    prepare_kind(state, route, input, "managed")
 }
 
 /// Refuses a managed provider the *installed* harness has no adapter for,
@@ -444,7 +451,12 @@ fn check_launch_preflight(
         .map_err(|refusal| WorkbenchError::new(&refusal.code, refusal.reason))
 }
 
-fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value, WorkbenchError> {
+fn prepare_kind(
+    state: &WorkbenchState,
+    route: HostRoute,
+    input: &str,
+    kind: &str,
+) -> Result<Value, WorkbenchError> {
     let input = parse(input)?;
     if kind == "managed"
         && (!super::terminal_command::is_managed_provider(&input.provider) || input.id.len() > 100)
@@ -531,7 +543,7 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
         .with_store(|store| query(store, "items.get", &json!({"id":input.task_id}).to_string()))?;
     let title = task["item"]["title"].as_str().unwrap_or_default();
     let provisioned =
-        super::agent_worktree::provision(&native_path(&root)?, &input.id, title, false)?;
+        super::agent_worktree::provision(&native_path(&root)?, &input.id, title, false, route)?;
     // The same folder, in the new tree: an attempt chosen for a package of a
     // monorepo works in that package of its own worktree. A folder the new
     // branch does not have (untracked here) is refused by `checkout`, and
@@ -901,7 +913,11 @@ fn ensure_room(state: &WorkbenchState, repo_path: &str) -> Result<(), WorkbenchE
 /// once it succeeded is the tree given back (`agent_worktree::reclaim`,
 /// never forced). What happened to it is the optional `worktree` field
 /// beside `item`; it is absent when the attempt had no worktree of its own.
-pub(super) fn cancel(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
+pub(super) fn cancel(
+    state: &WorkbenchState,
+    route: HostRoute,
+    input: &str,
+) -> Result<Value, WorkbenchError> {
     let id = serde_json::from_str::<Value>(input)
         .ok()
         .and_then(|request| request["id"].as_str().map(str::to_owned))
@@ -927,7 +943,9 @@ pub(super) fn cancel(state: &WorkbenchState, input: &str) -> Result<Value, Workb
     });
     if unclaimed && cancelled["item"]["state"] == "cancelled" {
         let open_files = |path: &Path| state.open_files(path);
-        if let Some(outcome) = super::agent_worktree::reclaim(&cancelled["item"], &open_files) {
+        if let Some(outcome) =
+            super::agent_worktree::reclaim(&cancelled["item"], Reclaim::Asked(route), &open_files)
+        {
             log::info!(target: "workbench", "cancelled attempt {id}: {}", outcome.describe());
             cancelled["worktree"] = outcome.to_json();
         }
@@ -1203,7 +1221,9 @@ mod tests {
             )
             .unwrap();
         let input = prepare(&root).to_string();
-        let result = state.request("runs.prepare_terminal", &input).unwrap();
+        let result = state
+            .request_from_app("runs.prepare_terminal", &input)
+            .unwrap();
         assert_eq!(result["item"]["state"], "prepared");
         let common = result["item"]["git_common_dir"].as_str().unwrap();
         let store = Path::new(common).join("gitpulse").join("file-claims.jsonl");
@@ -1216,7 +1236,9 @@ mod tests {
         let lines = text.lines().filter(|line| !line.is_empty()).count();
         assert_eq!(lines, 1, "{text}");
         // A retry answers with the saved attempt and does not record again.
-        state.request("runs.prepare_terminal", &input).unwrap();
+        state
+            .request_from_app("runs.prepare_terminal", &input)
+            .unwrap();
         let again = std::fs::read_to_string(&store).unwrap();
         assert_eq!(again.lines().filter(|line| !line.is_empty()).count(), 1);
 
@@ -1248,7 +1270,7 @@ mod tests {
         // instead of swallowing the error, while explicit override still
         // allows preparation and logs a warning if claim recording fails.
         let failed = blocked_state
-            .request("runs.prepare_terminal", &prepare(&blocked_root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&blocked_root).to_string())
             .unwrap_err();
         assert_eq!(failed.code, "preflight_error");
         let mut overridden = prepare(&blocked_root);
@@ -1256,7 +1278,7 @@ mod tests {
         overridden["request_id"] = json!("prepare-override-blocked-store");
         overridden["override_conflicts"] = json!(true);
         let still = blocked_state
-            .request("runs.prepare_terminal", &overridden.to_string())
+            .request_from_app("runs.prepare_terminal", &overridden.to_string())
             .unwrap();
         assert_eq!(still["item"]["state"], "prepared");
     }
@@ -1291,12 +1313,14 @@ mod tests {
         let state = host(&db);
         seed(&state, &root);
         let wrong = state
-            .request("runs.prepare_terminal", &prepare(&clone).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&clone).to_string())
             .unwrap_err();
         assert_eq!(wrong.code, "repository_mismatch");
         assert_eq!(state.request("runs.list", "{}").unwrap()["total"], 0);
         let input = prepare(&linked).to_string();
-        let result = state.request("runs.prepare_terminal", &input).unwrap();
+        let result = state
+            .request_from_app("runs.prepare_terminal", &input)
+            .unwrap();
         assert_eq!(result["item"]["state"], "prepared");
         assert_eq!(result["item"]["cwd"], json!(linked.canonicalize().unwrap()));
         assert_eq!(
@@ -1311,7 +1335,9 @@ mod tests {
         // A retry is answered with the attempt itself. Not the receipt's
         // envelope: its `sequence` announced a change that a retry does not
         // make, and the renderer reads only `ok` and `item`.
-        let replayed = state.request("runs.prepare_terminal", &input).unwrap();
+        let replayed = state
+            .request_from_app("runs.prepare_terminal", &input)
+            .unwrap();
         assert_eq!(
             (&replayed["ok"], &replayed["item"]),
             (&result["ok"], &result["item"])
@@ -1345,7 +1371,7 @@ mod tests {
         ] {
             assert_eq!(
                 state
-                    .request("runs.prepare_terminal", &input)
+                    .request_from_app("runs.prepare_terminal", &input)
                     .unwrap_err()
                     .code,
                 "invalid_input",
@@ -1371,7 +1397,7 @@ mod tests {
             input[key] = value;
             assert_eq!(
                 state
-                    .request("runs.prepare_terminal", &input.to_string())
+                    .request_from_app("runs.prepare_terminal", &input.to_string())
                     .unwrap_err()
                     .code,
                 "invalid_input",
@@ -1396,13 +1422,13 @@ mod tests {
             input["request_id"] = json!(format!("prepare-{provider}"));
             input["provider"] = json!(provider);
             let result = state
-                .request("runs.prepare_terminal", &input.to_string())
+                .request_from_app("runs.prepare_terminal", &input.to_string())
                 .unwrap_or_else(|e| panic!("{provider}: {} {}", e.code, e.message));
             assert_eq!(result["item"]["provider"], provider);
             assert_eq!(result["item"]["kind"], "external_terminal");
             // One prepared run per checkout: cancel before the next provider.
             state
-                .request(
+                .request_from_app(
                     "runs.cancel",
                     &json!({
                         "id": format!("run-{provider}"),
@@ -1434,7 +1460,7 @@ mod tests {
             input["id"] = json!(format!("managed-{provider}"));
             input["request_id"] = json!(format!("prepare-managed-{provider}"));
             input["provider"] = json!(provider);
-            let result = state.request("runs.prepare_managed", &input.to_string());
+            let result = state.request_from_app("runs.prepare_managed", &input.to_string());
             let expected = super::super::terminal_command::is_managed_provider(provider);
             assert_eq!(
                 result.is_ok(),
@@ -1448,7 +1474,7 @@ mod tests {
                     assert_eq!(row["item"]["provider"], provider);
                     // One prepared run per checkout: cancel before the next.
                     state
-                        .request(
+                        .request_from_app(
                             "runs.cancel",
                             &json!({
                                 "id": format!("managed-{provider}"),
@@ -1483,11 +1509,11 @@ mod tests {
         let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
         let result = state
-            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
             .unwrap();
         assert!(result["item"]["head_oid"].is_null());
         state
-            .request(
+            .request_from_app(
                 "runs.cancel",
                 r#"{"id":"run","request_id":"cancel","expected_revision":1}"#,
             )
@@ -1500,7 +1526,7 @@ mod tests {
         fresh["request_id"] = json!("prepare-broken");
         assert_eq!(
             state
-                .request("runs.prepare_terminal", &fresh.to_string())
+                .request_from_app("runs.prepare_terminal", &fresh.to_string())
                 .unwrap_err()
                 .code,
             "repository_unavailable"
@@ -1510,7 +1536,7 @@ mod tests {
         crate::test_support::trust_repo(&bare);
         assert_eq!(
             state
-                .request(
+                .request_from_app(
                     "runs.prepare_terminal",
                     &{
                         let mut bare_attempt = prepare(&bare);
@@ -1526,7 +1552,7 @@ mod tests {
         );
         assert_eq!(
             state
-                .request(
+                .request_from_app(
                     "runs.prepare_terminal",
                     &{
                         let mut missing = prepare(&dir.path().join("missing"));
@@ -1552,7 +1578,7 @@ mod tests {
         let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
         state
-            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
             .unwrap();
         let original_branch = git_text(&root, &["symbolic-ref", "--short", "HEAD"]).unwrap();
         let claim = r#"{"id":"run","request_id":"claim","expected_revision":1,"owner_id":"host","session_id":"session"}"#;
@@ -1629,7 +1655,7 @@ mod tests {
         let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
         state
-            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
             .unwrap();
         let claim = r#"{"id":"run","request_id":"claim","expected_revision":1,"owner_id":"host","session_id":"session"}"#;
         std::fs::rename(&root, dir.path().join("moved")).unwrap();
@@ -1668,6 +1694,115 @@ mod tests {
         git_text(root, &["status", "--porcelain", "--untracked-files=all"]).unwrap()
     }
 
+    /// A managed kickoff reaches the app over its mailbox, so an agent can cause
+    /// it. Its worktree is asked for on the kickoff tool's route, unforced, and
+    /// a refusal starts nothing.
+    #[test]
+    #[cfg(all(unix, feature = "gui"))]
+    fn a_managed_kickoff_asks_for_its_worktree_as_the_kickoff_tool() {
+        use crate::harness::host_route::tests::sent::{recorder, requests, NOT_AN_AGENTS};
+        use crate::harness::sidecar::{bind_test_binary, test_serial};
+        use tauri::Manager;
+        let serial = test_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+        let harness = dir.path().join("harness");
+        std::fs::create_dir(&harness).unwrap();
+        let _bound = bind_test_binary(&serial, recorder(&harness, NOT_AN_AGENTS));
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .build(crate::context())
+            .unwrap();
+        assert!(app.try_state::<WorkbenchState>().is_some());
+
+        let refused = crate::desktop::serve_kickoff_spawn(
+            app.handle(),
+            root.to_str().unwrap(),
+            "req-1",
+            "managed",
+            Some("codex"),
+            None,
+            None,
+            Some("task"),
+            None,
+        )
+        .unwrap_err();
+
+        assert!(refused.starts_with("policy_refused"), "{refused}");
+        let asked: Vec<Value> = requests(&harness)
+            .into_iter()
+            .filter(|r| {
+                r["command"]
+                    .as_str()
+                    .is_some_and(|c| c.starts_with("git worktree "))
+            })
+            .collect();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        let words = &asked[0]["host_argv"];
+        assert_eq!(words[1], "worktree", "{asked:?}");
+        assert_eq!(words[2], "add");
+        assert!(!words.to_string().contains("--force"), "{words}");
+        assert!(!root.join(".gitpulse/worktrees").exists());
+        assert_eq!(
+            git_text(&root, &["branch", "--list", "gitpulse/*"]).unwrap(),
+            ""
+        );
+    }
+
+    /// Only the app's window may have a worktree made for a run. The same
+    /// request from anywhere else is judged as an agent's own command, and its
+    /// refusal leaves neither a worktree nor a branch.
+    #[test]
+    #[cfg(all(unix, feature = "gui"))]
+    fn a_launch_outside_the_apps_window_makes_no_worktree() {
+        use crate::harness::host_route::tests::sent::{
+            recorder_unless, requests, HOST_ACTION, NOT_AN_AGENTS,
+        };
+        use crate::harness::sidecar::{bind_test_binary, test_serial};
+        let serial = test_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+        let harness = dir.path().join("harness");
+        std::fs::create_dir(&harness).unwrap();
+        let _bound = bind_test_binary(
+            &serial,
+            recorder_unless(&harness, NOT_AN_AGENTS, "\"host_argv\"", HOST_ACTION),
+        );
+        let input = with_worktree(&root, "f00dcafe-1").to_string();
+
+        let refused = state.request("runs.prepare_terminal", &input).unwrap_err();
+        assert_eq!(refused.code, "policy_refused", "{refused:?}");
+        let asked = requests(&harness);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("git worktree add"));
+        assert!(asked[0].get("host_argv").is_none(), "{asked:?}");
+        let made = root.join(".gitpulse/worktrees/preserve-e42-f00dcafe");
+        assert!(!made.exists());
+        assert_eq!(
+            git_text(&root, &["branch", "--list", "gitpulse/*"]).unwrap(),
+            ""
+        );
+
+        state
+            .request_from_app("runs.prepare_terminal", &input)
+            .unwrap();
+        assert!(made.exists());
+        let words = &requests(&harness)[1]["host_argv"];
+        assert_eq!(words[1], "worktree");
+        assert_eq!(words[2], "add");
+    }
+
     /// The limit is the one the store enforces: two at once refuses a third —
     /// saying where to raise it, and removing the worktree made for the
     /// refused attempt — and a host passing a higher limit admits the third
@@ -1689,16 +1824,16 @@ mod tests {
         let state = limited(2);
         seed(&state, &root);
         state
-            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
             .unwrap();
         state
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&root, "f00dcafe-1").to_string(),
             )
             .unwrap();
         let full = state
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&root, "beefbeef-2").to_string(),
             )
@@ -1723,7 +1858,7 @@ mod tests {
             "a refused attempt left its worktree behind"
         );
         limited(3)
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&root, "beefbeef-2").to_string(),
             )
@@ -1739,7 +1874,7 @@ mod tests {
         let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
         state
-            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
             .unwrap();
         // The main checkout is taken; the same checkout again is refused...
         let mut again = prepare(&root);
@@ -1747,14 +1882,14 @@ mod tests {
         again["request_id"] = json!("prepare-again");
         assert_eq!(
             state
-                .request("runs.prepare_terminal", &again.to_string())
+                .request_from_app("runs.prepare_terminal", &again.to_string())
                 .unwrap_err()
                 .code,
             "checkout_busy"
         );
         // ...and a fresh worktree is admitted beside it, concurrently.
         let run = state
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&root, "f00dcafe-1").to_string(),
             )
@@ -1779,7 +1914,7 @@ mod tests {
         assert!(exclude.contains("/.gitpulse/worktrees/"));
         // A third task gets a third tree; two live runs, one repository.
         state
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&root, "beefbeef-2").to_string(),
             )
@@ -1798,7 +1933,7 @@ mod tests {
         let mut stale = with_worktree(&root, "abcdef12-x");
         stale["source_revision"] = json!(9);
         let error = state
-            .request("runs.prepare_terminal", &stale.to_string())
+            .request_from_app("runs.prepare_terminal", &stale.to_string())
             .unwrap_err();
         assert_ne!(error.code, "worktree_unavailable", "{}", error.message);
         assert!(!root
@@ -1829,9 +1964,13 @@ mod tests {
         let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
         let input = with_worktree(&root, "cafe0123-r").to_string();
-        let first = state.request("runs.prepare_terminal", &input).unwrap();
+        let first = state
+            .request_from_app("runs.prepare_terminal", &input)
+            .unwrap();
         // A lost reply is retried with the identical request.
-        let second = state.request("runs.prepare_terminal", &input).unwrap();
+        let second = state
+            .request_from_app("runs.prepare_terminal", &input)
+            .unwrap();
         assert_eq!(first["item"], second["item"]);
         assert_eq!(state.request("runs.list", "{}").unwrap()["total"], 1);
         assert_eq!(
@@ -1863,18 +2002,20 @@ mod tests {
         seed(&state, &root);
         for input in [prepare(&root), with_worktree(&root, "cafe0123-d")] {
             let input = input.to_string();
-            let first = state.request("runs.prepare_terminal", &input).unwrap();
+            let first = state
+                .request_from_app("runs.prepare_terminal", &input)
+                .unwrap();
             // The reply was lost; meanwhile the limit changed and HEAD moved.
             commit(&root);
             let retried = limited(&db, 3)
-                .request("runs.prepare_terminal", &input)
+                .request_from_app("runs.prepare_terminal", &input)
                 .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
             assert_eq!(first["item"], retried["item"]);
             assert!(
                 retried["item"].get("brief").is_none(),
                 "a replay answered in a different shape: {retried}"
             );
-            state.request("runs.cancel", &json!({"id": first["item"]["id"], "request_id": format!("cancel-{}", first["item"]["id"].as_str().unwrap()), "expected_revision": 1}).to_string()).unwrap();
+            state.request_from_app("runs.cancel", &json!({"id": first["item"]["id"], "request_id": format!("cancel-{}", first["item"]["id"].as_str().unwrap()), "expected_revision": 1}).to_string()).unwrap();
         }
         assert_eq!(state.request("runs.list", "{}").unwrap()["total"], 2);
     }
@@ -1901,7 +2042,7 @@ mod tests {
         input["provider"] = json!("claude");
         input["model_choice"] = json!({"model": "opus"});
         let first = state
-            .request("runs.prepare_terminal", &input.to_string())
+            .request_from_app("runs.prepare_terminal", &input.to_string())
             .unwrap();
         let mut defaults = crate::tool_config::AgentDefaults::default();
         defaults.models.insert(
@@ -1913,7 +2054,7 @@ mod tests {
         );
         crate::tool_config::set_agent_defaults(defaults).unwrap();
         let retried = state
-            .request("runs.prepare_terminal", &input.to_string())
+            .request_from_app("runs.prepare_terminal", &input.to_string())
             .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
         assert_eq!(retried["item"]["model_choice"], json!({"model": "opus"}));
         assert_eq!(first["item"], retried["item"]);
@@ -1931,7 +2072,7 @@ mod tests {
         let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
         state
-            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
             .unwrap();
         for (field, value) in [
             ("provider", json!("claude")),
@@ -1942,7 +2083,7 @@ mod tests {
             let mut other = prepare(&root);
             other[field] = value;
             let refused = state
-                .request("runs.prepare_terminal", &other.to_string())
+                .request_from_app("runs.prepare_terminal", &other.to_string())
                 .unwrap_err();
             assert!(
                 matches!(
@@ -1956,13 +2097,13 @@ mod tests {
         }
         assert_eq!(state.request("runs.list", "{}").unwrap()["total"], 1);
         state
-            .request(
+            .request_from_app(
                 "runs.cancel",
                 &json!({"id":"run","request_id":"cancel","expected_revision":1}).to_string(),
             )
             .unwrap();
         let consumed = state
-            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
             .unwrap_err();
         assert_eq!(consumed.code, "launch_consumed", "{}", consumed.message);
     }
@@ -2052,7 +2193,7 @@ mod tests {
                         limited(&db, 2 + n)
                     };
                     let input = input.clone();
-                    scope.spawn(move || host.request("runs.prepare_terminal", &input))
+                    scope.spawn(move || host.request_from_app("runs.prepare_terminal", &input))
                 })
                 .collect();
             workers.into_iter().map(|w| w.join().unwrap()).collect()
@@ -2091,7 +2232,7 @@ mod tests {
         seed(&state, &root);
         let sub = root.join("pkg/web");
         let prepared = state
-            .request("runs.prepare_terminal", &prepare(&sub).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&sub).to_string())
             .unwrap();
         for path in [&root, &sub] {
             let identity = state
@@ -2113,7 +2254,7 @@ mod tests {
         }
         // A worktree nested inside the checkout is a checkout of its own.
         let nested = state
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&root, "cafe0123-n").to_string(),
             )
@@ -2196,7 +2337,7 @@ mod tests {
 
     fn cancel(state: &WorkbenchState, id: &str) -> Value {
         state
-            .request(
+            .request_from_app(
                 "runs.cancel",
                 &json!({"id":id,"request_id":format!("cancel-{id}"),"expected_revision":1})
                     .to_string(),
@@ -2228,7 +2369,7 @@ mod tests {
         let pressed =
             crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
         let in_place = state
-            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
             .unwrap_err();
         assert_eq!(in_place.code, crate::sysload::REFUSAL_CODE);
         assert!(
@@ -2244,7 +2385,7 @@ mod tests {
         let mut worktree = prepare(&root);
         worktree["worktree"] = json!(true);
         let isolated = state
-            .request("runs.prepare_terminal", &worktree.to_string())
+            .request_from_app("runs.prepare_terminal", &worktree.to_string())
             .unwrap_err();
         assert_eq!(isolated.code, crate::sysload::REFUSAL_CODE);
         assert!(
@@ -2260,7 +2401,7 @@ mod tests {
 
         let _calm = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Normal));
         let admitted = state
-            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
             .unwrap();
         assert_eq!(admitted["item"]["state"], "prepared");
     }
@@ -2279,7 +2420,7 @@ mod tests {
         seed(&state, &root);
         let calm = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Normal));
         state
-            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
             .unwrap();
         drop(calm);
 
@@ -2297,7 +2438,7 @@ mod tests {
         second["id"] = json!("run2");
         second["request_id"] = json!("prepare2");
         state
-            .request("runs.prepare_terminal", &second.to_string())
+            .request_from_app("runs.prepare_terminal", &second.to_string())
             .unwrap();
         drop(calm);
 
@@ -2336,18 +2477,18 @@ mod tests {
         let state = limited(&dir.path().join("profile.sqlite"), 1);
         seed(&state, &root);
         state
-            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
             .unwrap();
         // The store's refusal, for a checkout that needs no worktree.
         let mut elsewhere = prepare(&other);
         elsewhere["id"] = json!("elsewhere");
         elsewhere["request_id"] = json!("prepare-elsewhere");
         let store = state
-            .request("runs.prepare_terminal", &elsewhere.to_string())
+            .request_from_app("runs.prepare_terminal", &elsewhere.to_string())
             .unwrap_err();
         assert_eq!(store.code, "capacity_reached");
         let refused = state
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&root, "f00dcafe-1").to_string(),
             )
@@ -2398,7 +2539,7 @@ mod tests {
             input["provider"] = json!(provider);
             input["model_choice"] = choice;
             let refused = state
-                .request("runs.prepare_terminal", &input.to_string())
+                .request_from_app("runs.prepare_terminal", &input.to_string())
                 .unwrap_err();
             assert_eq!(
                 refused.code, "invalid_input",
@@ -2436,7 +2577,7 @@ mod tests {
         seed(&state, &root);
         let input = with_worktree(&root, "c0c0a123-q").to_string();
         std::thread::scope(|scope| {
-            let first = scope.spawn(|| state.request("runs.prepare_terminal", &input));
+            let first = scope.spawn(|| state.request_from_app("runs.prepare_terminal", &input));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while !started.exists() {
                 assert!(
@@ -2445,7 +2586,7 @@ mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            let retry = state.request("runs.prepare_terminal", &input);
+            let retry = state.request_from_app("runs.prepare_terminal", &input);
             let first = first.join().unwrap();
             let refusal =
                 retry.expect_err("a retry was handed a worktree whose setup was still running");
@@ -2489,7 +2630,7 @@ mod tests {
         let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
         let run = state
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&root, "deadc0de-h").to_string(),
             )
@@ -2514,7 +2655,7 @@ mod tests {
         let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
         let run = state
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&root, "abad1dea-c").to_string(),
             )
@@ -2545,7 +2686,7 @@ mod tests {
         let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
         let run = state
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&root, "abad1dea-p").to_string(),
             )
@@ -2575,7 +2716,7 @@ mod tests {
         let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
         let run = state
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&root, "5afe0001-k").to_string(),
             )
@@ -2615,7 +2756,7 @@ mod tests {
         seed(&state, &root);
         let folder = root.join("pkg/web");
         let prepared = state
-            .request("runs.prepare_terminal", &prepare(&folder).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&folder).to_string())
             .unwrap();
         assert_eq!(
             prepared["item"]["cwd"],
@@ -2631,7 +2772,7 @@ mod tests {
         again["request_id"] = json!("prepare-again");
         assert_eq!(
             state
-                .request("runs.prepare_terminal", &again.to_string())
+                .request_from_app("runs.prepare_terminal", &again.to_string())
                 .unwrap_err()
                 .code,
             "checkout_busy"
@@ -2646,7 +2787,7 @@ mod tests {
         managed["provider"] = json!("codex");
         managed["worktree"] = json!(false);
         let refused = state
-            .request("runs.prepare_managed", &managed.to_string())
+            .request_from_app("runs.prepare_managed", &managed.to_string())
             .unwrap_err();
         assert_eq!(refused.code, "unsupported_operation");
         // The folder is named in the platform's own separator.
@@ -2658,7 +2799,7 @@ mod tests {
         );
 
         let lane_run = state
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&folder, "feed0123-w").to_string(),
             )
@@ -2688,7 +2829,7 @@ mod tests {
         }));
         seed(&state, &root);
         let run = state
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&root, "0be00be0-o").to_string(),
             )
@@ -2705,7 +2846,7 @@ mod tests {
         );
         // A cancel of an attempt that never had its own worktree reports none.
         state
-            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
             .unwrap();
         let plain = cancel(&state, "run");
         assert_eq!(plain["item"]["state"], "cancelled");
@@ -2725,7 +2866,7 @@ mod tests {
         let mut cwds = Vec::new();
         for id in ["e1e1e1e1-x", "f2f2f2f2-y"] {
             let run = state
-                .request(
+                .request_from_app(
                     "runs.prepare_terminal",
                     &with_worktree(&root, id).to_string(),
                 )
@@ -2767,7 +2908,7 @@ mod tests {
         std::fs::create_dir_all(&squatter).unwrap();
         std::fs::write(squatter.join("keep.txt"), "mine").unwrap();
         let error = state
-            .request(
+            .request_from_app(
                 "runs.prepare_terminal",
                 &with_worktree(&root, "deadbeef-s").to_string(),
             )
@@ -2812,7 +2953,7 @@ mod tests {
         input["provider"] = json!("claude");
         input["model_choice"] = json!({"model": "opus"});
         let run = state
-            .request("runs.prepare_terminal", &input.to_string())
+            .request_from_app("runs.prepare_terminal", &input.to_string())
             .unwrap();
         assert_eq!(
             run["item"]["model_choice"],
@@ -2826,14 +2967,14 @@ mod tests {
         bad["provider"] = json!("codex");
         bad["model_choice"] = json!({"effort": "high"});
         let refused = state
-            .request("runs.prepare_terminal", &bad.to_string())
+            .request_from_app("runs.prepare_terminal", &bad.to_string())
             .unwrap_err();
         assert_eq!(refused.code, "invalid_input", "{}", refused.message);
         // A field the form does not know is refused by the parser, not dropped.
         bad["model_choice"] = json!({"temperature": "1"});
         assert_eq!(
             state
-                .request("runs.prepare_terminal", &bad.to_string())
+                .request_from_app("runs.prepare_terminal", &bad.to_string())
                 .unwrap_err()
                 .code,
             "invalid_input"
@@ -2901,7 +3042,7 @@ mod tests {
         let mut blocked = prepare(&root);
         blocked["worktree"] = json!(true);
         let refused = state
-            .request("runs.prepare_terminal", &blocked.to_string())
+            .request_from_app("runs.prepare_terminal", &blocked.to_string())
             .unwrap_err();
         assert_eq!(refused.code, "task_blocked", "{}", refused.message);
         assert!(refused.message.contains("blocker"), "{}", refused.message);
@@ -2930,7 +3071,7 @@ mod tests {
             )
             .unwrap();
         let unblocked = state
-            .request("runs.prepare_terminal", &prepare(&root).to_string())
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
             .unwrap();
         assert_eq!(unblocked["item"]["state"], "prepared");
     }
@@ -2964,7 +3105,7 @@ mod tests {
         let mut sub_gated = prepare(&root);
         sub_gated["require_subtasks_done"] = json!(true);
         let refused = state
-            .request("runs.prepare_terminal", &sub_gated.to_string())
+            .request_from_app("runs.prepare_terminal", &sub_gated.to_string())
             .unwrap_err();
         assert_eq!(refused.code, "subtasks_incomplete", "{}", refused.message);
 
@@ -3015,7 +3156,7 @@ mod tests {
         sub_gated["queue_id"] = json!("q-1");
         sub_gated["member_id"] = json!("m-1");
         let no_lease = state
-            .request("runs.prepare_terminal", &sub_gated.to_string())
+            .request_from_app("runs.prepare_terminal", &sub_gated.to_string())
             .unwrap_err();
         assert_eq!(
             no_lease.code, "queue_lease_required",
@@ -3036,7 +3177,7 @@ mod tests {
         with_lease["queue_id"] = json!("q-1");
         with_lease["member_id"] = json!("m-1");
         let run = state
-            .request("runs.prepare_terminal", &with_lease.to_string())
+            .request_from_app("runs.prepare_terminal", &with_lease.to_string())
             .unwrap();
         assert_eq!(run["item"]["state"], "prepared");
         let queue = state
@@ -3091,7 +3232,7 @@ mod tests {
         blocked["source_revision"] = json!(2);
         blocked["worktree"] = json!(true);
         let refused = state
-            .request("runs.prepare_terminal", &blocked.to_string())
+            .request_from_app("runs.prepare_terminal", &blocked.to_string())
             .unwrap_err();
         assert_eq!(refused.code, "preflight_conflict");
         assert!(
@@ -3110,14 +3251,14 @@ mod tests {
         overridden["source_revision"] = json!(2);
         overridden["override_conflicts"] = json!(true);
         let run = state
-            .request("runs.prepare_terminal", &overridden.to_string())
+            .request_from_app("runs.prepare_terminal", &overridden.to_string())
             .unwrap();
         assert_eq!(run["item"]["state"], "prepared");
 
         // 3. Replaying the same request_id remains idempotent even without override_conflicts.
         overridden["override_conflicts"] = json!(false);
         let replayed = state
-            .request("runs.prepare_terminal", &overridden.to_string())
+            .request_from_app("runs.prepare_terminal", &overridden.to_string())
             .unwrap();
         assert_eq!(replayed["item"]["id"], "run-override");
     }
@@ -3169,7 +3310,7 @@ mod tests {
         inferred_req["source_revision"] = json!(2);
         inferred_req["worktree"] = json!(true);
         let err = state
-            .request("runs.prepare_terminal", &inferred_req.to_string())
+            .request_from_app("runs.prepare_terminal", &inferred_req.to_string())
             .unwrap_err();
         assert_eq!(err.code, "preflight_conflict");
         assert!(
@@ -3200,7 +3341,7 @@ mod tests {
         unscoped_req["source_revision"] = json!(3);
         unscoped_req["worktree"] = json!(true);
         let unscoped_err = state
-            .request("runs.prepare_terminal", &unscoped_req.to_string())
+            .request_from_app("runs.prepare_terminal", &unscoped_req.to_string())
             .unwrap_err();
         assert_eq!(unscoped_err.code, "preflight_conflict");
         assert!(
@@ -3235,13 +3376,13 @@ mod tests {
         unscoped["source_revision"] = json!(2);
         unscoped["worktree"] = json!(true);
         let degraded_err = state
-            .request("runs.prepare_terminal", &unscoped.to_string())
+            .request_from_app("runs.prepare_terminal", &unscoped.to_string())
             .unwrap_err();
         assert_eq!(degraded_err.code, "preflight_degraded");
 
         unscoped["override_conflicts"] = json!(true);
         let ok = state
-            .request("runs.prepare_terminal", &unscoped.to_string())
+            .request_from_app("runs.prepare_terminal", &unscoped.to_string())
             .unwrap();
         assert_eq!(ok["item"]["state"], "prepared");
 
@@ -3251,7 +3392,7 @@ mod tests {
         bad["id"] = json!("run-nongit");
         bad["request_id"] = json!("req-nongit");
         let bad_err = state
-            .request("runs.prepare_terminal", &bad.to_string())
+            .request_from_app("runs.prepare_terminal", &bad.to_string())
             .unwrap_err();
         assert_eq!(bad_err.code, "repository_unavailable");
     }
@@ -3295,7 +3436,7 @@ mod tests {
 
         let input = with_worktree(&root, "f00dcafe-9");
         let prepared = state
-            .request("runs.prepare_terminal", &input.to_string())
+            .request_from_app("runs.prepare_terminal", &input.to_string())
             .unwrap();
         assert_eq!(prepared["item"]["state"], "prepared");
         let canonical = std::fs::canonicalize(&root).unwrap();
@@ -3330,7 +3471,7 @@ mod tests {
         // `run:sym-run-1` as an AgentLaneClaim carrying `claimed_symbols`.
         let input = with_worktree(&root, "sym-run-1");
         let prepared = state
-            .request("runs.prepare_terminal", &input.to_string())
+            .request_from_app("runs.prepare_terminal", &input.to_string())
             .unwrap();
         assert_eq!(prepared["item"]["state"], "prepared");
 
@@ -3377,7 +3518,7 @@ mod tests {
 
         // Cancelling the run releases `run:sym-run-1` from agent_bus.
         let cancelled = state
-            .request(
+            .request_from_app(
                 "runs.cancel",
                 &json!({
                     "id": "sym-run-1",

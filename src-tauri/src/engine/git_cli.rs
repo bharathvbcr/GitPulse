@@ -439,7 +439,7 @@ fn is_hfs_ignorable(c: char) -> bool {
 /// git's own `is_git_directory` test: a `HEAD` file, an `objects` directory and
 /// a `refs` directory. Symlinks are not followed for `objects` and `refs`,
 /// which git requires to be real directories in a gitdir it creates.
-fn is_git_directory(dir: &Path) -> bool {
+pub(crate) fn is_git_directory(dir: &Path) -> bool {
     // A symlink is the entry itself, not the directory it names: moving or
     // deleting a link whose target is a gitdir never touches the gitdir.
     if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -1061,6 +1061,8 @@ fn git_command_with_env(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(dir) = repo {
+        #[cfg(test)]
+        crate::harness::same_folder::started(args, dir);
         cmd.current_dir(dir);
     }
     cmd

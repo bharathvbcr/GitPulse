@@ -237,8 +237,7 @@ pub async fn cmd_restore_file_from_commit(
         let _dest = crate::engine::git_cli::sandbox_join(&repo, &file_path)?;
         let argv_owned =
             GitWriter::restore_file_from_commit_argv(&commit_id, &file_path, use_parent)?;
-        let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-        let cmd_policy = guard(&repo_path, &argv)?;
+        let cmd_policy = guard_argv(&repo_path, &argv_owned.line())?;
         let file_policy = guard_file(&repo_path, &file_path, "modify")?;
         let policy = strictest_verdict(cmd_policy, file_policy);
         let output = GitWriter::restore_file_from_commit(

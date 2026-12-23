@@ -233,8 +233,10 @@ pub(crate) fn stash_create_with_gate(
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    gate(&HostCommand::git(["stash", "create"]).args())?;
-    stash_create_in(&repo)
+    HostCommand::git(["stash", "create"])
+        .args()
+        .judged_in(&repo, gate)?
+        .run(|repo, _| stash_create_in(repo))
 }
 
 /// Applies an anonymous or stack stash commit `oid` into `worktree_path` with
@@ -249,7 +251,7 @@ pub fn apply_oid(worktree_path: &str, oid: &str) -> Result<(), CommandError> {
 pub(crate) fn apply_oid_with_gate(
     worktree_path: &str,
     oid: &str,
-    mut gate: crate::engine::worktree::GitWriteGate<'_>,
+    gate: crate::engine::worktree::GitWriteGate<'_>,
 ) -> Result<(), StashApplyError> {
     let worktree = validate_repo(worktree_path)?;
     validate_oid(oid)?;
@@ -268,11 +270,10 @@ pub(crate) fn apply_oid_with_gate(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let apply = HostCommand::git(["stash", "apply", "--index"]).stash_entry(oid);
-    gate(&apply.args())?;
-    match git_text(&worktree, &apply.args()) {
+    match apply.args().judged_in(&worktree, gate)?.run(git_text) {
         Ok(_) => Ok(()),
         Err(apply_err) => {
-            let rollback_err = rollback_clean_worktree(&worktree, &mut gate);
+            let rollback_err = rollback_clean_worktree(&worktree, gate);
             if let Err(rb) = rollback_err {
                 return Err(StashApplyError::RollbackFailed(format!(
                     "Applying stash {oid} failed ({}); resetting the target worktree also failed ({}).",
@@ -292,10 +293,13 @@ fn rollback_clean_worktree(
     worktree: &Path,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<(), CommandError> {
-    gate(&GateArgv::plain_args(&["reset", "--hard", "HEAD"]))?;
-    git_text(worktree, &["reset", "--hard", "HEAD"])?;
-    gate(&HostCommand::git(["clean", "-fd"]).args())?;
-    git_text(worktree, &["clean", "-fd"])?;
+    GateArgv::plain_args(&["reset", "--hard", "HEAD"])
+        .judged_in(worktree, gate)?
+        .run(git_text)?;
+    HostCommand::git(["clean", "-fd"])
+        .args()
+        .judged_in(worktree, gate)?
+        .run(git_text)?;
     let residual = git_text(
         worktree,
         &["status", "--porcelain", "--untracked-files=normal"],
@@ -402,18 +406,19 @@ pub fn action_argv(action: StashAction, selector: &str, oid: &str) -> HostComman
 /// Applies, pops, or drops the entry at `index`, which the caller asserts
 /// currently holds `expected_oid`.
 ///
-/// `judge` sees the exact argv about to run and is called under the repository
-/// lock, after the index has been re-verified — so the gate cannot approve a
-/// line computed from a stack that has since moved.
+/// `judge` sees every argv about to run, before the first of them, and is
+/// called under the repository lock, after the index has been re-verified — so
+/// the gate cannot approve a line computed from a stack that has since moved.
+/// The verdict returned is the last one.
 pub fn run_action_with<J, V>(
     repo_path: &str,
     action: StashAction,
     index: usize,
     expected_oid: &str,
-    judge: J,
+    mut judge: J,
 ) -> Result<(V, String), CommandError>
 where
-    J: FnOnce(&GateArgv<'_>) -> Result<V, CommandError>,
+    J: FnMut(&GateArgv<'_>) -> Result<V, CommandError>,
 {
     let repo = validate_repo(repo_path)?;
     validate_oid(expected_oid)?;
@@ -453,18 +458,28 @@ where
         )));
     }
 
-    let argv = action_argv(action, &entry.selector, &entry.oid);
-    let verdict = judge(&argv.line())?;
-    let output = match action {
-        StashAction::Apply => git_text(repo.as_path(), &argv.args())?,
-        StashAction::Drop => {
-            let output = git_text(repo.as_path(), &argv.args())?;
-            verify_dropped_entry(repo.as_path(), action, &entry.oid, &output)?;
-            output
+    let argv = |action| action_argv(action, &entry.selector, &entry.oid);
+    match action {
+        StashAction::Apply => {
+            let apply = argv(StashAction::Apply);
+            let verdict = judge(&apply.line())?;
+            Ok((verdict, git_text(repo.as_path(), &apply.args())?))
         }
-        StashAction::Pop => pop_entry(repo.as_path(), index, entry)?,
-    };
-    Ok((verdict, output))
+        StashAction::Drop => {
+            let drop = argv(StashAction::Drop);
+            let verdict = judge(&drop.line())?;
+            let output = git_text(repo.as_path(), &drop.args())?;
+            verify_dropped_entry(repo.as_path(), action, &entry.oid, &output)?;
+            Ok((verdict, output))
+        }
+        StashAction::Pop => {
+            let (apply, drop) = (argv(StashAction::Apply), argv(StashAction::Drop));
+            judge(&apply.line())?;
+            let verdict = judge(&drop.line())?;
+            let output = pop_entry(repo.as_path(), index, entry, &apply, &drop)?;
+            Ok((verdict, output))
+        }
+    }
 }
 
 /// `git stash pop`, done as the two steps it is, each bound to the confirmed
@@ -483,9 +498,14 @@ where
 ///    one, or it is stored back and the error says the confirmed changes were
 ///    applied.
 ///
-/// The gate judges the line the user confirmed (`git stash pop <selector>`);
-/// together the two steps are exactly its effect.
-fn pop_entry(repo: &Path, index: usize, entry: &StashEntry) -> Result<String, CommandError> {
+/// The gate has judged both lines, `apply` and `drop`.
+fn pop_entry(
+    repo: &Path,
+    index: usize,
+    entry: &StashEntry,
+    apply: &HostCommand,
+    drop: &HostCommand,
+) -> Result<String, CommandError> {
     let held = git_text(repo, &["rev-parse", "--verify", "--quiet", &entry.selector])
         .map(|text| text.trim().to_string())
         .unwrap_or_default();
@@ -495,8 +515,8 @@ fn pop_entry(repo: &Path, index: usize, entry: &StashEntry) -> Result<String, Co
              {STALE_STACK_HINT}"
         )));
     }
-    let applied = git_text(repo, &["stash", "apply", &entry.oid])?;
-    let dropped = git_text(repo, &["stash", "drop", &entry.selector]).map_err(|e| {
+    let applied = git_text(repo, &apply.args())?;
+    let dropped = git_text(repo, &drop.args()).map_err(|e| {
         e.wrap(|e| {
             format!(
                 "The stash entry {} was applied but could not be dropped, so it is still on the \
@@ -998,6 +1018,48 @@ mod tests {
             assert_eq!(oids(path), vec![intruder, confirmed]);
         }
 
+        /// A pop is two commands, and both are asked about before the first.
+        #[test]
+        fn a_pop_runs_the_two_lines_that_were_judged() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            stash_of(path, "mine", "mine");
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+            let repo = path.to_str().unwrap();
+            let mut asked = 0;
+            run_action_with(repo, StashAction::Pop, 0, &oid, |_| {
+                asked += 1;
+                if asked == 2 {
+                    Err("no".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(
+                std::fs::read_to_string(path.join("a.txt")).unwrap(),
+                "base",
+                "applied although the second line was refused"
+            );
+
+            let (popped, seen) = crate::harness::same_folder::during(|| {
+                run_action_with(repo, StashAction::Pop, 0, &oid, |argv| {
+                    crate::harness::same_folder::allowed(&argv.full()[1..]);
+                    Ok(())
+                })
+            });
+            popped.unwrap();
+            seen.assert_only_what_was_allowed_ran();
+            assert_eq!(
+                seen.allowed,
+                [
+                    format!("stash apply {oid}"),
+                    "stash drop stash@{0}".to_string()
+                ]
+            );
+            assert!(oids(path).is_empty());
+        }
+
         #[test]
         fn an_unraced_drop_still_succeeds() {
             let dir = tempfile::tempdir().expect("temp repo");
@@ -1135,6 +1197,55 @@ mod tests {
                 before_stack,
                 "source stash stack stays untouched"
             );
+        }
+
+        /// The gate is made for one repository, and these commands run in another
+        /// checkout. Each is judged for the checkout it runs in, the rollback too.
+        #[test]
+        fn a_stash_is_judged_for_the_checkout_it_runs_in() {
+            const ANCHOR: &str = "/the/repository/the/gate/was/made/for";
+            let dir = repo_with_base();
+            let path = dir.path();
+            let base_oid = git(path, &["rev-parse", "HEAD"]);
+            let same = |judged: &str, ran: &Path| {
+                assert_eq!(
+                    std::fs::canonicalize(judged).unwrap(),
+                    std::fs::canonicalize(ran).unwrap()
+                );
+            };
+
+            std::fs::write(path.join("a.txt"), "edit on a\n").unwrap();
+            let refused = stash_create_with_gate(path.to_str().unwrap(), &mut |argv| {
+                same(argv.root(ANCHOR).unwrap(), path);
+                Err("refused by the fixture".into())
+            })
+            .expect_err("a refused snapshot is not made");
+            assert_eq!(refused.message(), "refused by the fixture");
+            let oid = stash_create(path.to_str().unwrap())
+                .expect("stash create")
+                .expect("stash oid");
+            git(path, &["checkout", "--", "a.txt"]);
+
+            let parent = tempfile::tempdir().expect("lane parent");
+            let lane = parent.path().join("lane");
+            let lane_str = lane.to_str().unwrap();
+            git(
+                path,
+                &["worktree", "add", "-b", "lane", lane_str, &base_oid],
+            );
+            crate::test_support::trust_repo(&lane);
+            std::fs::write(lane.join("a.txt"), "another edit\n").unwrap();
+            git(&lane, &["add", "a.txt"]);
+            git(&lane, &["commit", "-m", "diverge"]);
+
+            let mut judged = Vec::new();
+            apply_oid_with_gate(lane_str, &oid, &mut |argv| {
+                same(argv.root(ANCHOR).unwrap(), &lane);
+                judged.push(argv[0].to_string());
+                Ok(())
+            })
+            .expect_err("the edits conflict");
+            assert_eq!(judged, ["stash", "reset", "clean"]);
         }
 
         #[test]

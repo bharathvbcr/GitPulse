@@ -35,12 +35,32 @@ pub(super) fn guard(
     crate::harness::guard_command(repo_path, argv)
 }
 
-/// [`guard`] for the words a gate closure was handed.
+/// Proof that a person acted in the desktop app. Only this layer makes one, and
+/// only the app's own window reaches this layer: phones, runners, MCP and the
+/// hooks each have their own way in. It lets a command Waylode built be marked
+/// as Waylode's own ([`crate::harness::HostRoute`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppAction(());
+
+/// The route of a command run because a person clicked something.
+pub(super) fn app_route() -> crate::harness::HostRoute {
+    crate::harness::HostRoute::App(AppAction(()))
+}
+
+/// The app's route, for a test outside this layer that stands in for a click.
+#[cfg(test)]
+pub(crate) fn test_app_route() -> crate::harness::HostRoute {
+    app_route()
+}
+
+/// [`guard`] for the words a gate closure was handed. A command Waylode built is
+/// marked as its own; plain words are judged exactly as [`guard`] judges them.
 pub(super) fn guard_argv(
     repo_path: &str,
     argv: &crate::harness::GateArgv<'_>,
 ) -> Result<crate::harness::PolicyVerdict, String> {
-    guard(repo_path, &argv.full())
+    crate::engine::process::mark_user_action(repo_path);
+    app_route().guard(repo_path, argv)
 }
 
 /// [`guard`] for a file write the user clicked: a save, a discard, a conflict

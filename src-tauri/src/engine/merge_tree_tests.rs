@@ -259,6 +259,48 @@ fn a_clean_sibling_checkout_of_the_target_follows_the_ref() {
     assert_eq!(symbolic_head(&sibling), "refs/heads/integ");
 }
 
+/// The commands that move a checkout after the ref are judged for that checkout,
+/// whichever one it is, and the rest for the repository.
+#[test]
+fn a_checkout_is_brought_along_under_its_own_name() {
+    let judged = |repo: &Path, lane: &Path, target: &str| {
+        let mut asked: Vec<(String, std::path::PathBuf)> = Vec::new();
+        let result = merge(repo, lane, target, false, &mut |argv: &GateArgv<'_>| {
+            let root = argv.root(repo.to_str().unwrap()).unwrap();
+            asked.push((argv[0].to_string(), Path::new(root).canonicalize().unwrap()));
+            Ok(())
+        })
+        .unwrap();
+        assert!(result.checkout_advanced, "{result:?}");
+        asked
+    };
+    let expect = |asked: Vec<(String, std::path::PathBuf)>, repo: &Path, checkout: &Path| {
+        let (repo, checkout) = (
+            repo.canonicalize().unwrap(),
+            checkout.canonicalize().unwrap(),
+        );
+        for moves in ["update-index", "read-tree"] {
+            assert!(asked.iter().any(|(verb, _)| verb == moves), "{asked:?}");
+        }
+        for (verb, root) in &asked {
+            let follows = matches!(verb.as_str(), "update-index" | "read-tree");
+            assert_eq!(
+                root,
+                if follows { &checkout } else { &repo },
+                "{verb}: {asked:?}"
+            );
+        }
+    };
+    let (dir, lane) = lane_fixture();
+    expect(
+        judged(dir.path(), lane.path(), "main"),
+        dir.path(),
+        dir.path(),
+    );
+    let (dir, _sibling_dir, sibling, _lane_dir, lane) = sibling_fixture();
+    expect(judged(dir.path(), &lane, "integ"), dir.path(), &sibling);
+}
+
 #[test]
 fn a_dirty_sibling_checkout_of_the_target_refuses_and_is_untouched() {
     let (dir, _sibling_dir, sibling, _lane_dir, lane) = sibling_fixture();
@@ -1202,4 +1244,114 @@ fn scratch_pooled_and_detached_checkouts_resolve_quarantined_commit_without_migr
         .is_err(),
         "quarantined commit must remain absent from main ODB after drop"
     );
+}
+
+/// Resetting the pooled checkout discards what is in it, so each of the three
+/// commands is judged for that checkout and never for the repository.
+#[test]
+fn the_pooled_checkout_is_reset_under_its_own_name() {
+    let (dir, _lane) = lane_fixture();
+    let repo = dir.path();
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let mut asked: Vec<(String, String)> = Vec::new();
+    for _ in 0..2 {
+        crate::engine::merge_tree::verify_in_scratch(
+            repo,
+            &head,
+            &mut |_, _| Ok(()),
+            &mut |argv: &GateArgv<'_>| {
+                let root = argv.root(repo.to_str().unwrap()).unwrap();
+                asked.push((argv.join(" "), root.replace('\\', "/")));
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    let pool = "/gitpulse/verify-scratch/worktree";
+    let [add, clean, read_tree, update_ref] = asked.as_slice() else {
+        panic!("{asked:?}");
+    };
+    assert!(add.0.starts_with("worktree add --detach "), "{add:?}");
+    assert!(!add.1.ends_with(pool), "{add:?}");
+    for (reset, starts) in [
+        (clean, "clean -fdx"),
+        (read_tree, "read-tree --reset -u"),
+        (update_ref, "update-ref --no-deref HEAD"),
+    ] {
+        assert!(reset.0.starts_with(starts), "{reset:?}");
+        assert!(reset.1.ends_with(pool), "{reset:?}");
+    }
+}
+
+/// The code a merge is checked with runs in the scratch folder and can put a
+/// link to somebody's checkout there. Nothing follows it.
+#[cfg(unix)]
+#[test]
+fn a_link_left_by_the_checked_code_is_not_followed() {
+    use crate::engine::merge_tree::verify_in_scratch_with_free_space;
+    use crate::sysload::{Reading, LOW_DISK_FLOOR};
+    let (dir, lane) = lane_fixture();
+    let repo = dir.path();
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let unsaved = lane.path().join("unsaved.txt");
+    std::fs::write(&unsaved, "unsaved\n").unwrap();
+    let lane_head = git(lane.path(), &["rev-parse", "HEAD"]);
+    let link = |scratch: &Path| {
+        std::fs::rename(scratch, scratch.with_extension("aside")).unwrap();
+        std::os::unix::fs::symlink(lane.path(), scratch).unwrap();
+    };
+    let intact = || {
+        assert_eq!(std::fs::read_to_string(&unsaved).unwrap(), "unsaved\n");
+        assert_eq!(git(lane.path(), &["rev-parse", "HEAD"]), lane_head);
+    };
+
+    // The folder made for one check, removed by force afterwards.
+    let mut scratch_was = PathBuf::new();
+    let refused = verify_in_scratch_with_free_space(
+        repo,
+        &head,
+        Some(&mut |scratch: &Path, _: &str| {
+            scratch_was = scratch.to_path_buf();
+            link(scratch);
+            Ok(())
+        }),
+        &mut allow_all,
+        |_| Reading::Value(LOW_DISK_FLOOR - 1),
+    );
+    assert!(
+        refused.is_err(),
+        "a scratch folder that is left is reported"
+    );
+    intact();
+    std::fs::remove_file(&scratch_was).unwrap();
+    std::fs::remove_dir_all(scratch_was.with_extension("aside")).unwrap();
+
+    // The pooled one, cleaned and reset before the next check.
+    let plenty = |_: &Path| Reading::Value(u64::MAX);
+    verify_in_scratch_with_free_space(
+        repo,
+        &head,
+        Some(&mut |scratch: &Path, _: &str| {
+            link(scratch);
+            Ok(())
+        }),
+        &mut allow_all,
+        plenty,
+    )
+    .unwrap();
+    verify_in_scratch_with_free_space(
+        repo,
+        &head,
+        Some(&mut |scratch: &Path, _: &str| {
+            assert_ne!(
+                scratch.canonicalize().unwrap(),
+                lane.path().canonicalize().unwrap()
+            );
+            Ok(())
+        }),
+        &mut allow_all,
+        plenty,
+    )
+    .unwrap();
+    intact();
 }

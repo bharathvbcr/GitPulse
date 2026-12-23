@@ -1015,7 +1015,9 @@ mod tests {
 
     #[cfg(unix)]
     fn real_gate(repo: &str, argv: &GateArgv<'_>) -> Result<(), String> {
-        crate::harness::guard_argv(repo, argv).map(|_| ())
+        crate::harness::host_route::app_route_for_tests()
+            .guard(repo, argv)
+            .map(|_| ())
     }
 
     #[cfg(unix)]

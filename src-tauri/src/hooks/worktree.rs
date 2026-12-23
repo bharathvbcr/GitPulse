@@ -96,7 +96,8 @@ use crate::engine::worktree::{
 };
 use crate::engine::worktree_undo::{undo_new_worktree, MadeWorktree};
 use crate::engine::GitWriter;
-use crate::harness::{GateArgv, HostCommand, PolicyVerdict};
+use crate::harness::host_route::HookRoute;
+use crate::harness::{GateArgv, HostCommand, HostRoute, PolicyVerdict};
 
 /// The subcommand registered for `WorktreeCreate`.
 pub const CREATE: &str = "worktree-create";
@@ -211,6 +212,16 @@ impl Finished {
     }
 }
 
+/// Proof that this process is answering Claude Code's worktree hook. Only this
+/// module makes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HookCreate(());
+
+#[cfg(test)]
+pub(crate) fn hook_create_for_tests() -> HookCreate {
+    HookCreate(())
+}
+
 /// The command gate as these hooks are handed it: the repository and the argv
 /// (program first), answering with the recorded verdict.
 pub(crate) type Gate<'a> =
@@ -224,13 +235,24 @@ pub fn run(subcommand: &str, input: &HookInput) -> Finished {
     let subcommand = subcommand.to_string();
     let input = input.clone();
     run_within(budget, &PANIC_EXIT, move |progress| {
-        let gate: Gate<'_> = &|repo, argv| crate::harness::judge_command(repo, &argv.full());
-        match subcommand.as_str() {
-            CREATE => create(&input, gate, progress),
-            REMOVE => remove(&input, gate, progress),
-            other => Finished::failed(Vec::new(), format!("{other} is not a worktree hook")),
-        }
+        answer(&subcommand, &input, progress)
     })
+}
+
+/// One subcommand, on the gate it is judged by.
+fn answer(subcommand: &str, input: &HookInput, progress: &AtomicI32) -> Finished {
+    // Marked: the name and the path in these commands are ones Waylode
+    // chose and checked, never text from the payload.
+    let route = HostRoute::Hook(HookRoute::new(HookCreate(())));
+    let unmarked: Gate<'_> = &|repo, argv| crate::harness::judge_command(repo, &argv.full());
+    let gate: Gate<'_> = &|repo, argv| route.judge(repo, argv);
+    match subcommand {
+        CREATE => create(input, gate, progress),
+        // A person or a session asked for this one and may be wrong about
+        // what is in it, so it is judged as anyone's removal is.
+        REMOVE => remove(input, unmarked, progress),
+        other => Finished::failed(Vec::new(), format!("{other} is not a worktree hook")),
+    }
 }
 
 /// `work` on its own thread, abandoned at `budget`. Abandoning it is safe

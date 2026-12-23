@@ -432,26 +432,21 @@ impl Default for StashSaveOptions {
 
 impl StashSaveOptions {
     /// The argv, program included, that the gate judges and the writer runs.
-    pub fn argv(&self, message: Option<&str>) -> Vec<String> {
-        let mut argv: Vec<String> = vec!["git".into(), "stash".into(), "push".into()];
-        if self.include_untracked {
-            argv.push("-u".into());
-        }
-        if self.keep_index {
-            argv.push("--keep-index".into());
-        }
+    pub fn argv(&self, message: Option<&str>) -> HostCommand {
+        let mut argv = HostCommand::git(["stash", "push"])
+            .word_if(self.include_untracked, "-u")
+            .word_if(self.keep_index, "--keep-index");
         if let Some(message) = message {
-            argv.extend(["-m".into(), message.into()]);
+            argv = argv.text_for("-m", message);
         }
         if !self.paths.is_empty() {
-            argv.push("--".into());
+            argv = argv.word("--");
             let mut seen = HashSet::new();
-            argv.extend(
-                self.paths
-                    .iter()
-                    .filter(|path| seen.insert(path.as_str()))
-                    .map(|path| format!(":(literal){path}")),
-            );
+            for path in &self.paths {
+                if seen.insert(path.as_str()) {
+                    argv = argv.literal_path(path);
+                }
+            }
         }
         argv
     }
@@ -1139,7 +1134,7 @@ pub enum IdentityScope {
 }
 
 impl IdentityScope {
-    fn flag(self) -> &'static str {
+    pub(crate) fn flag(self) -> &'static str {
         match self {
             IdentityScope::Repo => "--local",
             IdentityScope::Global => "--global",
@@ -1806,7 +1801,7 @@ impl GitWriter {
     pub fn delete_path(
         repo_path: &str,
         path: &str,
-        gate: impl FnOnce(&[Vec<String>]) -> Result<(), CommandError>,
+        gate: impl FnOnce(&[HostCommand]) -> Result<(), CommandError>,
     ) -> Result<DeleteOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
@@ -1825,20 +1820,12 @@ impl GitWriter {
         let spec = literal_paths(&repo, &[path.to_string()])?.remove(0);
         let tracked = Self::tracked_count(&repo, path)?;
         let untracked = Self::untracked_count(&repo, &spec)?;
-        let mut plan: Vec<Vec<String>> = Vec::new();
+        let mut plan: Vec<HostCommand> = Vec::new();
         if tracked > 0 {
-            plan.push(
-                ["git", "rm", "-r", "-q", "--", spec.as_str()]
-                    .map(String::from)
-                    .to_vec(),
-            );
+            plan.push(HostCommand::git(["rm", "-r", "-q", "--"]).pathspec(&spec));
         }
         if untracked > 0 {
-            plan.push(
-                ["git", "clean", "-f", "-d", "-q", "--", spec.as_str()]
-                    .map(String::from)
-                    .to_vec(),
-            );
+            plan.push(HostCommand::git(["clean", "-f", "-d", "-q", "--"]).pathspec(&spec));
         }
         if plan.is_empty() {
             return Err(format!(
@@ -2241,15 +2228,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     /// The argv pair [`Self::set_identity`] runs, program included. Shared
     /// with the command gate so the judged lines are the lines that run.
-    pub fn identity_argv(scope: IdentityScope, name: &str, email: &str) -> [Vec<String>; 2] {
-        let line = |key: &str, value: &str| {
-            vec![
-                "git".to_string(),
-                "config".to_string(),
-                scope.flag().to_string(),
-                key.to_string(),
-                value.to_string(),
-            ]
+    pub fn identity_argv(scope: IdentityScope, name: &str, email: &str) -> [HostCommand; 2] {
+        let line = |key: &'static str, value: &str| {
+            HostCommand::git(["config"])
+                .word(scope.flag())
+                .word(key)
+                .setting(value)
         };
         [line("user.name", name), line("user.email", email)]
     }
@@ -4095,6 +4079,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .collect()
     }
 
+    /// [`Self::commit_graph_write_argv`] for the gate.
+    pub(crate) fn commit_graph_write_command() -> HostCommand {
+        HostCommand::literals(&COMMIT_GRAPH_WRITE_ARGV)
+    }
+
     /// The preview of a commit-graph write: the exact argv, the common
     /// directory it writes under, and the state that makes it worth running.
     /// Refused (nothing to confirm) unless
@@ -4582,25 +4571,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
     }
 
     /// Exact argv [`Self::set_repo_config_value`] runs, shared with the policy gate.
-    pub fn set_repo_config_argv(key: &str, value: &str) -> Vec<String> {
-        vec![
-            "git".to_string(),
-            "config".to_string(),
-            "--local".to_string(),
-            key.to_string(),
-            value.to_string(),
-        ]
+    pub fn set_repo_config_argv(key: &str, value: &str) -> HostCommand {
+        HostCommand::git(["config", "--local"])
+            .setting(key)
+            .setting(value)
     }
 
     /// Exact argv [`Self::unset_repo_config_value`] runs, shared with the policy gate.
-    pub fn unset_repo_config_argv(key: &str) -> Vec<String> {
-        vec![
-            "git".to_string(),
-            "config".to_string(),
-            "--local".to_string(),
-            "--unset-all".to_string(),
-            key.to_string(),
-        ]
+    pub fn unset_repo_config_argv(key: &str) -> HostCommand {
+        HostCommand::git(["config", "--local", "--unset-all"]).setting(key)
     }
 
     /// Effective Git configuration entries for the keys the panel edits
@@ -5361,25 +5340,18 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commit_id: &str,
         file_path: &str,
         parent: bool,
-    ) -> Result<Vec<String>, CommandError> {
+    ) -> Result<HostCommand, CommandError> {
         validate_oid(commit_id)?;
         if file_path.is_empty() || file_path.contains('\0') {
             return Err("Invalid file path".into());
         }
-        let source = if parent {
-            format!("{commit_id}^")
+        let restore = HostCommand::git(["restore", "--source"]);
+        let restore = if parent {
+            restore.first_parent_of(commit_id)
         } else {
-            commit_id.to_string()
+            restore.oid(commit_id)
         };
-        let spec = format!(":(literal){file_path}");
-        Ok(vec![
-            "git".to_string(),
-            "restore".to_string(),
-            "--source".to_string(),
-            source,
-            "--".to_string(),
-            spec,
-        ])
+        Ok(restore.word("--").literal_path(file_path))
     }
 
     /// Restores a single file's working-tree content from `commit_id` (or from
@@ -6058,10 +6030,15 @@ fn keep_commit_made_since_landing(
     }
     // Not the name of a backup of the landed commit, which may be a second old.
     let label = format!("{branch}-after-landing");
-    let kept = match crate::engine::worktree::create_branch_backup_ref(repo, &label, deleted) {
-        Ok(kept) => format!("is kept at {kept}"),
-        Err(why) => format!("could not be kept under a name: {}", why.into_message()),
-    };
+    // Not asked about: the delete that was judged has happened, and a refusal
+    // here would only lose the commit's name.
+    let kept =
+        match crate::engine::worktree::create_branch_backup_ref(repo, &label, deleted, &mut |_| {
+            Ok(())
+        }) {
+            Ok(kept) => format!("is kept at {kept}"),
+            Err(why) => format!("could not be kept under a name: {}", why.into_message()),
+        };
     Some(format!(
         "{branch} was deleted at a commit made after the one that landed. That commit {kept}. To get the branch back, run: git branch {branch} {deleted}"
     ))
@@ -6401,10 +6378,8 @@ impl GitWriter {
     /// Git's argv for opening the configured external merge tool on one file.
     /// The command judges this line and [`Self::launch_mergetool`] spawns it, so
     /// the judged line is the run line.
-    pub fn launch_mergetool_argv(file_path: &str) -> Vec<String> {
-        ["git", "mergetool", "--no-prompt", "--", file_path]
-            .map(String::from)
-            .to_vec()
+    pub fn launch_mergetool_argv(file_path: &str) -> HostCommand {
+        HostCommand::git(["mergetool", "--no-prompt", "--"]).path(file_path)
     }
 
     /// Validates `repo_path` and `file_path`, verifies `merge.tool` is configured,
@@ -6481,33 +6456,34 @@ impl GitWriter {
 
             let kept = stages.contains(&target_stage);
             plan.push((literal_path, kept));
-            if kept { &mut keep } else { &mut remove }.push(raw_path.to_string());
+            if kept { &mut keep } else { &mut remove }.push(literal_path.clone());
         }
         if plan.is_empty() {
             return Err("None of the selected files is in a conflicted (unmerged) state".into());
         }
 
-        let checkout = ["checkout", side_flag, "--"];
-        let add = ["add", "--"];
-        let rm = ["rm", "-f", "--"];
+        let checkout: [&'static str; 3] = ["checkout", side_flag, "--"];
+        let add: [&'static str; 2] = ["add", "--"];
+        let rm: [&'static str; 3] = ["rm", "-f", "--"];
         // git runs once per path, so one path's failure is that path's alone.
         // The gate judges the same subcommand and flags over the same files,
         // in bounded lines, and every line before the first write. It is given
-        // plain paths, as the checkout line is: it reads a removal's operand as
-        // a file name and refuses the colon in `:(literal)`. The prefix only
-        // stops git from reading `*` as a pattern, so git never touches more
-        // than the line that was judged.
+        // the paths as git gets them, `:(literal)` included: a file named
+        // `.e*` is judged as that file, not as a pattern.
         for (verb, selected, most) in [
             (&add[..], &keep, MAX_INDEX_CHUNK_PATHS),
             (&rm[..], &remove, MAX_GATED_DISCARD_PATHS),
         ] {
-            let prefix: Vec<String> = std::iter::once("git")
-                .chain(verb.iter().copied())
-                .map(String::from)
-                .collect();
+            let opening: Vec<&'static str> =
+                std::iter::once("git").chain(verb.iter().copied()).collect();
             for part in selected.chunks(most) {
-                for line in index_chunks(&prefix, part) {
-                    gate(&GateArgv::plain_line(&Self::argv_refs(&line)))?;
+                for paths in index_chunks(&[], part) {
+                    let line = paths
+                        .iter()
+                        .fold(HostCommand::literals(&opening), |line, path| {
+                            line.pathspec(path)
+                        });
+                    gate(&line.line())?;
                 }
             }
         }
@@ -6705,6 +6681,78 @@ fn validate_push_branch(name: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// A planned push that forces, as a command Waylode may vouch for: only one
+/// that names its remote and one branch, and never a branch that is protected.
+/// `None` for every other push, which is then judged on its words alone.
+pub(crate) fn force_push_command(repo: &Path, args: &[String]) -> Option<HostCommand> {
+    let rest = args.strip_prefix(&["push".to_string()])?;
+    let rest = rest.strip_prefix(&FORCE_PUSH_FLAGS.map(String::from))?;
+    let (track, rest) = match rest.split_first() {
+        Some((first, rest)) if first == "-u" => (true, rest),
+        _ => (false, rest),
+    };
+    let [remote, branch] = rest else {
+        return None;
+    };
+    // `heads/main` is main to git, so a name that starts with a ref namespace
+    // is no plain branch. A configuration that cannot be read protects it.
+    let namespace = branch.split('/').next().unwrap_or_default();
+    let protected = matches!(branch.as_str(), "main" | "master" | "HEAD")
+        // A name may start with `+`, and in a push that is not part of the name.
+        || branch.starts_with('+')
+        || ["refs", "heads", "tags", "remotes"].contains(&namespace.to_lowercase().as_str())
+        || !matches!(
+            crate::engine::land_queue::ci_toml_protected_branch_reason(repo, branch),
+            Ok(None)
+        )
+        || !matches!(pushed_elsewhere(repo, remote, branch), Ok(false));
+    (!protected).then(|| {
+        HostCommand::git(["push", FORCE_PUSH_FLAGS[0], FORCE_PUSH_FLAGS[1]])
+            .word_if(track, "-u")
+            .reference(remote)
+            .reference(branch)
+    })
+}
+
+/// Whether git's configuration sends `git push <remote> <branch>` to a branch of
+/// another name: a push refspec of the remote's, or `push.default=upstream` on a
+/// branch that tracks one. The command would name one branch and rewrite another.
+fn pushed_elsewhere(repo: &Path, remote: &str, branch: &str) -> Result<bool, CommandError> {
+    if config_get_exact(repo, &format!("remote.{remote}.push"))?.is_some() {
+        return Ok(true);
+    }
+    let upstream = config_get_exact(repo, "push.default")?
+        .is_some_and(|mode| matches!(mode.as_str(), "upstream" | "tracking"));
+    Ok(upstream
+        && config_get_exact(repo, &format!("branch.{branch}.merge"))?
+            .is_some_and(|merge| merge != format!("refs/heads/{branch}")))
+}
+
+/// The remote and branch a bare push would write, when nothing in the
+/// configuration sends it anywhere else: the current branch's own upstream, of
+/// the same name. A push that rewrites history then names what it rewrites.
+fn upstream_of_the_same_name(
+    repo: &Path,
+    branch: &str,
+) -> Result<Option<(String, String)>, CommandError> {
+    let get = |key: &str| config_get_exact(repo, key);
+    let Some(remote) = get(&format!("branch.{branch}.remote"))? else {
+        return Ok(None);
+    };
+    let elsewhere = get(&format!("branch.{branch}.pushRemote"))?.is_some()
+        || get("remote.pushDefault")?.is_some()
+        || get(&format!("remote.{remote}.push"))?.is_some()
+        || get(&format!("remote.{remote}.mirror"))?.is_some()
+        || get("push.default")?
+            .is_some_and(|mode| !matches!(mode.as_str(), "simple" | "upstream" | "current"))
+        || get(&format!("branch.{branch}.merge"))?.as_deref()
+            != Some(&format!("refs/heads/{branch}"));
+    if elsewhere || !crate::engine::remotes::list_names(repo)?.contains(&remote) {
+        return Ok(None);
+    }
+    Ok(Some((remote, branch.to_string())))
+}
+
 fn plan_push_argv(
     repo: &Path,
     remote: Option<&str>,
@@ -6726,6 +6774,12 @@ fn plan_push_argv(
                 args.push("-u".into());
                 args.push(remote);
                 args.push(branch);
+            } else if force {
+                if let Some((remote, branch)) = upstream_of_the_same_name(repo, &branch)? {
+                    validate_agent_ref_name(&remote)?;
+                    validate_push_branch(&branch)?;
+                    args.extend([remote, branch]);
+                }
             }
         }
         (Some(remote), None) => {
@@ -7052,6 +7106,8 @@ pub struct OpUndoOutcome {
     pub restored_refs: usize,
     pub head_before: Option<String>,
     pub head_after: Option<String>,
+    /// The branches made since the snapshot that stay, each with the reason.
+    pub kept: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8467,241 +8523,6 @@ impl GitWriter {
             seq,
             expected_refs,
             confirm_dirty: false,
-        })
-    }
-
-    /// Restores every ref recorded by snapshot `plan.seq` through atomic CAS
-    /// `git update-ref --stdin -z`. Refuses before touching any ref if a
-    /// multi-step operation is parked, the working tree is dirty without
-    /// `confirm_dirty`, or any expected ref moved since review (naming every
-    /// moved ref). Appends a `git.op.undo` ledger row with `before_ref`/`after_ref`.
-    pub(crate) fn undo_op_snapshot_with_gate(
-        repo_path: &str,
-        plan: &OpUndoPlan,
-        gate: crate::engine::worktree::GitWriteGate<'_>,
-    ) -> Result<OpUndoOutcome, CommandError> {
-        let repo = validate_repo(repo_path)?;
-        let lock = repo_mutation_lock(&repo);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        if let Some(parked) = crate::engine::repo_op::detect(&repo)? {
-            return Err(format!(
-                "Cannot undo op snapshot while a {} is in progress. Finish or abort it first.",
-                parked.kind.label()
-            )
-            .into());
-        }
-
-        let op_ref = format!("{OP_REF_PREFIX}{}", plan.seq);
-        let tips = list_op_ref_tips(&repo)?;
-        let (_, _, snapshot_oid) = tips
-            .into_iter()
-            .find(|(s, _, _)| *s == plan.seq)
-            .ok_or_else(|| format!("Op snapshot {op_ref} does not exist"))?;
-        let payload = read_op_payload(&repo, plan.seq, &op_ref, &snapshot_oid)?;
-
-        let head_before = read_head_oid(&repo)?;
-        let head_sym_before = read_head_symbolic_ref(&repo)?;
-        let live_rows = read_heads_and_tags(&repo)?;
-        let absent_oid = repo_absent_oid(&repo, head_before.as_deref(), &live_rows)?;
-        let live_map: HashMap<String, String> =
-            live_rows.into_iter().map(|r| (r.refname, r.oid)).collect();
-
-        let mut expected_map: HashMap<&str, Option<&str>> =
-            HashMap::with_capacity(plan.expected_refs.len());
-        for exp in &plan.expected_refs {
-            validate_agent_ref_name(&exp.refname)?;
-            if let Some(oid) = &exp.expected_oid {
-                validate_oid(oid)?;
-            }
-            if expected_map
-                .insert(exp.refname.as_str(), exp.expected_oid.as_deref())
-                .is_some()
-            {
-                return Err(format!(
-                    "Undo plan contains duplicate expectation for {}",
-                    exp.refname
-                )
-                .into());
-            }
-        }
-
-        for recorded in &payload.refs {
-            validate_agent_ref_name(&recorded.refname)?;
-            validate_oid(&recorded.oid)?;
-            if !expected_map.contains_key(recorded.refname.as_str()) {
-                return Err(format!(
-                    "Undo plan omits recorded ref {} from snapshot {}",
-                    recorded.refname, plan.seq
-                )
-                .into());
-            }
-        }
-
-        let mut moved_refs = Vec::new();
-        for exp in &plan.expected_refs {
-            let live_oid = live_map.get(&exp.refname).map(String::as_str);
-            if live_oid != exp.expected_oid.as_deref() {
-                moved_refs.push(exp.refname.clone());
-            }
-        }
-        if !moved_refs.is_empty() {
-            return Err(format!(
-                "Cannot undo op snapshot {}: ref moved since review ({}). Refresh snapshots and review again.",
-                plan.seq,
-                moved_refs.join(", ")
-            )
-            .into());
-        }
-
-        if !plan.confirm_dirty && working_tree_has_user_changes(&repo)? {
-            return Err(
-                "Working tree has uncommitted changes; confirm dirty-worktree overwrite before undoing this op."
-                    .into(),
-            );
-        }
-
-        // Validate any recorded pre-op stash before mutating refs so a missing or
-        // corrupt stash object fails closed without leaving half-restored state.
-        if let Some(ref stash_oid) = payload.stash_oid {
-            validate_oid(stash_oid)?;
-            let check = git_captured(
-                &repo,
-                &["cat-file", "-e", &format!("{stash_oid}^{{commit}}")],
-            )?;
-            if !check.success {
-                return Err(format!(
-                    "Cannot undo op snapshot {}: pre-op stash {stash_oid} is missing or invalid.",
-                    plan.seq
-                )
-                .into());
-            }
-            gate(
-                &HostCommand::git(["stash", "apply", "--index"])
-                    .stash_entry(stash_oid)
-                    .line(),
-            )?;
-        }
-
-        // Identify branches/tags created after the snapshot (never touching
-        // protected/external namespaces like `refs/gitpulse/*` or `refs/remotes/*`).
-        let recorded_set: HashSet<&str> = payload.refs.iter().map(|r| r.refname.as_str()).collect();
-        let mut created_refs: Vec<(&str, &str)> = live_map
-            .iter()
-            .filter(|(refname, _)| {
-                !recorded_set.contains(refname.as_str())
-                    && (refname.starts_with("refs/heads/") || refname.starts_with("refs/tags/"))
-                    && !refname.starts_with(RESERVED_GITPULSE_REF_PREFIX)
-                    && !refname.starts_with("refs/remotes/")
-            })
-            .map(|(refname, oid)| (refname.as_str(), oid.as_str()))
-            .collect();
-        created_refs.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for &(created_ref, created_oid) in &created_refs {
-            validate_agent_ref_name(created_ref)?;
-            validate_oid(created_oid)?;
-        }
-
-        if !payload.refs.is_empty() || !created_refs.is_empty() {
-            gate(&HostCommand::git(["update-ref", "--stdin"]).line())?;
-            let mut batch = Vec::new();
-            batch.extend_from_slice(b"start\0");
-            for recorded in &payload.refs {
-                let old_oid = live_map
-                    .get(&recorded.refname)
-                    .map(String::as_str)
-                    .unwrap_or(absent_oid);
-                batch.extend_from_slice(b"update ");
-                batch.extend_from_slice(recorded.refname.as_bytes());
-                batch.push(0);
-                batch.extend_from_slice(recorded.oid.as_bytes());
-                batch.push(0);
-                batch.extend_from_slice(old_oid.as_bytes());
-                batch.push(0);
-            }
-            for &(created_ref, live_oid) in &created_refs {
-                batch.extend_from_slice(b"delete ");
-                batch.extend_from_slice(created_ref.as_bytes());
-                batch.push(0);
-                batch.extend_from_slice(live_oid.as_bytes());
-                batch.push(0);
-            }
-            batch.extend_from_slice(b"prepare\0commit\0");
-
-            let run = git_captured_with_stdin(&repo, &["update-ref", "--stdin", "-z"], &batch)?;
-            if !run.success {
-                return Err(format!(
-                    "Atomic CAS update-ref failed for snapshot {}: {}",
-                    plan.seq,
-                    String::from_utf8_lossy(&run.stderr).trim()
-                )
-                .into());
-            }
-        }
-
-        let mut head_target_changed = false;
-        if let Some(sym) = &payload.head_ref {
-            validate_agent_ref_name(sym)?;
-            if head_sym_before.as_deref() != Some(sym.as_str()) {
-                git_text(&repo, &["symbolic-ref", "HEAD", sym])?;
-                head_target_changed = true;
-            }
-        } else if let Some(detached_oid) = &payload.head_oid {
-            validate_oid(detached_oid)?;
-            if head_sym_before.is_some() || head_before.as_deref() != Some(detached_oid.as_str()) {
-                git_text(&repo, &["update-ref", "--no-deref", "HEAD", detached_oid])?;
-                head_target_changed = true;
-            }
-        }
-
-        let head_after = read_head_oid(&repo)?;
-        if (head_before != head_after
-            || head_target_changed
-            || (plan.confirm_dirty && payload.stash_oid.is_some()))
-            && head_after.is_some()
-        {
-            git_text(&repo, &["read-tree", "--reset", "-u", "HEAD"])?;
-        }
-
-        if let Some(ref stash_oid) = payload.stash_oid {
-            let apply = git_captured(&repo, &["stash", "apply", "--index", stash_oid])?;
-            if !apply.success {
-                // Clear any half-applied conflict markers/unmerged entries without
-                // dropping `stash_oid` (which remains pinned under `op_ref`).
-                if head_after.is_some() {
-                    let _ = git_text(&repo, &["read-tree", "--reset", "-u", "HEAD"]);
-                }
-                let stderr = String::from_utf8_lossy(&apply.stderr).trim().to_string();
-                let stdout = String::from_utf8_lossy(&apply.stdout).trim().to_string();
-                let detail = if stderr.is_empty() { stdout } else { stderr };
-                return Err(format!(
-                    "Restored refs for snapshot {}, but applying pre-op stash {stash_oid} failed ({detail}); the stash remains preserved on {op_ref}.",
-                    plan.seq
-                )
-                .into());
-            }
-        }
-
-        let restored_refs = payload.refs.len() + created_refs.len();
-
-        crate::ledger::record_op_undo_event(
-            repo_path,
-            plan.seq,
-            &op_ref,
-            head_before.as_deref(),
-            head_after.as_deref(),
-            restored_refs,
-            crate::ledger::ids::now_millis(),
-        );
-
-        Ok(OpUndoOutcome {
-            seq: plan.seq,
-            op_ref,
-            restored_refs,
-            head_before,
-            head_after,
         })
     }
 
@@ -12374,8 +12195,10 @@ mod tests {
         );
         let [plain, forced] = plan_plain_and_forced(&repo);
         assert_eq!(plain.unwrap(), vec!["push"]);
+        // Forced, it names what the configuration says it rewrites.
         let mut expected = vec!["push".to_string()];
         expected.extend(FORCE_PAIR.map(String::from));
+        expected.extend(["team".to_string(), "main".to_string()]);
         assert_eq!(forced.unwrap(), expected);
     }
 
@@ -17115,6 +16938,9 @@ qa = "require_full_suite"
         );
     }
 }
+
+#[path = "git_writer_op_undo.rs"]
+mod op_undo;
 
 #[cfg(test)]
 #[path = "git_writer_adv_tests.rs"]

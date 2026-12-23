@@ -51,6 +51,7 @@ mod analysis;
 mod app;
 pub(crate) mod assist;
 mod audit;
+mod best_of_n;
 pub mod boot;
 mod commit_graph;
 mod conflict;
@@ -76,12 +77,14 @@ mod staging;
 mod terminals;
 mod updater;
 mod work_snapshot;
+mod workbench;
 mod worktrees;
 
 pub use analysis::*;
 pub use app::*;
 pub use assist::*;
 pub use audit::*;
+pub use best_of_n::*;
 pub use boot::*;
 pub use commit_graph::*;
 pub use conflict::*;
@@ -106,6 +109,7 @@ pub use staging::*;
 pub use terminals::*;
 pub use updater::*;
 pub use work_snapshot::*;
+pub use workbench::*;
 pub use worktrees::*;
 
 /// Runs a blocking body on Tauri's blocking thread pool instead of an async

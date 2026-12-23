@@ -18,13 +18,17 @@ pub(crate) mod branch_protection;
 pub(crate) mod claude_key;
 pub use claude_key::declare_headless_key_owner;
 pub mod host_command;
+pub(crate) mod host_route;
 pub mod hosted;
+#[cfg(test)]
+pub(crate) mod same_folder;
 // Only the macOS Keychain drivers ask it; its tests run on any Unix.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) mod login_keychain;
 pub mod manvi_use;
 pub mod policy;
 pub mod protocol;
+pub(crate) mod removal;
 pub(crate) mod review;
 mod scratch;
 #[cfg(all(test, unix))]
@@ -39,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub use host_command::{GateArgv, HostCommand};
+pub(crate) use host_route::{HostRoute, McpTool};
 pub use policy::{
     check_command, check_command_allowing, check_file, render_command, HostScope, PolicyStatus,
     PolicyVerdict,
@@ -117,7 +122,13 @@ pub fn guard_command(repo_path: &str, argv: &[&str]) -> Result<PolicyVerdict, St
 /// [`guard_command`] for a gate closure: judges the whole line `argv` stands
 /// for, whether or not its words name the program.
 pub fn guard_argv(repo_path: &str, argv: &GateArgv<'_>) -> Result<PolicyVerdict, String> {
-    guard_command(repo_path, &argv.full())
+    gated(judge_marked(
+        repo_path,
+        argv.root(repo_path)?,
+        &argv.full(),
+        &[],
+        None,
+    )?)
 }
 
 /// Guards a command while declaring an allowlist for it.
@@ -133,7 +144,7 @@ pub(crate) fn guard_command_allowing(
     argv: &[&str],
     allowed: &[String],
 ) -> Result<PolicyVerdict, String> {
-    judge_command_allowing(repo_path, argv, allowed).and_then(gated)
+    judge_marked(repo_path, repo_path, argv, allowed, None).and_then(gated)
 }
 
 /// [`guard_command`] that hands back the recorded verdict instead of turning a
@@ -150,13 +161,21 @@ pub(crate) fn guard_command_allowing(
 ///
 /// `Err` only when there is no checkout to judge the command under.
 pub fn judge_command(repo_path: &str, argv: &[&str]) -> Result<PolicyVerdict, String> {
-    judge_command_allowing(repo_path, argv, &[])
+    judge_marked(repo_path, repo_path, argv, &[], None)
 }
 
-fn judge_command_allowing(
+/// The one body behind every judged line. `mark` says the line is a command
+/// Waylode built and is about to run; see [`host_route`].
+///
+/// `root` is the checkout the command runs in, which is what the harness judges
+/// it under. `repo_path` is the repository the request is for: it owns the scope
+/// and the ledger row. They differ when a landing works in another checkout.
+fn judge_marked(
     repo_path: &str,
+    root: &str,
     argv: &[&str],
     allowed: &[String],
+    mark: Option<&host_route::Mark<'_>>,
 ) -> Result<PolicyVerdict, String> {
     let command = render_command(argv);
     // Resolved once: the scope this action is judged under and the ledger row
@@ -171,6 +190,7 @@ fn judge_command_allowing(
             &command,
             serde_json::to_string(argv).ok(),
             &refused,
+            mark,
         );
         return Ok(*refused);
     }
@@ -187,7 +207,7 @@ fn judge_command_allowing(
         return Ok(refused);
     }
     let verdict = match scope_at(&address) {
-        Ok(scope) => check_command_allowing(repo_path, &command, scope.as_ref(), allowed),
+        Ok(scope) => policy::check_own_command(root, &command, scope.as_ref(), allowed, mark),
         Err(failure) if failure.kind == ScopeFailureKind::Missing => {
             return Err(failure.missing_checkout(&command));
         }
@@ -202,6 +222,7 @@ fn judge_command_allowing(
         &command,
         argv_json,
         &verdict,
+        mark,
     );
     Ok(verdict)
 }
@@ -1897,6 +1918,7 @@ pub(crate) fn guard_file(
                 file_path,
                 None,
                 &verdict,
+                None,
             );
             return gated(verdict);
         }
@@ -1909,6 +1931,7 @@ pub(crate) fn guard_file(
         file_path,
         None,
         &verdict,
+        None,
     );
     gated(verdict)
 }
@@ -1989,6 +2012,7 @@ fn guard_files_with(
             file,
             None,
             &verdict,
+            None,
         );
         verdicts.push(gated(verdict)?);
     }
@@ -2369,8 +2393,23 @@ fn record_gate(
     target: &str,
     argv_json: Option<String>,
     verdict: &PolicyVerdict,
+    mark: Option<&host_route::Mark<'_>>,
 ) {
     use crate::ledger::{ActorKind, Draft, Outcome};
+
+    // Which route marked the command, and whether that is what allowed it:
+    // `verdict_json` carries Manvi's own words for the same thing.
+    let detail = mark.map_or_else(
+        || r#"{"phase":"gate"}"#.to_string(),
+        |mark| {
+            serde_json::json!({
+                "phase": "gate",
+                "marked_by": mark.route(),
+                "host_action": verdict.is_host_action(),
+            })
+            .to_string()
+        },
+    );
 
     // A refusal and a gate that could not run are both "this did not happen".
     // `gated` turns each into an `Err`, and the ledger must agree with it —
@@ -2403,7 +2442,7 @@ fn record_gate(
             Outcome::Ok
         }),
         verdict_json: serde_json::to_string(verdict).ok(),
-        detail_json: Some(r#"{"phase":"gate"}"#.to_string()),
+        detail_json: Some(detail),
         ..Default::default()
     });
 }

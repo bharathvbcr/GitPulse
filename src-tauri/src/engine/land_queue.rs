@@ -61,7 +61,7 @@ use crate::engine::provenance::{
     ATTRIBUTION_TRAILER, SESSION_NOTES_REF,
 };
 use crate::engine::sqlite_wal::{enter_wal, LEDGER_WAL_PATIENCE};
-use crate::harness::GateArgv;
+use crate::harness::{GateArgv, HostRoute};
 use crate::ipc_error::CommandError;
 use crate::ledger::land_identity::{
     abort_land_intent, check_already_landed, confirm_land_intent, record_land_intent,
@@ -812,6 +812,9 @@ pub struct LandRequest {
     /// already carries a recorded `SessionEpisodeNote` and attaches that
     /// session attribution to any newly created merge or squash commit SHA.
     pub session: Option<CommitSessionContext>,
+    /// Who asked, which decides whether Manvi is told these commands are
+    /// Waylode's own. Unmarked unless the caller says otherwise.
+    pub(crate) route: HostRoute,
 }
 
 impl LandRequest {
@@ -834,7 +837,21 @@ impl LandRequest {
             verify_in_scratch: true,
             cancel: None,
             session: None,
+            route: HostRoute::Unmarked,
         }
+    }
+}
+
+/// The route of commands run for a whole batch: the one its members share.
+/// Requests that came different ways are judged together as unmarked, so a
+/// landing never borrows another request's mark.
+fn batch_route(batch: &[Arc<QueueEntry>]) -> HostRoute {
+    let mut routes = batch.iter().map(|entry| entry.req.route);
+    let first = routes.next().unwrap_or_default();
+    if routes.all(|route| route == first) {
+        first
+    } else {
+        HostRoute::Unmarked
     }
 }
 
@@ -1038,6 +1055,8 @@ pub struct ResolvedProposalLandRequest {
     /// Resolver session context when an agent or user session resolved the conflict.
     pub resolver_session: Option<CommitSessionContext>,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// As [`LandRequest::route`].
+    pub(crate) route: HostRoute,
 }
 
 /// Successful outcome of [`LandQueueRegistry::land_resolved_proposal`].
@@ -2490,7 +2509,7 @@ impl LandQueueRegistry {
 
         // The commit below runs no hook, so like any other landing it is refused
         // where one is set up. The proposal stays.
-        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(&req.repo, args);
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(req.route, &req.repo, args);
         let hooks = active_commit_hooks(&req.repo, &mut gate).map_err(|e| LandError::Failed {
             message: e.into_message(),
         })?;
@@ -2548,7 +2567,7 @@ impl LandQueueRegistry {
             }
         };
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
-        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(&req.repo, args);
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(req.route, &req.repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
             let outcome = self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
             verify_outcome = Some(outcome);
@@ -2641,6 +2660,7 @@ impl LandQueueRegistry {
             1,
             verified_tip,
             true,
+            req.route,
         );
         drop(ticket_guard);
 
@@ -2841,6 +2861,7 @@ impl LandQueueRegistry {
         candidate_tip: &str,
         candidate_tree_oid: Option<&str>,
         scoped_cache: &ScopedTreeVerificationCache,
+        route: HostRoute,
         failed_trees: &FailedTrees,
     ) -> Result<ScratchVerifyResult, LandError> {
         if let Some(err) = known_failure(failed_trees, candidate_tree_oid) {
@@ -2895,7 +2916,7 @@ impl LandQueueRegistry {
 
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
         let mut check_failed = false;
-        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(repo, args);
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(route, repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
             let outcome = self
                 .verify_candidate(scratch, candidate, policy, Some(&manifest))
@@ -3173,7 +3194,10 @@ impl LandQueueRegistry {
             .fetch_add(1, Ordering::AcqRel);
 
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
-        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(&job.repo, args);
+        let mut gate = |args: &GateArgv<'_>| {
+            // Nobody asked for this one: it is guesswork ahead of the queue.
+            harness_policy_gate(HostRoute::Unmarked, &job.repo, args)
+        };
         let mut verifier = |scratch: &Path, candidate: &str| {
             let outcome = self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
             verify_outcome = Some(outcome);
@@ -3877,6 +3901,7 @@ impl LandQueueRegistry {
                     ready.members.len(),
                     ready.verified_tip.as_deref(),
                     false,
+                    batch_route(&batch),
                 );
 
                 match publish {
@@ -4505,6 +4530,7 @@ impl LandQueueRegistry {
                         &attempt.cur_tip,
                         candidate_tree_oid.as_deref(),
                         &scoped_cache,
+                        batch_route(&batch),
                         &failed_trees,
                     ) {
                         Ok(res) => {
@@ -4725,6 +4751,7 @@ impl LandQueueRegistry {
                     attempt.members.len(),
                     verified_tip.as_deref(),
                     sub.from_hook_rejection && attempt.members.len() == 1,
+                    batch_route(&batch),
                 );
                 drop(ticket_guard);
 
@@ -5382,7 +5409,8 @@ impl LandQueueRegistry {
                         });
                     }
                 };
-                let mut gate = |args: &GateArgv<'_>| harness_policy_gate(&repo, args);
+                let mut gate =
+                    |args: &GateArgv<'_>| harness_policy_gate(batch_route(&batch), &repo, args);
                 let mut verifier = |scratch: &Path, candidate: &str| {
                     let outcome =
                         self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
@@ -5792,6 +5820,7 @@ impl LandQueueRegistry {
                     &attempt.cur_tip,
                     candidate_tree_oid.as_deref(),
                     scoped_cache,
+                    batch_route(batch),
                     failed_trees,
                 ) {
                     Ok(res) => res,
@@ -5926,6 +5955,7 @@ impl LandQueueRegistry {
                 attempt.members.len(),
                 verify_res.verified_tip.as_deref(),
                 is_solo_fallback,
+                batch_route(batch),
             );
 
             match publish {
@@ -6616,7 +6646,8 @@ impl LandQueueRegistry {
                 continue;
             } else {
                 let hooks_res = active_hooks_checked.get_or_insert_with(|| {
-                    let mut gate = |args: &GateArgv<'_>| harness_policy_gate(repo, args);
+                    let mut gate =
+                        |args: &GateArgv<'_>| harness_policy_gate(batch_route(batch), repo, args);
                     active_commit_hooks(repo, &mut gate).map_err(|e| e.into_message())
                 });
                 let hooks = match hooks_res {
@@ -6712,6 +6743,7 @@ impl LandQueueRegistry {
         member_count: usize,
         verified_tip: Option<&str>,
         is_solo_fallback: bool,
+        route: HostRoute,
     ) -> PublishOutcome {
         if let Some(ref batch_gate) = self.batch_gate {
             let ctx = BatchUpdateContext {
@@ -6773,7 +6805,7 @@ impl LandQueueRegistry {
             }
         };
 
-        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(repo, args);
+        let mut gate = |args: &GateArgv<'_>| harness_policy_gate(route, repo, args);
         let is_verified = match verified_tip {
             Some(vt) => {
                 already_covered(repo, candidate_tip, expected_tip, Some(vt)).unwrap_or(false)
@@ -8315,11 +8347,16 @@ fn read_target_tip(repo: &Path, target_branch: &str) -> Result<String, LandError
     })
 }
 
-pub(crate) fn harness_policy_gate(repo: &Path, args: &GateArgv<'_>) -> Result<(), CommandError> {
+pub(crate) fn harness_policy_gate(
+    route: HostRoute,
+    repo: &Path,
+    args: &GateArgv<'_>,
+) -> Result<(), CommandError> {
     let repo_str = repo
         .to_str()
         .ok_or_else(|| CommandError::plain("repository path is not valid UTF-8"))?;
-    crate::harness::guard_argv(repo_str, args)
+    route
+        .guard(repo_str, args)
         .map(|_| ())
         .map_err(CommandError::plain)
 }
@@ -11101,6 +11138,55 @@ fn submit_batch_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::host_route::app_route_for_tests as app_route;
+
+    /// A landing the person clicked, which is what these tests stand in for.
+    fn app_request(
+        repo: impl Into<PathBuf>,
+        branch: impl Into<String>,
+        target_branch: impl Into<String>,
+        source_oid: impl Into<String>,
+    ) -> LandRequest {
+        let mut request = LandRequest::new(repo, branch, target_branch, source_oid);
+        request.route = app_route();
+        request
+    }
+
+    /// A batch is judged on the route its members share. Two that came different
+    /// ways share none, so neither is landed on the other's mark.
+    #[test]
+    fn a_batch_never_borrows_another_requests_mark() {
+        use crate::harness::McpTool;
+        let entry = |route: HostRoute| {
+            let mut req = LandRequest::new("/r", "lane", "main", "0".repeat(40));
+            req.route = route;
+            Arc::new(QueueEntry {
+                id: 0,
+                req,
+                enqueued: Instant::now(),
+                state: Mutex::new(EntryState::Queued),
+                outcome: Mutex::new(None),
+                plan_meta: Mutex::new(LandPlanMeta::default()),
+                done_cv: Condvar::new(),
+            })
+        };
+        let merge = HostRoute::tool(McpTool::WorktreeMerge, false);
+        let batch = HostRoute::tool(McpTool::WorktreeMergeBatch, false);
+        let forced = HostRoute::tool(McpTool::WorktreeMerge, true);
+        assert_eq!(batch_route(&[entry(merge)]), merge);
+        assert_eq!(batch_route(&[entry(merge), entry(merge)]), merge);
+        for other in [batch, forced, HostRoute::Unmarked] {
+            assert_eq!(
+                batch_route(&[entry(merge), entry(other)]),
+                HostRoute::Unmarked
+            );
+            assert_eq!(
+                batch_route(&[entry(other), entry(merge)]),
+                HostRoute::Unmarked
+            );
+        }
+        assert_eq!(batch_route(&[]), HostRoute::Unmarked);
+    }
     use crate::engine::git_cli::git_text;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Barrier;
@@ -11156,7 +11242,7 @@ mod tests {
         let oid = make_branch_commit(repo, "lane-v", "v.txt", "v\n", &base);
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
-        let mut req = LandRequest::new(repo.to_path_buf(), "lane-v", "main", oid);
+        let mut req = app_request(repo.to_path_buf(), "lane-v", "main", oid);
         req.verify_in_scratch = true;
         let err = registry
             .submit(req)
@@ -11219,7 +11305,7 @@ mod tests {
             Arc::clone(&allow),
             rejecting,
         ));
-        let mut req = LandRequest::new(repo.to_path_buf(), "lane-w", "main", oid.clone());
+        let mut req = app_request(repo.to_path_buf(), "lane-w", "main", oid.clone());
         req.verify_in_scratch = true;
         let err = registry
             .submit(req)
@@ -11240,7 +11326,7 @@ mod tests {
             allow,
             passing,
         ));
-        let mut req = LandRequest::new(repo.to_path_buf(), "lane-w", "main", oid);
+        let mut req = app_request(repo.to_path_buf(), "lane-w", "main", oid);
         req.verify_in_scratch = true;
         let outcome = registry.submit(req).expect("a verified candidate lands");
         assert_ne!(git(repo, &["rev-parse", "refs/heads/main"]), base);
@@ -11306,7 +11392,7 @@ mod tests {
         let oid = make_branch_commit(repo, "lane-n", "n.txt", "n\n", &base);
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
-        let mut req = LandRequest::new(repo.to_path_buf(), "lane-n", "scratch/dev", oid);
+        let mut req = app_request(repo.to_path_buf(), "lane-n", "scratch/dev", oid);
         req.verify_in_scratch = false;
         let outcome = registry
             .submit(req)
@@ -11327,7 +11413,7 @@ mod tests {
         git(repo, &["branch", "lane-same", &base]);
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
-        let mut req = LandRequest::new(
+        let mut req = app_request(
             repo.to_path_buf(),
             "lane-same",
             "scratch/noop",
@@ -11402,7 +11488,7 @@ mod tests {
                 b.wait();
                 // Tiny deterministic stagger so queue order is 1, 2, 3, 4, 5 inside the 250ms window.
                 std::thread::sleep(Duration::from_millis((idx as u64) * 10));
-                let mut req = LandRequest::new(repo_path, branch, "main", oid);
+                let mut req = app_request(repo_path, branch, "main", oid);
                 req.squash = true;
                 reg.submit(req)
             }));
@@ -11483,7 +11569,7 @@ mod tests {
             LandQueueConfig::default(),
             passing_scratch_verifier(),
         ));
-        let mut req = LandRequest::new(repo, "lane-r", "main", &source_oid);
+        let mut req = app_request(repo, "lane-r", "main", &source_oid);
         req.squash = true;
         let first = registry.submit(req.clone()).unwrap();
         assert!(!first.already_landed);
@@ -11682,13 +11768,13 @@ mod tests {
         let r1 = repo.to_path_buf();
         let r2 = repo.to_path_buf();
         let h1 = std::thread::spawn(move || {
-            let mut req = LandRequest::new(r1, "l1", "main", oid1);
+            let mut req = app_request(r1, "l1", "main", oid1);
             req.squash = true;
             reg1.submit(req)
         });
         let h2 = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            let mut req = LandRequest::new(r2, "l2", "main", oid2);
+            let mut req = app_request(r2, "l2", "main", oid2);
             req.squash = true;
             reg2.submit(req)
         });
@@ -11730,12 +11816,12 @@ mod tests {
         let r1 = repo.to_path_buf();
         let r2 = repo.to_path_buf();
         let h1 = std::thread::spawn(move || {
-            let req = LandRequest::new(r1, "s1", "main", oid1);
+            let req = app_request(r1, "s1", "main", oid1);
             reg1.submit(req)
         });
         let h2 = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            let req = LandRequest::new(r2, "s2", "main", oid2);
+            let req = app_request(r2, "s2", "main", oid2);
             reg2.submit(req)
         });
 
@@ -11791,12 +11877,12 @@ mod tests {
         let r1 = repo.to_path_buf();
         let r2 = repo.to_path_buf();
         let h1 = std::thread::spawn(move || {
-            let req = LandRequest::new(r1, "d1", "main", oid1);
+            let req = app_request(r1, "d1", "main", oid1);
             reg1.submit(req)
         });
         let h2 = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            let req = LandRequest::new(r2, "d2", "main", oid2);
+            let req = app_request(r2, "d2", "main", oid2);
             reg2.submit(req)
         });
 
@@ -11954,7 +12040,7 @@ mod tests {
             let b = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 b.wait();
-                let mut req = LandRequest::new(repo_p, format!("c-{}", i + 1), "main", oid);
+                let mut req = app_request(repo_p, format!("c-{}", i + 1), "main", oid);
                 req.cancel = Some(flag);
                 reg.submit(req)
             }));
@@ -12008,9 +12094,9 @@ mod tests {
         git(repo, &["commit", "-q", "-m", "main conflict"]);
 
         let registry = global_land_queue();
-        let req_a = LandRequest::new(repo, "batch-a", "main", oid_a);
-        let req_conflict = LandRequest::new(repo, "batch-conflict", "main", oid_conflict);
-        let req_b = LandRequest::new(repo, "batch-b", "main", oid_b);
+        let req_a = app_request(repo, "batch-a", "main", oid_a);
+        let req_conflict = app_request(repo, "batch-conflict", "main", oid_conflict);
+        let req_b = app_request(repo, "batch-b", "main", oid_b);
         let outcomes = registry.submit_batch_static(vec![req_a, req_conflict, req_b]);
         assert_eq!(outcomes.len(), 3);
         assert!(
@@ -12045,7 +12131,7 @@ mod tests {
         ));
         let err = submit_inner_with_spawner(
             RegistryRef::Arc(Arc::clone(&registry)),
-            LandRequest::new(repo, "spawn-fail", "main", &oid),
+            app_request(repo, "spawn-fail", "main", &oid),
             |_name, _body| Err(std::io::Error::other("simulated thread spawn failure")),
         )
         .expect_err("spawn failure must surface an error");
@@ -12063,7 +12149,7 @@ mod tests {
         );
 
         let recovered = registry
-            .submit(LandRequest::new(repo, "spawn-fail", "main", oid))
+            .submit(app_request(repo, "spawn-fail", "main", oid))
             .expect("subsequent submit must spawn a fresh worker and succeed");
         assert!(!recovered.already_landed);
         assert_eq!(git(repo, &["show", "main:sf.txt"]), "ok");
@@ -12079,7 +12165,7 @@ mod tests {
         crate::repository_trust::revoke(repo.to_str().unwrap()).expect("revoke trust");
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
-        let mut req = LandRequest::new(repo, "untrusted-lane", "main", oid);
+        let mut req = app_request(repo, "untrusted-lane", "main", oid);
         req.verify_in_scratch = true;
         let err = registry
             .submit(req)
@@ -12126,11 +12212,11 @@ mod tests {
         ));
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let mut req_canceled = LandRequest::new(repo, "c-hot", "main", oid_canceled);
+        let mut req_canceled = app_request(repo, "c-hot", "main", oid_canceled);
         req_canceled.hot_files = vec!["hot.txt".into()];
         req_canceled.cancel = Some(Arc::clone(&cancel_flag));
 
-        let req_clean = LandRequest::new(repo, "ok-lane", "main", oid_clean);
+        let req_clean = app_request(repo, "ok-lane", "main", oid_clean);
 
         let reg1 = Arc::clone(&registry);
         let reg2 = Arc::clone(&registry);
@@ -12170,11 +12256,11 @@ mod tests {
             passing_scratch_verifier(),
         ));
         registry
-            .submit(LandRequest::new(repo, "ours-lane", "main", oid_ours))
+            .submit(app_request(repo, "ours-lane", "main", oid_ours))
             .expect("first lane lands cleanly");
 
         let conflict_res = registry
-            .submit(LandRequest::new(repo, "theirs-lane", "main", &oid_theirs))
+            .submit(app_request(repo, "theirs-lane", "main", &oid_theirs))
             .expect_err("conflicting lane must return Conflict");
         assert!(matches!(conflict_res, LandError::Conflict { .. }));
 
@@ -12191,7 +12277,7 @@ mod tests {
         // and verify landing drops the proposal ref for oid_theirs.
         git(repo, &["reset", "--hard", &base]);
         let landed = registry
-            .submit(LandRequest::new(repo, "theirs-lane", "main", &oid_theirs))
+            .submit(app_request(repo, "theirs-lane", "main", &oid_theirs))
             .expect("clean re-submit lands");
         assert!(!landed.already_landed);
 
@@ -12205,6 +12291,18 @@ mod tests {
 
     /// From submission to branch: what the resolver settles lands, and what it
     /// refuses stays a conflict even though verification would have passed.
+    /// The request the app's window makes.
+    fn asked_in_the_app(repo: &Path, branch: &str, target: &str, oid: &str) -> LandRequest {
+        #[cfg(feature = "gui")]
+        {
+            crate::commands::land_request_from_window(repo, branch, target, oid)
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            LandRequest::new(repo, branch, target, oid)
+        }
+    }
+
     #[test]
     fn the_queue_lands_only_the_conflicts_the_resolver_settles() {
         let agg = |add: &str| format!("import matplotlib; matplotlib.use('Agg')\n{add}\nx = 1\n");
@@ -12229,10 +12327,10 @@ mod tests {
                 Arc::new(|_, _| Ok(())),
             ));
             registry
-                .submit(LandRequest::new(repo, "ours", "main", &ours_oid))
+                .submit(asked_in_the_app(repo, "ours", "main", &ours_oid))
                 .expect("ours lands");
             let tip = git(repo, &["rev-parse", "refs/heads/main"]);
-            let landed = registry.submit(LandRequest::new(repo, "theirs", "main", &theirs_oid));
+            let landed = registry.submit(asked_in_the_app(repo, "theirs", "main", &theirs_oid));
             let after = git(repo, &["rev-parse", "refs/heads/main"]);
             let on_main = git(repo, &["show", "main:plot.py"]);
             if settled {
@@ -12299,13 +12397,13 @@ mod tests {
             verifier_failing_on("src/index.ts", "./alpha"),
         ));
         registry
-            .submit(LandRequest::new(repo, "ours-mech", "main", &oid_ours))
+            .submit(app_request(repo, "ours-mech", "main", &oid_ours))
             .expect("ours lands cleanly");
 
         // Without a passing scratch verifier, auto-resolved conflicts must not
         // advance main and must park a marker-free proposal instead.
         let err = registry
-            .submit(LandRequest::new(repo, "theirs-mech", "main", &oid_theirs))
+            .submit(app_request(repo, "theirs-mech", "main", &oid_theirs))
             .expect_err("theirs must park a proposal instead of auto-landing");
         assert!(
             matches!(err, LandError::Conflict { .. } | LandError::Failed { .. }),
@@ -12438,10 +12536,10 @@ mod tests {
             verifier_failing_on("src/imports.ts", "./theirs"),
         ));
         registry
-            .submit(LandRequest::new(repo, "ours-mixed", "main", &oid_ours))
+            .submit(app_request(repo, "ours-mixed", "main", &oid_ours))
             .expect("ours lands");
         let err = registry
-            .submit(LandRequest::new(repo, "theirs-mixed", "main", &oid_theirs))
+            .submit(app_request(repo, "theirs-mixed", "main", &oid_theirs))
             .expect_err("theirs conflicts");
         assert!(matches!(err, LandError::Conflict { .. }));
 
@@ -12513,12 +12611,12 @@ mod tests {
             verifier_failing_on("src/index.ts", "./theirs"),
         ));
         registry
-            .submit(LandRequest::new(repo, "ours-cache", "main", &oid_ours))
+            .submit(app_request(repo, "ours-cache", "main", &oid_ours))
             .expect("ours lands");
 
         // First conflict populates ConflictVerdictCache with a rule-based verdict.
         let err1 = registry
-            .submit(LandRequest::new(repo, "theirs-cache", "main", &oid_theirs))
+            .submit(app_request(repo, "theirs-cache", "main", &oid_theirs))
             .expect_err("first conflict");
         assert!(
             matches!(err1, LandError::Conflict { .. } | LandError::Failed { .. }),
@@ -12550,17 +12648,12 @@ mod tests {
             &tip1,
         );
         registry
-            .submit(LandRequest::new(
-                repo,
-                "unrelated-lane",
-                "main",
-                &oid_unrelated,
-            ))
+            .submit(app_request(repo, "unrelated-lane", "main", &oid_unrelated))
             .expect("unrelated lands cleanly");
 
         // Re-submitting the conflicted branch against the moved tip must reuse the cached verdict.
         let err2 = registry
-            .submit(LandRequest::new(repo, "theirs-cache", "main", &oid_theirs))
+            .submit(app_request(repo, "theirs-cache", "main", &oid_theirs))
             .expect_err("second conflict after unrelated tip move");
         assert!(
             matches!(err2, LandError::Conflict { .. } | LandError::Failed { .. }),
@@ -12597,7 +12690,7 @@ mod tests {
             }),
         ));
 
-        let mut req = LandRequest::new(repo, "fail-verify", "main", &oid);
+        let mut req = app_request(repo, "fail-verify", "main", &oid);
         req.verify_in_scratch = true;
         let err = registry
             .submit(req)
@@ -12643,7 +12736,7 @@ mod tests {
             }),
         ));
 
-        let mut req = LandRequest::new(repo, "pass-verify", "main", &oid);
+        let mut req = app_request(repo, "pass-verify", "main", &oid);
         req.verify_in_scratch = true;
         let outcome = registry
             .submit(req)
@@ -12698,9 +12791,9 @@ mod tests {
             verifier,
         ));
 
-        let mut req1 = LandRequest::new(repo, "solo-fail", "main", &oid_fail);
+        let mut req1 = app_request(repo, "solo-fail", "main", &oid_fail);
         req1.verify_in_scratch = true;
-        let mut req2 = LandRequest::new(repo, "solo-pass", "main", &oid_pass);
+        let mut req2 = app_request(repo, "solo-pass", "main", &oid_pass);
         req2.verify_in_scratch = true;
 
         // Enqueue `solo-fail` before `solo-pass` within the 80ms batch window so
@@ -12745,7 +12838,7 @@ mod tests {
         let oid = make_branch_commit(repo, "no-ci", "plain.txt", "hello\n", &base);
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
-        let mut req = LandRequest::new(repo, "no-ci", "main", &oid);
+        let mut req = app_request(repo, "no-ci", "main", &oid);
         req.verify_in_scratch = true;
         let err = registry
             .submit(req)
@@ -12928,7 +13021,7 @@ mod tests {
             }),
         ));
 
-        let req = LandRequest::new(repo, "narrow-batch", "main", &oid);
+        let req = app_request(repo, "narrow-batch", "main", &oid);
         assert!(
             req.verify_in_scratch,
             "LandRequest::new must default verify_in_scratch to true"
@@ -12969,7 +13062,7 @@ mod tests {
             Arc::new(|_, _, _, _| Ok(ScratchVerifyOutcome::NarrowedPassed)),
         ));
         let out2 = registry_narrowed_ref
-            .submit(LandRequest::new(repo2, "narrow-ref-only", "main", &oid2))
+            .submit(app_request(repo2, "narrow-ref-only", "main", &oid2))
             .expect("AdvanceNarrowedRef must land");
         assert_eq!(
             git(repo2, &["rev-parse", "refs/gitpulse/green-narrowed/main"]),
@@ -13005,7 +13098,7 @@ mod tests {
             Arc::new(|_, _, _, _| Ok(ScratchVerifyOutcome::NarrowedPassed)),
         ));
         let out3 = registry_skip
-            .submit(LandRequest::new(repo3, "skip-green", "main", &oid3))
+            .submit(app_request(repo3, "skip-green", "main", &oid3))
             .expect("SkipGreenRef must land");
         let full_green3 = git_captured(
             repo3,
@@ -13056,8 +13149,8 @@ mod tests {
             verifier,
         ));
 
-        let req1 = LandRequest::new(repo, "solo-narrow-1", "main", &oid1);
-        let req2 = LandRequest::new(repo, "solo-narrow-2", "main", &oid2);
+        let req1 = app_request(repo, "solo-narrow-1", "main", &oid1);
+        let req2 = app_request(repo, "solo-narrow-2", "main", &oid2);
 
         let outcomes = registry.submit_batch(vec![req1, req2]);
         let mut any_cache_hit = false;
@@ -13142,7 +13235,7 @@ main = "require_full_suite"
             }),
         ));
 
-        let mut req = LandRequest::new(repo, "strict-main", "main", &oid);
+        let mut req = app_request(repo, "strict-main", "main", &oid);
         req.verify_in_scratch = true;
         let outcome = registry
             .submit(req)
@@ -13334,6 +13427,7 @@ main = "require_full_suite"
                 session: None,
                 resolver_session: None,
                 cancel: None,
+                route: app_route(),
             })
             .expect("resolved proposal must land");
 
@@ -13403,6 +13497,7 @@ main = "require_full_suite"
                 commit_message: None,
                 session: None,
                 resolver_session: None,
+                route: app_route(),
                 cancel: None,
             })
             .unwrap_err();
@@ -13455,6 +13550,7 @@ main = "require_full_suite"
                 session: None,
                 resolver_session: None,
                 cancel: None,
+                route: app_route(),
             })
             .expect_err("failing scratch check must block landing");
         assert!(
@@ -13507,6 +13603,7 @@ main = "require_full_suite"
                 session: None,
                 resolver_session: None,
                 cancel: None,
+                route: app_route(),
             })
             .expect_err("held file verdict must block landing");
         assert!(
@@ -13547,6 +13644,7 @@ main = "require_full_suite"
                 session: None,
                 resolver_session: None,
                 cancel: None,
+                route: app_route(),
             })
             .expect_err("moved target tip must block landing");
         assert!(cas_err.to_string().contains("moved from"), "{cas_err}");
@@ -13637,6 +13735,7 @@ main = "require_full_suite"
                 session: None,
                 resolver_session: Some(CommitSessionContext::new("resolver-sess-9", "codex")),
                 cancel: None,
+                route: app_route(),
             })
             .expect("resolved proposal must land");
 
@@ -13681,7 +13780,7 @@ main = "require_full_suite"
 
     #[test]
     fn land_request_new_defaults_verify_in_scratch_to_true() {
-        let req = LandRequest::new("/tmp/repo", "feat", "main", "0".repeat(40));
+        let req = app_request("/tmp/repo", "feat", "main", "0".repeat(40));
         assert!(req.verify_in_scratch);
     }
 
@@ -13695,7 +13794,7 @@ main = "require_full_suite"
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
 
         // 1. Default protected branch `main` refuses verify_in_scratch = false.
-        let mut req = LandRequest::new(repo, "lane-unverified", "main", &oid);
+        let mut req = app_request(repo, "lane-unverified", "main", &oid);
         req.verify_in_scratch = false;
         let err = registry
             .submit(req)
@@ -13724,7 +13823,7 @@ qa = "require_full_suite"
         )
         .unwrap();
 
-        let mut req_rel = LandRequest::new(repo, "lane-unverified", "release/2.0", &oid);
+        let mut req_rel = app_request(repo, "lane-unverified", "release/2.0", &oid);
         req_rel.verify_in_scratch = false;
         assert!(matches!(
             registry.submit(req_rel),
@@ -13732,7 +13831,7 @@ qa = "require_full_suite"
         ));
         assert_eq!(git(repo, &["rev-parse", "refs/heads/release/2.0"]), base);
 
-        let mut req_qa = LandRequest::new(repo, "lane-unverified", "qa", &oid);
+        let mut req_qa = app_request(repo, "lane-unverified", "qa", &oid);
         req_qa.verify_in_scratch = false;
         assert!(matches!(
             registry.submit(req_qa),
@@ -13747,7 +13846,7 @@ qa = "require_full_suite"
             "[land_queue]\nunknown_key = \"bad\"\n",
         )
         .unwrap();
-        let mut req_bad_toml = LandRequest::new(repo, "lane-unverified", "scratch/topic", &oid);
+        let mut req_bad_toml = app_request(repo, "lane-unverified", "scratch/topic", &oid);
         req_bad_toml.verify_in_scratch = false;
         assert!(matches!(
             registry.submit(req_bad_toml),
@@ -13762,7 +13861,7 @@ qa = "require_full_suite"
         )
         .unwrap();
         crate::repository_trust::revoke(repo.to_str().unwrap()).expect("revoke trust");
-        let mut req_untrusted = LandRequest::new(repo, "lane-unverified", "scratch/topic", &oid);
+        let mut req_untrusted = app_request(repo, "lane-unverified", "scratch/topic", &oid);
         req_untrusted.verify_in_scratch = false;
         assert!(matches!(
             registry.submit(req_untrusted),
@@ -13787,7 +13886,7 @@ qa = "require_full_suite"
                 format!("clean-{i}.txt")
             };
             let oid = make_branch_commit(repo, &branch, &file, &format!("v{i}\n"), &base);
-            let mut req = LandRequest::new(repo, branch, "main", oid);
+            let mut req = app_request(repo, branch, "main", oid);
             req.squash = true;
             requests.push(req);
         }
@@ -13869,7 +13968,7 @@ qa = "require_full_suite"
                 format!("ok4-{i}.txt")
             };
             let oid = make_branch_commit(repo, &branch, &file, &format!("v{i}\n"), &base);
-            let mut req = LandRequest::new(repo, branch, "main", oid);
+            let mut req = app_request(repo, branch, "main", oid);
             req.squash = true;
             requests.push(req);
         }
@@ -13935,10 +14034,10 @@ qa = "require_full_suite"
         ));
 
         let mut reqs = vec![
-            LandRequest::new(repo, "pair-a", "main", oid_a),
-            LandRequest::new(repo, "pair-b", "main", oid_b),
-            LandRequest::new(repo, "pair-c", "main", oid_c),
-            LandRequest::new(repo, "pair-d", "main", oid_d),
+            app_request(repo, "pair-a", "main", oid_a),
+            app_request(repo, "pair-b", "main", oid_b),
+            app_request(repo, "pair-c", "main", oid_c),
+            app_request(repo, "pair-d", "main", oid_d),
         ];
         for r in &mut reqs {
             r.squash = true;
@@ -13978,7 +14077,7 @@ qa = "require_full_suite"
         ]
         .map(|(branch, file)| {
             let oid = make_branch_commit(repo, branch, file, "x\n", &base);
-            LandRequest::new(repo, branch, "main", oid)
+            app_request(repo, branch, "main", oid)
         })
         .to_vec();
 
@@ -14078,7 +14177,7 @@ qa = "require_full_suite"
         fn requests(&self, target: &str) -> Vec<LandRequest> {
             git(self.dir.path(), &["branch", target, &self.base]);
             let request = |(i, oid): (usize, &String)| {
-                LandRequest::new(self.dir.path(), format!("lane-{i}"), target, oid)
+                app_request(self.dir.path(), format!("lane-{i}"), target, oid)
             };
             self.oids.iter().enumerate().map(request).collect()
         }
@@ -14257,6 +14356,7 @@ qa = "require_full_suite"
                     &tip,
                     Some(&tree),
                     &passed,
+                    crate::harness::host_route::app_route_for_tests(),
                     &failed,
                 )
                 .map(|_| ())
@@ -14641,7 +14741,7 @@ qa = "require_full_suite"
                 format!("clean_{i:02}.txt")
             };
             let oid = make_branch_commit(repo, &format!("b-{i:02}"), &file, "ok\n", &base);
-            reqs.push(LandRequest::new(repo, format!("b-{i:02}"), "main", oid));
+            reqs.push(app_request(repo, format!("b-{i:02}"), "main", oid));
         }
 
         let verifier_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -14722,7 +14822,7 @@ qa = "require_full_suite"
                 format!("hook_ok_{i:02}.txt")
             };
             let oid = make_branch_commit(repo, &format!("h-{i:02}"), &file, "v\n", &base);
-            reqs.push(LandRequest::new(repo, format!("h-{i:02}"), "main", oid));
+            reqs.push(app_request(repo, format!("h-{i:02}"), "main", oid));
         }
 
         let gate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -14787,7 +14887,7 @@ qa = "require_full_suite"
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let oid = make_branch_commit(repo, "default-verify", "dv.txt", "hi\n", &base);
 
-        let default_req = LandRequest::new(repo, "default-verify", "main", &oid);
+        let default_req = app_request(repo, "default-verify", "main", &oid);
         assert!(
             default_req.verify_in_scratch,
             "LandRequest::new must default verify_in_scratch to true"
@@ -14802,7 +14902,7 @@ qa = "require_full_suite"
         assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
 
         // Explicit opt-out verify_in_scratch=false on protected `main` is refused.
-        let mut opt_out_main = LandRequest::new(repo, "default-verify", "main", &oid);
+        let mut opt_out_main = app_request(repo, "default-verify", "main", &oid);
         opt_out_main.verify_in_scratch = false;
         let refused = registry
             .submit(opt_out_main)
@@ -14812,7 +14912,7 @@ qa = "require_full_suite"
 
         // Explicit opt-out verify_in_scratch=false on a non-protected branch still lands.
         git(repo, &["branch", "scratch/opt-out", &base]);
-        let mut opt_out = LandRequest::new(repo, "default-verify", "scratch/opt-out", &oid);
+        let mut opt_out = app_request(repo, "default-verify", "scratch/opt-out", &oid);
         opt_out.verify_in_scratch = false;
         let landed = registry
             .submit(opt_out)
@@ -14840,7 +14940,7 @@ qa = "require_full_suite"
 
         // Uses default verify_in_scratch = true!
         let outcome = registry
-            .submit(LandRequest::new(repo, "narrow-green", "main", &oid))
+            .submit(app_request(repo, "narrow-green", "main", &oid))
             .expect("AcceptNarrowed must land verified narrowed pass");
 
         assert_eq!(
@@ -15335,7 +15435,10 @@ qa = "require_full_suite"
                 let source = format!("pub fn unit_{i}() -> i32 {{ 2 }}\n");
                 let path = format!("src/unit_{i}.rs");
                 let oid = make_branch_commit(repo, &branch, &path, &source, &base);
-                LandRequest::new(repo, branch, target, oid)
+                LandRequest {
+                    route: app_route(),
+                    ..LandRequest::new(repo, branch, target, oid)
+                }
             })
             .collect();
 
@@ -15503,8 +15606,8 @@ qa = "require_full_suite"
         };
 
         // Submit in REVERSE order: [caller, callee].
-        let caller_req = LandRequest::new(repo, "feat/caller", "main", &caller_oid);
-        let callee_req = LandRequest::new(repo, "feat/callee", "main", &callee_oid);
+        let caller_req = app_request(repo, "feat/caller", "main", &caller_oid);
+        let callee_req = app_request(repo, "feat/callee", "main", &callee_oid);
         let results = reg.submit_batch_with_plan(vec![caller_req, callee_req]);
         assert_eq!(results.len(), 2);
 
@@ -15809,9 +15912,9 @@ qa = "require_full_suite"
 
         // Submit in reverse order: [caller_1, caller_2, callee].
         let results = reg.submit_batch_with_plan(vec![
-            LandRequest::new(repo, "feat/caller-1", "main", &caller_1_oid),
-            LandRequest::new(repo, "feat/caller-2", "main", &caller_2_oid),
-            LandRequest::new(repo, "feat/callee", "main", &callee_oid),
+            app_request(repo, "feat/caller-1", "main", &caller_1_oid),
+            app_request(repo, "feat/caller-2", "main", &caller_2_oid),
+            app_request(repo, "feat/callee", "main", &callee_oid),
         ]);
         assert_eq!(results.len(), 3);
 
@@ -16664,7 +16767,7 @@ qa = "require_full_suite"
             .into_iter()
             .enumerate()
             {
-                let mut req = LandRequest::new(repo, branch, "main", oid);
+                let mut req = app_request(repo, branch, "main", oid);
                 req.verify_in_scratch = true;
                 q.push_back(Arc::new(QueueEntry {
                     id: (id + 1) as u64,
@@ -16809,9 +16912,9 @@ exit 0
             (d, ep, bg)
         };
 
-        let req_a = LandRequest::new(repo, "feat/conflict-a", "main", &conflict_a_oid);
-        let req_b = LandRequest::new(repo, "feat/conflict-b", "main", &conflict_b_oid);
-        let req_clean = LandRequest::new(repo, "feat/clean", "main", &clean_oid);
+        let req_a = app_request(repo, "feat/conflict-a", "main", &conflict_a_oid);
+        let req_b = app_request(repo, "feat/conflict-b", "main", &conflict_b_oid);
+        let req_clean = app_request(repo, "feat/clean", "main", &clean_oid);
         let results = reg.submit_batch_with_plan(vec![req_a, req_b, req_clean]);
         assert_eq!(results.len(), 3);
 
@@ -16861,8 +16964,8 @@ exit 0
             },
             passing_scratch_verifier(),
         ));
-        let req_a = LandRequest::new(repo, "feat/a", "main", &a_oid);
-        let req_b = LandRequest::new(repo, "feat/b", "main", &b_oid);
+        let req_a = app_request(repo, "feat/a", "main", &a_oid);
+        let req_b = app_request(repo, "feat/b", "main", &b_oid);
         let results = reg.submit_batch_with_plan(vec![req_a, req_b]);
         assert_eq!(results.len(), 2);
         for (res, meta) in &results {
@@ -16884,8 +16987,8 @@ exit 0
         let d_oid = make_branch_commit(stale_repo, "feat/d", "d.txt", "d\n", &new_base);
         git(stale_repo, &["checkout", "-q", "main"]);
 
-        let req_c = LandRequest::new(stale_repo, "feat/c", "main", &c_oid);
-        let req_d = LandRequest::new(stale_repo, "feat/d", "main", &d_oid);
+        let req_c = app_request(stale_repo, "feat/c", "main", &c_oid);
+        let req_d = app_request(stale_repo, "feat/d", "main", &d_oid);
         let stale_results = reg.submit_batch_with_plan(vec![req_c, req_d]);
         assert_eq!(stale_results.len(), 2);
         for (res, meta) in &stale_results {
@@ -17073,14 +17176,14 @@ exit 0
             }),
         ));
 
-        let mut req_a = LandRequest::new(repo, "agent-a", "integration", &oid_a);
+        let mut req_a = app_request(repo, "agent-a", "integration", &oid_a);
         req_a.verify_in_scratch = false;
         registry
             .submit(req_a)
             .expect("agent-a lands cleanly without verification on non-protected branch");
         // Explicitly set verify_in_scratch = false on agent-b to verify
         // mandatory scratch verification for auto-resolved conflicts.
-        let mut req_b = LandRequest::new(repo, "agent-b", "integration", &oid_b);
+        let mut req_b = app_request(repo, "agent-b", "integration", &oid_b);
         req_b.verify_in_scratch = false;
         let outcome = registry
             .submit(req_b)
@@ -17154,7 +17257,7 @@ exit 0
         ));
 
         registry
-            .submit(LandRequest::new(repo, "sym-a", "main", &oid_a))
+            .submit(app_request(repo, "sym-a", "main", &oid_a))
             .expect("sym-a lands cleanly");
 
         // Simulate DevMap re-indexing `main` after `sym-a` landed: latest
@@ -17176,7 +17279,7 @@ exit 0
         );
 
         let landed = registry
-            .submit(LandRequest::new(repo, "sym-b", "main", &oid_b))
+            .submit(app_request(repo, "sym-b", "main", &oid_b))
             .expect(
                 "disjoint DevMap symbol edits must auto-resolve and land even after HEAD re-index",
             );
@@ -17373,7 +17476,7 @@ exit 0
         ));
 
         registry
-            .submit(LandRequest::new(repo, "sym-a", "main", &oid_a))
+            .submit(app_request(repo, "sym-a", "main", &oid_a))
             .expect("sym-a lands cleanly");
 
         let main_after_a = git(repo, &["rev-parse", "refs/heads/main"]);
@@ -17402,7 +17505,7 @@ exit 0
         let _binding =
             crate::devmap::cli::bind_test_binary_for_worker(stub_script.to_string_lossy());
         let landed = registry
-            .submit(LandRequest::new(repo, "sym-b", "main", &oid_b))
+            .submit(app_request(repo, "sym-b", "main", &oid_b))
             .expect("pruned generation must resolve via bound devmap CLI fallback");
         assert_eq!(
             git(repo, &["rev-parse", "refs/heads/main"]),
@@ -17476,10 +17579,10 @@ exit 0
             Arc::new(|_scratch, _candidate| Ok(())),
         ));
         let landed_a = registry
-            .submit(LandRequest::new(repo, "overlap-a", "main", &oid_a))
+            .submit(app_request(repo, "overlap-a", "main", &oid_a))
             .expect("overlap-a lands");
         let err = registry
-            .submit(LandRequest::new(repo, "overlap-b", "main", &oid_b))
+            .submit(app_request(repo, "overlap-b", "main", &oid_b))
             .expect_err("overlapping symbol edit must fail closed");
         assert!(matches!(err, LandError::Conflict { .. }));
         assert_eq!(
@@ -17560,11 +17663,11 @@ exit 0
             }),
         ));
         let landed_a = registry
-            .submit(LandRequest::new(repo, "pkg-a", "main", &oid_a))
+            .submit(app_request(repo, "pkg-a", "main", &oid_a))
             .expect("pkg-a lands without conflict");
         fail_verify.store(true, Ordering::SeqCst);
         let err = registry
-            .submit(LandRequest::new(repo, "pkg-b", "main", &oid_b))
+            .submit(app_request(repo, "pkg-b", "main", &oid_b))
             .expect_err("failing scratch test must block auto-resolved land");
         assert!(matches!(err, LandError::Failed { .. }));
         assert_eq!(
@@ -17646,11 +17749,11 @@ exit 0
         ));
 
         registry
-            .submit(LandRequest::new(repo, "cache-a", "main", &oid_a))
+            .submit(app_request(repo, "cache-a", "main", &oid_a))
             .expect("cache-a lands");
         verify_calls.store(0, Ordering::SeqCst);
         let outcome = registry
-            .submit(LandRequest::new(repo, "cache-b", "main", &oid_b))
+            .submit(app_request(repo, "cache-b", "main", &oid_b))
             .expect("cache-b must retry with cached verdicts and land");
         assert!(
             outcome.telemetry.quarantine_runs >= 2,
@@ -17682,7 +17785,7 @@ exit 0
                 format!("good_parallel_{i}.txt")
             };
             let oid = make_branch_commit(repo, &format!("pbi-{i}"), &file, "ok\n", &base);
-            reqs.push(LandRequest::new(repo, format!("pbi-{i}"), "main", oid));
+            reqs.push(app_request(repo, format!("pbi-{i}"), "main", oid));
         }
 
         // The first two halves meet inside the verifier: each waits there until
@@ -17767,7 +17870,7 @@ exit 0
                 format!("good_lowdisk_{i}.txt")
             };
             let oid = make_branch_commit(repo, &format!("ld-{i}"), &file, "ok\n", &base);
-            reqs.push(LandRequest::new(repo, format!("ld-{i}"), "main", oid));
+            reqs.push(app_request(repo, format!("ld-{i}"), "main", oid));
         }
 
         let in_flight = Arc::new(AtomicUsize::new(0));
@@ -17853,7 +17956,7 @@ exit 0
             }),
         ));
 
-        let req = LandRequest::new(repo, "cache-hit-lane", "main", oid);
+        let req = app_request(repo, "cache-hit-lane", "main", oid);
         let outcome = registry.submit(req).expect("retry must land");
         assert!(outcome.telemetry.cas_attempts >= 2);
         assert_eq!(
@@ -17915,9 +18018,8 @@ exit 0
 
         let reg_a = Arc::clone(&registry);
         let repo_a = repo.to_path_buf();
-        let handle_a = std::thread::spawn(move || {
-            reg_a.submit(LandRequest::new(repo_a, "spec-a", "main", oid_a))
-        });
+        let handle_a =
+            std::thread::spawn(move || reg_a.submit(app_request(repo_a, "spec-a", "main", oid_a)));
 
         // Wait until batch 1 is actively verifying in scratch, then enqueue batch 2.
         batch1_entered_rx
@@ -17926,9 +18028,8 @@ exit 0
 
         let reg_b = Arc::clone(&registry);
         let repo_b = repo.to_path_buf();
-        let handle_b = std::thread::spawn(move || {
-            reg_b.submit(LandRequest::new(repo_b, "spec-b", "main", oid_b))
-        });
+        let handle_b =
+            std::thread::spawn(move || reg_b.submit(app_request(repo_b, "spec-b", "main", oid_b)));
 
         // Wait for speculative lookahead to verify batch 2 on top of batch 1's candidate.
         spec_done_rx
@@ -17951,6 +18052,77 @@ exit 0
         );
         assert!(registry.speculative_lookahead_runs() >= 1);
         assert!(registry.tree_cache_hits() >= 1);
+    }
+
+    /// The merge ahead of the queue is guesswork nobody asked for: the landing
+    /// that waits here is a click, and still nothing the guess asks is marked.
+    /// Run on this thread, which holds the lock a sidecar request needs.
+    #[cfg(all(unix, feature = "research-speculative-train"))]
+    #[test]
+    fn a_merge_ahead_of_the_queue_borrows_no_mark_from_what_is_queued() {
+        use crate::harness::host_route::tests::sent::{recorder, requests, HOST_ACTION};
+        let serial = crate::harness::sidecar::test_serial();
+        let harness = tempfile::tempdir().unwrap();
+        let _binary = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            recorder(harness.path(), HOST_ACTION),
+        );
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "waiting", "waiting.txt", "w\n", &base);
+        let checked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&checked);
+        let registry = LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                speculative_lookahead: true,
+                ..LandQueueConfig::default()
+            },
+            Arc::new(move |_scratch: &Path, _candidate: &str| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+        let lane = Arc::new(Lane {
+            key: LaneKey {
+                repo_common_dir: repo.join(".git"),
+                target_branch: "main".to_string(),
+            },
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            max_size: Mutex::new(8),
+            conflict_cache: Mutex::new(ConflictVerdictCache::new()),
+            active_speculation: Mutex::new(None),
+        });
+        let job = Arc::new(SpeculativeJob {
+            repo: repo.to_path_buf(),
+            base_tip: base.clone(),
+            expected_next_tip: base,
+            cancel_discard: Arc::new(AtomicBool::new(false)),
+            in_flight: Arc::new(AtomicBool::new(true)),
+            handle: Mutex::new(None),
+        });
+        let mut req = app_request(repo, "waiting", "main", oid);
+        req.verify_in_scratch = true;
+        let waiting = Arc::new(QueueEntry {
+            id: 1,
+            req,
+            enqueued: Instant::now(),
+            state: Mutex::new(EntryState::Queued),
+            outcome: Mutex::new(None),
+            plan_meta: Mutex::new(LandPlanMeta::default()),
+            done_cv: Condvar::new(),
+        });
+
+        registry.run_speculative_prefix(&lane, &job, vec![waiting]);
+
+        assert_eq!(checked.load(Ordering::SeqCst), 1, "the guess was checked");
+        let asked = requests(harness.path());
+        assert!(!asked.is_empty(), "the guess asked for nothing");
+        assert!(
+            asked.iter().all(|r| r.get("host_argv").is_none()),
+            "{asked:?}"
+        );
     }
 
     #[cfg(feature = "research-speculative-train")]
@@ -18004,7 +18176,7 @@ exit 0
         let reg_a = Arc::clone(&registry);
         let repo_a = repo.to_path_buf();
         let handle_a = std::thread::spawn(move || {
-            reg_a.submit(LandRequest::new(repo_a, "spec-fail-a", "main", oid_a))
+            reg_a.submit(app_request(repo_a, "spec-fail-a", "main", oid_a))
         });
 
         batch1_entered_rx
@@ -18014,7 +18186,7 @@ exit 0
         let reg_b = Arc::clone(&registry);
         let repo_b = repo.to_path_buf();
         let handle_b = std::thread::spawn(move || {
-            reg_b.submit(LandRequest::new(repo_b, "spec-ok-b", "main", oid_b))
+            reg_b.submit(app_request(repo_b, "spec-ok-b", "main", oid_b))
         });
 
         let _ = spec_done_rx.recv_timeout(Duration::from_secs(5));
@@ -18070,7 +18242,7 @@ exit 0
         let reg_a = Arc::clone(&registry);
         let repo_a = repo.to_path_buf();
         let handle_a = std::thread::spawn(move || {
-            reg_a.submit(LandRequest::new(repo_a, "cancel-a", "main", oid_a))
+            reg_a.submit(app_request(repo_a, "cancel-a", "main", oid_a))
         });
 
         batch1_entered_rx
@@ -18082,7 +18254,7 @@ exit 0
         let reg_b = Arc::clone(&registry);
         let repo_b = repo.to_path_buf();
         let handle_b = std::thread::spawn(move || {
-            let mut req = LandRequest::new(repo_b, "cancel-b", "main", oid_b);
+            let mut req = app_request(repo_b, "cancel-b", "main", oid_b);
             req.cancel = Some(cancel_b_flag);
             reg_b.submit(req)
         });
@@ -18112,7 +18284,7 @@ exit 0
                 format!("hook_clean_{i}.txt")
             };
             let oid = make_branch_commit(repo, &format!("hr-{i}"), &file, "ok\n", &base);
-            let mut req = LandRequest::new(repo, format!("hr-{i}"), "main", oid);
+            let mut req = app_request(repo, format!("hr-{i}"), "main", oid);
             req.verify_in_scratch = true;
             req.allow_solo_hook_fallback = true;
             reqs.push(req);
@@ -18181,7 +18353,7 @@ exit 0
                 format!("good_{i}.txt")
             };
             let oid = make_branch_commit(repo, &format!("four-v-{i}"), &file, "ok\n", &base);
-            reqs.push(LandRequest::new(repo, format!("four-v-{i}"), "main", oid));
+            reqs.push(app_request(repo, format!("four-v-{i}"), "main", oid));
         }
 
         let verify_calls = Arc::new(AtomicU64::new(0));
@@ -18242,7 +18414,7 @@ exit 0
                 format!("hook_clean_{i}.txt")
             };
             let oid = make_branch_commit(repo, &format!("four-h-{i}"), &file, "ok\n", &base);
-            let mut req = LandRequest::new(repo, format!("four-h-{i}"), "main", oid);
+            let mut req = app_request(repo, format!("four-h-{i}"), "main", oid);
             req.verify_in_scratch = true;
             req.allow_solo_hook_fallback = true;
             reqs.push(req);
@@ -18304,7 +18476,7 @@ exit 0
                 _ => format!("clean_mid_{i}.txt"),
             };
             let oid = make_branch_commit(repo, &format!("multi-{i}"), &file, "ok\n", &base);
-            reqs.push(LandRequest::new(repo, format!("multi-{i}"), "main", oid));
+            reqs.push(app_request(repo, format!("multi-{i}"), "main", oid));
         }
 
         let verifier: ScratchVerifier = Arc::new(|scratch, _candidate| {
@@ -18373,7 +18545,7 @@ exit 0
             verifier,
         ));
 
-        let mut req = LandRequest::new(repo, "cache-retry", "main", &oid);
+        let mut req = app_request(repo, "cache-retry", "main", &oid);
         req.verify_in_scratch = true;
         let outcome = registry
             .submit(req)
@@ -18441,7 +18613,7 @@ exit 0
             verifier,
         ));
 
-        let mut req = LandRequest::new(repo, "narrow-cache", "main", &oid);
+        let mut req = app_request(repo, "narrow-cache", "main", &oid);
         req.verify_in_scratch = true;
         let outcome = registry
             .submit(req)
@@ -18471,7 +18643,7 @@ exit 0
         .unwrap();
         crate::test_support::trust_repo(repo);
 
-        let mut strict_req = LandRequest::new(repo, "narrow-cache", "main", &oid);
+        let mut strict_req = app_request(repo, "narrow-cache", "main", &oid);
         strict_req.verify_in_scratch = true;
         let strict_outcome = registry
             .submit(strict_req)
@@ -18702,9 +18874,8 @@ exit 0
 
             let reg1 = Arc::clone(&registry);
             let r1 = repo.to_path_buf();
-            let h1 = std::thread::spawn(move || {
-                reg1.submit(LandRequest::new(r1, "train-1", "main", oid1))
-            });
+            let h1 =
+                std::thread::spawn(move || reg1.submit(app_request(r1, "train-1", "main", oid1)));
 
             // Wait until batch 1 is inside scratch verification so batch 2 is queued and
             // picked up speculatively on top of batch 1's candidate tip.
@@ -18719,9 +18890,8 @@ exit 0
 
             let reg2 = Arc::clone(&registry);
             let r2 = repo.to_path_buf();
-            let h2 = std::thread::spawn(move || {
-                reg2.submit(LandRequest::new(r2, "train-2", "main", oid2))
-            });
+            let h2 =
+                std::thread::spawn(move || reg2.submit(app_request(r2, "train-2", "main", oid2)));
 
             // Give the speculative slot time to build and verify on top of batch 1's candidate tip.
             std::thread::sleep(Duration::from_millis(120));
@@ -18787,9 +18957,8 @@ exit 0
 
             let reg1 = Arc::clone(&registry);
             let r1 = repo.to_path_buf();
-            let h1 = std::thread::spawn(move || {
-                reg1.submit(LandRequest::new(r1, "bad-front", "main", oid1))
-            });
+            let h1 =
+                std::thread::spawn(move || reg1.submit(app_request(r1, "bad-front", "main", oid1)));
 
             let deadline = Instant::now() + Duration::from_secs(3);
             while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -18799,9 +18968,8 @@ exit 0
 
             let reg2 = Arc::clone(&registry);
             let r2 = repo.to_path_buf();
-            let h2 = std::thread::spawn(move || {
-                reg2.submit(LandRequest::new(r2, "good-back", "main", oid2))
-            });
+            let h2 =
+                std::thread::spawn(move || reg2.submit(app_request(r2, "good-back", "main", oid2)));
 
             std::thread::sleep(Duration::from_millis(120));
             release_front.store(true, Ordering::SeqCst);
@@ -18887,9 +19055,9 @@ exit 0
 
             // Submit coupled branches first and independent branch last in one batch.
             let outcomes = registry.submit_batch(vec![
-                LandRequest::new(repo, "coupled-a", "main", oid_coupled_a),
-                LandRequest::new(repo, "coupled-b", "main", oid_coupled_b),
-                LandRequest::new(repo, "indep", "main", oid_indep),
+                app_request(repo, "coupled-a", "main", oid_coupled_a),
+                app_request(repo, "coupled-b", "main", oid_coupled_b),
+                app_request(repo, "indep", "main", oid_indep),
             ]);
             for res in &outcomes {
                 assert!(res.is_ok(), "all branches must land: {res:?}");
@@ -18947,7 +19115,7 @@ exit 0
                 handles.push(std::thread::spawn(move || {
                     b.wait();
                     std::thread::sleep(Duration::from_millis((idx as u64) * 20));
-                    reg.submit(LandRequest::new(repo_p, branch, "main", oid))
+                    reg.submit(app_request(repo_p, branch, "main", oid))
                 }));
             }
             for h in handles {
@@ -19050,7 +19218,7 @@ exit 0
         let reg1 = Arc::clone(&registry);
         let r1 = repo.to_path_buf();
         let h1 = std::thread::spawn(move || {
-            reg1.submit(LandRequest::new(r1, "pfx-front", "main", oid_front))
+            reg1.submit(app_request(r1, "pfx-front", "main", oid_front))
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -19066,7 +19234,7 @@ exit 0
         let r2 = repo.to_path_buf();
         let cancel_req = Arc::clone(&cancel_next);
         let h2 = std::thread::spawn(move || {
-            let mut req = LandRequest::new(r2, "pfx-next", "main", oid_next);
+            let mut req = app_request(r2, "pfx-next", "main", oid_next);
             req.cancel = Some(cancel_req);
             reg2.submit(req)
         });
@@ -19160,9 +19328,8 @@ exit 0
 
             let reg1 = Arc::clone(&registry);
             let r1 = repo.to_path_buf();
-            let h1 = std::thread::spawn(move || {
-                reg1.submit(LandRequest::new(r1, "inv-front", "main", oid1))
-            });
+            let h1 =
+                std::thread::spawn(move || reg1.submit(app_request(r1, "inv-front", "main", oid1)));
 
             let deadline = Instant::now() + Duration::from_secs(5);
             while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -19175,7 +19342,7 @@ exit 0
             let r2 = repo.to_path_buf();
             let cancel_req = Arc::clone(&cancel_slot2);
             let h2 = std::thread::spawn(move || {
-                let mut req = LandRequest::new(r2, "inv-slot2", "main", oid2);
+                let mut req = app_request(r2, "inv-slot2", "main", oid2);
                 req.cancel = Some(cancel_req);
                 reg2.submit(req)
             });
@@ -19261,9 +19428,8 @@ exit 0
 
             let reg1 = Arc::clone(&registry);
             let r1 = repo.to_path_buf();
-            let h1 = std::thread::spawn(move || {
-                reg1.submit(LandRequest::new(r1, "promo-1", "main", oid1))
-            });
+            let h1 =
+                std::thread::spawn(move || reg1.submit(app_request(r1, "promo-1", "main", oid1)));
 
             let deadline = Instant::now() + Duration::from_secs(5);
             while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -19273,9 +19439,8 @@ exit 0
 
             let reg2 = Arc::clone(&registry);
             let r2 = repo.to_path_buf();
-            let h2 = std::thread::spawn(move || {
-                reg2.submit(LandRequest::new(r2, "promo-2", "main", oid2))
-            });
+            let h2 =
+                std::thread::spawn(move || reg2.submit(app_request(r2, "promo-2", "main", oid2)));
 
             let slot2_deadline = Instant::now() + Duration::from_secs(5);
             while !slot2_verified.load(Ordering::SeqCst) && Instant::now() < slot2_deadline {
@@ -19454,7 +19619,7 @@ exit 0
                     &format!("v{i}\n"),
                     &base,
                 );
-                reqs.push(LandRequest::new(repo, format!("bench-{i:03}"), "main", oid));
+                reqs.push(app_request(repo, format!("bench-{i:03}"), "main", oid));
             }
             let verifier: ScratchVerifier = Arc::new(move |_scratch, _candidate| {
                 if verify_delay_ms > 0 {
@@ -19497,7 +19662,7 @@ exit 0
                     format!("fault_ok_{i:03}.txt")
                 };
                 let oid = make_branch_commit(repo, &format!("f-{i:03}"), &file, "ok\n", &base);
-                reqs.push(LandRequest::new(repo, format!("f-{i:03}"), "main", oid));
+                reqs.push(app_request(repo, format!("f-{i:03}"), "main", oid));
             }
             let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let runs_ref = Arc::clone(&runs);
@@ -19765,10 +19930,10 @@ exit 0
         );
 
         let outcomes = registry.submit_batch(vec![
-            LandRequest::new(repo, "shed-ok-1", "main", o1),
-            LandRequest::new(repo, "shed-bad", "main", o2),
-            LandRequest::new(repo, "shed-ok-2", "main", o3),
-            LandRequest::new(repo, "shed-ok-3", "main", o4),
+            app_request(repo, "shed-ok-1", "main", o1),
+            app_request(repo, "shed-bad", "main", o2),
+            app_request(repo, "shed-ok-2", "main", o3),
+            app_request(repo, "shed-ok-3", "main", o4),
         ]);
         assert!(outcomes[0].is_ok(), "{:?}", outcomes[0]);
         assert!(outcomes[1].is_err(), "{:?}", outcomes[1]);
@@ -19897,9 +20062,8 @@ exit 0
 
             let reg1 = Arc::clone(&registry);
             let r1 = repo.to_path_buf();
-            let h1 = std::thread::spawn(move || {
-                reg1.submit(LandRequest::new(r1, "la-front", "main", oid1))
-            });
+            let h1 =
+                std::thread::spawn(move || reg1.submit(app_request(r1, "la-front", "main", oid1)));
 
             let deadline = Instant::now() + Duration::from_secs(3);
             while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -19909,9 +20073,8 @@ exit 0
 
             let reg2 = Arc::clone(&registry);
             let r2 = repo.to_path_buf();
-            let h2 = std::thread::spawn(move || {
-                reg2.submit(LandRequest::new(r2, "la-next", "main", oid2))
-            });
+            let h2 =
+                std::thread::spawn(move || reg2.submit(app_request(r2, "la-next", "main", oid2)));
 
             let deadline = Instant::now() + Duration::from_secs(3);
             while spec_candidate_oid.lock().unwrap().is_none() && Instant::now() < deadline {
@@ -19996,9 +20159,8 @@ exit 0
 
             let reg1 = Arc::clone(&registry);
             let r1 = repo.to_path_buf();
-            let h1 = std::thread::spawn(move || {
-                reg1.submit(LandRequest::new(r1, "tr-front", "main", oid1))
-            });
+            let h1 =
+                std::thread::spawn(move || reg1.submit(app_request(r1, "tr-front", "main", oid1)));
 
             let deadline = Instant::now() + Duration::from_secs(3);
             while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -20008,9 +20170,8 @@ exit 0
 
             let reg2 = Arc::clone(&registry);
             let r2 = repo.to_path_buf();
-            let h2 = std::thread::spawn(move || {
-                reg2.submit(LandRequest::new(r2, "tr-back", "main", oid2))
-            });
+            let h2 =
+                std::thread::spawn(move || reg2.submit(app_request(r2, "tr-back", "main", oid2)));
 
             let deadline = Instant::now() + Duration::from_secs(3);
             while spec_candidate_oid.lock().unwrap().is_none() && Instant::now() < deadline {
@@ -20794,6 +20955,7 @@ exit 0
 
         let err = failing_registry
             .land_resolved_proposal(ResolvedProposalLandRequest {
+                route: app_route(),
                 repo: repo.to_path_buf(),
                 proposal_ref: summary.ref_name.clone(),
                 target_branch: "main".to_string(),
@@ -20840,6 +21002,7 @@ exit 0
         };
         passing_registry
             .land_resolved_proposal(ResolvedProposalLandRequest {
+                route: app_route(),
                 repo: repo.to_path_buf(),
                 proposal_ref: summary.ref_name.clone(),
                 target_branch: "main".to_string(),
@@ -20857,6 +21020,7 @@ exit 0
             .expect_err("unresolved verdict must be rejected");
         let held_err = passing_registry
             .land_resolved_proposal(ResolvedProposalLandRequest {
+                route: app_route(),
                 repo: repo.to_path_buf(),
                 proposal_ref: summary.ref_name.clone(),
                 target_branch: "main".to_string(),
@@ -20907,6 +21071,7 @@ exit 0
             );
             let err = interrupted_registry
                 .land_resolved_proposal(ResolvedProposalLandRequest {
+                    route: app_route(),
                     repo: repo.to_path_buf(),
                     proposal_ref: summary.ref_name.clone(),
                     target_branch: "main".to_string(),
@@ -20952,6 +21117,7 @@ exit 0
         );
         let race_err = racing_registry
             .land_resolved_proposal(ResolvedProposalLandRequest {
+                route: app_route(),
                 repo: repo.to_path_buf(),
                 proposal_ref: summary.ref_name.clone(),
                 target_branch: "main".to_string(),

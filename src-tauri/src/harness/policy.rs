@@ -123,7 +123,16 @@ pub struct PolicyVerdict {
     pub detail_code: String,
 }
 
+/// How Manvi's `demoted` begins when it allowed a command because Waylode said
+/// it was running it itself. DevCouncil owns the list; Manvi owns the wording.
+const HOST_ACTION: &str = "host action: ";
+
 impl PolicyVerdict {
+    /// Whether this command was allowed as one of Waylode's own.
+    pub(crate) fn is_host_action(&self) -> bool {
+        !self.blocks() && self.demoted.starts_with(HOST_ACTION)
+    }
+
     pub(crate) fn from_decision(target: &str, d: RawDecision) -> Self {
         // The shared classification, in the contract's evaluation order. A
         // decision satisfies several of these at once — a granted decision is
@@ -374,6 +383,31 @@ pub(crate) fn check_command_on(
     scope: Option<&HostScope>,
     allowed: &[String],
 ) -> PolicyVerdict {
+    ask_command(lane, root, command, scope, allowed, None)
+}
+
+/// [`check_command_allowing`] for a command Waylode is about to run itself.
+/// `mark` is the only way `host_argv` is ever sent, and this is the only
+/// function that takes one: it asks the app's own sidecar, never the lane that
+/// answers for an agent's hook.
+pub(super) fn check_own_command(
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+    mark: Option<&super::host_route::Mark<'_>>,
+) -> PolicyVerdict {
+    ask_command(Lane::Shared, root, command, scope, allowed, mark)
+}
+
+fn ask_command(
+    lane: Lane,
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+    mark: Option<&super::host_route::Mark<'_>>,
+) -> PolicyVerdict {
     let timeout = match lane {
         Lane::Shared => POLICY_TIMEOUT,
         Lane::Hook => HOOK_LANE_TIMEOUT,
@@ -385,6 +419,9 @@ pub(crate) fn check_command_on(
     if !allowed.is_empty() {
         params["allowed_commands"] =
             serde_json::to_value(allowed).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(mark) = mark {
+        params["host_argv"] = serde_json::json!(mark.argv());
     }
     match sidecar::call_policy_on::<RawDecision>(lane, OP_POLICY_CHECK_COMMAND, params, timeout) {
         Ok(d) => {

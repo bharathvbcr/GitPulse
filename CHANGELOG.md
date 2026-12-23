@@ -242,6 +242,31 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   120 minutes in that release run, now has 180. The v0.2.0-beta.2 macOS installers
   were built outside the workflow because of the old limit.
 
+- **Landing, worktrees, stash, undo and checkpoint restore work with Manvi installed.**
+  Manvi's command policy refused git commands that Waylode runs itself. Waylode now
+  marks the commands it built, and Manvi accepts a closed list of them. The MCP tools
+  for worktrees, landings, kickoffs, handoffs and checkpoints, and Claude Code's
+  WorktreeCreate hook, do the same in trusted repositories. Anything forced stays
+  refused there; a person can do it in the app. Commands an agent runs itself are
+  judged as before, and an organization's rules still win. This needs the Manvi that
+  ships with this version: with another one, Waylode refuses and says why.
+
+- **Undoing an operation from a snapshot no longer stops halfway.** Waylode checks
+  everything and asks Manvi about every step before the first change, and takes back
+  what it did if a later step fails. Each branch or tag the undo deletes keeps a
+  backup under `refs/gitpulse/backups/`. Protected and locked-in branches stay, and so
+  do branches another worktree has checked out. Over MCP, undoing a whole operation is
+  left to a person; restoring a checkpoint works as before.
+
+- **A merged lane is no longer removed by force over MCP.** Git itself keeps the
+  worktree if there is anything unsaved or a submodule in it. The merge still counts,
+  and the answer says why the worktree stayed.
+
+- **A new worktree is refused where it does not belong.** That is inside a git
+  directory, inside a checkout's agent settings other than directly in
+  `.claude/worktrees/`, at a link, or at a path with a `.` or `..` part. In a bare
+  repository, worktrees beside git's own files work as before.
+
 ### Security
 
 - Only a person starts or decides a best-of-N race, in the app; over MCP, the daemon and

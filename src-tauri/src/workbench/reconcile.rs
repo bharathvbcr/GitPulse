@@ -857,7 +857,11 @@ pub(super) fn reclaim_expired(state: &WorkbenchState) -> usize {
             continue;
         };
         let open_files = |path: &std::path::Path| state.open_files(path);
-        if let Some(outcome) = super::agent_worktree::reclaim(&run, &open_files) {
+        if let Some(outcome) = super::agent_worktree::reclaim(
+            &run,
+            super::agent_worktree::Reclaim::Unattended,
+            &open_files,
+        ) {
             log::info!(target: "workbench", "expired attempt {id}: {}", outcome.describe());
             removed += usize::from(outcome.removed());
         }

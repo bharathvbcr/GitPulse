@@ -705,6 +705,20 @@ pub async fn cmd_worktree_merge_batch(
     .await
 }
 
+/// A landing somebody asked for in the app's own window: the git commands it
+/// leads to are Waylode's own.
+pub(crate) fn land_request_from_window(
+    repo: &std::path::Path,
+    branch: &str,
+    target: &str,
+    commit_oid: &str,
+) -> crate::engine::land_queue::LandRequest {
+    crate::engine::land_queue::LandRequest {
+        route: super::policy::app_route(),
+        ..crate::engine::land_queue::LandRequest::new(repo, branch, target, commit_oid)
+    }
+}
+
 /// What the person's own settings, and nothing a caller says, allow to happen to
 /// the branches stacked on a landed one.
 fn personal_restack_mode(
@@ -867,8 +881,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
             &GateArgv::plain_line(&["git", "merge", merge_flag, branch]),
         )?);
 
-        let mut req =
-            crate::engine::land_queue::LandRequest::new(&repo, branch, &target, &resolved_oid);
+        let mut req = land_request_from_window(&repo, branch, &target, &resolved_oid);
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
@@ -1607,6 +1620,7 @@ pub async fn cmd_agent_handoff(
                     base_commit,
                     handoff_id,
                     transfer_claims: transfer_claims.unwrap_or(false),
+                    route: super::policy::app_route(),
                 },
             )
             .map_err(CommandError::plain)?;
@@ -1848,7 +1862,7 @@ mod tests {
             judged
                 .borrow_mut()
                 .push(argv.iter().map(|s| (*s).to_string()).collect());
-            crate::harness::guard_argv(repo, argv)
+            guard_argv(repo, argv)
         };
 
         // The gate judges the command line that runs, which asks a git that
@@ -2024,7 +2038,7 @@ mod tests {
             false,
             devmap_mode(None, Some(true)),
             None,
-            &|repo, argv| crate::harness::guard_argv(repo, argv),
+            &|repo, argv| guard_argv(repo, argv),
         )
         .expect("seeded add_worktree_guarded");
         let wt = std::path::Path::new(&created.output.path)
@@ -2078,7 +2092,7 @@ mod tests {
             false,
             devmap_mode(None, None),
             None,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         );
         assert!(
             refused.is_err(),
@@ -2101,7 +2115,7 @@ mod tests {
             false,
             false,
             devmap_mode(None, None),
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("fork_worktree_guarded");
         let fork_wt = std::path::Path::new(&forked.output.path);
@@ -2300,7 +2314,7 @@ mod tests {
                 },
             ],
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("worktree_merge_batch_guarded");
 
@@ -2461,7 +2475,7 @@ mod tests {
             Some("main"),
             std::slice::from_ref(&lane),
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("initial land");
         assert!(first.outcomes[0].ok);
@@ -2484,7 +2498,7 @@ mod tests {
             Some("main"),
             std::slice::from_ref(&lane),
             true,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("retry returns isolated outcome");
         assert_eq!(retry.outcomes.len(), 1);
@@ -2611,7 +2625,7 @@ mod tests {
                 verify_in_scratch: None,
             }],
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("batch returns isolated outcome");
         assert!(!omitted_res.outcomes[0].ok);
@@ -2632,7 +2646,7 @@ mod tests {
                 verify_in_scratch: Some(false),
             }],
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("batch returns isolated outcome");
         assert!(!explicit_false_res.outcomes[0].ok);
@@ -2657,7 +2671,7 @@ mod tests {
                 verify_in_scratch: Some(false),
             }],
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("explicit opt-out on non-protected branch lands");
         assert_eq!(opt_out_res.outcomes.len(), 1);

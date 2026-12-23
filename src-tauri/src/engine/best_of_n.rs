@@ -31,6 +31,7 @@ use crate::engine::worktree::{
     MergeTeardownResult, WorktreeRemoval,
 };
 use crate::harness::GateArgv;
+use crate::harness::HostRoute;
 use crate::ipc_error::CommandError;
 #[cfg(feature = "gui")]
 use crate::ipc_error::IpcError;
@@ -760,7 +761,7 @@ impl BestOfNCoordinator {
     /// Wires a Tauri [`tauri::AppHandle`] emitter into the coordinator once so
     /// asynchronous completion callbacks push [`BEST_OF_N_UPDATED_EVENT`] to the UI.
     #[cfg(feature = "gui")]
-    fn ensure_tauri_emitter(&self, app: &tauri::AppHandle) {
+    pub(crate) fn ensure_tauri_emitter(&self, app: &tauri::AppHandle) {
         use tauri::Emitter;
         let mut guard = self
             .on_race_updated
@@ -1139,7 +1140,8 @@ impl BestOfNCoordinator {
                     // Roll back any candidate worktrees created so far. A lane
                     // the rollback could not retire is named in the error, and
                     // the race directory holding it is kept.
-                    let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&repo, argv);
+                    let mut gate =
+                        |argv: &GateArgv<'_>| harness_policy_gate(HostRoute::Unmarked, &repo, argv);
                     let mut wait = self.agent_end_limit;
                     let retired: Vec<RetiredCandidateOutcome> = candidates
                         .iter()
@@ -1367,14 +1369,15 @@ impl BestOfNCoordinator {
     }
 
     /// Cold-start-safe wrapper around [`Self::cancel_race`].
-    pub fn cancel_race_in_repo(
+    pub(crate) fn cancel_race_in_repo(
         &self,
         repo_path: &str,
         race_id: &str,
+        route: HostRoute,
     ) -> Result<BestOfNRace, CommandError> {
         let (expected_repo, _) = self.hydrate_and_verify_ownership(repo_path, race_id)?;
         crate::repository_trust::require(&expected_repo)?;
-        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&expected_repo, argv);
+        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(route, &expected_repo, argv);
         let retired = self.cancel_race(race_id, &mut gate)?;
         let left: Vec<String> = retired
             .iter()
@@ -1661,8 +1664,33 @@ impl BestOfNCoordinator {
     /// Promotes `winner_id` into `target_branch` (defaulting to the race's
     /// `base_branch`), tears down the winner's worktree, and cleanly retires
     /// every losing candidate worktree and branch.
+    ///
     pub fn promote_winner(
         &self,
+        race_id: &str,
+        winner_id: &str,
+        target_branch: Option<&str>,
+        squash: bool,
+        require_ci_pass: bool,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+    ) -> Result<PromotionReport, CommandError> {
+        self.promote_winner_on(
+            HostRoute::Unmarked,
+            race_id,
+            winner_id,
+            target_branch,
+            squash,
+            require_ci_pass,
+            gate,
+        )
+    }
+
+    /// [`Self::promote_winner`] for a caller whose own commands may be marked.
+    /// `route` is who asked, for the landing; `gate` judges everything else.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn promote_winner_on(
+        &self,
+        route: HostRoute,
         race_id: &str,
         winner_id: &str,
         target_branch: Option<&str>,
@@ -1786,6 +1814,7 @@ impl BestOfNCoordinator {
         req.squash = squash;
         req.verify_in_scratch = true;
         req.session = Some(winner_session.clone());
+        req.route = route;
 
         let landed = global_land_queue()
             .submit_static(req)
@@ -3574,41 +3603,6 @@ pub async fn cmd_best_of_n_start(
     .await
 }
 
-/// Wave-3 IPC helper: promotes the selected winning candidate into the race's
-/// base branch through `LandQueueRegistry` with `ci_local` and `harness_policy_gate`
-/// enforcement, and retires all losing worktrees.
-#[cfg(feature = "gui")]
-#[tauri::command(async)]
-pub async fn cmd_best_of_n_promote(
-    app: tauri::AppHandle,
-    repo_path: String,
-    race_id: String,
-    candidate_id: String,
-    require_ci_pass: Option<bool>,
-) -> Result<BestOfNPromoteResponse, IpcError> {
-    shared_coordinator().ensure_tauri_emitter(&app);
-    crate::commands::off_thread(move || {
-        let (expected_repo, _) =
-            shared_coordinator().hydrate_and_verify_ownership(&repo_path, &race_id)?;
-        crate::repository_trust::require(&expected_repo)?;
-        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&expected_repo, argv);
-        let report = shared_coordinator().promote_winner(
-            &race_id,
-            &candidate_id,
-            None,
-            false,
-            require_ci_pass.unwrap_or(true),
-            &mut gate,
-        )?;
-        let updated = shared_coordinator().get_race(&race_id)?;
-        Ok(BestOfNPromoteResponse {
-            race: updated.to_view(),
-            report,
-        })
-    })
-    .await
-}
-
 /// Wave-3 Rust/IPC helper: runs `ci_local` verification inside a candidate lane
 /// (hydrating persisted race state on cold start) and returns the updated matrix.
 #[cfg(feature = "gui")]
@@ -3640,27 +3634,11 @@ pub async fn cmd_best_of_n_compare(
     .await
 }
 
-/// Wave-3 IPC helper: cancels a Best-of-N race, terminates active candidate
-/// sessions, retires all candidate worktrees/branches, and returns the updated view.
-#[cfg(feature = "gui")]
-#[tauri::command(async)]
-pub async fn cmd_best_of_n_cancel(
-    app: tauri::AppHandle,
-    repo_path: String,
-    race_id: String,
-) -> Result<BestOfNRaceView, IpcError> {
-    shared_coordinator().ensure_tauri_emitter(&app);
-    crate::commands::off_thread(move || {
-        let updated = shared_coordinator().cancel_race_in_repo(&repo_path, &race_id)?;
-        Ok(updated.to_view())
-    })
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ci_local::{CiStepResult, CiTestScope};
+    use crate::harness::host_route::app_route_for_tests as app_route;
     use crate::procguard::LockedSpawn;
     use std::path::PathBuf;
     use std::process::Command;
@@ -3857,12 +3835,28 @@ mod tests {
         // Fail-closed: cannot promote CI-failed cand-1 when require_ci_pass == true.
         let mut gate = |_argv: &GateArgv<'_>| Ok(());
         assert!(coordinator
-            .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
+            .promote_winner_on(
+                app_route(),
+                &race.id,
+                "cand-1",
+                None,
+                false,
+                true,
+                &mut gate
+            )
             .is_err());
 
         // Promote cand-2!
         let report = coordinator
-            .promote_winner(&race.id, "cand-2", None, false, true, &mut gate)
+            .promote_winner_on(
+                app_route(),
+                &race.id,
+                "cand-2",
+                None,
+                false,
+                true,
+                &mut gate,
+            )
             .expect("promote cand-2");
         assert_eq!(report.winner_id, "cand-2");
         assert!(report.merge.merged);
@@ -3880,7 +3874,15 @@ mod tests {
 
         // Double promotion is refused.
         assert!(coordinator
-            .promote_winner(&race.id, "cand-3", None, false, false, &mut gate)
+            .promote_winner_on(
+                app_route(),
+                &race.id,
+                "cand-3",
+                None,
+                false,
+                false,
+                &mut gate
+            )
             .is_err());
     }
 
@@ -4396,9 +4398,17 @@ mod tests {
             .unwrap();
 
         // 1. Unverified candidate must be rejected when require_ci_pass == true.
-        let mut policy_gate = |argv: &GateArgv<'_>| harness_policy_gate(&root, argv);
+        let mut policy_gate = |argv: &GateArgv<'_>| harness_policy_gate(app_route(), &root, argv);
         let err = coordinator
-            .promote_winner(&race.id, "cand-1", None, false, true, &mut policy_gate)
+            .promote_winner_on(
+                app_route(),
+                &race.id,
+                "cand-1",
+                None,
+                false,
+                true,
+                &mut policy_gate,
+            )
             .expect_err("unverified candidate must be rejected");
         assert!(
             err.message()
@@ -4417,7 +4427,15 @@ mod tests {
         let mut denying_gate =
             |_argv: &GateArgv<'_>| Err(CommandError::plain("blocked by harness policy gate"));
         let denied = coordinator
-            .promote_winner(&race.id, "cand-1", None, false, true, &mut denying_gate)
+            .promote_winner_on(
+                app_route(),
+                &race.id,
+                "cand-1",
+                None,
+                false,
+                true,
+                &mut denying_gate,
+            )
             .expect_err("policy gate denial must block promotion");
         assert!(
             denied.message().contains("blocked by harness policy gate"),
@@ -4430,9 +4448,17 @@ mod tests {
         );
 
         // 3. With real harness_policy_gate and passing CI, winner lands through global_land_queue().
-        let mut real_gate = |argv: &GateArgv<'_>| harness_policy_gate(&root, argv);
+        let mut real_gate = |argv: &GateArgv<'_>| harness_policy_gate(app_route(), &root, argv);
         let report = coordinator
-            .promote_winner(&race.id, "cand-1", None, false, true, &mut real_gate)
+            .promote_winner_on(
+                app_route(),
+                &race.id,
+                "cand-1",
+                None,
+                false,
+                true,
+                &mut real_gate,
+            )
             .expect("promote cand-1 through LandQueue");
         assert!(report.merge.merged);
         assert!(report.merge.worktree_removed);
@@ -4540,7 +4566,7 @@ mod tests {
         let stuck = race.candidates[1].clone();
         put_fault(&root, &stuck, &fault);
 
-        let first = coordinator.cancel_race_in_repo(&root_str, &race.id);
+        let first = coordinator.cancel_race_in_repo(&root_str, &race.id, app_route());
         let after_first = coordinator.get_race(&race.id).unwrap();
         assert_ne!(
             after_first.status,
@@ -4558,7 +4584,7 @@ mod tests {
 
         lift_fault(&root, &stuck, &fault);
         let retried = coordinator
-            .cancel_race_in_repo(&root_str, &race.id)
+            .cancel_race_in_repo(&root_str, &race.id, app_route())
             .expect("a retried cancel finishes the leftover lane");
         assert_eq!(retried.status, RaceStatus::Cancelled);
         assert!(retried
@@ -4641,9 +4667,17 @@ mod tests {
         let loser = race.candidates[1].clone();
         put_fault(&root, &loser, &fault);
 
-        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&root, argv);
+        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(app_route(), &root, argv);
         let report = coordinator
-            .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
+            .promote_winner_on(
+                app_route(),
+                &race.id,
+                "cand-1",
+                None,
+                false,
+                true,
+                &mut gate,
+            )
             .expect("the winner lands even when a loser cannot be retired");
         assert!(report.merge.merged);
         let outcome = report
@@ -4665,7 +4699,7 @@ mod tests {
 
         lift_fault(&root, &loser, &fault);
         let cleaned = coordinator
-            .cancel_race_in_repo(&root_str, &race.id)
+            .cancel_race_in_repo(&root_str, &race.id, app_route())
             .expect("cancel retires a promoted race's leftover lane");
         assert_eq!(cleaned.status, RaceStatus::Promoted);
         assert_eq!(status_of(&cleaned, "cand-1"), CandidateStatus::Promoted);
@@ -4692,6 +4726,103 @@ mod tests {
     #[test]
     fn promote_winner_keeps_a_loser_whose_branch_delete_failed_and_cancel_retires_it() {
         assert_promote_keeps_failed_loser_and_cancel_retires_it(LaneFault::HeldBranchRef);
+    }
+
+    #[cfg(unix)]
+    fn two_specs() -> [BestOfNCandidateSpec; 2] {
+        ["Alpha", "Beta"].map(|label| BestOfNCandidateSpec {
+            label: label.into(),
+            provider: "claude".into(),
+            model: None,
+        })
+    }
+
+    /// Taking back a race that could not start is Waylode tidying up on its own,
+    /// so none of it is marked. The second lane fails in git's own checkout hook.
+    #[cfg(unix)]
+    #[test]
+    fn taking_back_a_race_that_could_not_start_is_never_marked() {
+        use crate::harness::host_route::tests::sent::{recorder, requests, HOST_ACTION};
+        use std::os::unix::fs::PermissionsExt;
+        let serial = crate::harness::sidecar::test_serial();
+        let (_dir, root) = init_repo();
+        let hook = root.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\ncase \"$PWD\" in */cand-2-*) exit 1 ;; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let harness = tempfile::tempdir().unwrap();
+        let _binary = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            recorder(harness.path(), HOST_ACTION),
+        );
+
+        BestOfNCoordinator::new()
+            .create_race(
+                &root.to_string_lossy(),
+                "Second lane fails",
+                "p",
+                &two_specs(),
+                None,
+            )
+            .expect_err("the second lane cannot be made");
+
+        let asked = requests(harness.path());
+        assert!(
+            asked.iter().any(|r| r["command"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("git worktree remove"))),
+            "the first lane was not taken back: {asked:?}"
+        );
+        assert!(
+            asked.iter().all(|r| r.get("host_argv").is_none()),
+            "{asked:?}"
+        );
+    }
+
+    /// Cancelling is somebody's request, and is marked only when it is a click.
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_race_is_marked_for_a_click_and_for_nobody_else() {
+        use crate::harness::host_route::tests::sent::{recorder, requests, HOST_ACTION};
+        let serial = crate::harness::sidecar::test_serial();
+        for (route, marked) in [
+            (app_route(), cfg!(feature = "gui")),
+            (HostRoute::Unmarked, false),
+        ] {
+            let (_dir, root) = init_repo();
+            let root_str = root.to_string_lossy().into_owned();
+            let coordinator = BestOfNCoordinator::new();
+            let race = coordinator
+                .create_race(&root_str, "Cancel", "p", &two_specs(), None)
+                .expect("create race");
+            let harness = tempfile::tempdir().unwrap();
+            let _binary = crate::harness::sidecar::bind_test_binary(
+                &serial,
+                recorder(harness.path(), HOST_ACTION),
+            );
+
+            coordinator
+                .cancel_race_in_repo(&root_str, &race.id, route)
+                .expect("cancel race");
+
+            let asked = requests(harness.path());
+            let removals: Vec<_> = asked
+                .iter()
+                .filter(|r| {
+                    r["command"]
+                        .as_str()
+                        .is_some_and(|c| c.starts_with("git worktree remove"))
+                })
+                .collect();
+            assert_eq!(removals.len(), 2, "{asked:?}");
+            for removal in removals {
+                assert_eq!(removal.get("host_argv").is_some(), marked, "{removal}");
+            }
+        }
     }
 
     #[test]
@@ -4724,7 +4855,7 @@ mod tests {
             .expect("start race");
 
         let cancelled = coordinator
-            .cancel_race_in_repo(&root_str, &race.id)
+            .cancel_race_in_repo(&root_str, &race.id, app_route())
             .expect("cancel race");
         assert_eq!(cancelled.status, RaceStatus::Cancelled);
         assert!(cancelled
@@ -4802,7 +4933,7 @@ mod tests {
         // Fresh coordinator: cancel must hydrate and retire lanes.
         let fresh_cancel = BestOfNCoordinator::new();
         let cancelled = fresh_cancel
-            .cancel_race_in_repo(&root_str, &race.id)
+            .cancel_race_in_repo(&root_str, &race.id, app_route())
             .expect("cold-start cancel");
         assert_eq!(cancelled.status, RaceStatus::Cancelled);
     }
@@ -4941,9 +5072,17 @@ mod tests {
             );
         }
 
-        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&root, argv);
+        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(app_route(), &root, argv);
         coordinator
-            .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
+            .promote_winner_on(
+                app_route(),
+                &race.id,
+                "cand-1",
+                None,
+                false,
+                true,
+                &mut gate,
+            )
             .expect("promote winner");
         {
             let recorded = events
@@ -4978,7 +5117,7 @@ mod tests {
             )
             .expect("create race 2");
         coordinator
-            .cancel_race_in_repo(&root_str, &race2.id)
+            .cancel_race_in_repo(&root_str, &race2.id, app_route())
             .expect("cancel race 2");
         {
             let recorded = events
@@ -5478,9 +5617,17 @@ read wait_eof
             .record_candidate_verification(&race.id, "cand-1", &ci_report(3, 0, 800), None)
             .unwrap();
 
-        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&root, argv);
+        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(app_route(), &root, argv);
         let report = coordinator
-            .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
+            .promote_winner_on(
+                app_route(),
+                &race.id,
+                "cand-1",
+                None,
+                false,
+                true,
+                &mut gate,
+            )
             .expect("promote dirty winner with auto-snapshot");
 
         assert!(report.merge.merged);
@@ -5536,9 +5683,17 @@ read wait_eof
             .record_candidate_verification(&race.id, "cand-1", &ci_report(1, 0, 200), None)
             .unwrap();
 
-        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(&root, argv);
+        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(app_route(), &root, argv);
         let err = coordinator
-            .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
+            .promote_winner_on(
+                app_route(),
+                &race.id,
+                "cand-1",
+                None,
+                false,
+                true,
+                &mut gate,
+            )
             .expect_err("promoting 0-commit clean candidate must fail");
         assert!(
             err.message().contains("0 commits"),

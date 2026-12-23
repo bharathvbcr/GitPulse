@@ -959,7 +959,13 @@ fn bulk_resolve_judges_the_removal_it_runs_and_a_refusal_writes_nothing() {
     )
     .expect_err("a refused removal refuses the batch");
     assert_eq!(refused.message(), "refused by the fixture");
-    assert_eq!(judged, ["git add -- file_0.txt", "git rm -f -- gone.txt",]);
+    assert_eq!(
+        judged,
+        [
+            "git add -- :(literal)file_0.txt",
+            "git rm -f -- :(literal)gone.txt",
+        ]
+    );
     assert_eq!(state(), before, "a refusal must write nothing");
 
     let outcome = GitWriter::bulk_resolve_conflicts_with_gate(
@@ -1026,7 +1032,82 @@ fn bulk_resolve_takes_more_paths_than_one_judged_line_holds() {
     let operands: Vec<usize> = judged.iter().map(|line| line.len() - 4).collect();
     assert_eq!(operands, [MAX_GATED_DISCARD_PATHS, 1]);
     let judged_paths: Vec<String> = judged.into_iter().flat_map(|l| l[4..].to_vec()).collect();
-    assert_eq!(judged_paths, gone, "every removed path is judged, once");
+    let literal: Vec<String> = gone.iter().map(|p| format!(":(literal){p}")).collect();
+    assert_eq!(judged_paths, literal, "every removed path is judged, once");
+}
+
+/// A file may be called `.e*`. Read as a pattern that name covers `.env`, so
+/// what is judged and what git gets is the name itself, and `.env` is not touched.
+#[cfg(unix)]
+#[test]
+fn bulk_resolve_takes_a_file_named_like_a_pattern_as_that_file() {
+    use crate::engine::git_writer::BulkResolveSide;
+    use crate::harness::host_route::tests::sent::{recorder, requests, HOST_ACTION};
+    use crate::harness::sidecar::{bind_test_binary, test_serial};
+    const NAME: &str = ".e*";
+    const LITERAL: &str = ":(literal).e*";
+    for (side, conflict_stages, expected) in [
+        (
+            BulkResolveSide::Ours,
+            [1, 2, 3].as_slice(),
+            [
+                vec!["git", "checkout", "--ours", "--", LITERAL],
+                vec!["git", "add", "--", LITERAL],
+            ],
+        ),
+        (
+            BulkResolveSide::Theirs,
+            [1, 2].as_slice(),
+            [
+                vec!["git", "checkout", "--theirs", "--", LITERAL],
+                vec!["git", "rm", "-f", "--", LITERAL],
+            ],
+        ),
+    ] {
+        let serial = test_serial();
+        let harness = tempfile::tempdir().unwrap();
+        let _binary = bind_test_binary(&serial, recorder(harness.path(), HOST_ACTION));
+        let dir = init_conflicted_repo(1);
+        let repo = dir.path();
+        crate::test_support::trust_repo(repo);
+        let blob = crate::engine::git_cli::git_text(repo, &["rev-parse", ":2:file_0.txt"]).unwrap();
+        let index: String = conflict_stages
+            .iter()
+            .map(|stage| format!("100644 {} {stage}\t{NAME}\n", blob.trim()))
+            .collect();
+        crate::engine::git_cli::git_with_stdin(
+            repo,
+            &["update-index", "--index-info"],
+            index.as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(repo.join(NAME), "still here\n").unwrap();
+        std::fs::write(repo.join(".env"), "KEEP=1\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "-f", ".env"]);
+        let env_entry =
+            || crate::engine::git_cli::git_text(repo, &["ls-files", "-s", "--", ".env"]).unwrap();
+        let staged = env_entry();
+
+        let res = tauri::async_runtime::block_on(cmd_bulk_resolve_conflicts(
+            repo.to_str().unwrap().to_string(),
+            vec![NAME.to_string()],
+            side,
+        ))
+        .expect("resolve the file named .e*");
+
+        assert_eq!(res.output.resolved, [NAME]);
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".env")).unwrap(),
+            "KEEP=1\n"
+        );
+        assert_eq!(env_entry(), staged, "the entry of .env is not touched");
+        assert_eq!(repo.join(NAME).exists(), conflict_stages.contains(&3));
+        let marked: Vec<serde_json::Value> = requests(harness.path())
+            .into_iter()
+            .map(|request| request["host_argv"].clone())
+            .collect();
+        assert_eq!(marked, expected.map(|line| serde_json::json!(line)));
+    }
 }
 
 #[test]

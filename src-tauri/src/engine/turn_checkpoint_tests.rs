@@ -1315,7 +1315,15 @@ fn restore_turn_checkpoint_restores_tracked_contents_keeps_branch_attached_and_s
         "refs/heads/main"
     );
 
-    let restored = restore_turn_checkpoint(root, root, &checkpoint_ref, false).unwrap();
+    // The line the caller asks the gate about is the line that runs.
+    let (restored, mut seen) = crate::harness::same_folder::during(|| {
+        crate::harness::same_folder::allowed(&restore_command(&checkpoint_ref).args());
+        restore_turn_checkpoint(root, root, &checkpoint_ref, false)
+    });
+    seen.started
+        .retain(|line| !line.contains(" refs/gitpulse/ops/"));
+    seen.assert_only_what_was_allowed_ran();
+    let restored = restored.unwrap();
     assert_eq!(restored.checkpoint_ref, checkpoint_ref);
     assert_eq!(restored.tree, checkpoint_tree);
     assert_eq!(restored.branch.as_deref(), Some("refs/heads/main"));

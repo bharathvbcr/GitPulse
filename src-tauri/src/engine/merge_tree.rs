@@ -24,6 +24,7 @@ use crate::engine::object_quarantine::{
     parse_merge_tree_output, refuse_partial_clone, MergeOutcome, QuarantineError,
 };
 use crate::engine::process::plain_path_text;
+use crate::harness::removal::Absent;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use crate::sysload::{free_bytes, FreeSpace, Reading, LOW_DISK_FLOOR};
@@ -793,7 +794,7 @@ fn verify_in_scratch_with_slot_mode(
 
     let Some(verify) = verify else {
         if alternate_objects.is_some() {
-            reset_pooled_head_to_repo_head(repo, &checkout_dir);
+            reset_pooled_head_to_repo_head(repo, &common, &checkout_dir, gate);
         }
         return Ok(ScratchReport {
             fallback: None,
@@ -805,7 +806,7 @@ fn verify_in_scratch_with_slot_mode(
         // Point the pooled worktree's detached HEAD back at a real commit in
         // the main ODB so dropping the temporary quarantine directory never
         // leaves a dangling HEAD reference.
-        reset_pooled_head_to_repo_head(repo, &checkout_dir);
+        reset_pooled_head_to_repo_head(repo, &common, &checkout_dir, gate);
     }
     match verdict {
         Ok(()) => {
@@ -825,12 +826,34 @@ fn verify_in_scratch_with_slot_mode(
     }
 }
 
-fn reset_pooled_head_to_repo_head(repo: &Path, checkout_dir: &Path) {
-    if let Ok(repo_head) = git_text(repo, &["rev-parse", "--verify", "HEAD"]) {
-        let head = repo_head.trim();
-        if is_full_oid(head) {
-            let _ = git_text(checkout_dir, &["update-ref", "--no-deref", "HEAD", head]);
-        }
+fn reset_pooled_head_to_repo_head(
+    repo: &Path,
+    common: &Path,
+    checkout_dir: &Path,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+) {
+    // What was just checked in there may have changed what the path leads to.
+    if !is_pooled_worktree_valid(repo, common, checkout_dir) {
+        log::warn!(
+            "Pooled verify worktree {} is not the pool's own any more; its HEAD was left",
+            checkout_dir.display()
+        );
+        return;
+    }
+    let Ok(repo_head) = git_text(repo, &["rev-parse", "--verify", "HEAD"]) else {
+        return;
+    };
+    let head = repo_head.trim();
+    if !is_full_oid(head) {
+        return;
+    }
+    let update = HostCommand::git(["update-ref", "--no-deref", "HEAD"]).oid(head);
+    if let Err(error) = update
+        .args()
+        .judged_in(checkout_dir, gate)
+        .and_then(|judged| judged.run(git_text))
+    {
+        log::warn!("Pooled verify HEAD was not put back: {}", error.message());
     }
 }
 
@@ -859,8 +882,14 @@ fn try_acquire_pool_lock(lock_path: &Path) -> Option<PoolLockGuard> {
     }
 }
 
-fn is_pooled_worktree_valid(common: &Path, checkout_dir: &Path) -> bool {
-    if !checkout_dir.is_dir() || !checkout_dir.join(".git").exists() {
+/// Whether the pool's own worktree is at `checkout_dir`: a directory, not a link
+/// to one, that this repository records under that very path. Everything run in
+/// there resets and deletes files, and the code it was last used to check could
+/// have put a link there.
+fn is_pooled_worktree_valid(repo: &Path, common: &Path, checkout_dir: &Path) -> bool {
+    if !std::fs::symlink_metadata(checkout_dir).is_ok_and(|found| found.is_dir())
+        || !checkout_dir.join(".git").exists()
+    {
         return false;
     }
     let Ok(wt_common) = resolve_git_common_dir(checkout_dir) else {
@@ -878,7 +907,19 @@ fn is_pooled_worktree_valid(common: &Path, checkout_dir: &Path) -> bool {
     let Ok(git_dir) = resolve_git_dir(checkout_dir) else {
         return false;
     };
+    let recorded = checkout_dir.to_str().and_then(|path| {
+        crate::engine::worktree::find_own_worktree_record(repo, path)
+            .ok()
+            .flatten()
+    });
+    if !recorded.is_some_and(|record| same_dir(&record, &git_dir)) {
+        return false;
+    }
     !git_dir.join("index.lock").exists()
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn forget_pooled_record(repo: &Path, checkout_dir: &str) {
@@ -905,11 +946,12 @@ fn prepare_pooled_worktree(
     alternate_objects: Option<&std::ffi::OsStr>,
 ) -> Result<bool, IntegrateFailure> {
     let mut ready = false;
-    if is_pooled_worktree_valid(common, checkout_dir) {
+    if is_pooled_worktree_valid(repo, common, checkout_dir) {
         ready = reset_pooled_worktree(checkout_dir, candidate, gate, alternate_objects)?;
     }
     if !ready {
-        if checkout_dir.exists() {
+        // Of a link, this removes the link.
+        if std::fs::symlink_metadata(checkout_dir).is_ok() {
             let _ = std::fs::remove_dir_all(checkout_dir);
         }
         let Some(path_str) = checkout_dir.to_str() else {
@@ -957,10 +999,14 @@ fn reset_pooled_worktree(
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     alternate_objects: Option<&std::ffi::OsStr>,
 ) -> Result<bool, IntegrateFailure> {
+    let in_checkout =
+        |dir: &Path, args: &[&str]| git_text_with_alternate_objects(dir, args, alternate_objects);
     let clean = HostCommand::git(["clean", "-fdx", "-e", "target", "-e", "node_modules"]);
-    gate(&clean.args()).map_err(refused)?;
-    if let Err(err) =
-        git_text_with_alternate_objects(checkout_dir, &clean.args(), alternate_objects)
+    if let Err(err) = clean
+        .args()
+        .judged_in(checkout_dir, gate)
+        .map_err(refused)?
+        .run(in_checkout)
     {
         log::warn!(
             "Pooled verify clean failed ({}); recreating pooled worktree",
@@ -969,10 +1015,12 @@ fn reset_pooled_worktree(
         return Ok(false);
     }
 
-    let read_tree = HostCommand::git(["read-tree", "--reset", "-u"]).revision(candidate);
-    gate(&read_tree.args()).map_err(refused)?;
-    if let Err(err) =
-        git_text_with_alternate_objects(checkout_dir, &read_tree.args(), alternate_objects)
+    let read_tree = HostCommand::git(["read-tree", "--reset", "-u"]).oid(candidate);
+    if let Err(err) = read_tree
+        .args()
+        .judged_in(checkout_dir, gate)
+        .map_err(refused)?
+        .run(in_checkout)
     {
         log::warn!(
             "Pooled verify read-tree failed ({}); recreating pooled worktree",
@@ -982,9 +1030,11 @@ fn reset_pooled_worktree(
     }
 
     let update_head = HostCommand::git(["update-ref", "--no-deref", "HEAD"]).revision(candidate);
-    gate(&update_head.args()).map_err(refused)?;
-    if let Err(err) =
-        git_text_with_alternate_objects(checkout_dir, &update_head.args(), alternate_objects)
+    if let Err(err) = update_head
+        .args()
+        .judged_in(checkout_dir, gate)
+        .map_err(refused)?
+        .run(in_checkout)
     {
         log::warn!(
             "Pooled verify HEAD update failed ({}); recreating pooled worktree",
@@ -1025,7 +1075,9 @@ fn verify_in_detached_temp_dir(
         .path(path)
         .revision(candidate);
     gate(&add.args()).map_err(refused)?;
+    let absent = Absent::at(path);
     git_text_with_alternate_objects(repo, &add.args(), alternate_objects).map_err(refused)?;
+    let made = absent.and_then(Absent::created);
 
     let ran = verify.is_some();
     let verdict = match verify {
@@ -1033,9 +1085,16 @@ fn verify_in_detached_temp_dir(
         None => Ok(()),
     };
 
-    let remove = HostCommand::git(["worktree", "remove", "--force"]).path(path);
-    let removed = gate(&remove.args())
-        .and_then(|()| git_text_with_alternate_objects(repo, &remove.args(), alternate_objects));
+    let removed = match &made {
+        Some(made) => made.remove(
+            gate,
+            || Ok(()),
+            |remove| git_text_with_alternate_objects(repo, &remove.args(), alternate_objects),
+        ),
+        None => Err(CommandError::plain(
+            "something else was at that path, so it was left alone",
+        )),
+    };
     let leftover = match &removed {
         Err(error) => format!(
             " The scratch worktree at {path} could not be removed: {}.",
@@ -1691,13 +1750,11 @@ fn advance_checkout(
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<(), CommandError> {
     let refresh = HostCommand::git(["update-index", "-q", "--refresh"]);
-    gate(&refresh.args())?;
-    git_text(path, &refresh.args())?;
+    refresh.args().judged_in(path, gate)?.run(git_text)?;
     let read = HostCommand::git(["read-tree", "-m", "-u"])
         .oid(from_tree)
         .oid(to_tree);
-    gate(&read.args())?;
-    git_text(path, &read.args()).map(|_| ())
+    read.args().judged_in(path, gate)?.run(git_text).map(drop)
 }
 
 /// SHA-256 of the raw staged index diff against `old_tree` (`git diff-index --cached --raw -z <old_tree>`).

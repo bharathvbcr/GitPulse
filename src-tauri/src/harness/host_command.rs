@@ -19,6 +19,9 @@
 //! [`HostCommand`] they came from when there is one. It reads as `[&str]`.
 
 use std::ops::Deref;
+use std::path::Path;
+
+use crate::ipc_error::CommandError;
 
 /// Longest single value vouched for. Generous for a path or a commit message,
 /// and well under the harness's own command-length limit.
@@ -30,31 +33,81 @@ const MAX_VALUE_BYTES: usize = 64 * 1024;
 pub struct HostCommand {
     argv: Vec<String>,
     vouched: bool,
+    /// The literal words after `git` and before the first value.
+    opening: Vec<&'static str>,
+    /// A word that makes git skip a check for unsaved or unmerged work, and
+    /// nothing that says why it may.
+    forces_unbacked: bool,
 }
+
+/// The literal words that make git discard, overwrite or delete what it would
+/// otherwise keep.
+const FORCING: &[&str] = &[
+    "--force",
+    "--force-with-lease",
+    "--hard",
+    "--delete",
+    "--discard-changes",
+    "-B",
+    "-D",
+    "-f",
+    "-fd",
+    "-fdx",
+    "-ff",
+];
 
 impl HostCommand {
     /// Starts `git <words>`. The words are literals of this program.
     pub fn git<const N: usize>(words: [&'static str; N]) -> Self {
         let mut argv = Vec::with_capacity(N + 5);
         argv.push("git".to_string());
-        argv.extend(words.map(String::from));
-        Self {
+        let mut command = Self {
             argv,
             vouched: true,
+            opening: Vec::with_capacity(N + 2),
+            forces_unbacked: false,
+        };
+        for word in words {
+            command = command.word(word);
         }
+        command
     }
 
     /// A whole line of literals, program first, for a builder that chooses
     /// between fixed lines.
     pub fn literals(line: &[&'static str]) -> Self {
-        Self {
-            argv: line.iter().copied().map(String::from).collect(),
-            vouched: line.first() == Some(&"git"),
+        let [program, words @ ..] = line else {
+            return Self {
+                argv: Vec::new(),
+                vouched: false,
+                opening: Vec::new(),
+                forces_unbacked: false,
+            };
+        };
+        let mut command = Self::git([]);
+        command.argv[0] = (*program).to_string();
+        command.vouched = *program == "git";
+        for word in words {
+            command = command.word(word);
         }
+        command
+    }
+
+    /// `git worktree remove --force <path>`, for [`super::removal`] only: it
+    /// holds the reason this one may be forced.
+    pub(super) fn backed_removal(path: &str) -> Self {
+        let mut command = Self::git(["worktree", "remove", "--force"]).path(path);
+        command.forces_unbacked = false;
+        command
     }
 
     /// One more literal word.
     pub fn word(mut self, word: &'static str) -> Self {
+        // Every word so far is a literal, so this one still opens the command.
+        if self.opening.len() + 1 == self.argv.len() {
+            self.opening.push(word);
+        }
+        self.forces_unbacked |= FORCING.contains(&word);
         self.argv.push(word.to_string());
         self
     }
@@ -82,6 +135,11 @@ impl HostCommand {
     /// A ref: `HEAD`, a full `refs/…` name, or a short branch or remote name.
     pub fn reference(self, name: &str) -> Self {
         self.value(is_reference(name), name.to_string())
+    }
+
+    /// A ref the caller also held to a rule of its own: `ok` is the answer.
+    pub(crate) fn checked_reference(self, name: &str, ok: bool) -> Self {
+        self.value(ok && is_reference(name), name.to_string())
     }
 
     /// What a command starts from: an object id or a ref.
@@ -121,6 +179,19 @@ impl HostCommand {
         self.value(!path.is_empty(), format!(":(literal){path}"))
     }
 
+    /// A pathspec already spelled `:(literal)path`.
+    pub fn pathspec(self, spec: &str) -> Self {
+        let named = spec
+            .strip_prefix(":(literal)")
+            .is_some_and(|p| !p.is_empty());
+        self.value(named, spec.to_string())
+    }
+
+    /// `<oid>^`: the first parent of a commit.
+    pub fn first_parent_of(self, oid: &str) -> Self {
+        self.value(is_oid(oid), format!("{oid}^"))
+    }
+
     /// Free text that is the value of the option before it (`-m`, `--reason`),
     /// so its first character cannot make it an option.
     pub fn text_for(self, option: &'static str, text: &str) -> Self {
@@ -150,12 +221,29 @@ impl HostCommand {
         self.vouched
     }
 
+    /// The literal words after `git` and before the first value.
+    pub(super) fn opening(&self) -> &[&'static str] {
+        &self.opening
+    }
+
+    /// Whether git is told to skip a check for unsaved or unmerged work with
+    /// nothing recorded that says why it may.
+    pub(super) fn forces_unbacked(&self) -> bool {
+        self.forces_unbacked
+    }
+
+    /// Every word, program first.
+    pub(super) fn words(&self) -> Vec<&str> {
+        self.argv.iter().map(String::as_str).collect()
+    }
+
     /// The words after `git`, for a closure that supplies the program.
     pub fn args(&self) -> GateArgv<'_> {
         GateArgv {
             words: self.argv[1..].iter().map(String::as_str).collect(),
             names_program: false,
             host: Some(self),
+            dir: None,
         }
     }
 
@@ -165,6 +253,7 @@ impl HostCommand {
             words: self.argv.iter().map(String::as_str).collect(),
             names_program: true,
             host: Some(self),
+            dir: None,
         }
     }
 }
@@ -207,6 +296,20 @@ pub struct GateArgv<'a> {
     words: Vec<&'a str>,
     names_program: bool,
     host: Option<&'a HostCommand>,
+    /// The checkout the words run in, when it is not the repository the gate
+    /// was made for. Only [`GateArgv::judged_in`] sets it.
+    dir: Option<&'a Path>,
+}
+
+/// An allowed command and the one checkout it was allowed in.
+#[must_use]
+pub(crate) struct Allowed<'a>(GateArgv<'a>, &'a Path);
+
+impl Allowed<'_> {
+    /// Starts the command, in the checkout it was judged for.
+    pub(crate) fn run<T>(self, start: impl FnOnce(&Path, &[&str]) -> T) -> T {
+        start(self.1, &self.0)
+    }
 }
 
 impl<'a> GateArgv<'a> {
@@ -216,6 +319,7 @@ impl<'a> GateArgv<'a> {
             words: words.to_vec(),
             names_program: false,
             host: None,
+            dir: None,
         }
     }
 
@@ -225,6 +329,7 @@ impl<'a> GateArgv<'a> {
             words: words.to_vec(),
             names_program: true,
             host: None,
+            dir: None,
         }
     }
 
@@ -244,7 +349,33 @@ impl<'a> GateArgv<'a> {
             words: self.full(),
             names_program: true,
             host: self.host,
+            dir: self.dir,
         }
+    }
+
+    /// Asks `gate` about these words run in `dir`. What comes back can only
+    /// start them there, so the folder judged is the folder used.
+    pub(crate) fn judged_in(
+        mut self,
+        dir: &'a Path,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+    ) -> Result<Allowed<'a>, CommandError> {
+        self.dir = Some(dir);
+        gate(&self)?;
+        Ok(Allowed(self, dir))
+    }
+
+    /// The checkout to judge these words under, for a gate made for `repo_path`.
+    pub(crate) fn root<'r>(&'r self, repo_path: &'r str) -> Result<&'r str, String> {
+        let Some(dir) = self.dir else {
+            return Ok(repo_path);
+        };
+        dir.to_str().ok_or_else(|| {
+            format!(
+                "{} is not a UTF-8 path, so this command was not judged and did not run.",
+                dir.display()
+            )
+        })
     }
 
     /// The command Waylode composed, when every word of it is vouched for.
@@ -353,6 +484,34 @@ mod tests {
             .path("--force")
             .revision("main");
         assert!(!command.vouched());
+    }
+
+    #[test]
+    fn the_opening_is_the_literals_before_the_first_value() {
+        let add = HostCommand::git(["worktree", "add"])
+            .word("-b")
+            .reference("feat/x")
+            .path("/tmp/x")
+            .word("--");
+        assert_eq!(add.opening(), ["worktree", "add", "-b"]);
+        let line = HostCommand::literals(&["git", "stash", "create"]);
+        assert_eq!(line.opening(), ["stash", "create"]);
+        assert_eq!(line, HostCommand::git(["stash", "create"]));
+        assert!(!HostCommand::literals(&["sh", "-c"]).vouched());
+        assert!(!HostCommand::literals(&[]).vouched());
+    }
+
+    /// Forcing is a word Waylode wrote, wherever it stands; a value that looks
+    /// like one is not.
+    #[test]
+    fn a_forcing_literal_is_noticed_and_a_value_is_not() {
+        for word in FORCING {
+            let command = HostCommand::git(["x"]).path("p").word(word);
+            assert!(command.forces_unbacked(), "{word}");
+        }
+        let text = HostCommand::git(["commit-tree"]).text_for("-m", "--force");
+        assert!(!text.forces_unbacked());
+        assert!(!HostCommand::backed_removal("/tmp/x").forces_unbacked());
     }
 
     #[test]
