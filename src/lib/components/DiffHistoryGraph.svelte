@@ -46,7 +46,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { authorCountFor, type RefItem } from "../graph/graphDecorations";
   import type { CommitHoverInfo } from "../diff/commitHover";
-  import { freshnessBadge } from "../provenance/badge";
+  import { freshnessBadge, sessionAttributionLabel } from "../provenance/badge";
   import type { ProvenanceFreshness } from "../provenance/types";
   import {
     HISTORY_ROW_HEIGHT,
@@ -702,9 +702,8 @@
           </div>
           {#if cardFreshness.session}
             {@const sess = cardFreshness.session}
-            {@const attr = sess.attribution?.trim() || "recorded"}
             <p class="mt-1 text-textMuted font-mono text-micro" data-card-session>
-              Session ({sess.actor_kind?.trim() || "agent"}): <span class="text-textPrimary">{sess.session_id}</span> · <span class="text-accent">{attr}</span>{#if sess.summary} — <span class="font-sans">{sess.summary}</span>{/if}
+              Session ({sess.actor_kind?.trim() || "agent"}): <span class="text-textPrimary">{sess.session_id}</span> · <span class="font-sans">{sessionAttributionLabel(sess.attribution)}</span>{#if sess.summary} — <span class="font-sans">{sess.summary}</span>{/if}
             </p>
           {/if}
         {/if}

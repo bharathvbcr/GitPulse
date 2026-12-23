@@ -61,12 +61,15 @@
     hasSplitUrls,
     isDestructiveRemoteChange,
     MAX_FETCH_DEEPEN,
+    nextPruneTagsStep,
     parseFetchDeepen,
+    pruneTagsConsequence,
     remoteChangeConsequence,
     remoteHost,
     validateRemoteName,
     validateRemoteUrl,
     type FetchOptions,
+    type PruneTagsPreview,
     type RemoteChange,
     type RemoteInfo,
   } from "../repos/remotes";
@@ -141,7 +144,9 @@
   let fetchRemote = $state("");
   let fetchPrune = $state(true);
   let fetchTags = $state(false);
-  let fetchPruneTags = $state(false);
+  let pruneTagsTicked = $state(false);
+  /** Never on for all remotes: each would delete the tags only another one has. */
+  const fetchPruneTags = $derived(pruneTagsTicked && fetchRemote !== "");
   let fetchDeepen = $state("");
   let fetchUnshallow = $state(false);
   // `git fetch --all` drops depth options instead of passing them to each remote.
@@ -169,11 +174,15 @@
     | { kind: "stash"; key: string; action: StashAction; entryKey: string }
     | { kind: "stash-clear"; key: string; topOid: string }
     | { kind: "remote"; key: string; change: RemoteChange }
-    | { kind: "submodule"; key: string; change: SubmoduleChange }
-    | { kind: "fetch"; key: string };
+    | { kind: "prune-tags"; key: "fetch-prune-tags"; preview: PruneTagsPreview }
+    | { kind: "submodule"; key: string; change: SubmoduleChange };
   let armed = $state<Armed | null>(null);
-  const pruneTagsFetchKey = $derived(`fetch-prune-tags-${fetchRemote}`);
-  const pruneTagsArmed = $derived(fetchPruneTags && armed?.key === pruneTagsFetchKey);
+  /** The tags on show for confirmation, while they still match the options above them. */
+  const shownPruneTags = $derived(
+    armed?.kind === "prune-tags" && fetchPruneTags && armed.preview.remote === fetchRemote
+      ? armed.preview
+      : null,
+  );
 
   let addName = $state("");
   let addUrl = $state("");
@@ -217,7 +226,7 @@
     fetchRemote = "";
     fetchPrune = true;
     fetchTags = false;
-    fetchPruneTags = false;
+    pruneTagsTicked = false;
     fetchDeepen = "";
     fetchUnshallow = false;
     identityNameDraft = "";
@@ -300,11 +309,6 @@
 
   async function fetchWithOptions() {
     if (parsedFetchDeepen === "invalid") return;
-    // --prune-tags deletes local tags, so it arms first like the other lossy actions.
-    if (fetchPruneTags && armed?.key !== pruneTagsFetchKey) {
-      armed = { kind: "fetch", key: pruneTagsFetchKey };
-      return;
-    }
     const options: FetchOptions = {
       prune: fetchPruneTags ? true : fetchPrune,
       tags: fetchTags,
@@ -312,7 +316,34 @@
       deepen: fetchUnshallow ? null : parsedFetchDeepen,
       unshallow: fetchUnshallow && fetchDepthAvailable,
     };
+    if (fetchPruneTags) {
+      const confirmed = await confirmPruneTags();
+      if (confirmed === null) return;
+      options.confirmed_prune_tags = confirmed;
+    }
     await run("fetch", () => repoStore.fetch(fetchRemote || undefined, undefined, options));
+  }
+
+  /**
+   * The token of the tags the person agreed to delete, or null when the fetch
+   * must wait: the list was just put on show, or could not be read.
+   */
+  async function confirmPruneTags(): Promise<string | null> {
+    if (busy) return null;
+    const path = repoPath;
+    busy = "fetch";
+    try {
+      const step = await nextPruneTagsStep(fetchRemote, shownPruneTags, repoStore.pruneTagsPreview);
+      if (repoPath !== path) return null;
+      if (step.kind === "fetch") return step.confirmed;
+      armed = { kind: "prune-tags", key: "fetch-prune-tags", preview: step.preview };
+      return null;
+    } catch (error) {
+      toastStore.error(formatError(error));
+      return null;
+    } finally {
+      busy = null;
+    }
   }
 
   function setAutoFetch(enabled: boolean, minutes: number) {
@@ -665,14 +696,14 @@
           disabled={busy !== null}
           onchange={(next) => (fetchTags = next)}
         />
-        <span title="Remove local tags absent from the remote (--prune-tags; enables --prune).">
+        <span title={fetchRemote === "" ? "Choose one remote to prune tags. With all remotes, each one would delete the tags only another one has." : "Remove local tags absent from the remote (--prune-tags; enables --prune). You see them before anything is deleted."}>
           <Checkbox
             label="Prune tags"
             checked={fetchPruneTags}
-            disabled={busy !== null}
+            disabled={busy !== null || fetchRemote === ""}
             onchange={(next) => {
-              fetchPruneTags = next;
-              armed = null;
+              pruneTagsTicked = next;
+              if (armed?.kind === "prune-tags") armed = null;
               if (next) fetchPrune = true;
             }}
           />
@@ -709,19 +740,19 @@
           type="button"
           class="gp-btn"
           data-size="sm"
-          data-variant={pruneTagsArmed ? "danger" : undefined}
+          data-variant={shownPruneTags ? "danger" : undefined}
           disabled={busy !== null || remotes.length === 0 || fetchDeepenInvalid}
           onclick={() => void fetchWithOptions()}
         >
           {#if busy === "fetch"}<Loader2 size={11} class="animate-spin" />{:else}<Download size={11} />{/if}
-          {pruneTagsArmed ? "Confirm prune tags" : "Fetch"}
+          {shownPruneTags ? "Confirm fetch and delete tags" : "Fetch"}
         </button>
-        {#if pruneTagsArmed}
+        {#if shownPruneTags}
           <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
             Cancel
           </button>
-          <p role="alert" class="w-full text-warn">
-            Deletes every local tag that {fetchRemote ? `"${fetchRemote}"` : "a remote"} doesn't have, including tags you never pushed.
+          <p role="alert" class="w-full break-words leading-relaxed text-danger">
+            {pruneTagsConsequence(shownPruneTags)}
           </p>
         {/if}
       </div>

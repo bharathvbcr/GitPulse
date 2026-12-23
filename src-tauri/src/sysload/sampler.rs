@@ -53,6 +53,12 @@ pub const CALM_ACTIVE_CADENCE_MS: u64 = 6_000;
 /// observed promptly before `procscan` sees their child PIDs.
 pub const LAUNCH_BURST_WAKE_WINDOW: Duration = Duration::from_secs(10);
 
+/// How often a sampler asleep at a relaxed cadence looks at the build-lease
+/// directory. Nothing signals a lease another program takes, so without this
+/// one is noticed only at the next tick, up to [`HIBERNATED_CADENCE_MS`] later.
+/// Two `stat` calls, made with the wake mutex released.
+const LEASE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Maximum number of recent host-load pulses kept in the sampler's bounded
 /// in-memory ring buffer for on-demand Health / popover reads.
 pub const MAX_PULSE_HISTORY: usize = 60;
@@ -1810,34 +1816,42 @@ fn run(shared: &Shared, options: &SamplerOptions) {
 
         if nap_sleep {
             was_hibernated_idle = true;
-            // Check lease directory mtime outside `wake_signal()` so no filesystem
-            // metadata syscalls ever run under the global wake mutex. Once the
-            // launch-burst window expires, lease checks scale with `sleep_cadence`
-            // (rechecked at the top of the next tick) instead of waking at 1 Hz.
-            let current_lease_mtime = lease_dir_mtime(&shared.dir);
-            if current_lease_mtime != last_lease_mtime {
-                last_lease_mtime = current_lease_mtime;
-                lease_burst_until = Some(Instant::now() + options.launch_burst_window);
-            } else {
-                let sleep_cadence =
-                    post_mode.cadence(cadence, calm_active_cadence, hibernated_cadence);
-                let deadline = Instant::now() + sleep_cadence;
+            let sleep_cadence = post_mode.cadence(cadence, calm_active_cadence, hibernated_cadence);
+            let deadline = Instant::now() + sleep_cadence;
+            loop {
+                // Read before the wake mutex is taken, so no file system call
+                // ever holds up a signal.
+                let current_lease_mtime = lease_dir_mtime(&shared.dir);
+                if current_lease_mtime != last_lease_mtime {
+                    last_lease_mtime = current_lease_mtime;
+                    lease_burst_until = Some(Instant::now() + options.launch_burst_window);
+                    break;
+                }
+                let next_check = deadline.min(Instant::now() + LEASE_CHECK_INTERVAL);
                 let (lock, cvar) = wake_signal();
                 let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                while !shared.stop.load(Ordering::Acquire)
-                    && *guard == wake_gen
-                    && !(options.launch_burst)()
-                    && (post_mode == SleepMode::VisibleIdle || (options.hibernated)())
-                    && !(options.awake_active)()
-                {
+                // Every reason to wake is asked again under the mutex: a signal
+                // sent during the lease check has already moved `wake_gen` on.
+                let sleep_on = loop {
+                    let asleep = !shared.stop.load(Ordering::Acquire)
+                        && *guard == wake_gen
+                        && !(options.launch_burst)()
+                        && (post_mode == SleepMode::VisibleIdle || (options.hibernated)())
+                        && !(options.awake_active)();
                     let now = Instant::now();
-                    if now >= deadline {
-                        break;
+                    if !asleep || now >= deadline {
+                        break false;
+                    }
+                    if now >= next_check {
+                        break true;
                     }
                     let (next_guard, _) = cvar
-                        .wait_timeout(guard, deadline - now)
+                        .wait_timeout(guard, next_check - now)
                         .unwrap_or_else(PoisonError::into_inner);
                     guard = next_guard;
+                };
+                if !sleep_on {
+                    break;
                 }
             }
             origin = Instant::now();
@@ -3956,11 +3970,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut options = SamplerOptions::new(dir.path().to_path_buf());
         options.cadence = Duration::from_millis(80);
-        options.calm_active_cadence = Duration::from_millis(200);
-        // Lease checks scale with `sleep_cadence` (no 1 s clamp), so use a
-        // shortened hibernated cadence here to verify lease-triggered wake
-        // without waiting a full 20 s HIBERNATED_CADENCE_MS in CI.
-        options.hibernated_cadence = Duration::from_millis(300);
+        options.calm_active_cadence = Duration::from_millis(4_000);
+        options.hibernated_cadence = Duration::from_millis(HIBERNATED_CADENCE_MS);
         options.hibernated = Box::new(|| true);
         options.awake_active = Box::new(|| false);
         options.active_work = Box::new(|_| false);
@@ -3992,11 +4003,11 @@ mod tests {
                 sampler
                     .status()
                     .and_then(|s| s.snapshot)
-                    .is_some_and(|sn| sn.cadence_ms == 300)
+                    .is_some_and(|sn| sn.cadence_ms == HIBERNATED_CADENCE_MS as u32)
             });
         assert!(
             reached_hibernated_idle,
-            "hibernated sampler must reach hibernated_cadence before lease activity"
+            "hibernated sampler must reach HIBERNATED_CADENCE_MS before lease activity"
         );
 
         // Simulate an out-of-process `waylode-hook` creating a lease ticket in `<dir>/leases/queue/`.
@@ -4014,11 +4025,11 @@ mod tests {
         });
         assert!(
             woke_on_lease,
-            "out-of-process lease directory activity must wake hibernated sampler to normal cadence on the scaled sleep_cadence"
+            "out-of-process lease directory activity must wake hibernated sampler to normal cadence"
         );
         assert!(
             wake_start.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(3)),
-            "lease wake took {:?}, expected wake within scaled hibernated cadence",
+            "lease wake took {:?}, expected prompt wake well below 20s HibernatedIdle",
             wake_start.elapsed()
         );
 
@@ -4027,7 +4038,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn hibernated_idle_sleeps_full_cadence_without_one_second_lease_polling() {
+    fn hibernated_idle_does_not_tick_for_a_lease_check() {
         let dir = tempfile::tempdir().unwrap();
         let ticks = Arc::new(AtomicU64::new(0));
         let ticks_counter = ticks.clone();
@@ -4075,14 +4086,26 @@ mod tests {
             "hibernated sampler must reach HIBERNATED_CADENCE_MS"
         );
 
+        // The wake signal is process-wide and tests running beside this one
+        // send it too, each good for one tick; the pause lets a tick already
+        // on its way land before the count starts.
+        let signals = || {
+            *wake_signal()
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let signals_before = signals();
+        std::thread::sleep(Duration::from_millis(500));
         let before = ticks.load(Ordering::SeqCst);
-        // Sleep longer than the old 1 s LEASE_MTIME_POLL_INTERVAL; with full
-        // HIBERNATED_CADENCE_MS (20 s) backoff, no additional tick should fire.
-        std::thread::sleep(Duration::from_millis(1_300));
-        let after = ticks.load(Ordering::SeqCst);
-        assert_eq!(
-            after, before,
-            "hibernated idle sampler must not wake during the 20 s sleep window"
+        // Longer than LEASE_CHECK_INTERVAL, so a check has run: it finds
+        // nothing, and finding nothing costs two `stat` calls, not a tick.
+        std::thread::sleep(Duration::from_millis(2_300));
+        let own_ticks = ticks.load(Ordering::SeqCst) - before;
+        let signalled = signals() - signals_before;
+        assert!(
+            own_ticks <= signalled,
+            "hibernated idle sampler ticked {own_ticks} times for {signalled} signals during the 20 s sleep window"
         );
         assert!(
             !sampler.history().is_empty(),

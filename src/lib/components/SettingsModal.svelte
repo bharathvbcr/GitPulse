@@ -122,7 +122,7 @@
   import { appleIntelligenceStatus, appleReady, type AppleIntelligenceStatus } from "../ai/appleIntelligence";
   import { VIEW_NAV } from "../views/viewNav";
   import type { GraphWidthMode } from "../graph/graphLayout";
-  import type { GraphRefCap, LinearRunCollapseMode, RefScope } from "../graph/refScope";
+  import { parseGraphRefCap, type GraphRefCap, type LinearRunCollapseMode, type RefScope } from "../graph/refScope";
   import type { StatusBarMode } from "../ui/statusBarMode";
   import type { DiagnosticsButtonMode } from "../ui/diagnosticsButton";
   import type { HeaderLabelMode } from "../ui/headerLabels";
@@ -1074,19 +1074,19 @@
     },
   ];
 
-  const REF_CAP_OPTIONS: readonly { value: GraphRefCap; label: string; title: string }[] = [
+  const REF_CAP_OPTIONS: readonly { value: `${GraphRefCap}`; label: string; title: string }[] = [
     {
       value: "auto",
       label: "Auto",
       title: "Automatically cap at 32 most-recently-active branches/remotes when a repository exceeds 50 refs",
     },
     {
-      value: 32,
+      value: "32",
       label: "32",
       title: "Keep HEAD, mainline, pinned refs, and up to 32 most-recently-active branches/remotes",
     },
     {
-      value: 64,
+      value: "64",
       label: "64",
       title: "Keep HEAD, mainline, pinned refs, and up to 64 most-recently-active branches/remotes",
     },
@@ -1819,8 +1819,11 @@
                     <SettingSegment
                       ariaLabel="Branch and remote cap"
                       options={REF_CAP_OPTIONS}
-                      value={$interfaceStore.graphRefCap}
-                      onselect={(cap) => interfaceStore.setGraphRefCap(cap)}
+                      value={`${$interfaceStore.graphRefCap}`}
+                      onselect={(choice) => {
+                        const cap = parseGraphRefCap(choice);
+                        if (cap !== null) interfaceStore.setGraphRefCap(cap);
+                      }}
                     />
                     <p class="text-textMuted text-micro mt-1.5">
                       In repositories with many worktrees or branches, bounding the walked

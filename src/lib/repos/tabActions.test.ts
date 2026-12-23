@@ -632,6 +632,23 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
     );
   });
 
+  it("scans the background tabs although the active tab's scan failed, and reports the failure", async () => {
+    const h = await buildRestoreHarness(
+      ["/repo/active", "/repo/bg-1", "/repo/bg-2"],
+      "/repo/active",
+      {
+        hydrateImpl: async (_id, path) => {
+          if (path === "/repo/active") throw new Error("active scan failed");
+        },
+      },
+    );
+    await h.actions.restoreWorkspace({ deferBackground: true });
+
+    await expect(h.actions.hydrateBackgroundTabs()).rejects.toThrow("active scan failed");
+    expect(h.hydrateCalls).toContain("/repo/bg-1");
+    expect(h.hydrateCalls).toContain("/repo/bg-2");
+  });
+
   it("bounds background hydration concurrency to DEFAULT_FAN_OUT", async () => {
     const { DEFAULT_FAN_OUT } = await import("../async/pool");
     let inFlight = 0;

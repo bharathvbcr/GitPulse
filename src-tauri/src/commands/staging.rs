@@ -250,14 +250,16 @@ pub async fn cmd_discard_changes_batch(
 /// Restores a single file's working-tree content from a historical commit (or
 /// its first parent when `parent` is true, to recover a file deleted in that
 /// commit). Judges both the exact `git restore` command line and the target
-/// file path before touching the working tree.
+/// file path before touching the working tree. The output is what a person
+/// must confirm first (nothing was restored then), or `null` once it is done.
 #[tauri::command(async)]
 pub async fn cmd_restore_file_from_commit(
     repo_path: String,
     commit_id: String,
     file_path: String,
     parent: Option<bool>,
-) -> Result<Guarded<()>, IpcError> {
+    confirmed: Option<String>,
+) -> Result<Guarded<Option<crate::engine::restore_loss::RestoreLoss>>, IpcError> {
     off_thread(move || {
         let use_parent = parent.unwrap_or(false);
         let repo = validate_repo(&repo_path)?;
@@ -268,8 +270,14 @@ pub async fn cmd_restore_file_from_commit(
         let cmd_policy = guard(&repo_path, &argv)?;
         let file_policy = guard_file(&repo_path, &file_path, "modify")?;
         let policy = strictest_verdict(cmd_policy, file_policy);
-        GitWriter::restore_file_from_commit(&repo_path, &commit_id, &file_path, use_parent)?;
-        Ok(Guarded { policy, output: () })
+        let output = GitWriter::restore_file_from_commit(
+            &repo_path,
+            &commit_id,
+            &file_path,
+            use_parent,
+            confirmed.as_deref(),
+        )?;
+        Ok(Guarded { policy, output })
     })
     .await
 }

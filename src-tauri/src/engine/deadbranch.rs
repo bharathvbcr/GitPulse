@@ -778,8 +778,8 @@ pub fn scan_stale_branches(
         ));
         HashSet::new()
     });
-    let ci_cfg = match crate::ci_local::load_declarative_ci_config(&repo) {
-        Ok(cfg) => cfg,
+    let ci = match crate::engine::land_queue::CiProtection::load(&repo) {
+        Ok(ci) => Some(ci),
         Err(e) => {
             warnings.push(format!(
                 "Could not read .waylode/ci.toml ({e}); branches protected by .waylode/ci.toml [land_queue] are not marked protected",
@@ -795,7 +795,7 @@ pub fn scan_stale_branches(
         BranchHolds {
             checked_out: &checked_out,
             locked: &locked,
-            ci_land_queue: ci_cfg.as_ref().and_then(|c| c.land_queue.as_ref()),
+            ci: ci.as_ref(),
         },
         None,
         false,
@@ -811,7 +811,7 @@ pub fn scan_stale_branches(
 struct BranchHolds<'a> {
     checked_out: &'a HashSet<String>,
     locked: &'a HashSet<String>,
-    ci_land_queue: Option<&'a crate::ci_local::DeclarativeLandQueueConfig>,
+    ci: Option<&'a crate::engine::land_queue::CiProtection>,
 }
 
 /// A scan plus the default branch it was measured against, `None` when no
@@ -840,7 +840,7 @@ fn scan_branches(
     let BranchHolds {
         checked_out,
         locked,
-        ci_land_queue,
+        ci,
     } = holds;
     let all_branches = GitReader::list_branches(repo_path)?;
     let total_scanned = all_branches.len();
@@ -893,9 +893,7 @@ fn scan_branches(
             continue;
         }
 
-        let is_ci_protected = ci_land_queue.is_some_and(|lq| {
-            crate::engine::land_queue::land_queue_protected_branch_reason(lq, &short_name).is_some()
-        });
+        let is_ci_protected = ci.is_some_and(|ci| ci.reason(&short_name).is_some());
         let is_prot = branch.is_default
             || locked.contains(&full_ref)
             || is_ci_protected
@@ -1197,12 +1195,7 @@ where
         Vec::new()
     };
     let locked = locked_in_refs(&repo, &locked_remotes)?;
-    let ci_cfg_res = crate::ci_local::load_declarative_ci_config(&repo);
-    let ci_land_queue = ci_cfg_res
-        .as_ref()
-        .ok()
-        .and_then(|cfg| cfg.as_ref())
-        .and_then(|cfg| cfg.land_queue.as_ref());
+    let ci = crate::engine::land_queue::CiProtection::load(&repo);
 
     // Rescan only the targets, for exact tips and squash-merge metadata. With
     // `force` every delete is `-D`, so the merge-tree pass would decide nothing.
@@ -1219,7 +1212,7 @@ where
         BranchHolds {
             checked_out: &checked_out,
             locked: &locked,
-            ci_land_queue,
+            ci: ci.as_ref().ok(),
         },
         Some(&target_set),
         true,
@@ -1336,27 +1329,28 @@ where
     // fail closed on invalid/untrusted `.waylode/ci.toml`, `.waylode/ci.toml`
     // protected branches, and locked-in branches before creating any backup or
     // deleting any ref.
-    let ci_cfg = ci_cfg_res.map_err(|err| {
+    let ci = ci.map_err(|err| {
         CommandError::from(format!(
-            "Refusing to clean branches: failing closed because .waylode/ci.toml is untrusted or invalid ({})",
-            err.message()
+            "Refusing to clean branches: {}",
+            crate::harness::branch_protection::unreadable_ci_words(&err)
         ))
     })?;
-    let ci_lq = ci_cfg.as_ref().and_then(|cfg| cfg.land_queue.as_ref());
     for (b, _) in &planned {
         if locked.contains(&b.full_ref) {
             return Err(format!(
-                "Refusing to delete '{name}': it is locked-in ({LOCKED_BRANCH_CONFIG_KEY} or archive/)",
+                "Refusing to delete '{name}': {}",
+                crate::harness::branch_protection::locked_words(&b.short_name),
                 name = b.name
             )
             .into());
         }
-        if let Some(reason) = ci_lq.and_then(|lq| {
-            crate::engine::land_queue::land_queue_protected_branch_reason(lq, &b.short_name)
-        }) {
-            return Err(
-                format!("Refusing to delete '{name}': it is {reason}", name = b.name).into(),
-            );
+        if let Some(reason) = ci.reason(&b.short_name) {
+            return Err(format!(
+                "Refusing to delete '{name}': {}",
+                crate::harness::branch_protection::protected_words(&reason),
+                name = b.name
+            )
+            .into());
         }
     }
 

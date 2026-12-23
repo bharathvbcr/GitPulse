@@ -1060,6 +1060,23 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
             let Some(outcome) = outcomes[idx].as_mut() else {
                 continue;
             };
+            let kept = crate::harness::branch_protection::lane_hold(
+                std::path::Path::new(repo_path),
+                &outcome.branch,
+            );
+            if kept.is_some() {
+                // Said once: about the worktree when the lane has one.
+                if lane
+                    .worktree_path
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+                {
+                    outcome.removal_error = kept;
+                } else {
+                    outcome.branch_error = kept;
+                }
+                continue;
+            }
             let mut safe_to_delete_branch = true;
             // Asked here, after the restack, which may have taken a while.
             let landed_oid = outcome.source_oid.clone().unwrap_or_default();
@@ -2387,6 +2404,69 @@ mod tests {
                 .trim(),
             "from-b"
         );
+    }
+
+    /// A landed lane is retired whole or kept whole. Its branch delete used to
+    /// be judged only after its worktree was gone.
+    #[test]
+    fn a_landed_lane_keeps_its_worktree_when_its_branch_may_not_be_deleted() {
+        use crate::test_support::git_in;
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        git_in(&repo, &["init", "-b", "main", "."]);
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "replace_auto = true\n[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n\
+             [land_queue]\nprotected_branches = [\"release/*\"]\n",
+        )
+        .unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "init"]);
+        crate::test_support::trust_repo(&repo);
+
+        let lane = |branch: &str, file: &str| {
+            let path = dir.path().join(file);
+            let text = path.to_str().unwrap().to_string();
+            git_in(&repo, &["worktree", "add", "-q", "-b", branch, &text]);
+            std::fs::write(path.join(file), "x\n").unwrap();
+            git_in(&path, &["add", "."]);
+            git_in(&path, &["commit", "-q", "-m", branch]);
+            crate::test_support::trust_repo(&path);
+            WorktreeMergeBatchLane {
+                worktree_path: Some(text),
+                branch: branch.to_string(),
+                source_oid: None,
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: None,
+            }
+        };
+        let lanes = [lane("release/9", "held"), lane("feat/lane", "free")];
+        let res = worktree_merge_batch_guarded(
+            &crate::workbench::WorkbenchState::default(),
+            repo.to_str().unwrap(),
+            Some("main"),
+            &lanes,
+            true,
+            &|r, argv| crate::harness::guard_argv(r, argv),
+        )
+        .expect("worktree_merge_batch_guarded");
+
+        let [held, free] = res.outcomes.as_slice() else {
+            panic!("two lanes, got {:?}", res.outcomes);
+        };
+        assert!(held.ok && free.ok, "both land: {held:?} {free:?}");
+        assert!(!held.worktree_removed && !held.branch_deleted, "{held:?}");
+        assert!(dir.path().join("held").is_dir());
+        let why = held.removal_error.as_deref().unwrap_or_default();
+        assert!(
+            why.contains("were kept") && why.contains("protected_branches"),
+            "{why}"
+        );
+        assert!(free.worktree_removed && free.branch_deleted, "{free:?}");
+        assert!(!dir.path().join("free").exists());
     }
 
     #[test]

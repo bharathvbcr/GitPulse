@@ -438,7 +438,7 @@ fn main() {
 
     // 16-lane 100k-commit saturated-palette fixture with `LaneSolver::new(12)`
     // (mainline + 15 concurrent active side branches) paired against full
-    // `solve_with_row_hints` and a windowed 100k-commit session slice.
+    // `solve_with_row_hints`.
     let commits_100k_16lane = wide_history(100_000, 15);
     let base_hint_100k_16lane = MainlineHint {
         branch_tips: vec![commits_100k_16lane[0].id.clone()],
@@ -1029,43 +1029,6 @@ fn main() {
                 SessionMetadata::default(),
             )
             .unwrap_or_else(|_| panic!("16-lane apply_incremental_prefix"));
-            let viewport = updated.slice(0, DEFAULT_VIEWPORT_SLICE_ROWS);
-            let elapsed = started.elapsed();
-            let approx_bytes = updated.approx_bytes as u64;
-            std::hint::black_box((&updated, &viewport));
-            Sample::default()
-                .elapsed(elapsed)
-                .counter("rows", updated.len() as u64)
-                .counter("viewport_rows", viewport.rows.len() as u64)
-                .counter("converged_at", converged_at)
-                .counter("session_bytes", approx_bytes)
-        },
-    ));
-    let base_for_windowed_100k = Arc::clone(&base_session_100k_arc);
-    cases.push(Case::new(
-        "ab 100k windowed prefix-only + viewport slice (250 rows)",
-        move || {
-            let prior = Arc::clone(&base_for_windowed_100k);
-            let started = Instant::now();
-            let solved = LaneSolver::new(8)
-                .solve_incremental_prefix_session(
-                    single_prefix_ref,
-                    &prior,
-                    commits_100k.len(),
-                    single_hint_ref,
-                    Some(old_mainline_id_100k),
-                    prior.metadata.frontier.as_ref(),
-                )
-                .expect("windowed 100k prefix solve converges");
-            let converged_at = solved.converged_at_old_row as u64;
-            let updated = SolvedGraphSession::apply_incremental_prefix(
-                prior,
-                "gh-bench-100k-windowed".to_string(),
-                session_100k_ref.key.clone(),
-                solved,
-                SessionMetadata::default(),
-            )
-            .unwrap_or_else(|_| panic!("windowed 100k apply_incremental_prefix"));
             let viewport = updated.slice(0, DEFAULT_VIEWPORT_SLICE_ROWS);
             let elapsed = started.elapsed();
             let approx_bytes = updated.approx_bytes as u64;

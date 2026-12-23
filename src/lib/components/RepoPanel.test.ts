@@ -213,17 +213,19 @@ describe("RepoPanel fetch options bar", () => {
     expect(source).toContain("disabled={busy !== null || !fetchDepthAvailable}");
   });
 
-  it("confirms before a fetch that prunes local tags", () => {
-    const body = source.slice(
-      source.indexOf("async function fetchWithOptions()"),
-      source.indexOf("function setAutoFetch("),
-    );
-    const arm = body.indexOf('armed = { kind: "fetch", key: pruneTagsFetchKey }');
-    expect(arm).toBeGreaterThan(-1);
-    expect(body).toContain("if (fetchPruneTags && armed?.key !== pruneTagsFetchKey)");
-    expect(arm).toBeLessThan(body.indexOf("repoStore.fetch("));
-    expect(source).toContain("Confirm prune tags");
-    expect(source).toContain("including tags you never pushed");
+  it("offers Prune tags only for one remote, and starts with it off and disabled", () => {
+    const { body } = render(RepoPanel);
+    expect(body).toContain("Choose one remote to prune tags");
+    expect(source).toContain('const fetchPruneTags = $derived(pruneTagsTicked && fetchRemote !== "")');
+  });
+
+  it("asks before a fetch that deletes tags and says which", () => {
+    const body = source.slice(source.indexOf("async function fetchWithOptions()"));
+    const fetch = body.indexOf("repoStore.fetch(");
+    expect(body.indexOf("await confirmPruneTags()")).toBeLessThan(fetch);
+    expect(body.indexOf("if (confirmed === null) return;")).toBeLessThan(fetch);
+    expect(source).toContain("pruneTagsConsequence(shownPruneTags)");
+    expect(source).toContain('"Confirm fetch and delete tags"');
   });
 
   it("validates deepen counts against 1..=MAX_FETCH_DEEPEN", () => {

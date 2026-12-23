@@ -44,7 +44,40 @@ export interface FreshnessBadge {
 }
 
 /** Normalized provenance attribution source for an agent session. */
-export type SessionAttribution = "recorded" | "recorded_trailer" | "inferred";
+export type SessionAttribution = "recorded" | "recorded_trailer" | "inferred" | "unrecognised";
+
+/**
+ * Reads the backend's `attribution`. Absent means recorded: notes written
+ * before the field existed carry none. A word this build does not know is not
+ * promoted to a record.
+ */
+export function sessionAttribution(raw: string | null | undefined): SessionAttribution {
+  switch (raw?.trim() ?? "") {
+    case "":
+    case "recorded":
+      return "recorded";
+    case "recorded_trailer":
+      return "recorded_trailer";
+    case "inferred":
+      return "inferred";
+    default:
+      return "unrecognised";
+  }
+}
+
+/** How a session was tied to the commit, in words. Never the raw value. */
+export function sessionAttributionLabel(raw: string | null | undefined): string {
+  switch (sessionAttribution(raw)) {
+    case "recorded":
+      return "recorded";
+    case "recorded_trailer":
+      return "claimed in the commit message";
+    case "inferred":
+      return "inferred";
+    case "unrecognised":
+      return "source not known";
+  }
+}
 
 /**
  * Orthogonal agent attribution badge derived from `ProvenanceFreshness.session`
@@ -235,7 +268,8 @@ export function freshnessBadge(f: ProvenanceFreshness): FreshnessBadge {
   //    command and the reflog entry after it; the detail says which, because
   //    an inference from time is weaker than a record.
   if (f.session) {
-    const inferred = f.session.attribution === "inferred";
+    const attribution = sessionAttribution(f.session.attribution);
+    const inferred = attribution === "inferred";
     const windowSeconds = f.session.window_ms === null ? null : Math.round(f.session.window_ms / 1000);
     return {
       kind: "agent",
@@ -245,7 +279,11 @@ export function freshnessBadge(f: ProvenanceFreshness): FreshnessBadge {
         (inferred
           ? `inferred to be from agent session ${f.session.session_id}: its git command ran ` +
             `${windowSeconds === null ? "shortly" : `within ${windowSeconds}s`} before this commit was made`
-          : `written in agent session ${f.session.session_id}`) +
+          : attribution === "recorded_trailer"
+            ? `its commit message says it is from agent session ${f.session.session_id}`
+            : attribution === "unrecognised"
+              ? `tied to agent session ${f.session.session_id} in a way this build does not recognize`
+              : `written in agent session ${f.session.session_id}`) +
         `${f.session.summary ? ` (${f.session.summary})` : ""}, with no verification recorded`,
     };
   }
@@ -277,13 +315,7 @@ export function sessionBadge(f: ProvenanceFreshness): SessionBadge | null {
   const rawActor = f.session.actor_kind?.trim() ?? "";
   const actorKind = rawActor || "agent";
   const sessionId = f.session.session_id?.trim() || "unknown";
-  const rawAttr = f.session.attribution?.trim() ?? "";
-  const attribution: SessionAttribution =
-    rawAttr === "inferred"
-      ? "inferred"
-      : rawAttr === "recorded_trailer"
-        ? "recorded_trailer"
-        : "recorded";
+  const attribution = sessionAttribution(f.session.attribution);
 
   const baseLabel =
     actorKind.toLowerCase() === "agent" ? "agent" : `agent · ${actorKind}`;
@@ -301,7 +333,9 @@ export function sessionBadge(f: ProvenanceFreshness): SessionBadge | null {
       `inferred from agent session ${sessionId} (${actorKind}): its git command ran ` +
       `${windowSeconds === null ? "shortly" : `within ${windowSeconds}s`} before this commit was made${summaryTail}`;
   } else if (attribution === "recorded_trailer") {
-    detail = `recorded via commit trailer for agent session ${sessionId} (${actorKind})${summaryTail}`;
+    detail = `the commit message says it is from agent session ${sessionId} (${actorKind}); anyone can write that${summaryTail}`;
+  } else if (attribution === "unrecognised") {
+    detail = `tied to agent session ${sessionId} (${actorKind}) in a way this build does not recognize${summaryTail}`;
   } else {
     detail = `written in agent session ${sessionId} (${actorKind})${summaryTail}`;
   }

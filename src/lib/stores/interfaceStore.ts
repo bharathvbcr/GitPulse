@@ -19,7 +19,7 @@ import {
 } from "../graph/graphLayout";
 import { VIEW_TABS, type ViewTab } from "../repos/persist";
 import {
-  isGraphRefCap,
+  parseGraphRefCap,
   isLinearRunCollapseMode,
   isRefScope,
   type GraphRefCap,
@@ -957,9 +957,7 @@ function readPrefs(): InterfacePrefs {
       graphRefScope: isRefScope(parsed.graphRefScope)
         ? parsed.graphRefScope
         : DEFAULTS.graphRefScope,
-      graphRefCap: isGraphRefCap(parsed.graphRefCap)
-        ? parsed.graphRefCap
-        : DEFAULTS.graphRefCap,
+      graphRefCap: parseGraphRefCap(parsed.graphRefCap) ?? DEFAULTS.graphRefCap,
       graphCollapseLinearRuns: isLinearRunCollapseMode(parsed.graphCollapseLinearRuns)
         ? parsed.graphCollapseLinearRuns
         : DEFAULTS.graphCollapseLinearRuns,
