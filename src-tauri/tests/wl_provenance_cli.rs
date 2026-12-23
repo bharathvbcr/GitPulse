@@ -221,7 +221,7 @@ fn wl_provenance_and_landed_exit_two_on_invalid_args_and_untrusted_repo() {
         .expect("git init");
     assert!(init.status.success());
     let cfg = Command::new("git")
-        .args(["config", "--local", "core.fsmonitor", "/bin/true"])
+        .args(["config", "--local", "core.fsmonitor", "/bin/echo"])
         .current_dir(untrusted)
         .output_locked()
         .expect("git config");

@@ -129,6 +129,10 @@ fn a_delivered_open_event_leaves_nothing_queued_behind() {
     let dir = TempDir::new().expect("tempdir");
     init_repo(dir.path());
     let app = mock_app();
+    let _main =
+        tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::App("index.html".into()))
+            .build()
+            .expect("main window");
     app.state::<DesktopState>().hibernation.set_main_ready(true);
 
     queue_and_emit_open(app.handle(), dir.path());
