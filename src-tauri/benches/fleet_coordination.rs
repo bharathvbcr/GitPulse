@@ -414,7 +414,7 @@ fn reset_target_ref(main: &Path, base_sha: &str) {
 
 struct WaylodeOutcome {
     elapsed: Duration,
-    cpu_ms: f64,
+    cpu_ms: Option<f64>,
     attributed_commits: u64,
     collisions_caught_before_landing: u64,
     lanes_updated: u64,
@@ -546,7 +546,7 @@ fn run_waylode_arm(fixture: &FleetArmFixture) -> WaylodeOutcome {
 
 struct PlainGitOutcome {
     elapsed: Duration,
-    cpu_ms: f64,
+    cpu_ms: Option<f64>,
     collisions_caught_before_landing: u64,
     landed_branches: u64,
     lost_or_conflicting_work: u64,
@@ -857,8 +857,8 @@ fn main() {
                 .counter("lost_or_conflicting_work", o.lost_or_conflicting_work)
                 .counter("git_processes", w_procs)
                 .metric("setup_ms", w_setup_ms)
-                .metric("cpu_ms", o.cpu_ms)
-                .metric("rss_kib", process_rss_kib())
+                .metric_if_measured("cpu_ms", o.cpu_ms)
+                .metric_if_measured("rss_kib", process_rss_kib())
                 .metric("disk_bytes", w_disk)
                 .metric("noise_floor_ns", noise_floor_ns)
         }));
@@ -878,8 +878,8 @@ fn main() {
                 .counter("lost_or_conflicting_work", o.lost_or_conflicting_work)
                 .counter("git_processes", o.git_processes)
                 .metric("setup_ms", p_setup_ms)
-                .metric("cpu_ms", o.cpu_ms)
-                .metric("rss_kib", process_rss_kib())
+                .metric_if_measured("cpu_ms", o.cpu_ms)
+                .metric_if_measured("rss_kib", process_rss_kib())
                 .metric("disk_bytes", p_disk)
                 .metric("noise_floor_ns", noise_floor_ns)
         }));
@@ -904,8 +904,8 @@ fn main() {
                             "collisions_caught_before_landing",
                             o.collisions_caught_before_landing,
                         )
-                        .metric("cpu_ms", o.cpu_ms)
-                        .metric("rss_kib", o.rss_kib)
+                        .metric_if_measured("cpu_ms", o.cpu_ms)
+                        .metric_if_measured("rss_kib", o.rss_kib)
                         .metric("disk_bytes", o.disk_bytes as f64)
                         .metric("noise_floor_ns", noise_floor_ns)
                 })
@@ -960,10 +960,10 @@ fn main() {
                         wall
                     };
                     // Always prefer RUSAGE_CHILDREN accounting when it exceeds
-                    // a parent-only adapter figure.
-                    let cpu_ms = fallback_cpu_ms.max(parsed.cpu_ms);
+                    // a parent-only adapter figure, which alone is no measurement.
+                    let cpu_ms = fallback_cpu_ms.map(|ms| ms.max(parsed.cpu_ms));
                     let rss_kib = if parsed.rss_kib > 0.0 {
-                        parsed.rss_kib
+                        Some(parsed.rss_kib)
                     } else {
                         process_rss_kib()
                     };
@@ -982,8 +982,8 @@ fn main() {
                             "collisions_caught_before_landing",
                             parsed.collisions_caught_before_landing,
                         )
-                        .metric("cpu_ms", cpu_ms)
-                        .metric("rss_kib", rss_kib)
+                        .metric_if_measured("cpu_ms", cpu_ms)
+                        .metric_if_measured("rss_kib", rss_kib)
                         .metric("disk_bytes", disk_bytes)
                         .metric("noise_floor_ns", noise_floor_ns)
                 })

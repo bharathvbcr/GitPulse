@@ -14,6 +14,8 @@
  *   - a row's **min-of-N** time exceeds the baseline's by more than `--ratio`
  *     (default 1.5) *and* by more than `--floor-us` (default 50 us), so a
  *     sub-microsecond row cannot fail on scheduler jitter; or
+ *   - a resource a limit was given for was not measured (`null`, absent or not
+ *     positive): a limit nothing was held against has not been met; or
  *   - a baselined bench or row is missing from the run (coverage dropped).
  *
  * Times are compared only within one runner class; the baseline records the
@@ -375,6 +377,13 @@ export function compare(baseline, results, options = {}) {
           );
         }
       }
+      for (const key of RESOURCE_METRIC_KEYS) {
+        const now = row.metrics?.[key];
+        const expected = b.metrics?.[key] > 0 || now === null;
+        if (metricLimits[key] !== undefined && expected && !(now > 0)) {
+          failures.push(`${where}: resource ${key} was not measured (${now ?? "absent"}), limit ${metricLimits[key]}x`);
+        }
+      }
       if (b.metrics && typeof b.metrics === "object" && row.metrics && typeof row.metrics === "object") {
         /** @type {string[]} */
         const deltaParts = [];
@@ -385,7 +394,8 @@ export function compare(baseline, results, options = {}) {
             typeof baseVal === "number" &&
             Number.isFinite(baseVal) &&
             typeof curVal === "number" &&
-            Number.isFinite(curVal)
+            Number.isFinite(curVal) &&
+            (curVal > 0 || key === "noise_floor_ns")
           ) {
             const delta = curVal - baseVal;
             const curRatio = baseVal > 0 ? curVal / baseVal : null;

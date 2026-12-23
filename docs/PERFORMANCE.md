@@ -1164,6 +1164,10 @@ uploaded by `.github/workflows/benches.yml` (nightly 05:37 UTC and
   scheduler jitter); rows marked `time_gated: false` (the PTY and wakeup rows,
   whose time is a property of the OS scheduler) keep their counters in the gate
   and their wall clock out of it;
+* a limit on CPU, memory or disk (`--cpu-ratio`, `--rss-ratio`, `--disk-ratio`,
+  `--resource-ratio`) fails when the run has no reading to hold it against. A figure
+  the platform cannot measure (child CPU and memory on Windows) is `null` in the JSON
+  and "not measured" in the tables, never 0;
 * a baselined bench or row missing from the run fails;
 * a run from another runner class is refused (exit 2), never compared; times are
   only comparable within one class;

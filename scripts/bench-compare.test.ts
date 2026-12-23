@@ -260,6 +260,39 @@ describe("compare: the regression gate", () => {
     expect(legacyVerdict.summary.resource_deltas).toEqual([]);
   });
 
+  it("does not let a limit pass on a resource that was not measured", () => {
+    const fleet = (metrics: Record<string, number | null>) =>
+      report("fleet_coordination", {
+        // @ts-expect-error schema-1 resource metrics
+        waylode_10_branches: { min_ns: 10_000_000, metrics },
+      });
+    const measured = { cpu_ms: 100, rss_kib: 50_000, disk_bytes: 1_000_000, noise_floor_ns: 100_000 };
+    const baseline = buildBaseline(runOf(fleet(measured)));
+
+    for (const cpu of [null, 0, undefined]) {
+      const { cpu_ms: _cpu, ...rest } = measured;
+      const run = runOf(fleet(cpu === undefined ? rest : { ...rest, cpu_ms: cpu }));
+      const verdict = compare(baseline, run, { cpuRatio: 1.4, rssRatio: 1.5, diskRatio: 1.25 });
+      expect(verdict.code).toBe(1);
+      expect(verdict.failures).toEqual([
+        `fleet_coordination / waylode_10_branches: resource cpu_ms was not measured (${cpu ?? "absent"}), limit 1.4x`,
+      ]);
+      // No reading, no delta: it must not read as "down to nothing".
+      expect(verdict.summary.resource_deltas.map((delta) => delta.metric)).not.toContain("cpu_ms");
+      // Without a limit on it nothing is claimed, so nothing fails.
+      expect(compare(baseline, run, { diskRatio: 1.25 }).code).toBe(0);
+    }
+
+    // A baseline from the same platform has no figure either; the limit still was not checked.
+    const blind = runOf(fleet({ ...measured, cpu_ms: null }));
+    expect(compare(buildBaseline(blind), blind, { cpuRatio: 1.4 }).failures.join()).toMatch(/cpu_ms was not measured/);
+
+    // A row that lost its metrics altogether, and a bench that never had any.
+    const bare = runOf(report("fleet_coordination", { waylode_10_branches: { min_ns: 10_000_000 } }));
+    expect(compare(baseline, bare, { resourceRatio: 1.5 }).failures).toHaveLength(3);
+    expect(compare(buildBaseline(bare), bare, { resourceRatio: 1.5 }).code).toBe(0);
+  });
+
   it("enforces independent per-metric thresholds (cpuRatio, rssRatio, diskRatio) and overrides resourceRatio", () => {
     const baseFleet = report("fleet_coordination", {
       waylode_10_branches: {

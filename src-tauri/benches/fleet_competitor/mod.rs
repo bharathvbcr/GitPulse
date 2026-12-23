@@ -87,8 +87,9 @@ pub struct CompetitorOutcome {
     pub landed_branches: u64,
     pub lost_or_conflicting_work: u64,
     pub collisions_caught_before_landing: u64,
-    pub cpu_ms: f64,
-    pub rss_kib: f64,
+    /// `None` where the platform cannot measure it.
+    pub cpu_ms: Option<f64>,
+    pub rss_kib: Option<f64>,
     pub disk_bytes: u64,
 }
 
@@ -793,6 +794,11 @@ pub fn render_fleet_markdown(report: &Value) -> String {
         Some(n) => format!("{n:.decimals$}"),
         None => "—".to_string(),
     };
+    // `null` or absent: this run has no reading, which is not a reading of zero.
+    let fmt_measured = |v: &Value, decimals: usize| match v {
+        Value::Null => "not measured".to_string(),
+        v => fmt_num(v.as_f64(), decimals),
+    };
     let fmt_u64 = |v: Option<u64>| match v {
         Some(n) => n.to_string(),
         None => "—".to_string(),
@@ -808,8 +814,8 @@ pub fn render_fleet_markdown(report: &Value) -> String {
             let landed = fmt_u64(row["counters"]["landed_branches"].as_u64());
             let conflicts = fmt_u64(row["counters"]["lost_or_conflicting_work"].as_u64());
             let pre_land = fmt_u64(row["counters"]["collisions_caught_before_landing"].as_u64());
-            let cpu_ms = fmt_num(row["metrics"]["cpu_ms"].as_f64(), 2);
-            let rss_kib = fmt_num(row["metrics"]["rss_kib"].as_f64(), 0);
+            let cpu_ms = fmt_measured(&row["metrics"]["cpu_ms"], 2);
+            let rss_kib = fmt_measured(&row["metrics"]["rss_kib"], 0);
             let disk_bytes = fmt_num(row["metrics"]["disk_bytes"].as_f64(), 0);
 
             lines.push(format!(

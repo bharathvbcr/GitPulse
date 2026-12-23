@@ -13,7 +13,7 @@
 //!    CPU work is captured directly rather than masked by a parent-only Node.js
 //!    wrapper).
 //! 4. Schema-1 `fleet_competitor_oss.json` and `fleet_competitor_oss.md`
-//!    generation.
+//!    generation, with a figure the platform cannot measure shown as such.
 
 #[path = "../benches/common/mod.rs"]
 mod common;
@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use common::fixture::{git, trust_repo};
-use common::{host_snapshot, Row};
+use common::{host_snapshot, interleave, Case, Row, Sample, NOT_MEASURED};
 use fleet_competitor::{
     build_competitor_report_json, discover_fleet_oss_tools, render_fleet_markdown,
     run_competitor_landing, select_competitor_tool, CompetitorTool, DetectedTool,
@@ -204,11 +204,14 @@ fn runs_plain_git_landing_and_renders_json_and_markdown_reports() {
     assert_eq!(outcome.landed_branches, 8);
     assert_eq!(outcome.lost_or_conflicting_work, 2);
     assert_eq!(outcome.collisions_caught_before_landing, 0);
-    assert!(
-        outcome.cpu_ms > 0.0,
-        "expected positive RUSAGE_CHILDREN cpu_ms"
-    );
-    assert!(outcome.rss_kib > 0.0, "expected positive rss_kib");
+    // Windows has no RUSAGE_CHILDREN: there both are unmeasured, never zero.
+    for (name, value) in [("cpu_ms", outcome.cpu_ms), ("rss_kib", outcome.rss_kib)] {
+        if cfg!(unix) {
+            assert!(value.is_some_and(|v| v > 0.0), "{name}: {value:?}");
+        } else {
+            assert_eq!(value, None, "{name}");
+        }
+    }
     assert!(outcome.disk_bytes > 0, "expected positive disk_bytes");
 
     let discovered = discover_fleet_oss_tools();
@@ -225,8 +228,8 @@ fn runs_plain_git_landing_and_renders_json_and_markdown_reports() {
             ("collisions_caught_before_landing", 0),
         ]),
         metrics: BTreeMap::from([
-            ("cpu_ms", outcome.cpu_ms),
-            ("rss_kib", outcome.rss_kib),
+            ("cpu_ms", outcome.cpu_ms.unwrap_or(NOT_MEASURED)),
+            ("rss_kib", outcome.rss_kib.unwrap_or(NOT_MEASURED)),
             ("disk_bytes", outcome.disk_bytes as f64),
             ("noise_floor_ns", 120_000.0),
         ]),
@@ -252,6 +255,52 @@ fn runs_plain_git_landing_and_renders_json_and_markdown_reports() {
     assert!(md.contains("Paid accounts required**: `0`"));
     assert!(md.contains("Selected competitor tool**: `plain-git`"));
     assert!(md.contains("competitor_plain_git_10_branches"));
+}
+
+#[test]
+fn a_figure_that_was_not_measured_is_not_reported_as_zero() {
+    let reading = std::cell::Cell::new(Some(12.5));
+    let rows = interleave(
+        vec![
+            Case::new("competitor_blind", || {
+                Sample::default()
+                    .metric_if_measured("cpu_ms", None)
+                    .metric_if_measured("rss_kib", Some(64_000.0))
+            }),
+            // One sample without a reading leaves the row without one.
+            Case::new("competitor_partly", || {
+                Sample::default().metric_if_measured("cpu_ms", reading.take())
+            }),
+        ],
+        3,
+        0,
+    );
+    let selection =
+        select_competitor_tool("plain-git", &discover_fleet_oss_tools()).expect("plain-git");
+    let report = build_competitor_report_json(
+        &[10],
+        true,
+        0.5,
+        &selection,
+        &[],
+        &[],
+        &rows.iter().collect::<Vec<_>>(),
+        host_snapshot(),
+    );
+    for name in ["competitor_blind", "competitor_partly"] {
+        let row = &report["rows"][name];
+        let metrics = row["metrics"].as_object().unwrap();
+        assert!(metrics["cpu_ms"].is_null(), "{name}: {row}");
+        assert!(row["metric_ranges"].get("cpu_ms").is_none(), "{name}");
+    }
+    assert_eq!(
+        report["rows"]["competitor_blind"]["metrics"]["rss_kib"],
+        64_000.0
+    );
+    let md = render_fleet_markdown(&report);
+    let line = |name: &str| md.lines().find(|l| l.contains(name)).unwrap().to_string();
+    assert!(line("competitor_blind").contains("| not measured | 64000 |"));
+    assert!(line("competitor_partly").contains("| not measured | not measured |"));
 }
 
 #[cfg(unix)]
@@ -374,11 +423,11 @@ exit 1
         assert_eq!(wt_out.landed_branches, 8);
         assert_eq!(wt_out.lost_or_conflicting_work, 2);
         assert!(
-            wt_out.cpu_ms >= 5.0,
-            "expected RUSAGE_CHILDREN to capture child CPU work (>= 5ms), got {:.3}ms",
+            wt_out.cpu_ms.is_some_and(|ms| ms >= 5.0),
+            "expected RUSAGE_CHILDREN to capture child CPU work (>= 5ms), got {:?}ms",
             wt_out.cpu_ms
         );
-        assert!(wt_out.rss_kib > 0.0);
+        assert!(wt_out.rss_kib.is_some_and(|kib| kib > 0.0));
         assert!(wt_out.disk_bytes > 0);
 
         // 2. `git-town`: verify scratch clone + ship orchestration.
@@ -386,8 +435,8 @@ exit 1
         let gt_out = run_competitor_landing(&main, 10, TARGET_BRANCH, CompetitorTool::GitTown);
         assert_eq!(gt_out.landed_branches, 8);
         assert_eq!(gt_out.lost_or_conflicting_work, 2);
-        assert!(gt_out.cpu_ms > 0.0);
-        assert!(gt_out.rss_kib > 0.0);
+        assert!(gt_out.cpu_ms.is_some_and(|ms| ms > 0.0));
+        assert!(gt_out.rss_kib.is_some_and(|kib| kib > 0.0));
         assert!(gt_out.disk_bytes > 0);
 
         // 3. `gtr`: verify scratch clone + gtr run + merge orchestration.
@@ -395,8 +444,8 @@ exit 1
         let gtr_out = run_competitor_landing(&main, 10, TARGET_BRANCH, CompetitorTool::Gtr);
         assert_eq!(gtr_out.landed_branches, 8);
         assert_eq!(gtr_out.lost_or_conflicting_work, 2);
-        assert!(gtr_out.cpu_ms > 0.0);
-        assert!(gtr_out.rss_kib > 0.0);
+        assert!(gtr_out.cpu_ms.is_some_and(|ms| ms > 0.0));
+        assert!(gtr_out.rss_kib.is_some_and(|kib| kib > 0.0));
         assert!(gtr_out.disk_bytes > 0);
     }
 }
