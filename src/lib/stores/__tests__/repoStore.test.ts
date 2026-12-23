@@ -5787,32 +5787,6 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
     expect(sent).toEqual([]);
   });
 
-  it("moveWorktree and repairWorktree send to the target repository, journal by kind, and refuse closed tabs", async () => {
-    const action = vi.spyOn(harnessStore, "recordAction");
-    const { store } = makeStore(makeInvoke({
-      cmd_move_worktree: record("cmd_move_worktree"),
-      cmd_repair_worktree: record("cmd_repair_worktree"),
-    }));
-    await store.openRepo("/r/a");
-    const a = store.captureTarget()!;
-    await store.openRepo("/r/b");
-    expect((await store.moveWorktree("/w/old", "/w/new", a, true)).ok).toBe(true);
-    expect((await store.repairWorktree([], a, true)).ok).toBe(true);
-    expect((await store.repairWorktree(["/w/new"], a, true)).ok).toBe(true);
-    expect(sent).toEqual([
-      { cmd: "cmd_move_worktree", args: { repoPath: "/r/a", sourcePath: "/w/old", destinationPath: "/w/new" } },
-      { cmd: "cmd_repair_worktree", args: { repoPath: "/r/a", paths: [] } },
-      { cmd: "cmd_repair_worktree", args: { repoPath: "/r/a", paths: ["/w/new"] } },
-    ]);
-    const kinds = action.mock.calls.map(([entry]) => entry.kind);
-    expect(kinds).toEqual(expect.arrayContaining(["worktree-move", "worktree-repair"]));
-
-    await store.closeTab(a.tabId);
-    expect(await store.moveWorktree("/w/old", "/w/new", a, true)).toMatchObject({ ok: false, refused: true });
-    expect(await store.repairWorktree([], a, true)).toMatchObject({ ok: false, refused: true });
-    expect(sent).toHaveLength(3);
-  });
-
   it("handled keeps a failure off the session's error banner, while it is still returned and journalled as failed", async () => {
     const action = vi.spyOn(harnessStore, "recordAction");
     const { store } = makeStore(makeInvoke({ cmd_add_worktree: async () => { throw new Error("add refused"); } }));

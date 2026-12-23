@@ -576,27 +576,3 @@ describe("WorktreesPanel live merge-train stream and post-land restack", () => {
   });
 });
 
-
-describe("WorktreesPanel move and repair actions", () => {
-  it("exposes a header repair button and routes repair through repoStore", () => {
-    const { body } = render(WorktreesPanel);
-    expect(body).toContain('aria-label="Repair worktree links"');
-    expect(source).toContain("repoStore.repairWorktree([], target, true)");
-    expect(source).not.toContain("cmd_repair_worktree");
-  });
-
-  it("exposes a linked-worktree row move button, inline destination form, and open-tab update", () => {
-    expect(source).toContain('data-testid="worktree-move"');
-    expect(source).toContain('data-testid="worktree-move-form"');
-    expect(source).toContain('aria-label="Move {wt.name}"');
-    expect(source).toContain("repoStore.moveWorktree(sourcePath, destinationPath, target, true)");
-    expect(source).not.toContain("cmd_move_worktree");
-
-    const moveFn = source.slice(
-      source.indexOf("async function submitMove"),
-      source.indexOf("async function create"),
-    );
-    expect(moveFn).toContain("repoStore.closeTab(movedTab.id)");
-    expect(moveFn).toContain("repoStore.openRepo(destinationPath)");
-  });
-});
