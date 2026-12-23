@@ -39,7 +39,8 @@ describe("ClaimGuardSettings", () => {
   // `bypassPermissions`.
   it("says when a declared claim is asked about although the guard is off", () => {
     const { body } = render(ClaimGuardSettings, { props: { active: false } });
-    expect(body.replace(/<[^>]*>/g, "").replace(/\s+/g, " ")).toContain(
+    const words = body.split(/<[^>]*>/).join("").replace(/\s+/g, " ");
+    expect(words).toContain(
       "Off does neither. A file that an agent in another worktree has declared as its own is asked about even then, unless both have named the symbols they change and these differ, or your agent runs without permission prompts.",
     );
     expect(body).not.toContain("without prompting");
