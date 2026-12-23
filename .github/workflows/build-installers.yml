@@ -146,22 +146,6 @@ jobs:
           echo "Extra tauri build args for $PLATFORM: ${args:-(none)}"
           echo "args=$args" >> "$GITHUB_OUTPUT"
 
-      - name: Build and Stage waylode-rustc Sidecar
-        shell: bash
-        run: |
-          set -euo pipefail
-          TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
-          EXE=""
-          if [[ "$TRIPLE" == *-windows-* ]]; then
-            EXE=".exe"
-          fi
-          cargo build --manifest-path crates/waylode-worktree/Cargo.toml --release --locked --no-default-features --bin waylode-rustc
-          mkdir -p src-tauri/binaries
-          cp "crates/waylode-worktree/target/release/waylode-rustc${EXE}" "src-tauri/binaries/waylode-rustc-${TRIPLE}${EXE}"
-          if [ -z "$EXE" ]; then
-            chmod +x "src-tauri/binaries/waylode-rustc-${TRIPLE}"
-          fi
-
       # Compile/bundle matrix runs read-only with no GitHub release token or
       # releaseId; installers are staged as workflow artifacts and uploaded
       # solely by the downstream publish job.
@@ -433,16 +417,6 @@ jobs:
           tar -xf "$RUNNER_TEMP/frontend/dist.tar"
           find dist -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 > "$RUNNER_TEMP/dist.before"
           echo "dist: $(wc -l < "$RUNNER_TEMP/dist.before" | tr -d " ") files"
-
-      - name: Build and Stage waylode-rustc Sidecar
-        env:
-          TRIPLE: ${{ matrix.triple }}
-        run: |
-          set -euo pipefail
-          cargo build --manifest-path crates/waylode-worktree/Cargo.toml --release --locked --no-default-features --target "$TRIPLE" --bin waylode-rustc
-          mkdir -p src-tauri/binaries
-          cp "crates/waylode-worktree/target/${TRIPLE}/release/waylode-rustc" "src-tauri/binaries/waylode-rustc-${TRIPLE}"
-          chmod +x "src-tauri/binaries/waylode-rustc-${TRIPLE}"
 
       # `bun tauri` is the package.json tauri script (scripts/tauri.mjs), as in
       # the build matrix. `--no-bundle` stops after the binaries. The --config
