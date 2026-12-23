@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::diff::IndexEntry;
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_global_observed_with_env, git_text,
     git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
@@ -3588,12 +3589,25 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::checkout_outcome(&repo)
     }
 
-    pub fn apply_patch_to_index(repo_path: &str, patch_content: &str) -> Result<(), CommandError> {
+    /// Applies a patch to the index if the file's entry is still the one the
+    /// patch's diff was read from. The entry is read under the same lock, right
+    /// before git runs, so no other Waylode write fits between; another program
+    /// writing the index in that moment is not caught.
+    pub fn apply_patch_to_index(
+        repo_path: &str,
+        patch_content: &str,
+        shown: &IndexEntry,
+    ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
         let _guard = _wt_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = format!(":(literal){}", shown.path());
+        shown.check(&git_text(
+            &repo,
+            &["ls-files", "--stage", "-z", "--", path.as_str()],
+        )?)?;
         let argv = Self::apply_patch_to_index_argv();
         git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
         Ok(())

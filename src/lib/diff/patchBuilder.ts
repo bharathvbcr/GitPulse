@@ -89,6 +89,22 @@ function extractSourceHeaders(lines: AnnotatedDiffLine[]): SourceHeaders {
 }
 
 /**
+ * The id of the index entry a file diff was read from, off its `index a..b`
+ * line: the old side when staging, the new side when unstaging. The backend
+ * refuses the patch when the entry has another id by now. An untracked file's
+ * diff has no such line and means "no entry", which git writes as zeros. ""
+ * when the diff does not say, which the backend refuses too.
+ */
+export function shownIndexId(lines: AnnotatedDiffLine[], isStaging: boolean): string {
+  for (const line of lines) {
+    if (line.type === "hdr" && line.content.startsWith("@@")) break;
+    const ids = /^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: |$)/.exec(line.content);
+    if (ids) return isStaging ? ids[1] : ids[2];
+  }
+  return isStaging && extractSourceHeaders(lines).oldPath === "/dev/null" ? "0000000" : "";
+}
+
+/**
  * Builds a `FilePatch` targeting specific line indices.
  *
  * Paths come from the diff's own ---/+++ headers when present (falling back

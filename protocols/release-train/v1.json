@@ -11,7 +11,7 @@
   "schemas": {
     "devmap_store_current": 45,
     "min_reader_schema_version": 30,
-    "extraction_schema_version": "147",
+    "extraction_schema_version": "146",
     "dc_store_schema": 12,
     "workbench_schema": 20,
     "host_contract_version": 4,

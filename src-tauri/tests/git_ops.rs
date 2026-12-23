@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 use waylode_lib::analyzer::CoverageScanner;
-use waylode_lib::diff::PatchBuilder;
 use waylode_lib::diff::{DiffLineType, FilePatch, UnifiedDiffHunk, UnifiedDiffLine};
+use waylode_lib::diff::{IndexEntry, PatchBuilder};
 use waylode_lib::engine::git_cli::{resolve_git_dir, sandbox_join, sandbox_write, validate_repo};
 use waylode_lib::engine::git_reader::FirstParentChain;
 use waylode_lib::engine::git_writer::MergeMode;
@@ -879,7 +879,12 @@ fn test_patch_builder_applies_selected_line() {
     };
 
     let patch = PatchBuilder::build_selective_patch(&file_patch, true);
-    GitWriter::apply_patch_to_index(&repo.path_str(), &patch).expect("apply patch");
+    let index_id = git_out(
+        repo.dir.path(),
+        &["rev-parse", &format!(":{}", file_patch.old_path)],
+    );
+    let shown = IndexEntry::shown_by(&file_patch, true, &index_id);
+    GitWriter::apply_patch_to_index(&repo.path_str(), &patch, &shown).expect("apply patch");
     GitWriter::commit(&repo.path_str(), "feat: stage first println only", false).expect("commit");
 
     let head = GitReader::read_commit_history(&repo.path_str(), 1, None).unwrap();
@@ -2388,7 +2393,14 @@ fn selective_staging_new_file_via_dev_null() {
     };
     PatchBuilder::validate_file_patch(&file_patch).expect("new-file /dev/null must validate");
     let patch = PatchBuilder::build_selective_patch(&file_patch, true);
-    GitWriter::apply_patch_to_index(&repo.path_str(), &patch).expect("apply new-file patch");
+    let shown = IndexEntry::shown_by(&file_patch, true, "0000000");
+    GitWriter::apply_patch_to_index(&repo.path_str(), &patch, &shown)
+        .expect("apply new-file patch");
+    let staged = git_out(repo.dir.path(), &["ls-files", "--stage"]);
+    let again = GitWriter::apply_patch_to_index(&repo.path_str(), &patch, &shown)
+        .expect_err("the file has an index entry by now");
+    assert!(again.message().contains("Open the diff again"), "{again:?}");
+    assert_eq!(git_out(repo.dir.path(), &["ls-files", "--stage"]), staged);
     let status = git_out(repo.dir.path(), &["status", "--porcelain"]);
     assert!(
         status.contains("fresh.txt"),

@@ -28,6 +28,7 @@ pub(crate) const DEFAULT_LINUX_INOTIFY_BUDGET: usize = 2048;
 /// Upper ceiling for the probed Linux `inotify` budget so hosts with very large
 /// `fs.inotify.max_user_watches` values (e.g. 524,288+) do not allow runaway
 /// descriptor allocation in a single desktop process.
+#[cfg(any(target_os = "linux", test))]
 const MAX_PROBED_LINUX_BUDGET: usize = 16_384;
 
 /// Sysctl procfs path reporting the per-user Linux `inotify` watch limit.
@@ -41,6 +42,7 @@ const LINUX_MAX_USER_WATCHES_PATH: &str = "/proc/sys/fs/inotify/max_user_watches
 /// processes and editors on the host), capped at [`MAX_PROBED_LINUX_BUDGET`].
 /// Falls back to [`DEFAULT_LINUX_INOTIFY_BUDGET`] when `raw` is absent or
 /// unparseable.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_linux_inotify_budget(raw: Option<&str>) -> usize {
     let Some(max_watches) = raw.and_then(|value| value.trim().parse::<usize>().ok()) else {
         return DEFAULT_LINUX_INOTIFY_BUDGET;

@@ -896,19 +896,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { session, ...WORKTREE_ONLY },
       );
     },
-    stageSelectivePatch: async (filePatch: FilePatch, isStaging: boolean = true) => {
+    stageSelectivePatch: async (filePatch: FilePatch, isStaging: boolean, indexId: string) => {
       if (isStaging) {
         return runMutating(
           "stage-patch",
           filePatch.new_path,
-          (path) => invokeFn("cmd_stage_selective_patch", { repoPath: path, filePatch }),
+          (path) => invokeFn("cmd_stage_selective_patch", { repoPath: path, filePatch, indexId }),
           WORKTREE_ONLY,
         );
       } else {
         return runMutating(
           "unstage-patch",
           filePatch.new_path,
-          (path) => invokeFn("cmd_unstage_selective_patch", { repoPath: path, filePatch }),
+          (path) => invokeFn("cmd_unstage_selective_patch", { repoPath: path, filePatch, indexId }),
           WORKTREE_ONLY,
         );
       }
