@@ -447,6 +447,10 @@ required-features = ["research-watchdog"]
 name = "unix_agent_deliver"
 required-features = ["gui"]
 
+[[test]]
+name = "desktop_mailbox_parity"
+required-features = ["gui"]
+
 [[example]]
 name = "waylode-semantic-collision"
 path = "examples/waylode-semantic-collision.rs"
