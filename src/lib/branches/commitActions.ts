@@ -25,6 +25,7 @@ import { formatError } from "../ui/formatError";
 import { plural, shortHash } from "../format";
 import { describeResetPreview } from "./resetPreview";
 import { historySelectionLabel } from "../views/historyList";
+import type { FileStatus } from "../repos/storeTypes";
 import type { ResetPreview } from "./types";
 
 /**
@@ -190,9 +191,10 @@ export async function resetKeepTo(commitId: string, label?: string): Promise<boo
  * parent commit when `parent` is true, to recover a file deleted in `commitId`).
  *
  * Captures the active repository target before any confirmation dialog so a
- * tab switch cannot redirect the write. Checks `$repoStore.status` for
- * uncommitted edits on `filePath` and asks for confirmation before overwriting.
- * Resolves true when the file was restored.
+ * tab switch cannot redirect the write. Reads the captured repository's status
+ * now, not the store's last copy, because an edit made a moment ago would be
+ * lost for good. Asks before overwriting uncommitted edits, and also when the
+ * status could not be read. Resolves true when the file was restored.
  */
 export async function restoreFileFromCommitAction(
   commitId: string,
@@ -201,14 +203,22 @@ export async function restoreFileFromCommitAction(
 ): Promise<boolean> {
   if (!commitId || !filePath) return false;
   const target = repoStore.captureTarget();
-  const isDirty = get(repoStore).status.some((entry) => entry.path === filePath);
-  if (isDirty) {
+  if (!target) return false;
+  let edited: boolean | null = null;
+  try {
+    const statuses = await invoke<FileStatus[]>("cmd_get_status", { repoPath: target.path });
+    edited = statuses.some((entry) => entry.path === filePath);
+  } catch {
+    // Not knowing is a reason to ask, not a reason to overwrite.
+  }
+  if (edited !== false) {
     const label = shortHash(commitId, 8);
+    const found = edited
+      ? `${filePath} has uncommitted changes.`
+      : `Waylode couldn't check whether ${filePath} has uncommitted changes.`;
     const confirmed = await askConfirm({
-      title: "Overwrite uncommitted changes?",
-      message: parent
-        ? `${filePath} has uncommitted changes. Restore the version before ${label} and overwrite your working-tree edits?`
-        : `${filePath} has uncommitted changes. Restore the version at ${label} and overwrite your working-tree edits?`,
+      title: edited ? "Overwrite uncommitted changes?" : "Restore this file?",
+      message: `${found} Restore the version ${parent ? "before" : "at"} ${label} and overwrite your working-tree edits?`,
       confirmLabel: "Restore file",
       destructive: true,
     });
