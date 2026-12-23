@@ -446,13 +446,14 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_github_pr_cluster, cmd_github_pr_plan_dry_run, and
     // cmd_github_pr_execute_plan.
     // 524 with cmd_resolve_repo_paths_batch (the boot coordinator's one-call path resolution).
-    // 533 with the 7 cmd_updater_* commands; 526 after pruning the 7 dead
-    // non-updater commands (cmd_research_runtime_status, cmd_docs_rename,
-    // cmd_docs_status, cmd_non_standard_ref_inventory,
+    // 533 with the 7 cmd_updater_* commands; 535 on main with
+    // cmd_fetch_prune_tags_preview and cmd_host_load_history; 528 after pruning
+    // the 7 dead non-updater commands (cmd_research_runtime_status,
+    // cmd_docs_rename, cmd_docs_status, cmd_non_standard_ref_inventory,
     // cmd_isolation_resign_and_push_lane, cmd_best_of_n_record_run,
     // cmd_ledger_status).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(526);
+    expect(found.size).toBe(528);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
