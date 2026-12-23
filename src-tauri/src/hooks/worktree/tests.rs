@@ -651,6 +651,26 @@ fn a_clean_worktree_is_removed_through_the_app_path_with_its_branch() {
     assert_eq!(seen[1], ["git", "branch", "-d", "worktree-clean"]);
 }
 
+/// A worktree as the hook lays one out, made by plain git: these tests are
+/// about removing it.
+fn laid_out(fixture: &Fixture, name: &str) -> PathBuf {
+    let path = fixture.root.join(".gitpulse/worktrees").join(name);
+    git_in(
+        &fixture.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            &format!("worktree-{name}"),
+            path.to_str().unwrap(),
+            "main",
+        ],
+    );
+    crate::test_support::trust_repo(&path);
+    path
+}
+
 #[test]
 fn a_worktree_whose_branch_may_not_be_deleted_is_kept_whole() {
     for (ci_toml, kept) in [
@@ -662,7 +682,7 @@ fn a_worktree_whose_branch_may_not_be_deleted_is_kept_whole() {
         ("[land_queue]\nprotected_branches = [\"release/*\"]\n", None),
     ] {
         let fixture = fixture();
-        let path = created(&fixture, "lane");
+        let path = laid_out(&fixture, "lane");
         fs::create_dir_all(fixture.root.join(".waylode")).unwrap();
         fs::write(fixture.root.join(".waylode/ci.toml"), ci_toml).unwrap();
 
@@ -686,7 +706,7 @@ fn a_worktree_whose_branch_may_not_be_deleted_is_kept_whole() {
 #[test]
 fn a_worktree_on_a_protected_branch_of_its_own_goes_and_the_branch_stays() {
     let fixture = fixture();
-    let path = created(&fixture, "visiting");
+    let path = laid_out(&fixture, "visiting");
     git_in(&path, &["checkout", "-q", "-b", "release/1"]);
     fs::create_dir_all(fixture.root.join(".waylode")).unwrap();
     fs::write(
