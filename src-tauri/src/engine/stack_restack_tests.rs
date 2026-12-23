@@ -1293,7 +1293,8 @@ mod mcp {
     #[test]
     fn a_landing_by_an_agent_moves_nothing_with_automatic_on() {
         use crate::engine::land_queue::PostLandRestackMode;
-        let serial = crate::test_support::env::env_serial();
+        // This one is lent to the queue's worker, which asks the gate while this waits.
+        let serial = crate::harness::sidecar::test_serial();
         let config = tempfile::tempdir().unwrap();
         let _env = crate::test_support::env::bind_env(&serial)
             .remove(crate::tool_config::TOOL_CONFIG_ENV)
