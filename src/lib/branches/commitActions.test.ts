@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { RestoreNeedsConfirmation } from "../repos/storeTypes";
 import type { ResetPreview } from "./types";
 
 /**
@@ -12,7 +13,6 @@ import type { ResetPreview } from "./types";
 
 const state = {
   currentPath: "/r/a" as string | null,
-  status: [] as Array<{ path: string }>,
   branches: [
     { name: "main", is_current: true, is_remote: false },
     { name: "feat/old", is_current: false, is_remote: false },
@@ -84,7 +84,7 @@ vi.mock("../stores/toastStore", () => ({
   },
 }));
 
-const { createBranchAt, forceMoveBranchTo, resetKeepTo, restoreFileFromCommitAction } = await import(
+const { createBranchAt, forceMoveBranchTo, resetKeepTo, restoreFileFromCommitAction, restoreLossMessage } = await import(
   "./commitActions"
 );
 
@@ -93,7 +93,6 @@ const TARGET = "b".repeat(40);
 
 beforeEach(() => {
   state.currentPath = "/r/a";
-  state.status = [];
   state.branches = [
     { name: "main", is_current: true, is_remote: false },
     { name: "feat/old", is_current: false, is_remote: false },
@@ -220,38 +219,44 @@ describe("resetKeepTo", () => {
 });
 
 describe("restoreFileFromCommitAction", () => {
-  it("restores a clean file immediately without prompting and captures target first", async () => {
+  const TAB = { tabId: "tab-a", path: "/r/a" };
+  const LOSS = { path: "src/app.ts", saved: false, tracked: true, ignored: false, token: "file 1 src/app.ts" };
+  const refused = (loss = LOSS) =>
+    ({ ok: false, surfaced: false, cause: new RestoreNeedsConfirmation(loss) }) as never;
+
+  it("restores without a prompt when the backend finds nothing to lose", async () => {
     expect(await restoreFileFromCommitAction(OID, "src/app.ts", false)).toBe(true);
     expect(order).toEqual(["capture"]);
-    expect(askConfirm).not.toHaveBeenCalled();
-    expect(restoreFileFromCommit).toHaveBeenCalledWith(OID, "src/app.ts", false, {
-      tabId: "tab-a",
-      path: "/r/a",
-    });
+    expect(restoreFileFromCommit.mock.calls).toEqual([[OID, "src/app.ts", false, TAB]]);
     expect(toasts.some((t) => t.startsWith("ok:Restored src/app.ts from "))).toBe(true);
   });
 
-  it("prompts before overwriting a dirty file and holds the captured target across confirm", async () => {
-    state.status = [{ path: "src/app.ts" }];
+  it("prompts before overwriting and holds the captured target across confirm", async () => {
+    restoreFileFromCommit.mockResolvedValueOnce(refused());
     expect(await restoreFileFromCommitAction(OID, "src/app.ts", true)).toBe(true);
     expect(order).toEqual(["capture", "askConfirm"]);
     const confirm = askConfirm.mock.calls[0]![0] as { message: string; destructive: boolean };
     expect(confirm.destructive).toBe(true);
-    expect(confirm.message).toContain("src/app.ts");
+    expect(confirm.message).toContain("src/app.ts has uncommitted changes");
     expect(confirm.message).toContain("before");
-    expect(restoreFileFromCommit).toHaveBeenCalledWith(OID, "src/app.ts", true, {
-      tabId: "tab-a",
-      path: "/r/a",
-    });
+    expect(restoreFileFromCommit).toHaveBeenLastCalledWith(OID, "src/app.ts", true, TAB, LOSS.token);
     expect(toasts.some((t) => t.includes("from before"))).toBe(true);
   });
 
-  it("aborts without invoking restore when dirty-file confirmation is declined", async () => {
-    state.status = [{ path: "src/app.ts" }];
+  it("restores nothing when the confirmation is declined", async () => {
+    restoreFileFromCommit.mockResolvedValueOnce(refused());
     confirmAnswer = false;
     expect(await restoreFileFromCommitAction(OID, "src/app.ts", false)).toBe(false);
-    expect(askConfirm).toHaveBeenCalledTimes(1);
-    expect(restoreFileFromCommit).not.toHaveBeenCalled();
+    expect(restoreFileFromCommit).toHaveBeenCalledTimes(1);
+  });
+
+  it("says when Git has no copy, and which file is meant", () => {
+    const say = (over: Partial<typeof LOSS>) => restoreLossMessage("a.env", { ...LOSS, path: "a.env", ...over }, "at 1");
+    expect(say({ ignored: true, tracked: false })).toContain("Git ignores a.env and has no copy of the current version.");
+    expect(say({ tracked: false })).toContain("isn't tracked, so Git has no copy");
+    expect(say({ path: "A.env", saved: true })).toBe(
+      "On this disk, a.env is the file A.env. Restoring the version at 1 overwrites it. This cannot be undone.",
+    );
   });
 
   it("surfaces unsurfaced failures through reportFailure", async () => {

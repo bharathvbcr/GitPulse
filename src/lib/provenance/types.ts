@@ -86,7 +86,8 @@ export interface ProvenanceFreshness {
   verification: VerificationNote | null;
   session: SessionEpisodeNote | null;
   /**
-   * Why `session` is what it is: `recorded_note`, `inferred_from_command`, or,
+   * Why `session` is what it is: `recorded_note`, `recorded_trailer`
+   * (the commit message claims it), `inferred_from_command`, or,
    * when `session` is `null`, the reason (`no_ingested_session_command`,
    * `ambiguous_sessions`, `command_outside_window`, `no_reflog_entry`, ...).
    * A `null` session is never "no agent was involved": even
