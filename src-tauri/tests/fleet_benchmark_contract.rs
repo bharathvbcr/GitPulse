@@ -15,6 +15,8 @@
 //!    arms materialize all 10 worktrees, seed real conflicts, and pass every contract check.
 
 mod common;
+#[path = "common/manvi_gate.rs"]
+mod manvi_gate;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -302,6 +304,11 @@ fn git_cmd(cwd: &Path, args: &[&str]) -> String {
 
 #[test]
 fn fleet_10_branch_waylode_materializes_all_worktrees_and_isolates_conflicts() {
+    if !manvi_gate::runs_without_manvi(
+        "fleet_10_branch_waylode_materializes_all_worktrees_and_isolates_conflicts",
+    ) {
+        return;
+    }
     common::unmetered_spawns();
     let tmp = tempfile::Builder::new()
         .prefix("fleet-contract-10-")

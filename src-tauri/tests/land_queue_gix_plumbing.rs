@@ -11,6 +11,8 @@
 //! exhausting the 192-token burst and stalling for > 40 seconds.
 
 mod common;
+#[path = "common/manvi_gate.rs"]
+mod manvi_gate;
 
 use std::io::Write;
 use std::path::Path;
@@ -114,6 +116,11 @@ impl Drop for GitConfigGuard {
 #[test]
 fn fifty_branch_batch_under_production_spawn_gate_stays_below_burst_without_pacing_stalls() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !manvi_gate::runs_without_manvi(
+        "fifty_branch_batch_under_production_spawn_gate_stays_below_burst_without_pacing_stalls",
+    ) {
+        return;
+    }
     let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("hermetic HOME"));
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
@@ -263,6 +270,9 @@ fn fifty_branch_batch_under_production_spawn_gate_stays_below_burst_without_paci
 #[test]
 fn fallbacks_for_shallow_replace_and_gpgsign_land_cleanly() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !manvi_gate::runs_without_manvi("fallbacks_for_shallow_replace_and_gpgsign_land_cleanly") {
+        return;
+    }
     for mode in ["shallow", "replace", "gpgsign"] {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo = tmp.path().join("repo");
@@ -343,6 +353,10 @@ fn fallbacks_for_shallow_replace_and_gpgsign_land_cleanly() {
 #[test]
 fn in_process_commit_matches_git_commit_tree_and_passes_fsck() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !manvi_gate::runs_without_manvi("in_process_commit_matches_git_commit_tree_and_passes_fsck")
+    {
+        return;
+    }
     const AUTHOR_DATE: &str = "1700000000 +0530";
     const COMMITTER_DATE: &str = "1700000100 -0300";
     let env_serial = common::env::env_serial();

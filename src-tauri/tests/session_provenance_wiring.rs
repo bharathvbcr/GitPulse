@@ -11,6 +11,8 @@
 
 #[path = "../src/test_support/env.rs"]
 mod hermetic_env;
+#[path = "common/manvi_gate.rs"]
+mod manvi_gate;
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -358,6 +360,9 @@ fn desktop_cmd_commit_and_quick_commit_record_session_note_and_remain_backward_c
 
 #[test]
 fn land_queue_merge_and_squash_write_deterministic_session_notes_without_copying_verification() {
+    if !manvi_gate::runs_without_manvi("land_queue_merge_and_squash_write_deterministic_session_notes_without_copying_verification") {
+        return;
+    }
     let (_tmp, repo) = init_trusted_repo();
     let repo_str = repo.to_string_lossy().to_string();
 
@@ -526,6 +531,11 @@ fn land_queue_merge_and_squash_write_deterministic_session_notes_without_copying
 
 #[test]
 fn best_of_n_promote_winner_records_winner_lane_and_provider_session_note() {
+    if !manvi_gate::runs_without_manvi(
+        "best_of_n_promote_winner_records_winner_lane_and_provider_session_note",
+    ) {
+        return;
+    }
     let (_tmp, repo) = init_trusted_repo();
     let repo_str = repo.to_string_lossy().to_string();
 
@@ -629,6 +639,11 @@ fn best_of_n_promote_winner_records_winner_lane_and_provider_session_note() {
 
 #[test]
 fn opt_in_provenance_trailers_disabled_by_default_and_valid_when_enabled() {
+    if !manvi_gate::runs_without_manvi(
+        "opt_in_provenance_trailers_disabled_by_default_and_valid_when_enabled",
+    ) {
+        return;
+    }
     let (_tmp, repo) = init_trusted_repo();
     let repo_str = repo.to_string_lossy().to_string();
 

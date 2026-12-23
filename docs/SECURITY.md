@@ -822,7 +822,8 @@ flowchart TD
 - **What changed.** The plugin's `waylode-hook` becomes a git writer:
   `worktree-create` runs `git worktree add`, and `worktree-remove` runs
   `git worktree remove` and `git branch -d`, from the agent's session. It also
-  runs the repository's approved `post_create` hooks there.
+  runs the repository's approved `post_create` hooks there. Manvi refuses the
+  removal today, so where Manvi is installed the worktree and its branch stay.
 - **Every write is judged and recorded.** Each of those git commands (and the
   removal and branch delete that undo a worktree whose `post_create` failed)
   goes to the command gate first, through `harness::judge_command`, which writes
