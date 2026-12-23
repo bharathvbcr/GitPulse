@@ -20,7 +20,7 @@ fn git(dir: &Path, args: &[&str]) {
 /// A repository on `main` with one commit, and a path for a worktree.
 fn repo() -> (tempfile::TempDir, String, String) {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
     let repo = root.join("repo");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
@@ -215,6 +215,11 @@ fn a_name_or_a_place_does_not_say_waylode_made_a_worktree() {
     let lane = dir.path().canonicalize().unwrap().join("lane");
     let lane = lane.to_str().unwrap();
     made(&repo, lane);
+    // It is known by its record, in whichever spelling of its path it is asked for.
+    for spelled in [lane, &crate::engine::process::plain_path_text(lane)] {
+        let found = IdleWorktree::check(&repo, spelled);
+        assert!(!matches!(found, Idle::NotOurs), "{spelled}");
+    }
     git(Path::new(lane), &["switch", "-q", "-c", "elsewhere"]);
     assert!(matches!(IdleWorktree::check(&repo, lane), Idle::NotOurs));
 }
