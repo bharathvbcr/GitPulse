@@ -630,13 +630,15 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
             }
             Err(err) => return Err(err.into_message()),
         };
-    let worktree_path = worktree_pb.to_string_lossy().into_owned();
+    // As `git worktree list` and the hooks spell it, not the `\\?\` identity
+    // spelling Windows admission uses.
+    let worktree_path = crate::engine::process::plain_path_text(&worktree_pb.to_string_lossy());
     let branch = a.branch.clone().or_else(|| {
         crate::engine::worktree::list_worktrees_lite(&a.repo_path)
             .ok()
             .and_then(|wts| {
                 wts.into_iter()
-                    .find(|w| w.path == worktree_path)
+                    .find(|w| agent_bus::same_worktree_path(&w.path, &worktree_path))
                     .and_then(|w| w.branch)
             })
             .or_else(|| crate::engine::worktree::head_branch_from_metadata(&worktree_pb))
@@ -706,7 +708,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
             .iter()
             .filter(|p| {
                 p.liveness == "live"
-                    && p.record.worktree_path == worktree_path
+                    && agent_bus::same_worktree_path(&p.record.worktree_path, &worktree_path)
                     && resolved_provider
                         .as_deref()
                         .is_none_or(|prov| agent_bus::providers_match(&p.record.provider, prov))
@@ -1023,7 +1025,8 @@ fn refuse_peer_takeover(
             && (update.pid.is_none() || update.pid == held.pid)
             && keeps(&given(&update.role), &held.role)
             && keeps(&given(&update.branch), &held.branch)
-            && (update.worktree_path.is_empty() || update.worktree_path == held.worktree_path)
+            && (update.worktree_path.is_empty()
+                || agent_bus::same_worktree_path(&update.worktree_path, &held.worktree_path))
             && update.auto_wake.is_none_or(|wake| wake == held.auto_wake);
         if describes || !unchanged {
             return Err(format!(
@@ -4214,6 +4217,18 @@ mod unit_tests {
         pid: u32,
         proc_start_ns: Option<u64>,
     ) {
+        register_test_peer_in(repo_str, repo_str, peer_id, session_id, pid, proc_start_ns);
+    }
+
+    /// `worktree` as the record is to hold it, in whatever spelling.
+    fn register_test_peer_in(
+        repo_str: &str,
+        worktree: &str,
+        peer_id: &str,
+        session_id: Option<&str>,
+        pid: u32,
+        proc_start_ns: Option<u64>,
+    ) {
         agent_bus::upsert_peer_with_meta(
             repo_str,
             crate::engine::agent_bus::PeerRichUpsert {
@@ -4224,7 +4239,7 @@ mod unit_tests {
                     provider_session_id: session_id.map(str::to_string),
                     terminal_session_id: None,
                     run_id: None,
-                    worktree_path: repo_str.into(),
+                    worktree_path: worktree.into(),
                     branch: Some("main".into()),
                     role: None,
                     turn_state: Some("running".into()),
@@ -4800,6 +4815,66 @@ mod unit_tests {
             "provider_session_id": "55555555-5555-4555-8555-555555555503" }))
         .expect("a dead peer may be replaced");
         assert_eq!(record("claude:victim").unwrap().pid, Some(intruder.pid()));
+    }
+
+    /// The hooks, the app and this server each spell a checkout their own way,
+    /// most of all on Windows. The folder decides, and another one is a change.
+    #[test]
+    fn a_refresh_is_known_by_its_folder_not_by_how_the_folder_is_written() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let peer = StandInProcess::spawn();
+        let start = crate::workbench::process_birth::started_unix_nanos(peer.pid());
+        let sid = "55555555-5555-4555-8555-555555555701";
+        let hold = |worktree: &str| {
+            register_test_peer_in(
+                &repo_str,
+                worktree,
+                "claude:held",
+                Some(sid),
+                peer.pid(),
+                start,
+            );
+        };
+        let register = |extra: Value| {
+            let mut args = json!({ "repo_path": repo_str, "provider": "claude" });
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            super::super::handle_tool_call("waylode_agent_register", &args)
+        };
+        let stored = || agent_bus::list_stored_peers(&repo_str).unwrap();
+        let same_ids = json!({ "peer_id": "claude:held", "provider_session_id": sid });
+
+        let canonical = repo.path().canonicalize().unwrap();
+        for written in [
+            repo_str.clone(),
+            format!("{repo_str}/."),
+            canonical.to_string_lossy().into_owned(),
+        ] {
+            hold(&written);
+            register(same_ids.clone()).unwrap_or_else(|err| panic!("{written}: {err}"));
+            // Recorded as `git worktree list` gives it, for whoever reads it next.
+            assert_eq!(
+                stored()[0].worktree_path,
+                crate::engine::process::canonicalize_plain(&canonical)
+                    .unwrap()
+                    .to_string_lossy(),
+            );
+        }
+
+        for other in [
+            elsewhere.path().to_string_lossy().into_owned(),
+            format!("{repo_str}/gone"),
+        ] {
+            hold(&other);
+            let before = stored();
+            let err = register(same_ids.clone()).expect_err("another folder is a change");
+            assert!(err.contains("peer_takeover_refused"), "{other}: {err}");
+            assert_eq!(stored(), before, "{other}");
+        }
     }
 
     /// The calls Claude Code, Codex and Cursor make: their ids and no process id.
