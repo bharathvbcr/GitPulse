@@ -139,6 +139,39 @@ pub struct CodeintelBlastPayload {
     pub scope: Option<CodeintelBlastScope>,
 }
 
+/// DevMap index freshness metadata attached to [`ChangeImpactSummary`] (and
+/// projected onto [`crate::insights::ChangeContextBlast`]) so agents can tell
+/// when `devmap::live` cooldowns have deferred automatic indexing and a manual
+/// refresh is needed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodeintelBlastFreshness {
+    pub available: bool,
+    pub is_fresh: Option<bool>,
+    pub source_freshness: Option<bool>,
+    pub analyzer_freshness: Option<bool>,
+    pub pending_count: Option<usize>,
+    pub generation_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl From<super::CodeintelStatus> for CodeintelBlastFreshness {
+    fn from(status: super::CodeintelStatus) -> Self {
+        Self {
+            available: status.available,
+            is_fresh: status.is_fresh,
+            source_freshness: status.source_freshness,
+            analyzer_freshness: status.analyzer_freshness,
+            pending_count: status.pending_count,
+            generation_id: status.generation_id,
+            freshness_reason: status.freshness_reason,
+            reason: status.reason,
+        }
+    }
+}
+
 /// Bounded symbol-level blast impact summary attached to [`crate::insights::ChangeContext`].
 ///
 /// Computed from Waylode's `StackedStore`-aware blast layer over dirty working-tree
@@ -162,6 +195,10 @@ pub struct ChangeImpactSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexed_head: Option<String>,
     pub stacked_overlay: bool,
+    /// DevMap index freshness status captured from `codeintel::status` during
+    /// this probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<CodeintelBlastFreshness>,
 }
 
 fn unattributed_reason_kind(reason: &UnattributedReason) -> &'static str {
@@ -484,13 +521,85 @@ fn branch_base_commit(repo: &std::path::Path, until: &str, branch: Option<&str>)
     None
 }
 
+#[cfg(test)]
+thread_local! {
+    static BLAST_WALK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn blast_walk_count() -> usize {
+    BLAST_WALK_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn record_blast_walk() {
+    BLAST_WALK_COUNT.with(|c| c.set(c.get() + 1));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorktreeFileKind {
+    Deleted,
+    AddedOrUntracked,
+    Modified,
+}
+
+/// Classifies a `git status --porcelain` status code (either two-character
+/// `XY` or single-character shorthand) for blast seeding.
+fn classify_worktree_file_status(status_code: &str) -> WorktreeFileKind {
+    let bytes = status_code.as_bytes();
+    if bytes.is_empty() {
+        return WorktreeFileKind::Modified;
+    }
+    if bytes.contains(&b'?') {
+        return WorktreeFileKind::AddedOrUntracked;
+    }
+    if bytes.len() == 1 {
+        return match bytes[0] {
+            b'D' => WorktreeFileKind::Deleted,
+            b'A' => WorktreeFileKind::AddedOrUntracked,
+            _ => WorktreeFileKind::Modified,
+        };
+    }
+    let index = bytes[0];
+    let work = bytes[1];
+    if work == b'D' || (index == b'D' && work == b' ') {
+        return WorktreeFileKind::Deleted;
+    }
+    if index == b'A' {
+        return WorktreeFileKind::AddedOrUntracked;
+    }
+    WorktreeFileKind::Modified
+}
+
+fn whole_file_range() -> Vec<ChangedRange> {
+    vec![ChangedRange {
+        start_line: 1,
+        end_line: WHOLE_FILE_END_LINE,
+        deletion_only: false,
+    }]
+}
+
 /// Computes a bounded, fail-open [`ChangeImpactSummary`] for `waylode_change_context`
 /// using Waylode's `StackedStore`-aware blast layer over dirty working-tree files
-/// or branch changes ahead of the base branch.
+/// (seeded from unified-0 diff hunks) or branch changes ahead of the base branch.
 pub fn change_context_impact(
     worktree_path: &str,
     changes: &crate::insights::ActiveChanges,
     branch: Option<&str>,
+) -> Result<ChangeImpactSummary, String> {
+    change_context_impact_with_diff_cap(
+        worktree_path,
+        changes,
+        branch,
+        dc_regress::change::DIFF_OUTPUT_CAP,
+    )
+}
+
+pub(crate) fn change_context_impact_with_diff_cap(
+    worktree_path: &str,
+    changes: &crate::insights::ActiveChanges,
+    branch: Option<&str>,
+    diff_output_cap: usize,
 ) -> Result<ChangeImpactSummary, String> {
     if !changes.ok {
         return Err(if changes.error.is_empty() {
@@ -518,40 +627,67 @@ pub fn change_context_impact(
         );
     };
 
+    let freshness = Some(CodeintelBlastFreshness::from(super::status(worktree_path)));
     let depth = CHANGE_CONTEXT_IMPACT_DEPTH;
     let budget = Budget::within(CHANGE_CONTEXT_IMPACT_BUDGET);
+    let mut diff_fallback_note: Option<String> = None;
+    let mut input_capped = false;
 
     let report = if !changes.files.is_empty() {
         let included = changes.files.len().min(CHANGE_CONTEXT_IMPACT_MAX_FILES);
+        let selected = &changes.files[..included];
+        let needs_diff = selected.iter().any(|file| {
+            classify_worktree_file_status(&file.status_code) == WorktreeFileKind::Modified
+        });
+
+        let diff_map = if needs_diff {
+            match super::collect_worktree_diff_changes_with_cap(
+                &repo,
+                Some(&until),
+                diff_output_cap,
+            ) {
+                Ok(map) => Some(map),
+                Err(reason) => {
+                    diff_fallback_note = Some(reason);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let mut files = Vec::with_capacity(included);
-        for file in changes.files.iter().take(included) {
-            let (status, ranges) = match file.status_code.as_str() {
-                "D" => (ChangeStatus::Deleted, Vec::new()),
-                "A" | "?" => (
-                    ChangeStatus::Added,
-                    vec![ChangedRange {
-                        start_line: 1,
-                        end_line: WHOLE_FILE_END_LINE,
-                        deletion_only: false,
-                    }],
-                ),
-                _ => (
-                    ChangeStatus::Modified,
-                    vec![ChangedRange {
-                        start_line: 1,
-                        end_line: WHOLE_FILE_END_LINE,
-                        deletion_only: false,
-                    }],
-                ),
+        for file in selected {
+            let file_change = match classify_worktree_file_status(&file.status_code) {
+                WorktreeFileKind::Deleted => FileChange {
+                    path: file.path.clone(),
+                    renamed_from: None,
+                    status: ChangeStatus::Deleted,
+                    ranges: Vec::new(),
+                },
+                WorktreeFileKind::AddedOrUntracked => FileChange {
+                    path: file.path.clone(),
+                    renamed_from: None,
+                    status: ChangeStatus::Added,
+                    ranges: whole_file_range(),
+                },
+                WorktreeFileKind::Modified => {
+                    if let Some(parsed) = diff_map.as_ref().and_then(|m| m.get(&file.path)) {
+                        parsed.clone()
+                    } else {
+                        FileChange {
+                            path: file.path.clone(),
+                            renamed_from: None,
+                            status: ChangeStatus::Modified,
+                            ranges: whole_file_range(),
+                        }
+                    }
+                }
             };
-            files.push(FileChange {
-                path: file.path.clone(),
-                renamed_from: None,
-                status,
-                ranges,
-            });
+            files.push(file_change);
         }
         let capped = changes.files.len() > included || changes.truncated;
+        input_capped = capped;
         let partial_coverage = capped.then(|| PartialCoverage {
             total_files: changes.total.max(changes.files.len() as u32) as usize,
             included_files: included,
@@ -573,6 +709,8 @@ pub fn change_context_impact(
         } else {
             format!("working-tree ({} files)", changes.total)
         };
+        #[cfg(test)]
+        record_blast_walk();
         dc_regress::blast::blast_change_bounded(
             std::ffi::OsStr::new("git"),
             &repo,
@@ -584,6 +722,8 @@ pub fn change_context_impact(
             &budget,
         )
     } else if let Some(base) = branch_base_commit(&repo, &until, branch) {
+        #[cfg(test)]
+        record_blast_walk();
         dc_regress::blast::blast_bounded(
             std::ffi::OsStr::new("git"),
             &repo,
@@ -609,6 +749,7 @@ pub fn change_context_impact(
             walk_incomplete: None,
             indexed_head: Some(until),
             stacked_overlay,
+            freshness,
         });
     };
 
@@ -625,7 +766,7 @@ pub fn change_context_impact(
     let seed_count = payload.seeds.len() as u32;
     let unattributed_count = payload.unattributed.len() as u32;
 
-    let mut truncated = payload.response.truncated;
+    let mut truncated = payload.response.truncated || input_capped || diff_fallback_note.is_some();
     let mut impacted = payload.impacted;
     if impacted.len() > CHANGE_CONTEXT_IMPACT_MAX_ITEMS {
         impacted.truncate(CHANGE_CONTEXT_IMPACT_MAX_ITEMS);
@@ -642,9 +783,20 @@ pub fn change_context_impact(
         truncated = true;
     }
 
+    let walk_incomplete = match (
+        payload.response.walk_incomplete,
+        diff_fallback_note.as_ref(),
+    ) {
+        (Some(existing), Some(note)) => Some(format!("{existing}; {note}")),
+        (Some(existing), None) => Some(existing),
+        (None, Some(note)) => Some(note.clone()),
+        (None, None) => None,
+    };
+    let complete = payload.complete && diff_fallback_note.is_none();
+
     Ok(ChangeImpactSummary {
         change: payload.change,
-        complete: payload.complete,
+        complete,
         truncated,
         depth,
         seed_count,
@@ -654,9 +806,10 @@ pub fn change_context_impact(
         impacted,
         affected_tests,
         unattributed,
-        walk_incomplete: payload.response.walk_incomplete,
+        walk_incomplete,
         indexed_head: Some(until),
         stacked_overlay,
+        freshness,
     })
 }
 
@@ -1058,5 +1211,383 @@ pub(crate) mod tests {
             "tombstoned base_caller should not appear in blast impacted: {:?}",
             tombstoned.impacted
         );
+    }
+
+    /// Hermetic git + DevMap SQLite fixture with a multi-symbol file
+    /// (`src/multi.rs` defining both `alpha` and `beta`), separate callers and
+    /// tests for each symbol, plus `src/doomed.rs` and `src/doomed_caller.rs`
+    /// for deletion testing.
+    pub(crate) fn multi_symbol_indexed_fixture() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_string_lossy().into_owned();
+        crate::test_support::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        crate::test_support::git_in(dir.path(), &["config", "user.name", "Test"]);
+        crate::test_support::git_in(dir.path(), &["config", "user.email", "test@example.com"]);
+        crate::test_support::trust_repo(dir.path());
+
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), ".devmap/\n").unwrap();
+
+        let alpha_part = "pub fn alpha() -> i32 {\n    1\n}\n";
+        let beta_part = "pub fn beta() -> i32 {\n    10\n}\n";
+        let multi_src = format!("{alpha_part}\n{beta_part}");
+        let alpha_start = 0i64;
+        let alpha_end = alpha_part.len() as i64;
+        let beta_start = (alpha_part.len() + 1) as i64;
+        let beta_end = multi_src.len() as i64;
+
+        let caller_alpha_src = "pub fn call_alpha() -> i32 {\n    alpha()\n}\n";
+        let caller_beta_src = "pub fn call_beta() -> i32 {\n    beta()\n}\n";
+        let test_alpha_src = "pub fn test_alpha() {\n    assert_eq!(call_alpha(), 1);\n}\n";
+        let test_beta_src = "pub fn test_beta() {\n    assert_eq!(call_beta(), 10);\n}\n";
+        let doomed_src = "pub fn doomed() -> i32 {\n    0\n}\n";
+        let doomed_caller_src = "pub fn call_doomed() -> i32 {\n    doomed()\n}\n";
+
+        std::fs::write(dir.path().join("src/multi.rs"), &multi_src).unwrap();
+        std::fs::write(dir.path().join("src/caller_alpha.rs"), caller_alpha_src).unwrap();
+        std::fs::write(dir.path().join("src/caller_beta.rs"), caller_beta_src).unwrap();
+        std::fs::write(dir.path().join("tests/alpha_test.rs"), test_alpha_src).unwrap();
+        std::fs::write(dir.path().join("tests/beta_test.rs"), test_beta_src).unwrap();
+        std::fs::write(dir.path().join("src/doomed.rs"), doomed_src).unwrap();
+        std::fs::write(dir.path().join("src/doomed_caller.rs"), doomed_caller_src).unwrap();
+
+        crate::test_support::git_in(dir.path(), &["add", "."]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "initial"]);
+        let head = crate::engine::git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let db = crate::codeintel::devmap_db_path(&root);
+        if let Some(parent) = db.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let store = devmap_store::Store::open(&db).expect("open store");
+        drop(store);
+
+        let conn = rusqlite::Connection::open(&db).expect("open fixture db");
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3)",
+            (
+                &head,
+                r#"{"total_files":7,"total_symbols":8,"total_edges":5,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+                &root,
+            ),
+        )
+        .unwrap();
+
+        let files: [(&str, &str, Vec<(&str, i64, i64)>); 7] = [
+            (
+                "src/multi.rs",
+                &multi_src,
+                vec![
+                    ("alpha", alpha_start, alpha_end),
+                    ("beta", beta_start, beta_end),
+                ],
+            ),
+            (
+                "src/caller_alpha.rs",
+                caller_alpha_src,
+                vec![("call_alpha", 0, caller_alpha_src.len() as i64)],
+            ),
+            (
+                "src/caller_beta.rs",
+                caller_beta_src,
+                vec![("call_beta", 0, caller_beta_src.len() as i64)],
+            ),
+            (
+                "tests/alpha_test.rs",
+                test_alpha_src,
+                vec![("test_alpha", 0, test_alpha_src.len() as i64)],
+            ),
+            (
+                "tests/beta_test.rs",
+                test_beta_src,
+                vec![("test_beta", 0, test_beta_src.len() as i64)],
+            ),
+            (
+                "src/doomed.rs",
+                doomed_src,
+                vec![("doomed", 0, doomed_src.len() as i64)],
+            ),
+            (
+                "src/doomed_caller.rs",
+                doomed_caller_src,
+                vec![("call_doomed", 0, doomed_caller_src.len() as i64)],
+            ),
+        ];
+
+        for (idx, (path, _content, syms)) in files.iter().enumerate() {
+            let id = (idx + 1) as i64;
+            conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, *path))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language,
+                    parse_outcome_json, engine_json, extraction_json,
+                    entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?1, 'rust', '\"Clean\"', '\"ConfigScanner\"', '{}', '[]', 'v1', 'v1')",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                 VALUES (?1, ?1, 1, NULL)",
+                [id],
+            )
+            .unwrap();
+            for (ord, (sym, start, end)) in syms.iter().enumerate() {
+                let qname = format!("{path}::{sym}");
+                conn.execute(
+                    "INSERT INTO payload_nodes
+                       (payload_id, ord_in_file, name, qualified_name, kind,
+                        span_start, span_end, is_exported)
+                     VALUES (?1, ?2, ?3, ?4, 'Function', ?5, ?6, 1)",
+                    (id, ord as i64, *sym, &qname, *start, *end),
+                )
+                .unwrap();
+                let fts_rowid = (id << 24) + ord as i64;
+                conn.execute(
+                    "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    (fts_rowid, *sym, &qname, *path),
+                )
+                .unwrap();
+            }
+        }
+
+        // call_alpha -> alpha, call_beta -> beta, test_alpha -> call_alpha,
+        // test_beta -> call_beta, call_doomed -> doomed
+        conn.execute(
+            "INSERT INTO edge_rows
+               (edge_id, source_file_id, target_file_id,
+                source_symbol, target_symbol, edge_kind, confidence,
+                valid_from, valid_to)
+             VALUES
+               (1, 2, 1, 'src/caller_alpha.rs::call_alpha', 'src/multi.rs::alpha', 'Calls', 0.9, 1, NULL),
+               (2, 3, 1, 'src/caller_beta.rs::call_beta', 'src/multi.rs::beta', 'Calls', 0.9, 1, NULL),
+               (3, 4, 2, 'tests/alpha_test.rs::test_alpha', 'src/caller_alpha.rs::call_alpha', 'Calls', 0.9, 1, NULL),
+               (4, 5, 3, 'tests/beta_test.rs::test_beta', 'src/caller_beta.rs::call_beta', 'Calls', 0.9, 1, NULL),
+               (5, 7, 6, 'src/doomed_caller.rs::call_doomed', 'src/doomed.rs::doomed', 'Calls', 0.9, 1, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+
+        crate::codeintel::tests::stamp_current_payload_identity(dir.path());
+        (dir, head)
+    }
+
+    #[test]
+    fn classify_worktree_file_status_covers_porcelain_and_short_codes() {
+        assert_eq!(
+            classify_worktree_file_status(" M"),
+            WorktreeFileKind::Modified
+        );
+        assert_eq!(
+            classify_worktree_file_status("M "),
+            WorktreeFileKind::Modified
+        );
+        assert_eq!(
+            classify_worktree_file_status("MM"),
+            WorktreeFileKind::Modified
+        );
+        assert_eq!(
+            classify_worktree_file_status("R "),
+            WorktreeFileKind::Modified
+        );
+        assert_eq!(
+            classify_worktree_file_status("RM"),
+            WorktreeFileKind::Modified
+        );
+        assert_eq!(
+            classify_worktree_file_status(" D"),
+            WorktreeFileKind::Deleted
+        );
+        assert_eq!(
+            classify_worktree_file_status("D "),
+            WorktreeFileKind::Deleted
+        );
+        assert_eq!(
+            classify_worktree_file_status("MD"),
+            WorktreeFileKind::Deleted
+        );
+        assert_eq!(
+            classify_worktree_file_status("AD"),
+            WorktreeFileKind::Deleted
+        );
+        assert_eq!(
+            classify_worktree_file_status("D"),
+            WorktreeFileKind::Deleted
+        );
+        assert_eq!(
+            classify_worktree_file_status("A "),
+            WorktreeFileKind::AddedOrUntracked
+        );
+        assert_eq!(
+            classify_worktree_file_status("AM"),
+            WorktreeFileKind::AddedOrUntracked
+        );
+        assert_eq!(
+            classify_worktree_file_status("A"),
+            WorktreeFileKind::AddedOrUntracked
+        );
+        assert_eq!(
+            classify_worktree_file_status("??"),
+            WorktreeFileKind::AddedOrUntracked
+        );
+        assert_eq!(
+            classify_worktree_file_status("?"),
+            WorktreeFileKind::AddedOrUntracked
+        );
+    }
+
+    #[test]
+    fn change_context_impact_seeds_only_touched_hunk_in_multi_symbol_file() {
+        let (dir, _head) = multi_symbol_indexed_fixture();
+        let root = dir.path().to_str().unwrap();
+
+        // 1-line edit inside `alpha`, leaving `beta` untouched.
+        let edited = "pub fn alpha() -> i32 {\n    2\n}\n\npub fn beta() -> i32 {\n    10\n}\n";
+        std::fs::write(dir.path().join("src/multi.rs"), edited).unwrap();
+
+        let changes = crate::insights::active_changes(root, None, None);
+        assert!(changes.ok, "{changes:?}");
+        assert_eq!(changes.files.len(), 1, "{changes:?}");
+
+        let summary = change_context_impact(root, &changes, Some("main")).expect("impact");
+        assert_eq!(
+            summary.seed_count, 1,
+            "1-line edit inside alpha must seed only alpha, not beta: {summary:?}"
+        );
+        assert!(
+            summary
+                .impacted
+                .iter()
+                .any(|s| s.qualified_name == "src/caller_alpha.rs::call_alpha"),
+            "alpha caller missing: {summary:?}"
+        );
+        assert!(
+            !summary
+                .impacted
+                .iter()
+                .any(|s| s.qualified_name == "src/caller_beta.rs::call_beta"),
+            "untouched beta caller must not be seeded: {summary:?}"
+        );
+        assert!(
+            summary
+                .affected_tests
+                .iter()
+                .any(|t| t.path == "tests/alpha_test.rs"),
+            "alpha test missing: {summary:?}"
+        );
+        assert!(
+            !summary
+                .affected_tests
+                .iter()
+                .any(|t| t.path == "tests/beta_test.rs"),
+            "untouched beta test must not appear: {summary:?}"
+        );
+        let freshness = summary
+            .freshness
+            .as_ref()
+            .expect("impact should carry freshness metadata");
+        assert!(freshness.available, "{freshness:?}");
+        assert_eq!(freshness.generation_id, Some(1), "{freshness:?}");
+        assert!(freshness.pending_count.is_some(), "{freshness:?}");
+    }
+
+    #[test]
+    fn change_context_impact_handles_modified_added_untracked_and_deleted_files() {
+        let (dir, _head) = multi_symbol_indexed_fixture();
+        let root = dir.path().to_str().unwrap();
+
+        // Modified (1-line edit in alpha)
+        let edited = "pub fn alpha() -> i32 {\n    2\n}\n\npub fn beta() -> i32 {\n    10\n}\n";
+        std::fs::write(dir.path().join("src/multi.rs"), edited).unwrap();
+        // Staged newly added file
+        std::fs::write(dir.path().join("src/added.rs"), "pub fn added() {}\n").unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "src/added.rs"]);
+        // Untracked file
+        std::fs::write(
+            dir.path().join("src/untracked.rs"),
+            "pub fn untracked() {}\n",
+        )
+        .unwrap();
+        // Deleted tracked file
+        std::fs::remove_file(dir.path().join("src/doomed.rs")).unwrap();
+
+        let changes = crate::insights::active_changes(root, None, None);
+        assert!(changes.ok, "{changes:?}");
+
+        let summary = change_context_impact(root, &changes, Some("main")).expect("impact");
+        // Deleted file's symbols are seeded so its callers surface, and it is recorded in unattributed.
+        assert!(
+            summary
+                .impacted
+                .iter()
+                .any(|s| s.qualified_name == "src/doomed_caller.rs::call_doomed"),
+            "deleted file caller must not be dropped: {summary:?}"
+        );
+        assert!(
+            summary
+                .unattributed
+                .iter()
+                .any(|u| u.path == "src/doomed.rs" && u.reason_kind == "no_post_image_lines"),
+            "deleted file must record no_post_image_lines: {summary:?}"
+        );
+        // Added and untracked files use whole-file ranges (end_line: None) and report file_not_indexed.
+        for path in ["src/added.rs", "src/untracked.rs"] {
+            assert!(
+                summary.unattributed.iter().any(|u| {
+                    u.path == path && u.reason_kind == "file_not_indexed" && u.end_line.is_none()
+                }),
+                "expected whole-file unattributed entry for {path}: {summary:?}"
+            );
+        }
+        // Modified file still seeds only alpha, not beta.
+        assert!(
+            summary
+                .impacted
+                .iter()
+                .any(|s| s.qualified_name == "src/caller_alpha.rs::call_alpha"),
+            "{summary:?}"
+        );
+        assert!(
+            !summary
+                .impacted
+                .iter()
+                .any(|s| s.qualified_name == "src/caller_beta.rs::call_beta"),
+            "untouched beta caller must not be seeded: {summary:?}"
+        );
+    }
+
+    #[test]
+    fn change_context_impact_falls_back_honestly_when_diff_exceeds_cap() {
+        let (dir, _head) = multi_symbol_indexed_fixture();
+        let root = dir.path().to_str().unwrap();
+
+        let edited = "pub fn alpha() -> i32 {\n    2\n}\n\npub fn beta() -> i32 {\n    10\n}\n";
+        std::fs::write(dir.path().join("src/multi.rs"), edited).unwrap();
+
+        let changes = crate::insights::active_changes(root, None, None);
+        assert!(changes.ok, "{changes:?}");
+
+        // Force diff cap refusal with a 16-byte cap.
+        let summary =
+            change_context_impact_with_diff_cap(root, &changes, Some("main"), 16).expect("impact");
+        assert!(summary.truncated, "{summary:?}");
+        assert!(!summary.complete, "{summary:?}");
+        assert!(
+            summary
+                .walk_incomplete
+                .as_deref()
+                .is_some_and(|w| w.contains("byte cap")),
+            "expected byte-cap fallback note in walk_incomplete: {summary:?}"
+        );
+        // Whole-file fallback seeds both alpha and beta.
+        assert_eq!(summary.seed_count, 2, "{summary:?}");
     }
 }

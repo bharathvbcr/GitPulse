@@ -1676,7 +1676,7 @@
     "additionalProperties": false,
     "properties": {
       "include_blast": {
-        "description": "When true, compute a bounded DevMap symbol blast summary and index freshness status for this worktree (default false; omitted or false runs zero DevMap queries)",
+        "description": "When true, also include the legacy `blast` projection derived from the single bounded hunk-seeded DevMap `impact` probe (default false; `impact` and `impact.freshness` always run once without extra DevMap queries)",
         "type": "boolean"
       },
       "repo_path": {
