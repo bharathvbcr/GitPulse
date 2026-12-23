@@ -60,10 +60,16 @@
     describeRemotes,
     hasSplitUrls,
     isDestructiveRemoteChange,
+    MAX_FETCH_DEEPEN,
+    nextPruneTagsStep,
+    parseFetchDeepen,
+    pruneTagsConsequence,
     remoteChangeConsequence,
     remoteHost,
     validateRemoteName,
     validateRemoteUrl,
+    type FetchOptions,
+    type PruneTagsPreview,
     type RemoteChange,
     type RemoteInfo,
   } from "../repos/remotes";
@@ -133,6 +139,16 @@
   type PullStrategy = "config" | "merge" | "rebase";
   let pullStrategy = $state<PullStrategy>("config");
   let pullRebaseConfig = $state<string | null>(null);
+  let fetchRemote = $state("");
+  let fetchPrune = $state(true);
+  let fetchTags = $state(false);
+  let pruneTagsTicked = $state(false);
+  /** Never on for all remotes: each would delete the tags only another one has. */
+  const fetchPruneTags = $derived(pruneTagsTicked && fetchRemote !== "");
+  let fetchDeepen = $state("");
+  let fetchUnshallow = $state(false);
+  const parsedFetchDeepen = $derived(fetchUnshallow ? null : parseFetchDeepen(fetchDeepen));
+  const fetchDeepenInvalid = $derived(parsedFetchDeepen === "invalid");
   let autoFetchOn = $state(false);
   let autoFetchMinutes = $state(DEFAULT_AUTO_FETCH_MINUTES);
   const changedPaths = $derived([...new Set($repoStore.statuses.map((status) => status.path))]);
@@ -151,8 +167,15 @@
   type Armed =
     | { kind: "stash"; key: string; action: StashAction; entryKey: string }
     | { kind: "remote"; key: string; change: RemoteChange }
+    | { kind: "prune-tags"; key: "fetch-prune-tags"; preview: PruneTagsPreview }
     | { kind: "submodule"; key: string; change: SubmoduleChange };
   let armed = $state<Armed | null>(null);
+  /** The tags on show for confirmation, while they still match the options above them. */
+  const shownPruneTags = $derived(
+    armed?.kind === "prune-tags" && fetchPruneTags && armed.preview.remote === fetchRemote
+      ? armed.preview
+      : null,
+  );
 
   let addName = $state("");
   let addUrl = $state("");
@@ -192,6 +215,12 @@
     stashPaths = [];
     pullStrategy = "config";
     pullRebaseConfig = null;
+    fetchRemote = "";
+    fetchPrune = true;
+    fetchTags = false;
+    pruneTagsTicked = false;
+    fetchDeepen = "";
+    fetchUnshallow = false;
     identityNameDraft = "";
     identityEmailDraft = "";
     identityNameSaved = "";
@@ -267,6 +296,45 @@
     await run("pull", () => repoStore.pull(undefined, undefined, rebase));
   }
 
+  async function fetchWithOptions() {
+    if (parsedFetchDeepen === "invalid") return;
+    const options: FetchOptions = {
+      prune: fetchPruneTags ? true : fetchPrune,
+      tags: fetchTags,
+      prune_tags: fetchPruneTags,
+      deepen: fetchUnshallow ? null : parsedFetchDeepen,
+      unshallow: fetchUnshallow,
+    };
+    if (fetchPruneTags) {
+      const confirmed = await confirmPruneTags();
+      if (confirmed === null) return;
+      options.confirmed_prune_tags = confirmed;
+    }
+    await run("fetch", () => repoStore.fetch(fetchRemote || undefined, undefined, options));
+  }
+
+  /**
+   * The token of the tags the person agreed to delete, or null when the fetch
+   * must wait: the list was just put on show, or could not be read.
+   */
+  async function confirmPruneTags(): Promise<string | null> {
+    if (busy) return null;
+    const path = repoPath;
+    busy = "fetch";
+    try {
+      const step = await nextPruneTagsStep(fetchRemote, shownPruneTags, repoStore.pruneTagsPreview);
+      if (repoPath !== path) return null;
+      if (step.kind === "fetch") return step.confirmed;
+      armed = { kind: "prune-tags", key: "fetch-prune-tags", preview: step.preview };
+      return null;
+    } catch (error) {
+      toastStore.error(formatError(error));
+      return null;
+    } finally {
+      busy = null;
+    }
+  }
+
   function setAutoFetch(enabled: boolean, minutes: number) {
     const path = repoPath;
     if (!path) return;
@@ -297,6 +365,9 @@
           const list = await repoStore.listRemotes();
           if (!active.isLive()) return;
           remotes = list.remotes;
+          if (fetchRemote && !list.remotes.some((r) => r.name === fetchRemote)) {
+            fetchRemote = "";
+          }
           remotesTruncated = list.truncated;
           remotesError = null;
         } catch (err) {
@@ -577,6 +648,90 @@
           <RefreshCw size={11} />
         </button>
       </header>
+
+      <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textMuted">
+        <label class="inline-flex items-center gap-1.5">
+          Fetch
+          <select class="gp-select" data-size="sm" bind:value={fetchRemote} aria-label="Fetch remote" disabled={busy !== null || remotes.length === 0}>
+            <option value="">All remotes</option>
+            {#each remotes as r (r.name)}
+              <option value={r.name}>{r.name}</option>
+            {/each}
+          </select>
+        </label>
+        <span title={fetchPruneTags ? "Prune tags requires --prune, so prune stays enabled." : "Remove remote-tracking references that no longer exist on the remote (--prune)."}>
+          <Checkbox
+            label="Prune"
+            checked={fetchPrune || fetchPruneTags}
+            disabled={busy !== null || fetchPruneTags}
+            onchange={(next) => (fetchPrune = next)}
+          />
+        </span>
+        <Checkbox
+          label="Tags"
+          checked={fetchTags}
+          disabled={busy !== null}
+          onchange={(next) => (fetchTags = next)}
+        />
+        <span title={fetchRemote === "" ? "Choose one remote to prune tags. With all remotes, each one would delete the tags only another one has." : "Remove local tags absent from the remote (--prune-tags; enables --prune). You see them before anything is deleted."}>
+          <Checkbox
+            label="Prune tags"
+            checked={fetchPruneTags}
+            disabled={busy !== null || fetchRemote === ""}
+            onchange={(next) => {
+              pruneTagsTicked = next;
+              if (next) fetchPrune = true;
+            }}
+          />
+        </span>
+        <label class="inline-flex items-center gap-1" title="Deepen a shallow repository by N commits (--deepen).">
+          Deepen
+          <input
+            type="text"
+            inputmode="numeric"
+            placeholder="—"
+            class="gp-field w-16 font-mono text-meta!"
+            aria-label="Deepen commit count"
+            aria-invalid={fetchDeepenInvalid ? "true" : undefined}
+            bind:value={fetchDeepen}
+            disabled={busy !== null || fetchUnshallow}
+          />
+        </label>
+        <span title="Convert a shallow repository into a full clone (--unshallow).">
+          <Checkbox
+            label="Unshallow"
+            checked={fetchUnshallow}
+            disabled={busy !== null}
+            onchange={(next) => {
+              fetchUnshallow = next;
+              if (next) fetchDeepen = "";
+            }}
+          />
+        </span>
+        <span class="flex-1"></span>
+        {#if fetchDeepenInvalid}
+          <span role="alert" class="text-danger">1–{MAX_FETCH_DEEPEN.toLocaleString()}</span>
+        {/if}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-variant={shownPruneTags ? "danger" : undefined}
+          disabled={busy !== null || remotes.length === 0 || fetchDeepenInvalid}
+          onclick={() => void fetchWithOptions()}
+        >
+          {#if busy === "fetch"}<Loader2 size={11} class="animate-spin" />{:else}<Download size={11} />{/if}
+          {shownPruneTags ? "Confirm fetch and delete tags" : "Fetch"}
+        </button>
+        {#if shownPruneTags}
+          <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
+            Cancel
+          </button>
+          <p role="alert" class="w-full break-words leading-relaxed text-danger">
+            {pruneTagsConsequence(shownPruneTags)}
+          </p>
+        {/if}
+      </div>
 
       <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textMuted">
         <label class="inline-flex items-center gap-1.5">

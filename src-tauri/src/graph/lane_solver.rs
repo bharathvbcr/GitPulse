@@ -418,16 +418,11 @@ pub const MAX_PREFIX_CONVERGENCE_ROWS: usize = 2_048;
 /// Compact solver frontier metadata captured during a full or incremental solve.
 ///
 /// Retained alongside a [`crate::graph::SolvedGraphSession`] so incremental
-/// prefix re-solves can verify that the cached suffix can be reused verbatim
-/// without color-cursor drift or lane collisions.
+/// prefix re-solves can verify palette compatibility and track peak lane width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SolverFrontier {
     pub palette_size: u32,
     pub max_lane: u32,
-    /// True if any non-mainline segment in the solved graph had to share a
-    /// concurrently active color or paint in `MAINLINE_COLOR` (possible only
-    /// when concurrent branch width reaches or exceeds `palette_size`).
-    pub has_color_collisions: bool,
 }
 
 /// Output of a converged [`LaneSolver::solve_incremental_prefix`] pass.
@@ -553,6 +548,9 @@ struct Segment {
     /// Prior `(column, color)` inherited from a surviving commit in this
     /// segment during [`LaneSolver::solve_with_hints`].
     hint: Option<LaneHint>,
+    /// Deterministic segment-local seed derived from the segment's first commit
+    /// ID, used for stateless non-mainline coloring when the palette saturates.
+    color_seed: u64,
     column: u32,
     color: u32,
 }
@@ -569,9 +567,15 @@ impl Segment {
             spawn_from: None,
             close_into: None,
             hint: None,
+            color_seed: 0,
             column: 0,
             color: 0,
         }
+    }
+
+    fn with_color_seed(mut self, commit_id: &str) -> Self {
+        self.color_seed = segment_color_seed(commit_id);
+        self
     }
 
     /// Last row this segment's column reservation covers; `window_end` is
@@ -833,7 +837,6 @@ impl LaneSolver {
                 SolverFrontier {
                     palette_size: self.palette_size,
                     max_lane: 0,
-                    has_color_collisions: false,
                 },
             );
         }
@@ -893,7 +896,7 @@ impl LaneSolver {
                     pending_count -= 1;
                     seg
                 } else {
-                    segments.push(Segment::new(i, i, i));
+                    segments.push(Segment::new(i, i, i).with_color_seed(commit.id.as_str()));
                     segments.len() - 1
                 };
                 seg_of_row[i] = seg_id;
@@ -982,7 +985,8 @@ impl LaneSolver {
                         // A genuinely new branch peels off this merge: born at
                         // the merge row (the connector occupies its column from
                         // here), visible in active_lanes from the row below.
-                        let mut spawned_seg = Segment::new(i, i + 1, parent_row);
+                        let mut spawned_seg = Segment::new(i, i + 1, parent_row)
+                            .with_color_seed(commits[parent_row].id.as_str());
                         spawned_seg.spawn_from = Some(seg_id);
                         segments.push(spawned_seg);
                         let spawned = segments.len() - 1;
@@ -1288,11 +1292,11 @@ impl LaneSolver {
         // occupant's color while the two are visually adjacent — same
         // column, same color, a row or two apart reads as ONE continuous
         // branch, which is a lie. When more segments overlap than the
-        // palette has entries, the cursor's color is taken — a
-        // deterministic, unavoidable collision. The mainline is swept first
-        // with the cursor at MAINLINE_COLOR, so it always paints in that
-        // slot and holds it for the whole window.
-        let mut has_color_collisions = false;
+        // palette has entries, a deterministic segment-local non-mainline
+        // color hash is used instead of the global cursor so saturated
+        // histories stay shift-invariant for incremental prefix convergence.
+        // The mainline is swept first with the cursor at MAINLINE_COLOR, so
+        // it always paints in that slot and holds it for the whole window.
         {
             /// Rows between a column's previous occupant ending and its next
             /// beginning under which the two still read as one line.
@@ -1311,15 +1315,13 @@ impl LaneSolver {
                     }
                     let start = seg.alloc_from;
                     let until = seg.alloc_until(window_end);
-                    let intervals = &mut hinted_color_intervals[prior.color as usize];
-                    let overlaps = intervals
-                        .last()
-                        .is_some_and(|&(_, prev_until)| prev_until >= start);
-                    if !overlaps {
-                        intervals.push((start, until));
-                        seg.color = prior.color;
-                        color_reserved[s] = true;
-                    }
+                    insert_merged_interval(
+                        &mut hinted_color_intervals[prior.color as usize],
+                        start,
+                        until,
+                    );
+                    seg.color = prior.color;
+                    color_reserved[s] = true;
                 }
             }
             let mut in_use = vec![0u32; palette];
@@ -1328,9 +1330,9 @@ impl LaneSolver {
             // Per column: (alloc_until, color) of its latest occupant so far.
             // Allocation order is start order, so this IS the predecessor.
             let mut column_history: Vec<Option<(usize, u32)>> = vec![None; width as usize];
-            for (s, seg) in segments.iter_mut().enumerate() {
-                let start = seg.alloc_from;
-                let until = seg.alloc_until(window_end);
+            for s in 0..segments.len() {
+                let start = segments[s].alloc_from;
+                let until = segments[s].alloc_until(window_end);
                 while let Some(&Reverse((exp_until, color))) = expiry.peek() {
                     if exp_until < start {
                         expiry.pop();
@@ -1339,16 +1341,18 @@ impl LaneSolver {
                         break;
                     }
                 }
-                let avoid = column_history[seg.column as usize].and_then(|(prev_until, color)| {
+                let seg_column = segments[s].column;
+                let avoid = column_history[seg_column as usize].and_then(|(prev_until, color)| {
                     (start <= prev_until.saturating_add(ADJACENT_REUSE_ROWS)).then_some(color)
                 });
+                let spawn_parent_color = segments[s].spawn_from.map(|p| segments[p].color);
                 let chosen = if color_reserved[s] {
-                    seg.color
+                    segments[s].color
                 } else {
                     let color_free_of_hints = |cand: usize| -> bool {
                         !intervals_overlap(&hinted_color_intervals[cand], start, until)
                     };
-                    let mut chosen = (cursor % palette) as u32;
+                    let mut chosen = mainline_color;
                     let mut found = false;
                     for step in 0..palette {
                         let candidate = (cursor + step) % palette;
@@ -1378,22 +1382,32 @@ impl LaneSolver {
                             let candidate = (cursor + step) % palette;
                             if in_use[candidate] == 0 {
                                 chosen = candidate as u32;
+                                found = true;
                                 break;
                             }
                         }
                     }
+                    if !found {
+                        // Every palette slot is concurrently live: pick a
+                        // deterministic segment-local non-mainline color so
+                        // saturated histories never depend on global cursor
+                        // history or steal MAINLINE_COLOR.
+                        chosen = saturated_non_mainline_color(
+                            segments[s].color_seed,
+                            seg_column,
+                            palette,
+                            mainline_color,
+                            avoid,
+                            spawn_parent_color,
+                        );
+                    }
                     chosen
                 };
-                seg.color = chosen;
-                if s != MAINLINE_SEGMENT
-                    && (in_use[chosen as usize] > 0 || chosen == mainline_color)
-                {
-                    has_color_collisions = true;
-                }
+                segments[s].color = chosen;
                 cursor = (chosen as usize + 1) % palette;
                 in_use[chosen as usize] += 1;
                 expiry.push(Reverse((until, chosen)));
-                column_history[seg.column as usize] = Some((until, chosen));
+                column_history[seg_column as usize] = Some((until, chosen));
             }
         }
         debug_assert_eq!(
@@ -1501,7 +1515,6 @@ impl LaneSolver {
         let frontier = SolverFrontier {
             palette_size: self.palette_size,
             max_lane: width.saturating_sub(1),
-            has_color_collisions,
         };
         (
             SolvedGraph {
@@ -1518,9 +1531,9 @@ impl LaneSolver {
     /// active lanes and boundary reservations match `cached_rows` verbatim.
     ///
     /// Returns `None` whenever the mainline anchor changed, a parent attaches
-    /// deeper than [`MAX_PREFIX_CONVERGENCE_ROWS`], active lanes fail to converge
-    /// within the bounded row budget, or the cached suffix has color collisions;
-    /// callers should then fall back to [`LaneSolver::solve_with_row_hints`].
+    /// deeper than [`MAX_PREFIX_CONVERGENCE_ROWS`], or active lanes fail to
+    /// converge within the bounded row budget; callers should then fall back to
+    /// [`LaneSolver::solve_with_row_hints`].
     pub fn solve_incremental_prefix(
         &mut self,
         prefix: &[RawCommitNode],
@@ -1607,7 +1620,7 @@ impl LaneSolver {
             return None;
         }
         if let Some(f) = frontier {
-            if f.palette_size != self.palette_size || f.has_color_collisions {
+            if f.palette_size != self.palette_size {
                 return None;
             }
         }
@@ -1881,7 +1894,12 @@ impl LaneSolver {
                 pending_count -= 1;
                 seg
             } else {
-                segments.push(Segment::new(i, i, i));
+                let tip_id = if i < k {
+                    prefix[i].id.as_str()
+                } else {
+                    cached.row(i - k).id
+                };
+                segments.push(Segment::new(i, i, i).with_color_seed(tip_id));
                 seg_boundary.push(None);
                 crossing_close_expectation.push(None);
                 segments.len() - 1
@@ -1951,7 +1969,13 @@ impl LaneSolver {
                         });
                         continues_below = true;
                     } else {
-                        let mut spawned_seg = Segment::new(i, i + 1, parent_row);
+                        let parent_commit_id = if parent_row < k {
+                            prefix[parent_row].id.as_str()
+                        } else {
+                            cached.row(parent_row - k).id
+                        };
+                        let mut spawned_seg =
+                            Segment::new(i, i + 1, parent_row).with_color_seed(parent_commit_id);
                         spawned_seg.spawn_from = Some(seg_id);
                         segments.push(spawned_seg);
                         seg_boundary.push(None);
@@ -2050,7 +2074,8 @@ impl LaneSolver {
                 } else if !target_is_mainline && !cached.is_lane_active_at(old_j, target_lane) {
                     // Merge row `i` spawned a new branch segment whose first
                     // commit is `old_target >= c`.
-                    let mut spawned_seg = Segment::new(i, i + 1, local_n);
+                    let mut spawned_seg =
+                        Segment::new(i, i + 1, local_n).with_color_seed(target_visual.id);
                     spawned_seg.spawn_from = Some(seg_id);
                     spawned_seg.hint = Some(LaneHint {
                         column: target_lane,
@@ -2345,7 +2370,6 @@ impl LaneSolver {
             }
         }
 
-        let mut prefix_color_collisions = false;
         {
             const ADJACENT_REUSE_ROWS: usize = 2;
             let palette = self.palette_size as usize;
@@ -2361,15 +2385,13 @@ impl LaneSolver {
                 }
                 let start = segments[s].alloc_from;
                 let until = effective_until(s, &segments[s]);
-                let intervals = &mut hinted_color_intervals[prior.color as usize];
-                let overlaps = intervals
-                    .last()
-                    .is_some_and(|&(_, prev_until)| prev_until >= start);
-                if !overlaps {
-                    intervals.push((start, until));
-                    segments[s].color = prior.color;
-                    color_reserved[s] = true;
-                }
+                insert_merged_interval(
+                    &mut hinted_color_intervals[prior.color as usize],
+                    start,
+                    until,
+                );
+                segments[s].color = prior.color;
+                color_reserved[s] = true;
             }
             let mut in_use = vec![0u32; palette];
             let mut expiry: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
@@ -2396,7 +2418,7 @@ impl LaneSolver {
                     let color_free_of_hints = |cand: usize| -> bool {
                         !intervals_overlap(&hinted_color_intervals[cand], start, until)
                     };
-                    let mut chosen = (cursor % palette) as u32;
+                    let mut chosen = mainline_color;
                     let mut found = false;
                     for step in 0..palette {
                         let candidate = (cursor + step) % palette;
@@ -2424,27 +2446,30 @@ impl LaneSolver {
                             let candidate = (cursor + step) % palette;
                             if in_use[candidate] == 0 {
                                 chosen = candidate as u32;
+                                found = true;
                                 break;
                             }
                         }
                     }
+                    if !found {
+                        let spawn_parent_color = segments[s].spawn_from.map(|p| segments[p].color);
+                        chosen = saturated_non_mainline_color(
+                            segments[s].color_seed,
+                            segments[s].column,
+                            palette,
+                            mainline_color,
+                            avoid,
+                            spawn_parent_color,
+                        );
+                    }
                     chosen
                 };
                 segments[s].color = chosen;
-                if s != MAINLINE_SEGMENT
-                    && (in_use[chosen as usize] > 0 || chosen == mainline_color)
-                {
-                    prefix_color_collisions = true;
-                }
                 cursor = (chosen as usize + 1) % palette;
                 in_use[chosen as usize] += 1;
                 expiry.push(Reverse((until, chosen)));
                 column_history[segments[s].column as usize] = Some((until, chosen));
             }
-        }
-
-        if prefix_color_collisions && c < m_kept {
-            return PrefixAttempt::Fallback;
         }
 
         // ---- Convergence check at `local_n` (row `c` in `cached_rows`).
@@ -2675,8 +2700,6 @@ impl LaneSolver {
             frontier: SolverFrontier {
                 palette_size: self.palette_size,
                 max_lane: prev_max_lane.max(width.saturating_sub(1)),
-                has_color_collisions: prefix_color_collisions
-                    || frontier.is_some_and(|f| f.has_color_collisions),
             },
         })
     }
@@ -2956,6 +2979,72 @@ fn crossing_cost_at_rows(
         }
     }
     cost
+}
+
+/// Computes a deterministic 64-bit FNV-1a seed from a segment's first commit ID
+/// so saturated-palette color assignment depends only on segment-local state.
+#[inline]
+fn segment_color_seed(commit_id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in commit_id.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Deterministic segment-local fallback color when every palette slot is
+/// concurrently in use. Independent of the global color cursor so saturated
+/// histories remain shift-invariant for incremental prefix convergence, and
+/// always avoids `mainline_color` (when `palette > 1`) and `spawn_parent_color`
+/// (when `palette > 2`).
+#[inline]
+fn saturated_non_mainline_color(
+    color_seed: u64,
+    column: u32,
+    palette: usize,
+    mainline_color: u32,
+    avoid: Option<u32>,
+    spawn_parent_color: Option<u32>,
+) -> u32 {
+    if palette <= 1 {
+        return mainline_color;
+    }
+    let non_mainline = palette - 1;
+    let mut h = color_seed ^ u64::from(column).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    let start_slot = (h as usize) % non_mainline;
+    for step in 0..non_mainline {
+        let candidate =
+            ((mainline_color as usize + 1 + (start_slot + step) % non_mainline) % palette) as u32;
+        if avoid != Some(candidate) && spawn_parent_color != Some(candidate) {
+            return candidate;
+        }
+    }
+    for step in 0..non_mainline {
+        let candidate =
+            ((mainline_color as usize + 1 + (start_slot + step) % non_mainline) % palette) as u32;
+        if spawn_parent_color != Some(candidate) {
+            return candidate;
+        }
+    }
+    ((mainline_color as usize + 1 + start_slot) % palette) as u32
+}
+
+/// Appends `[start, until]` in ascending `start` order, coalescing overlapping
+/// intervals so [`intervals_overlap`] binary search remains valid even when
+/// multiple concurrently active hinted segments share a palette color.
+#[inline]
+fn insert_merged_interval(intervals: &mut Vec<(usize, usize)>, start: usize, until: usize) {
+    if let Some((_, prev_until)) = intervals.last_mut() {
+        if *prev_until >= start {
+            *prev_until = (*prev_until).max(until);
+            return;
+        }
+    }
+    intervals.push((start, until));
 }
 
 /// Returns true if any sorted disjoint interval `(a, b)` in `intervals`

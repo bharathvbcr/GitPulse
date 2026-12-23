@@ -6403,7 +6403,10 @@ pub(crate) fn merge_and_teardown_configured(
         Ok(())
     };
 
-    // 5. Remove worktree
+    // 5. Remove worktree, unless its branch may not be deleted: the lane stays
+    // whole then.
+    let after_error =
+        after_error.or_else(|| crate::harness::branch_protection::lane_hold(&repo, &branch));
     let remove = remove_worktree_argv(&worktree_text, true);
     // The gate is asked about `worktree remove --force <wt>` and not about the
     // rename: the effect is the same (the lane is gone from the checkout and
@@ -9231,7 +9234,16 @@ pub fn check_branch_locked_in(repo: &Path, branch: &str) -> Result<Option<String
             crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
         )
     };
-    if branch == "archive" || branch.starts_with("archive/") {
+    let ignore_case = crate::engine::land_queue::branch_names_ignore_case(repo);
+    let fold = |name: &str| {
+        if ignore_case {
+            name.to_lowercase()
+        } else {
+            name.to_string()
+        }
+    };
+    let folded = fold(branch);
+    if folded == "archive" || folded.starts_with("archive/") {
         return Ok(Some(locked_reason()));
     }
     let configured = crate::engine::deadbranch::locked_branch_config_values(repo)?;
@@ -9243,9 +9255,15 @@ pub fn check_branch_locked_in(repo: &Path, branch: &str) -> Result<Option<String
         .map(|value| format!("refs/heads/{value}"))
         .collect();
     let mut args = vec!["for-each-ref", "--format=%(refname)"];
+    if ignore_case {
+        args.push("--ignore-case");
+    }
     args.extend(patterns.iter().map(String::as_str));
-    let full_ref = format!("refs/heads/{branch}");
-    if git_text(repo, &args)?.lines().any(|line| line == full_ref) {
+    let full_ref = format!("refs/heads/{folded}");
+    if git_text(repo, &args)?
+        .lines()
+        .any(|line| fold(line) == full_ref)
+    {
         return Ok(Some(locked_reason()));
     }
     Ok(None)
@@ -9471,21 +9489,12 @@ pub(crate) fn merge_worktree_pipeline_verified(
 
         if current_source_sha == source_sha {
             let mut safe_to_delete_branch = true;
-            // Match `waylode_worktree_prune`: a locked-in branch (`gitpulse.lockedBranch`
-            // or `archive/`) keeps its worktree and branch; fail closed if unreadable.
-            match check_branch_locked_in(&anchor, source_branch) {
-                Ok(Some(reason)) => {
-                    kept_reason = Some(reason);
-                    safe_to_delete_branch = false;
-                }
-                Err(err) => {
-                    kept_reason = Some(format!(
-                        "could not read locked-in branches, so worktree and branch were kept: {}",
-                        err.message()
-                    ));
-                    safe_to_delete_branch = false;
-                }
-                Ok(None) => {}
+            // A branch that may not be deleted keeps its worktree as well.
+            if let Some(reason) =
+                crate::harness::branch_protection::lane_hold(&anchor, source_branch)
+            {
+                kept_reason = Some(reason);
+                safe_to_delete_branch = false;
             }
             if safe_to_delete_branch {
                 if let Some(ref wt_path) = source_wt_path {
@@ -12954,6 +12963,58 @@ some-future-field whatever
         let worktrees = list_worktrees(repo_path).expect("worktrees");
         assert_eq!(worktrees.len(), 1);
         assert_eq!(worktrees[0].branch.as_deref(), Some("main"));
+    }
+
+    /// A lane whose branch may not be deleted is landed and stays whole; the
+    /// gate is never asked to remove its worktree.
+    #[test]
+    fn a_merged_lane_keeps_its_worktree_when_its_branch_may_not_be_deleted() {
+        for (ci_toml, kept) in [
+            (Some("[land_queue]\nnonsense = 1\n"), Some("line 2")),
+            (
+                Some("[land_queue]\nprotected_branches = [\"feature-*\"]\n"),
+                Some("protected_branches"),
+            ),
+            (
+                Some("[land_queue]\nprotected_branches = [\"release/*\"]\n"),
+                None,
+            ),
+            (None, None),
+        ] {
+            let (dir, wt) = teardown_fixture(None);
+            let repo = dir.path();
+            if let Some(text) = ci_toml {
+                std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+                std::fs::write(repo.join(".waylode/ci.toml"), text).unwrap();
+                git_text(repo, &["add", ".waylode/ci.toml"]).unwrap();
+                git_text(repo, &["commit", "-m", "ci.toml"]).unwrap();
+            }
+            let mut asked = Vec::new();
+            let res = merge_and_teardown_worktree(
+                repo.to_str().unwrap(),
+                wt.path().to_str().unwrap(),
+                Some("main"),
+                false,
+                None,
+                &mut |argv: &GateArgv<'_>| {
+                    asked.push(argv.full().join(" "));
+                    Ok(())
+                },
+            )
+            .expect("the merge stands");
+            assert!(res.merged);
+            assert_eq!(wt.path().exists(), kept.is_some(), "{ci_toml:?}: {res:?}");
+            assert_eq!(res.worktree_removed, kept.is_none(), "{res:?}");
+            assert_eq!(res.branch_deleted, kept.is_none(), "{res:?}");
+            if let Some(names) = kept {
+                let why = res.removal_error.as_deref().unwrap_or_default();
+                assert!(why.contains("were kept") && why.contains(names), "{why}");
+                assert!(
+                    !asked.iter().any(|line| line.contains("worktree remove")),
+                    "{asked:?}"
+                );
+            }
+        }
     }
 
     /// Runs a teardown whose gate performs `outside_write` on the worktree
