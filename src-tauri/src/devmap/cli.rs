@@ -735,6 +735,11 @@ struct ReadsHeld {
     /// only for waiting interactive callers (`waiting_interactive`), and lets a
     /// waiting background caller run when no background child is running.
     waiting_user: usize,
+    /// Background reads waiting for a slot. While one waits and no background
+    /// read is in flight, a user's read leaves it the last free slot. Being
+    /// allowed to run was not enough: a reader that gave its slot back and asked
+    /// again took it before the waiting probe woke, every time.
+    waiting_background: usize,
 }
 
 /// One of the budget's slots, returned on drop.
@@ -769,6 +774,7 @@ impl ReadBudget {
                 total: 0,
                 background: 0,
                 waiting_user: 0,
+                waiting_background: 0,
             }),
             freed: std::sync::Condvar::new(),
         }
@@ -810,9 +816,18 @@ impl ReadBudget {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut waiting = false;
         let outcome = loop {
-            let open = held.total < self.slots
-                && (!background
-                    || (held.background < cap && (held.waiting_user == 0 || held.background == 0)));
+            let open = if background {
+                held.total < self.slots
+                    && held.background < cap
+                    && (held.waiting_user == 0 || held.background == 0)
+            } else {
+                let kept_for_probe = usize::from(
+                    held.waiting_background > 0
+                        && held.background == 0
+                        && self.background_slots > 0,
+                );
+                held.total + kept_for_probe < self.slots
+            };
             if open {
                 break Ok(());
             }
@@ -832,9 +847,13 @@ impl ReadBudget {
                     ),
                 ));
             }
-            if !background && !waiting {
+            if !waiting {
                 waiting = true;
-                held.waiting_user += 1;
+                if background {
+                    held.waiting_background += 1;
+                } else {
+                    held.waiting_user += 1;
+                }
             }
             held = self
                 .freed
@@ -843,8 +862,12 @@ impl ReadBudget {
                 .0;
         };
         if waiting {
-            held.waiting_user -= 1;
-            // Background reads held back by this waiter may run now.
+            if background {
+                held.waiting_background -= 1;
+            } else {
+                held.waiting_user -= 1;
+            }
+            // Reads held back by this waiter may run now.
             self.freed.notify_all();
         }
         outcome?;
@@ -3484,6 +3507,61 @@ exit 2
             admitted.is_ok(),
             "a probe was deferred behind user reads: {admitted:?}"
         );
+    }
+
+    /// The slot a waiting probe is owed goes to it, not to a user's read that
+    /// asks first, and is open to users again once the probe is in or gave up.
+    #[test]
+    fn a_freed_slot_is_kept_for_the_first_waiting_probe() {
+        use crate::engine::process::with_background_processes;
+        let budget: &'static ReadBudget = Box::leak(Box::new(ReadBudget::new(2, 2)));
+        let waiting_probes = || budget.held.lock().unwrap().waiting_background;
+        std::thread::scope(|scope| {
+            let first = budget.admit(Duration::ZERO).expect("a free slot");
+            let second = budget.admit(Duration::ZERO).expect("a free slot");
+            let probe = scope.spawn(|| {
+                with_background_processes(|| {
+                    budget
+                        .admit(crate::test_support::coverage_relaxed(Duration::from_secs(
+                            10,
+                        )))
+                        .map(drop)
+                })
+            });
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(10), || waiting_probes() > 0),
+                "the probe never waited"
+            );
+            {
+                // What a barging reader does: free the slot and ask again before
+                // the probe can wake.
+                let mut held = budget.held.lock().unwrap();
+                held.total -= 1;
+            }
+            std::mem::forget(first);
+            assert!(
+                budget.admit(Duration::ZERO).is_err(),
+                "a user's read took the slot the waiting probe was owed"
+            );
+            budget.freed.notify_all();
+            probe.join().unwrap().expect("the probe is admitted");
+            drop(second);
+        });
+        assert_eq!(waiting_probes(), 0);
+
+        let all: Vec<_> = (0..2)
+            .map(|_| budget.admit(Duration::ZERO).expect("open to users again"))
+            .collect();
+        assert!(with_background_processes(|| budget.admit(Duration::from_millis(1))).is_err());
+        assert_eq!(
+            waiting_probes(),
+            0,
+            "a probe that gave up holds nothing back"
+        );
+        drop(all);
+        let _again: Vec<_> = (0..2)
+            .map(|_| budget.admit(Duration::ZERO).expect("open to users again"))
+            .collect();
     }
 
     /// A budget shaped as the process's own, leaked so a test can hold slots.
