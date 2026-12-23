@@ -154,13 +154,22 @@ describe("TerminalSession PTY contracts", () => {
     const onceGuard = source.indexOf("if (endedReleased) return;");
     expect(onceGuard).toBeGreaterThan(-1);
     expect(onceGuard).toBeLessThan(source.indexOf(releaseCall));
-    // The trim keeps the last screen. Replaying the tail on top of it would
-    // duplicate the transcript, so the write is gated on an empty viewport.
-    expect(source).toContain("if (retainedOutput().trim()) return;");
+    // The trim keeps the last screen, so a return that stopped at a
+    // non-empty viewport would throw the scrollback away. The hydrator
+    // resets and replays instead (snapshot, then host transcript, then tail).
+    expect(source).not.toContain("if (retainedOutput().trim()) return;");
+    expect(source).toContain("void endedHydrator.restore({");
+    expect(source).toContain("runId: linkedRunId");
+    expect(source).toContain("exitBanner: endedExitBanner");
+    expect(source).toContain("isActive: () => !disposed && exited && onscreen && term === current && nativeSessionId === sessionId");
     // A restart or resume reset the screen before `exited` went false; the
-    // ended tail must not be written into the new session.
-    expect(source).toContain("if (!exited) { forgetEndedTail(id); return; }");
-    expect(source).toContain('current.write(tail.replace(/\\r?\\n/g, "\\r\\n"))');
+    // old output must not be written into the new session, and an unmount
+    // must not let a late read write into a disposed terminal.
+    expect(source).toContain("if (!exited) { endedHydrator.clearForRestart(id); return; }");
+    expect(source).toContain("endedHydrator.clearForRestart(tabId);");
+    expect(source).toContain("endedHydrator.invalidate();");
+    // Hidden again mid-read: the kept screen is not cached as the scrollback.
+    expect(source).toContain("if (!wasHydrating) {");
   });
 
   it("applies the Option-as-Meta setting to live sessions", () => {
@@ -485,7 +494,8 @@ describe("TerminalSession GPU wiring", () => {
     expect(revealBody.indexOf('fitNow(cause);')).toBeGreaterThan(-1);
     expect(revealBody.indexOf('fitNow(cause);')).toBeLessThan(revealBody.indexOf('fits.settle(undefined, cause);'));
     expect(source).toContain("scrollbackSnapshots.capture(");
-    expect(source).toContain("scrollbackSnapshots.take(");
+    // The snapshot is taken back by the ended-tab hydrator on return.
+    expect(source).toContain("createEndedHydrator()");
   });
 });
 
