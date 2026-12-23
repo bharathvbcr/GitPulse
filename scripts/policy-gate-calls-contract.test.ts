@@ -22,10 +22,9 @@ import { functionBodies, shippedRustFiles, withoutTestItems } from "./rust-sourc
  * new call is either built as a `HostCommand` and asked about on its route, or
  * it gets a row that says why plain words are right.
  *
- * What this reads is the source under `src-tauri/src` that the build ships. The
- * command line tool in `crates/waylode-worktree` is not read: it has no route
- * yet. The test does not ask Manvi anything, so a row's kind and reason are
- * statements by its author.
+ * What this reads is the source under `src-tauri/src` that the build ships, and
+ * the command line tool in `crates/waylode-worktree`. The test does not ask Manvi
+ * anything, so a row's kind and reason are statements by its author.
  *
  * It goes by name and looks at one call at a time. So a review still has to look
  * at three things: a function used under another name, a name that a function
@@ -47,9 +46,10 @@ type Kind =
 
 const KINDS: Kind[] = ["own", "either-way", "foreign", "unrouted", "entry"];
 
-/** Function, or for `handle_tool_call` the tool; how it asks; how often; kind; reason. */
+/** Function, or the tool or subcommand where one function handles many; how it asks; how often; kind; reason. */
 type Row = [where: string, form: string, count: number, kind: Kind, reason: string];
 
+/** By file below `src-tauri/src`; the command line tool's files are under `waylode-worktree/`. */
 const LIST: Record<string, Row[]> = {
   "ci_local.rs": [
     ["finish_run", "guard_command_allowing", 1, "foreign", "The repository's own CI steps, each declared as allowed."],
@@ -141,7 +141,7 @@ const LIST: Record<string, Row[]> = {
     ["merge_and_teardown_configured", "plain_args", 1, "own", "git branch -d or -D."],
     ["in_checkout_merge", "plain_args", 2, "own", "git merge --ff-only, then git merge."],
     ["squash_merge_with_message_locked", "plain_args", 2, "own", "git merge --squash, then git commit."],
-    ["merge_worktree_pipeline", "HostRoute::Unmarked", 1, "unrouted", "For the command line tool, which has no route yet."],
+    ["merge_worktree_pipeline", "HostRoute::Unmarked", 1, "unrouted", "For the command line tool's merge, which has no route by decision."],
     ["merge_worktree_pipeline_verified", "guard_command", 2, "own", "git merge, and git branch -d or -D."],
     ["add_sparse_worktree_zero_copy_optional_branch", "plain_args", 2, "own", "git checkout -q HEAD, and git branch -D when the worktree could not be set up."],
   ],
@@ -234,6 +234,14 @@ const LIST: Record<string, Row[]> = {
   "terminal/mod.rs": [
     ["run_terminal_inner", "guard_command", 1, "foreign", "A command somebody typed into the console."],
   ],
+  "waylode-worktree/main.rs": [
+    ["Create", "guard_command", 1, "foreign", "The command line of --exec, as somebody typed it."],
+    ["Isolate", "guard_command", 1, "own", "Checks that the gate answers; the subcommand's own checks decide."],
+    ["Prune", "guard_command", 1, "unrouted", "git worktree remove, for whoever typed it: no route by decision."],
+    ["Build", "guard_command", 1, "foreign", "cargo with the arguments somebody typed."],
+    ["LandBatch", "guard_command", 1, "unrouted", "git merge, for whoever typed it: no route by decision, for the landing either."],
+    ["CheckpointRestore", "guard_command", 1, "unrouted", "git read-tree --reset -u, for whoever typed it: no route by decision."],
+  ],
   "workbench.rs": [
     ["request", "HostRoute::Unmarked", 1, "unrouted", "Phones and runners have no route by decision; the window brings its own."],
   ],
@@ -247,14 +255,19 @@ const LIST: Record<string, Row[]> = {
   ],
 };
 
-const SRC = fileURLToPath(new URL("../src-tauri/src/", import.meta.url));
-
-/** The crate roots below `src-tauri/src`, as `Cargo.toml` names them. */
+/** The crate roots below a crate's `src`, as its `Cargo.toml` names them. */
 function crateRoots(manifest: string): string[] {
   const binaries = manifest.split(/^(?=\[)/m).filter((section) => section.startsWith("[[bin]]"));
   return ["lib.rs", ...binaries.map((section) => /^path = "src\/([^"]+)"$/m.exec(section)?.[1] ?? "(no path)")];
 }
-const ROOTS = crateRoots(readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8"));
+
+/** A crate by its folder: its `src`, and the roots below it. */
+function crate(folder: string) {
+  const at = (name: string) => fileURLToPath(new URL(`../${folder}/${name}`, import.meta.url));
+  return { src: at("src/"), roots: crateRoots(readFileSync(at("Cargo.toml"), "utf8")) };
+}
+const APP = crate("src-tauri");
+const TOOL = crate("crates/waylode-worktree");
 
 /** The names that take plain words, or stand for having no route. */
 const FORMS =
@@ -264,13 +277,19 @@ const IN_COMMANDS = /(?<![\w.])guard(?=\s*[(,)])|\bharness::guard_argv\b/g;
 /** Everywhere else `guard_argv` is the harness's, which has no route. */
 const ELSEWHERE = /\bguard_argv\b/g;
 
+/** The functions that handle many tools or subcommands, and how an arm names its own. */
+const ARMS: Record<string, RegExp> = {
+  handle_tool_call: /"(waylode_\w+)"\s*=>/g,
+  execute_subcommand: /\bSubcommand::(\w+)\s*(?:\{[^{}]*\}|\([^()]*\))?\s*=>/g,
+};
+
 interface Call {
   file: string;
   where: string;
   form: string;
 }
 
-/** Every call with plain words in `files`: shipped Rust text by path below `src-tauri/src`. */
+/** Every call with plain words in `files`: shipped Rust text by the path that `LIST` uses. */
 function plainCalls(files: Map<string, string>): Call[] {
   const found: Call[] = [];
   for (const [file, text] of files) {
@@ -292,15 +311,16 @@ function plainCalls(files: Map<string, string>): Call[] {
           continue;
         }
         const body = bodies.filter(({ start, end }) => at > start && at < end).pop();
+        const arm = body && ARMS[body.name] ? [...named.slice(body.start, at).matchAll(ARMS[body.name])].pop() : undefined;
         // A parameter or variable of this name is somebody else's: its caller is read where it is made.
+        // One with its module in front is neither, and a variable ends with its arm.
+        const before = code.slice(Math.max(0, at - 20), at);
+        if (/\blet\s+(?:mut\s+)?$/.test(before)) continue;
         const parameter = new RegExp(`\\b${form}\\s*:`);
         const variable = new RegExp(`\\blet\\s+(?:mut\\s+)?${form}\\b`);
-        if (body && (parameter.test(body.signature) || variable.test(code.slice(body.start, at)))) continue;
-        const tool =
-          body?.name === "handle_tool_call"
-            ? [...named.slice(body.start, at).matchAll(/"(waylode_\w+)"\s*=>/g)].pop()?.[1]
-            : undefined;
-        found.push({ file, where: tool ?? body?.name ?? "(top level)", form });
+        const from = (body?.start ?? 0) + (arm?.index ?? 0);
+        if (body && !/::\s*$/.test(before) && (parameter.test(body.signature) || variable.test(code.slice(from, at)))) continue;
+        found.push({ file, where: arm?.[1] ?? body?.name ?? "(top level)", form });
       }
     }
   }
@@ -339,17 +359,22 @@ function disagreements(calls: Call[], list: Record<string, Row[]>): string[] {
 
 describe("calls to the policy gate with plain words", () => {
   it("are the listed ones, each as often as listed", () => {
-    const files = shippedRustFiles(SRC, ROOTS);
+    const files = shippedRustFiles(APP.src, APP.roots);
     expect(files.size).toBeGreaterThan(500);
+    const tool = shippedRustFiles(TOOL.src, TOOL.roots);
+    expect([...tool.keys()]).toContain("main.rs");
+    for (const [name, text] of tool) files.set(`waylode-worktree/${name}`, text);
     expect(disagreements(plainCalls(files), LIST)).toEqual([]);
   });
 });
 
 describe("the crate roots", () => {
   it("are every binary of the manifest and of src/bin", () => {
-    expect(ROOTS).toContain("main.rs");
-    const binaries = readdirSync(new URL("../src-tauri/src/bin/", import.meta.url)).filter((name) => name.endsWith(".rs"));
-    expect(ROOTS.filter((root) => root.startsWith("bin/")).sort()).toEqual(binaries.map((name) => `bin/${name}`).sort());
+    for (const { src, roots } of [APP, TOOL]) {
+      expect(roots).toContain("main.rs");
+      const binaries = readdirSync(`${src}bin/`).filter((name) => name.endsWith(".rs"));
+      expect(roots.filter((root) => root.startsWith("bin/")).sort()).toEqual(binaries.map((name) => `bin/${name}`).sort());
+    }
   });
 
   it("show a binary without a path", () => {
@@ -463,6 +488,25 @@ fn handle_tool_call(name: &str) {
     }
 }`;
     expect(calls("mcp/mod.rs", text)).toEqual(["waylode_one guard_command", "waylode_two guard_command"]);
+  });
+
+  it("is told apart by subcommand in the one function that runs them, also after a variable of the same name", () => {
+    const text = `
+fn execute_subcommand(cmd: Subcommand) {
+    if matches!(cmd, Subcommand::Three { .. }) {}
+    match cmd {
+        Subcommand::One { repo, exec: Some(line) } => { let guard_argv = vec![line]; harness::guard_command(&repo, &guard_argv)?; }
+        Subcommand::Two(plan) => { harness::guard_argv(&plan.repo, args)?; }
+        Subcommand::Three => run(|| harness::guard_command(repo, x)),
+        Subcommand::Four { .. } => { guard_argv(&repo, args)?; }
+    }
+}`;
+    expect(calls("waylode-worktree/main.rs", text)).toEqual([
+      "One guard_command",
+      "Three guard_command",
+      "Two guard_argv",
+      "Four guard_argv",
+    ]);
   });
 
   it("is not in a test, and everything after a test-only item is still read", () => {
