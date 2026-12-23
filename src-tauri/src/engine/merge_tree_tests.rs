@@ -1403,7 +1403,7 @@ fn a_landing_stops_when_other_checkouts_have_the_target_after_the_question() {
     for (checkout, switch) in [away, to] {
         let mut switched = false;
         let error = merge(repo, &lane, "integ", false, &mut |argv| {
-            if !switched && argv.iter().any(|word| *word == "refs/heads/integ") {
+            if !switched && argv.contains(&"refs/heads/integ") {
                 git(checkout, switch);
                 switched = true;
             }

@@ -268,10 +268,14 @@ describe("what GitPulse sends is declared by the contract", () => {
   });
 
   it("policy.check.command params are declared and complete", () => {
-    // `check_command_allowing` delegates to `check_command_on`, which builds
-    // the params for every lane; that is the function that sends them.
-    const keys = paramKeys(block(policyRs, /pub\(crate\) fn check_command_on\(/));
-    expect(keys).toEqual(expect.arrayContaining(["command", "root", "scope"]));
+    // Both ways to ask delegate to `ask_command`, which builds the params for
+    // every lane; that is the function that sends them. Only one can mark.
+    const asks = (fn: RegExp) => block(policyRs, fn);
+    expect(asks(/pub\(crate\) fn check_command_on\(/)).toMatch(/\{\s*ask_command\([^)]*, None\)$/);
+    expect(asks(/pub\(super\) fn check_own_command\(/)).toMatch(/\{\s*ask_command\([^)]*, mark\)$/);
+    expect(policyRs.match(/OP_POLICY_CHECK_COMMAND, params/g)).toHaveLength(1);
+    const keys = paramKeys(asks(/\nfn ask_command\(/));
+    expect(keys).toEqual(expect.arrayContaining(["command", "root", "scope", "host_argv"]));
     expect(undeclared(keys, "CommandCheckParams")).toEqual([]);
     expect(missingRequired(keys, "CommandCheckParams")).toEqual([]);
   });
