@@ -185,10 +185,24 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     options.profile_choice = Box::new(|| tool_config::host_load_settings().profile);
     options.thresholds = Box::new(|| tool_config::host_load_settings().thresholds);
     let emitter = app.clone();
+    let last_emitted = std::sync::Mutex::new(None::<sysload::HostLoadPulse>);
     options.on_tick = Some(Box::new(move |pulse| {
         harness::steward::notify_pulse(&pulse);
-        if let Err(error) = emitter.emit("host-load-pulse", pulse) {
-            log::debug!(target: "host_load", "pulse not delivered: {error}");
+        let should_emit = {
+            let mut guard = last_emitted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if sysload::should_emit_pulse(guard.as_ref(), &pulse) {
+                *guard = Some(pulse.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            if let Err(error) = emitter.emit("host-load-pulse", pulse) {
+                log::debug!(target: "host_load", "pulse not delivered: {error}");
+            }
         }
     }));
     match sysload::start_app(options) {
@@ -1111,6 +1125,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_lappi_pr_triage,
             cmd_lappi_pr_triage_batch,
             cmd_host_load_status,
+            cmd_host_load_history,
             cmd_host_relief_status,
             cmd_host_relief_request_resume,
             cmd_host_relief_request_terminate,
