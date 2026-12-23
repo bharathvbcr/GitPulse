@@ -74,6 +74,7 @@
   import { canAct, slotHeldNote } from "../workbench/attemptActions";
   import { readEventLoopDelay } from "../runtime/loadCadence";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
+  import { createSurfaceActivity } from "../runtime/surfaceActivity";
   import type { OpenTabRef } from "../workbench/openMembership";
 
   let { task, repositories, openTabs = [], disabled = false, dirty = false, active = true, onCount, onAttention }: {
@@ -271,19 +272,16 @@
   $effect(() => { onCount?.(live.length); });
   $effect(() => { onAttention?.(askingCount); });
 
+  const surface = createSurfaceActivity(() => active);
+
   $effect(() => {
     // Ticks only while there is a working attempt to describe and the page
     // is in front; a hidden sheet or a background window costs nothing.
-    // Reads `anyLive`, never `live`: `start()` writes `now`, `now` rebuilds `live`, and an effect
+    // Reads `anyLive`, never `live`: `immediate` writes `now`, `now` rebuilds `live`, and an effect
     // that depended on `live` would run again for every tick it wrote, for as long as the clock
     // moved between two runs (always, on a slow host) until Svelte gave up with effect_update_depth_exceeded.
     if (!active || !anyLive) return;
-    let interval: ReturnType<typeof setInterval> | null = null;
-    const start = () => { if (!interval && !readBackgroundDocument()) { now = Date.now(); interval = setInterval(() => { now = Date.now(); }, 1000); } };
-    const stop = () => { if (interval) clearInterval(interval); interval = null; };
-    start();
-    const unbind = bindForegroundChanges(document, typeof window === "undefined" ? null : window, () => { if (readBackgroundDocument()) stop(); else start(); });
-    return () => { unbind(); stop(); };
+    return surface.createAdaptiveTimer(() => { now = Date.now(); }, 1000, { immediate: true });
   });
 
   function schedule() {

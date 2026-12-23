@@ -331,6 +331,13 @@ pub async fn cmd_host_load_status() -> Result<crate::sysload::HostLoadStatus, Ip
     off_thread(|| Ok(crate::sysload::status())).await
 }
 
+/// Recent bounded host-load pulse ring buffer, fetched on demand when the
+/// status-bar popover opens or Health mounts.
+#[tauri::command(async)]
+pub async fn cmd_host_load_history() -> Result<Vec<crate::sysload::HostLoadPulse>, IpcError> {
+    off_thread(|| Ok(crate::sysload::history())).await
+}
+
 /// The build leases as Health shows them: who holds each slot, who waits, how
 /// many may run and why, builds that ran unleased, and heavy builds running
 /// with no slot. Read-only: nothing here takes, frees or moves a slot.

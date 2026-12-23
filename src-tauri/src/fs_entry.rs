@@ -828,8 +828,17 @@ pub(crate) enum BoundedRead {
 /// the caller, and the descriptor's own metadata decides "regular file" — not
 /// a path check that a rename could invalidate before the open.
 pub(crate) fn read_bounded_nofollow(path: &Path, cap: usize) -> Result<Vec<u8>, BoundedRead> {
+    read_opened(open_regular_nofollow(path)?, cap)
+}
+
+/// [`read_bounded_nofollow`] for a file that may be reached through a symlink:
+/// what the link leads to must still be a regular file within the cap.
+pub(crate) fn read_bounded_regular(path: &Path, cap: usize) -> Result<Vec<u8>, BoundedRead> {
+    read_opened(open_regular(path, true)?, cap)
+}
+
+fn read_opened((file, len): (std::fs::File, u64), cap: usize) -> Result<Vec<u8>, BoundedRead> {
     use std::io::Read;
-    let (file, len) = open_regular_nofollow(path)?;
     if len > cap as u64 {
         return Err(BoundedRead::TooLarge);
     }
@@ -849,12 +858,17 @@ pub(crate) fn read_bounded_nofollow(path: &Path, cap: usize) -> Result<Vec<u8>, 
 /// [`read_bounded_nofollow`]. For a caller that reads a prefix of the file and
 /// must not pay for the rest.
 pub(crate) fn open_regular_nofollow(path: &Path) -> Result<(std::fs::File, u64), BoundedRead> {
+    open_regular(path, false)
+}
+
+fn open_regular(path: &Path, follow: bool) -> Result<(std::fs::File, u64), BoundedRead> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let link = if follow { 0 } else { libc::O_NOFOLLOW };
+        options.custom_flags(link | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -863,7 +877,8 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> Result<(std::fs::File, u64),
         // BACKUP_SEMANTICS lets a directory be opened at all (without it the
         // open fails with access denied, which would hide "not a regular
         // file" behind an I/O error). Both are classified from the handle.
-        options.custom_flags(0x0020_0000 | 0x0200_0000);
+        let link = if follow { 0 } else { 0x0020_0000 };
+        options.custom_flags(link | 0x0200_0000);
     }
     let file = options.open(path).map_err(|err| {
         // Opening a socket fails (ENXIO, or EOPNOTSUPP on macOS) before there
