@@ -409,8 +409,8 @@ describe("a wave left running waits for the person", () => {
     expect(left).toEqual({
       record,
       members: [
-        { taskId: "a", title: "Task a", phase: "ready", branch: "gitpulse/a", head: "c".repeat(40), note: "" },
-        { taskId: "b", title: "Task b", phase: "launching", branch: null, head: null, note: "No run of it is recorded." },
+        { taskId: "a", title: "Task a", phase: "ready", branch: "gitpulse/a", head: "c".repeat(40), note: "", read: true },
+        { taskId: "b", title: "Task b", phase: "launching", branch: null, head: null, note: "No run of it is recorded.", read: true },
       ],
     });
     expect(currentWave()).toBeNull();

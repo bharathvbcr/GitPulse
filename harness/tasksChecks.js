@@ -86,7 +86,7 @@ let mergeFailSource = "";
 let workspaceGets = 0, failWorkspaceGet = false;
 /** What `attention.list` answers: the inbox's rows, as the store writes them. Empty unless a check sets it. */
 let attentionRows = [];
-let failList = false, corruptSave = false, loseSave = false, holdSave = false, releaseSave, holdSearch = false, heldSearch = [], holdGet = false, releaseGet;
+let refuseWaveSaves = false, failList = false, corruptSave = false, loseSave = false, holdSave = false, releaseSave, holdSearch = false, heldSearch = [], holdGet = false, releaseGet;
 /** Hold the catalog read a background refresh starts with, and any next-page task read, to open the gap between them. */
 // The board's automatic read of the rest of its tasks asks 200 at a time from
 // a cursor; a reload asks 30 at a time. These hold or fail only the former.
@@ -525,6 +525,7 @@ mockIPC(async (cmd, args) => {
     }
     case "items.put": {
       writes.push(structuredClone(input));
+      if (refuseWaveSaves && input.logs?.includes("[gitpulse-wave]")) throw {code:"store_error", message:"Fixture keeps no wave"};
       if (failIssueLinkOnce && input.labels?.some(label => label.startsWith("issue-"))) {
         failIssueLinkOnce = false;
         throw {code:"conflict", message:"Task changed. Reload the saved task."};
@@ -697,11 +698,11 @@ if (params.has("check")) {
     const tasksBeforeWaves = tasks, servedBeforeWaves = {...fixtureRepoCommands};
     try {
       await click("Global fixture"); await settle(200);
-      const now = "b".repeat(40), wave = id => `[gitpulse-wave] ${JSON.stringify({ v: 1, id, repositoryId: "repo-0", n: 1, batchesLeft: 0, batch: 1, state: "running", attempted: ["task-1"], note: "", acceptUnchecked: true, seq: 4,
+      const now = "b".repeat(40), wave = (id, allowed) => `[gitpulse-wave] ${JSON.stringify({ v: 1, id, repositoryId: "repo-0", n: 1, batchesLeft: 0, batch: 1, state: "running", attempted: ["task-1"], note: "", ...allowed, seq: 4,
         members: [{ taskId: "task-1", title: "As it was called then", phase: "ready", runId: "wave-run", requestId: "wave-request", cwd: "/fixture/lanes/a", head: "a".repeat(40), detail: "", startedAt: 1 }] })}`;
       const taskNow = () => tasks.find(item => item.id === "task-1");
       check("the task of the wave left running is an open one", taskNow().status !== "done" && !deleted.has("task-1"));
-      const mark = id => { tasks = tasks.map(item => item.id === "task-1" ? {...item, archived: false, labels: ["bug", `wave:${id}`], logs: `a trace\n${wave(id)}`, revision: item.revision + 1} : item); };
+      const mark = (id, allowed = {}) => { tasks = tasks.map(item => item.id === "task-1" ? {...item, archived: false, labels: ["bug", `wave:${id}`], logs: `a trace\n${wave(id, allowed)}`, revision: item.revision + 1} : item); };
       fixtureRuns.set("wave-run", { kind: "managed", id: "wave-run", revision: 1, updated_at: 1, task_id: "task-1", source_revision: 1, task_title: "Fixture", repository_id: "repo-0", provider: "claude", permission_mode: "ask", state: "exited", cwd: "/fixture/lanes/a", created_at: 1, expires_at: 2, session_id: null, exit_code: 0, reason: "", outcome_uncertain: false });
       const waveCommands = [];
       fixtureRepoCommands.cmd_list_worktrees = args => { waveCommands.push(`list ${args.depth}`); return [{ path: "/fixture/GitPulse", is_main: true, branch: "main", head: "c".repeat(40), dirty_files: 0 }, { path: "/fixture/lanes/a", is_main: false, branch: "gitpulse/a", head: now, dirty_files: 0 }]; };
@@ -715,7 +716,7 @@ if (params.has("check")) {
       const quiet = from => !ipcMethods.slice(from.methods).some(starts) && writes.length === from.writes && !waveCommands.slice(from.commands).includes("landing");
 
       waveStep = "opened";
-      mark("left-1");
+      mark("left-1", { acceptUnchecked: true });
       let from = since();
       await open(); await settle(3_000);
       const row = at("wave-left-member")?.textContent ?? "";
@@ -734,10 +735,19 @@ if (params.has("check")) {
       mark("left-2"); from = since();
       verdicts.set("task-1", { ok: true, state: "failed", stale: false, record: null });
       await open(); await settle(300);
-      check("a second wave left running waits too", quiet(from) && verificationRuns.length === 0);
+      check("a second wave left running waits too, and does not say the unchecked ranking was allowed when it was not", quiet(from) && verificationRuns.length === 0 && Boolean(at("wave-left")) && !at("wave-left-unchecked"));
       at("wave-left-resume").click(); await wait(() => /held/.test(at("wave-member")?.dataset.phase ?? ""));
       check("Resume verifies the task again before anything can land, and holds it when that does not pass", verificationRuns.length === 1 && verificationRuns[0].id === "task-1" && !waveCommands.includes("landing") && !at("wave-left"));
       await wait(() => !at("wave-stop"));
+
+      waveStep = "failed";
+      mark("left-4"); await open(); await wait(() => at("wave-left-resume"));
+      refuseWaveSaves = true;
+      at("wave-left-resume").click(); await wait(() => /couldn't be kept/.test(at("wave-state")?.textContent ?? ""));
+      check("a wave that fails is offered with Resume and Stop at once, without opening the panel again", await wait(() => at("wave-left-resume") && at("wave-left-stop"), 5_000).then(() => true, () => false));
+      refuseWaveSaves = false;
+      if (!at("wave-left-stop")) await open();
+      at("wave-left-stop").click(); await wait(() => !at("wave-left"));
 
       waveStep = "unreadable";
       mark("left-3"); tasks = tasks.map(item => item.id === "task-1" ? {...item, logs: "a trace\n[gitpulse-wave] {oops"} : item); from = since();
@@ -749,7 +759,7 @@ if (params.has("check")) {
       await suggest(false);
     } catch (error) { check(`the checks of a wave left running ran to the end (${error.message} at ${waveStep}; panel: ${root.querySelector('[data-testid="wave-panel"]')?.textContent.replace(/\s+/g, " ").slice(0, 400) ?? "not shown"})`, false); }
     // Everything below starts from the fixture as it was.
-    verdicts.delete("task-1"); fixtureRuns.delete("wave-run");
+    verdicts.delete("task-1"); fixtureRuns.delete("wave-run"); refuseWaveSaves = false;
     for (const served of Object.keys(fixtureRepoCommands)) delete fixtureRepoCommands[served];
     Object.assign(fixtureRepoCommands, servedBeforeWaves);
     tasks = tasksBeforeWaves.map(item => item.id === "task-1" ? {...item, revision: tasks.find(now => now.id === "task-1").revision} : item);

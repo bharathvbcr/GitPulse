@@ -32,6 +32,7 @@ import { beginWave, currentWave, leftoverWave, resumeLeftover, stopLeftover, sto
 import { waveRunning } from "./waveActivity";
 import { decodeWave, encodeWave, waveLabel } from "./waveStore";
 import type { WaveRecord } from "./waveLaunch";
+import { WorkbenchError } from "./client";
 
 const EFFECTS = ["prepareTaskRun", "startPreparedAttempt", "suggestTasks", "runVerification", "request", "putTask", "mergeVerifiedAttempt", "mergeVerifiedAttemptBatch"] as const;
 const effects = () => EFFECTS.filter((name) => io[name].mock.calls.length > 0);
@@ -94,7 +95,7 @@ describe("a wave left running, from the board to the merge", () => {
     for (let opened = 0; opened < 3; opened += 1) {
       const { left, complete } = await leftoverWave();
       expect(complete).toBe(true);
-      expect(left!.members).toEqual([{ taskId: "a", title: "Card a", phase: "ready", branch: "gitpulse/a", head: NOW, note: "" }]);
+      expect(left!.members).toEqual([{ taskId: "a", title: "Card a", phase: "ready", branch: "gitpulse/a", head: NOW, note: "", read: true }]);
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     expect(effects()).toEqual([]);
@@ -201,6 +202,43 @@ describe("a wave left running, from the board to the merge", () => {
     await expect(resumeLeftover(left!)).rejects.toThrow(/changed after it was shown/);
     expect(effects()).toEqual([]);
     expect(waveRunning()).toBe(false);
+  });
+
+  it("is not resumed while a run or the worktrees cannot be read, shown so or not; a run or worktree that is gone does not hold it", async () => {
+    leftRunning();
+    const seen = (await leftoverWave()).left!;
+    const runs = io.getTaskRun.getMockImplementation()!, lists = io.invoke.getMockImplementation()!;
+    const outages = {
+      run: () => { io.getTaskRun.mockRejectedValue(new Error("the store is busy")); },
+      worktrees: () => { io.invoke.mockImplementation(async (command: string) => { if (command === "cmd_list_worktrees") throw new Error("git is busy"); return lists(command); }); },
+    };
+    for (const [what, out] of Object.entries(outages)) {
+      out();
+      const { left } = await leftoverWave();
+      expect(left!.members[0], what).toMatchObject({ head: null, read: false });
+      // Unread both times, read only when shown, and read only on the click.
+      await expect(resumeLeftover(left!), what).rejects.toThrow(/Not every branch of the wave could be read/);
+      await expect(resumeLeftover(seen), what).rejects.toThrow(/Not every branch of the wave could be read/);
+      io.getTaskRun.mockImplementation(runs); io.invoke.mockImplementation(lists);
+      await expect(resumeLeftover(left!), what).rejects.toThrow(/Not every branch of the wave could be read/);
+    }
+    expect(effects()).toEqual([]);
+    expect(waveRunning()).toBe(false);
+
+    io.getTaskRun.mockRejectedValue(new WorkbenchError("not_found", "gone"));
+    const gone = (await leftoverWave()).left!;
+    expect(gone.members[0]).toMatchObject({ head: null, note: "No run of it is recorded.", read: true });
+    expect((await (await resumeLeftover(gone)).finished).state).not.toBe("running");
+    expect(io.mergeVerifiedAttempt).not.toHaveBeenCalled();
+  });
+
+  it("is resumed without an override of the preflight, also when it was started with one", async () => {
+    leftRunning({ overridePreflight: true }); verdict = { state: "failed", head: NOW };
+    const { left } = await leftoverWave();
+    expect(left!.record).not.toHaveProperty("overridePreflight");
+    const runner = await resumeLeftover(left!);
+    expect(runner.record().overridePreflight).not.toBe(true);
+    await runner.finished;
   });
 
   it("holds the task after Resume when the check that runs then does not pass at the current commit", async () => {

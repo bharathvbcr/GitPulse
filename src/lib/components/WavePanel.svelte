@@ -31,7 +31,8 @@
 
   let size = $state(DEFAULT_WAVE_SIZE);
   let waves = $state(DEFAULT_WAVES);
-  let runner = $state<WaveRunner | null>(currentWave());
+  /** Raw: it is compared with the wave it was set to, and a proxy of it is never that one. */
+  let runner = $state.raw<WaveRunner | null>(currentWave());
   let record = $state<WaveRecord | null>(currentWave()?.record() ?? null);
   let error = $state("");
   let partial = $state(false);

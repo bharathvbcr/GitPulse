@@ -376,6 +376,8 @@ export interface LeftoverMember {
   branch: string | null;
   head: string | null;
   note: string;
+  /** Whether the place could be read, also when the answer is that there is none. */
+  read: boolean;
 }
 
 /** A wave the board still says is running, which nothing in this window runs. */
@@ -389,15 +391,15 @@ async function describeMembers(record: WaveRecord): Promise<LeftoverMember[]> {
   return Promise.all(record.members.map(async (member: WaveMember): Promise<LeftoverMember> => {
     const [card, run] = await Promise.allSettled([bounded(getTask(member.taskId)), bounded(getTaskRun(member.runId))]);
     const said = { taskId: member.taskId, title: card.status === "fulfilled" ? card.value.title : member.title, phase: member.phase };
-    const nowhere = (note: string) => ({ ...said, branch: null, head: null, note });
+    const nowhere = (note: string, read: boolean) => ({ ...said, branch: null, head: null, note, read });
     if (run.status === "rejected") {
       const none = run.reason instanceof WorkbenchError && run.reason.code === "not_found";
-      return nowhere(none ? "No run of it is recorded." : `Its run couldn't be read: ${describeError(run.reason, "wave")}`);
+      return nowhere(none ? "No run of it is recorded." : `Its run couldn't be read: ${describeError(run.reason, "wave")}`, none);
     }
-    if (unread) return nowhere(`Its branch couldn't be read: ${unread}`);
+    if (unread) return nowhere(`Its branch couldn't be read: ${unread}`, false);
     const key = identityKey(run.value.cwd, opts);
     const own = worktrees.find((entry) => identityKey(entry.path, opts) === key);
-    return own ? { ...said, branch: own.branch ?? null, head: own.head, note: "" } : nowhere("Its worktree is no longer there.");
+    return own ? { ...said, branch: own.branch ?? null, head: own.head, note: "", read: true } : nowhere("Its worktree is no longer there.", true);
   }));
 }
 
@@ -439,9 +441,12 @@ const seenAt = (members: readonly LeftoverMember[]) => JSON.stringify(members.ma
 export function resumeLeftover(shown: LeftoverWave): Promise<WaveRunner> {
   return begin(async () => {
     const { record } = await stillLeft(shown);
-    if (seenAt(await describeMembers(record)) !== seenAt(shown.members)) throw new Error("A branch of the wave changed after it was shown, so nothing was resumed. Look at it again, then resume or stop it.");
+    const members = await describeMembers(record);
+    if ([...shown.members, ...members].some((member) => !member.read)) throw new Error("Not every branch of the wave could be read, so nothing was resumed. Look at it again, then resume or stop it.");
+    if (seenAt(members) !== seenAt(shown.members)) throw new Error("A branch of the wave changed after it was shown, so nothing was resumed. Look at it again, then resume or stop it.");
     const persist = createWavePersister(taskApi, record.members.map((m) => m.taskId));
-    return resumeWave(record, await waveDeps(record.repositoryId, persist, record.maxPriority, record.overridePreflight === true));
+    // An override of the preflight is not read back from the board: a resumed wave has none.
+    return resumeWave(record, await waveDeps(record.repositoryId, persist, record.maxPriority));
   });
 }
 
