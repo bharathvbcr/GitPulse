@@ -157,6 +157,7 @@ Install and wire up the complete Waylode, DevCouncil, Manvi, and MCP toolchain o
      bun run mcp:install
      cargo install --path crates/waylode-worktree --locked --force
      ```
+   - On Windows, `waylode-worktree` isn't tested yet and may not start. If it doesn't, tell me and go on without it.
    - Skip rebuilding `waylode-mcp` / `waylode-hook` from source if I already linked them from the packaged app via Settings -> Agents -> Connect in `~/.local/bin`.
 
 3. Install all DevCouncil components (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `devcouncil`):
