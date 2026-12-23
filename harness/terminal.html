@@ -1875,7 +1875,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             for (const id of early) await title(id, "a much longer title of this tab");
             await wait(400);
             check("the active tab stays in view when tabs before it get a longer title late", () => inView() && stripEl.scrollWidth > narrow + 40, () => JSON.stringify([inView(), widthBefore, narrow, stripEl.scrollWidth, stripEl.scrollLeft]));
-            stripEl.scrollLeft = 0; await wait(400);
+            // The scroll and a tab that gets wider, in one frame: it is the scroll that took the active tab away.
+            const wider = stripEl.querySelector("[data-terminal-tab]");
+            stripEl.scrollLeft = 0; wider.style.minWidth = "260px"; await wait(400);
+            check("a scroll by the person counts also when a tab gets wider in the same frame", () => stripEl.scrollLeft === 0 && !inView(), () => JSON.stringify([stripEl.scrollLeft, inView()]));
+            wider.style.minWidth = ""; await wait(400);
             for (const id of early) await title(id, "x");
             await wait(400);
             for (const id of early) await title(id, "a much longer title of this tab");

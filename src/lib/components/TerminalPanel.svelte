@@ -4466,13 +4466,13 @@
   }
 
   let activeTabInView = true;
-  let activeTabEnd = 0;
+  let activeTabWas: { offsetLeft: number; offsetWidth: number } | null = null;
   function revealActiveTab(scroller: HTMLElement) {
     const box = activeTabBox(scroller);
     if (!box) return;
     scroller.scrollLeft = scrollChildIntoHorizontalView(scroller, box, TAB_STRIP_CUE_INSET_PX);
     activeTabInView = true;
-    activeTabEnd = box.offsetLeft + box.offsetWidth;
+    activeTabWas = box;
   }
 
   // A tab before the active one can change its width as well (a late title, a badge) and push it out
@@ -4483,12 +4483,12 @@
     return observeOverflow(scroller, "x", () => untrack(() => {
       const box = activeTabBox(scroller);
       if (!box || !visible || mode !== "shell") return;
-      const end = box.offsetLeft + box.offsetWidth;
-      const moved = Math.abs(end - activeTabEnd) > 1;
-      activeTabEnd = end;
-      const inView = Math.abs(scrollChildIntoHorizontalView(scroller, box) - scroller.scrollLeft) <= 1;
-      if (moved && activeTabInView && !inView) revealActiveTab(scroller);
-      else if (!moved) activeTabInView = inView;
+      const inView = (at: typeof box) => Math.abs(scrollChildIntoHorizontalView(scroller, at) - scroller.scrollLeft) <= 1;
+      // Out of view, but not where it was before: the tab moved. Out of view there too: the strip was scrolled.
+      const pushedOut = !inView(box) && activeTabInView && activeTabWas !== null && inView(activeTabWas);
+      activeTabWas = box;
+      if (pushedOut) revealActiveTab(scroller);
+      else activeTabInView = inView(box);
     }));
   });
 
