@@ -842,38 +842,19 @@ it("pins the updater public key (key id 134CAE792A6B5409)", () => {
   expect(conf.plugins.updater.pubkey).toBe("dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEzNENBRTc5MkE2QjU0MDkKUldRSlZHc3FlYTVNRStGdXNYNWEvT29pTTR1cGs0ampKWHRrVzlYOFZ6QnM3UFR6bExqM3ZnL2gK");
 });
 
-it("bundles waylode-rustc as a Tauri externalBin sidecar and in headless, CLI, and suite archives", async () => {
+it("bundles waylode-rustc as a Tauri externalBin sidecar and in headless, CLI, and suite archives", () => {
   const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
   expect(conf.bundle.externalBin).toContain("binaries/waylode-rustc");
   expect(conf.bundle.macOS.hardenedRuntime).toBe(true);
 
-  const tauriWrapper = readFileSync(new URL("./tauri.mjs", import.meta.url), "utf8");
-  expect(tauriWrapper).toContain("stageWaylodeRustcSidecar");
-
-  const { parseTauriBuildTarget } = await import("./waylode-rustc-sidecar.mjs");
-  expect(parseTauriBuildTarget(["build", "--", "--locked"])).toEqual({
-    shouldStage: true,
-    explicitTarget: null,
-  });
-  expect(parseTauriBuildTarget(["build", "--target", "aarch64-apple-darwin", "--no-bundle"])).toEqual({
-    shouldStage: true,
-    explicitTarget: "aarch64-apple-darwin",
-  });
-  expect(parseTauriBuildTarget(["bundle", "--target", "universal-apple-darwin"])).toEqual({
-    shouldStage: false,
-    explicitTarget: null,
-  });
-  expect(parseTauriBuildTarget(["dev"])).toEqual({
-    shouldStage: false,
-    explicitTarget: null,
-  });
-
   const build = buildJob("build");
   expect(build).toContain("cargo build --manifest-path crates/waylode-worktree/Cargo.toml");
   expect(build).toContain("--bin waylode-rustc");
+  expect(build).toContain("src-tauri/binaries/waylode-rustc-");
 
   const macosArch = buildJob("macos-arch");
-  expect(macosArch).toContain("declaredExternalBinNames");
+  expect(macosArch).toContain("cargo build --manifest-path crates/waylode-worktree/Cargo.toml");
+  expect(macosArch).toContain("--bin waylode-rustc");
 
   const macosBundle = buildJob("macos-bundle");
   expect(macosBundle).toContain("src-tauri/binaries/waylode-rustc-universal-apple-darwin");
