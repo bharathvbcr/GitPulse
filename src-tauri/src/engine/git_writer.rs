@@ -3161,27 +3161,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         branch_name: &str,
         action: &str,
     ) -> Result<(), CommandError> {
-        match crate::engine::land_queue::ci_toml_protected_branch_reason(repo, branch_name) {
-            Ok(Some(reason)) => {
-                return Err(format!("refusing to {action} '{branch_name}': it is {reason}").into());
+        match crate::harness::branch_protection::branch_hold(repo, branch_name) {
+            Some(hold) => {
+                Err(format!("refusing to {action} '{branch_name}': {}", hold.reason).into())
             }
-            Ok(None) => {}
-            Err(err) => {
-                return Err(format!(
-                    "refusing to {action} '{branch_name}': failing closed because .waylode/ci.toml is untrusted or invalid ({})",
-                    err.message()
-                )
-                .into());
-            }
+            None => Ok(()),
         }
-        if crate::engine::worktree::check_branch_locked_in(repo, branch_name)?.is_some() {
-            return Err(format!(
-                "refusing to {action} '{branch_name}': it is locked-in ({} or archive/)",
-                crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
-            )
-            .into());
-        }
-        Ok(())
     }
 
     /// Deletes a local branch after capturing its tip SHA.
@@ -3328,26 +3313,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
             )
             .into());
         }
-        match crate::engine::land_queue::ci_toml_protected_branch_reason(&repo, branch_name) {
-            Ok(Some(reason)) => {
-                return Err(format!(
-                    "Cannot force-move '{branch_name}': it is {reason}. Use Reset Branch Here on a checkout of it instead."
-                )
-                .into());
-            }
-            Ok(None) => {}
-            Err(err) => {
-                return Err(format!(
-                    "Cannot force-move '{branch_name}': failing closed because .waylode/ci.toml is untrusted or invalid ({})",
-                    err.message()
-                )
-                .into());
-            }
-        }
-        if crate::engine::worktree::check_branch_locked_in(&repo, branch_name)?.is_some() {
+        if let Some(hold) = crate::harness::branch_protection::branch_hold(&repo, branch_name) {
             return Err(format!(
-                "Cannot force-move '{branch_name}': it is locked-in ({} or archive/)",
-                crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
+                "Cannot force-move '{branch_name}': {}. Use Reset Branch Here on a checkout of it instead.",
+                hold.reason
             )
             .into());
         }

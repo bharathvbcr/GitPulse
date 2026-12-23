@@ -823,6 +823,17 @@ fn rollback_staging(attempt: &Attempt, gate: Gate<'_>) -> Result<(), PrWorktreeE
 /// that branch still points at its own staging commit and no worktree holds
 /// it, and its own staging ref.
 fn rollback(attempt: &Attempt, origin: PrWorktreeError, gate: Gate<'_>) -> PrWorktreeError {
+    if attempt.created_branch && attempt.fetched_staging {
+        if let Some(kept) =
+            crate::harness::branch_protection::lane_hold(&attempt.repo, &attempt.branch)
+        {
+            let origin = cleanup_refused(origin, kept);
+            return match rollback_staging(attempt, gate) {
+                Ok(()) => origin,
+                Err(error) => cleanup_refused(origin, error_text(&error)),
+            };
+        }
+    }
     if attempt.owns_worktree {
         let remove = remove_worktree_argv(&attempt.target, true);
         if let Err(error) = judge(&attempt.repo_key, &remove, gate) {

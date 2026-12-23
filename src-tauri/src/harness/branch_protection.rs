@@ -18,6 +18,7 @@ use super::{
     locate_evaluator, locate_git, scan_shell_tokens, script_of, split_shell_clauses,
     MAX_SCRIPT_DEPTH,
 };
+use crate::ipc_error::CommandError;
 
 /// Dedicated policy rule identifier for `.waylode/ci.toml` and locked-in branch protection.
 pub(crate) const RULE_PROTECTED_BRANCH: &str = "branch.protected";
@@ -481,6 +482,91 @@ fn read_head_branch_fast(repo: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Why a branch may not be deleted, renamed or moved, and how to change that.
+pub(crate) struct BranchHold {
+    pub(crate) reason: String,
+    detail_code: &'static str,
+    /// Only the locked-branch configuration could not be read, because the
+    /// repository is not trusted.
+    locks_untrusted: bool,
+}
+
+/// What holds `branch` in `repo`: `.waylode/ci.toml`, a locked-in entry, or
+/// protection that could not be read. `None` when it may go.
+pub(crate) fn branch_hold(repo: &Path, branch: &str) -> Option<BranchHold> {
+    let held = |reason, detail_code| {
+        Some(BranchHold {
+            reason,
+            detail_code,
+            locks_untrusted: false,
+        })
+    };
+    match crate::engine::land_queue::ci_toml_protected_branch_reason(repo, branch) {
+        Ok(Some(reason)) => return held(protected_words(&reason), "protected_branch"),
+        Ok(None) => {}
+        Err(err) => return held(unreadable_ci_words(&err), "protected_branch_config_error"),
+    }
+    match crate::engine::worktree::check_branch_locked_in(repo, branch) {
+        Ok(Some(_)) => held(locked_words(branch), "protected_branch"),
+        Ok(None) => None,
+        Err(err) => Some(BranchHold {
+            reason: format!(
+                "failing closed because locked-in branch config could not be read ({})",
+                err.message()
+            ),
+            detail_code: "protected_branch_config_error",
+            locks_untrusted: crate::repository_trust::refused(err.message()),
+        }),
+    }
+}
+
+/// Asked before a clean-up removes a lane's worktree: why the lane stays whole,
+/// or `None` when its branch may be deleted too. Without this the worktree was
+/// gone by the time the branch delete was refused.
+///
+/// `repo_path` is the path the clean-up hands the gate, so both read the same
+/// checkout's protection.
+pub(crate) fn lane_hold(repo_path: &Path, branch: &str) -> Option<String> {
+    let root = find_git_root_fast(repo_path).unwrap_or_else(|| repo_path.to_path_buf());
+    branch_hold(&root, branch).map(|hold| {
+        format!(
+            "the worktree and branch {branch} were kept: {}",
+            hold.reason
+        )
+    })
+}
+
+/// `reason` names the `.waylode/ci.toml` entry that protects the branch.
+pub(crate) fn protected_words(reason: &str) -> String {
+    format!("it is {reason}. To allow this, change that entry first")
+}
+
+pub(crate) fn unreadable_ci_words(err: &CommandError) -> String {
+    let way_out = if crate::repository_trust::refused(err.message()) {
+        "Trusting the repository is enough"
+    } else {
+        "Correcting that file is enough"
+    };
+    format!(
+        "failing closed because .waylode/ci.toml is untrusted or invalid ({}). {way_out}",
+        err.message()
+    )
+}
+
+pub(crate) fn locked_words(branch: &str) -> String {
+    if branch == "archive" || branch.starts_with("archive/") {
+        return "it is locked-in: Waylode always keeps archive/ branches, and no setting changes \
+                that"
+            .to_string();
+    }
+    format!(
+        "it is locked-in by {} (or the older gitpulse.lockedBranch) in the repository's git \
+         config. To allow this, remove that entry first; `git config --get-regexp lockedbranch` \
+         lists them",
+        crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
+    )
+}
+
 fn check_targets(
     repo: &Path,
     targets: &[DestructiveBranchTarget],
@@ -488,7 +574,7 @@ fn check_targets(
     mode: GateMode,
 ) -> Option<PolicyVerdict> {
     for target in targets {
-        let branch_owned: String;
+        let head: String;
         let branch: &str = match target {
             DestructiveBranchTarget::Named(name) => name.as_str(),
             DestructiveBranchTarget::CurrentHead => {
@@ -498,74 +584,36 @@ fn check_targets(
                     return Some(blocked_verdict(
                         command,
                         format!(
-                            "Refusing destructive branch command on current branch: failing closed because .waylode/ci.toml is untrusted or invalid ({})",
-                            err.message()
+                            "Refusing destructive branch command on current branch: {}",
+                            unreadable_ci_words(&err)
                         ),
                         "protected_branch_config_error",
                     ));
                 }
-                let Some(head) = read_head_branch_fast(repo) else {
+                let Some(current) = read_head_branch_fast(repo) else {
                     continue;
                 };
-                branch_owned = head;
-                branch_owned.as_str()
+                head = current;
+                head.as_str()
             }
         };
-
-        // 1. `.waylode/ci.toml` [land_queue] protection (fail-closed when present
-        //    and invalid or untrusted).
-        match crate::engine::land_queue::ci_toml_protected_branch_reason(repo, branch) {
-            Ok(Some(reason)) => {
-                return Some(blocked_verdict(
-                    command,
-                    format!(
-                        "Refusing destructive branch command targeting `{branch}`: it is {reason}"
-                    ),
-                    "protected_branch",
-                ));
-            }
-            Ok(None) => {}
-            Err(err) => {
-                return Some(blocked_verdict(
-                    command,
-                    format!(
-                        "Refusing destructive branch command targeting `{branch}`: failing closed because .waylode/ci.toml is untrusted or invalid ({})",
-                        err.message()
-                    ),
-                    "protected_branch_config_error",
-                ));
-            }
+        let Some(hold) = branch_hold(repo, branch) else {
+            continue;
+        };
+        // In untrusted repositories without `.waylode/ci.toml`, preserve
+        // `HookScope::Untrusted` behavior for agent hooks rather than failing
+        // closed on `git config` trust.
+        if mode == GateMode::Hook && hold.locks_untrusted {
+            continue;
         }
-
-        // 2. Locked-in branches (`archive/` and `waylode.lockedBranch` / `gitpulse.lockedBranch`).
-        match crate::engine::worktree::check_branch_locked_in(repo, branch) {
-            Ok(Some(reason)) => {
-                return Some(blocked_verdict(
-                    command,
-                    format!("Refusing destructive branch command targeting `{branch}`: {reason}"),
-                    "protected_branch",
-                ));
-            }
-            Ok(None) => {}
-            Err(err) => {
-                // In untrusted repositories without `.waylode/ci.toml`, preserve
-                // `HookScope::Untrusted` behavior for agent hooks rather than
-                // failing closed on `git config` trust.
-                if mode == GateMode::Hook
-                    && err.message().contains(crate::repository_trust::REQUIRED)
-                {
-                    continue;
-                }
-                return Some(blocked_verdict(
-                    command,
-                    format!(
-                        "Refusing destructive branch command targeting `{branch}`: failing closed because locked-in branch config could not be read ({})",
-                        err.message()
-                    ),
-                    "protected_branch_config_error",
-                ));
-            }
-        }
+        return Some(blocked_verdict(
+            command,
+            format!(
+                "Refusing destructive branch command targeting `{branch}`: {}",
+                hold.reason
+            ),
+            hold.detail_code,
+        ));
     }
     None
 }
@@ -607,6 +655,58 @@ mod tests {
         std::fs::create_dir_all(root.join(".waylode")).unwrap();
         std::fs::write(root.join(".waylode/ci.toml"), ci_toml).unwrap();
         dir
+    }
+
+    /// What every clean-up asks before it removes a lane's worktree.
+    #[test]
+    fn a_lane_is_held_whole_with_the_reason_and_the_way_out() {
+        let dir = repo_with_ci_toml("[land_queue]\nprotected_branches = [\"release/*\"]\n");
+        let root = dir.path();
+        let ci = root.join(".waylode/ci.toml");
+
+        assert_eq!(lane_hold(root, "feat/free"), None, "a valid file, ordinary");
+        let held = lane_hold(root, "release/1.0").expect("a protected pattern");
+        assert!(held.contains("the worktree and branch release/1.0 were kept"));
+        assert!(held.contains(".waylode/ci.toml [land_queue].protected_branches"));
+        assert!(held.contains("change that entry first"), "{held}");
+
+        // A value error names no line of its own; the parser adds it.
+        std::fs::write(&ci, "[land_queue]\n\nprotected_branches = [\"release/*\n").unwrap();
+        let held = lane_hold(root, "feat/free").expect("an unreadable file");
+        assert!(held.contains(".waylode/ci.toml"), "{held}");
+        assert!(held.contains("line 3"), "{held}");
+        assert!(held.contains("Correcting that file is enough"), "{held}");
+
+        std::fs::remove_file(&ci).unwrap();
+        assert_eq!(lane_hold(root, "release/1.0"), None, "no file");
+
+        git_in(
+            root,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "gitpulse.lockedBranch",
+                "feat",
+            ],
+        );
+        let held = lane_hold(root, "feat/free").expect("a locked branch");
+        assert!(held.contains("locked-in"), "{held}");
+        assert!(held.contains("remove that entry first"), "{held}");
+        let held = lane_hold(root, "archive/old").expect("archive");
+        assert!(held.contains("always keeps archive/"), "{held}");
+    }
+
+    /// "Could not be opened" is not "is not there".
+    #[cfg(unix)]
+    #[test]
+    fn a_ci_toml_that_cannot_be_opened_is_not_a_missing_one() {
+        let dir = repo_with_ci_toml("");
+        let root = dir.path();
+        let ci = root.join(".waylode/ci.toml");
+        std::fs::remove_file(&ci).unwrap();
+        std::os::unix::fs::symlink("gone.toml", &ci).unwrap();
+        assert!(lane_hold(root, "feat/free").is_some(), "a dangling link");
     }
 
     #[test]

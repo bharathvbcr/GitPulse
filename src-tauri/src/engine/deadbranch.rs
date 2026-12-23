@@ -1338,15 +1338,16 @@ where
     // deleting any ref.
     let ci_cfg = ci_cfg_res.map_err(|err| {
         CommandError::from(format!(
-            "Refusing to clean branches: failing closed because .waylode/ci.toml is untrusted or invalid ({})",
-            err.message()
+            "Refusing to clean branches: {}",
+            crate::harness::branch_protection::unreadable_ci_words(&err)
         ))
     })?;
     let ci_lq = ci_cfg.as_ref().and_then(|cfg| cfg.land_queue.as_ref());
     for (b, _) in &planned {
         if locked.contains(&b.full_ref) {
             return Err(format!(
-                "Refusing to delete '{name}': it is locked-in ({LOCKED_BRANCH_CONFIG_KEY} or archive/)",
+                "Refusing to delete '{name}': {}",
+                crate::harness::branch_protection::locked_words(&b.short_name),
                 name = b.name
             )
             .into());
@@ -1354,9 +1355,12 @@ where
         if let Some(reason) = ci_lq.and_then(|lq| {
             crate::engine::land_queue::land_queue_protected_branch_reason(lq, &b.short_name)
         }) {
-            return Err(
-                format!("Refusing to delete '{name}': it is {reason}", name = b.name).into(),
-            );
+            return Err(format!(
+                "Refusing to delete '{name}': {}",
+                crate::harness::branch_protection::protected_words(reason),
+                name = b.name
+            )
+            .into());
         }
     }
 

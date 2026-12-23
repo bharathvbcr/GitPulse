@@ -652,6 +652,61 @@ fn a_clean_worktree_is_removed_through_the_app_path_with_its_branch() {
 }
 
 #[test]
+fn a_worktree_whose_branch_may_not_be_deleted_is_kept_whole() {
+    for (ci_toml, kept) in [
+        ("[land_queue]\nnonsense = 1\n", Some("line 2")),
+        (
+            "[land_queue]\nprotected_branches = [\"worktree-*\"]\n",
+            Some("protected_branches"),
+        ),
+        ("[land_queue]\nprotected_branches = [\"release/*\"]\n", None),
+    ] {
+        let fixture = fixture();
+        let path = created(&fixture, "lane");
+        fs::create_dir_all(fixture.root.join(".waylode")).unwrap();
+        fs::write(fixture.root.join(".waylode/ci.toml"), ci_toml).unwrap();
+
+        let (finished, gate) = removing(&path, false);
+
+        assert_eq!(path.exists(), kept.is_some(), "{finished:?}");
+        let Some(names) = kept else {
+            assert_eq!(finished.exit_code, EXIT_DONE, "{finished:?}");
+            continue;
+        };
+        assert_eq!(finished.exit_code, EXIT_FAILED, "{finished:?}");
+        assert!(gate.seen().is_empty(), "nothing was asked to go");
+        let last = finished.notes.last().expect("a reason");
+        assert!(last.contains("were kept") && last.contains(names), "{last}");
+        head(&fixture.root, "refs/heads/worktree-lane");
+    }
+}
+
+/// Removing a worktree never deleted a branch the hook did not make, so that
+/// branch's protection holds nothing up. The notes say the branch stays.
+#[test]
+fn a_worktree_on_a_protected_branch_of_its_own_goes_and_the_branch_stays() {
+    let fixture = fixture();
+    let path = created(&fixture, "visiting");
+    git_in(&path, &["checkout", "-q", "-b", "release/1"]);
+    fs::create_dir_all(fixture.root.join(".waylode")).unwrap();
+    fs::write(
+        fixture.root.join(".waylode/ci.toml"),
+        "[land_queue]\nprotected_branches = [\"release/*\"]\n",
+    )
+    .unwrap();
+
+    let (finished, _) = removing(&path, false);
+
+    assert_eq!(finished.exit_code, EXIT_DONE, "{finished:?}");
+    assert!(!path.exists());
+    assert!(
+        finished.notes.iter().any(|n| n == "branch release/1 stays"),
+        "{finished:?}"
+    );
+    head(&fixture.root, "refs/heads/release/1");
+}
+
+#[test]
 fn work_in_a_removed_worktree_is_discarded_as_claude_code_confirmed_and_said() {
     // Claude Code asks before removing a worktree with work in it and never
     // sends `discard_changes` to the hook, so a removal that arrives is a
