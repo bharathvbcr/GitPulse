@@ -3838,14 +3838,22 @@ fn parse_config(text: &str) -> Result<ToolConfig, String> {
     Ok(cfg)
 }
 
+/// The saved config, or the default when there is no file. A file that may be
+/// there but cannot be reached is an error, not the default: it may hold a
+/// limit somebody set.
 fn read_disk(path: &Path) -> Result<ToolConfig, String> {
-    if path.is_file() {
-        let text = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        parse_config(&text)
-    } else {
-        Ok(ToolConfig::default())
+    use std::io::ErrorKind;
+    match fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => return Ok(ToolConfig::default()),
+        Ok(_) => {}
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(ToolConfig::default());
+        }
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
     }
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    parse_config(&text)
 }
 
 pub fn load_or_default() -> ToolConfig {
@@ -4209,6 +4217,10 @@ pub fn new_executable_paths(current: &ToolConfig, next: &ToolConfig) -> Vec<Stri
 /// new binary or source root makes GitPulse run that code, so each new
 /// location is confirmed by `confirm` (the OS dialog in production) before
 /// anything is written; a refusal writes nothing.
+///
+/// The page sends back a whole config it may have read a while ago, so the
+/// `browser` block stays as it is on disk: only [`save_browser_settings`]
+/// changes it, and an old copy cannot lift the limit.
 pub fn save_confirmed(
     config: &ToolConfig,
     confirm: &dyn Fn(&str, &str) -> bool,
@@ -4224,7 +4236,9 @@ pub fn save_confirmed(
             return Err("Tool locations were not changed: the change was not confirmed".into());
         }
     }
-    save(config)
+    save_with(config, |path, next| {
+        next.browser = read_disk(path).map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
+    })
 }
 
 /// Atomically publishes `config` (`devmap_query::write_atomic`: unique
@@ -4272,6 +4286,15 @@ pub fn update<T>(edit: impl FnOnce(&mut ToolConfig) -> Result<T, String>) -> Res
 
 /// Replaces the whole config under the same locks as [`update`].
 pub fn save(config: &ToolConfig) -> Result<PathBuf, String> {
+    save_with(config, |_, _| {})
+}
+
+/// [`save`], after `prepare` has adjusted the copy to write from what is on
+/// disk at that moment.
+fn save_with(
+    config: &ToolConfig,
+    prepare: impl FnOnce(&Path, &mut ToolConfig),
+) -> Result<PathBuf, String> {
     let path = config_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -4281,7 +4304,9 @@ pub fn save(config: &ToolConfig) -> Result<PathBuf, String> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _cross_process = FileLock::acquire(&path)?;
-    write_locked(&path, config)?;
+    let mut next = config.clone();
+    prepare(&path, &mut next);
+    write_locked(&path, &next)?;
     Ok(path)
 }
 
@@ -7343,6 +7368,48 @@ mod tests {
                 browser_settings().local_only,
                 "an unreadable file must not lift it"
             );
+        });
+    }
+
+    #[test]
+    fn a_page_saving_an_old_config_does_not_change_the_browser_limit() {
+        with_temp_config(|path| {
+            let old = load().unwrap();
+            save_browser_settings(BrowserSettings { local_only: true }).unwrap();
+            save_confirmed(&old, &|_, _| true).unwrap();
+            invalidate_cache();
+            assert!(browser_settings().local_only, "an old copy lifted it");
+
+            let limited = load().unwrap();
+            save_browser_settings(BrowserSettings::default()).unwrap();
+            save_confirmed(&limited, &|_, _| true).unwrap();
+            assert!(!browser_settings().local_only, "an old copy set it");
+
+            write_raw(path, "{ not json");
+            save_confirmed(&old, &|_, _| true).unwrap();
+            assert!(
+                browser_settings().local_only,
+                "replacing an unreadable file must not lift it"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_cannot_be_reached_is_an_error_and_keeps_the_browser_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        with_temp_config(|path| {
+            save_browser_settings(BrowserSettings { local_only: true }).unwrap();
+            let dir = path.parent().unwrap();
+            let before = fs::metadata(dir).unwrap().permissions();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads through any mode, so there is nothing to check then.
+            let blocked = fs::metadata(path).is_err();
+            invalidate_cache();
+            let (loaded, limited) = (load(), browser_settings().local_only);
+            fs::set_permissions(dir, before).unwrap();
+            assert!(!blocked || loaded.is_err(), "read as an untouched config");
+            assert!(limited);
         });
     }
 

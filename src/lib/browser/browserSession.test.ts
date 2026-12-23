@@ -230,6 +230,12 @@ describe("the address bar", () => {
       expect(lastAddress()).toBe("http://localhost:5173/app?tab=1#x");
     });
 
+    it("keeps the address before a blank page", () => {
+      rememberAddress("http://localhost:5173/");
+      rememberAddress("about:blank");
+      expect(lastAddress()).toBe("http://localhost:5173/");
+    });
+
     it("never stores or offers an oversized one", () => {
       rememberAddress(`http://localhost/${"x".repeat(5000)}`);
       expect(lastAddress()).toBe(DEFAULT_ADDRESS);

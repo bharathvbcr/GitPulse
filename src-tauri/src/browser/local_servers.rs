@@ -300,15 +300,21 @@ pub fn answers(url: &url::Url) -> bool {
     }
 }
 
-/// Whether `host` resolves and one of its first addresses accepts a connection.
+/// Whether `host` resolves and one of its addresses may accept a connection.
 fn site_answers(host: &str, port: u16) -> bool {
-    use std::net::{TcpStream, ToSocketAddrs};
+    use std::net::ToSocketAddrs;
+    (host, port).to_socket_addrs().is_ok_and(any_answers)
+}
+
+/// Whether one of the first addresses accepts a connection. With more than were
+/// tried the answer is `true`: nobody asked the rest.
+fn any_answers(mut addresses: impl Iterator<Item = std::net::SocketAddr>) -> bool {
     const PER_ADDRESS: std::time::Duration = std::time::Duration::from_millis(900);
-    (host, port).to_socket_addrs().is_ok_and(|addresses| {
-        addresses
-            .take(4)
-            .any(|address| TcpStream::connect_timeout(&address, PER_ADDRESS).is_ok())
-    })
+    addresses
+        .by_ref()
+        .take(4)
+        .any(|address| std::net::TcpStream::connect_timeout(&address, PER_ADDRESS).is_ok())
+        || addresses.next().is_some()
 }
 
 /// `check`'s answer, or `true` when it takes longer than `wait` or cannot run:
@@ -471,6 +477,9 @@ mod tests {
         assert!(site_answers("127.0.0.1", port));
         drop(listener);
         assert!(!site_answers("127.0.0.1", port));
+        let closed = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(!any_answers(std::iter::repeat_n(closed, 4)));
+        assert!(any_answers(std::iter::repeat_n(closed, 5)), "one untried");
         // Not a name at all, so no resolver is asked.
         assert!(!site_answers("not a host", 443));
 

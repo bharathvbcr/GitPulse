@@ -360,6 +360,8 @@ export function lastAddress(): string {
 export function rememberAddress(url: string): void {
   try {
     const { origin, pathname } = new URL(url);
+    // `about:blank` has no origin to keep, and nothing worth offering again.
+    if (origin === "null") return;
     const kept = isLoopbackUrl(url) ? url : origin + pathname;
     if (kept.length <= MAX_EVENT_TEXT) globalThis.localStorage?.setItem(LAST_ADDRESS_KEY, kept);
   } catch {
