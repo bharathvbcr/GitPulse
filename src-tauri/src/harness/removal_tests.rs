@@ -108,9 +108,9 @@ fn a_landing_forces_away_only_the_very_folder_it_made() {
         std::os::unix::fs::symlink(path("moved"), path("scratch")).unwrap();
         assert!(remove().is_err(), "a link to the very folder is a link");
         std::fs::remove_file(path("scratch")).unwrap();
-        std::fs::create_dir(path("scratch")).unwrap();
-        assert!(remove().is_err(), "another folder has another inode");
     }
+    std::fs::create_dir(path("scratch")).unwrap();
+    assert!(remove().is_err(), "another folder of that name");
     assert_eq!(ran.get(), 1);
 }
 

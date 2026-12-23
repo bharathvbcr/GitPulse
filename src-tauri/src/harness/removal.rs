@@ -54,28 +54,29 @@ struct DirId {
     device: u64,
     #[cfg(unix)]
     inode: u64,
-    /// Windows has no stable call for a file's number. Another directory put at
-    /// the path has another time.
+    /// Its volume and number there. Not a time, which anyone can set.
     #[cfg(windows)]
-    created: u64,
+    file: (u64, [u8; 16]),
 }
 
 /// Which directory is at `path`. `None` for anything else, a link to a
 /// directory included.
 fn dir_id(path: &str) -> Option<DirId> {
     #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
+    {
+        use std::os::unix::fs::MetadataExt;
+        let found = std::fs::symlink_metadata(path).ok()?;
+        found.is_dir().then(|| DirId {
+            device: found.dev(),
+            inode: found.ino(),
+        })
+    }
     #[cfg(windows)]
-    use std::os::windows::fs::MetadataExt;
-    let found = std::fs::symlink_metadata(path).ok()?;
-    found.is_dir().then(|| DirId {
-        #[cfg(unix)]
-        device: found.dev(),
-        #[cfg(unix)]
-        inode: found.ino(),
-        #[cfg(windows)]
-        created: found.creation_time(),
-    })
+    {
+        let found = crate::fs_entry::pin_directory(Path::new(path)).ok()?;
+        let file = crate::fs_entry::windows_file_identity(&found).ok()?;
+        Some(DirId { file })
+    }
 }
 
 /// A worktree this call made.
