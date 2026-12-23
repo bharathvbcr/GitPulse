@@ -4072,15 +4072,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// The line a confirmed commit-graph write runs, program included: the one
     /// builder the preview, the command gate and [`Self::commit_graph_write`]
     /// all read, so what was shown and judged is what is spawned.
-    pub fn commit_graph_write_argv() -> Vec<String> {
-        COMMIT_GRAPH_WRITE_ARGV
-            .iter()
-            .map(|part| (*part).to_string())
-            .collect()
-    }
-
-    /// [`Self::commit_graph_write_argv`] for the gate.
-    pub(crate) fn commit_graph_write_command() -> HostCommand {
+    pub fn commit_graph_write_argv() -> HostCommand {
         HostCommand::literals(&COMMIT_GRAPH_WRITE_ARGV)
     }
 
@@ -4158,7 +4150,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .into());
         }
         Ok(CommitGraphWritePlan {
-            argv: Self::commit_graph_write_argv(),
+            argv: Self::commit_graph_write_argv().to_vec(),
             common_dir: common.to_string_lossy().into_owned(),
             state: report.state,
             timeout_secs: COMMIT_GRAPH_WRITE_TIMEOUT.as_secs(),
@@ -4217,7 +4209,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         git_supports: bool,
     ) -> Result<CommitGraphWriteOutcome, CommandError> {
         let argv = Self::commit_graph_write_argv();
-        if confirmed != argv.as_slice() {
+        if confirmed != &*argv {
             return Err(format!(
                 "The confirmed command `{}` is not the commit-graph write `{}`; nothing ran",
                 confirmed.join(" "),

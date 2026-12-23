@@ -184,7 +184,7 @@ pub async fn cmd_commit_graph_write(
             )
             .into());
         }
-        let policy = guard_argv(&repo_path, &GitWriter::commit_graph_write_command().line())?;
+        let policy = guard_argv(&repo_path, &argv.line())?;
         let output = GitWriter::commit_graph_write(&repo_path, &argv)?;
         Ok(Guarded { policy, output })
     })
