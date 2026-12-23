@@ -269,7 +269,7 @@ where
         );
     }
 
-    // 11. Git hook folders of an earlier build, or ones that are gone.
+    // 11. Git hook folders that are gone, made again where git looks for them.
     crate::hooks::pre_push::settle_hooks_folders_in_background();
 }
 

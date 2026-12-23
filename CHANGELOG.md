@@ -113,7 +113,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 ### Fixed
 
 - One unreadable line in the old terminal session list no longer keeps every new session from being saved, and Waylode tells you when it can't open the list.
-- On Linux your own Git hooks no longer stop after you log out in a repository where Waylode's pre-push check is installed. Where an earlier build already lost them, Waylode says so and how to set them again.
+- On Linux your own Git hooks no longer stop after you log out in a repository where Waylode's pre-push check is installed. For a check installed by an earlier build, Waylode brings them back when it starts; run `waylode-hook install-pre-push` once more to keep them through every logout. Where they can't be found any more, Waylode says so and how to set them again.
 - Settings no longer offers to apply an update in place, except on the headless Linux suite; everywhere else it links to the release page.
 - Landing several branches at once with their worktrees removed keeps a worktree that is not on the branch that landed.
 - A branch that may not be deleted now also keeps its worktree when a race is cleaned up and when setting up a new worktree fails, instead of losing the worktree and keeping the branch.
