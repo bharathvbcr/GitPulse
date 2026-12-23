@@ -2713,6 +2713,32 @@
         }
       }
     },
+    "work_snapshot_50_worktrees": {
+      "commit": "a917dc6490117ce92365b3ed4968ca3955222338",
+      "smoke": false,
+      "cpu_count": 18,
+      "load1": null,
+      "rows": {
+        "legacy double scan (dirty + collision_risk, 50 wt)": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "overlaps": 1,
+            "status_scans": 100
+          }
+        },
+        "single_pass build_work_snapshot (50 wt)": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 1,
+          "counters": {
+            "overlaps": 1,
+            "status_scans": 50
+          }
+        }
+      }
+    },
     "worktree_cache_budget": {
       "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
       "smoke": false,
