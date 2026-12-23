@@ -705,6 +705,36 @@ fn local_hooks_path(repo_root: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// Whether this checkout's hooks folder comes from its own `config.worktree`
+/// (`extensions.worktreeConfig`), which no other checkout reads.
+fn hooks_path_is_this_worktrees_own(repo_root: &Path) -> Result<bool, String> {
+    let out = git_captured_with_stdin_timeout(
+        repo_root,
+        &["config", "--show-scope", "--get", "core.hooksPath"],
+        b"",
+        Duration::from_secs(2),
+    )
+    .map_err(|e| format!("could not read core.hooksPath: {}", e.into_message()))?;
+    match (out.success, out.status_code) {
+        (true, _) => Ok(out.stdout.starts_with(b"worktree\t")),
+        (false, 1) => Ok(false),
+        (false, code) => Err(format!(
+            "could not read core.hooksPath: git exited with {code}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
+/// Why nothing is written from a checkout that runs other hooks than the rest of
+/// the repository: the shim folder and its record are one for all checkouts.
+fn differs_from_shared(repo_root: &Path, effective: &Path) -> String {
+    format!(
+        "{} runs its Git hooks from {}, not from the folder the repository's shared config names. Waylode's hook folder serves every checkout of a repository, so nothing was changed. Run `waylode-hook install-pre-push` in a checkout without its own core.hooksPath",
+        repo_root.display(),
+        effective.display()
+    )
+}
+
 fn set_local_hooks_path(repo_root: &Path, value: &str) -> Result<(), String> {
     let out = git_captured_with_stdin_timeout(
         repo_root,
@@ -1036,7 +1066,9 @@ fn write_executable_script(path: &Path, content: &str) -> Result<(), String> {
 /// never trigger shim materialization.
 ///
 /// Refuses when git already runs a Waylode shim folder and no record says which
-/// hooks the person had: a shim without them would silently drop them.
+/// hooks the person had: a shim without them would silently drop them. Refuses
+/// too in a checkout whose own config names another hooks folder than the shared
+/// one: the shim folder serves every checkout.
 ///
 /// Returns the shim hooks directory path.
 pub fn materialize_hooks_shim_dir(
@@ -1055,46 +1087,45 @@ pub fn materialize_hooks_shim_dir(
             .or_else(|| read_shim_metadata(&shim_dir))
             .or_else(|| read_shim_metadata(&legacy_dir))
     };
-    let previous_in = |record: Option<HooksShimMetadata>| {
-        record
-            .and_then(|m| m.previous_local_hooks_path)
-            .filter(|prev| !is_shim(&decode_original_hooks_dir(repo_root, prev)))
+    let shared = local_hooks_path(repo_root)?;
+    let shared_shim = shared
+        .as_deref()
+        .map(|raw| decode_original_hooks_dir(repo_root, raw))
+        .filter(|dir| is_shim(dir));
+    let differs = match &shared_shim {
+        Some(active) => !same_path(&resolved_original, active),
+        None => hooks_path_is_this_worktrees_own(repo_root)?,
     };
+    if differs {
+        return Err(differs_from_shared(repo_root, &resolved_original));
+    }
 
-    let (original_hooks_dir, previous_local_hooks_path) = if is_shim(&resolved_original) {
-        let record = recorded(&resolved_original);
-        let original = record
-            .as_ref()
-            .and_then(|m| m.original_hooks_dir.as_deref())
-            .map(|recorded| decode_original_hooks_dir(repo_root, recorded))
-            .filter(|candidate| !is_shim(candidate))
-            .ok_or_else(|| lost_record(&resolved_original))?;
-        (original, previous_in(record))
+    let record = if is_shim(&resolved_original) {
+        // What was recorded stays as it was written, whichever checkout asks.
+        recorded(&resolved_original)
+            .filter(|record| {
+                record
+                    .original_hooks_dir
+                    .as_deref()
+                    .is_some_and(|raw| !is_shim(&decode_original_hooks_dir(repo_root, raw)))
+            })
+            .ok_or_else(|| lost_record(&resolved_original))?
     } else {
         // Git runs the person's own folder now, so what it says now is what an
         // uninstall restores, not what an earlier record said.
-        let previous = match local_hooks_path(repo_root)? {
-            Some(local) => {
-                let dir = decode_original_hooks_dir(repo_root, &local);
-                if is_shim(&dir) {
-                    previous_in(recorded(&dir))
-                } else {
-                    Some(local)
-                }
-            }
-            None => None,
-        };
-        (resolved_original, previous)
-    };
-    ensure_owner_only_dir(&shim_dir)?;
-    write_shim_metadata(
-        &shim_dir,
-        &HooksShimMetadata {
+        HooksShimMetadata {
             version: 1,
-            previous_local_hooks_path,
-            original_hooks_dir: Some(encode_original_hooks_dir(repo_root, &original_hooks_dir)),
-        },
-    )?;
+            previous_local_hooks_path: shared,
+            original_hooks_dir: Some(encode_original_hooks_dir(repo_root, &resolved_original)),
+        }
+    };
+    let original_hooks_dir = record
+        .original_hooks_dir
+        .as_deref()
+        .map(|raw| decode_original_hooks_dir(repo_root, raw))
+        .ok_or_else(|| lost_record(&resolved_original))?;
+    ensure_owner_only_dir(&shim_dir)?;
+    write_shim_metadata(&shim_dir, &record)?;
 
     // Write the `pre-push` collision-gate shim.
     let pre_push_script = build_pre_push_shim(repo_root, hook_binary, &original_hooks_dir);
@@ -2204,5 +2235,109 @@ mod tests {
             uninstall_pre_push_hook(root).unwrap().as_deref(),
             Some(".githooks")
         );
+    }
+
+    /// A repository whose shared config names `.githooks`, and a linked worktree
+    /// with a hooks folder of its own.
+    fn repo_and_worktree_with_own_hooks(
+        folders: &Folders,
+        ran: &Path,
+    ) -> (tempfile::TempDir, PathBuf) {
+        let repo = repo_with_own_hooks(ran);
+        let root = repo.path();
+        git_in(root, &["commit", "--allow-empty", "-m", "base"]);
+        git_in(root, &["config", "extensions.worktreeConfig", "true"]);
+        let linked = folders.root.path().join("linked");
+        git_in(
+            root,
+            &["worktree", "add", "-b", "side", linked.to_str().unwrap()],
+        );
+        crate::test_support::trust_repo(&linked);
+        git_in(
+            &linked,
+            &["config", "--worktree", "core.hooksPath", ".own-hooks"],
+        );
+        (repo, linked)
+    }
+
+    /// The shared config and the linked worktree's own.
+    fn both_configs(linked: &Path) -> (Vec<u8>, Vec<u8>) {
+        let (own, common) = crate::repository_trust::git_directories(linked).unwrap();
+        (
+            std::fs::read(common.join("config")).unwrap(),
+            std::fs::read(own.join("config.worktree")).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_worktree_with_its_own_hooks_never_replaces_what_is_recorded_for_all() {
+        let folders = Folders::new();
+        let ran = folders.root.path().join("ran");
+        let (repo, linked) = repo_and_worktree_with_own_hooks(&folders, &ran);
+        let root = repo.path();
+        let trusted = TrustedRepoRoot::require(&linked).unwrap();
+        let shim_dir = shim_hooks_dir(root).unwrap();
+        let refused = |why: &str| {
+            for said in [
+                settle_hooks_folder(&trusted, None).unwrap_err(),
+                install_pre_push_hook(&linked, None).unwrap_err(),
+            ] {
+                assert!(said.contains("every checkout"), "{why}: {said}");
+            }
+        };
+
+        // An installation of an earlier build, not moved yet.
+        let old = folders.earlier_install(root, Some(".githooks"));
+        let record = std::fs::read(old.join(SHIM_METADATA_FILE)).unwrap();
+        let configs = both_configs(&linked);
+        refused("earlier install");
+        assert_eq!(std::fs::read(old.join(SHIM_METADATA_FILE)).unwrap(), record);
+        assert_eq!(both_configs(&linked), configs);
+        assert!(!shim_dir.exists());
+
+        // Installed by this build, and the folder is gone.
+        install_pre_push_hook(root, None).unwrap();
+        std::fs::remove_dir_all(&shim_dir).unwrap();
+        let record = std::fs::read(record_beside(&shim_dir)).unwrap();
+        let configs = both_configs(&linked);
+        refused("folder gone");
+        assert_eq!(std::fs::read(record_beside(&shim_dir)).unwrap(), record);
+        assert_eq!(both_configs(&linked), configs);
+        assert!(!shim_dir.exists());
+
+        // Not installed at all: the worktree's folder is not everybody's either.
+        git_in(root, &["config", "--local", "core.hooksPath", ".githooks"]);
+        let configs = both_configs(&linked);
+        let said = install_pre_push_hook(&linked, None).unwrap_err();
+        assert!(said.contains("every checkout"), "{said}");
+        assert_eq!(std::fs::read(record_beside(&shim_dir)).unwrap(), record);
+        assert_eq!(both_configs(&linked), configs);
+    }
+
+    #[test]
+    fn the_main_checkout_settles_beside_a_worktree_with_its_own_hooks() {
+        let folders = Folders::new();
+        let ran = folders.root.path().join("ran");
+        let (repo, linked) = repo_and_worktree_with_own_hooks(&folders, &ran);
+        let root = repo.path();
+        let trusted = TrustedRepoRoot::require(root).unwrap();
+        let shim_dir = shim_hooks_dir(root).unwrap();
+        folders.earlier_install(root, Some(".githooks"));
+        let (_, own) = both_configs(&linked);
+
+        assert!(settle_hooks_folder(&trusted, None).unwrap().is_some());
+        let record = std::fs::read(record_beside(&shim_dir)).unwrap();
+        let read = read_shim_metadata(&shim_dir).unwrap();
+        assert_eq!(read.original_hooks_dir.as_deref(), Some(".githooks"));
+        assert_eq!(read.previous_local_hooks_path.as_deref(), Some(".githooks"));
+
+        // Put back after it is gone, with the record and both configs as they were.
+        let configs = both_configs(&linked);
+        std::fs::remove_dir_all(&shim_dir).unwrap();
+        assert!(settle_hooks_folder(&trusted, None).unwrap().is_some());
+        assert_eq!(std::fs::read(record_beside(&shim_dir)).unwrap(), record);
+        assert_eq!(both_configs(&linked), configs);
+        assert_eq!(configs.1, own);
+        assert!(own_hook_runs(root, &ran));
     }
 }
