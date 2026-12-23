@@ -897,7 +897,9 @@ pub fn shim_hooks_dir(repo_root: &Path) -> Result<PathBuf, String> {
     Ok(hooks_base_dir()?.join(common_dir_hash(&common)))
 }
 
-/// Makes the folder `path` is in, for this user only.
+/// Makes the folder `path` is in, for this user only. One that is there and is
+/// not Waylode's keeps its permissions: the oldest installations sit right in
+/// `<git-common-dir>`, which a shared repository opens to other users.
 fn ensure_owner_only_parent(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -919,8 +921,10 @@ fn ensure_owner_only_parent(path: &Path) -> Result<(), String> {
                     parent.display()
                 ));
             }
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("could not chmod {}: {e}", parent.display()))?;
+            if parent.file_name() == Some(std::ffi::OsStr::new(SHIM_BASE)) {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("could not chmod {}: {e}", parent.display()))?;
+            }
         }
     }
     #[cfg(not(unix))]
@@ -1340,6 +1344,8 @@ fn may_create_at(path: &Path) -> Result<(), String> {
     let Some(there) = path.ancestors().find(exists) else {
         return Err(format!("{} cannot be made", path.display()));
     };
+    #[cfg(not(unix))]
+    let _ = there;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -2409,6 +2415,21 @@ mod tests {
         assert_eq!(may_create_at(&target), Ok(()));
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(may_create_at(&target).is_err());
+    }
+
+    #[test]
+    fn making_a_folder_in_the_git_folder_leaves_the_git_folder_as_it_is() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let oldest = dir.path().join(SHIM_BASE);
+        ensure_owner_only_dir(&oldest).unwrap();
+        assert_eq!((mode(dir.path()), mode(&oldest)), (0o775, 0o700));
+        // Waylode's own folder is closed to others, also when it was open.
+        std::fs::set_permissions(&oldest, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_owner_only_dir(&oldest.join("0123")).unwrap();
+        assert_eq!(mode(&oldest), 0o700);
     }
 
     /// A second name for the old file still has the old record: it was replaced,
