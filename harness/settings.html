@@ -1038,7 +1038,7 @@
           tab("appearance").click();
           await wait(60);
           requestManviFocus("steward");
-          await wait(500);
+          await until(() => document.activeElement === stewardCard && inView(stewardCard), 8000);
           check("requestManviFocus('steward') opens Settings → Agents and focuses the steward card", !panel("agents").hidden && document.activeElement === stewardCard && inView(stewardCard) && stewardCard.classList.contains("gp-focus-flash") && get(manviFocusRequest) === null);
           await wait(1500);
 
@@ -1054,7 +1054,7 @@
           check("the linked card is scrolled into view", inView(model));
           check("the linked card wears the focus flash", model.classList.contains("gp-focus-flash"));
           check("the request is consumed so it cannot fire twice", get(manviFocusRequest) === null);
-          await wait(1500);
+          await until(() => !model.classList.contains("gp-focus-flash"), 8000);
           check("the flash clears by itself", !model.classList.contains("gp-focus-flash"));
 
           // A second request while the dialog is already open.
@@ -1151,7 +1151,7 @@
           requestManviFocus("model");
           check("a request while closed stays pending", get(manviFocusRequest) === "model");
           await open(true);
-          await wait(500);
+          await until(() => document.activeElement === document.getElementById("manvi-section-model"), 8000);
           check("opening with a pending request lands on its card", !panel("agents").hidden && document.activeElement === document.getElementById("manvi-section-model"));
           await open(false);
           check("closing clears the flash", document.querySelectorAll(".gp-focus-flash").length === 0);

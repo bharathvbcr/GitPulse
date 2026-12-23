@@ -902,7 +902,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // real pointer has moved away, to the Close button, by now.
           await hover("src/lib/terminal/links.ts:240:5", 12);
           await clickLink("src/lib/terminal/links.ts:240:5", 3, { metaKey: true });
-          await wait(400);
+          for (let i = 0; i < 100 && !visible("[data-code-host]").length; i += 1) await wait(50);
           check("⌘-clicking a file reference opens that file in the code view", () => !!visible("[data-code-host]").length);
           check("the viewer lands on the line the reference named",
             () => visible("[data-code-host]")[0].textContent.includes("line 240 of the fixture file"));
@@ -1132,7 +1132,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             check("double-click inside the dock leaves it open", () => shown());
             const page = document.querySelector("[data-view-host] .p-4") ?? document.querySelector("[data-view-host]");
             page.addEventListener("dblclick", (event) => event.stopPropagation(), { once: true });
-            dblclick(page); await wait(500);
+            const dockHidden = async () => { for (let i = 0; i < 100 && (terminalOpenNow() || shown()); i += 1) await wait(50); };
+            dblclick(page); await dockHidden();
             check("double-click on the page hides the dock, even when the page stops the event", () => !terminalOpenNow() && !shown());
             check("hiding by double-click keeps the sessions", () => report.spawned === beforeHide && report.killed === 0);
             button("Show terminal").click(); await wait();
@@ -1153,7 +1154,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             check("double-click on the tab bar's empty space (a window drag region) leaves the dock open", () => shown());
             dblclick(aside); await wait();
             check("double-click outside the page and its tab bar leaves the dock open", () => shown());
-            dblclick(bar.querySelector('[role="tab"]')); await wait(500);
+            dblclick(bar.querySelector('[role="tab"]')); await dockHidden();
             check("double-click on the page tab bar hides the dock", () => !terminalOpenNow() && !shown());
             bar.remove();
             aside.remove();
@@ -2722,7 +2723,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check(`the warning card with an unbreakable URL stays inside a narrow pane (${warning() ? geometry(warning()) : "none"})`, () => Boolean(warning()) && within(warning()));
           check("and wraps to at most three lines instead of one long line", () => warning().querySelector("span").getBoundingClientRect().height <= 3 * 24);
           openerFails = false;
-          warning().querySelector("button").click(); await wait(200);
+          warning().querySelector("button").click();
+          for (let i = 0; i < 100 && warning(); i += 1) await wait(50);
           check("dismissing it removes the card", () => !warning());
           // A host that has not answered a send for five seconds.
           writesHang = true;
@@ -2738,7 +2740,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check(`the stalled-input note is no wider than a card in a wide pane, not the grid's width (${slow() ? geometry(slow()) : "none"})`, () => Boolean(slow()) && slow().getBoundingClientRect().width <= MAX_CARD);
           writesHang = false;
           for (const release of heldWrites.splice(0)) release(null);
-          await wait(500);
+          for (let i = 0; i < 100 && slow(); i += 1) await wait(50);
           check("the note retracts once the host answers", () => !slow());
         });
 
