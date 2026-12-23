@@ -841,32 +841,3 @@ it("pins the updater public key (key id 134CAE792A6B5409)", () => {
   const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
   expect(conf.plugins.updater.pubkey).toBe("dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEzNENBRTc5MkE2QjU0MDkKUldRSlZHc3FlYTVNRStGdXNYNWEvT29pTTR1cGs0ampKWHRrVzlYOFZ6QnM3UFR6bExqM3ZnL2gK");
 });
-
-it("bundles waylode-rustc as a Tauri externalBin sidecar and in headless, CLI, and suite archives", () => {
-  const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
-  expect(conf.bundle.externalBin).toContain("binaries/waylode-rustc");
-  expect(conf.bundle.macOS.hardenedRuntime).toBe(true);
-
-  const build = buildJob("build");
-  expect(build).toContain("cargo build --manifest-path crates/waylode-worktree/Cargo.toml");
-  expect(build).toContain("--bin waylode-rustc");
-  expect(build).toContain("src-tauri/binaries/waylode-rustc-");
-
-  const macosArch = buildJob("macos-arch");
-  expect(macosArch).toContain("cargo build --manifest-path crates/waylode-worktree/Cargo.toml");
-  expect(macosArch).toContain("--bin waylode-rustc");
-
-  const macosBundle = buildJob("macos-bundle");
-  expect(macosBundle).toContain("src-tauri/binaries/waylode-rustc-universal-apple-darwin");
-
-  const headlessCli = job("headless-cli");
-  expect(headlessCli).toContain("cargo build --manifest-path crates/waylode-worktree/Cargo.toml");
-  expect(headlessCli).toContain("--bin waylode-rustc");
-  expect(headlessCli).toContain("waylode-rustc");
-
-  const headlessSuite = job("headless-suite");
-  expect(headlessSuite).toContain("cargo build --manifest-path crates/waylode-worktree/Cargo.toml");
-  expect(headlessSuite).toContain("--bin waylode-rustc");
-  expect(headlessSuite).toContain("waylode-rustc");
-});
-

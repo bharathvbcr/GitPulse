@@ -59,9 +59,6 @@
   },
   "bundle": {
     "active": true,
-    "externalBin": [
-      "binaries/waylode-rustc"
-    ],
     "macOS": {
       "hardenedRuntime": true
     },
