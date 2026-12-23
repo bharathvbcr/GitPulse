@@ -5579,13 +5579,13 @@ mod tests {
         let db_path = dir.path().join(SESSION_LEDGER_DB_FILE);
         let repo = dir.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
-        let repo_str = repo.to_string_lossy();
+        let repo_json = serde_json::to_string(&repo.to_string_lossy()).unwrap();
 
         let unobserved_line = format!(
-            r#"{{"v":1,"row_id":"row-unobs","terminal_id":"t-unobs","launcher":"claude","native_id":"{UUID_1}","repo_path":"{repo_str}","start_dir":null,"cwd":"{repo_str}","mode":null,"started_at":10,"ended_at":15,"end_state":"exited_clean","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#
+            r#"{{"v":1,"row_id":"row-unobs","terminal_id":"t-unobs","launcher":"claude","native_id":"{UUID_1}","repo_path":{repo_json},"start_dir":null,"cwd":{repo_json},"mode":null,"started_at":10,"ended_at":15,"end_state":"exited_clean","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#
         );
         let quit_line = format!(
-            r#"{{"v":1,"row_id":"row-quit","terminal_id":"t-quit","launcher":"codex","native_id":"{UUID_2}","repo_path":"{repo_str}","start_dir":null,"cwd":"{repo_str}","mode":null,"started_at":20,"ended_at":30,"end_state":"app_quit","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#
+            r#"{{"v":1,"row_id":"row-quit","terminal_id":"t-quit","launcher":"codex","native_id":"{UUID_2}","repo_path":{repo_json},"start_dir":null,"cwd":{repo_json},"mode":null,"started_at":20,"ended_at":30,"end_state":"app_quit","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#
         );
         let corrupt_line = "{bad-json";
         fs::write(
@@ -5626,9 +5626,12 @@ mod tests {
         );
     }
 
+    /// A line as the app wrote it: the folder encoded as JSON, so that a
+    /// backslash in it is escaped.
     fn legacy_line(row_id: &str, native_id: &str, repo: &str) -> String {
+        let repo = serde_json::to_string(repo).unwrap();
         format!(
-            r#"{{"v":1,"row_id":"{row_id}","terminal_id":"t-{row_id}","launcher":"claude","native_id":"{native_id}","repo_path":"{repo}","start_dir":null,"cwd":"{repo}","mode":null,"started_at":20,"ended_at":30,"end_state":"app_quit","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#
+            r#"{{"v":1,"row_id":"{row_id}","terminal_id":"t-{row_id}","launcher":"claude","native_id":"{native_id}","repo_path":{repo},"start_dir":null,"cwd":{repo},"mode":null,"started_at":20,"ended_at":30,"end_state":"app_quit","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#
         )
     }
 
@@ -5664,6 +5667,40 @@ mod tests {
         for id in ["row-a", "row-b", spawned.as_str()] {
             assert!(ids.iter().any(|known| known == id), "{id} not in {ids:?}");
         }
+    }
+
+    /// Read on every system, so that a Windows folder is not only tested there.
+    #[test]
+    fn a_folder_keeps_its_spelling_through_the_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = [
+            r"C:\Users\ada\new\repo",
+            r"\\server\share\repo",
+            r"\\?\C:\repo",
+            "/home/ada/a \"quoted\" folder",
+        ];
+        let lines: Vec<String> = folders
+            .iter()
+            .enumerate()
+            .map(|(i, folder)| {
+                let line = legacy_line(&format!("row-{i}"), UUID_1, folder);
+                let row: StoredRow = serde_json::from_str(&line).unwrap();
+                serde_json::to_string(&row).unwrap()
+            })
+            .collect();
+        fs::write(dir.path().join(SESSION_LEDGER_FILE), lines.join("\n")).unwrap();
+
+        let ledger = SessionLedger::open(&dir.path().join(SESSION_LEDGER_DB_FILE));
+        let state = ledger.state.read().unwrap();
+        let kept: Vec<(&str, &str)> = state
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Valid(row) => Some((row.repo_path.as_str(), row.cwd.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kept, folders.map(|folder| (folder, folder)));
     }
 
     /// The import fails as a whole (the path is a folder): this run is saved all
