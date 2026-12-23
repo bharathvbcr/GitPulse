@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { DETACHED_STATUS, ENDING_STATUS } from "./detachedSessions";
-import { sessionCountLabel, sessionStatusLabel } from "./sessionList";
+import { sessionCountLabel, sessionListCommand, sessionListNotice, sessionStatusLabel } from "./sessionList";
 
 describe("sessionCountLabel", () => {
   it("names the open sessions and the limit", () => {
@@ -19,5 +19,20 @@ describe("sessionStatusLabel", () => {
     expect(sessionStatusLabel(ENDING_STATUS)).toBe(ENDING_STATUS);
     expect(sessionStatusLabel("idle")).toBe("Idle");
     expect(sessionStatusLabel("   ")).toBe("Unknown");
+  });
+});
+
+describe("session list words and keys", () => {
+  it.each([
+    [0, 0, 0, "No terminal sessions are open."],
+    [2, 0, 1, "No sessions match."],
+    [2, 2, 0, "No session is running."],
+    [2, 2, 1, null],
+  ])("with %i open, %i shown and %i live says %s", (total, shown, live, notice) => {
+    expect(sessionListNotice(total, shown, live)).toBe(notice);
+  });
+
+  it("maps only the list's keys to commands", () => {
+    expect(["ArrowDown", "ArrowUp", "Enter", "Escape", "a"].map(sessionListCommand)).toEqual(["down", "up", "enter", "escape", "none"]);
   });
 });

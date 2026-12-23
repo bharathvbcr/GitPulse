@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { get } from "svelte/store";
 import {
   DEFAULT_KEYS,
   KEYMAP_ACTION_EVENT,
+  chordForAction,
   chordToKeyTokens,
   detectKeybindingConflicts,
   dispatchKeymapSurfaceAction,
@@ -401,5 +403,36 @@ describe("keymapStore (Primary, decoupled)", () => {
     expect(migrated.migratedCount).toBe(2);
     expect(migrated.keys.global["⌘J"]).toBe("palette.open");
     expect(migrated.keys.global["Ctrl+Shift+9"]).toBe("view.code");
+  });
+});
+
+describe("action chords", () => {
+  const read = () => get(keymapStore);
+
+  it("resets one rebound action to its catalog chord and leaves others alone", () => {
+    const original = chordForAction(read(), "global", "agent.next_urgent", "macos");
+    expect(original).not.toBeNull();
+    keymapStore.rebindAction("global", "agent.next_urgent", "CmdOrCtrl+Alt+9");
+    expect(chordForAction(read(), "global", "agent.next_urgent", "macos")).toBe("CmdOrCtrl+Alt+9");
+    keymapStore.resetActionToDefault("no.such.action");
+    expect(chordForAction(read(), "global", "agent.next_urgent", "macos")).toBe("CmdOrCtrl+Alt+9");
+    keymapStore.resetActionToDefault("agent.next_urgent");
+    expect(chordForAction(read(), "global", "agent.next_urgent", "macos")).toBe(original);
+  });
+
+  it("answers null for an action no scope binds", () => {
+    expect(chordForAction(read(), "diff", "no.such.action", "linux")).toBeNull();
+  });
+
+  it("adds new catalog defaults to a stored keymap without overriding the user's chord", async () => {
+    const stored = JSON.stringify({ preset: "default", keys: { global: { "CmdOrCtrl+Alt+9": "agent.next_urgent" }, diff: {} } });
+    vi.stubGlobal("localStorage", { getItem: (key: string) => (key === "waylode.keymap.v1" ? stored : null), setItem: () => {}, removeItem: () => {} });
+    vi.resetModules();
+    const fresh = await import("./keymapStore");
+    const keys = get(fresh.keymapStore).keys.global;
+    expect(keys["CmdOrCtrl+Alt+9"]).toBe("agent.next_urgent");
+    expect(Object.values(keys).filter((action) => action === "agent.next_urgent")).toHaveLength(1);
+    expect(Object.keys(keys).length).toBeGreaterThan(1);
+    vi.unstubAllGlobals();
   });
 });
