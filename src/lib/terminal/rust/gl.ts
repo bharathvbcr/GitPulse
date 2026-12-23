@@ -169,6 +169,7 @@ export interface GlRenderer {
   draw(frame: Frame): void;
   /** The context is gone: stop asking for one that `restore` brings back. */
   forget(): void;
+  isLost(): boolean;
   /** Bytes of GPU memory asked for: instances, atlas pages. */
   gpuBytes(): number;
   /** Gives the GPU memory back. `restore` asks for the context again; the canvas then fires `webglcontextrestored`. */
@@ -378,6 +379,7 @@ export function createGlRenderer(canvas: OffscreenCanvas | HTMLCanvasElement): G
       return bufferBytes + (mask ? atlas : 0) + (ink ? atlas * 4 : 0);
     },
     forget() { gone = true; },
+    isLost: () => gl.isContextLost(),
     dispose() { lose?.loseContext(); },
     restore() { lose?.restoreContext(); },
   };

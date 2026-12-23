@@ -151,8 +151,10 @@ describe("a lost context", () => {
     expect([gl.lost, gl.buffered]).toEqual([true, []]);
     await Promise.resolve();
     renderer.forget();
+    expect(renderer.isLost()).toBe(true);
     renderer.restore();
-    expect(gl.lost).toBe(false);
+    await Promise.resolve();
+    expect([gl.lost, renderer.isLost()]).toEqual([false, false]);
     renderer.draw(frame());
     expect(gl.buffered).toEqual([]);
   });

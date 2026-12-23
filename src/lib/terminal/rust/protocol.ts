@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * What the page and the terminal worker say to each other. One worker draws
- * every Rust terminal in the window, so each message names its pane.
+ * What the page and a terminal worker say to each other. One worker draws
+ * several terminals, so each message names its pane.
  *
  * Everything that ends as bytes for the program (keys, paste, text, mouse,
  * replies) goes through the worker's one queue and comes back as `data`, in

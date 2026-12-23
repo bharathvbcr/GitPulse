@@ -20,6 +20,7 @@ class FakeWorker {
 
 const healthy = (worker: FakeWorker, message: ToWorker) => { if (message.t === "ping") worker.say({ t: "pong", id: null }); };
 const clear = (id: number) => ({ t: "clear", id }) as ToWorker;
+const close = (id: number) => ({ t: "close", id }) as ToWorker;
 /** Longer than the watch needs from any point: one pause, then a full run of silent checks. */
 const TOO_LONG = (STUCK_STEPS + 2) * WATCH_STEP_MS;
 
@@ -93,8 +94,8 @@ describe("the terminals' worker", () => {
     expect(slow()).toEqual([[true], [true]]);
     FakeWorker.made[0].say({ t: "pong", id: null });
     expect(slow()).toEqual([[true, false], [true, false]]);
-    giveUp();
-    giveUp();
+    giveUp(1);
+    giveUp(1);
     expect(failures().map((list) => list.length)).toEqual([1, 1]);
     // A worker that comes back late finds nobody: it is gone, and nothing it says is heard.
     expect(FakeWorker.made[0].terminated).toBe(true);
@@ -111,5 +112,59 @@ describe("the terminals' worker", () => {
     hidden = false;
     await vi.advanceTimersByTimeAsync(TOO_LONG);
     expect(failures().map((list) => list.length)).toEqual([1, 1]);
+  });
+});
+
+describe("more terminals than one worker can draw", () => {
+  /** Opens terminals `1..count`; which worker got what, and what each terminal was told. */
+  async function many(count: number) {
+    vi.resetModules();
+    const { terminalPort, giveUpRustEngine, rustTerminalRefusal } = await import("./connection");
+    const got = new Map<FakeWorker, number[]>();
+    FakeWorker.answers = (worker, message) => { healthy(worker, message); if (message.t === "clear") got.set(worker, [...(got.get(worker) ?? []), message.id]); };
+    const told = new Map<number, string[]>();
+    const open = (id: number) => { told.set(id, []); terminalPort.listen(id, (message) => { if (message.t === "failed") told.get(id)!.push(message.reason); }); terminalPort.post(clear(id)); };
+    for (let id = 1; id <= count; id += 1) open(id);
+    return { open, port: terminalPort, giveUp: giveUpRustEngine, refusal: rustTerminalRefusal, got: () => FakeWorker.made.map((worker) => got.get(worker) ?? []), failed: () => [...told].filter(([, list]) => list.length > 0).map(([id]) => id) };
+  }
+
+  it("are drawn by another one: no worker ever has a fifth, which would take the first one's picture away", async () => {
+    const { got } = await many(9);
+    expect(got()).toEqual([[1, 2, 3, 4], [5, 6, 7, 8], [9]]);
+  });
+
+  it("take the place of a closed one, and a terminal stays with its worker", async () => {
+    const { port, open, got } = await many(5);
+    port.post(close(2));
+    open(6);
+    port.post(clear(5));
+    // Whatever is still posted for the closed one goes nowhere, and takes no place.
+    port.post(clear(2));
+    expect(got()).toEqual([[1, 2, 3, 4, 6], [5, 5]]);
+  });
+
+  it("leave one worker running when they are closed", async () => {
+    const { port } = await many(9);
+    for (let id = 9; id > 0; id -= 1) port.post(close(id));
+    expect(FakeWorker.made.map((worker) => worker.terminated)).toEqual([false, true, true]);
+  });
+
+  it("go on when another worker ends; those opened afterwards are told", async () => {
+    const { open, port, got, failed, refusal } = await many(6);
+    FakeWorker.made[0].onerror?.({ message: "out of memory" });
+    expect(failed()).toEqual([1, 2, 3, 4]);
+    port.post(clear(5));
+    expect(got()[1]).toEqual([5, 6, 5]);
+    expect(refusal()).toMatch(/out of memory/);
+    open(7);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failed()).toEqual([1, 2, 3, 4, 7]);
+    expect(FakeWorker.made).toHaveLength(2);
+  });
+
+  it("are given up by the reader only where nothing answers", async () => {
+    const { giveUp, failed } = await many(6);
+    giveUp(5);
+    expect(failed()).toEqual([5, 6]);
   });
 });

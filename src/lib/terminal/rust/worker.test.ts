@@ -241,6 +241,105 @@ describe("losing the drawing", () => {
   });
 });
 
+describe("a context that does not come back", () => {
+  const second = () => vi.advanceTimersByTime(1_000);
+  const given = [{ id: 1, alive: true, reason: expect.stringMatching(/did not give it back/) }];
+
+  it("is given up after five seconds, once, with the screen still there to be handed over", async () => {
+    const t = await start();
+    holdTime();
+    const canvas = t.open();
+    t.write("text");
+    canvas.gl!.lose();
+    await Promise.resolve();
+    for (let i = 0; i < 4; i += 1) second();
+    vi.advanceTimersByTime(999);
+    expect(t.of("failed")).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(t.of("failed")).toMatchObject(given);
+    for (let i = 0; i < 20; i += 1) second();
+    expect(t.of("failed")).toHaveLength(1);
+    expect((await t.rows())[0]).toBe("text");
+  });
+
+  it("is the first one's when a worker is given a fifth terminal: that one says so instead of standing still", async () => {
+    const t = await start();
+    holdTime();
+    const canvases = [1, 2, 3, 4, 5].map((id) => t.open(id));
+    await Promise.resolve();
+    expect(canvases.map((one) => one.gl!.lost)).toEqual([true, false, false, false, false]);
+    for (let i = 0; i < 5; i += 1) second();
+    expect(t.of("failed")).toMatchObject(given);
+  });
+
+  it("is waited for only while the terminal is shown", async () => {
+    const t = await start();
+    holdTime();
+    const canvas = t.open();
+    canvas.gl!.lose();
+    await Promise.resolve();
+    t.tell({ t: "shown", id: 1, shown: false });
+    vi.advanceTimersByTime(20_000);
+    expect(t.of("failed")).toEqual([]);
+    t.tell({ t: "shown", id: 1, shown: true });
+    for (let i = 0; i < 5; i += 1) second();
+    expect(t.of("failed")).toMatchObject(given);
+  });
+
+  it("when a terminal is shown again after it gave it away is given up as well", async () => {
+    const t = await start();
+    holdTime();
+    const canvas = t.open();
+    t.tell({ t: "shown", id: 1, shown: false });
+    vi.advanceTimersByTime(30_000);
+    await Promise.resolve();
+    canvas.gl!.returns = false;
+    t.tell({ t: "shown", id: 1, shown: true });
+    for (let i = 0; i < 5; i += 1) second();
+    expect(t.of("failed")).toMatchObject(given);
+  });
+
+  it("because it was asked for too early is asked for again: shown in the moment it was given away", async () => {
+    const t = await start();
+    holdTime();
+    const canvas = t.open();
+    t.write("text");
+    t.tell({ t: "shown", id: 1, shown: false });
+    vi.advanceTimersByTime(30_000);
+    // The browser has not said yet that it is lost.
+    t.tell({ t: "shown", id: 1, shown: true });
+    await Promise.resolve();
+    vi.advanceTimersByTime(0);
+    await Promise.resolve();
+    expect([canvas.gl!.lost, canvas.gl!.refused]).toEqual([false, 0]);
+    t.tell({ t: "beat", id: null });
+    expect(screen(canvas.gl!)[0]).toBe("text");
+    for (let i = 0; i < 10; i += 1) second();
+    expect(t.of("failed")).toEqual([]);
+  });
+
+  it("before the terminal is closed is given away again when it does, and the closed terminal is left alone", async () => {
+    const used: number[] = [];
+    let closedAt = 0;
+    const t = await start({ replaced: (real) => ({
+      pane_close: (pane) => { closedAt = pane; real.pane_close(pane); },
+      pane_invalidate: (pane) => { if (pane === closedAt) used.push(pane); real.pane_invalidate(pane); },
+    }) });
+    holdTime();
+    const canvas = t.open();
+    t.tell({ t: "shown", id: 1, shown: false });
+    vi.advanceTimersByTime(30_000);
+    await Promise.resolve();
+    t.tell({ t: "shown", id: 1, shown: true });
+    t.tell({ t: "close", id: 1 });
+    const drawn = canvas.gl!.draws.length;
+    await Promise.resolve();
+    expect(closedAt).toBeGreaterThan(0);
+    expect(used).toEqual([]);
+    expect([canvas.gl!.lost, canvas.gl!.draws.length]).toEqual([true, drawn]);
+  });
+});
+
 describe("a hidden terminal", () => {
   it("gives its context back after half a minute, reads on, and is whole when it is shown again", async () => {
     const t = await start();
@@ -306,12 +405,34 @@ describe("a failure", () => {
     expect(t.of("ack").map((m) => m.id)).toEqual([1]);
   });
 
+  it("closes the terminal: it gives its context back, and is neither drawn nor heard of again", async () => {
+    const t = await start({ beats: false });
+    holdTime();
+    const [canvas, other] = [t.open(1), t.open(2)];
+    t.write("\x1b[?2026hheld", 1);
+    t.tell({ t: "font", id: 1, font: { ...FONT, size: 0 } });
+    expect(t.of("failed")).toMatchObject([{ id: 1, alive: false }]);
+    expect(canvas.gl!.lost).toBe(true);
+    const drawn = passes(canvas);
+    t.said.length = 0;
+    // It was waiting to be drawn when it failed.
+    for (let i = 0; i < 5; i += 1) { t.tell({ t: "beat", id: null }); vi.advanceTimersByTime(1_000); }
+    t.tell({ t: "close", id: 1 });
+    expect(passes(canvas)).toBe(drawn);
+    expect(t.said.filter((m) => "id" in m && m.id === 1)).toEqual([]);
+    expect(passes(other)).toBeGreaterThan(0);
+  });
+
   it("of the module is everybody's", async () => {
     // Reading a terminal at the end of memory is an access out of bounds.
     const t = await start({ replaced: (real) => ({ pane_frame: (_pane, now) => real.pane_frame(-64, now) }) });
     t.open(1);
     await until(() => t.of("failed").length > 0);
     expect(t.of("failed")).toMatchObject([{ id: null, alive: false, reason: expect.stringMatching(/^RuntimeError/) }]);
+    // Until the page ends the worker nothing more is done in that memory.
+    t.write("more");
+    t.tell({ t: "close", id: 1 });
+    expect([t.acked(), t.of("failed").length]).toEqual([[], 1]);
   });
 });
 

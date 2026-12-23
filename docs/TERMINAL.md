@@ -440,9 +440,11 @@ shown, and does nothing, off macOS.
 ## The two engines
 
 A terminal runs on the Rust engine (`crates/waylode-term`, compiled to
-WebAssembly) by default. One worker per window (`src/lib/terminal/rust/worker.ts`)
-parses the output, keeps the history and draws every Rust terminal with WebGL2 on
-an `OffscreenCanvas`. The page forwards keys, pointer and output
+WebAssembly) by default. A worker (`src/lib/terminal/rust/worker.ts`) parses the
+output, keeps the history and draws with WebGL2 on an `OffscreenCanvas`, for four
+terminals at most: Chromium and WebKit let a worker have four WebGL contexts, and
+a fifth would take the first one's away. `connection.ts` starts another worker for
+the next four. A terminal keeps its place until it is closed, also while hidden. The page forwards keys, pointer and output
 (`rustTerminal.ts`) and mirrors what the rest of the app reads. xterm.js is the
 standard engine, and the one a terminal gets when
 
@@ -460,15 +462,20 @@ content. `data-engine` on
 
 **When the engine fails.** An engine that can still answer hands over its screen
 and whole history. One that crashed cannot, nor one that stopped answering. The
-page asks it once a second while it is used (`answerWatch.ts`), and counts only
-silence while the window is visible and the page itself is running:
+page asks each worker once a second while it is used (`answerWatch.ts`), and counts
+only silence while the window is visible and the page itself is running. A worker
+that is given up takes its own terminals with it; the others go on, and terminals
+opened later get xterm.js:
 
 - never a word since it was started: given up after 4 seconds. Nothing is lost;
 - silent for 3 seconds after it had worked: the terminal says so and offers
   **Switch engine**;
 - silent for 15 seconds: given up.
 
-The view then detaches and attaches again, and the terminal host replays what it
+A terminal whose WebGL context is taken away and does not come back within 5 seconds
+of being shown hands over as well, with its screen, history and input.
+
+After a crash or silence the view detaches and attaches again, and the terminal host replays what it
 keeps, the newest 512 KiB of output. Older history is gone. Two sessions get
 nothing back, and the terminal says that earlier output is gone: one that has
 ended, which the host has forgotten, and one on a runner
@@ -479,11 +486,11 @@ stopped, and how many keystrokes and pastes may not have reached the program:
 every one is numbered and answered, and none is sent a second time. Clipboard writes
 (OSC 52) and frame probes (OSC 7700) in replayed output, here and after a reload,
 are not done again, except in the Rust engine in an update the replay ends in the
-middle of. A trap in the WebAssembly module gives up every Rust terminal of the
-window, because the module's stack is not unwound by one. Windows that are open stay
-on xterm.js until they are reloaded.
+middle of. A trap in the WebAssembly module gives up every terminal of that worker,
+because the module's stack is not unwound by one. After any of these, new terminals
+in the window are opened on xterm.js until it is reloaded.
 
-**What one terminal may cost the others.** They share the worker and the module's
+**What one terminal may cost the others.** Up to four share a worker and the module's
 memory. Output that asks for much work, such as a character repeated over the whole
 screen, is taken in steps, and keys, pastes and the other terminals have their turn
 in between; what depends on all output (reading rows,

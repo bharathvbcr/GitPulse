@@ -529,6 +529,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const { results, check, stopped } = createChecks();
         try {
           // Said first, so that no run on another engine passes for one on this.
+          await settled(() => visible("[data-terminal-session]").length > 0, 5000);
           if (rustEngine) check("the terminals of this run are drawn by the Rust engine", () => visible("[data-terminal-session]")[0]?.dataset.engine === "rust", () => visible("[data-terminal-session]")[0]?.dataset.engine);
           if (fallback) {
             const { terminalEngineStatus, describeTerminalEngines } = await import("../src/lib/terminal/engineStatus.ts");
@@ -5630,7 +5631,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           sessions.delete("loss-ended");
           await emitExit("loss-ended", { exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false });
           await until(() => times("loss-1 on rust"), 3000);
-          if (!neverRuns) check("both terminals run on the Rust engine", () => shown.every(Boolean) && pane().dataset.engine === "rust" && terminalWorkers.length === 1, () => JSON.stringify({ shown, engine: pane()?.dataset.engine, workers: terminalWorkers.length, text: text() }));
+          if (!neverRuns) check("both terminals run on the Rust engine", () => shown.every(Boolean) && pane().dataset.engine === "rust" && terminalWorkers.length > 0, () => JSON.stringify({ shown, engine: pane()?.dataset.engine, workers: terminalWorkers.length, text: text() }));
           let named = "";
           if (loss === "crash") {
             printTo("loss-1", "\x1b]8;;https://left.example/\x07pointed at\x1b]8;;\x07\r\n");
@@ -5640,8 +5641,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             named = footer();
           }
           const before = { spawned: report.spawned, killed: report.killed, writes: report.writes };
-          if (loss === "crash") terminalWorkers[0].dispatchEvent(new ErrorEvent("error", { message: "the module crashed" }));
-          else terminalWorkers[0].postMessage("lose");
+          // All of them: which one draws these terminals depends on what the sections before left open.
+          for (const one of terminalWorkers) {
+            if (loss === "crash") one.dispatchEvent(new ErrorEvent("error", { message: "the module crashed" }));
+            else one.postMessage("lose");
+          }
           for (const id of ids.slice(0, 2)) printTo(id, `${id} into the silence\r\n`);
           const type = (key) => pane().querySelector("textarea.xterm-helper-textarea").dispatchEvent(new KeyboardEvent("keydown", { key, code: key, bubbles: true, cancelable: true }));
           if (loss === "hang") {
@@ -5685,6 +5689,114 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("the reason is kept for Settings", () => ({ hang: /you switched/, mute: /did not answer for 4 seconds/, trap: /RuntimeError/, crash: /the module crashed/, refused: /refused by the policy/ })[loss].test(get(terminalEngineStatus).fallback ?? ""), () => JSON.stringify(get(terminalEngineStatus)));
         } catch (error) {
           stopped(error);
+        }
+        return results;
+      }
+
+      /**
+       * More terminals than one worker may have WebGL contexts for. Hidden ones count: they keep theirs for half a minute,
+       * and ask for it again when they are shown. Read from the pixels, as a terminal without its context still takes output.
+       */
+      async function runManyTerminals() {
+        const { results, check, stopped } = createChecks();
+        const limitBefore = currentSessionLimit();
+        try {
+          const REPO = "/fixture/Many", ids = Array.from({ length: 8 }, (_, i) => `many-${i + 1}`);
+          const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return !!predicate(); };
+          setTerminalSessionLimit(limitBefore + 16);
+          interfaceStore.setTerminalGpu(true);
+          ids.forEach((id) => { sessions.set(id, REPO); detachedIds.add(id); rings.set(id, `${id} before the view\r\n`); });
+          localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip: {
+            activeId: "t1", order: ids.map((_, i) => `t${i + 1}`), leaves: Object.fromEntries(ids.map((id, i) => [`t${i + 1}`, { launcher: "shell", slotIndex: i, backendSessionId: id }])),
+          } }));
+          const { adoptDetachedSessions } = await import("../src/lib/terminal/detachedSessions.ts");
+          await adoptDetachedSessions();
+          await repoStore.openRepo(REPO);
+          repoStore.setTerminalOpen(true);
+          const pane = () => visible("[data-terminal-session]")[0];
+          const text = () => visible(".xterm-rows > div").map((row) => row.textContent.trimEnd()).join("\n");
+          const tabOf = (id) => {
+            const saved = JSON.parse(localStorage.getItem(`gitpulse.terminal.splitLayout:${REPO}`) ?? "null");
+            const tab = Object.entries(saved?.strip?.leaves ?? {}).find(([, leaf]) => leaf?.backendSessionId === id)?.[0];
+            return tab ? document.getElementById(`terminal-tab-${tab}`) : null;
+          };
+          const show = async (id) => { await until(() => tabOf(id), 5000); tabOf(id).click(); return until(() => text().includes(`${id} before the view`), 8000); };
+          /** Pixels of the pane's canvas that are not its background, which is left clear. */
+          const ink = () => {
+            const source = pane()?.querySelector("canvas");
+            if (!source?.width) return 0;
+            const copy = Object.assign(document.createElement("canvas"), { width: source.width, height: source.height });
+            const pen = copy.getContext("2d", { willReadFrequently: true });
+            pen.drawImage(source, 0, 0);
+            const { data } = pen.getImageData(0, 0, copy.width, copy.height);
+            let count = 0;
+            for (let i = 3; i < data.length; i += 4) if (data[i] > 64) count += 1;
+            return count;
+          };
+          let round = 0;
+          /** Shows each terminal in turn and prints a full screen to it, dark and light by turns: those whose picture did not get it. */
+          const standing = async (some) => {
+            round += 1;
+            const still = [];
+            for (const id of some) {
+              const shown = await show(id);
+              await until(() => ink() > 0, 3000);
+              const before = ink();
+              printTo(id, `\x1b[2J\x1b[H${id} before the view, round ${round}${`\r\n${(round % 2 ? "M" : ".").repeat(38)}`.repeat(5)}`);
+              const drawn = await until(() => round % 2 ? ink() > before * 1.3 : ink() < before * 0.7, 3000);
+              if (!shown || !drawn || pane().dataset.engine !== "rust") still.push([id, shown, drawn, pane()?.dataset.engine, before, ink()]);
+            }
+            return still;
+          };
+          const five = await standing(ids.slice(0, 5));
+          const again = await standing(ids.slice(0, 5));
+          check("five terminals each show what is printed next, also when the first ones are shown again", () => five.length === 0 && again.length === 0, () => JSON.stringify({ five, again }));
+          const eight = [...await standing(ids), ...await standing(ids)];
+          check("so do eight", () => eight.length === 0, () => JSON.stringify(eight));
+          // Hidden for half a minute, a terminal gives its context back.
+          await wait(32000);
+          const parked = [...await standing(ids), ...await standing(ids)];
+          check("and eight that were hidden for longer than half a minute", () => parked.length === 0, () => JSON.stringify(parked));
+
+          // The browser takes the contexts away and gives none back.
+          await show("many-1");
+          await until(() => text().includes("round"), 3000);
+          for (let i = 0; i < 60; i += 1) printTo("many-1", `\r\nhistory ${i}`);
+          printTo("many-1", "\r\nlast line $ ");
+          await until(() => text().includes("last line"), 3000);
+          const { Terminal: XTerm } = await import("@xterm/xterm");
+          const xterms = [];
+          const openXterm = XTerm.prototype.open;
+          XTerm.prototype.open = function (...args) { xterms.push(this); return openXterm.apply(this, args); };
+          written = [];
+          const lostAt = performance.now();
+          for (const one of terminalWorkers) one.postMessage("lose contexts");
+          await wait(500);
+          const type = (key) => pane().querySelector("textarea.xterm-helper-textarea").dispatchEvent(new KeyboardEvent("keydown", { key, code: key, keyCode: { ArrowUp: 38, Enter: 13 }[key], bubbles: true, cancelable: true }));
+          type("ArrowUp");
+          printTo("many-1", "said while it was lost");
+          const went = await until(() => pane().dataset.engine === "xterm", 12000);
+          const after = Math.round(performance.now() - lostAt);
+          await until(() => xterms.some((one) => one.element?.getClientRects().length), 3000);
+          type("Enter");
+          await wait(500);
+          const buffer = xterms.find((one) => one.element?.getClientRects().length)?.buffer.active;
+          const rows = Array.from({ length: buffer?.length ?? 0 }, (_, y) => buffer.getLine(y)?.translateToString(true) ?? "");
+          check("a terminal whose context is taken away for good goes on in xterm within seconds", () => went && after < 10000, () => JSON.stringify({ after, engine: pane()?.dataset.engine }));
+          check("with its whole history, each line once, and what was printed meanwhile", () => Array.from({ length: 60 }, (_, i) => `history ${i}`).every((line) => rows.filter((row) => row === line).length === 1)
+            && rows.filter((row) => row.endsWith("$ said while it was lost")).length === 1 && rows.some((row) => row.includes("many-1 before the view")), () => JSON.stringify(rows.slice(-8)));
+          check("and what was typed reached the program, once and in order", () => /^\x1b[[O]A\r$/.test(written.join("")), () => JSON.stringify(written));
+          XTerm.prototype.open = openXterm;
+          const spawned = report.spawned;
+          button("New Shell session").click();
+          const opened = await until(() => report.spawned > spawned && pane()?.dataset.engine === "rust" && ink() > 0, 8000);
+          check("a terminal opened after that is drawn by the Rust engine again", () => opened, () => JSON.stringify([report.spawned - spawned, pane()?.dataset.engine, ink()]));
+          // The section after this one types into the terminal that was written to last.
+          lastWriteId = `fixture-${report.spawned}`;
+        } catch (error) {
+          stopped(error);
+        } finally {
+          setTerminalSessionLimit(limitBefore);
         }
         return results;
       }
@@ -5749,6 +5861,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const lossOnly = await runEngineLoss();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: lossOnly, errors: report.errors, diagnostics: "only=loss" }));
           if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else if (params.get("only") === "many") {
+          const manyOnly = await runManyTerminals();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: manyOnly, errors: report.errors, diagnostics: "only=many" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         } else if (params.get("only") === "warm") {
           const warmOnly = await runWarm();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: warmOnly, errors: report.errors, diagnostics: "only=warm" }));
@@ -5771,8 +5887,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const composer = drain.length && drain.every((row) => row.pass) ? await timed("composer", runComposer) : [];
         const first = composer.length && composer.every((row) => row.pass) ? await timed("first", runFirstCommand) : [];
         const zoom = first.length && first.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
-        const loss = rustEngine && zoom.results.length && zoom.results.every((row) => row.pass) ? await timed("loss", runEngineLoss) : [];
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...first, ...zoom.results, ...loss];
+        const many = rustEngine && zoom.results.length && zoom.results.every((row) => row.pass) ? await timed("many", runManyTerminals) : [];
+        const loss = many.length && many.every((row) => row.pass) ? await timed("loss", runEngineLoss) : [];
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...first, ...zoom.results, ...many, ...loss];
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null} (clock moved ${report.calmJumpMs ?? 0} ms); widen ${JSON.stringify(report.widen ?? null)}; section ms ${JSON.stringify(stageMs)}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: [...report.errors, ...zoom.errors], diagnostics: `${diagnostics}${zoom.diagnostics ? `; winzoom ${zoom.diagnostics}` : ""}` }));
         await flushProgress();

@@ -165,8 +165,16 @@ export class FakeGl {
   private scissor: number[] | null = null;
   private scissorBox: number[] = [];
   private restorable = false;
+  private returning = false;
+  /** Whether the browser gives a context back that it is asked for. */
+  returns = true;
+  /** Asked for when it could not be had: a browser refuses that, and forgets it. */
+  refused = 0;
+  /** The contexts that are not lost, oldest first. A browser lets a worker have four. */
+  static readonly living: FakeGl[] = [];
   readonly context: WebGL2RenderingContext;
   constructor(private readonly canvas: FakeCanvas, extension: boolean) {
+    this.live();
     const calls: Record<string, unknown> = {
       isContextLost: () => this.lost,
       getExtension: () => (extension ? { loseContext: () => this.lose(), restoreContext: () => this.restore() } : null),
@@ -210,15 +218,27 @@ export class FakeGl {
   lose() {
     if (this.lost) return;
     this.lost = true;
+    FakeGl.living.splice(FakeGl.living.indexOf(this), 1);
     // Nothing it held comes back with the context.
     this.textures.length = 0;
     this.memory = new Uint8Array();
     queueMicrotask(() => { this.restorable = this.canvas.fire("webglcontextlost").defaultPrevented; });
   }
+  /** It is lost until just before the event that says it is back. */
   restore() {
-    if (!this.lost || !this.restorable) return;
-    this.lost = this.restorable = false;
-    queueMicrotask(() => { this.canvas.fire("webglcontextrestored"); });
+    if (!this.lost || !this.restorable) { this.refused += 1; return; }
+    if (this.returning || !this.returns) return;
+    this.returning = true;
+    queueMicrotask(() => {
+      this.lost = this.restorable = this.returning = false;
+      this.live();
+      this.canvas.fire("webglcontextrestored");
+    });
+  }
+  /** One too many takes the oldest one's away. */
+  private live() {
+    FakeGl.living.push(this);
+    if (FakeGl.living.length > 4) FakeGl.living[0].lose();
   }
 }
 
@@ -241,6 +261,7 @@ export function installPage(devicePixelRatio = 1): FakeTarget {
   GlyphContext.made.length = 0;
   GlyphContext.ink = () => [[255, 255, 255, 255]];
   FakeCanvas.webgl = "yes";
+  FakeGl.living.length = 0;
   for (const [name, value] of Object.entries({
     window, devicePixelRatio, document: { createElement: (tag: string) => new FakeElement(tag) },
     Element: FakeElement, Node: FakeElement, MouseEvent: FakeMouseEvent, WheelEvent: FakeWheelEvent, OffscreenCanvas: FakeCanvas,

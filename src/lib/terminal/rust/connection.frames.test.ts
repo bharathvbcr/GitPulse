@@ -20,6 +20,7 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 it("a beat the worker asks for is sent back in the page's next frame, not before", async () => {
   const { terminalPort } = await import("./connection");
+  terminalPort.listen(1, () => {});
   terminalPort.post({ t: "clear", id: 1 });
   const [worker] = made;
   const beats = () => worker.got.filter((message) => message.t === "beat").length;

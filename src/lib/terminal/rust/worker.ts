@@ -23,6 +23,13 @@ const PARK_AFTER_MS = 30_000;
 /** Contexts lost within the window before the pane gives up and the page falls back. */
 const LOSS_LIMIT = 3;
 const LOSS_WINDOW_MS = 60_000;
+/**
+ * How long a context may take to come back before the pane gives up. After a crash of the graphics process
+ * it takes about a second; one that was taken for another may never come. In steps, so that a machine that
+ * slept meanwhile does not wake up to the end of it.
+ */
+const BACK_STEPS = 5;
+const BACK_STEP_MS = 1_000;
 
 /** A beat this late means the page is busy or hidden: draw without it. */
 const BEAT_LATE_MS = 40;
@@ -59,6 +66,12 @@ class Pane {
   private park: ReturnType<typeof setTimeout> | undefined;
   private wake: ReturnType<typeof setTimeout> | undefined;
   private losses: number[] = [];
+  /** Whether its context is lost and the browser has said so: only then can it be asked for again. */
+  private gone = false;
+  /** Whether the loss that comes next is the pane's own doing. */
+  private gaveBack = false;
+  private waitingForContext: ReturnType<typeof setTimeout> | undefined;
+  private closed = false;
   private sent = "";
   drawnAt = -Infinity;
   /** The write whose output is not all taken yet, and what has to wait for it. */
@@ -68,8 +81,9 @@ class Pane {
   finding = 0;
 
   constructor(readonly id: number, readonly engine: Engine, readonly at: number, private readonly canvas: OffscreenCanvas, font: FontSpec) {
-    canvas.addEventListener("webglcontextlost", (event) => { event.preventDefault(); this.lost(); });
-    canvas.addEventListener("webglcontextrestored", () => this.attach());
+    // Without `preventDefault` a context is gone for good, as a closed pane's should be.
+    canvas.addEventListener("webglcontextlost", (event) => { if (!this.closed) { event.preventDefault(); this.lost(); } });
+    canvas.addEventListener("webglcontextrestored", () => this.back());
     this.setFont(font);
     this.attach();
   }
@@ -99,15 +113,31 @@ class Pane {
   setShown(shown: boolean) {
     this.shown = shown;
     clearTimeout(this.park);
-    if (!shown) this.park = setTimeout(() => { this.parked = true; this.gl?.dispose(); }, PARK_AFTER_MS);
-    else if (this.parked) { this.parked = false; this.gl?.restore(); }
-    else schedule(this);
+    if (!shown) {
+      // Nobody misses its picture: the time a context may take is counted from when it is shown again.
+      clearTimeout(this.waitingForContext);
+      this.park = setTimeout(() => {
+        this.parked = true;
+        this.gaveBack = this.gl !== null && !this.gl.isLost();
+        this.gl?.dispose();
+      }, PARK_AFTER_MS);
+      return;
+    }
+    const parked = this.parked;
+    this.parked = false;
+    if (!this.gl?.isLost()) { schedule(this); return; }
+    // Asked for before the browser has said that it is lost, it is refused: then `lost` asks.
+    if (parked && this.gone) this.gl.restore();
+    this.waitForContext();
   }
 
+  /** Ends the pane, also one that failed. Nothing may use its memory in the module after this. */
   close() {
-    clearTimeout(this.park);
-    clearTimeout(this.wake);
-    this.parked = true;
+    if (this.closed) return;
+    this.closed = true;
+    for (const timer of [this.park, this.wake, this.waitingForContext]) clearTimeout(timer);
+    due.delete(this);
+    working.delete(this);
     this.gl?.dispose();
     this.gl = null;
     this.engine.x.pane_close(this.at);
@@ -163,6 +193,14 @@ class Pane {
     else if (next > 0) this.wake = setTimeout(() => schedule(this), next);
   }
 
+  /** The context is there again. One that a closed pane had asked for goes back at once: it counts towards the worker's few. */
+  private back() {
+    if (this.closed) { this.canvas.getContext("webgl2")?.getExtension("WEBGL_lose_context")?.loseContext(); return; }
+    this.gone = false;
+    clearTimeout(this.waitingForContext);
+    this.attach();
+  }
+
   private attach() {
     try {
       this.gl = createGlRenderer(this.canvas);
@@ -176,9 +214,24 @@ class Pane {
     schedule(this);
   }
 
+  /** Gives up when the context stays away. The screen and the history are still here to be handed over. */
+  private waitForContext(steps = BACK_STEPS) {
+    clearTimeout(this.waitingForContext);
+    this.waitingForContext = setTimeout(() => {
+      if (steps > 1) this.waitForContext(steps - 1);
+      else send({ t: "failed", id: this.id, reason: "the GPU took this terminal's drawing away and did not give it back", alive: true });
+    }, BACK_STEP_MS);
+  }
+
   private lost() {
     this.gl?.forget();
+    this.gone = true;
+    const ours = this.gaveBack;
+    this.gaveBack = false;
     if (this.parked) return;
+    // Shown again before this came. It can be asked for once the event is over.
+    if (ours) { setTimeout(() => { if (!this.closed && !this.parked && this.gone) this.gl?.restore(); }); return; }
+    if (this.shown) this.waitForContext();
     const now = performance.now();
     this.losses = this.losses.filter((at) => now - at < LOSS_WINDOW_MS);
     this.losses.push(now);
@@ -204,17 +257,23 @@ function beat() {
   const now = performance.now();
   const batch = [...due];
   due.clear();
-  for (const pane of batch) guard(pane.id, () => pane.draw(now));
+  // One that failed or was closed meanwhile is no longer there to be drawn.
+  for (const pane of batch) if (panes.get(pane.id) === pane) guard(pane.id, () => pane.draw(now));
 }
 
-/**
- * A pane that throws is reported and closed; the others go on. Not after a trap: the module's
- * stack is not unwound by one, so nothing it does for another pane can be trusted.
- */
+/** The module trapped. Its stack is not unwound by that, so nothing it does for any pane can be trusted. */
+let trapped = false;
+
+/** A pane that throws is reported and closed; the others go on. Not after a trap: the page ends the worker. */
 function guard(id: number | null, run: () => void) {
+  if (trapped) return;
   try { run(); } catch (error) {
-    send({ t: "failed", id: error instanceof WebAssembly.RuntimeError ? null : id, reason: String(error), alive: false });
-    if (id !== null) panes.delete(id);
+    trapped = error instanceof WebAssembly.RuntimeError;
+    send({ t: "failed", id: trapped ? null : id, reason: String(error), alive: false });
+    const pane = id === null || trapped ? undefined : panes.get(id);
+    if (!pane) return;
+    panes.delete(pane.id);
+    guard(null, () => pane.close());
   }
 }
 
@@ -270,7 +329,11 @@ function handle(engine: Engine, message: ToWorker, itsTurn = false) {
   const now = performance.now();
   if (message.t === "open") {
     const at = x.pane_open(message.cols, message.rows, message.history);
-    const pane = new Pane(message.id, engine, at, message.canvas, message.font);
+    let pane: Pane;
+    try { pane = new Pane(message.id, engine, at, message.canvas, message.font); } catch (error) {
+      if (!(error instanceof WebAssembly.RuntimeError)) x.pane_close(at);
+      throw error;
+    }
     panes.set(message.id, pane);
     x.pane_theme(at, engine.put(new Uint8Array(message.theme.buffer)));
     x.pane_options(at, message.options, message.history);
@@ -293,7 +356,7 @@ function handle(engine: Engine, message: ToWorker, itsTurn = false) {
       settled(pane);
       schedule(pane);
       return;
-    case "close": panes.delete(id); due.delete(pane); pane.close(); return;
+    case "close": panes.delete(id); pane.close(); return;
     case "resize": x.pane_resize(at, message.cols, message.rows); break;
     case "box": pane.setBox(message.width, message.height); return;
     case "font": pane.setFont(message.font); break;

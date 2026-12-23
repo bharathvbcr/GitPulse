@@ -4297,7 +4297,7 @@
           class="gp-card flex flex-wrap gap-2 items-center text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]"
         >
           <span role="status">The terminal engine isn't answering. Your program keeps running. Switching loses older output.</span>
-          <button type="button" class="gp-btn" data-size="sm" onclick={giveUpRustEngine}>Switch engine</button>
+          <button type="button" class="gp-btn" data-size="sm" onclick={() => { if (term instanceof RustTerminal) giveUpRustEngine(term.id); }}>Switch engine</button>
         </div>
       {/if}
       {#if osc52Asking}

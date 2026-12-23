@@ -150,6 +150,19 @@ export async function workerChecks(host: HTMLElement, report: Check): Promise<st
     term.dispose();
   }
 
+  // A worker may have four WebGL contexts, and each terminal needs one: a fifth took the first one's, which then stood still.
+  for (const count of [5, 8, 16]) {
+    const all = Array.from({ length: count }, () => open(host));
+    await Promise.all(all.map(({ term }) => written(term, "first")));
+    await until(() => all.every(({ term }) => inked(term) > 0));
+    const before = all.map(({ term }) => inked(term));
+    await Promise.all(all.map(({ term }) => written(term, `\r\n${"M".repeat(COLS)}`.repeat(8))));
+    await until(() => all.every(({ term }, i) => inked(term) > before[i] + 0.02));
+    const still = all.flatMap(({ term, failures }, i) => (inked(term) > before[i] + 0.02 && failures.length === 0 ? [] : [[i + 1, failures.join()]]));
+    check(`${count} terminals at once each show what is printed next`, () => still.length === 0, () => ({ still }));
+    for (const { term } of all) term.dispose();
+  }
+
   {
     const { term } = open(host);
     const other = xterm();
