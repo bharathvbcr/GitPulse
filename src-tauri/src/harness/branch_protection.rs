@@ -840,6 +840,7 @@ fn blocked_verdict(target: &str, reason: String, detail_code: &str) -> PolicyVer
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use crate::test_support::git_in;
 
     fn repo_with_ci_toml(ci_toml: &str) -> tempfile::TempDir {
@@ -916,7 +917,9 @@ mod tests {
         assert!(held.contains("not a regular file"), "{held}");
 
         std::fs::remove_file(&ci).unwrap();
-        let made = std::process::Command::new("mkfifo").arg(&ci).status();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&ci)
+            .status_locked();
         assert!(made.unwrap().success());
         let held = lane_hold(root, "feat/free").expect("a pipe nobody writes to");
         assert!(held.contains("not a regular file"), "{held}");
@@ -978,7 +981,7 @@ mod tests {
                 .arg("-C")
                 .arg(at)
                 .args(["show-ref", "--quiet", "--verify", "refs/heads/rel"])
-                .status()
+                .status_locked()
                 .unwrap()
                 .success()
         };
@@ -1009,6 +1012,8 @@ mod tests {
             local.push("git update-ref -d refs/HEADS/rel");
         }
         for command in local {
+            git_in(root, &["branch", "-f", "gone", "trunk"]);
+            git_in(root, &["branch", "-D", "gone"]);
             git_in(root, &["branch", "-f", "rel", "trunk"]);
             git_in(root, &["checkout", "-q", "rel"]);
             git_in(root, &["checkout", "-q", "trunk"]);
