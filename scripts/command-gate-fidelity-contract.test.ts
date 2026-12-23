@@ -87,7 +87,7 @@ const DERIVED_ARGV = Object.freeze({
   cmd_deadbranch_restore: "restore_backup_with_gate authorizes each git branch <name> <sha> from the backup file before the first restore",
   cmd_restack: "engine::stack_restack::apply hands the gate each HostCommand value before it runs that same value; stack_restack_tests pins their forms and compares shown with run",
   cmd_undo_post_land_restack: "GitWriter::plan_moves builds every argv of the move, the ones that put it back included; the gate judges those HostCommand values and BranchMoves::run runs the same ones",
-  cmd_undo_op_snapshot: "GitWriter::undo_op_snapshot_with_gate builds every line it may run (git switch, update-ref --stdin, stash apply, reset) and authorizes all of them before the first change",
+  cmd_undo_op_snapshot: "GitWriter::undo_op_snapshot_with_gate authorizes the CAS git update-ref --stdin (and working-tree reset if HEAD moved) argv before writing any ref",
   cmd_write_file_content: "writes through the sandbox, gated by path not command",
   cmd_create_file: "creates through the sandbox, gated by path not command",
   cmd_discard_changes: "gated by path not command; covered by file-gate-fidelity-contract",

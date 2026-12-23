@@ -355,8 +355,12 @@ pub async fn cmd_undo_op_snapshot(
 ) -> Result<Guarded<crate::engine::OpUndoOutcome>, IpcError> {
     off_thread(move || {
         let fold = VerdictFold::default();
+        // Not marked: its later steps are not judged one by one in this version.
+        let route = crate::harness::host_route::HostRoute::PersonsOwn(
+            crate::harness::host_route::UNDO_IN_APP,
+        );
         let outcome = GitWriter::undo_op_snapshot_with_gate(&repo_path, &plan, &mut |argv| {
-            fold.record(guard_argv(&repo_path, argv)?);
+            fold.record(route.guard(&repo_path, argv)?);
             Ok(())
         })?;
         Ok(Guarded {

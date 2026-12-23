@@ -5638,7 +5638,7 @@ fn build_tools() -> Vec<Value> {
         destructive_tool(
             "waylode_checkpoint_restore",
             "Restore a turn checkpoint or undo a Git op snapshot",
-            "Restore a worktree's tracked tree and index to a refs/gitpulse/turns/... turn checkpoint (recording a pre-restore op snapshot first), list recent refs/gitpulse/ops/* op snapshots (list_op_snapshots: true), or undo a whole op snapshot (op_snapshot_ref), which moves every branch and which Manvi leaves to a person in the Waylode app. Refuses dirty worktrees unless force: true",
+            "Restore a worktree's tracked tree and index to a refs/gitpulse/turns/... turn checkpoint (recording a pre-restore op snapshot first), list recent refs/gitpulse/ops/* op snapshots (list_op_snapshots: true), or undo a whole op snapshot (op_snapshot_ref), which moves every branch and which Manvi refuses. Refuses dirty worktrees unless force: true",
             CheckpointRestoreArgs::properties(),
             &CheckpointRestoreArgs::required(),
             json!({

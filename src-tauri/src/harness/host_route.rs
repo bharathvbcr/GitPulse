@@ -37,7 +37,8 @@ pub(crate) const FORCE_IN_APP: &str =
 /// branches an agent did not name.
 pub(crate) const UNDO_IN_APP: &str =
     "Undoing a whole operation moves every branch back and deletes the ones made since, so only a \
-     person may do it. It can be done in the Waylode app, in the reflog's list of snapshots.";
+     person may do it, and this version of Waylode cannot do it while Manvi is installed. Nothing \
+     was changed.";
 
 /// Permission to tell Manvi that a command is Waylode's own. Its fields are
 /// private and nothing outside this module builds one.

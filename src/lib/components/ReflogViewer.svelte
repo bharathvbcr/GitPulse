@@ -234,7 +234,7 @@
       });
       if ($repoStore.currentPath !== repo) return;
       const outcome = result.output;
-      undoSuccess = `Restored ${plural(outcome.restored_refs, "reference", "references")} from snapshot #${outcome.seq}.${outcome.kept.map((kept) => ` ${kept}.`).join("")}`;
+      undoSuccess = `Restored ${plural(outcome.restored_refs, "reference", "references")} from snapshot #${outcome.seq}.`;
       reviewingOp = null;
       confirmDirty = false;
       await Promise.all([loadOps(), load(), repoStore.refresh(repo)]);
@@ -588,7 +588,7 @@
           <!-- The undo removes these (`cmd_undo_op_snapshot`), and the list above
                holds only the refs the snapshot recorded. -->
           <div class="gp-notice" data-tone="warn" data-testid="op-undo-deletes-notice">
-            Branches and tags created after this snapshot are deleted by the undo. They are not listed above. Waylode keeps the commit of each under refs/gitpulse/backups. Protected and locked-in branches stay, and so do branches that another worktree has checked out.
+            Branches and tags created after this snapshot are deleted by the undo. They are not listed above.
           </div>
           <Checkbox
             checked={confirmDirty}

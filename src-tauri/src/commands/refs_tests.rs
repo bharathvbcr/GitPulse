@@ -124,3 +124,57 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         .expect("query turn.checkpoint.restore event");
     assert!(count >= 1, "expected turn.checkpoint.restore ledger event");
 }
+
+/// A branch moved since a snapshot, and what an undo of that may change.
+#[cfg(unix)]
+fn operation_to_undo() -> (tempfile::TempDir, String, crate::engine::OpUndoPlan) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    crate::test_support::git_in(repo, &["init", "-q", "-b", "main", "."]);
+    crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+    crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+    crate::test_support::git_in(repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    crate::test_support::trust_repo(repo);
+    std::fs::write(repo.join(".git/info/exclude"), ".devcouncil/\n").unwrap();
+    let text = repo.to_str().unwrap().to_string();
+    let snapshot = GitWriter::record_op_snapshot(
+        &text,
+        "git rebase",
+        None,
+        None,
+        &crate::engine::git_writer::OpAsk::default(),
+    )
+    .unwrap();
+    crate::test_support::git_in(repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    crate::test_support::git_in(repo, &["branch", "made-since"]);
+    let plan = GitWriter::prepare_op_undo(&text, snapshot.seq).unwrap();
+    (dir, text, plan)
+}
+
+/// In this version the undo is not marked. Manvi refuses it, nothing has
+/// changed by then, and the answer says that this is a limit and not a rule.
+#[cfg(unix)]
+#[test]
+fn undoing_an_operation_in_the_app_is_refused_before_anything_changes() {
+    use crate::harness::host_route::tests::sent::{
+        recorder_unless, requests, HOST_ACTION, NOT_AN_AGENTS,
+    };
+    let serial = crate::harness::sidecar::test_serial();
+    let (dir, repo, plan) = operation_to_undo();
+    let harness = tempfile::tempdir().unwrap();
+    let _binary = crate::harness::sidecar::bind_test_binary(
+        &serial,
+        recorder_unless(harness.path(), HOST_ACTION, "update-ref", NOT_AN_AGENTS),
+    );
+    let refs = || crate::engine::git_cli::git_text(dir.path(), &["for-each-ref"]).unwrap();
+    let before = refs();
+    let Err(refused) = tauri::async_runtime::block_on(cmd_undo_op_snapshot(repo, plan)) else {
+        panic!("Manvi refused it");
+    };
+    let refused = format!("{refused:?}");
+    assert!(refused.contains("this version of Waylode"), "{refused}");
+    assert_eq!(refs(), before);
+    assert!(requests(harness.path())
+        .iter()
+        .all(|request| request.get("host_argv").is_none()));
+}
