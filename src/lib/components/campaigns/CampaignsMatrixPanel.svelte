@@ -57,6 +57,7 @@
     type ReplayBundleExport,
   } from "../../campaigns/client";
   import { canCancelRace, confirmCancelRace, savedLaneNotes } from "../../campaigns/retiredLanes";
+  import { raceConsentText } from "../../campaigns/raceConsent";
   import type { CompareFiles } from "../../diff/compareTypes";
   import { createListenerTracker } from "../../dom/listenerTracker";
   import { portal } from "../../dom/portal";
@@ -877,7 +878,7 @@
       <textarea class="gp-field-multi min-h-16" placeholder="Shared prompt across all candidate worktrees…" bind:value={racePrompt} aria-label="Race prompt" data-testid="race-prompt-input"></textarea>
       <Checkbox
         label="Run every candidate preapproved for this race"
-        description="Each candidate agent runs without asking before each step; the local command gate still applies. Applies to this race only."
+        description={raceConsentText(raceCandidates)}
         checked={raceConsent}
         testId="race-consent-checkbox"
         onchange={(next) => {

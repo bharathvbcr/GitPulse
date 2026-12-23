@@ -240,6 +240,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
+- Only a person starts or decides a best-of-N race, in the app; over MCP, the daemon and
+  `wl best-of-n`, races can only be listed and compared.
 - **Contained sessions of Grok and raw shells protect more of `.git`.** Git's settings,
   the files they include, the hooks folder they name and the folders above them are
   read-only. On macOS making repositories and worktrees inside the checkout is refused; on

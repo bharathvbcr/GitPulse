@@ -1679,7 +1679,10 @@ fn find_tool<'a>(catalog: &'a [Value], name: &str) -> Result<&'a Value, String> 
     catalog
         .iter()
         .find(|tool| tool["name"] == canonical.as_ref())
-        .ok_or_else(|| format!("unknown tool {name:?}; `waylode-mcp tools` lists them"))
+        .ok_or_else(|| {
+            mcp::person_only_refusal(canonical.as_ref())
+                .unwrap_or_else(|| format!("unknown tool {name:?}; `waylode-mcp tools` lists them"))
+        })
 }
 
 /// A tool runs without `--write` only when it declares itself read-only.
@@ -2854,6 +2857,10 @@ mod cli_tests {
             (&["call"][..], "needs a tool name"),
             (&["call", "--write"], "needs a tool name"),
             (&["call", "waylode_nope"], "unknown tool"),
+            (
+                &["call", "waylode_best_of_n_start", "--write"],
+                "a person starts and decides races",
+            ),
             (&["call", "waylode_status", "--yes"], "unknown option"),
             (&["call", "waylode_status", "repo_path"], "key=value"),
             (&["describe"], "exactly one"),

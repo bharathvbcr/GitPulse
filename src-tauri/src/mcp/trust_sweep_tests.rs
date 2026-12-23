@@ -99,13 +99,6 @@ fn hand_arguments(name: &str) -> Option<Value> {
             "from_peer": "agy:b", "handoff_id": "ho-probe", "status": "blocked", "summary": "probe"
         }),
         "waylode_land_proposals" => json!({ "action": "list" }),
-        "waylode_best_of_n_start" => json!({
-            "candidates": [
-                { "id": "a", "provider": "claude" }, { "id": "b", "provider": "codex" }
-            ],
-            "user_consented_multi_agent": true
-        }),
-        "waylode_best_of_n_record_run" => json!({ "status": "failed" }),
         "waylode_merge_tasks" => json!({
             "into_task_id": "gp-into", "reason": "probe", "sources": [{ "task_id": "gp-from" }]
         }),

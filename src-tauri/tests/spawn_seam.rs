@@ -83,13 +83,6 @@ const ALLOWED: &[(&str, &str)] = &[
          `process::run_bounded_capped`",
     ),
     (
-        "src/engine/best_of_n.rs",
-        "a Best-of-N candidate's agent (`claude` or `codex`): it works for as long as the race \
-         allows, so the coordinator's own candidate timeout ends it, and a gate permit held \
-         meanwhile would starve every git call. `CliCandidateLauncher` only builds the \
-         `Command`; `procguard::spawn` starts it and its `Registration` stops it. Not git",
-    ),
-    (
         "src/terminal/host/client.rs",
         "the terminal host, gitpulse-ptyd: started once, detached in a session \
          of its own, and meant to outlive this process. A gate permit, a \

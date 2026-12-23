@@ -387,6 +387,9 @@ describe("CampaignsMatrixPanel", () => {
     expect(modelInputs).toHaveLength(2);
     const removeButtons = body.match(/<button[^>]*data-testid="remove-candidate-btn"[^>]*>/g) ?? [];
     expect(removeButtons).toHaveLength(2);
+    // The consent box names what it starts, for the candidates on screen.
+    expect(body).toContain("This starts 2 agents at once: 1 × Claude Code and 1 × Codex.");
+    expect(body).toContain("without asking you for permission");
     for (const btn of removeButtons) {
       expect(btn).toContain("disabled");
     }

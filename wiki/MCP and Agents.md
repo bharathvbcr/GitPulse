@@ -1,6 +1,6 @@
 # MCP and Agents
 
-`waylode-mcp` (legacy alias `gitpulse-mcp`) is Waylode's control plane for coding agents. Its read tools (`readOnlyHint: true`) never mutate git or task state: they never check out a branch, write a repository file, or take a task lease. Its writes are strictly restricted to the task-board tools, the `waylode_worktree_*` lifecycle and lane-coordination tools, and the PR/checkpoint/session tools below, all gated behind explicit repository trust (`repository_trust::require`) and the Manvi policy harness (`harness::guard_command` for git mutations). Legacy `gitpulse_*` tool calls canonicalize to `waylode_*` before schema validation, and setting `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the 84 deprecated `gitpulse_*` aliases in `tools/list` when a host requires explicit listing.
+`waylode-mcp` (legacy alias `gitpulse-mcp`) is Waylode's control plane for coding agents. Its read tools (`readOnlyHint: true`) never mutate git or task state: they never check out a branch, write a repository file, or take a task lease. Its writes are strictly restricted to the task-board tools, the `waylode_worktree_*` lifecycle and lane-coordination tools, and the PR/checkpoint/session tools below, all gated behind explicit repository trust (`repository_trust::require`) and the Manvi policy harness (`harness::guard_command` for git mutations). Legacy `gitpulse_*` tool calls canonicalize to `waylode_*` before schema validation, and setting `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the 92 deprecated `gitpulse_*` aliases in `tools/list` when a host requires explicit listing.
 
 It exposes Waylode-owned surfaces (worktrees, ledger, collisions) and selected **DevCouncil** modules (in-process DevMap code graph, task/lease reads). Policy and agent hosting go through **Manvi**, not this server.
 
@@ -119,7 +119,7 @@ One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/GitPu
 
 ## Tools
 
-Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **97 tools** on `main` (`84 waylode_*` + `13 devmap_*`, or 84 with `WAYLODE_MCP_NO_DEVMAP=1`); all 84 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
+Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **105 tools** on `main` (`92 waylode_*` + `13 devmap_*`, or 92 with `WAYLODE_MCP_NO_DEVMAP=1`); all 92 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
 
 | Tool | When |
 | --- | --- |
@@ -187,12 +187,9 @@ It serves no MCP requests (that is `waylode-mcp`'s job) and never takes a lease.
 - `waylode_pr_execute_plan`: Execute a verified PR merge plan with preflight guards.
 - `waylode_set_task_symbols`: Persist structured planned symbol scopes for a task in `dc-store`.
 
-### Headless Best-of-N Race Tools (via `wayloded --listen`)
+### Best-of-N Race Tools (via `wayloded --listen`)
 
-- `waylode_best_of_n_list`: List Best-of-N races for a trusted repository via the headless workspace daemon.
-- `waylode_best_of_n_start`: Start a Best-of-N race across isolated candidate worktrees (`claude` or `codex`, explicit consent required).
-- `waylode_best_of_n_compare`: Compare race candidates using ephemeral quarantined dirty-worktree churn metrics and verification status.
-- `waylode_best_of_n_verify`: Run or re-run the verification command for a race candidate under policy guards.
-- `waylode_best_of_n_promote`: Promote a winning candidate onto the target branch and retire losing candidate worktrees.
-- `waylode_best_of_n_cancel`: Cancel an active race or retry cleanup of unretired losing candidate worktrees.
-- `waylode_best_of_n_record_run`: Record or update a finished external/managed run result for a candidate.
+- `waylode_best_of_n_list`: List a trusted repository's Best-of-N races and their status.
+- `waylode_best_of_n_compare`: Compare a race's candidates, with uncommitted changes and verification status.
+
+A person starts, verifies, promotes and cancels races in Waylode, under **Tasks > Campaigns & Races**. Over MCP, the daemon and `wl best-of-n` those actions are always refused.

@@ -156,7 +156,6 @@ fn round_trip_handshake_capabilities_and_all_rpc_methods() {
         default_repo: Some(PathBuf::from(&repo)),
         ptyd_dir: Some(ptyd_dir),
         max_frame_bytes: MAX_FRAME_BYTES,
-        ..DaemonConfig::default()
     };
 
     let reqs = vec![
@@ -242,7 +241,6 @@ fn rejects_malformed_oversized_unknown_method_and_protocol_mismatch_without_cras
         default_repo: None,
         ptyd_dir: None,
         max_frame_bytes: 256,
-        ..DaemonConfig::default()
     };
 
     let oversized = "x".repeat(300);

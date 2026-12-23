@@ -652,5 +652,4 @@ site | src/sysload/relief_tests.rs | Sleeper::wait_for | 0 | bounded-poll
 # merged with the best-of-n and folder-watch work, 2026-12-22
 site | src/engine/best_of_n.rs | hanging_candidate_subprocess_times_out_terminates_and_marks_failed | 0 | bounded-poll
 site | src/watcher/common_dir_hub.rs | a_worktrees_folder_made_later_is_planned_watched_and_released | 0 | bounded-poll
-site | tests/best_of_n_daemon_and_snapshots.rs | daemon_stdio_ndjson_supports_best_of_n_rpc_lifecycle_with_mock_launcher | 0 | bounded-poll
-site | tests/best_of_n_daemon_and_snapshots.rs | daemon_unix_socket_proxies_best_of_n_and_reports_clear_error_when_unavailable | 0 | bounded-poll
+site | tests/best_of_n_daemon_and_snapshots.rs | daemon_unix_socket_lists_races_and_reports_clear_error_when_unavailable | 0 | bounded-poll

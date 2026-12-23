@@ -218,6 +218,9 @@ flowchart TD
     classified, and the matching sweep over the write tools fails when a write
     tool is added that an inert repository does not refuse. Two sweeps over
     every advertised tool, one per direction.
+  - **Best-of-N races.** A race starts several agents, so a person consents to each
+    one in the app. No MCP tool, daemon method or `wl` command starts, verifies,
+    promotes, cancels or records a run of a race, whatever consent the call claims.
   - **On the desktop** an inert repository also gets the file watch (it only
     registers operating-system watches and runs a bounded `ls-files`) and Git
     reads. Staging, committing, stashing, scripts, agents and terminals still

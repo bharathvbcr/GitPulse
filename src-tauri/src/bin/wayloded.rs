@@ -91,7 +91,7 @@ USAGE:
 Runs transcript and reflog catch-up for each repository on an interval, so the
 ledger keeps recording who changed what while the desktop app is closed.
 With --serve-stdio or --listen, runs the headless workspace JSON-RPC daemon
-(waylode-daemon/v1) owning Best-of-N candidate lifecycles and workspace queries.
+(waylode-daemon/v1) for workspace queries and for listing and comparing Best-of-N races.
 With --relay, runs the outbound-only paid remote-control sidecar using its own
 single-owner lock (wayloded-relay.lock), reading workspace_registry and
 repository_trust dynamically. On the free tier or when remote_control opt-in is

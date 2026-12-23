@@ -483,13 +483,31 @@ pub struct CandidateLaunchRequest {
     pub consent: CandidateConsent,
 }
 
+/// What only a person does with a Best-of-N race, in the app. The agent-facing
+/// surfaces (MCP, the daemon's RPC, `wl best-of-n`) list and compare races and
+/// refuse every one of these.
+pub const PERSON_ONLY_RACE_ACTIONS: [&str; 5] =
+    ["start", "verify", "promote", "cancel", "record_run"];
+
+/// The refusal for `action`, or `None` when it is not a
+/// [`PERSON_ONLY_RACE_ACTIONS`] entry. It takes no arguments of the call on
+/// purpose: nothing a caller sends, a consent field included, changes it.
+pub fn person_only_race_refusal(action: &str) -> Option<String> {
+    PERSON_ONLY_RACE_ACTIONS.contains(&action).then(|| {
+        format!(
+            "Best-of-N `{action}` is refused here: a person starts and decides races in Waylode, \
+             under Tasks > Campaigns & Races. Only listing and comparing races is available."
+        )
+    })
+}
+
 /// The user's explicit consent to one Best-of-N race.
 ///
 /// Every candidate agent in a race runs in Mavi's `"preapproved"` mode, so a
 /// race may start only after the person acknowledges that for this race. One
 /// consent starts one race: it is neither `Clone` nor `Copy`, and the race
 /// entry points take it by value. The local command gate still applies to
-/// every candidate.
+/// Claude Code candidates; it does not cover Codex.
 #[derive(Debug)]
 pub struct RaceConsent {
     _private: (),
@@ -775,6 +793,26 @@ impl BestOfNCoordinator {
     pub fn load_for_repo(repo_path: &str) -> Result<Self, CommandError> {
         let coordinator = Self::new();
         coordinator.hydrate_repo(repo_path)?;
+        Ok(coordinator)
+    }
+
+    /// The races recorded for `repo_path`, read from disk now, for a process that
+    /// owns none of them (the daemon). Unlike [`Self::load_for_repo`] it
+    /// reconciles nothing, so it never writes over what the app is recording.
+    pub fn read_recorded(repo_path: &str) -> Result<Self, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let races = load_persisted_races(&repo)?;
+        let coordinator = Self::new();
+        coordinator
+            .races
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(races.into_iter().map(|race| (race.id.clone(), race)));
+        coordinator
+            .hydrated_repos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(repo);
         Ok(coordinator)
     }
 
@@ -1356,21 +1394,6 @@ impl BestOfNCoordinator {
             )));
         }
         self.get_race(race_id)
-    }
-
-    /// Cold-start-safe wrapper around [`Self::record_candidate_run`].
-    pub fn record_candidate_run_in_repo(
-        &self,
-        repo_path: &str,
-        race_id: &str,
-        candidate_id: &str,
-        duration_ms: u64,
-        cost_usd: f64,
-        error: Option<String>,
-    ) -> Result<BestOfNRace, CommandError> {
-        let (expected_repo, _) = self.hydrate_and_verify_ownership(repo_path, race_id)?;
-        crate::repository_trust::require(&expected_repo)?;
-        self.record_candidate_run(race_id, candidate_id, duration_ms, cost_usd, error)
     }
 
     /// Lists races (optionally filtered to `repo_path`), newest first.
@@ -3302,178 +3325,6 @@ fn delete_winner_branch(
     }
 }
 
-/// Validates that `provider` is a supported structured Best-of-N backend
-/// (`claude` or `codex`), refusing unsupported providers up front.
-pub fn validate_supported_provider(provider: &str) -> Result<&'static str, CommandError> {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "claude" => Ok("claude"),
-        "codex" => Ok("codex"),
-        other => Err(CommandError::plain(format!(
-            "Provider '{other}' is not supported by Best-of-N execution (supported providers: claude, codex)."
-        ))),
-    }
-}
-
-/// Headless CLI-backed [`CandidateLauncher`] for `wayloded` and `--no-default-features`
-/// builds (zero GUI/Tauri dependencies).
-///
-/// Spawns `claude` or `codex` (or a test/operator override binary) inside the
-/// candidate worktree via [`crate::procguard::spawn`], tracks duration and exit status on
-/// a background waiter thread, and supports clean cancellation via
-/// [`ActiveCandidateHandle`].
-pub struct CliCandidateLauncher {
-    program_override: Option<String>,
-}
-
-impl CliCandidateLauncher {
-    pub fn new() -> Self {
-        Self {
-            program_override: std::env::var("WAYLODE_BEST_OF_N_LAUNCHER_BIN")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-        }
-    }
-
-    pub fn with_program_override(program: impl Into<String>) -> Self {
-        Self {
-            program_override: Some(program.into()),
-        }
-    }
-}
-
-impl Default for CliCandidateLauncher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CandidateLauncher for CliCandidateLauncher {
-    fn launch(
-        &self,
-        req: CandidateLaunchRequest,
-        on_complete: OnCandidateComplete,
-    ) -> Result<ActiveCandidateHandle, CommandError> {
-        let canonical_provider = validate_supported_provider(&req.provider)?;
-        let program = self
-            .program_override
-            .as_deref()
-            .unwrap_or(canonical_provider);
-
-        let mut cmd = std::process::Command::new(program);
-        cmd.current_dir(&req.worktree_path);
-        if self.program_override.is_none() {
-            match canonical_provider {
-                "claude" => {
-                    cmd.args(["-p", &req.prompt, "--permission-mode", "bypassPermissions"]);
-                    if let Some(model) = req
-                        .model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|m| !m.is_empty())
-                    {
-                        cmd.args(["--model", model]);
-                    }
-                }
-                "codex" => {
-                    cmd.args(["exec", "--full-auto", &req.prompt]);
-                    if let Some(model) = req
-                        .model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|m| !m.is_empty())
-                    {
-                        cmd.args(["--model", model]);
-                    }
-                }
-                _ => unreachable!("validated above"),
-            }
-        } else {
-            cmd.env("WAYLODE_RACE_ID", &req.race_id)
-                .env("WAYLODE_CANDIDATE_ID", &req.candidate_id)
-                .env("WAYLODE_CANDIDATE_PROVIDER", canonical_provider)
-                .env("WAYLODE_CANDIDATE_PROMPT", &req.prompt)
-                .env("WAYLODE_CANDIDATE_WORKTREE", &req.worktree_path);
-            if let Some(model) = req.model.as_deref() {
-                cmd.env("WAYLODE_CANDIDATE_MODEL", model);
-            }
-        }
-
-        let started_at = Instant::now();
-        let (child, registration) = crate::procguard::spawn(
-            &mut cmd,
-            "Best-of-N candidate",
-            crate::procguard::Ownership::Owned,
-        )
-        .map_err(|e| {
-            CommandError::plain(format!(
-                "Failed to spawn headless Best-of-N candidate '{program}': {e}"
-            ))
-        })?;
-        let pid = child.id();
-        let child_slot = Arc::new(Mutex::new(Some((child, registration))));
-        let child_for_wait = Arc::clone(&child_slot);
-        let child_for_stop = Arc::clone(&child_slot);
-        let cand_id = req.candidate_id.clone();
-
-        let _ = crate::supervisor::spawn_one_of_many(
-            format!("best-of-n-cli-wait-{cand_id}"),
-            "best-of-n-cli-wait",
-            move || {
-                let status = loop {
-                    let poll = {
-                        let mut guard = child_for_wait
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let Some((child, registration)) = guard.as_mut() else {
-                            return;
-                        };
-                        registration.poll(|| child.try_wait())
-                    };
-                    match poll {
-                        Ok(Some(st)) => {
-                            let mut guard = child_for_wait
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.take();
-                            break Ok(st);
-                        }
-                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                        Err(e) => break Err(e),
-                    }
-                };
-                let duration_ms = started_at.elapsed().as_millis() as u64;
-                let error = match status {
-                    Ok(st) if st.success() => None,
-                    Ok(st) => Some(format!("Candidate process exited with status {st}.")),
-                    Err(e) => Some(format!("Failed waiting for candidate process: {e}")),
-                };
-                on_complete(CandidateRunOutcome {
-                    duration_ms,
-                    cost_usd: 0.0,
-                    error,
-                });
-            },
-        );
-
-        Ok(ActiveCandidateHandle::new(
-            Some(format!("pid:{pid}")),
-            move || {
-                let mut guard = child_for_stop
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some((mut child, registration)) = guard.take() {
-                    // The agent's whole process group: its tools must not go on
-                    // writing in a worktree the race has given up.
-                    if let Err(e) = registration.stop_and_reap(&mut child, Duration::ZERO) {
-                        log::warn!("could not stop Best-of-N candidate pid {pid}: {e}");
-                    }
-                }
-            },
-        ))
-    }
-}
-
 /// Structured Mavi-backed [`CandidateLauncher`] for Best-of-N races.
 ///
 /// Spawns headless Mavi structured sessions (`claude`, `codex`) in
@@ -4934,10 +4785,10 @@ mod tests {
             .comparison_matrix_in_repo(&other_str, &race.id)
             .is_err());
 
-        // Fresh coordinator: record_run must hydrate and persist.
-        let fresh_record = BestOfNCoordinator::new();
+        // Fresh coordinator: a run recorded after hydration must persist.
+        let fresh_record = BestOfNCoordinator::load_for_repo(&root_str).expect("hydrate");
         let recorded = fresh_record
-            .record_candidate_run_in_repo(&root_str, &race.id, "cand-1", 3_000, 0.03, None)
+            .record_candidate_run(&race.id, "cand-1", 3_000, 0.03, None)
             .expect("cold-start record_run");
         assert_eq!(recorded.candidates[0].metrics.duration_ms, 3_000);
 
@@ -5263,53 +5114,6 @@ mod tests {
         assert!(naming_saved_refs(failed(), &refs)
             .message()
             .contains(&refs[0]));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stopping_a_cli_candidate_ends_what_its_agent_started() {
-        let (_dir, root) = init_repo();
-        let bin = tempfile::tempdir().unwrap();
-        let pids = bin.path().join("pids");
-        let agent = crate::test_support::write_path_stub(
-            bin.path(),
-            "agent",
-            &format!(
-                "#!/bin/sh\nsleep 60 &\necho \"$$ $!\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nwait\n",
-                pids.display()
-            ),
-            "",
-        );
-        let handle = CliCandidateLauncher::with_program_override(agent.to_string_lossy())
-            .launch(
-                CandidateLaunchRequest {
-                    race_id: "race".into(),
-                    candidate_id: "cand-1".into(),
-                    repo_path: root.to_string_lossy().into_owned(),
-                    worktree_path: root.to_string_lossy().into_owned(),
-                    provider: "claude".into(),
-                    model: None,
-                    prompt: "work".into(),
-                    consent: CandidateConsent(()),
-                },
-                Box::new(|_| {}),
-            )
-            .unwrap();
-        let started = crate::test_support::wait_until(Duration::from_secs(10), || pids.exists());
-        let pids: Vec<u32> = std::fs::read_to_string(&pids)
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(|pid| pid.parse().unwrap())
-            .collect();
-        handle.terminate();
-        assert!(started, "the agent never started");
-        assert_eq!(pids.len(), 2);
-        for pid in pids {
-            assert!(
-                crate::test_support::wait_gone(pid, Duration::from_secs(5)),
-                "{pid} outlived the candidate it belonged to"
-            );
-        }
     }
 
     #[cfg(unix)]
