@@ -15,6 +15,7 @@
     <pre id="result">Loading…</pre>
     <script type="module">
       import "../src/app.css";
+      import { restackFixtures } from "./restackFixture.ts";
 
       // The real App, two real repositories, and a fixture backend that can hold
       // any one answer back. What this page proves is what a tab switch does to
@@ -125,6 +126,7 @@
         codeintel: { available: false, db_path: "" },
       });
       const fixtures = {
+        ...restackFixtures,
         // Mavi's store asks the host which agent threads run (Live pulse mounts it); none here.
         cmd_mavi_list: () => [],
         // Settings → Features as a fresh install reads it: everything on. The
@@ -357,7 +359,7 @@
       // switch neither starts nor waits for. Listed rather than defaulted so a
       // command this page has not met is still reported as unexpected.
       const QUIET = new Set([
-        "cmd_harness_status", "cmd_git_preflight", "cmd_tool_capability_refresh", "cmd_tool_config_get", "cmd_set_menu_state",
+        "cmd_harness_status", "cmd_git_preflight", "cmd_tool_capability_refresh", "cmd_set_menu_state",
         "cmd_session_attention_standing", "cmd_set_exit_guard_ready", "cmd_external_tools_status",
         "cmd_take_pending_open", "cmd_github_dependabot_alerts", "cmd_github_code_scanning_alerts",
         // What an open dock asks after its shell spawns (a screenshot opens it).

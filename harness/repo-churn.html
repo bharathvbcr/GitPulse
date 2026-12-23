@@ -24,6 +24,7 @@
       import { mount, unmount, tick } from "svelte";
       import { get } from "svelte/store";
       import { createChecks } from "./checks";
+      import { restackFixtures } from "./restackFixture";
       import { mockIPC } from "@tauri-apps/api/mocks";
 
       const params = new URLSearchParams(location.search);
@@ -70,6 +71,7 @@
         workflow_runs: [], runs_error: null, runs_truncated: false, releases: [], releases_truncated: false,
         releases_error: null, warnings: [], error: "" };
       const fixtures = {
+        ...restackFixtures,
         // Mavi's store asks the host which agent threads run (Live pulse mounts it); none here.
         cmd_mavi_list: () => [],
         cmd_resolve_repo: (a) => ({ path: a.repoPath ?? a.path, name: "churn", is_bare: false }),

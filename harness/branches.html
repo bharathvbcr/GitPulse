@@ -9,6 +9,7 @@ import { mount, unmount, tick } from "svelte";
 import { get } from "svelte/store";
 import { themeStore } from "../src/lib/stores/themeStore";
 import { setThemeAndLand } from "./theme";
+import { restackFixtures } from "./restackFixture";
 import { repoStore } from "../src/lib/stores/repoStore";
 import { filterStore } from "../src/lib/stores/filterStore";
 import { toastStore } from "../src/lib/stores/toastStore";
@@ -104,6 +105,7 @@ const fixture = {
   // read. "down": the store itself cannot be read.
   cmd_task_view: () => {if(taskMode==="down")throw Error("Fixture task store unreachable");return {available:taskMode!=="off",store_path:"",leases:[],error:""};},
   cmd_worktree_task: a => {if(taskMode==="partial"&&a.worktreePath.includes(LONG_WORKTREE))throw Error("Fixture binding unreadable");return null;},
+  ...restackFixtures,
   cmd_push: a => {transfers.push({kind:"push",branch:a.branch});return "";},
   cmd_pull: a => {transfers.push({kind:"pull",branch:a.branch});return "";},
   cmd_merge_branch: async a => {merges.push(a);if(pendingMerge)await new Promise(resolve => {pendingMerge(resolve);});if(failMerge)throw Error("Fixture merge failed");return "Merged";},
