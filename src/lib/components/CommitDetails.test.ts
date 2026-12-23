@@ -153,6 +153,19 @@ describe("CommitDetails explain error scope", () => {
   });
 });
 
+describe("CommitDetails provenance detail strip", () => {
+  it("renders actor_kind, session_id, attribution, and optional summary and transcript_path when provenance.session is present", () => {
+    expect(source).toContain('data-testid="commit-provenance-strip"');
+    expect(source).toContain('aria-label="Agent provenance"');
+    expect(source).toContain("{#if provenance?.session}");
+    expect(source).toContain("sess.actor_kind");
+    expect(source).toContain("sess.session_id");
+    expect(source).toContain("{sessionAttributionLabel(sess.attribution)}");
+    expect(source).toContain("{#if sess.summary}");
+    expect(source).toContain("{#if sess.transcript_path}");
+  });
+});
+
 describe("CommitDetails single current commit", () => {
   it("takes its commit id from the same resolver as the commit list", () => {
     expect(source).toContain('import { resolveCurrentCommitId } from "../graph/currentCommit"');

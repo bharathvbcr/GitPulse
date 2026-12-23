@@ -526,3 +526,30 @@ describe("WorktreesPanel move and repair actions", () => {
     expect(moveFn).toContain("repoStore.openRepo(destinationPath)");
   });
 });
+
+describe("WorktreesPanel live merge-train stream and post-land restack", () => {
+  it("hydrates cmd_land_queue_status, subscribes to land-queue-train-event, and renders slot/telemetry/governor state", () => {
+    expect(source).toContain('invoke<LandQueueStatusSnapshot>("cmd_land_queue_status"');
+    expect(source).toContain("listen<LandQueueTrainEvent>(LAND_QUEUE_TRAIN_EVENT");
+    expect(source).toContain('data-testid="worktrees-live-train"');
+    expect(source).toContain('data-testid="worktrees-train-slots"');
+    expect(source).toContain('data-testid="worktrees-train-telemetry"');
+    expect(source).toContain('data-testid="worktrees-train-governor-clamp"');
+    expect(source).toContain("trainStatus.governor_clamp_reason");
+    expect(source).toContain("trainStatus.speculative_train_hits");
+    expect(source).toContain("trainStatus.train_invalidations");
+    expect(source).toContain("trainStatus.bisection_steps");
+    expect(source).toContain("trainStatus.tree_verify_cache_hits");
+    expect(source).toContain("trainStatus.cas_attempts");
+  });
+
+  it("defaults post-land restack mode to suggest, passes postLandRestack to batch land, and offers one-click pending restack", () => {
+    expect(source).toContain('let batchPostLandRestack = $state<PostLandRestackMode>("suggest");');
+    expect(source).toContain('data-testid="worktrees-post-land-restack-select"');
+    expect(source).toContain("postLandRestack: batchPostLandRestack,");
+    expect(source).toContain('data-testid="worktrees-restack-outcomes"');
+    expect(source).toContain('data-testid="worktrees-pending-restacks"');
+    expect(source).toContain('data-testid="worktrees-pending-restack-btn"');
+    expect(source).toContain('invoke("cmd_restack"');
+  });
+});

@@ -264,6 +264,9 @@ export function sources(env = process.env, from = REPO) {
         "dc-regress",
         "dc-regress-store",
         "dc-store",
+        // Canonical Lappi Unix-socket client, task request builders, fail-closed
+        // `pr.triage.v1` parser, and held-out JSONL caller-record store.
+        "dc-lappi",
         // Runtime lexical ranked search. `devmap-query` took it as a hard
         // dependency upstream (e63f3b09, calibrated hybrid `ask` fusion reads
         // `lexical.bin` through it), so a re-vendor without it fails to resolve.
@@ -773,6 +776,7 @@ export const LOCAL_OWNED_CONTRACTS = new Set([
   "lappi.wire.schema.json",
   "lappi.tasks.schema.json",
   "lappi.caller-record.schema.json",
+  "lappi.pr-triage.v1.schema.json",
   "lappi.golden.v1.json",
 ]);
 

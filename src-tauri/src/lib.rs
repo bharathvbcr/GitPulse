@@ -169,6 +169,34 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
+/// Emits [`engine::land_queue::LAND_QUEUE_TRAIN_EVENT`] updates from the
+/// global [`engine::land_queue::LandQueueRegistry`] onto the Tauri event bus.
+#[cfg(feature = "gui")]
+struct TauriTrainEventSink<R: tauri::Runtime> {
+    app: tauri::AppHandle<R>,
+}
+
+#[cfg(feature = "gui")]
+impl<R: tauri::Runtime> engine::land_queue::TrainEventSink for TauriTrainEventSink<R> {
+    fn emit(&self, event: engine::land_queue::LandQueueTrainEvent) {
+        use tauri::Emitter as _;
+        if let Err(error) = self
+            .app
+            .emit(engine::land_queue::LAND_QUEUE_TRAIN_EVENT, event)
+        {
+            log::debug!(target: "land_queue", "land-queue-train-event not delivered: {error}");
+        }
+    }
+}
+
+/// Attaches the desktop Tauri event sink to the global Land Queue registry.
+#[cfg(feature = "gui")]
+fn attach_land_queue_event_sink<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    engine::land_queue::global_land_queue().set_event_sink(Some(std::sync::Arc::new(
+        TauriTrainEventSink { app: app.clone() },
+    )));
+}
+
 /// Starts the app's host-load sampler, emitting each tick's pulse as
 /// `host-load-pulse`. A platform with no sensor, or no config directory,
 /// logs why and runs without one; Health then reports the sensor dead.
@@ -185,10 +213,24 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     options.profile_choice = Box::new(|| tool_config::host_load_settings().profile);
     options.thresholds = Box::new(|| tool_config::host_load_settings().thresholds);
     let emitter = app.clone();
+    let last_emitted = std::sync::Mutex::new(None::<sysload::HostLoadPulse>);
     options.on_tick = Some(Box::new(move |pulse| {
         harness::steward::notify_pulse(&pulse);
-        if let Err(error) = emitter.emit("host-load-pulse", pulse) {
-            log::debug!(target: "host_load", "pulse not delivered: {error}");
+        let should_emit = {
+            let mut guard = last_emitted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if sysload::should_emit_pulse(guard.as_ref(), &pulse) {
+                *guard = Some(pulse);
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            if let Err(error) = emitter.emit("host-load-pulse", pulse) {
+                log::debug!(target: "host_load", "pulse not delivered: {error}");
+            }
         }
     }));
     match sysload::start_app(options) {
@@ -539,16 +581,6 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                 }
                 }
             }
-            // Session notifications share the notification centre installed
-            // above, so they start after it — but unconditionally, because a
-            // centre that failed to install is a fault the status readout has
-            // to be able to report rather than a reason to have no worker.
-            alerts::start(workbench::notifications::session_host(app.handle()));
-            // The host-load sampler: here and nowhere else, so only the app
-            // process ever samples (`tests/host_load_sampler_scope.rs` pins
-            // that). A second GitPulse beside this one loses the snapshot's
-            // writer election and reads instead.
-            start_host_load_sampler(app.handle());
             // The status item and the banner for a build the relief
             // supervisor paused. Native and read-only: it works when the web
             // view is gone, and the supervisor itself is not started here.
@@ -582,28 +614,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
             }
-            alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
-            {
-                use tauri::Manager as _;
-                let kb_state = app.state::<keybindings::KeybindingsState>();
-                if let Err(error) = kb_state.start_watcher(app.handle().clone()) {
-                    log::warn!(target: "keybindings", "keybindings watcher not started: {error}");
-                }
-            }
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
-            if let Err(error) = storage::hygiene::global::start_scheduler() {
-                log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
-            }
-            match idle_trim::start_runtime_resource_reaper() {
-                Ok(reaper) => {
-                    use tauri::Manager as _;
-                    app.manage(reaper);
-                }
-                Err(error) => {
-                    log::warn!(target: "desktop", "runtime resource reaper did not start: {error}");
-                }
-            }
             if let Err(e) = desktop::install_menu(app.handle()) {
                 log::error!(target: "setup", "menu installation failed: {e}");
                 return Err(e.into());
@@ -662,10 +674,19 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                     }
                 }
             }
-            // Spawn non-window-blocking disk tasks (trust migration, mod load &
-            // watcher, Antigravity plugin sync, bridge migration handoff) off
-            // the pre-WebView critical path.
-            startup::spawn_post_webview_tasks(app.handle());
+            // Spawn non-window-blocking disk and background service tasks
+            // (trust migration, mod load & watcher, Antigravity plugin sync,
+            // bridge migration handoff, alerts + hook bridge, host-load
+            // sampler, keybindings watcher, cleaner scheduler, and idle
+            // runtime resource reaper) off the pre-WebView critical path.
+            // The host-load sampler is wired here and nowhere else so only the
+            // app process ever samples (`tests/host_load_sampler_scope.rs`).
+            {
+                let sampler_app = app.handle().clone();
+                startup::spawn_post_webview_tasks(app.handle(), move || {
+                    start_host_load_sampler(&sampler_app);
+                });
+            }
             // The cold-start half of the same request the single-instance hook
             // answers for a warm one. macOS delivers it as `RunEvent::Opened`
             // instead, so reading argv there would open the repository twice.
@@ -683,6 +704,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             // by it, and after the notification worker it may need exists.
             #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
+            attach_land_queue_event_sink(app.handle());
             #[cfg(all(unix, not(target_os = "macos")))]
             {
                 if let Some(dir) = path_layout::runtime_dir() {
@@ -847,6 +869,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_tag_cleanup_plan,
             cmd_review_outgoing_commits,
             cmd_fetch,
+            cmd_fetch_prune_tags_preview,
             cmd_auto_fetch,
             cmd_pull,
             cmd_pull_rebase_config,
@@ -933,6 +956,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_worktree_merge_teardown,
             cmd_worktree_merge_batch,
             cmd_worktree_merge_queue_plan,
+            cmd_land_queue_status,
             cmd_worktree_cow_sync,
             cmd_worktree_routes,
             cmd_worktree_ai_summary,
@@ -1133,6 +1157,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_lappi_pr_triage,
             cmd_lappi_pr_triage_batch,
             cmd_host_load_status,
+            cmd_host_load_history,
             cmd_host_relief_status,
             cmd_host_relief_request_resume,
             cmd_host_relief_request_terminate,

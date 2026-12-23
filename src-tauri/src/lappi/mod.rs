@@ -229,7 +229,9 @@ fn ask_commit_type(
         Err(reason) => return Outcome::NotAsked { reason },
     };
     match socket {
-        Some(socket) => client::ask(socket, &line, deadline),
+        Some(socket) => {
+            client::ask_for_slots(socket, &line, &request::commit_type_slots(), deadline)
+        }
         None => Outcome::Unavailable {
             reason: UnavailableReason::SocketNotFound,
         },
