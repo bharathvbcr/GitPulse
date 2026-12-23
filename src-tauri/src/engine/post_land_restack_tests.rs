@@ -986,7 +986,11 @@ fn nothing_but_the_app_reaches_the_restack_or_its_setting() {
             "cmd_worktree_merge_batch",
             &["commands/worktrees.rs", "lib.rs"][..],
         ),
-        ("stack_restack::apply(", &["commands/history.rs"][..]),
+        // git_writer's is the test that every writer needs a configured identity.
+        (
+            "stack_restack::apply(",
+            &["commands/history.rs", "engine/git_writer.rs"][..],
+        ),
         ("post_land_restack::undo(", &["commands/restack.rs"][..]),
         ("post_land_restack::run(", &[][..]),
         ("land_queue.post_land_restack = ", &["tool_config.rs"][..]),

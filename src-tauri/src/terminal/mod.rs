@@ -16189,7 +16189,8 @@ mod tests {
         rusqlite::Connection::open(ledger.path().unwrap())
             .unwrap()
             .query_row(
-                "SELECT closed_by FROM session_ledger_rows WHERE terminal_id = ?1",
+                "SELECT closed_by FROM session_ledger_rows WHERE terminal_id = ?1 \
+                 ORDER BY seq DESC LIMIT 1",
                 [id],
                 |row| row.get(0),
             )

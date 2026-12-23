@@ -1728,8 +1728,8 @@
       },
       "cost_usd": {
         "description": "Optional estimated cost in USD",
-        "maximum": 10000,
-        "minimum": 0,
+        "maximum": 10000.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "elapsed_ms": {
