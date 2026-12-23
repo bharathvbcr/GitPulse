@@ -43,8 +43,14 @@ export interface FetchOptions {
   prune?: boolean | null;
   /** Fetch all tags from the remote (`--tags`). */
   tags?: boolean;
-  /** Prune local tags absent from the remote (`--prune-tags`, implies `--prune`). */
+  /**
+   * Prune local tags absent from the remote (`--prune-tags`, implies `--prune`).
+   * The backend refuses it without a named remote, and without
+   * `confirmed_prune_tags` when it would delete anything.
+   */
   prune_tags?: boolean;
+  /** The `token` of the `PruneTagsPreview` the person confirmed. */
+  confirmed_prune_tags?: string | null;
   /** Deepen a shallow repository by N commits (`--deepen <N>`). */
   deepen?: number | null;
   /** Convert a shallow repository into a full clone (`--unshallow`). */
@@ -65,6 +71,71 @@ export function parseFetchDeepen(raw: string | number | null | undefined): numbe
   const value = Number(text);
   if (!Number.isSafeInteger(value) || value < 1 || value > MAX_FETCH_DEEPEN) return "invalid";
   return value;
+}
+
+/** Mirrors the Rust `PruneTagsPreview`: the local tags a tag-pruning fetch would delete. */
+export interface PruneTagsPreview {
+  remote: string;
+  /** The first names only; `total` counts them all. */
+  tags: string[];
+  total: number;
+  token: string;
+}
+
+/**
+ * Reads a `cmd_fetch_prune_tags_preview` payload, or throws. An unreadable
+ * answer must never pass for "no tags would be deleted".
+ */
+export function parsePruneTagsPreview(value: unknown): PruneTagsPreview {
+  const rec = (value ?? {}) as Partial<Record<keyof PruneTagsPreview, unknown>>;
+  const { remote, tags, total, token } = rec;
+  if (
+    typeof remote !== "string" ||
+    typeof token !== "string" ||
+    token === "" ||
+    typeof total !== "number" ||
+    !Array.isArray(tags) ||
+    !tags.every((tag): tag is string => typeof tag === "string") ||
+    tags.length > total ||
+    (total > 0 && tags.length === 0)
+  ) {
+    throw new Error("The list of tags to delete was not readable.");
+  }
+  return { remote, tags, total, token };
+}
+
+/** Tag names spelled out in the confirmation; the rest are counted. */
+const NAMED_PRUNE_TAGS = 10;
+
+/** What a tag-pruning fetch will delete, for the confirmation body. */
+export function pruneTagsConsequence(preview: PruneTagsPreview): string {
+  const one = preview.total === 1;
+  const named = preview.tags.slice(0, NAMED_PRUNE_TAGS);
+  const rest = preview.total - named.length;
+  const names = named.join(", ") + (rest > 0 ? ` and ${rest.toLocaleString()} more` : "");
+  return `Deletes ${preview.total.toLocaleString()} local ${one ? "tag" : "tags"} that '${preview.remote}' does not have: ${names}. A tag that was never pushed exists only here and cannot be brought back.`;
+}
+
+/** What pressing Fetch with "Prune tags" on does next. */
+export type PruneTagsStep =
+  | { kind: "fetch"; confirmed: string }
+  | { kind: "confirm"; preview: PruneTagsPreview };
+
+/**
+ * Fetches at once only when the person has just confirmed this remote's list,
+ * or when there is nothing to delete. Otherwise the list has to be shown first.
+ * A comparison that failed throws, so no fetch follows it.
+ */
+export async function nextPruneTagsStep(
+  remote: string,
+  shown: PruneTagsPreview | null,
+  read: (remote: string) => Promise<PruneTagsPreview>,
+): Promise<PruneTagsStep> {
+  if (shown?.remote === remote) return { kind: "fetch", confirmed: shown.token };
+  const preview = await read(remote);
+  return preview.total === 0
+    ? { kind: "fetch", confirmed: preview.token }
+    : { kind: "confirm", preview };
 }
 
 /** Wire shape of `cmd_list_remotes`. A bare array could not say when the cap cut remotes. */

@@ -204,6 +204,21 @@ describe("RepoPanel fetch options bar", () => {
     expect(source).toContain("repoStore.fetch(fetchRemote || undefined, undefined, options)");
   });
 
+  it("offers Prune tags only for one remote, and starts with it off and disabled", () => {
+    const { body } = render(RepoPanel);
+    expect(body).toContain("Choose one remote to prune tags");
+    expect(source).toContain('const fetchPruneTags = $derived(pruneTagsTicked && fetchRemote !== "")');
+  });
+
+  it("asks before a fetch that deletes tags and says which", () => {
+    const body = source.slice(source.indexOf("async function fetchWithOptions()"));
+    const fetch = body.indexOf("repoStore.fetch(");
+    expect(body.indexOf("await confirmPruneTags()")).toBeLessThan(fetch);
+    expect(body.indexOf("if (confirmed === null) return;")).toBeLessThan(fetch);
+    expect(source).toContain("pruneTagsConsequence(shownPruneTags)");
+    expect(source).toContain('"Confirm fetch and delete tags"');
+  });
+
   it("validates deepen counts against 1..=MAX_FETCH_DEEPEN", () => {
     expect(parseFetchDeepen("")).toBeNull();
     expect(parseFetchDeepen("  ")).toBeNull();
