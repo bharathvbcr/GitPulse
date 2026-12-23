@@ -77,7 +77,8 @@ import {
 import { shallowRecordListEqual } from "../repos/statusPoll";
 import { readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence } from "../runtime/loadCadence";
-import { parseRemoteList, type RemoteChange, type RemoteInfo } from "../repos/remotes";
+import { parsePruneTagsPreview, parseRemoteList, type FetchOptions, type PruneTagsPreview, type RemoteChange, type RemoteInfo } from "../repos/remotes";
+export type { FetchOptions };
 import { parseConfigEntries, type ConfigEntry, type ConfigScope } from "../repos/repoConfig";
 export type { ConfigEntry, ConfigScope };
 import { parseSubmoduleList, type SubmoduleChange, type SubmoduleInfo } from "../repos/submodules";
@@ -1092,6 +1093,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       }
       return { remotes: parsed.remotes, truncated: parsed.truncated };
     },
+    /** The local tags a fetch from `remote` with "Prune tags" would delete. Asks the remote. */
+    pruneTagsPreview: async (remote: string): Promise<PruneTagsPreview> => {
+      const session = activeSession();
+      if (!session) throw new Error("No repository is open.");
+      return parsePruneTagsPreview(
+        await invokeFn<unknown>("cmd_fetch_prune_tags_preview", { repoPath: session.path, remote }),
+      );
+    },
     remoteChange: async (change: RemoteChange) =>
       runMutating(`remote-${change.kind}`, change.name, (path) =>
         invokeFn("cmd_remote_change", { repoPath: path, change }),
@@ -1459,11 +1468,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating(mode === "squash" ? "merge-squash" : "merge", branchName, (path) =>
         invokeFn("cmd_merge_branch", { repoPath: path, branchName, mode }),
       ),
-    fetch: async (remote?: string, target?: MutationTarget | null) =>
+    fetch: async (remote?: string, target?: MutationTarget | null, options?: FetchOptions) =>
       runMutating(
         "fetch",
         remote ?? "origin",
-        (path) => invokeFn("cmd_fetch", { repoPath: path, remote }),
+        (path) =>
+          invokeFn("cmd_fetch", {
+            repoPath: path,
+            remote,
+            ...(options ? { options } : {}),
+          }),
         { target },
       ),
     pull: async (
