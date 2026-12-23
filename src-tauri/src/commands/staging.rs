@@ -4,6 +4,7 @@
 //! Index and commit commands: staging, selective patches, committing, discarding changes.
 
 use super::*;
+use crate::diff::IndexEntry;
 use crate::engine::git_writer::{CommitSessionContext, SecretPolicy};
 use crate::ipc_error::CommandError;
 
@@ -67,12 +68,14 @@ pub async fn cmd_change_index(
 pub async fn cmd_stage_selective_patch(
     repo_path: String,
     file_patch: FilePatch,
+    index_id: String,
 ) -> Result<(), IpcError> {
     off_thread(move || {
         // Paths and line contents are interpolated verbatim into the patch
         // text; validate before anything reaches `git apply`.
         PatchBuilder::validate_file_patch(&file_patch)?;
         let patch = PatchBuilder::build_selective_patch(&file_patch, true);
+        let shown = IndexEntry::shown_by(&file_patch, true, &index_id);
         // This is a mutating git action (index rewrite via `git apply
         // --cached`), so it goes through the same command gate as every
         // other mutation. The argv is the one
@@ -82,7 +85,7 @@ pub async fn cmd_stage_selective_patch(
         // would break the frontend contract — an allow proceeds silently, a
         // refusal surfaces as Err either way.
         guard(&repo_path, &GitWriter::apply_patch_to_index_argv())?;
-        GitWriter::apply_patch_to_index(&repo_path, &patch)
+        GitWriter::apply_patch_to_index(&repo_path, &patch, &shown)
     })
     .await
 }
@@ -91,12 +94,14 @@ pub async fn cmd_stage_selective_patch(
 pub async fn cmd_unstage_selective_patch(
     repo_path: String,
     file_patch: FilePatch,
+    index_id: String,
 ) -> Result<(), IpcError> {
     off_thread(move || {
         PatchBuilder::validate_file_patch(&file_patch)?;
         let patch = PatchBuilder::build_selective_patch(&file_patch, false);
+        let shown = IndexEntry::shown_by(&file_patch, false, &index_id);
         guard(&repo_path, &GitWriter::apply_patch_to_index_argv())?;
-        GitWriter::apply_patch_to_index(&repo_path, &patch)
+        GitWriter::apply_patch_to_index(&repo_path, &patch, &shown)
     })
     .await
 }

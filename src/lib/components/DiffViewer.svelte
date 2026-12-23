@@ -337,6 +337,7 @@
   import {
     buildFilePatchForHunk,
     buildFilePatchFromLines,
+    shownIndexId,
   } from "../diff/patchBuilder";
   import {
     buildSplitRows,
@@ -2199,7 +2200,7 @@
     if (stagingBlocked || !$repoStore.selectedFilePath) return;
     const patch = buildFilePatchForHunk(lines, $repoStore.selectedFilePath, hunkIndex);
     if (!patch) return;
-    const outcome = await repoStore.stageSelectivePatch(patch, !isStaged);
+    const outcome = await repoStore.stageSelectivePatch(patch, !isStaged, shownIndexId(lines, !isStaged));
     if (!outcome.ok) return;
     selectedLines = new Set();
   }
@@ -2232,7 +2233,7 @@
     if (stagingBlocked || !$repoStore.selectedFilePath || selectedLines.size === 0) return;
     const patch = buildFilePatchFromLines(lines, $repoStore.selectedFilePath, selectedLines);
     if (!patch) return;
-    const outcome = await repoStore.stageSelectivePatch(patch, isStaging);
+    const outcome = await repoStore.stageSelectivePatch(patch, isStaging, shownIndexId(lines, isStaging));
     if (!outcome.ok) return;
     selectedLines = new Set();
   }
