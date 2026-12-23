@@ -22821,7 +22821,7 @@ exit 0
     /// a commit used to write a note calling the session `recorded`, whether
     /// the trailer was read directly or from the note it had been copied to.
     #[test]
-    fn a_session_only_a_trailer_names_is_not_called_recorded_after_landing() {
+    fn a_session_only_a_trailer_names_is_not_called_recorded_once_landed() {
         for hydrated in [false, true] {
             let dir = init_repo();
             let repo = dir.path();
