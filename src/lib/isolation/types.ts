@@ -65,6 +65,14 @@ export interface ResourceLimits {
   pids_limit: number;
 }
 
+export type SigningFormat = "ssh" | "openpgp";
+
+export interface HostSigningProfile {
+  format: SigningFormat;
+  signing_key: string;
+  program?: string;
+}
+
 export interface IsolationPolicy {
   posture: IsolationPosture;
   runtime: ContainerRuntimeKind;
@@ -76,6 +84,7 @@ export interface IsolationPolicy {
   allow_devcontainer: boolean;
   break_glass_devcontainer: boolean;
   scoped_git_signing?: boolean;
+  host_signing_profile?: HostSigningProfile;
 }
 
 /**

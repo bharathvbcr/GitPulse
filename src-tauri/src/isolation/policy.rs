@@ -323,6 +323,51 @@ pub fn recommend_container_limits(
     }
 }
 
+/// Host Git signing format pinned in Waylode's isolation policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SigningFormat {
+    #[serde(rename = "ssh")]
+    Ssh,
+    #[serde(rename = "openpgp", alias = "open_pgp", alias = "gpg")]
+    OpenPgp,
+}
+
+impl SigningFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::OpenPgp => "openpgp",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ssh" => Some(Self::Ssh),
+            "openpgp" | "open_pgp" | "gpg" => Some(Self::OpenPgp),
+            _ => None,
+        }
+    }
+}
+
+/// Host-pinned Git signing profile stored in Waylode's host isolation policy.
+///
+/// Replaces runtime `git config` reads against lane repositories so untrusted
+/// `.git/config` or `include.path` directives can never select host signing
+/// keys or executables.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSigningProfile {
+    pub format: SigningFormat,
+    /// SSH key file path (for `ssh`) or GPG key ID (for `openpgp`).
+    #[serde(default)]
+    pub signing_key: String,
+    /// Optional absolute path to a host-trusted signing executable (e.g.
+    /// `/usr/bin/ssh-keygen`, `/opt/1Password/op-ssh-sign`, `/usr/bin/gpg`).
+    /// When omitted, the broker resolves the default binary from trusted
+    /// system directories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+}
+
 /// User- or workspace-configured isolation policy.
 ///
 /// Matches `#/$defs/isolationPolicy` in `protocols/isolation/v1.schema.json`.
@@ -350,6 +395,11 @@ pub struct IsolationPolicy {
     /// Defaults to `false` (fail-closed: no signing broker, no extra sandbox socket rules).
     #[serde(default, skip_serializing_if = "is_false")]
     pub scoped_git_signing: bool,
+    /// Host-pinned Git signing profile used when `scoped_git_signing` is enabled.
+    /// Omitted on the wire when `None` so default policy documents retain strict
+    /// `v1.schema.json` parity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_signing_profile: Option<HostSigningProfile>,
 }
 
 /// Effective isolation state resolved for a running or planned session.
@@ -414,6 +464,9 @@ pub struct IsolationSpawnSpec {
     /// Opt-in flag enabling the per-lane host Git signing broker.
     #[serde(default, skip_serializing_if = "is_false")]
     pub scoped_git_signing: bool,
+    /// Host-pinned Git signing profile propagated from Waylode's host isolation policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_signing_profile: Option<HostSigningProfile>,
     /// Validated per-lane signing broker endpoint (`unix:///...` or `tcp://127.0.0.1:<port>`)
     /// populated by the host spawn path when `scoped_git_signing` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1401,6 +1454,7 @@ mod tests {
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
+            host_signing_profile: None,
             signing_broker_endpoint: None,
         };
         let eff = spec.effective();
@@ -1442,6 +1496,7 @@ mod tests {
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
+            host_signing_profile: None,
             signing_broker_endpoint: None,
         }
     }
