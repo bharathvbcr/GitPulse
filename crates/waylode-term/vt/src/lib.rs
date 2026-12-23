@@ -24,6 +24,7 @@ mod links;
 mod pack;
 mod parser;
 mod print;
+mod prompt;
 mod resize;
 mod screen;
 mod search;

@@ -542,6 +542,12 @@ the refusal is the fallback reason.
 - If you have scrolled up and the width changes, the text you were reading stays at the
   top. xterm.js keeps the number of the row, and the text moves when lines above it wrap
   anew.
+- After a split or a resize a zsh prompt of several lines, or a typed line longer than the window, stands there
+  once. xterm.js lays the prompt out anew while zsh draws it again, and leaves the first copy above the second.
+  This needs the shell integration, whose zsh mark says `redraw=1`; bash draws only its last line again, so its
+  prompt is laid out as any other text
+- In both engines an agent that redraws a picture taller than the window can leave a copy of its upper part in
+  the history after a resize. The terminal cannot tell those rows from output
 
 ### Comparing the engines
 

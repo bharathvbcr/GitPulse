@@ -19,6 +19,7 @@ use crate::cell::{Cell, Line, Style};
 use crate::charset::Charset;
 use crate::history::History;
 use crate::links::Links;
+use crate::prompt::Prompt;
 use crate::search::Search;
 use crate::selection::Selection;
 
@@ -216,6 +217,7 @@ pub(crate) struct Screen {
     pub(crate) work: usize,
     pub(crate) links: Links,
     pub(crate) anchors: Anchors,
+    pub(crate) prompt: Prompt,
     pub(crate) palette: Box<[Option<RgbColor>; PALETTE_SLOTS]>,
     pub(crate) base: Option<Box<[RgbColor; PALETTE_SLOTS]>>,
     pub(crate) selection: Option<Selection>,
@@ -259,6 +261,7 @@ impl Screen {
             work: 0,
             links: Links::default(),
             anchors: Anchors::default(),
+            prompt: Prompt::default(),
             palette: Box::new([None; PALETTE_SLOTS]),
             base: None,
             selection: None,
@@ -384,6 +387,9 @@ impl Screen {
     }
 
     pub(crate) fn osc_event(&mut self, code: u16, payload: &[u8]) {
+        if code == 133 {
+            self.shell_mark(payload);
+        }
         let row = self.origin() + self.buf.y as u64;
         let anchor = if code == 133 && !self.alt {
             self.anchors.add(row)

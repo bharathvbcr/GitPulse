@@ -313,7 +313,12 @@ impl Screen {
                     self.restore_cursor();
                 }
             }
-            2004 => self.flags.bracketed_paste = on,
+            2004 => {
+                self.flags.bracketed_paste = on;
+                if on {
+                    self.prompt_complete();
+                }
+            }
             2026 if !on => self.end_update(),
             2026 if self.update.is_none() => {
                 self.updates += 1;

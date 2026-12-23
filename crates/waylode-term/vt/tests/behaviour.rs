@@ -530,3 +530,152 @@ fn a_line_is_found_again_after_a_resize() {
     t.feed(b"\x1b[?1049h");
     assert_eq!(t.resize_from(20, 5, 0, None), None);
 }
+
+/// How often `word` is in the text, wrapped rows joined.
+fn times(term: &Terminal, word: &str) -> usize {
+    let (mut text, mut index) = (String::new(), 0);
+    let mut line = String::new();
+    while let Some(wrapped) = term.row_text(index, false, &mut line, &mut Vec::new()) {
+        if !wrapped {
+            text.push('\n');
+        }
+        text.push_str(&line);
+        line.clear();
+        index += 1;
+    }
+    text.matches(word).count()
+}
+
+const LONG_LINE: &str = "echo TYPED abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi ab \r\x1b[Kc\rcdefghi abcdefghi ";
+const LONG_LINE_AGAIN: &str = "\r\r\x1b[0m\x1b[27m\x1b[24m\x1b[JPROMPT echo TYPED abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi";
+const TWO_LINES: &str =
+    "PROMPT ~/some/long/path/of/a/project/folder on branch feature/terminal-engine\r\n";
+
+/// What zsh 5.9 prints, recorded: on a new size it goes up the rows its prompt and line took at the old one.
+#[test]
+fn a_prompt_that_its_shell_draws_again_is_there_once_after_a_resize() {
+    let start = "before\r\n\x1b]133;A;redraw=1\x07\r\r\x1b[0m\x1b[27m\x1b[24m\x1b[J";
+    let mut t = term(
+        120,
+        30,
+        &format!("{start}PROMPT \x1b[K\x1b[?2004h{LONG_LINE}"),
+    );
+    for (cols, up, end) in [
+        (59, "\x1b[A", "\x1b[K\x1b[1C"),
+        (100, "\x1b[A\x1b[A", " \r\r\n\x1b[K\x1b[A\x1b[38C"),
+    ] {
+        t.resize(cols, 30);
+        t.feed(format!("{up}{LONG_LINE_AGAIN}{end}").as_bytes());
+        assert_eq!(
+            [times(&t, "before"), times(&t, "PROMPT"), times(&t, "TYPED")],
+            [1, 1, 1],
+            "{cols}"
+        );
+    }
+    let mut t = term(
+        120,
+        30,
+        &format!("{start}{TWO_LINES}\x1b[K\x1b[?2004h\x1b[Ke\recho TYPED"),
+    );
+    for (cols, up) in [(59, "\x1b[A"), (100, "\x1b[A\x1b[A")] {
+        t.resize(cols, 30);
+        t.feed(format!("\r\r{up}\x1b[0m\x1b[27m\x1b[24m\x1b[J{TWO_LINES}echo TYPED").as_bytes());
+        assert_eq!(
+            [times(&t, "before"), times(&t, "PROMPT"), times(&t, "TYPED")],
+            [1, 1, 1],
+            "{cols}"
+        );
+    }
+}
+
+/// bash draws only the last line of its prompt again, so none of the others may be cut.
+#[test]
+fn a_prompt_that_its_shell_leaves_alone_keeps_its_text_when_it_gets_narrower() {
+    let mut t = term(120, 30, &format!("\x1b]133;A\x07{TWO_LINES}% echo TYPED"));
+    t.resize(59, 30);
+    t.feed(b"\r\x1b[K% echo TYPED");
+    assert_eq!(
+        [
+            times(&t, "PROMPT"),
+            times(&t, "feature/terminal-engine"),
+            times(&t, "TYPED")
+        ],
+        [1, 1, 1]
+    );
+}
+
+#[test]
+fn a_command_ends_the_prompt_and_its_output_is_laid_out_again() {
+    let wide = "abcdefghij".repeat(10);
+    for end in [
+        "\x1b]133;C\x07",
+        "\x1b]133;D;0\x07",
+        "\x1b]133;A\x07",
+        "\x1bc",
+    ] {
+        let mut t = term(
+            120,
+            30,
+            &format!("\x1b]133;A;redraw=1\x07% x\r\n{end}{wide}\r\nlast"),
+        );
+        t.resize(60, 30);
+        assert_eq!(times(&t, &wide), 1, "{end:?}");
+    }
+}
+
+const DRAW: &str = "\r\r\x1b[0m\x1b[27m\x1b[24m\x1b[J";
+const INFO: &str = "INFO a line that is longer than the narrow window\r\n";
+
+/// A zsh prompt of a line and `% `, after what a hook of the reader's printed.
+fn two_line_prompt(before: &str) -> Terminal {
+    term(
+        80,
+        10,
+        &format!("\x1b]133;A;redraw=1\x07{before}{DRAW}{INFO}% \x1b[K\x1b[?2004h"),
+    )
+}
+
+#[test]
+fn a_prompt_is_there_once_after_a_drag_and_after_the_screen_was_cleared() {
+    // Several sizes before the shell answers the first.
+    let mut t = two_line_prompt("");
+    for cols in [70, 60, 45, 30, 40] {
+        t.resize(cols, 10);
+    }
+    t.feed(format!("\r\r\x1b[A{DRAW}{INFO}% ").as_bytes());
+    assert_eq!(times(&t, "INFO"), 1);
+    // Ctrl-L draws the prompt at the top without a new mark.
+    for clear in ["\x1b[H\x1b[2J", "\x1b[H\x1b[J"] {
+        let mut t = two_line_prompt("\r\n\r\n");
+        t.feed(format!("{clear}{DRAW}{INFO}% ").as_bytes());
+        t.resize(30, 10);
+        t.feed(format!("\r\r\x1b[A{DRAW}{INFO}% ").as_bytes());
+        assert_eq!(times(&t, "INFO"), 1, "{clear:?}");
+    }
+}
+
+#[test]
+fn only_the_prompt_is_held_and_not_what_others_printed() {
+    let wide = "abcdefghij".repeat(7);
+    // Before the prompt, by a hook.
+    let mut t = two_line_prompt(&format!("{wide}\r\n"));
+    t.resize(30, 10);
+    assert_eq!(times(&t, &wide), 1);
+    // Below it, by a job in the background.
+    for lines in 1..4 {
+        let mut t = two_line_prompt("");
+        t.feed(format!("{wide}\r\n").repeat(lines).as_bytes());
+        t.resize(30, 10);
+        assert_eq!(times(&t, &wide), lines);
+    }
+}
+
+/// What zsh does on a finished job: the notice, and the prompt again without a new mark.
+#[test]
+fn a_prompt_that_was_drawn_again_lower_down_does_not_cut_what_stands_above_it() {
+    let notice = format!("[1]  + done       {}", "sleep-".repeat(9));
+    let mut t = two_line_prompt("");
+    t.feed(format!("x\r\r\n{notice}\r\n{DRAW}{INFO}% x").as_bytes());
+    t.resize(30, 10);
+    assert_eq!([times(&t, &notice), times(&t, INFO.trim_end())], [1, 2]);
+}

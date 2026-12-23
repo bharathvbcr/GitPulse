@@ -21,6 +21,8 @@ struct Anchor {
 #[derive(Debug, Default)]
 pub(crate) struct Anchors {
     live: Vec<Anchor>,
+    /// First row of the prompt its shell will draw again. The host knows nothing of it.
+    pub(crate) prompt: Option<u64>,
     last: u32,
     /// Ids that ended since the host was last told.
     gone: Vec<u32>,
@@ -67,11 +69,13 @@ impl Anchors {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.prompt = None;
         (0..self.live.len()).rev().for_each(|at| self.end(at));
     }
 
     /// Gives every anchor the row `to` says; `None` ends it.
     pub(crate) fn map(&mut self, to: impl Fn(u64) -> Option<u64>) {
+        self.prompt = self.prompt.and_then(&to);
         for at in (0..self.live.len()).rev() {
             match to(self.live[at].row) {
                 Some(row) => self.live[at].row = row,

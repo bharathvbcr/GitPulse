@@ -253,7 +253,12 @@ impl Screen {
         }
         if !self.alt {
             let origin = self.origin();
+            let prompt = self.anchors.prompt;
             self.anchors.erase(origin + from as u64..origin + to as u64);
+            // Cleared for the shell to draw it here.
+            self.anchors.prompt = prompt
+                .filter(|row| *row == origin + self.buf.y as u64)
+                .or(self.anchors.prompt);
         }
     }
 
@@ -261,6 +266,9 @@ impl Screen {
     pub(crate) fn erase_display(&mut self, how: i32, selective: bool) {
         self.restrict(self.cols);
         let (x, y, rows) = (self.buf.x, self.buf.y, self.rows);
+        if how == 2 || how == 0 && x == 0 {
+            self.prompt_drawn();
+        }
         match how {
             0 => {
                 self.erase_line(0, selective);

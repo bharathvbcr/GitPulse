@@ -11,9 +11,12 @@
 //! history into a new one, so a long history is never held unpacked; a row that needs no change is
 //! copied as it is packed.
 
+use std::ops::RangeInclusive;
+
 use crate::cell::{Cell, Line};
 use crate::history::History;
 use crate::pack;
+use crate::prompt::Held;
 use crate::screen::{Buffer, Screen};
 
 /// A logical line that takes another number of rows after the reflow.
@@ -56,6 +59,28 @@ impl Source<'_> {
         match index.checked_sub(self.history.len()) {
             None => self.history.read(index).trimmed(),
             Some(row) => self.live[row].trimmed(),
+        }
+    }
+
+    /// The first of the rows not to be laid out anew: the prompt's if that is all there is down to the
+    /// cursor, else the cursor's.
+    fn held_from(&self, held: Held, cursor: usize, cols: usize) -> usize {
+        // zsh clears the row it goes on in, and the mark that it continues the full one above.
+        let begins = |row: &usize| !self.is_wrapped(*row) && !self.is_full(row - 1, cols);
+        // Each row is read once at most, and no more than a screen of them.
+        let near = held.top < cursor && cursor - held.top < self.live.len();
+        if near && (held.top + 1..=cursor).filter(begins).count() <= held.lines {
+            held.top
+        } else {
+            cursor
+        }
+    }
+
+    fn is_full(&self, index: usize, cols: usize) -> bool {
+        let last = |line: &Line| line.cell(cols - 1).has_content();
+        match index.checked_sub(self.history.len()) {
+            None => last(&self.history.read(index)),
+            Some(row) => last(&self.live[row]),
         }
     }
 
@@ -164,9 +189,17 @@ impl Screen {
         // Rows below the cursor may be gone.
         let end = self.evicted + (dropped + self.history.len() + rows) as u64;
         self.anchors.map(|row| Some(row).filter(|row| *row < end));
+        let mut holds = false;
         if widens {
             let first = self.evicted + dropped as u64;
-            let (more, moved) = reflow(normal, &mut self.history, self.cols, cols);
+            let held = self.held(first);
+            let normal = if self.alt {
+                &mut self.other
+            } else {
+                &mut self.buf
+            };
+            let (more, held, moved) = reflow(normal, &mut self.history, self.cols, cols, held);
+            holds = held;
             self.anchors.map(|row| match row.checked_sub(first) {
                 // Already gone, and told so with the next drain.
                 None => Some(row),
@@ -185,6 +218,9 @@ impl Screen {
         }
         if widens || dropped > 0 {
             self.renumbered();
+        }
+        if holds {
+            self.prompt_held();
         }
     }
 }
@@ -226,14 +262,15 @@ fn resize_rows(
     dropped
 }
 
-/// Lays the normal buffer out at `cols` columns. Returns how many rows history dropped and where the
-/// row of an index went, both counted from the oldest row before the call.
+/// Lays the normal buffer out at `cols` columns. Returns how many rows history dropped, whether it left
+/// the prompt's alone, and where the row of an index went, both counted from the oldest row before the call.
 fn reflow(
     buffer: &mut Buffer,
     history: &mut History,
     old_cols: usize,
     cols: usize,
-) -> (usize, impl Fn(usize) -> Option<usize> + use<>) {
+    held: Option<Held>,
+) -> (usize, bool, impl Fn(usize) -> Option<usize> + use<>) {
     let rows = buffer.rows.len();
     let mut live: Vec<Line> = std::mem::take(&mut buffer.rows).into();
     let old = std::mem::replace(history, History::new(history.limit()));
@@ -241,7 +278,9 @@ fn reflow(
         history: &old,
         live: &mut live,
     };
-    let mut groups = find_groups(&mut source, old_cols, cols, old.len() + buffer.y);
+    let cursor = old.len() + buffer.y;
+    let from = held.map_or(cursor, |held| source.held_from(held, cursor, old_cols));
+    let mut groups = find_groups(&mut source, old_cols, cols, from..=cursor);
     // Rows left, rows above the screen, and rows cut off the end.
     let len = source.len();
     let (above, popped) = if cols > old_cols {
@@ -324,7 +363,7 @@ fn reflow(
         }
         Some(to)
     };
-    (dropped, moved)
+    (dropped, from < cursor, moved)
 }
 
 enum Emitted<'a> {
@@ -344,7 +383,13 @@ fn keep_background(old: &Line, new: &mut Line, cols: usize) {
 }
 
 /// The logical lines the new width lays out anew, oldest first.
-fn find_groups(source: &mut Source<'_>, old_cols: usize, cols: usize, cursor: usize) -> Vec<Group> {
+fn find_groups(
+    source: &mut Source<'_>,
+    old_cols: usize,
+    cols: usize,
+    held: RangeInclusive<usize>,
+) -> Vec<Group> {
+    let prompt = held.start() < held.end();
     let mut groups = Vec::new();
     let len = source.len();
     let mut start = 0;
@@ -362,7 +407,8 @@ fn find_groups(source: &mut Source<'_>, old_cols: usize, cols: usize, cursor: us
             !alone || cols < old_cols && !source.fits(start, cols) && source.trimmed(start) > cols;
         if changes {
             // On widening xterm decides here, on narrowing while it moves the cursor along.
-            let skipped = cols > old_cols && (start..end).contains(&cursor);
+            let skipped =
+                (cols > old_cols || prompt) && start <= *held.end() && *held.start() < end;
             let after = if skipped {
                 rows
             } else {
@@ -429,7 +475,7 @@ fn narrow(
     let mut added = 0;
     for group in groups.iter_mut().rev() {
         let cursor = above + buffer.y;
-        if (group.start..group.start + group.rows).contains(&cursor) {
+        if group.skipped || (group.start..group.start + group.rows).contains(&cursor) {
             group.skipped = true;
             continue;
         }

@@ -49,6 +49,8 @@ On purpose, because xterm.js is wrong or a program cannot tell:
 - SGR 59 takes the underline back to the text's colour instead of white.
 - RIS shows the cursor and ends newline mode (SM 20).
 - DECRC brings back the underline's kind and colour too.
+- `OSC 133;A;redraw=1` says that the shell draws its whole prompt again on a new size. The rows from there to the
+  cursor are then not laid out anew, unless another program has written below the prompt (`src/prompt.rs`).
 - A reflow that history has no room for keeps the newest rows intact, and markers on their rows.
 - Markers follow their row when a region below the first row scrolls.
 - The alternate screen never has a history, and drops the cells a narrower size hides.
