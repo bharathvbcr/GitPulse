@@ -95,7 +95,6 @@ use crate::engine::worktree::{
     add_worktree_argv, add_worktree_with_devmap, remove_worktree, remove_worktree_argv, DevmapMode,
 };
 use crate::engine::GitWriter;
-use crate::harness::branch_protection::lane_hold;
 use crate::harness::GateArgv;
 use crate::harness::PolicyVerdict;
 
@@ -724,9 +723,6 @@ fn discard(plan: &CreatePlan, gate: Gate<'_>) -> String {
     let (Some(root), Some(target)) = (plan.root.to_str(), plan.target.to_str()) else {
         return "it could not be removed (its path is not UTF-8)".into();
     };
-    if let Some(kept) = lane_hold(&plan.root, &plan.branch) {
-        return format!("it is left at {target}: {kept}");
-    }
     let argv = remove_worktree_argv(target, true);
     if let Some(refused) = refusal(gate(root, &argv.line())) {
         return format!(
@@ -888,7 +884,7 @@ pub(crate) fn remove(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
     // Only a branch this hook made goes with its worktree. When that one may
     // not be deleted, both stay.
     let made = branch.as_deref().filter(|b| made_by_claude(&worktree, b));
-    if let Some(kept) = made.and_then(|b| lane_hold(&main, b)) {
+    if let Some(kept) = made.and_then(|b| crate::harness::branch_protection::lane_hold(&main, b)) {
         return Finished::failed(notes, kept);
     }
     if let Some(work) = &work {

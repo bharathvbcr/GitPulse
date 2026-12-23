@@ -663,12 +663,6 @@ pub(super) fn discard(provisioned: &Provisioned) -> Result<(), CommandError> {
     if !provisioned.created {
         return Ok(());
     }
-    if let Some(kept) = crate::harness::branch_protection::lane_hold(
-        Path::new(&provisioned.source),
-        &provisioned.branch,
-    ) {
-        return Err(CommandError::plain(kept));
-    }
     let remove = crate::engine::worktree::remove_worktree_argv(&provisioned.path, true);
     let refs: Vec<&str> = remove.iter().map(String::as_str).collect();
     crate::harness::guard_command(&provisioned.source, &refs)?;

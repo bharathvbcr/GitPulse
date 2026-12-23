@@ -5653,11 +5653,6 @@ fn teardown_failed_fork(
     new_branch: Option<&str>,
     gate: GitWriteGate<'_>,
 ) -> Option<String> {
-    if let Some(kept) = new_branch.and_then(|branch| {
-        crate::harness::branch_protection::lane_hold(Path::new(repo_path), branch)
-    }) {
-        return Some(kept);
-    }
     let mut problems = Vec::new();
     let plain_target = plain_path_text(created_path);
     let remove = remove_worktree_argv(created_path, true);
@@ -10012,11 +10007,7 @@ fn add_sparse_worktree_zero_copy_optional_branch(
                 // what is still there when an undo is refused or fails.
                 let mut left_behind = Vec::new();
                 let remove = remove_worktree_argv(&target_plain, true);
-                if let Some(kept) = new_branch
-                    .and_then(|branch| crate::harness::branch_protection::lane_hold(&repo, branch))
-                {
-                    left_behind.push(kept);
-                } else if let Err(e) =
+                if let Err(e) =
                     gate(&remove.args()).and_then(|()| git_text(&repo, &remove.args()).map(drop))
                 {
                     left_behind.push(format!(
