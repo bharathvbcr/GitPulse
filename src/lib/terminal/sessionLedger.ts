@@ -82,6 +82,8 @@ export interface SessionLedgerView {
    * needs recovering. Absent from older backends: read it as false.
    */
   reconcile_pending?: boolean;
+  /** Why nothing of this run is saved. Absent while saving works, and from older backends. */
+  not_saved?: string;
 }
 
 /** Reactive store state extending the backend wire view with client-side load/subscription error state. */
@@ -109,12 +111,17 @@ export const sessionLedgerStore: Readable<SessionLedgerStoreState> = {
   subscribe: ledgerStore.subscribe,
 };
 
-function recomputeCounts(offers: readonly SessionLedgerOffer[], reconcilePending = false): SessionLedgerView {
+/** The view over `offers`; what the backend said about the list itself comes from `about`. */
+function recomputeCounts(
+  offers: readonly SessionLedgerOffer[],
+  about: Pick<SessionLedgerView, "reconcile_pending" | "not_saved">,
+): SessionLedgerView {
   return {
     offers: [...offers],
     reopenable_count: offers.filter((offer) => offer.resumable).length,
     unreadable_count: offers.filter((offer) => offer.end_state === "unreadable").length,
-    ...(reconcilePending ? { reconcile_pending: true } : {}),
+    ...(about.reconcile_pending === true ? { reconcile_pending: true } : {}),
+    ...(typeof about.not_saved === "string" && about.not_saved ? { not_saved: about.not_saved } : {}),
   };
 }
 
@@ -125,7 +132,7 @@ function mergeOfferInStore(updated: SessionLedgerOffer): void {
       idx === -1
         ? [updated, ...current.offers]
         : current.offers.map((item, i) => (i === idx ? updated : item));
-    return recomputeCounts(nextOffers, current.reconcile_pending === true);
+    return recomputeCounts(nextOffers, current);
   });
 }
 
@@ -137,21 +144,21 @@ function recordOfferError(rowId: string, error: string): SessionLedgerOffer | nu
       recorded = { ...item, last_error: error };
       return recorded;
     });
-    return recorded ? recomputeCounts(nextOffers, current.reconcile_pending === true) : current;
+    return recorded ? recomputeCounts(nextOffers, current) : current;
   });
   return recorded;
 }
 
 /** Replaces the reactive ledger snapshot in unit tests. */
 export function setSessionLedgerViewForTest(view: SessionLedgerView): void {
-  ledgerStore.set(recomputeCounts(view.offers, view.reconcile_pending === true));
+  ledgerStore.set(recomputeCounts(view.offers, view));
 }
 
 export function normalizeSessionLedgerView(raw: unknown): SessionLedgerView {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return EMPTY_VIEW;
   const candidate = raw as Partial<SessionLedgerView>;
   if (!Array.isArray(candidate.offers)) return EMPTY_VIEW;
-  return recomputeCounts(candidate.offers, candidate.reconcile_pending === true);
+  return recomputeCounts(candidate.offers, candidate);
 }
 
 /** Reads the current durable session ledger from the backend. */
@@ -220,7 +227,7 @@ export async function dismissSessionLedgerRow(rowId: string): Promise<SessionLed
     ledgerStore.update((current) => {
       next = recomputeCounts(
         current.offers.filter((offer) => offer.row_id !== rowId),
-        current.reconcile_pending === true,
+        current,
       );
       return next;
     });
