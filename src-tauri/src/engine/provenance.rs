@@ -409,37 +409,6 @@ pub fn read_session_note(
     read_note(&repo, SESSION_NOTES_REF, commit_sha)
 }
 
-/// Writes a trailer-hydrated session note under [`SESSION_NOTES_REF`] with
-/// `attribution: Some("recorded_trailer")` and `window_ms: None`, unless the
-/// commit already has a note. Returns whether it wrote one.
-///
-/// Git itself refuses (`notes add` without `-f`), so a note recorded since the
-/// commits were scanned is kept.
-fn add_trailer_session_note(
-    repo: &Path,
-    commit_sha: &str,
-    note: &SessionEpisodeNote,
-) -> Result<bool, CommandError> {
-    refuse_option_like_object(commit_sha)?;
-    let mut hydrated = note.clone();
-    hydrated.attribution = Some(ATTRIBUTION_TRAILER.to_string());
-    hydrated.window_ms = None;
-    let payload = serde_json::to_string(&hydrated).map_err(|e| e.to_string())?;
-    let ref_arg = ref_arg(SESSION_NOTES_REF);
-    let run = git_captured(
-        repo,
-        &["notes", &ref_arg, "add", "-m", &payload, commit_sha],
-    )?;
-    if run.success {
-        return Ok(true);
-    }
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    if stderr.contains("Found existing notes") {
-        return Ok(false);
-    }
-    Err(format!("git notes add failed: {}", stderr.trim()).into())
-}
-
 fn is_trailer_line(line: &str) -> bool {
     let Some((key, value)) = line.split_once(':') else {
         return false;
@@ -609,9 +578,8 @@ pub(crate) fn read_commit_trailer_session(
 /// `attribution: "recorded_trailer"` wherever no session note exists.
 ///
 /// The scan only reads, so it runs before the repository mutation lock is
-/// taken, and the lock is held for one note at a time: this runs in the
-/// background right after a repository opens, and a person's first click needs
-/// that lock. Existing session notes (including `recorded` notes) are never
+/// taken: this runs in the background right after a repository opens, and a
+/// person's first click needs that lock. Existing session notes (including `recorded` notes) are never
 /// overwritten.
 pub fn hydrate_trailer_session_notes(
     repo_path: &str,
@@ -697,28 +665,68 @@ fn scan_trailer_sessions(
     Ok((report, found))
 }
 
-/// The write half of [`hydrate_trailer_session_notes`].
+/// The write half of [`hydrate_trailer_session_notes`]: every note in one
+/// commit on [`SESSION_NOTES_REF`], so opening a repository does not put one
+/// commit per note in front of whoever runs `git log --all`.
+///
+/// What has a note by now keeps it. `fast-import` moves the ref only when it is
+/// still where the commit started, so a note another process records in between
+/// makes this fail instead of being lost.
 fn write_trailer_sessions(
     repo: &Path,
     mut report: TrailerHydrationReport,
     found: &[(String, SessionEpisodeNote)],
 ) -> Result<TrailerHydrationReport, CommandError> {
-    let repo_lock = crate::engine::git_writer::repo_mutation_lock(repo);
-    for (sha, note) in found {
-        let guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let wrote = add_trailer_session_note(repo, sha, note)?;
-        drop(guard);
-        if wrote {
-            report.hydrated += 1;
-        } else {
-            report.skipped_existing += 1;
-        }
-        // The lock is not a fair one: without a pause this loop would take it
-        // back before a waiting click woke up.
-        std::thread::sleep(Duration::from_millis(1));
+    if found.is_empty() {
+        return Ok(report);
     }
+    let repo_lock = crate::engine::git_writer::repo_mutation_lock(repo);
+    let _guard = repo_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let existing = noted_commits(repo, SESSION_NOTES_REF)?;
+    let committer = git(repo, &["var", "GIT_COMMITTER_IDENT"])?;
+    let words = "Notes added by Waylode from commit trailers\n";
+    let mut stream = format!(
+        "commit {SESSION_NOTES_REF}\ncommitter {}\ndata {}\n{words}",
+        committer.trim(),
+        words.len()
+    );
+    if !existing.is_empty() {
+        stream.push_str(&format!("from {SESSION_NOTES_REF}^0\n"));
+    }
+    let mut written = 0;
+    for (sha, note) in found {
+        if existing.contains_key(sha) {
+            report.skipped_existing += 1;
+            continue;
+        }
+        let mut hydrated = note.clone();
+        hydrated.attribution = Some(ATTRIBUTION_TRAILER.to_string());
+        hydrated.window_ms = None;
+        let payload = serde_json::to_string(&hydrated).map_err(|e| e.to_string())?;
+        stream.push_str(&format!(
+            "N inline {sha}\ndata {}\n{payload}\n",
+            payload.len()
+        ));
+        written += 1;
+    }
+    if written == 0 {
+        return Ok(report);
+    }
+    let run = git_captured_with_stdin(
+        repo,
+        &["fast-import", "--quiet", "--date-format=raw"],
+        stream.as_bytes(),
+    )?;
+    if !run.success || run.incomplete.is_some() {
+        return Err(format!(
+            "git fast-import of session notes failed: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+    report.hydrated += written;
     Ok(report)
 }
 
@@ -2938,8 +2946,15 @@ fn attach_sessions(repo: &Path, mut rows: Vec<ProvenanceFreshness>) -> Vec<Prove
 
     for row in &mut rows {
         if let Some(note) = row.session.as_mut() {
-            note.attribution.get_or_insert_with(|| "recorded".into());
-            row.session_basis = "recorded_note".into();
+            // A note may only repeat what the commit message claims.
+            row.session_basis = if note.is_trailer_claim() {
+                "recorded_trailer"
+            } else {
+                "recorded_note"
+            }
+            .into();
+            note.attribution
+                .get_or_insert_with(|| ATTRIBUTION_RECORDED.into());
             continue;
         }
         if let Some(note) = trailer_sessions.get(&row.commit_sha.to_ascii_lowercase()) {
@@ -4727,7 +4742,7 @@ mod batch_tests {
             16,
             Unnoted::Skip,
         );
-        assert_eq!(after_rows[0].session_basis, "recorded_note");
+        assert_eq!(after_rows[0].session_basis, "recorded_trailer");
         assert_eq!(after_rows[0].distance, Some(0));
         let session = after_rows[0].session.as_ref().expect("hydrated session");
         assert_eq!(session.session_id, "sess-hydrated-2");
@@ -4774,6 +4789,39 @@ mod batch_tests {
             assert!(unwritten, "a note was written without the lock");
             assert_eq!(report.hydrated, 1);
         });
+    }
+
+    #[test]
+    fn hydrated_notes_arrive_in_one_commit_on_top_of_the_recorded_ones() {
+        let repo = Repo::new(1);
+        let recorded = trailer_commit(&repo, "zero.txt", "sess-zero");
+        let shas = [
+            trailer_commit(&repo, "one.txt", "sess-one"),
+            trailer_commit(&repo, "two.txt", "sess-two"),
+        ];
+        let note = SessionEpisodeNote {
+            session_id: "sess-recorded".into(),
+            actor_kind: "codex".into(),
+            transcript_path: None,
+            created_at: 1,
+            summary: None,
+            attribution: None,
+            window_ms: None,
+        };
+        write_session_note(repo.as_str(), &recorded, &note).unwrap();
+        let before = repo.rev(SESSION_NOTES_REF);
+
+        let report = hydrate_trailer_session_notes(repo.as_str(), None).unwrap();
+        assert_eq!((report.hydrated, report.skipped_existing), (2, 1));
+        assert_eq!(repo.rev(&format!("{SESSION_NOTES_REF}^")), before);
+        for (sha, session) in shas.iter().zip(["sess-one", "sess-two"]) {
+            let read = read_session_note(repo.as_str(), sha).unwrap().unwrap();
+            assert_eq!(read.session_id, session);
+        }
+        let kept = read_session_note(repo.as_str(), &recorded)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.session_id, "sess-recorded");
     }
 
     /// With the scan outside the lock, a note can be recorded in between.
