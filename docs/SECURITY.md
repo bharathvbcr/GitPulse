@@ -918,7 +918,8 @@ flowchart TD
 - The app's release check only notifies, with a link to GitHub releases. A payload is
   downloaded only when an update is applied (`wl update apply`, or the app's updater
   commands), over HTTPS from this project's GitHub releases, the enterprise address
-  or, on a Labs channel, the entitlement broker. That request carries no token
+  or, on a Labs channel, the entitlement broker. Only the headless Linux suite is
+  updated in place; every other install is refused before a download. That request carries no token
   either. The payload's SHA-256 and signature are verified before it is staged.
 - **The one case where a token is sent: a Labs channel.** It needs both
   `WAYLODE_UPDATER_BROKER_URL` (an HTTPS address) and `WAYLODE_ACCOUNT_SESSION_TOKEN`

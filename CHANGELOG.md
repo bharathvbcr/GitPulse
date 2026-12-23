@@ -42,6 +42,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- `waylode-worktree radar --peer-ref` is not available in this version; the radar compares the worktrees of your repository as before.
 - **Restacking needs Git 2.53 or newer.** On an older Git, Restack used to fall back to
   `git rebase`, which could write the new base's version over an ignored file. It is now
   refused, and the panel says so before you click: which Git Waylode found, where, and
@@ -111,6 +112,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- One unreadable line in the old terminal session list no longer keeps every new session from being saved, and Waylode tells you when it can't open the list.
+- On Linux your own Git hooks no longer stop after you log out in a repository where Waylode's pre-push check is installed. Where an earlier build already lost them, Waylode says so and how to set them again.
+- Settings no longer offers to apply an update in place, except on the headless Linux suite; everywhere else it links to the release page.
 - Landing several branches at once with their worktrees removed keeps a worktree that is not on the branch that landed.
 - A branch that may not be deleted now also keeps its worktree when a race is cleaned up and when setting up a new worktree fails, instead of losing the worktree and keeping the branch.
 - A folder opened while Waylode had no window yet is no longer forgotten: the window that comes up opens it.

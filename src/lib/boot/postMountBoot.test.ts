@@ -87,7 +87,7 @@ describe("startPostMountBoot updater notifications", () => {
     vi.restoreAllMocks();
   });
 
-  it("opens Settings to Updates when self-swap is supported", async () => {
+  it("opens Settings to Updates for the headless Linux suite", async () => {
     const actionSpy = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
     const dispatchSpy = vi.fn(() => true);
     vi.stubGlobal("window", { dispatchEvent: dispatchSpy });
@@ -98,7 +98,7 @@ describe("startPostMountBoot updater notifications", () => {
       track: "oss",
       config_path: "/tmp/updater.json",
       ptyd_preserves_terminals: true,
-      install_kind: "mac_os_app_bundle",
+      install_kind: "linux_headless_suite",
       self_swap_supported: true,
     });
 
@@ -153,8 +153,21 @@ describe("startPostMountBoot updater notifications", () => {
     );
   });
 
-  it("surfaces a ready-to-restart toast when updater-status-changed reports a staged update", async () => {
+  it.each([
+    ["linux_headless_suite", true, 1],
+    ["mac_os_app_bundle", false, 0],
+    ["mac_os_app_bundle", true, 0],
+  ] as const)("says a staged update is ready only where it can be applied: %s, %s", async (install_kind, self_swap_supported, toasts) => {
     const actionSpy = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
+    channelStatusMock.mockResolvedValue({
+      current_version: "1.0.0",
+      channel: "oss-stable",
+      track: "oss",
+      config_path: "/tmp/updater.json",
+      ptyd_preserves_terminals: true,
+      install_kind,
+      self_swap_supported,
+    });
     interfaceStore.setCheckForUpdates(false);
 
     startPostMountBoot({
@@ -176,8 +189,10 @@ describe("startPostMountBoot updater notifications", () => {
       message: "ready",
       isDowngrade: false,
     });
+    await flush();
 
-    expect(actionSpy).toHaveBeenCalledTimes(1);
+    expect(actionSpy).toHaveBeenCalledTimes(toasts);
+    if (toasts === 0) return;
     expect(actionSpy.mock.calls[0]![0]).toContain("1.1.0");
     expect(actionSpy.mock.calls[0]![1]).toBe("Open Updates");
   });

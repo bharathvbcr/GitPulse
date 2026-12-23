@@ -846,7 +846,8 @@ fn resolve_lockfile_staged_dir(
     Ok(extracted_dir)
 }
 
-fn verify_swapped_suite_health(bin_dir: &Path) -> Result<(), String> {
+/// Runs the new `wl` in `bin_dir`: what a swap must pass before it is kept.
+pub(crate) fn verify_swapped_suite_health(bin_dir: &Path) -> Result<(), String> {
     let wl_path = bin_dir.join("wl");
     if !wl_path.exists() {
         return Err(format!(
@@ -871,6 +872,21 @@ fn verify_swapped_suite_health(bin_dir: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether `wl update apply` may go on: only from a headless Linux suite. The
+/// integration tests run `wl` from Cargo's target folder, which is no install
+/// at all, so a debug build given a local `--payload` is let through; a release
+/// build refuses that flag, and this never asks it.
+fn require_suite_install(
+    install_kind: InstallKind,
+    local_payload: bool,
+    overrides_enabled: bool,
+) -> Result<(), UpdaterError> {
+    if overrides_enabled && local_payload {
+        return Ok(());
+    }
+    install_kind.require_self_swap()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -917,29 +933,25 @@ fn run_apply(
     };
     let bin_dir_str = bin_dir.to_string_lossy().into_owned();
 
-    // Refuse modifying distro-managed packages (.deb/.rpm) or translocated macOS bundles.
-    if matches!(
-        install_kind,
-        InstallKind::PackageManagedDeb
-            | InstallKind::PackageManagedRpm
-            | InstallKind::MacOsTranslocated
-    ) {
+    // Only the headless Linux suite is updated in place. Refused before anything
+    // is downloaded, staged or read.
+    if let Err(err) =
+        require_suite_install(install_kind, payload_arg.is_some(), TEST_OVERRIDES_ENABLED)
+    {
         return emit_apply_report(
             &UpdateApplyReport {
                 ok: false,
                 applied: false,
                 rolled_back: false,
                 up_to_date: false,
-                install_method: install_method.clone(),
+                install_method,
                 install_kind,
                 channel: channel_arg.unwrap_or("oss-stable").to_string(),
                 current_version: CURRENT_VERSION.to_string(),
                 target_version: String::new(),
                 bin_dir: bin_dir_str,
                 backup_path: None,
-                error: Some(format!(
-                    "refusing self-swap for package-managed install '{install_method}'; upgrade via your system package manager"
-                )),
+                error: Some(err.to_string()),
             },
             json,
         );
@@ -1690,6 +1702,32 @@ mod tests {
                 .unwrap_err()
                 .contains("test-only"));
         }
+    }
+
+    /// Only the headless Linux suite is updated in place, whatever `--bin-dir`
+    /// names, and a release build has no way past that.
+    #[test]
+    fn apply_refuses_every_install_but_the_headless_suite() {
+        for kind in [
+            InstallKind::MacOsAppBundle,
+            InstallKind::MacOsTranslocated,
+            InstallKind::WindowsNsis,
+            InstallKind::WindowsMsi,
+            InstallKind::LinuxAppImage,
+            InstallKind::PackageManagedDeb,
+            InstallKind::PackageManagedRpm,
+            InstallKind::Unknown,
+        ] {
+            assert!(
+                require_suite_install(kind, false, true).is_err(),
+                "{kind:?}"
+            );
+            assert!(
+                require_suite_install(kind, true, false).is_err(),
+                "{kind:?}"
+            );
+        }
+        assert!(require_suite_install(InstallKind::LinuxHeadlessSuite, false, false).is_ok());
     }
 
     /// The overrides follow the build mode: on in a debug build (the

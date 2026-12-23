@@ -55,196 +55,66 @@ fn commit_file(dir: &Path, rel: &str, content: &str, msg: &str) -> String {
     run_git(dir, &["rev-parse", "HEAD"])
 }
 
+/// Comparing with other refs is switched off. The folder is no repository, so an
+/// answer about anything but the option would mean it was looked at.
 #[test]
-fn cli_binary_radar_runs_on_inert_unapproved_repo_and_exits_10_on_peer_ref_conflict() {
+fn cli_binary_radar_refuses_peer_refs_before_any_git_command() {
+    let dir = tempfile::tempdir().unwrap();
+    for (flag, value) in [
+        ("--peer-ref", "refs/waylode/pr/201/head"),
+        (
+            "--peer-refs",
+            "refs/waylode/pr/201/head,refs/waylode/pr/202/head",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_waylode-worktree"))
+            .args(["--json", "radar", "--repo"])
+            .arg(dir.path())
+            .args([flag, value])
+            // No git to find: a command that needed one would say so.
+            .env("PATH", dir.path())
+            .output()
+            .expect("run waylode-worktree radar");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !matches!(out.status.code(), Some(0 | 3 | 10)),
+            "{flag} gave a verdict: {said}"
+        );
+        assert!(
+            said.contains("is not available in this version"),
+            "{flag}: {said}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
+/// A CI checkout nobody approved, in detached HEAD.
+#[test]
+fn cli_binary_radar_runs_on_inert_unapproved_repo() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("ci-inert");
     std::fs::create_dir_all(&repo).unwrap();
-
     run_git(&repo, &["init", "-q", "-b", "main"]);
     run_git(&repo, &["config", "user.name", "Waylode CI"]);
     run_git(&repo, &["config", "user.email", "ci@waylode.local"]);
     commit_file(&repo, "shared.rs", "fn a() { 1 }\n", "base");
-
-    // Seed conflicting peer PR #201 ref
-    run_git(&repo, &["checkout", "-q", "-b", "pr-201"]);
-    commit_file(&repo, "shared.rs", "fn a() { 201 }\n", "pr 201");
-    run_git(&repo, &["update-ref", "refs/waylode/pr/201/head", "HEAD"]);
-
-    // Seed clean peer PR #202 ref
-    run_git(&repo, &["checkout", "-q", "main"]);
-    run_git(&repo, &["checkout", "-q", "-b", "pr-202"]);
-    commit_file(&repo, "other.rs", "fn b() {}\n", "pr 202");
-    run_git(&repo, &["update-ref", "refs/waylode/pr/202/head", "HEAD"]);
-
-    // Checkout PR under test in detached HEAD (single worktree, unapproved inert repo)
-    run_git(&repo, &["checkout", "-q", "main"]);
-    run_git(&repo, &["checkout", "-q", "-b", "feat/pr-203"]);
-    commit_file(&repo, "shared.rs", "fn a() { 203 }\n", "pr 203");
     run_git(&repo, &["checkout", "-q", "--detach", "HEAD"]);
 
-    let bin = env!("CARGO_BIN_EXE_waylode-worktree");
-
-    // Clean peer ref -> exit 0
-    let clean = Command::new(bin)
-        .args([
-            "--json",
-            "radar",
-            "--repo",
-            repo.to_str().unwrap(),
-            "--branch",
-            "feat/pr-203",
-            "--peer-ref",
-            "refs/waylode/pr/202/head",
-            "--fail-on",
-            "odb",
-        ])
+    let clean = Command::new(env!("CARGO_BIN_EXE_waylode-worktree"))
+        .args(["--json", "radar", "--repo"])
+        .arg(&repo)
+        .args(["--branch", "feat/pr-203", "--fail-on", "odb"])
         .output()
         .expect("run waylode-worktree radar");
     assert_eq!(
         clean.status.code(),
         Some(0),
-        "expected exit 0 on clean peer ref, stderr={}",
+        "stderr={}",
         String::from_utf8_lossy(&clean.stderr)
-    );
-
-    // Conflicting peer ref -> exit 10
-    let conflict = Command::new(bin)
-        .args([
-            "--json",
-            "radar",
-            "--repo",
-            repo.to_str().unwrap(),
-            "--branch",
-            "feat/pr-203",
-            "--peer-ref",
-            "refs/waylode/pr/201/head",
-            "--fail-on",
-            "odb",
-        ])
-        .output()
-        .expect("run waylode-worktree radar conflict");
-    assert_eq!(
-        conflict.status.code(),
-        Some(10),
-        "expected exit 10 on conflicting peer ref, stdout={}, stderr={}",
-        String::from_utf8_lossy(&conflict.stdout),
-        String::from_utf8_lossy(&conflict.stderr)
-    );
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&conflict.stdout).expect("valid radar JSON");
-    assert_eq!(parsed["ok"], serde_json::json!(false));
-    assert_eq!(parsed["collision"], serde_json::json!(true));
-    assert_eq!(parsed["failed_layers"], serde_json::json!(["odb"]));
-}
-
-#[test]
-fn stale_peer_pr_conflicts_with_synthetic_merge_but_passes_on_detached_pr_head() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("ci-synthetic-merge");
-    std::fs::create_dir_all(&repo).unwrap();
-
-    run_git(&repo, &["init", "-q", "-b", "main"]);
-    run_git(&repo, &["config", "user.name", "Waylode CI"]);
-    run_git(&repo, &["config", "user.email", "ci@waylode.local"]);
-    let old_main = commit_file(&repo, "shared.txt", "base\n", "initial main");
-    commit_file(&repo, "unrelated.txt", "orig\n", "add unrelated file");
-    let base_sha = run_git(&repo, &["rev-parse", "HEAD"]);
-    assert_ne!(old_main, base_sha);
-
-    // Stale open peer PR #301 branched from base_sha and editing shared.txt.
-    run_git(&repo, &["checkout", "-q", "-b", "pr-301", &base_sha]);
-    commit_file(&repo, "shared.txt", "peer pr 301 edit\n", "pr 301");
-    run_git(&repo, &["update-ref", "refs/waylode/pr/301/head", "HEAD"]);
-
-    // Advance main with a conflicting edit to shared.txt (so PR #301 is now stale).
-    run_git(&repo, &["checkout", "-q", "main"]);
-    commit_file(&repo, "shared.txt", "advanced main edit\n", "advance main");
-
-    // Active PR #302 branched from base_sha and only editing unrelated.txt.
-    run_git(&repo, &["checkout", "-q", "-b", "feat/pr-302", &base_sha]);
-    let pr_302_head = commit_file(&repo, "unrelated.txt", "pr 302 unrelated edit\n", "pr 302");
-
-    // Build a synthetic merge commit (analogous to GitHub's refs/pull/302/merge)
-    // combining advanced main with PR #302.
-    run_git(&repo, &["checkout", "-q", "-b", "synthetic-merge", "main"]);
-    run_git(
-        &repo,
-        &[
-            "merge",
-            "-q",
-            "--no-ff",
-            "feat/pr-302",
-            "-m",
-            "synthetic refs/pull/302/merge",
-        ],
-    );
-    let synthetic_merge_sha = run_git(&repo, &["rev-parse", "HEAD"]);
-
-    let bin = env!("CARGO_BIN_EXE_waylode-worktree");
-
-    // 1. Checking out the synthetic merge commit in detached HEAD triggers a
-    //    false-positive ODB collision on shared.txt against stale peer PR #301.
-    run_git(&repo, &["checkout", "-q", "--detach", &synthetic_merge_sha]);
-    let merge_scan = Command::new(bin)
-        .args([
-            "--json",
-            "radar",
-            "--repo",
-            repo.to_str().unwrap(),
-            "--branch",
-            "feat/pr-302",
-            "--peer-ref",
-            "refs/waylode/pr/301/head",
-            "--fail-on",
-            "odb",
-        ])
-        .output()
-        .expect("run radar on synthetic merge commit");
-    assert_eq!(
-        merge_scan.status.code(),
-        Some(10),
-        "expected false-positive exit 10 on synthetic merge commit, stdout={}, stderr={}",
-        String::from_utf8_lossy(&merge_scan.stdout),
-        String::from_utf8_lossy(&merge_scan.stderr)
-    );
-    let merge_parsed: serde_json::Value =
-        serde_json::from_slice(&merge_scan.stdout).expect("valid radar JSON");
-    assert_eq!(merge_parsed["ok"], serde_json::json!(false));
-    assert_eq!(merge_parsed["collision"], serde_json::json!(true));
-    assert_eq!(merge_parsed["failed_layers"], serde_json::json!(["odb"]));
-
-    // 2. Checking out PR #302's actual head commit in detached HEAD compares PR
-    //    head trees directly and passes cleanly with exit 0.
-    run_git(&repo, &["checkout", "-q", "--detach", &pr_302_head]);
-    let head_scan = Command::new(bin)
-        .args([
-            "--json",
-            "radar",
-            "--repo",
-            repo.to_str().unwrap(),
-            "--branch",
-            "feat/pr-302",
-            "--peer-ref",
-            "refs/waylode/pr/301/head",
-            "--fail-on",
-            "odb",
-        ])
-        .output()
-        .expect("run radar on detached PR head");
-    assert_eq!(
-        head_scan.status.code(),
-        Some(0),
-        "expected exit 0 on detached PR head, stdout={}, stderr={}",
-        String::from_utf8_lossy(&head_scan.stdout),
-        String::from_utf8_lossy(&head_scan.stderr)
-    );
-    let head_parsed: serde_json::Value =
-        serde_json::from_slice(&head_scan.stdout).expect("valid radar JSON");
-    assert_eq!(head_parsed["ok"], serde_json::json!(true));
-    assert_eq!(
-        head_parsed["radar"]["odb_merge_conflicts"],
-        serde_json::json!([])
     );
 }
 
@@ -737,188 +607,5 @@ fn cli_radar_fail_on_odb_writes_gate_verdict_and_radar_publish_dry_run_succeeds_
     assert_eq!(
         publish_json["commit_status"]["payload"]["state"],
         serde_json::json!("success")
-    );
-}
-
-#[test]
-fn single_checkout_peer_ref_scan_detects_semantic_conflict_via_temp_worktree_and_cleans_up() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("ci-semantic-peer");
-    std::fs::create_dir_all(&repo).unwrap();
-
-    run_git(&repo, &["init", "-q", "-b", "main"]);
-    run_git(&repo, &["config", "user.name", "Waylode CI"]);
-    run_git(&repo, &["config", "user.email", "ci@waylode.local"]);
-    commit_file(
-        &repo,
-        "src/callee.rs",
-        "pub fn probe_callee() {}\n",
-        "base callee",
-    );
-    let base_sha = commit_file(
-        &repo,
-        "src/caller.rs",
-        "pub fn probe_caller() { probe_callee(); }\n",
-        "base caller",
-    );
-
-    // Install a post-checkout hook that creates a marker file if ever executed.
-    let hook_marker = dir.path().join("hook-executed.marker");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let hook_path = repo.join(".git/hooks/post-checkout");
-        std::fs::write(
-            &hook_path,
-            format!("#!/bin/sh\necho ran > \"{}\"\n", hook_marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    // Seed DevMap SQLite + CSR sidecar indexed at `base_sha` with edge:
-    // probe_caller (src/caller.rs) --Calls--> probe_callee (src/callee.rs).
-    let canon_root = std::fs::canonicalize(&repo).unwrap();
-    let scanned = devmap_extract::scan_tree(&canon_root).unwrap();
-    let hashes: std::collections::BTreeMap<String, u64> = scanned
-        .file_hashes()
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect();
-    let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
-    let store_path = devmap_query::paths::store_path(&canon_root);
-    if let Some(parent) = store_path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    let store = devmap_store::Store::open(&store_path).expect("open devmap store");
-    store.bind_repo_root(&canon_root).unwrap();
-    drop(store);
-
-    let conn = rusqlite::Connection::open(&store_path).expect("open sqlite");
-    let files = ["src/caller.rs", "src/callee.rs"];
-    for (id, path) in (1i64..).zip(files) {
-        conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, path))
-            .unwrap();
-    }
-    conn.execute(
-        "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
-         VALUES (1, 0.0, ?1, '{\"resolver_epoch\":\"36\",\"total_files\":2,\"total_symbols\":2,\"total_edges\":1,\"dead_symbols\":[],\"communities\":[],\"status\":\"Ok\",\"unresolved_calls\":0}', ?2)",
-        (&base_sha, canon_root.to_string_lossy().as_ref()),
-    )
-    .unwrap();
-    for (id, path) in (1i64..).zip(files) {
-        let hash = hashes.get(path).copied().unwrap_or(id as u64) as i64;
-        conn.execute(
-            "INSERT INTO file_payloads
-               (payload_id, file_id, content_hash, language,
-                parse_outcome_json, engine_json, extraction_json,
-                entry_wiring_json, grammar_version, analyzer_version)
-             VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', '\"ConfigScanner\"', '{}', '[]', ?3, ?4)",
-            (id, hash, &grammar_ver, &analyzer_ver),
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to) VALUES (?1, ?1, 1, NULL)",
-            [id],
-        )
-        .unwrap();
-    }
-    for (file_id, name) in [(1i64, "probe_caller"), (2, "probe_callee")] {
-        conn.execute(
-            "INSERT INTO payload_nodes
-               (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported)
-             VALUES (?1, 0, ?2, ?2, 'Function', 0, 42, 1)",
-            (file_id, name),
-        )
-        .unwrap();
-    }
-    conn.execute(
-        "INSERT INTO edge_rows
-           (edge_id, source_file_id, target_file_id, source_symbol, target_symbol, edge_kind, confidence, valid_from, valid_to)
-         VALUES (0, 1, 2, 'probe_caller', 'probe_callee', 'Calls', 0.95, 1, NULL)",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-
-    let store = devmap_store::Store::open(&store_path).unwrap();
-    let (_, edge_index) = store.generation_edges_with_id().unwrap().unwrap();
-    let csr_path = devmap_store::Store::csr_sidecar_path(&store_path);
-    edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
-    drop(store);
-
-    // Peer PR #401 edits src/callee.rs (disjoint file from PR #402, so ODB is clean,
-    // but 1-hop semantically linked via CSR!).
-    run_git(&repo, &["checkout", "-q", "-b", "pr-401", &base_sha]);
-    commit_file(
-        &repo,
-        "src/callee.rs",
-        "pub fn probe_callee() { /* peer pr 401 */ }\n",
-        "pr 401 edit callee",
-    );
-    run_git(&repo, &["update-ref", "refs/waylode/pr/401/head", "HEAD"]);
-
-    // Current PR #402 in single-checkout detached HEAD edits src/caller.rs.
-    run_git(&repo, &["checkout", "-q", "-b", "feat/pr-402", &base_sha]);
-    commit_file(
-        &repo,
-        "src/caller.rs",
-        "pub fn probe_caller() { probe_callee(); /* pr 402 */ }\n",
-        "pr 402 edit caller",
-    );
-    run_git(&repo, &["checkout", "-q", "--detach", "HEAD"]);
-
-    // Remove any hook marker created by our test setup checkouts above before running radar.
-    let _ = std::fs::remove_file(&hook_marker);
-    let _trust = SessionTrustGuard::grant(&canon_root);
-
-    // 1. Normal path: scan detects 1-hop cross-PR semantic conflict with zero ODB conflicts.
-    let report = waylode_lib::engine::agent_bus::scan_parallel_agent_radar_with_peer_refs(
-        canon_root.to_str().unwrap(),
-        &[
-            "refs/waylode/pr/401/head".to_string(),
-            "refs/waylode/pr/does-not-exist/head".to_string(),
-        ],
-    )
-    .expect("peer-ref semantic radar scan");
-    assert!(report.csr_graph_available, "CSR graph must be available");
-    assert!(
-        report.odb_merge_conflicts.is_empty(),
-        "disjoint files should have zero ODB conflicts: {:?}",
-        report.odb_merge_conflicts
-    );
-    assert!(
-        report.semantic_conflicts.iter().any(|c| {
-            c.relation == "caller_callee_1hop"
-                && (c.worktree_b == "peer-ref:refs/waylode/pr/401/head"
-                    || c.worktree_a == "peer-ref:refs/waylode/pr/401/head")
-        }),
-        "expected 1-hop semantic conflict against peer-ref PR #401: {:?}",
-        report.semantic_conflicts
-    );
-    assert!(
-        !hook_marker.exists(),
-        "post-checkout hook must NEVER execute when materializing temp peer worktrees"
-    );
-
-    // 2. Verify zero stray worktrees remain in `git worktree list` or `.git/worktrees`.
-    let wt_list = run_git(&repo, &["worktree", "list", "--porcelain"]);
-    let wt_count = wt_list
-        .lines()
-        .filter(|l| l.starts_with("worktree "))
-        .count();
-    assert_eq!(
-        wt_count, 1,
-        "expected only the single main checkout to remain after scan, got:\n{wt_list}"
-    );
-    let git_worktrees_dir = repo.join(".git/worktrees");
-    let remaining_entries = if git_worktrees_dir.is_dir() {
-        std::fs::read_dir(&git_worktrees_dir).unwrap().count()
-    } else {
-        0
-    };
-    assert_eq!(
-        remaining_entries, 0,
-        "expected zero leftover entries in .git/worktrees"
     );
 }

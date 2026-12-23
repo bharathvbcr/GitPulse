@@ -61,4 +61,17 @@ describe("InterruptedAgentsNotice", () => {
     expect(body).toContain("1 cannot be resumed");
     expect(body).not.toContain("interrupted-agents-reopen-all");
   });
+
+  it("says that sessions are not saved, with the reason, when the list could not be opened", () => {
+    setSessionLedgerViewForTest({
+      offers: [],
+      reopenable_count: 0,
+      unreadable_count: 0,
+      not_saved: "file is not a database",
+    });
+    const { body } = render(InterruptedAgentsNotice);
+    expect(body).toContain("sessions-not-saved-text");
+    expect(body).toContain("file is not a database");
+    expect(body).toContain("interrupted-agents-dismiss");
+  });
 });

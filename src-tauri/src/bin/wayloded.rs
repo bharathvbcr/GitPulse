@@ -624,6 +624,7 @@ fn main() {
                 None => None,
             };
             let daemon_config = waylode_lib::daemon::DaemonConfig::new(default_repo);
+            waylode_lib::hooks::pre_push::settle_hooks_folders_in_background();
             if rpc_cfg.serve_stdio {
                 if let Err(err) = waylode_lib::daemon::serve_stdio(daemon_config) {
                     log::error!(target: "wayloded", "RPC stdio server failed: {err}");
@@ -702,6 +703,10 @@ fn main() {
                 }
             };
             waylode_lib::ledger::enable_write_batching();
+            // Not for one cycle: the process would end in the middle of it.
+            if !config.once {
+                waylode_lib::hooks::pre_push::settle_hooks_folders_in_background();
+            }
             let mut cycle = 0u64;
             loop {
                 cycle += 1;

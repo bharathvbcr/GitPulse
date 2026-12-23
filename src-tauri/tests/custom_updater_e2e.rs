@@ -4,8 +4,8 @@
 //! - Same-track upgrades, entitled OSS-to-Labs upgrades, unentitled Labs refusal
 //! - Track-aware downgrade policy (explicit/revoked Labs-to-OSS allowed, same-track refused)
 //! - Private staging (`0700`/`0600`, `O_NOFOLLOW`, disk-space pre-check, SHA-256 + minisign)
-//! - Platform atomic swap (macOS `.app`, Windows NSIS/MSI, Linux AppImage) + automatic rollback
-//! - Refusal of package-managed `.deb`/`.rpm` and macOS translocated installs
+//! - In-place swap of the headless Linux suite + automatic rollback
+//! - Refusal of every other install kind, with nothing moved on disk
 //! - Enterprise `policy.json` fail-closed + `waylode-ptyd` busy-gated restart readiness
 //! - `rustls` HTTPS client initialization
 
@@ -49,6 +49,49 @@ fn test_minisign_keypair() -> (SigningKey, [u8; 8], String) {
     let pub_text = format!("untrusted comment: minisign public key: e2e-test\n{pub_body}\n");
     let pubkey_b64 = base64::engine::general_purpose::STANDARD.encode(pub_text.as_bytes());
     (signing, key_id, pubkey_b64)
+}
+
+/// A headless-suite archive whose one program is `wl`.
+fn suite_archive(wl: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut header = [0u8; 512];
+    header[..2].copy_from_slice(b"wl");
+    header[100..107].copy_from_slice(b"0000755");
+    header[108..115].copy_from_slice(b"0000000");
+    header[116..123].copy_from_slice(b"0000000");
+    header[124..135].copy_from_slice(format!("{:011o}", wl.len()).as_bytes());
+    header[136..147].copy_from_slice(b"00000000000");
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let mut tar = header.to_vec();
+    tar.extend_from_slice(wl);
+    tar.resize(tar.len().next_multiple_of(512) + 1024, 0);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&tar).unwrap();
+    gz.finish().unwrap()
+}
+
+/// Every path under `root`, with each file's bytes.
+fn tree(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    let mut open = vec![root.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                open.push(path.clone());
+                found.insert(path, None);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                found.insert(path, Some(bytes));
+            }
+        }
+    }
+    found
 }
 
 fn minisign_ed(
@@ -353,7 +396,9 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
     common::unmetered_spawns();
     let (signing, key_id, pubkey) = test_minisign_keypair();
     let base_url = "https://github.com/bharathvbcr/GitPulse";
-    let new_bytes = b"#!/bin/sh\necho waylode-0.3.0\n";
+    let new_wl = b"#!/bin/sh\necho waylode-0.3.0\n";
+    let archive = suite_archive(new_wl);
+    let new_bytes = archive.as_slice();
     let old_bytes = b"#!/bin/sh\necho waylode-0.2.0\n";
 
     let manifest = build_signed_manifest(
@@ -447,15 +492,59 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         assert_eq!(file_mode, 0o600);
     }
 
-    // 4. Busy workspace defers swap, while live waylode-ptyd terminals allow swap.
+    // 4. Every install kind but the headless suite is refused, and nothing on
+    //    disk changes: not the install, not a backup, not the staging folder.
     let keyring = UpdaterKeyring::single(&pubkey).expect("valid test keyring");
-    let install_target = tmp.path().join("Waylode.AppImage");
-    std::fs::write(&install_target, old_bytes).unwrap();
+    let app = tmp.path().join("Waylode.app/Contents/MacOS");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("waylode"), old_bytes).unwrap();
+    std::fs::write(app.join("waylode.rollback"), b"an earlier backup").unwrap();
+    std::fs::write(tmp.path().join("Waylode.AppImage"), old_bytes).unwrap();
+    let before = tree(tmp.path());
+    for refused_kind in [
+        InstallKind::MacOsAppBundle,
+        InstallKind::MacOsTranslocated,
+        InstallKind::WindowsNsis,
+        InstallKind::WindowsMsi,
+        InstallKind::LinuxAppImage,
+        InstallKind::PackageManagedDeb,
+        InstallKind::PackageManagedRpm,
+        InstallKind::Unknown,
+    ] {
+        for target in [app.join("waylode"), tmp.path().join("Waylode.AppImage")] {
+            let err = apply_staged_update_with_health_check(
+                &staging_dir,
+                &staged,
+                refused_kind,
+                &target,
+                "0.2.0",
+                &keyring,
+                &BusyWorkloadSnapshot::default(),
+                &PolicyLoadOutcome::Absent,
+                |_| Ok(()),
+            );
+            assert!(
+                matches!(err, Err(UpdaterError::UnsupportedInstallMethod(_))),
+                "{refused_kind:?}: {err:?}"
+            );
+            assert_eq!(
+                tree(tmp.path()),
+                before,
+                "{refused_kind:?} changed the disk"
+            );
+        }
+    }
+
+    // 5. Busy workspace defers swap, while live waylode-ptyd terminals allow swap.
+    let bin_dir = tmp.path().join("suite-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let wl = bin_dir.join("wl");
+    std::fs::write(&wl, old_bytes).unwrap();
     let busy_err = apply_staged_update_with_health_check(
         &staging_dir,
         &staged,
-        InstallKind::LinuxAppImage,
-        &install_target,
+        InstallKind::LinuxHeadlessSuite,
+        &bin_dir,
         "0.2.0",
         &keyring,
         &BusyWorkloadSnapshot {
@@ -468,30 +557,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         |_| Ok(()),
     );
     assert!(matches!(busy_err, Err(UpdaterError::DeferredBusy(_))));
-    assert_eq!(std::fs::read(&install_target).unwrap(), old_bytes);
-
-    // 5. Package-managed .deb / .rpm / macOS translocated installs are refused.
-    for refused_kind in [
-        InstallKind::PackageManagedDeb,
-        InstallKind::PackageManagedRpm,
-        InstallKind::MacOsTranslocated,
-    ] {
-        let err = apply_staged_update_with_health_check(
-            &staging_dir,
-            &staged,
-            refused_kind,
-            &install_target,
-            "0.2.0",
-            &keyring,
-            &BusyWorkloadSnapshot::default(),
-            &PolicyLoadOutcome::Absent,
-            |_| Ok(()),
-        );
-        assert!(matches!(
-            err,
-            Err(UpdaterError::UnsupportedInstallMethod(_))
-        ));
-    }
+    assert_eq!(std::fs::read(&wl).unwrap(), old_bytes);
 
     // 6. Enterprise policy updates_disabled fails closed.
     let disabled_policy = PolicyLoadOutcome::Loaded {
@@ -505,8 +571,8 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         apply_staged_update_with_health_check(
             &staging_dir,
             &staged,
-            InstallKind::LinuxAppImage,
-            &install_target,
+            InstallKind::LinuxHeadlessSuite,
+            &bin_dir,
             "0.2.0",
             &keyring,
             &BusyWorkloadSnapshot::default(),
@@ -517,17 +583,18 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
     ));
 
     // 7. Launch health check failure triggers automatic rollback restoring original bytes.
+    let idle = BusyWorkloadSnapshot {
+        ptyd_preserved_terminals: 3,
+        ..Default::default()
+    };
     let rollback_err = apply_staged_update_with_health_check(
         &staging_dir,
         &staged,
-        InstallKind::LinuxAppImage,
-        &install_target,
+        InstallKind::LinuxHeadlessSuite,
+        &bin_dir,
         "0.2.0",
         &keyring,
-        &BusyWorkloadSnapshot {
-            ptyd_preserved_terminals: 3,
-            ..Default::default()
-        },
+        &idle,
         &PolicyLoadOutcome::Absent,
         |_| Err("simulated crash on launch".to_string()),
     );
@@ -538,40 +605,33 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
             ..
         })
     ));
-    assert_eq!(std::fs::read(&install_target).unwrap(), old_bytes);
+    assert_eq!(std::fs::read(&wl).unwrap(), old_bytes);
     assert_eq!(
         load_swap_journal(&staging_dir).unwrap().unwrap().state,
         "rolled_back"
     );
 
-    // 8. Successful Linux AppImage atomic swap sets 0755 and preserves rollback backup.
+    // 8. A swap that passes sets 0755 and keeps the backup.
     let outcome = apply_staged_update_with_health_check(
         &staging_dir,
         &staged,
-        InstallKind::LinuxAppImage,
-        &install_target,
+        InstallKind::LinuxHeadlessSuite,
+        &bin_dir,
         "0.2.0",
         &keyring,
-        &BusyWorkloadSnapshot {
-            ptyd_preserved_terminals: 3,
-            ..Default::default()
-        },
+        &idle,
         &PolicyLoadOutcome::Absent,
         |_| Ok(()),
     )
-    .expect("Linux AppImage atomic swap must succeed");
+    .expect("suite swap must succeed");
     assert!(outcome.applied);
     assert!(!outcome.rolled_back);
     assert!(outcome.ptyd_preserves_terminals);
-    assert_eq!(std::fs::read(&install_target).unwrap(), new_bytes);
+    assert_eq!(std::fs::read(&wl).unwrap(), new_wl);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&install_target)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
+        let mode = std::fs::metadata(&wl).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
     }
 
@@ -579,49 +639,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
     let rb = rollback_last_swap(&staging_dir).expect("manual rollback must succeed");
     assert!(rb.restored);
     assert_eq!(rb.restored_version, "0.2.0");
-    assert_eq!(std::fs::read(&install_target).unwrap(), old_bytes);
-
-    // 10. macOS .app bundle swap preserves Gatekeeper/notarization metadata flag.
-    let mac_target = tmp.path().join("Waylode.app");
-    std::fs::create_dir_all(mac_target.join("Contents/MacOS")).unwrap();
-    let mac_out = apply_staged_update_with_health_check(
-        &staging_dir,
-        &staged,
-        InstallKind::MacOsAppBundle,
-        &mac_target,
-        "0.2.0",
-        &keyring,
-        &BusyWorkloadSnapshot::default(),
-        &PolicyLoadOutcome::Absent,
-        |p| {
-            if p.is_dir() {
-                Ok(())
-            } else {
-                Err("not a bundle".into())
-            }
-        },
-    )
-    .expect("macOS .app bundle swap must succeed");
-    assert!(mac_out.gatekeeper_preserved);
-
-    // 11. Windows MSI & NSIS swap capture Authenticode/elevation metadata.
-    let win_msi_target = tmp.path().join("Waylode.msi");
-    std::fs::write(&win_msi_target, old_bytes).unwrap();
-    let msi_out = apply_staged_update_with_health_check(
-        &staging_dir,
-        &staged,
-        InstallKind::WindowsMsi,
-        &win_msi_target,
-        "0.2.0",
-        &keyring,
-        &BusyWorkloadSnapshot::default(),
-        &PolicyLoadOutcome::Absent,
-        |_| Ok(()),
-    )
-    .expect("Windows MSI swap must succeed");
-    let msi_meta = msi_out.windows_metadata.expect("MSI metadata");
-    assert!(msi_meta.elevation_required);
-    assert_eq!(msi_meta.installer_type, "msi");
+    assert_eq!(std::fs::read(&wl).unwrap(), old_bytes);
 }
 
 #[test]
@@ -656,7 +674,9 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
         .expect("rotated keyring with active + next must construct");
 
     let base_url = "https://github.com/bharathvbcr/GitPulse";
-    let payload = b"rotated-key-appimage-payload";
+    let program = b"rotated-key-wl";
+    let archive = suite_archive(program);
+    let payload = archive.as_slice();
 
     // Signed with `next` key -> accepted by keyring, rejected by single active key.
     let next_manifest = build_signed_manifest(
@@ -725,8 +745,9 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
     // Stage and apply payloads signed by BOTH the `next` rotation key and the `active` key.
     let tmp = tempfile::TempDir::new().unwrap();
     let staging_dir = tmp.path().join("staging");
-    let install_target = tmp.path().join("Waylode.AppImage");
-    std::fs::write(&install_target, b"old-appimage").unwrap();
+    let bin_dir = tmp.path().join("suite-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::write(bin_dir.join("wl"), b"old-wl").unwrap();
 
     for (label, decision) in [
         (
@@ -762,8 +783,8 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
         let applied = apply_staged_update_with_health_check(
             &staging_dir,
             &staged,
-            InstallKind::LinuxAppImage,
-            &install_target,
+            InstallKind::LinuxHeadlessSuite,
+            &bin_dir,
             "0.4.0",
             &rotated_keyring,
             &BusyWorkloadSnapshot::default(),
@@ -772,12 +793,14 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
         )
         .unwrap_or_else(|e| panic!("apply payload signed by {label} key must succeed: {e}"));
         assert!(applied.applied);
-        assert_eq!(std::fs::read(&install_target).unwrap(), payload);
+        assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), program);
     }
 
     // Verify both staging AND applying payloads signed by either the active OSS key
     // or the peer/next Labs key succeed with the dual-key keyring.
-    let labs_payload = b"signed-labs-upgrade-payload";
+    let labs_program = b"signed-labs-upgrade-wl";
+    let labs_archive = suite_archive(labs_program);
+    let labs_payload = labs_archive.as_slice();
     let labs_sig = minisign_ed(
         &next_signing,
         &next_key_id,
@@ -815,8 +838,8 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
     let applied_labs = apply_staged_update_with_health_check(
         &staging_dir,
         &staged_labs,
-        InstallKind::LinuxAppImage,
-        &install_target,
+        InstallKind::LinuxHeadlessSuite,
+        &bin_dir,
         "0.4.0",
         &rotated_keyring,
         &BusyWorkloadSnapshot::default(),
@@ -825,10 +848,12 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
     )
     .expect("peer/next key payload must apply with dual-key keyring");
     assert!(applied_labs.applied);
-    assert_eq!(std::fs::read(&install_target).unwrap(), labs_payload);
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), labs_program);
 
     // Downgrade back to OSS binary signed by the active key.
-    let oss_payload = b"signed-oss-downgrade-payload";
+    let oss_program = b"signed-oss-downgrade-wl";
+    let oss_archive = suite_archive(oss_program);
+    let oss_payload = oss_archive.as_slice();
     let oss_sig = minisign_ed(
         &active_signing,
         &active_key_id,
@@ -862,8 +887,8 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
     let applied_oss = apply_staged_update_with_health_check(
         &staging_dir,
         &staged_oss,
-        InstallKind::LinuxAppImage,
-        &install_target,
+        InstallKind::LinuxHeadlessSuite,
+        &bin_dir,
         "0.5.0-labs.1",
         &rotated_keyring,
         &BusyWorkloadSnapshot::default(),
@@ -872,7 +897,7 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
     )
     .expect("active key payload must apply with dual-key keyring");
     assert!(applied_oss.applied);
-    assert_eq!(std::fs::read(&install_target).unwrap(), oss_payload);
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), oss_program);
 }
 
 fn next_decision_target(
@@ -932,7 +957,9 @@ fn oss_with_valid_signed_labs_entitlement_token_upgrades_to_labs_stable() {
     )
     .expect("entitled OSS install must be able to select labs-stable");
 
-    let labs_payload = b"waylode-labs-binary-bytes";
+    let labs_program = b"waylode-labs-binary-bytes";
+    let labs_archive = suite_archive(labs_program);
+    let labs_payload = labs_archive.as_slice();
     let manifest = build_signed_manifest(
         &signing,
         &key_id,
@@ -961,8 +988,9 @@ fn oss_with_valid_signed_labs_entitlement_token_upgrades_to_labs_stable() {
     assert!(decision.offer_update);
 
     let staging_dir = tmp.path().join("staging");
-    let install_target = tmp.path().join("Waylode.AppImage");
-    std::fs::write(&install_target, b"old-oss-appimage").unwrap();
+    let bin_dir = tmp.path().join("suite-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::write(bin_dir.join("wl"), b"old-oss-wl").unwrap();
     let staged = stage_verified_payload_with_keyring(
         &staging_dir,
         &next_decision_target(
@@ -981,8 +1009,8 @@ fn oss_with_valid_signed_labs_entitlement_token_upgrades_to_labs_stable() {
     let applied = apply_staged_update_with_health_check(
         &staging_dir,
         &staged,
-        InstallKind::LinuxAppImage,
-        &install_target,
+        InstallKind::LinuxHeadlessSuite,
+        &bin_dir,
         "0.5.0",
         &keyring,
         &BusyWorkloadSnapshot::default(),
@@ -991,5 +1019,5 @@ fn oss_with_valid_signed_labs_entitlement_token_upgrades_to_labs_stable() {
     )
     .expect("labs-stable payload must apply");
     assert!(applied.applied);
-    assert_eq!(std::fs::read(&install_target).unwrap(), labs_payload);
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), labs_program);
 }

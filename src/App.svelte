@@ -1436,6 +1436,16 @@
       (err) => diagnostics.warn("boot:repo-gone", err),
     );
 
+    // Git is pointed at a Waylode hook folder that is gone, so none of the
+    // repository's own hooks run. It stays up until the person closes it.
+    const gitHooksLostListenReady = listen<{ path?: string; problem?: string }>("git-hooks-lost", (event) => {
+      const { path, problem } = event.payload ?? {};
+      if (problem) toastStore.error(`${path}: ${problem}`, undefined, 0);
+    }).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:git-hooks-lost", err),
+    );
+
     // The action journal follows the durable ledger rather than accumulating
     // in memory. Every guarded mutation announces its cursor; active repos
     // debounce into a combined sync while inactive repos are marked dirty and
@@ -1500,6 +1510,7 @@
         incidentsListenReady,
         devmapListenReady,
         repoGoneListenReady,
+        gitHooksLostListenReady,
         ledgerListenReady,
         awakeOpenSettingsListenReady,
         tick(),
