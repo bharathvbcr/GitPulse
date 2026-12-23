@@ -1997,10 +1997,9 @@ fn a_prune_goes_on_past_a_worktree_that_stays() {
     let locked = own_place(&f.repo, "feat/two");
     git(&f.repo, &["worktree", "lock", locked.to_str().unwrap()]);
 
-    let answer = run_cli(f.home.path(), &["--json", "prune", "--repo", f.repo()]);
+    let (code, answer) = f.run(&allowing_gate(f.home.path()), &["prune"]);
 
-    assert_eq!(answer.status.code(), Some(1));
-    let answer: Value = serde_json::from_slice(&answer.stdout).unwrap();
+    assert_eq!(code, 1, "{answer}");
     assert_eq!(answer["ok"], false, "{answer}");
     assert_eq!(
         answer["pruned_worktrees"].as_array().map(Vec::len),
