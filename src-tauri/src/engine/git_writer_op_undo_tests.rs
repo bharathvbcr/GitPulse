@@ -310,6 +310,69 @@ fn an_undo_never_discards_a_file_written_while_it_runs() {
     }
 }
 
+/// The snapshot's commit has a file that git ignores by now, so nobody was told
+/// that it is there. It is not written over, whenever it came.
+#[test]
+fn an_undo_does_not_write_over_a_file_git_ignores() {
+    for confirm_dirty in [false, true] {
+        for before_asking in [false, true] {
+            let mut fixture = after_an_operation();
+            let root = fixture.root.clone();
+            git_in(&root, &["rm", "-q", "a.txt"]);
+            git_in(&root, &["commit", "-q", "-m", "no longer tracked"]);
+            std::fs::write(root.join(".git/info/exclude"), ".devcouncil/\na.txt\n").unwrap();
+            fixture.plan =
+                GitWriter::prepare_op_undo(root.to_str().unwrap(), fixture.plan.seq).unwrap();
+            fixture.plan.confirm_dirty = confirm_dirty;
+            let write = || std::fs::write(root.join("a.txt"), "a secret\n").unwrap();
+            if before_asking {
+                write();
+            }
+            let refs = state(&root).0;
+            let mut asked = 0;
+            let error = undo(&fixture, &mut |_| {
+                asked += 1;
+                write();
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(asked == 0, before_asking);
+            assert!(
+                error.message().contains("write over a.txt")
+                    && error.message().contains("Nothing was changed"),
+                "{}",
+                error.message()
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("a.txt")).unwrap(),
+                "a secret\n"
+            );
+            assert_eq!(state(&root).0, refs);
+            assert_eq!(
+                read_head_symbolic_ref(&root).unwrap().as_deref(),
+                Some("refs/heads/later")
+            );
+        }
+    }
+}
+
+/// A file where the snapshot has a folder is in the way too.
+#[test]
+fn what_is_in_the_way_of_a_path_is_found_above_it_too() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("folder")).unwrap();
+    std::fs::write(dir.path().join("folder/file"), "").unwrap();
+    for (path, found) in [
+        ("folder/file", Some("folder/file")),
+        ("folder/file/deeper/x", Some("folder/file")),
+        ("folder", Some("folder")),
+        ("folder/none", None),
+        ("none/x", None),
+    ] {
+        assert_eq!(at_or_above(dir.path(), path).as_deref(), found, "{path}");
+    }
+}
+
 /// The working tree was clean, or as reviewed, before the gate was asked.
 #[test]
 fn an_undo_looks_at_the_files_again_after_it_asked() {

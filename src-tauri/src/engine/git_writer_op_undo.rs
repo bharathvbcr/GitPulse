@@ -181,9 +181,20 @@ fn in_the_stashs_way(repo: &Path, commit: &str, stash: &str) -> Result<Vec<Strin
         .filter(|path| !path.is_empty() && std::fs::symlink_metadata(repo.join(path)).is_ok())
         .map(|path| format!(":(literal){path}"))
         .collect();
+    untracked_among(repo, &there, &[])
+}
+
+/// The untracked files that `there` names, narrowed by the options `only`.
+fn untracked_among(
+    repo: &Path,
+    there: &[String],
+    only: &[&str],
+) -> Result<Vec<String>, CommandError> {
     let mut untracked = Vec::new();
     for part in there.chunks(MAX_INDEX_CHUNK_PATHS) {
-        let mut args = vec!["ls-files", "--others", "-z", "--"];
+        let mut args = vec!["ls-files", "--others", "-z"];
+        args.extend(only);
+        args.push("--");
         args.extend(part.iter().map(String::as_str));
         let listed = git_text(repo, &args)?;
         untracked.extend(
@@ -196,13 +207,67 @@ fn in_the_stashs_way(repo: &Path, commit: &str, stash: &str) -> Result<Vec<Strin
     Ok(untracked)
 }
 
+/// What is at `path` in the working tree, or a file where it needs a folder.
+fn at_or_above(repo: &Path, path: &str) -> Option<String> {
+    let ends = path.match_indices('/').map(|(at, _)| at);
+    for end in ends.chain([path.len()]) {
+        let part = &path[..end];
+        let found = std::fs::symlink_metadata(repo.join(part)).ok()?;
+        if !found.is_dir() || end == path.len() {
+            return Some(part.to_string());
+        }
+    }
+    None
+}
+
+/// Refuses when checking out `commit` would write over a file git ignores, such
+/// as `.env`. `git switch` does that without a word, whether or not it was told
+/// to discard changes, and `git status` never showed the file to anybody.
+fn refuse_over_ignored_files(repo: &Path, commit: &str) -> Result<(), CommandError> {
+    let brought = git_text(
+        repo,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--diff-filter=D",
+            commit,
+        ],
+    )?;
+    // On a disk that takes `.ENV` for `.env`, that is the file in the way.
+    let mut there: Vec<String> = brought
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .filter_map(|path| at_or_above(repo, path))
+        .map(|path| format!(":(literal,icase){path}"))
+        .collect();
+    there.sort_unstable();
+    there.dedup();
+    let blocked = untracked_among(repo, &there, &["--ignored", "--exclude-standard"])?;
+    let Some(first) = blocked.first() else {
+        return Ok(());
+    };
+    Err(format!(
+        "This snapshot's commit would write over {first}{}, which Git ignores here and has no \
+         copy of. Move it away first. Nothing was changed.",
+        match blocked.len() {
+            1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        }
+    )
+    .into())
+}
+
 impl GitWriter {
     /// Goes back to snapshot `plan.seq`: its branches and tags, what was checked
     /// out, and the uncommitted changes it kept.
     ///
     /// Refuses before the first change if an operation is parked, the working
     /// tree is dirty without `confirm_dirty`, a ref moved since the review, the
-    /// snapshot's commit cannot be checked out here, or `gate` refuses any one
+    /// snapshot's commit cannot be checked out here or would write over a file
+    /// git ignores, or `gate` refuses any one
     /// of the commands, and also if anything changed while it was asked.
     /// Branches and tags that moved go back and those made since are deleted,
     /// each with a backup under `refs/gitpulse/backups/`; a protected or
@@ -270,6 +335,7 @@ impl GitWriter {
                 )
                 .into());
             }
+            refuse_over_ignored_files(&repo, commit)?;
             steps.detach = Some(
                 HostCommand::git(["switch", "--detach"])
                     .word_if(plan.confirm_dirty, "--discard-changes")
@@ -296,6 +362,11 @@ impl GitWriter {
                  was changed by it. Review it again."
                     .into(),
             );
+        }
+
+        // Not part of the ground: git does not list what it ignores.
+        if let Some(commit) = to.oid.as_deref().filter(|_| steps.detach.is_some()) {
+            refuse_over_ignored_files(&repo, commit)?;
         }
 
         let undone = run_steps(&repo, &steps, &changes, &before, &to);
