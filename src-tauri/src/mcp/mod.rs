@@ -12840,10 +12840,15 @@ mod tests {
 
     #[test]
     fn what_a_person_decides_about_a_race_is_not_listed_and_is_refused() {
+        use crate::engine::process::spawn_labels_during;
+
         let _daemon = InProcessBestOfN::install();
         let (_dir, repo) = best_of_n_repo();
         let root = std::path::PathBuf::from(&repo);
-        let race = recorded_race(&repo);
+        // Every start provisions its lanes before it launches an agent, and that
+        // runs Git on this thread: the recorder below would see it.
+        let (race, provisioning) = spawn_labels_during(|| recorded_race(&repo));
+        assert!(!provisioning.is_empty(), "the recorder saw no process");
         let record = crate::engine::best_of_n::resolve_race_path(&repo, &race.id).expect("path");
         let state = || {
             (
@@ -12891,7 +12896,10 @@ mod tests {
                         tool.clone(),
                         tool.replacen(TOOL_PREFIX, TOOL_ALIAS_PREFIX, 1),
                     ] {
-                        let refused = handle_tool_call(&name, &arguments).expect_err(&name);
+                        let (answer, started) =
+                            spawn_labels_during(|| handle_tool_call(&name, &arguments));
+                        let refused = answer.expect_err(&name);
+                        assert_eq!(started, Vec::<String>::new(), "{name} started a process");
                         assert_eq!(
                             Some(&refused),
                             person_only_refusal(&tool).as_ref(),

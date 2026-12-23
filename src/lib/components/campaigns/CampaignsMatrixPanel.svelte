@@ -113,13 +113,21 @@
   // Best-of-N race creator state
   let raceTitle = $state("");
   let racePrompt = $state("");
-  // Per-race consent: every candidate runs preapproved, so each race needs its
-  // own tick. Cleared after every start so it never carries to the next race.
-  let raceConsent = $state(false);
   let raceCandidates = $state<BestOfNCandidateSpec[]>([
     { label: "Claude Sonnet", provider: "claude", model: "sonnet" },
     { label: "Codex", provider: "codex", model: null },
   ]);
+  // Per-race consent: no candidate asks before each step, so each race needs its
+  // own tick. The tick holds for exactly the race it was given for: any change
+  // to that race takes it away, also one that is changed back, and so does a start.
+  const raceOnScreen = $derived(
+    JSON.stringify([$currentRepoPath, raceTitle, racePrompt, raceCandidates]),
+  );
+  let agreedRace = $state<string | null>(null);
+  const raceConsent = $derived(agreedRace !== null && agreedRace === raceOnScreen);
+  $effect.pre(() => {
+    if (agreedRace !== null && !raceConsent) agreedRace = null;
+  });
 
   interface PendingPromotion {
     raceId: string;
@@ -348,7 +356,7 @@
     const repo = $currentRepoPath;
     if (!repo || !raceTitle.trim() || !racePrompt.trim() || !raceConsent) return;
     const acknowledged = raceConsent;
-    raceConsent = false;
+    agreedRace = null;
     busy = true;
     error = null;
     notice = null;
@@ -882,7 +890,7 @@
         checked={raceConsent}
         testId="race-consent-checkbox"
         onchange={(next) => {
-          raceConsent = next;
+          agreedRace = next ? raceOnScreen : null;
         }}
       />
       <div class="flex flex-wrap gap-2">

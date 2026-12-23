@@ -123,7 +123,7 @@ describe("CampaignsMatrixPanel", () => {
     // The handler refuses without consent, clears it before awaiting so it
     // never carries to the next race, and passes the user's value through.
     expect(body).toContain("!raceConsent) return;");
-    const clearAt = body.indexOf("raceConsent = false;");
+    const clearAt = body.indexOf("agreedRace = null;");
     const awaitAt = body.indexOf("await startBestOfNRace(");
     expect(clearAt).toBeGreaterThan(-1);
     expect(clearAt).toBeLessThan(awaitAt);
