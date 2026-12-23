@@ -344,7 +344,7 @@
     void listen<LandQueueTrainEvent>(LAND_QUEUE_TRAIN_EVENT, (ev) => {
       if (disposed) return;
       const payload = ev.payload;
-      if (!payload || !sameRepo(payload.repo_path, repo)) return;
+      if (!payload || !sameRepo(payload.repo_path, repo, { caseInsensitive: isCaseInsensitiveFs() })) return;
       trainStatus = {
         ...payload,
         post_land_restack_mode: untrack(() => trainStatus?.post_land_restack_mode ?? batchPostLandRestack),
