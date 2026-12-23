@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { withoutComments } from "./check-schema-parity.mjs";
 import { shippedRustFiles } from "./rust-source";
+import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 /**
  * The first stage of `Containerfile.headless` copies the sources it builds one
@@ -21,6 +22,8 @@ import { shippedRustFiles } from "./rust-source";
  * A path that is put together while the build runs is not seen here.
  */
 const REPO = fileURLToPath(new URL("..", import.meta.url));
+/** Reads all shipped Rust source: 8.7 s on a coverage runner, where the default limit is 5 s. */
+const WHOLE_SOURCE_MS = wallClockBudget(30_000);
 const read = (rel: string) => readFileSync(path.join(REPO, rel), "utf8");
 
 /** What the stage that builds Waylode copies out of the repository. */
@@ -102,7 +105,7 @@ describe("what Containerfile.headless copies", () => {
       expect.arrayContaining(["contracts/verdict.schema.json", "src-tauri/protocols/devmap/tools.v1.json"]),
     );
     expect(missing(files)).toEqual([]);
-  });
+  }, WHOLE_SOURCE_MS);
 
   it("holds every file the build script reads from outside src-tauri", () => {
     const files = buildScriptFiles();

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { withoutComments } from "./check-schema-parity.mjs";
 import { functionBodies, shippedRustFiles, withoutTestItems } from "./rust-source";
+import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 /**
  * Every shipped call that asks the policy gate with plain words, and why.
@@ -357,6 +358,9 @@ function disagreements(calls: Call[], list: Record<string, Row[]>): string[] {
   return problems.sort();
 }
 
+/** Reads all shipped Rust source: 6 s on a coverage runner, where the default limit is 5 s. */
+const WHOLE_SOURCE_MS = wallClockBudget(30_000);
+
 describe("calls to the policy gate with plain words", () => {
   it("are the listed ones, each as often as listed", () => {
     const files = shippedRustFiles(APP.src, APP.roots);
@@ -365,7 +369,7 @@ describe("calls to the policy gate with plain words", () => {
     expect([...tool.keys()]).toContain("main.rs");
     for (const [name, text] of tool) files.set(`waylode-worktree/${name}`, text);
     expect(disagreements(plainCalls(files), LIST)).toEqual([]);
-  });
+  }, WHOLE_SOURCE_MS);
 });
 
 describe("the crate roots", () => {

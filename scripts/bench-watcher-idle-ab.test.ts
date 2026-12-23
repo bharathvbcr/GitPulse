@@ -8,6 +8,7 @@ import {
   runBenchmark,
   summarize,
 } from "./bench-watcher-idle-ab.mjs";
+import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 describe("bench-watcher-idle-ab", () => {
   it("builds a counterbalanced AB / BA interleaved schedule", () => {
@@ -50,5 +51,5 @@ describe("bench-watcher-idle-ab", () => {
     const md = formatMarkdown(report);
     expect(md).toContain("Noise floor");
     expect(md).toContain("50-Worktree + 32-Tab");
-  });
+  }, wallClockBudget(30_000));
 });
