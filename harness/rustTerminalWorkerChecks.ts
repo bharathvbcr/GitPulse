@@ -151,17 +151,76 @@ export async function workerChecks(host: HTMLElement, report: Check): Promise<st
   }
 
   // A worker may have four WebGL contexts, and each terminal needs one: a fifth took the first one's, which then stood still.
-  for (const count of [5, 8, 16]) {
+  const started: Worker[] = [];
+  const PageWorker = window.Worker;
+  window.Worker = class extends PageWorker { constructor(url: string | URL, options?: WorkerOptions) { super(url, options); started.push(this); } };
+  type Opened = ReturnType<typeof open>;
+  let light = false;
+  /** Fills or empties the screen of each, and names those whose picture did not follow. */
+  const standing = async (all: Opened[]) => {
+    light = !light;
+    const share = light ? (ink: number) => ink > 0.1 : (ink: number) => ink > 0 && ink < 0.06;
+    await Promise.all(all.map(({ term }) => written(term, `\x1b[2J\x1b[H${`${(light ? "M" : ".").repeat(COLS)}\r\n`.repeat(12)}`)));
+    await until(() => all.every(({ term }) => share(inked(term))));
+    return all.flatMap(({ term, failures }) => (share(inked(term)) && failures.length === 0 ? [] : [[term.id, inked(term), failures.join()]]));
+  };
+  const close = (all: Opened[]) => { for (const { term } of all) term.dispose(); };
+  for (const count of [4, 5, 8, 12, 20]) {
     const all = Array.from({ length: count }, () => open(host));
-    await Promise.all(all.map(({ term }) => written(term, "first")));
-    await until(() => all.every(({ term }) => inked(term) > 0));
-    const before = all.map(({ term }) => inked(term));
-    await Promise.all(all.map(({ term }) => written(term, `\r\n${"M".repeat(COLS)}`.repeat(8))));
-    await until(() => all.every(({ term }, i) => inked(term) > before[i] + 0.02));
-    const still = all.flatMap(({ term, failures }, i) => (inked(term) > before[i] + 0.02 && failures.length === 0 ? [] : [[i + 1, failures.join()]]));
-    check(`${count} terminals at once each show what is printed next`, () => still.length === 0, () => ({ still }));
-    for (const { term } of all) term.dispose();
+    const still = [...await standing(all), ...await standing(all)];
+    check(`${count} terminals opened at once each show what is printed next`, () => still.length === 0, () => ({ still }));
+    close(all);
   }
+  {
+    const stay = Array.from({ length: 3 }, () => open(host));
+    const still = await standing(stay);
+    for (let i = 0; i < 12; i += 1) { const one = open(host); still.push(...await standing([one])); close([one]); }
+    still.push(...await standing(stay), ...await standing(stay));
+    check("three terminals go on while a fourth is opened and closed twelve times", () => still.length === 0, () => ({ still }));
+    close(stay);
+  }
+  {
+    const all = Array.from({ length: 8 }, () => open(host));
+    const still = await standing(all);
+    for (let i = 0; i < 60; i += 1) {
+      close(all.splice((i * 5) % 8, 1));
+      all.push(open(host));
+      await written(all.at(-1)!.term, "x");
+      if (i % 10 === 9) still.push(...await standing(all));
+    }
+    check("so do eight, of which one is closed and another opened sixty times", () => still.length === 0, () => ({ still }));
+    close(all);
+  }
+  {
+    // One that fails as it opens has had its place all the same.
+    const stay = Array.from({ length: 3 }, () => open(host));
+    const still = await standing(stay);
+    for (let i = 0; i < 5; i += 1) {
+      const bad = open(host);
+      bad.term.options.fontSize = 0;
+      await until(() => bad.failures.length > 0);
+      close([bad]);
+    }
+    still.push(...await standing(stay), ...await standing(stay));
+    check("and three, while five others fail at once", () => still.length === 0, () => ({ still }));
+    close(stay);
+  }
+  {
+    const all = Array.from({ length: 9 }, () => open(host));
+    await standing(all);
+    // The last worker that was started draws the last of them.
+    started.at(-1)!.dispatchEvent(new ErrorEvent("error", { message: "it crashed, says the check" }));
+    const hit = all.filter(({ failures }) => failures.length > 0), rest = all.filter(({ failures }) => failures.length === 0);
+    const late = open(host);
+    // One that is refused is told so, and takes nothing.
+    await until(() => late.failures.length > 0 || late.term.buffer.active.length > 0);
+    await frames(5);
+    const drawn = late.failures.length === 0 ? [...rest, late] : rest;
+    const still = [...await standing(drawn), ...await standing(drawn)];
+    check("a worker that crashes takes only its own terminals with it, and the next terminal is drawn by a new one", () => hit.length > 0 && hit.length <= 4 && hit.includes(all.at(-1)!) && still.length === 0 && late.failures.length === 0, () => ({ hit: hit.map(({ term, failures }) => [term.id, failures.join()]), still, late: late.failures }));
+    close([...all, late]);
+  }
+  window.Worker = PageWorker;
 
   {
     const { term } = open(host);

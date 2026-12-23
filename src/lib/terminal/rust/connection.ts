@@ -35,22 +35,30 @@ function offscreenWebgl2(): boolean {
 }
 
 /**
- * Terminals one worker draws. Each has a WebGL context of its own, and Chromium and WebKit let a worker
- * have four: a fifth takes the oldest one's away, whose terminal then stands still. A terminal keeps its
- * place until it is closed, also while it is hidden, so that no worker ever asks for a fifth.
+ * Terminals one worker draws in its whole life. Each has a WebGL context of its own, and Chromium and WebKit
+ * let a worker have four: a fifth takes the oldest one's away, whose terminal then stands still. WebKit goes
+ * on counting the context of a terminal that is closed, so a place is given once and never again. A worker
+ * whose places are used up ends when its terminals are closed.
  */
 export const TERMINALS_PER_WORKER = 4;
+/** Workers that may fail, having worked, before the window stops starting new ones. */
+export const FAILURES_ALLOWED = 3;
 
-/** Why no more terminals get the engine: a worker of this window failed. */
+/** Why no more terminals get the engine in this window. */
 let dead: string | null = null;
+let failures = 0;
+/** Whether any worker of this window ever ran: then a new one that does not start is one that failed, no more. */
+let everRan = false;
 const listeners = new Map<number, (message: FromWorker) => void>();
 /** The worker each open terminal has its place in. */
 const places = new Map<number, Crew>();
 const crews = new Set<Crew>();
 
-/** One worker and the terminals it draws. What ends it ends the engine for these, and for terminals opened later. */
+/** One worker and the terminals it draws. What ends it ends the engine for these; a terminal opened later gets another worker. */
 class Crew {
+  /** Its terminals that are open. One that hands its screen over is, until that is done. */
   readonly ids = new Set<number>();
+  private given = 0;
   private worker: Worker | null = null;
   private ended = false;
   private readonly watch = createAnswerWatch({
@@ -59,6 +67,19 @@ class Crew {
     stuck: (ms) => this.die(`it did not answer for ${Math.round(ms / 1000)} seconds`),
     hidden: () => document.hidden,
   });
+
+  get hasPlace() { return this.given < TERMINALS_PER_WORKER; }
+
+  take(id: number) {
+    this.given += 1;
+    this.ids.add(id);
+  }
+
+  leave(id: number) {
+    this.ids.delete(id);
+    // With places left it is kept for the next terminal, which then need not wait for it to start.
+    if (this.ids.size === 0 && !this.hasPlace) this.end();
+  }
 
   private tell(message: (id: number) => FromWorker) {
     for (const id of [...this.ids]) listeners.get(id)?.(message(id));
@@ -76,7 +97,9 @@ class Crew {
 
   die(reason: string) {
     if (this.ended) return;
-    dead ??= reason;
+    failures += 1;
+    // One that never ran will not in the next worker either: the module cannot be loaded here.
+    if (!everRan || failures >= FAILURES_ALLOWED) dead ??= reason;
     this.end();
     this.tell((id) => ({ t: "failed", id, reason, alive: false }));
   }
@@ -99,6 +122,7 @@ class Crew {
     }
     this.worker = worker;
     worker.onmessage = ({ data }: MessageEvent<FromWorker>) => {
+      if (data.t !== "failed") everRan = true;
       if (data.t === "pong") { this.watch.answered(); return; }
       this.watch.heard();
       if (data.t === "ready") return;
@@ -116,18 +140,15 @@ class Crew {
 export function giveUpRustEngine(id: number) { places.get(id)?.die("it was not answering, and you switched"); }
 
 function takePlace(id: number) {
-  const crew = [...crews].find((one) => one.ids.size < TERMINALS_PER_WORKER) ?? new Crew();
+  const crew = [...crews].find((one) => one.hasPlace) ?? new Crew();
   crews.add(crew);
-  crew.ids.add(id);
+  crew.take(id);
   places.set(id, crew);
 }
 
 function leavePlace(id: number) {
-  const crew = places.get(id);
+  places.get(id)?.leave(id);
   places.delete(id);
-  crew?.ids.delete(id);
-  // One is kept for the next terminal.
-  if (crew?.ids.size === 0 && crews.size > 1) crew.end();
 }
 
 export const terminalPort: TerminalPort = {
@@ -135,7 +156,6 @@ export const terminalPort: TerminalPort = {
   post(message: ToWorker, transfer: Transferable[] = []) {
     if (message.id === null) return;
     places.get(message.id)?.post(message, transfer);
-    // Its context is given back before the next terminal's `open` is read, which comes after this.
     if (message.t === "close") leavePlace(message.id);
   },
   listen(id, receive) {

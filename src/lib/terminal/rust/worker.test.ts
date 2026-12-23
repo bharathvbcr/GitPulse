@@ -318,6 +318,31 @@ describe("a context that does not come back", () => {
     expect(t.of("failed")).toEqual([]);
   });
 
+  it("is not waited for once the terminal is closed", async () => {
+    const t = await start();
+    holdTime();
+    const canvas = t.open();
+    canvas.gl!.lose();
+    await Promise.resolve();
+    t.tell({ t: "close", id: 1 });
+    for (let i = 0; i < 10; i += 1) second();
+    expect(t.of("failed")).toEqual([]);
+  });
+
+  it("is given up also where the browser cannot take one back that a hidden terminal gives away", async () => {
+    FakeCanvas.webgl = "no extension";
+    const t = await start();
+    holdTime();
+    const canvas = t.open();
+    t.tell({ t: "shown", id: 1, shown: false });
+    vi.advanceTimersByTime(30_000);
+    t.tell({ t: "shown", id: 1, shown: true });
+    canvas.gl!.lose();
+    await Promise.resolve();
+    for (let i = 0; i < 5; i += 1) second();
+    expect(t.of("failed")).toMatchObject(given);
+  });
+
   it("before the terminal is closed is given away again when it does, and the closed terminal is left alone", async () => {
     const used: number[] = [];
     let closedAt = 0;
@@ -415,7 +440,7 @@ describe("a failure", () => {
     expect(canvas.gl!.lost).toBe(true);
     const drawn = passes(canvas);
     t.said.length = 0;
-    // It was waiting to be drawn when it failed.
+    // It was waiting to be drawn when it failed, and had output left to take.
     for (let i = 0; i < 5; i += 1) { t.tell({ t: "beat", id: null }); vi.advanceTimersByTime(1_000); }
     t.tell({ t: "close", id: 1 });
     expect(passes(canvas)).toBe(drawn);
@@ -425,14 +450,20 @@ describe("a failure", () => {
 
   it("of the module is everybody's", async () => {
     // Reading a terminal at the end of memory is an access out of bounds.
-    const t = await start({ replaced: (real) => ({ pane_frame: (_pane, now) => real.pane_frame(-64, now) }) });
-    t.open(1);
+    let invalidated = 0;
+    const t = await start({ replaced: (real) => ({ pane_frame: (_pane, now) => real.pane_frame(-64, now), pane_invalidate: (pane) => { invalidated += 1; real.pane_invalidate(pane); } }) });
+    const canvas = t.open(1);
     await until(() => t.of("failed").length > 0);
     expect(t.of("failed")).toMatchObject([{ id: null, alive: false, reason: expect.stringMatching(/^RuntimeError/) }]);
-    // Until the page ends the worker nothing more is done in that memory.
+    // Until the page ends the worker nothing more is done in that memory, not for a context that comes back either.
     t.write("more");
     t.tell({ t: "close", id: 1 });
-    expect([t.acked(), t.of("failed").length]).toEqual([[], 1]);
+    const before = invalidated;
+    canvas.gl!.lose();
+    await Promise.resolve();
+    canvas.gl!.restore();
+    await Promise.resolve();
+    expect([t.acked(), t.of("failed").length, invalidated - before]).toEqual([[], 1, 0]);
   });
 });
 

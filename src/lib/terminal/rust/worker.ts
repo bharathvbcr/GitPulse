@@ -118,8 +118,10 @@ class Pane {
       clearTimeout(this.waitingForContext);
       this.park = setTimeout(() => {
         this.parked = true;
-        this.gaveBack = this.gl !== null && !this.gl.isLost();
+        const had = this.gl !== null && !this.gl.isLost();
         this.gl?.dispose();
+        // Not where the browser cannot take one back: then the next loss is not the pane's own.
+        this.gaveBack = had && this.gl!.isLost();
       }, PARK_AFTER_MS);
       return;
     }
@@ -195,6 +197,7 @@ class Pane {
 
   /** The context is there again. One that a closed pane had asked for goes back at once: it counts towards the worker's few. */
   private back() {
+    if (trapped) return;
     if (this.closed) { this.canvas.getContext("webgl2")?.getExtension("WEBGL_lose_context")?.loseContext(); return; }
     this.gone = false;
     clearTimeout(this.waitingForContext);

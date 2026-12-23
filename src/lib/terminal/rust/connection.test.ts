@@ -57,15 +57,16 @@ describe("the terminals' worker", () => {
     expect(refusal()).toBeNull();
   });
 
-  const ends: [string, () => void, (worker: FakeWorker | undefined) => void, RegExp][] = [
-    ["hangs in the middle of its work", () => {}, () => { FakeWorker.answers = () => {}; }, new RegExp(`did not answer for ${STUCK_STEPS} seconds`)],
-    ["never starts", () => { FakeWorker.answers = () => {}; }, () => {}, new RegExp(`did not answer for ${START_STEPS} seconds`)],
-    ["crashes", () => {}, (worker) => worker?.onerror?.({ message: "out of memory" }), /out of memory/],
-    ["traps in its module", () => {}, (worker) => worker?.say({ t: "failed", id: null, reason: "RuntimeError: unreachable", alive: false }), /unreachable/],
-    ["may not compile its module", () => { FakeWorker.answers = (worker) => worker.say({ t: "failed", id: null, reason: "CompileError: blocked by Content Security Policy", alive: false }); }, () => {}, /Content Security Policy/],
-    ["cannot be made", () => { vi.stubGlobal("Worker", class { constructor() { throw new Error("no workers here"); } }); }, () => {}, /no workers here/],
+  /** The last says whether the engine cannot run in this window at all. */
+  const ends: [string, () => void, (worker: FakeWorker | undefined) => void, RegExp, boolean][] = [
+    ["hangs in the middle of its work", () => {}, () => { FakeWorker.answers = () => {}; }, new RegExp(`did not answer for ${STUCK_STEPS} seconds`), false],
+    ["never starts", () => { FakeWorker.answers = () => {}; }, () => {}, new RegExp(`did not answer for ${START_STEPS} seconds`), true],
+    ["crashes", () => {}, (worker) => worker?.onerror?.({ message: "out of memory" }), /out of memory/, false],
+    ["traps in its module", () => {}, (worker) => worker?.say({ t: "failed", id: null, reason: "RuntimeError: unreachable", alive: false }), /unreachable/, false],
+    ["may not compile its module", () => { FakeWorker.answers = (worker) => worker.say({ t: "failed", id: null, reason: "CompileError: blocked by Content Security Policy", alive: false }); }, () => {}, /Content Security Policy/, true],
+    ["cannot be made", () => { vi.stubGlobal("Worker", class { constructor() { throw new Error("no workers here"); } }); }, () => {}, /no workers here/, true],
   ];
-  it.each(ends)("is given up for every terminal, once, with the reason, when it %s", async (_name, before, then, reason) => {
+  it.each(ends)("is given up for every terminal it draws, once, with the reason, when it %s", async (_name, before, then, reason, forGood) => {
     before();
     const { port, refusal, failures } = await fresh();
     port.post(clear(1));
@@ -74,15 +75,16 @@ describe("the terminals' worker", () => {
     port.post(clear(1));
     await vi.advanceTimersByTimeAsync(TOO_LONG);
     for (const failed of failures()) expect(failed).toEqual([expect.objectContaining({ alive: false, reason: expect.stringMatching(reason) })]);
-    expect(refusal()).toMatch(reason);
     expect(FakeWorker.made.every((worker) => worker.terminated)).toBe(true);
-    // A terminal that opens now is told too, and no second worker is tried.
+    // A terminal that opens now gets a worker of its own, unless none will ever run here: then it is told.
+    FakeWorker.answers = healthy;
     const late: FromWorker[] = [];
     port.listen(3, (message) => late.push(message));
     port.post(clear(3));
     await vi.advanceTimersByTimeAsync(0);
-    expect(late).toEqual([expect.objectContaining({ t: "failed", id: 3, alive: false })]);
-    expect(FakeWorker.made.length).toBeLessThanOrEqual(1);
+    if (forGood) expect(refusal()).toMatch(reason); else expect(refusal()).toBeNull();
+    expect(late).toEqual(forGood ? [expect.objectContaining({ t: "failed", id: 3, alive: false })] : []);
+    expect(FakeWorker.made.filter((worker) => !worker.terminated)).toHaveLength(forGood ? 0 : 1);
   });
 
   it("tells every terminal when it falls silent and when it is back, and is given up at once if the reader says so", async () => {
@@ -133,33 +135,63 @@ describe("more terminals than one worker can draw", () => {
     expect(got()).toEqual([[1, 2, 3, 4], [5, 6, 7, 8], [9]]);
   });
 
-  it("take the place of a closed one, and a terminal stays with its worker", async () => {
-    const { port, open, got } = await many(5);
+  it("never take the place of a closed one: WebKit goes on counting its context", async () => {
+    const { port, open, got } = await many(4);
     port.post(close(2));
-    open(6);
-    port.post(clear(5));
-    // Whatever is still posted for the closed one goes nowhere, and takes no place.
+    open(5);
+    port.post(clear(3));
+    // Whatever is still posted for the closed one goes nowhere.
     port.post(clear(2));
-    expect(got()).toEqual([[1, 2, 3, 4, 6], [5, 5]]);
+    expect(got()).toEqual([[1, 2, 3, 4, 3], [5]]);
   });
 
-  it("leave one worker running when they are closed", async () => {
-    const { port } = await many(9);
-    for (let id = 9; id > 0; id -= 1) port.post(close(id));
-    expect(FakeWorker.made.map((worker) => worker.terminated)).toEqual([false, true, true]);
+  it("do not collect workers when they are opened and closed all day: one ends with its last terminal once its places are used up", async () => {
+    const { port, open } = await many(3);
+    const running = () => FakeWorker.made.filter((worker) => !worker.terminated).length;
+    let most = 0;
+    for (let id = 4; id < 100; id += 1) { open(id); most = Math.max(most, running()); port.post(close(id)); }
+    // The first one is kept by the three that stay open.
+    expect([most, running()]).toEqual([2, 2]);
+    for (const id of [1, 2, 3]) port.post(close(id));
+    expect(running()).toBe(1);
+    // The one that is left has places, and the next terminal need not wait for another to start.
+    const started = FakeWorker.made.length;
+    open(100);
+    expect(FakeWorker.made).toHaveLength(started);
   });
 
-  it("go on when another worker ends; those opened afterwards are told", async () => {
+  it("keep their worker while one of them hands its screen over", async () => {
+    const { port } = await many(4);
+    for (const id of [1, 2, 3]) port.post(close(id));
+    expect(FakeWorker.made[0].terminated).toBe(false);
+    port.post(close(4));
+    expect(FakeWorker.made[0].terminated).toBe(true);
+  });
+
+  it("go on when another worker ends, and one opened afterwards gets a new worker", async () => {
     const { open, port, got, failed, refusal } = await many(6);
     FakeWorker.made[0].onerror?.({ message: "out of memory" });
     expect(failed()).toEqual([1, 2, 3, 4]);
     port.post(clear(5));
-    expect(got()[1]).toEqual([5, 6, 5]);
-    expect(refusal()).toMatch(/out of memory/);
-    open(7);
+    for (const id of [7, 8, 9]) open(id);
     await vi.advanceTimersByTimeAsync(0);
-    expect(failed()).toEqual([1, 2, 3, 4, 7]);
-    expect(FakeWorker.made).toHaveLength(2);
+    expect(got()).toEqual([[1, 2, 3, 4], [5, 6, 5, 7, 8], [9]]);
+    expect([failed(), refusal()]).toEqual([[1, 2, 3, 4], null]);
+  });
+
+  it("get no more workers after three that failed", async () => {
+    const { open, failed, refusal } = await many(1);
+    for (const id of [2, 3]) {
+      FakeWorker.made.at(-1)!.onerror?.({ message: "out of memory" });
+      expect(refusal()).toBeNull();
+      open(id);
+    }
+    FakeWorker.made.at(-1)!.onerror?.({ message: "out of memory again" });
+    expect(refusal()).toMatch(/out of memory again/);
+    open(4);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failed()).toEqual([1, 2, 3, 4]);
+    expect(FakeWorker.made).toHaveLength(3);
   });
 
   it("are given up by the reader only where nothing answers", async () => {

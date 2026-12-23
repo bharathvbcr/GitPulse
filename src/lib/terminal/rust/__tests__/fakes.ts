@@ -231,6 +231,8 @@ export class FakeGl {
     this.returning = true;
     queueMicrotask(() => {
       this.lost = this.restorable = this.returning = false;
+      // What the renderer it belonged to did meanwhile is not in it.
+      this.textures.length = 0;
       this.live();
       this.canvas.fire("webglcontextrestored");
     });

@@ -444,7 +444,9 @@ WebAssembly) by default. A worker (`src/lib/terminal/rust/worker.ts`) parses the
 output, keeps the history and draws with WebGL2 on an `OffscreenCanvas`, for four
 terminals at most: Chromium and WebKit let a worker have four WebGL contexts, and
 a fifth would take the first one's away. `connection.ts` starts another worker for
-the next four. A terminal keeps its place until it is closed, also while hidden. The page forwards keys, pointer and output
+the next. A place is given once in a worker's life, because WebKit goes on counting the
+context of a terminal that is closed; a worker whose four are used up ends with its
+last terminal. The page forwards keys, pointer and output
 (`rustTerminal.ts`) and mirrors what the rest of the app reads. xterm.js is the
 standard engine, and the one a terminal gets when
 
@@ -464,8 +466,9 @@ content. `data-engine` on
 and whole history. One that crashed cannot, nor one that stopped answering. The
 page asks each worker once a second while it is used (`answerWatch.ts`), and counts
 only silence while the window is visible and the page itself is running. A worker
-that is given up takes its own terminals with it; the others go on, and terminals
-opened later get xterm.js:
+that is given up takes its own terminals with it; the others go on, and a terminal
+opened later gets another worker. After three that failed, or if none ever ran,
+terminals opened later get xterm.js until the window is reloaded:
 
 - never a word since it was started: given up after 4 seconds. Nothing is lost;
 - silent for 3 seconds after it had worked: the terminal says so and offers
@@ -487,8 +490,7 @@ every one is numbered and answered, and none is sent a second time. Clipboard wr
 (OSC 52) and frame probes (OSC 7700) in replayed output, here and after a reload,
 are not done again, except in the Rust engine in an update the replay ends in the
 middle of. A trap in the WebAssembly module gives up every terminal of that worker,
-because the module's stack is not unwound by one. After any of these, new terminals
-in the window are opened on xterm.js until it is reloaded.
+because the module's stack is not unwound by one.
 
 **What one terminal may cost the others.** Up to four share a worker and the module's
 memory. Output that asks for much work, such as a character repeated over the whole
