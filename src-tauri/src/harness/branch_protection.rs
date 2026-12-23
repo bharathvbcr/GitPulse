@@ -40,6 +40,24 @@ enum DestructiveBranchTarget {
     Named(String),
     /// Current checked-out branch (`HEAD`), e.g. single-argument `git branch -m <new>`.
     CurrentHead,
+    /// `git push --prune <remote> <src>*:<dst>*`: every branch of the remote
+    /// that `dst` covers and that has no local `src`. Both are full refs.
+    Pruned {
+        remote: String,
+        src: String,
+        dst: String,
+    },
+}
+
+/// Git takes any unambiguous start of a long option. `known` lists the
+/// destructive ones first, so a start that fits several counts as the worst.
+fn long_option(arg: &str, known: &[&'static str]) -> Option<&'static str> {
+    let name = arg.split('=').next().unwrap_or(arg);
+    known
+        .iter()
+        .find(|option| **option == name)
+        .or_else(|| known.iter().find(|option| option.starts_with(name)))
+        .copied()
 }
 
 /// Evaluates an argv-based IPC command (`git branch -d/-D/-m/-M/-f/-C`,
@@ -204,9 +222,38 @@ fn extract_destructive_branch_targets(subcmd_args: &[&str]) -> Vec<DestructiveBr
     }
 }
 
-fn normalize_branch_arg(raw: &str) -> &str {
-    raw.strip_prefix("refs/heads/").unwrap_or(raw)
+/// `refs/HEADS/x` is `refs/heads/x` on a disk that ignores case, and names no
+/// branch anywhere else.
+fn strip_heads(raw: &str) -> Option<&str> {
+    const HEADS: &str = "refs/heads/";
+    raw.get(..HEADS.len())
+        .filter(|start| start.eq_ignore_ascii_case(HEADS))
+        .map(|_| &raw[HEADS.len()..])
 }
+
+fn normalize_branch_arg(raw: &str) -> &str {
+    strip_heads(raw).unwrap_or(raw)
+}
+
+const BRANCH_OPTIONS: &[&str] = &[
+    "--delete",
+    "--move",
+    "--copy",
+    "--force",
+    "--list",
+    "--show-current",
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+    "--edit-description",
+    "--format",
+    "--sort",
+    "--set-upstream-to",
+    "--forked",
+    "--delete-merged",
+];
 
 fn extract_branch_subcmd_targets(args: &[&str]) -> Vec<DestructiveBranchTarget> {
     let mut delete = false;
@@ -227,7 +274,7 @@ fn extract_branch_subcmd_targets(args: &[&str]) -> Vec<DestructiveBranchTarget> 
                 continue;
             }
             if arg.starts_with("--") {
-                let flag_name = arg.split('=').next().unwrap_or(arg);
+                let flag_name = long_option(arg, BRANCH_OPTIONS).unwrap_or("");
                 match flag_name {
                     "--delete" => delete = true,
                     "--move" => move_op = true,
@@ -250,6 +297,8 @@ fn extract_branch_subcmd_targets(args: &[&str]) -> Vec<DestructiveBranchTarget> 
                             | "--merged"
                             | "--no-merged"
                             | "--set-upstream-to"
+                            | "--forked"
+                            | "--delete-merged"
                     )
                 {
                     i += 2;
@@ -260,12 +309,14 @@ fn extract_branch_subcmd_targets(args: &[&str]) -> Vec<DestructiveBranchTarget> 
             }
             if arg.starts_with('-') && arg.len() > 1 {
                 let short = &arg[1..];
-                if short == "u" {
-                    i += 2;
-                    continue;
-                }
-                for ch in short.chars() {
+                for (at, ch) in short.char_indices() {
                     match ch {
+                        // The rest is the value; with no rest, the next word.
+                        'u' => {
+                            i += usize::from(at + 1 == short.len());
+                            break;
+                        }
+                        't' => break,
                         'd' => delete = true,
                         'D' => {
                             delete = true;
@@ -355,97 +406,142 @@ fn extract_update_ref_targets(args: &[&str]) -> Vec<DestructiveBranchTarget> {
 
     while i < args.len() {
         let arg = args[i];
-        if !options_done {
-            if arg == "--" {
-                options_done = true;
-                i += 1;
-                continue;
-            }
-            if arg == "-m" {
-                i += 2;
-                continue;
-            }
-            if arg == "-d" {
-                delete = true;
-                i += 1;
-                continue;
-            }
-            if arg.starts_with('-') {
-                i += 1;
-                continue;
+        i += 1;
+        if options_done || !arg.starts_with('-') || arg.len() < 2 {
+            positionals.push(arg);
+        } else if arg == "--" {
+            options_done = true;
+        } else if !arg.starts_with("--") {
+            for (at, ch) in arg.char_indices().skip(1) {
+                match ch {
+                    'd' => delete = true,
+                    'm' => {
+                        i += usize::from(at + 1 == arg.len());
+                        break;
+                    }
+                    _ => {}
+                }
             }
         }
-        positionals.push(arg);
-        i += 1;
     }
 
-    if !delete {
+    // A new value of all zeros deletes the ref, like `-d`.
+    let zero = |value: &&str| value.len() >= 40 && value.bytes().all(|b| b == b'0');
+    if !delete && !positionals.get(1).is_some_and(zero) {
         return Vec::new();
     }
-    let Some(ref_arg) = positionals.first() else {
-        return Vec::new();
-    };
-    if let Some(branch) = ref_arg.strip_prefix("refs/heads/") {
-        if !branch.is_empty() {
-            return vec![DestructiveBranchTarget::Named(branch.to_string())];
-        }
+    match positionals.first() {
+        Some(&"HEAD") => vec![DestructiveBranchTarget::CurrentHead],
+        Some(name) => strip_heads(name)
+            .filter(|branch| !branch.is_empty())
+            .map(|branch| vec![DestructiveBranchTarget::Named(branch.to_string())])
+            .unwrap_or_default(),
+        None => Vec::new(),
     }
-    Vec::new()
 }
+
+const PUSH_OPTIONS: &[&str] = &[
+    "--delete",
+    "--prune",
+    "--no-prune",
+    "--all",
+    "--branches",
+    "--repo",
+    "--push-option",
+    "--receive-pack",
+    "--exec",
+    "--recurse-submodules",
+];
 
 fn extract_push_delete_targets(args: &[&str]) -> Vec<DestructiveBranchTarget> {
     let mut delete = false;
+    let mut prune = false;
+    let mut all = false;
+    let mut repo_option: Option<&str> = None;
     let mut positionals: Vec<&str> = Vec::new();
     let mut options_done = false;
     let mut i = 0usize;
 
     while i < args.len() {
         let arg = args[i];
-        if !options_done {
-            if arg == "--" {
-                options_done = true;
-                i += 1;
-                continue;
+        i += 1;
+        if options_done || !arg.starts_with('-') || arg.len() < 2 {
+            positionals.push(arg);
+        } else if arg == "--" {
+            options_done = true;
+        } else if arg.starts_with("--") {
+            match long_option(arg, PUSH_OPTIONS) {
+                Some("--delete") => delete = true,
+                Some("--prune") => prune = true,
+                Some("--no-prune") => prune = false,
+                Some("--all" | "--branches") => all = true,
+                Some(option) => {
+                    let value = arg.split_once('=').map(|(_, value)| value);
+                    let value = value.or_else(|| {
+                        i += 1;
+                        args.get(i - 1).copied()
+                    });
+                    if option == "--repo" {
+                        repo_option = value;
+                    }
+                }
+                None => {}
             }
-            if matches!(
-                arg,
-                "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec"
-            ) {
-                i += 2;
-                continue;
-            }
-            if arg == "-d" || arg == "--delete" {
-                delete = true;
-                i += 1;
-                continue;
-            }
-            if arg.starts_with('-') {
-                i += 1;
-                continue;
+        } else {
+            for (at, ch) in arg.char_indices().skip(1) {
+                match ch {
+                    'd' => delete = true,
+                    'o' => {
+                        i += usize::from(at + 1 == arg.len());
+                        break;
+                    }
+                    _ => {}
+                }
             }
         }
-        positionals.push(arg);
-        i += 1;
     }
 
-    if positionals.len() < 2 {
-        return Vec::new();
-    }
+    let specs = positionals.get(1..).unwrap_or_default();
     let mut targets = Vec::new();
-    for spec in &positionals[1..] {
+    for spec in specs {
+        let spec = spec.strip_prefix('+').unwrap_or(spec);
         let raw = if delete {
-            *spec
+            spec
         } else if let Some(rest) = spec.strip_prefix(':') {
             rest
         } else {
             continue;
         };
-        if raw.starts_with("refs/") && !raw.starts_with("refs/heads/") {
-            continue;
+        // The remote end is looked up by Git's own rules, which try
+        // `refs/<name>` too.
+        let short = raw.strip_prefix("heads/");
+        for name in [strip_heads(raw).or(short), Some(raw)]
+            .into_iter()
+            .flatten()
+        {
+            if !name.is_empty() && !name.starts_with("refs/") {
+                targets.push(DestructiveBranchTarget::Named(name.to_string()));
+            }
         }
-        let norm = normalize_branch_arg(raw);
-        if !norm.is_empty() {
-            targets.push(DestructiveBranchTarget::Named(norm.to_string()));
+        targets.dedup();
+    }
+    if prune {
+        let remote = positionals.first().copied().or(repo_option);
+        let every = all.then_some(":");
+        for spec in specs.iter().copied().chain(every) {
+            let spec = spec.strip_prefix('+').unwrap_or(spec);
+            let (src, dst) = match spec {
+                // Every branch both sides have: `refs/heads/*` for a prune.
+                ":" => ("refs/heads/*", "refs/heads/*"),
+                _ => spec.split_once(':').unwrap_or((spec, spec)),
+            };
+            if src.contains('*') && dst.contains('*') {
+                targets.push(DestructiveBranchTarget::Pruned {
+                    remote: remote.unwrap_or("origin").to_string(),
+                    src: src.to_string(),
+                    dst: dst.to_string(),
+                });
+            }
         }
     }
     targets
@@ -491,32 +587,156 @@ pub(crate) struct BranchHold {
     locks_untrusted: bool,
 }
 
-/// What holds `branch` in `repo`: `.waylode/ci.toml`, a locked-in entry, or
-/// protection that could not be read. `None` when it may go.
-pub(crate) fn branch_hold(repo: &Path, branch: &str) -> Option<BranchHold> {
-    let held = |reason, detail_code| {
-        Some(BranchHold {
+impl BranchHold {
+    fn by(reason: String) -> Self {
+        Self {
             reason,
-            detail_code,
+            detail_code: "protected_branch",
             locks_untrusted: false,
-        })
-    };
-    match crate::engine::land_queue::ci_toml_protected_branch_reason(repo, branch) {
-        Ok(Some(reason)) => return held(protected_words(&reason), "protected_branch"),
-        Ok(None) => {}
-        Err(err) => return held(unreadable_ci_words(&err), "protected_branch_config_error"),
+        }
     }
-    match crate::engine::worktree::check_branch_locked_in(repo, branch) {
-        Ok(Some(_)) => held(locked_words(branch), "protected_branch"),
-        Ok(None) => None,
-        Err(err) => Some(BranchHold {
+
+    fn ci_unreadable(err: &CommandError) -> Self {
+        Self {
+            detail_code: "protected_branch_config_error",
+            ..Self::by(unreadable_ci_words(err))
+        }
+    }
+
+    /// A question to Git about `what` went unanswered.
+    fn git_unanswered(what: &str, err: &CommandError) -> Self {
+        Self {
             reason: format!(
-                "failing closed because locked-in branch config could not be read ({})",
+                "failing closed because {what} could not be read ({})",
                 err.message()
             ),
             detail_code: "protected_branch_config_error",
             locks_untrusted: crate::repository_trust::refused(err.message()),
-        }),
+        }
+    }
+}
+
+/// What holds `branch` in `repo`: `.waylode/ci.toml`, a locked-in entry, or
+/// protection that could not be read. `None` when it may go.
+pub(crate) fn branch_hold(repo: &Path, branch: &str) -> Option<BranchHold> {
+    match crate::engine::land_queue::ci_toml_protected_branch_reason(repo, branch) {
+        Ok(Some(reason)) => return Some(BranchHold::by(protected_words(&reason))),
+        Ok(None) => {}
+        Err(err) => return Some(BranchHold::ci_unreadable(&err)),
+    }
+    match crate::engine::worktree::check_branch_locked_in(repo, branch) {
+        Ok(Some(_)) => Some(BranchHold::by(locked_words(branch))),
+        Ok(None) => None,
+        Err(err) => Some(BranchHold::git_unanswered("locked-in branch config", &err)),
+    }
+}
+
+/// `name` with `@{-1}`, `@{upstream}` and the like replaced by the local branch
+/// they stand for. `None` when they stand for none, which Git refuses itself.
+fn spelled_out(repo: &Path, name: &str) -> Result<Option<String>, CommandError> {
+    if !name.contains("@{") {
+        return Ok(Some(name.to_string()));
+    }
+    if name.starts_with('-') {
+        return Ok(None);
+    }
+    let run =
+        crate::engine::git_cli::git_captured(repo, &["rev-parse", "--symbolic-full-name", name])?;
+    if run.incomplete.is_some() {
+        return Err("git rev-parse was cut short".into());
+    }
+    let full = String::from_utf8_lossy(&run.stdout);
+    Ok(full
+        .trim()
+        .strip_prefix("refs/heads/")
+        .filter(|_| run.success)
+        .map(str::to_string))
+}
+
+/// The first protected branch a `git push --prune` may delete: known to be on
+/// the remote or written out in the configuration, covered by `dst`, and
+/// without the local `src` that would keep it.
+fn pruned_hold(
+    repo: &Path,
+    remote: &str,
+    src: &str,
+    dst: &str,
+) -> Result<Option<(String, BranchHold)>, BranchHold> {
+    let ci = crate::engine::land_queue::CiProtection::load(repo)
+        .map_err(|err| BranchHold::ci_unreadable(&err))?;
+    let unanswered = |err| BranchHold::git_unanswered("the repository's branches", &err);
+    let tracking = format!("refs/remotes/{remote}/");
+    let listed = crate::engine::git_cli::git_text(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )
+    .map_err(unanswered)?;
+    let refs: std::collections::HashSet<&str> = listed.lines().collect();
+    let locked = crate::engine::deadbranch::locked_in_refs(repo, &[remote.to_string()])
+        .map_err(unanswered)?;
+    let Some((before, after)) = dst.split_once('*') else {
+        return Ok(None);
+    };
+    let known = refs.iter().filter_map(|name| name.strip_prefix(&tracking));
+    let mut names: Vec<&str> = known.chain(ci.plain_names()).collect();
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        let full = format!("refs/heads/{name}");
+        let Some(middle) = full
+            .strip_prefix(before)
+            .and_then(|rest| rest.strip_suffix(after))
+        else {
+            continue;
+        };
+        if refs.contains(src.replacen('*', middle, 1).as_str()) {
+            continue;
+        }
+        let words = if let Some(reason) = ci.reason(name) {
+            protected_words(&reason)
+        } else if locked.contains(&format!("{tracking}{name}")) {
+            locked_words(name)
+        } else {
+            continue;
+        };
+        let reason =
+            format!("--prune deletes it on {remote} when it has no local branch, and {words}");
+        return Ok(Some((name.to_string(), BranchHold::by(reason))));
+    }
+    Ok(None)
+}
+
+/// The branch `target` stands for, in words, and what holds it.
+fn held_target(repo: &Path, target: &DestructiveBranchTarget) -> Option<(String, BranchHold)> {
+    let quoted = |branch: &str| format!("`{branch}`");
+    match target {
+        DestructiveBranchTarget::Named(name) => match spelled_out(repo, name) {
+            Ok(branch) => {
+                let branch = branch?;
+                Some((quoted(&branch), branch_hold(repo, &branch)?))
+            }
+            Err(err) => Some((quoted(name), BranchHold::git_unanswered("that name", &err))),
+        },
+        DestructiveBranchTarget::CurrentHead => {
+            // Fail closed on invalid/untrusted .waylode/ci.toml even if HEAD
+            // cannot be resolved.
+            if let Err(err) = crate::engine::land_queue::CiProtection::load(repo) {
+                return Some(("the current branch".into(), BranchHold::ci_unreadable(&err)));
+            }
+            let branch = read_head_branch_fast(repo)?;
+            Some((quoted(&branch), branch_hold(repo, &branch)?))
+        }
+        DestructiveBranchTarget::Pruned { remote, src, dst } => {
+            match pruned_hold(repo, remote, src, dst) {
+                Ok(held) => held.map(|(branch, hold)| (quoted(&branch), hold)),
+                Err(hold) => Some((quoted(dst), hold)),
+            }
+        }
     }
 }
 
@@ -554,7 +774,8 @@ pub(crate) fn unreadable_ci_words(err: &CommandError) -> String {
 }
 
 pub(crate) fn locked_words(branch: &str) -> String {
-    if branch == "archive" || branch.starts_with("archive/") {
+    let lower = branch.to_ascii_lowercase();
+    if lower == "archive" || lower.starts_with("archive/") {
         return "it is locked-in: Waylode always keeps archive/ branches, and no setting changes \
                 that"
             .to_string();
@@ -574,30 +795,7 @@ fn check_targets(
     mode: GateMode,
 ) -> Option<PolicyVerdict> {
     for target in targets {
-        let head: String;
-        let branch: &str = match target {
-            DestructiveBranchTarget::Named(name) => name.as_str(),
-            DestructiveBranchTarget::CurrentHead => {
-                // Fail closed on invalid/untrusted .waylode/ci.toml even if HEAD
-                // cannot be resolved.
-                if let Err(err) = crate::ci_local::load_declarative_ci_config(repo) {
-                    return Some(blocked_verdict(
-                        command,
-                        format!(
-                            "Refusing destructive branch command on current branch: {}",
-                            unreadable_ci_words(&err)
-                        ),
-                        "protected_branch_config_error",
-                    ));
-                }
-                let Some(current) = read_head_branch_fast(repo) else {
-                    continue;
-                };
-                head = current;
-                head.as_str()
-            }
-        };
-        let Some(hold) = branch_hold(repo, branch) else {
+        let Some((branch, hold)) = held_target(repo, target) else {
             continue;
         };
         // In untrusted repositories without `.waylode/ci.toml`, preserve
@@ -609,7 +807,7 @@ fn check_targets(
         return Some(blocked_verdict(
             command,
             format!(
-                "Refusing destructive branch command targeting `{branch}`: {}",
+                "Refusing destructive branch command targeting {branch}: {}",
                 hold.reason
             ),
             hold.detail_code,
@@ -695,6 +893,172 @@ mod tests {
         assert!(held.contains("remove that entry first"), "{held}");
         let held = lane_hold(root, "archive/old").expect("archive");
         assert!(held.contains("always keeps archive/"), "{held}");
+    }
+
+    /// Neither may hang the caller or fill its memory.
+    #[cfg(unix)]
+    #[test]
+    fn a_ci_toml_that_is_no_ordinary_file_is_refused_at_once() {
+        let dir = repo_with_ci_toml("[land_queue]\nprotected_branches = [\"release/*\"]\n");
+        let root = dir.path();
+        let ci = root.join(".waylode/ci.toml");
+        std::fs::rename(&ci, root.join("shared.toml")).unwrap();
+        std::os::unix::fs::symlink("../shared.toml", &ci).unwrap();
+        assert_eq!(lane_hold(root, "feat/free"), None, "a link to a file");
+        assert!(
+            lane_hold(root, "release/1.0").is_some(),
+            "which still counts"
+        );
+
+        std::fs::remove_file(&ci).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &ci).unwrap();
+        let held = lane_hold(root, "feat/free").expect("an endless device");
+        assert!(held.contains("not a regular file"), "{held}");
+
+        std::fs::remove_file(&ci).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&ci).status();
+        assert!(made.unwrap().success());
+        let held = lane_hold(root, "feat/free").expect("a pipe nobody writes to");
+        assert!(held.contains("not a regular file"), "{held}");
+
+        std::fs::remove_file(&ci).unwrap();
+        std::fs::write(&ci, "#".repeat(1024 * 1024 + 1)).unwrap();
+        let held = lane_hold(root, "feat/free").expect("a huge file");
+        assert!(held.contains("larger than 1024 KiB"), "{held}");
+    }
+
+    /// A lane on a commit from before the entry has no such file, or an older
+    /// one, and is still bound by the main checkout's.
+    #[test]
+    fn a_linked_worktree_is_bound_by_the_main_checkouts_file_too() {
+        let dir = repo_with_ci_toml("[land_queue]\nprotected_branches = [\"release/*\"]\n");
+        let root = dir.path();
+        let lanes = tempfile::tempdir().unwrap();
+        let lane = lanes.path().join("lane");
+        let lane_str = lane.to_str().unwrap();
+        git_in(root, &["worktree", "add", "-q", "-b", "lane", lane_str]);
+        crate::test_support::trust_repo(&lane);
+        assert!(!lane.join(".waylode/ci.toml").exists());
+
+        let blocked = |command: &str| gate_shell_command(lane_str, command).map(|v| v.reason);
+        let reason = blocked("git branch -D release/1.0").expect("the main checkout's entry");
+        assert!(reason.contains("in the main checkout"), "{reason}");
+        assert_eq!(blocked("git branch -D feat/free"), None);
+
+        // Either file protects.
+        std::fs::create_dir_all(lane.join(".waylode")).unwrap();
+        std::fs::write(
+            lane.join(".waylode/ci.toml"),
+            "[land_queue]\nprotected_branches = [\"feat/free\"]\n",
+        )
+        .unwrap();
+        assert!(blocked("git branch -D release/1.0").is_some());
+        assert!(blocked("git branch -D feat/free").is_some());
+
+        std::fs::remove_file(lane.join(".waylode/ci.toml")).unwrap();
+        std::fs::write(root.join(".waylode/ci.toml"), "[land_queue]\nbad = 1\n").unwrap();
+        let reason = blocked("git branch -D feat/free").expect("an unreadable main file");
+        assert!(reason.contains("in the main checkout"), "{reason}");
+    }
+
+    /// Each form is run for real afterwards, so none is here that Git would
+    /// not have carried out.
+    #[test]
+    fn every_spelling_git_accepts_for_deleting_a_protected_branch_is_blocked() {
+        let dir = repo_with_ci_toml("[land_queue]\nprotected_branches = [\"rel\"]\n");
+        let root = dir.path();
+        let root_str = root.to_str().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let remote_str = remote.path().to_str().unwrap();
+        git_in(remote.path(), &["init", "-q", "--bare"]);
+        git_in(root, &["remote", "add", "far", remote_str]);
+        git_in(root, &["branch", "-M", "trunk"]);
+        let exists = |at: &Path| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(at)
+                .args(["show-ref", "--quiet", "--verify", "refs/heads/rel"])
+                .status()
+                .unwrap()
+                .success()
+        };
+        let run = |command: &str| {
+            let words = scan_shell_tokens(command);
+            let words: Vec<&str> = words[1..].iter().map(|t| t.text.as_str()).collect();
+            git_in(root, &words);
+        };
+        let reason = |command: &str| {
+            let verdict = gate_shell_command(root_str, command);
+            verdict.unwrap_or_else(|| panic!("{command} passed")).reason
+        };
+
+        let zero = format!("git update-ref refs/heads/rel {}", "0".repeat(40));
+        let zero_head = format!("git update-ref HEAD {}", "0".repeat(40));
+        let mut local = vec![
+            "git branch --mov rel gone",
+            "git branch -fm rel gone",
+            "git branch -M --sor refname rel gone",
+            "git branch -D @{-1}",
+            "git branch -m @{-1} gone",
+            "git update-ref -d refs/heads/rel",
+            "git update-ref -dm why refs/heads/rel",
+            zero.as_str(),
+        ];
+        if crate::engine::land_queue::branch_names_ignore_case(root) {
+            local.push("git branch -D REL");
+            local.push("git update-ref -d refs/HEADS/rel");
+        }
+        for command in local {
+            git_in(root, &["branch", "-f", "rel", "trunk"]);
+            git_in(root, &["checkout", "-q", "rel"]);
+            git_in(root, &["checkout", "-q", "trunk"]);
+            assert!(
+                reason(command).to_lowercase().contains("`rel`"),
+                "{command}"
+            );
+            run(command);
+            assert!(!exists(root), "{command} deletes nothing");
+        }
+        for command in ["git update-ref -d HEAD", zero_head.as_str()] {
+            git_in(root, &["branch", "-f", "rel", "trunk"]);
+            git_in(root, &["checkout", "-q", "rel"]);
+            assert!(reason(command).contains("`rel`"), "{command}");
+            run(command);
+            assert!(!exists(root), "{command} deletes nothing");
+            git_in(root, &["checkout", "-q", "-f", "trunk"]);
+        }
+
+        for command in [
+            "git push far +:rel",
+            "git push far :heads/rel",
+            "git push -fd far rel",
+            "git push --del far rel",
+            "git push --recurse-submodules no --delete far rel",
+            "git push --prune far refs/heads/*:refs/heads/*",
+            "git push --prun far +refs/heads/r*",
+            "git push --prune far :",
+            "git push --prune --all far",
+        ] {
+            git_in(root, &["branch", "-f", "rel", "trunk"]);
+            git_in(root, &["push", "-q", "far", "rel"]);
+            git_in(root, &["branch", "-D", "rel"]);
+            assert!(reason(command).contains("`rel`"), "{command}");
+            run(command);
+            assert!(!exists(remote.path()), "{command} deletes nothing");
+        }
+
+        // A prune that keeps the branch, and names that stand for others.
+        git_in(root, &["branch", "-f", "rel", "trunk"]);
+        for allowed in [
+            "git push --prune far refs/heads/*:refs/heads/*",
+            "git push --prune far refs/tags/*",
+            "git push far rel",
+            "git update-ref refs/heads/rel HEAD",
+            "git branch -D @{-40}",
+            "git branch --sort refname",
+        ] {
+            assert!(gate_shell_command(root_str, allowed).is_none(), "{allowed}");
+        }
     }
 
     /// "Could not be opened" is not "is not there".

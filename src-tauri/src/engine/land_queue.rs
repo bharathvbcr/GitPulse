@@ -391,25 +391,122 @@ impl LandQueueConfig {
     }
 }
 
-/// Checks whether `branch` is protected by an already-loaded `[land_queue]`
-/// section (`target_branch_policies` / `branches` or `protected_branches`
-/// patterns).
-pub(crate) fn land_queue_protected_branch_reason(
-    lq: &crate::ci_local::DeclarativeLandQueueConfig,
-    branch: &str,
-) -> Option<&'static str> {
-    let normalized = normalize_branch_name(branch);
-    if lq.target_branch_policies.contains_key(normalized) {
-        return Some("protected by .waylode/ci.toml [land_queue] branch policy");
+/// What `.waylode/ci.toml` `[land_queue]` protects for one checkout.
+///
+/// In a linked worktree the main checkout's file counts as well as the
+/// worktree's own: a lane on a commit older than an entry would otherwise not
+/// be bound by it.
+pub(crate) struct CiProtection {
+    /// Each file's section, with the main checkout's path for that one.
+    files: Vec<(crate::ci_local::DeclarativeLandQueueConfig, Option<PathBuf>)>,
+    ignore_case: bool,
+}
+
+impl CiProtection {
+    /// `Err` when either file is there but untrusted, unreadable or invalid, so
+    /// callers fail closed.
+    pub(crate) fn load(repo: &Path) -> Result<Self, CommandError> {
+        let mut files = Vec::new();
+        let mut add = |checkout: &Path, main: Option<PathBuf>| -> Result<(), CommandError> {
+            let config = crate::ci_local::load_declarative_ci_config(checkout)?;
+            files.extend(config.and_then(|c| c.land_queue).map(|lq| (lq, main)));
+            Ok(())
+        };
+        add(repo, None)?;
+        let common_dir = common_dir_of_checkout(repo)?;
+        // A `.git` directory belongs to the checkout around it; a bare
+        // repository or a submodule's store has none.
+        let main = common_dir
+            .as_deref()
+            .filter(|dir| dir.file_name().is_some_and(|name| name == ".git"))
+            .and_then(Path::parent)
+            .filter(|_| !repo.join(".git").is_dir());
+        if let Some(main) = main {
+            add(main, Some(main.to_path_buf())).map_err(|e| {
+                e.wrap(|words| format!("in the main checkout {}: {words}", main.display()))
+            })?;
+        }
+        Ok(Self {
+            files,
+            ignore_case: common_dir.as_deref().is_some_and(ignores_case),
+        })
     }
-    if lq
-        .protected_branches
-        .iter()
-        .any(|pat| branch_matches_pattern(normalized, pat))
-    {
-        return Some("protected by .waylode/ci.toml [land_queue].protected_branches");
+
+    /// The entry that protects `branch` (`target_branch_policies` / `branches`
+    /// or a `protected_branches` pattern), in words.
+    pub(crate) fn reason(&self, branch: &str) -> Option<String> {
+        let fold = |name: &str| {
+            let name = normalize_branch_name(name.trim());
+            if self.ignore_case {
+                name.to_lowercase()
+            } else {
+                name.to_string()
+            }
+        };
+        let branch = fold(branch);
+        self.files.iter().find_map(|(lq, main)| {
+            let entry = if lq.target_branch_policies.keys().any(|k| fold(k) == branch) {
+                " branch policy"
+            } else if lq
+                .protected_branches
+                .iter()
+                .any(|pattern| branch_matches_pattern(&branch, &fold(pattern)))
+            {
+                ".protected_branches"
+            } else {
+                return None;
+            };
+            let place = main.as_ref().map_or(String::new(), |main| {
+                format!(" in the main checkout {}", main.display())
+            });
+            Some(format!(
+                "protected by .waylode/ci.toml [land_queue]{entry}{place}"
+            ))
+        })
     }
-    None
+
+    /// The protected names written out in full, without the `*` patterns.
+    pub(crate) fn plain_names(&self) -> impl Iterator<Item = &str> {
+        self.files
+            .iter()
+            .flat_map(|(lq, _)| {
+                lq.target_branch_policies
+                    .keys()
+                    .chain(&lq.protected_branches)
+            })
+            .map(|name| normalize_branch_name(name.trim()))
+            .filter(|name| !name.is_empty() && !name.contains('*'))
+    }
+}
+
+/// The common Git directory of a checkout, from metadata alone. `None` where
+/// `repo` is not the root of one.
+fn common_dir_of_checkout(repo: &Path) -> Result<Option<PathBuf>, CommandError> {
+    let dot_git = repo.join(".git");
+    if dot_git.is_dir() {
+        return Ok(Some(dot_git));
+    }
+    if !dot_git.exists() {
+        return Ok(None);
+    }
+    let (_, common) = crate::repository_trust::git_directories(repo)?;
+    Ok(Some(common.canonicalize().unwrap_or(common)))
+}
+
+/// Whether the disk finds `HEAD` under another case. There `git branch -D MAIN`
+/// deletes `main`.
+fn ignores_case(common_dir: &Path) -> bool {
+    common_dir.join("HEAD").exists() && common_dir.join("head").exists()
+}
+
+/// Whether two spellings of a branch name that differ only in case are one
+/// branch in `repo`. A checkout that cannot be read counts as one, which
+/// protects more rather than less.
+pub(crate) fn branch_names_ignore_case(repo: &Path) -> bool {
+    match common_dir_of_checkout(repo) {
+        Ok(dir) => dir.as_deref().is_some_and(ignores_case),
+        Err(_) => true,
+    }
 }
 
 /// Checks whether `branch` is protected by `.waylode/ci.toml` `[land_queue]`
@@ -422,22 +519,14 @@ pub(crate) fn ci_toml_protected_branch_reason(
     repo: &Path,
     branch: &str,
 ) -> Result<Option<String>, CommandError> {
-    let Some(ci_cfg) = crate::ci_local::load_declarative_ci_config(repo)? else {
-        return Ok(None);
-    };
-    Ok(ci_cfg
-        .land_queue
-        .as_ref()
-        .and_then(|lq| land_queue_protected_branch_reason(lq, branch))
-        .map(str::to_string))
+    Ok(CiProtection::load(repo)?.reason(branch))
 }
 
 fn normalize_branch_name(branch: &str) -> &str {
     branch.strip_prefix("refs/heads/").unwrap_or(branch)
 }
 
-fn branch_matches_pattern(branch: &str, pattern: &str) -> bool {
-    let pat = normalize_branch_name(pattern.trim());
+fn branch_matches_pattern(branch: &str, pat: &str) -> bool {
     if pat.is_empty() {
         return false;
     }

@@ -686,10 +686,26 @@ pub fn load_declarative_ci_config(
         Err(e) => return Err(format!("Failed to read {}: {e}", path.display()).into()),
     }
     crate::repository_trust::require(repo_root)?;
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    // Bounded and non-blocking: a pipe or an endless device under this name
+    // must not hang whoever asks whether a branch is protected.
+    use crate::fs_entry::BoundedRead;
+    let raw = crate::fs_entry::read_bounded_regular(&path, MAX_CI_TOML_BYTES).map_err(|e| {
+        let why = match e {
+            BoundedRead::Io(e) => e.to_string(),
+            BoundedRead::NotRegular => "it is not a regular file".into(),
+            BoundedRead::TooLarge | BoundedRead::Grew => {
+                format!("it is larger than {} KiB", MAX_CI_TOML_BYTES / 1024)
+            }
+        };
+        format!("Failed to read {}: {why}", path.display())
+    })?;
+    let raw = String::from_utf8(raw)
+        .map_err(|_| format!("Failed to read {}: it is not UTF-8 text", path.display()))?;
     parse_declarative_ci_toml(&raw).map(Some)
 }
+
+/// Far above any real configuration.
+const MAX_CI_TOML_BYTES: usize = 1024 * 1024;
 
 fn parse_toml_branch_key(raw: &str, line_no: usize) -> Result<String, CommandError> {
     let trimmed = raw.trim();
