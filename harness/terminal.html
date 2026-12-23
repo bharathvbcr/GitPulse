@@ -431,7 +431,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       // GPU block turns WebGL on for itself and off again when it is done.
       // They read xterm's own elements too, so the page keeps xterm, which must go
       // on working as the fallback; `?engine=rust` runs it on the default engine.
-      const rustEngine = params.get("engine") === "rust";
+      const rustWanted = params.get("engine") === "rust";
+      // Asked here and not of the app: only this page's own "no" makes it check the fallback instead.
+      const canvasGl = !!document.createElement("canvas").getContext("webgl2");
+      const workerGl = typeof OffscreenCanvas !== "function" || !!new OffscreenCanvas(1, 1).getContext("webgl2");
+      /** The Rust engine is on in the settings and this web view cannot run it: what the person gets then is checked. */
+      const fallback = rustWanted && !workerGl;
+      const rustEngine = rustWanted && !fallback;
       if (rustEngine) (await import("./rustRowsMirror.ts")).mirrorRustRows();
       /** The terminal workers the page started, so that one can be made to fall silent. */
       const terminalWorkers = [];
@@ -439,15 +445,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       // nobody caught, or a worker that never gets going (`mute`) or may not compile its module (`refused`).
       const loss = params.get("loss") ?? "hang";
       const neverRuns = loss === "mute" || loss === "refused";
-      if (rustEngine) window.Worker = class extends Worker {
+      if (rustWanted) window.Worker = class extends Worker {
         constructor(url, options) {
           const terminal = options?.name === "terminal";
           super(terminal ? `/harness/losingWorker.ts?loss=${loss}` : url, options);
           if (terminal) terminalWorkers.push(this);
         }
       };
-      interfaceStore.setTerminalRustEngine(rustEngine);
-      interfaceStore.setTerminalGpu(rustEngine);
+      interfaceStore.setTerminalRustEngine(rustWanted);
+      interfaceStore.setTerminalGpu(rustWanted);
       // Per repository tab: this opens the dock on /fixture/GitPulse, the tab
       // that is active, and deliberately NOT on /fixture/Other.
       repoStore.setTerminalOpen(true);
@@ -516,12 +522,29 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
        * check pass for the wrong reason.
        */
       const footer = () => visible("[data-terminal-status]")[0]?.textContent ?? "";
+      /** True once `predicate` holds, false when it does not within `ms`. */
+      const settled = async (predicate, ms) => { for (const end = performance.now() + ms; !predicate() && performance.now() < end;) await wait(40); return !!predicate(); };
 
       async function runChecks() {
         const { results, check, stopped } = createChecks();
         try {
           // Said first, so that no run on another engine passes for one on this.
           if (rustEngine) check("the terminals of this run are drawn by the Rust engine", () => visible("[data-terminal-session]")[0]?.dataset.engine === "rust", () => visible("[data-terminal-session]")[0]?.dataset.engine);
+          if (fallback) {
+            const { terminalEngineStatus, describeTerminalEngines } = await import("../src/lib/terminal/engineStatus.ts");
+            const { get } = await import("svelte/store");
+            const { rustTerminalRefusal } = await import("../src/lib/terminal/rust/connection.ts");
+            const pane = visible("[data-terminal-session]")[0];
+            const rows = () => [...pane.querySelectorAll(".xterm-rows > div")].map((row) => row.textContent.trimEnd());
+            // The last of what the shell printed, just above its prompt.
+            const printed = () => rows().some((row) => row.includes("Links: https://example.com/a?b=1"));
+            await settled(() => printed() && pane.dataset.renderer === "lost", 5000);
+            check("without WebGL2 the terminal runs on the standard engine from the start: the Rust one is not even begun",
+              () => pane.dataset.engine === "xterm" && terminalWorkers.length === 0 && get(terminalEngineStatus).rust === 0, () => JSON.stringify([pane.dataset.engine, terminalWorkers.length, get(terminalEngineStatus)]));
+            check("and draws without the GPU, with the output on screen", () => pane.dataset.renderer === "lost" && printed(), () => JSON.stringify([pane.dataset.renderer, rows().slice(-4)]));
+            check("Settings says that the Rust engine was not used, and why", () => /The Rust engine was not used: .*WebGL/.test(describeTerminalEngines(get(terminalEngineStatus)) ?? "") && rustTerminalRefusal() !== null, () => describeTerminalEngines(get(terminalEngineStatus)));
+            check("and the terminal's own row says that it draws without the GPU", () => visible("[data-terminal-gpu-note]").length === 1, () => footer());
+          }
           let writesBefore = report.writes;
           const status = () => visible('[role="search"] [role="status"]')[0]?.textContent;
           const input = async (text) => {
@@ -1048,7 +1071,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // ---- GPU renderer: a hold for the hidden, DOM after a loss that is
           // recovered within a budget, DOM for good after the budget. All of it is
           // xterm's; `rustTerminalWorkerChecks.ts` covers the Rust engine's contexts.
-          if (!rustEngine) {
+          if (!rustEngine && !canvasGl) report.skipped.push("the GPU renderer's checks (this page cannot create a WebGL2 context)");
+          if (!rustEngine && canvasGl) {
             const { gpuPolicy } = await import("../src/lib/terminal/gpuRenderer.ts");
             const policyBefore = { ...gpuPolicy };
             const sessionsAll = () => [...document.querySelectorAll("[data-terminal-session]")];
@@ -3180,10 +3204,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const host = overlay().parentElement.querySelector("[data-terminal-session]");
           const glDeadline = performance.now() + 3000;
           const drawsWithGpu = () => rustEngine ? host.dataset.engine === "rust" && !!host.querySelector("canvas")
-            : host.dataset.renderer === "webgl" && !!host.querySelector("canvas.xterm-link-layer");
+            : canvasGl ? host.dataset.renderer === "webgl" && !!host.querySelector("canvas.xterm-link-layer") : host.dataset.renderer === "lost";
           while (performance.now() < glDeadline && !drawsWithGpu()) await wait(20);
           // Without this the hit tests below pass on the DOM renderer for free.
-          check("the waiting Claude tab draws through WebGL, full size",
+          if (!canvasGl) report.skipped.push("the pointer over a pane that WebGL draws (this page cannot create a WebGL2 context)");
+          check(canvasGl ? "the waiting Claude tab draws through WebGL, full size" : "without WebGL2 the waiting Claude tab draws without the GPU",
             drawsWithGpu);
           const reaches = (el) => {
             const box = el.getBoundingClientRect();
@@ -5015,8 +5040,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const { results, check, stopped } = createChecks();
         const numbers = { arms: [] };
         try {
-          check("this browser can create a WebGL2 context (the WebGL arms below need one)", () => !!document.createElement("canvas").getContext("webgl2"));
-          for (const gpu of [false, true]) {
+          if (!canvasGl) report.skipped.push("synchronized frames as the GPU renderer paints them (this page cannot create a WebGL2 context)");
+          for (const gpu of canvasGl ? [false, true] : [false]) {
             const before = await syncRun({ gpu, viaWriter: false });
             const after = await syncRun({ gpu, viaWriter: true });
             numbers.arms.push(before, after);
@@ -5193,7 +5218,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("showing a warmed tab tells its PTY nothing", () => warmedId && resizeLog.slice(mark).length === 0 && attachNudges.length === 0, () => JSON.stringify({ shown: warmedId, resizes: resizeLog.slice(mark), attachNudges }));
           check("and its emulator is not resized by the show", () => gridOf(warmedId) === `${warmedRow.cols}x${warmedRow.rows}`, () => JSON.stringify({ emulator: gridOf(warmedId), attached: `${warmedRow.cols}x${warmedRow.rows}` }));
           check("and it does not attach a second time", () => warmAttaches().filter((row) => row.sessionId === warmedId).length === 1);
-          check("the shown tab is drawn by WebGL, as in the default configuration", () => visible("[data-pane-id] .xterm-screen canvas").length > 0);
+          if (!canvasGl) report.skipped.push("a warmed tab measured for WebGL (this page cannot create a WebGL2 context)");
+          check(canvasGl ? "the shown tab is drawn by WebGL, as in the default configuration" : "without WebGL2 the shown tab is drawn without the GPU",
+            () => canvasGl === visible("[data-pane-id] .xterm-screen canvas").length > 0);
           // What a user sees: the last line the ring held, and then what the program prints next. Rows are
           // read from the DOM renderer, so WebGL is turned off now that the grid checks are done.
           interfaceStore.setTerminalGpu(rustEngine);
@@ -5708,7 +5735,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const stageMs = {};
         const timed = async (name, run) => { const from = performance.now(); try { return await run(); } finally { stageMs[name] = Math.round(performance.now() - from); } };
         const checks = await timed("checks", runChecks);
-        const stress = checks.every((row) => row.pass) ? await timed("stress", runStress) : [];
+        // The standard engine has its own run of the whole page: what is left here would be that again.
+        if (fallback) report.skipped.push("everything the Rust engine draws, and all sections after the first (this web view has no WebGL2 for a worker)");
+        const stress = !fallback && checks.every((row) => row.pass) ? await timed("stress", runStress) : [];
         const fit = stress.length && stress.every((row) => row.pass) ? await timed("fit", runFit) : [];
         const sync = fit.length && fit.every((row) => row.pass) ? await timed("sync", runSync) : { results: [], numbers: {} };
         const bypass = sync.results.length && sync.results.every((row) => row.pass) ? await timed("bypass", runBypass) : [];

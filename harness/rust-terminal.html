@@ -22,17 +22,19 @@
       addEventListener("unhandledrejection", (event) => errors.push(String(event.reason)));
       const { createChecks } = await import("./checks.ts");
       const { results, check, stopped } = createChecks();
+      const skipped = [];
       const stage = document.getElementById("stage");
       try {
         const { pageChecks } = await import("./rustTerminalPageChecks.ts");
         await pageChecks(stage, check);
         if (!params.has("page")) {
         const { workerChecks } = await import("./rustTerminalWorkerChecks.ts");
-        await workerChecks(stage, check);
+        const left = await workerChecks(stage, check);
+        if (left) skipped.push(left);
         }
       } catch (error) { stopped(error); }
       document.getElementById("result").textContent = results.map((row) => `${row.pass ? "PASS" : "FAIL"} ${row.name}`).join("\n");
-      document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors, diagnostics: "[]" }));
+      document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors, diagnostics: `skipped in this engine ${JSON.stringify(skipped)}` }));
       if (params.get("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
     </script>
   </body>

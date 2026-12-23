@@ -95,14 +95,54 @@ const SCRIPTS: Record<string, string> = {
   "the alternate screen and back": "before\x1b[?1049h\x1b[2J\x1b[5;5Hinside\x1b[?1049lafter",
 };
 
-export async function workerChecks(host: HTMLElement, report: Check) {
+/** Asked here, not of the app: only this page's own "no" makes it check what is left without WebGL2. */
+const webgl2 = () => typeof OffscreenCanvas !== "function" || new OffscreenCanvas(1, 1).getContext("webgl2") !== null;
+
+/**
+ * The engine where nothing can be drawn. The app does not start it there, unless the page has WebGL2 and
+ * the worker has not. Then the terminal goes on in xterm, and nothing the program or the person sent is lost.
+ */
+async function withoutWebgl(host: HTMLElement, check: Check) {
+  const { term, failures, sent } = open(host);
+  const other = xterm();
+  const output = [...Array.from({ length: 60 }, (_, i) => `line ${i}\r\n`), `${"long ".repeat(50)}\r\n`, "\x1b[31m終端\x1b[0m $ "];
+  const order: number[] = [];
+  await Promise.all(output.map((data, i) => Promise.all([written(term, data).then(() => order.push(i)), written(other, data)])));
+  await until(() => failures.length > 0);
+  await frames(4);
+  check("without WebGL2 the worker says so, once", () => failures.length === 1 && failures[0].includes("WebGL2 is not available"), () => failures);
+  check("it still takes what the program prints, and hands each write's credit back in order", () => order.length === output.length && order.every((n, i) => n === i), () => order);
+  await term.load();
+  check("what was printed can be read as in xterm, history and all", () => firstDifference(picture(term), picture(other)) === null, () => firstDifference(picture(term), picture(other)));
+  await written(term, "\x1b[6n");
+  await until(() => sent.length > 0);
+  check("the program's question is answered", () => /^\x1b\[\d+;\d+R$/.test(sent.join("")), () => sent);
+  sent.length = 0;
+  for (const key of "typed") term.input(key);
+  await term.inputSent(2_000);
+  check("what is typed reaches the program", () => sent.join("") === "typed" && term.unsentInput.typed === 0, () => sent);
+  const saved = await term.serialize();
+  const next = xterm();
+  if (saved) await written(next, saved);
+  check("the screen and the history go over to the standard engine whole", () => saved !== null && firstDifference(picture(next), picture(other)) === null, () => firstDifference(picture(next), picture(other)));
+  term.dispose();
+  other.dispose();
+  next.dispose();
+}
+
+/** What was left out here, and why; null when every check ran. */
+export async function workerChecks(host: HTMLElement, report: Check): Promise<string | null> {
   const check: Check = (name, assertion, detail) => report(name, assertion, detail && (() => JSON.stringify(detail())));
+  if (!webgl2()) {
+    await withoutWebgl(host, check);
+    return "everything the worker draws, and its comparison with xterm on every corpus (this web view has no WebGL2 for a worker)";
+  }
   {
     const { term, failures } = open(host);
     const order: number[] = [];
     await Promise.all([1, 2, 3].map((n) => written(term, `${n}`).then(() => order.push(n))));
     check("the worker compiles its module, and hands each write's credit back in order", () => failures.length === 0 && order.join() === "1,2,3", () => ({ failures, order }));
-    if (failures.length) { term.dispose(); return; }
+    if (failures.length) { term.dispose(); return null; }
     await written(term, `\r\n${"M".repeat(COLS)}\r\n`.repeat(8));
     await frames(4);
     const share = inked(term);
@@ -400,4 +440,5 @@ export async function workerChecks(host: HTMLElement, report: Check) {
     term.dispose();
     other.dispose();
   }
+  return null;
 }
