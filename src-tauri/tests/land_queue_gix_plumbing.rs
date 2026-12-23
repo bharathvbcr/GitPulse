@@ -164,7 +164,7 @@ fn fifty_branch_batch_under_production_spawn_gate_stays_below_burst_without_paci
         &gitconfig,
         format!(
             "{prev_cfg}\n[trace2]\n\teventTarget = {}\n",
-            trace_log.display()
+            common::env::git_config_value(&trace_log.to_string_lossy())
         ),
     )
     .expect("write trace2 config");
