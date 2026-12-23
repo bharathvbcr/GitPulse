@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod doctor;
 pub mod open;
 pub mod pr;
+pub mod provenance;
 pub mod status;
 pub mod update;
 pub mod workspace;
@@ -41,6 +42,8 @@ pub enum CliCommand {
     BestOfN(best_of_n::BestOfNCommand),
     Workspace(workspace::WorkspaceCommand),
     Pr(pr::PrCommand),
+    Provenance(provenance::ProvenanceCommand),
+    Landed(provenance::LandedCommand),
     Update(update::UpdateCommand),
     Help(&'static str),
 }
@@ -118,6 +121,8 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
         "best-of-n" => Some(best_of_n::parse(rest).map(CliCommand::BestOfN)),
         "workspace" => Some(workspace::parse(rest).map(CliCommand::Workspace)),
         "pr" => Some(pr::parse(rest).map(CliCommand::Pr)),
+        "provenance" => Some(provenance::parse_provenance(rest).map(CliCommand::Provenance)),
+        "landed" => Some(provenance::parse_landed(rest).map(CliCommand::Landed)),
         "update" => Some(update::parse(rest).map(CliCommand::Update)),
         _ => None,
     }
@@ -291,6 +296,8 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::BestOfN(sub) => best_of_n::run(sub),
         CliCommand::Workspace(sub) => workspace::run(sub),
         CliCommand::Pr(sub) => pr::run(sub),
+        CliCommand::Provenance(sub) => provenance::run_provenance(sub),
+        CliCommand::Landed(sub) => provenance::run_landed(sub),
         CliCommand::Update(sub) => update::run(sub),
     }
 }

@@ -608,6 +608,7 @@
       showAvatars ? avatarCenterX : null,
       $graphStore.sliceStart,
       $graphStore.crossingEdges,
+      totalCommits,
     );
   }
 
