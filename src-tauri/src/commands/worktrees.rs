@@ -2662,7 +2662,7 @@ mod tests {
                             .unwrap();
                         *program.borrow_mut() = Some(child);
                     }
-                    crate::harness::guard_argv(r, argv)
+                    guard_argv(r, argv)
                 },
             );
             res.expect("batch").outcomes.remove(0)
@@ -2910,7 +2910,7 @@ mod tests {
             }],
             true,
             &|| Ok(crate::engine::land_queue::PostLandRestackMode::Auto),
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("auto restack batch land");
 
@@ -3042,7 +3042,7 @@ mod tests {
             }],
             true,
             &|| Ok(crate::engine::land_queue::PostLandRestackMode::Suggest),
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("suggest mode batch land");
 
@@ -3138,7 +3138,7 @@ mod tests {
             }],
             true,
             &|| Ok(crate::engine::land_queue::PostLandRestackMode::Auto),
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("auto restack with dirty child");
 
@@ -3244,7 +3244,7 @@ mod tests {
             }],
             true,
             &|| Ok(crate::engine::land_queue::PostLandRestackMode::Auto),
-            &|r, argv| crate::harness::guard_command(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("auto restack conflict isolation");
 
