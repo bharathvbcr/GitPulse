@@ -1,13 +1,63 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The two Best-of-N commands that change the repository: promoting a winner
-//! and cancelling a race. Both remove the race's own worktrees and branches.
+//! The Best-of-N commands that change the repository: starting a race, promoting
+//! a winner and cancelling. Each can remove the race's own worktrees and branches.
 
 use super::*;
-use crate::engine::best_of_n::{shared_coordinator, BestOfNPromoteResponse, BestOfNRaceView};
+use crate::engine::best_of_n::{
+    shared_coordinator, BestOfNCandidateSpec, BestOfNPromoteResponse, BestOfNRaceView,
+    MaviCandidateLauncher, RaceConsent, RaceLaunch,
+};
 use crate::engine::land_queue::harness_policy_gate;
 use crate::harness::GateArgv;
+use crate::ipc_error::CommandError;
+
+/// Wave-3 IPC helper: starts a new Best-of-N worktree race across heterogeneous
+/// candidate providers/models and launches one structured Mavi session per
+/// candidate worktree.
+#[tauri::command(async)]
+pub async fn cmd_best_of_n_start(
+    app: tauri::AppHandle,
+    mavi: tauri::State<'_, crate::mavi::MaviState>,
+    repo_path: String,
+    title: String,
+    prompt: String,
+    candidates: Vec<BestOfNCandidateSpec>,
+    acknowledged: Option<bool>,
+) -> Result<BestOfNRaceView, IpcError> {
+    shared_coordinator().ensure_tauri_emitter(&app);
+    let mavi = mavi.inner().clone();
+    off_thread(move || {
+        let consent = RaceConsent::from_acknowledgement(acknowledged)?;
+        for spec in &candidates {
+            MaviCandidateLauncher::resolve_backend(&spec.provider)?;
+        }
+        let available = mavi.available_slots();
+        if candidates.len() > available {
+            return Err(CommandError::plain(format!(
+                "Cannot start Best-of-N race with {} candidates: only {available} of {} Mavi live session slots are available.",
+                candidates.len(),
+                crate::mavi::MAX_LIVE
+            )));
+        }
+        let launcher = MaviCandidateLauncher::new(app, mavi);
+        let race = shared_coordinator().start_race_with_launcher_static(
+            &repo_path,
+            &title,
+            &prompt,
+            &candidates,
+            None,
+            RaceLaunch {
+                launcher: &launcher,
+                consent,
+                route: app_route(),
+            },
+        )?;
+        Ok(race.to_view())
+    })
+    .await
+}
 
 /// Wave-3 IPC helper: promotes the selected winning candidate into the race's
 /// base branch through `LandQueueRegistry` with `ci_local` and `harness_policy_gate`

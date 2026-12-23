@@ -539,6 +539,8 @@ pub struct CandidateConsent(());
 pub struct RaceLaunch<'a> {
     pub launcher: &'a dyn CandidateLauncher,
     pub consent: RaceConsent,
+    /// Who asked, for the lanes a failed start takes back.
+    pub(crate) route: HostRoute,
 }
 
 /// Outcome reported when a launched candidate agent finishes execution.
@@ -1013,6 +1015,27 @@ impl BestOfNCoordinator {
         specs: &[BestOfNCandidateSpec],
         worktree_parent_dir: Option<&Path>,
     ) -> Result<BestOfNRace, CommandError> {
+        self.create_race_on(
+            HostRoute::Unmarked,
+            repo_path,
+            title,
+            prompt,
+            specs,
+            worktree_parent_dir,
+        )
+    }
+
+    /// [`Self::create_race`] for a caller whose own commands may be marked: when a
+    /// lane cannot be made, the ones made before it are taken back on `route`.
+    fn create_race_on(
+        &self,
+        route: HostRoute,
+        repo_path: &str,
+        title: &str,
+        prompt: &str,
+        specs: &[BestOfNCandidateSpec],
+        worktree_parent_dir: Option<&Path>,
+    ) -> Result<BestOfNRace, CommandError> {
         let title = title.trim();
         let prompt = prompt.trim();
         if title.is_empty() || title.len() > 200 {
@@ -1140,8 +1163,7 @@ impl BestOfNCoordinator {
                     // Roll back any candidate worktrees created so far. A lane
                     // the rollback could not retire is named in the error, and
                     // the race directory holding it is kept.
-                    let mut gate =
-                        |argv: &GateArgv<'_>| harness_policy_gate(HostRoute::Unmarked, &repo, argv);
+                    let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(route, &repo, argv);
                     let mut wait = self.agent_end_limit;
                     let retired: Vec<RetiredCandidateOutcome> = candidates
                         .iter()
@@ -2996,11 +3018,17 @@ fn start_race_with_launcher_inner(
     let RaceLaunch {
         launcher,
         consent: RaceConsent { _private: () },
+        route,
     } = launch;
     let candidate_consent = CandidateConsent(());
-    let race = coord
-        .as_ref()
-        .create_race(repo_path, title, prompt, specs, worktree_parent_dir)?;
+    let race = coord.as_ref().create_race_on(
+        route,
+        repo_path,
+        title,
+        prompt,
+        specs,
+        worktree_parent_dir,
+    )?;
 
     let mut launched_ids = Vec::with_capacity(race.candidates.len());
     let mut launch_errors: Vec<(String, String)> = Vec::new();
@@ -3553,52 +3581,6 @@ pub async fn cmd_best_of_n_list(
     crate::commands::off_thread(move || {
         let races = shared_coordinator().list_races(Some(&repo_path));
         Ok(races.into_iter().map(|r| r.to_view()).collect())
-    })
-    .await
-}
-
-/// Wave-3 IPC helper: starts a new Best-of-N worktree race across heterogeneous
-/// candidate providers/models and launches one structured Mavi session per
-/// candidate worktree.
-#[cfg(feature = "gui")]
-#[tauri::command(async)]
-pub async fn cmd_best_of_n_start(
-    app: tauri::AppHandle,
-    mavi: tauri::State<'_, crate::mavi::MaviState>,
-    repo_path: String,
-    title: String,
-    prompt: String,
-    candidates: Vec<BestOfNCandidateSpec>,
-    acknowledged: Option<bool>,
-) -> Result<BestOfNRaceView, IpcError> {
-    shared_coordinator().ensure_tauri_emitter(&app);
-    let mavi = mavi.inner().clone();
-    crate::commands::off_thread(move || {
-        let consent = RaceConsent::from_acknowledgement(acknowledged)?;
-        for spec in &candidates {
-            MaviCandidateLauncher::resolve_backend(&spec.provider)?;
-        }
-        let available = mavi.available_slots();
-        if candidates.len() > available {
-            return Err(CommandError::plain(format!(
-                "Cannot start Best-of-N race with {} candidates: only {available} of {} Mavi live session slots are available.",
-                candidates.len(),
-                crate::mavi::MAX_LIVE
-            )));
-        }
-        let launcher = MaviCandidateLauncher::new(app, mavi);
-        let race = shared_coordinator().start_race_with_launcher_static(
-            &repo_path,
-            &title,
-            &prompt,
-            &candidates,
-            None,
-            RaceLaunch {
-                launcher: &launcher,
-                consent,
-            },
-        )?;
-        Ok(race.to_view())
     })
     .await
 }
@@ -4168,6 +4150,7 @@ mod tests {
         RaceLaunch {
             launcher,
             consent: RaceConsent::from_acknowledgement(Some(true)).expect("explicit consent"),
+            route: app_route(),
         }
     }
 
@@ -4202,6 +4185,7 @@ mod tests {
                     RaceLaunch {
                         launcher: &launcher,
                         consent,
+                        route: app_route(),
                     },
                 )
             });
@@ -4737,15 +4721,12 @@ mod tests {
         })
     }
 
-    /// Taking back a race that could not start is Waylode tidying up on its own,
-    /// so none of it is marked. The second lane fails in git's own checkout hook.
-    #[cfg(unix)]
-    #[test]
-    fn taking_back_a_race_that_could_not_start_is_never_marked() {
-        use crate::harness::host_route::tests::sent::{recorder, requests, HOST_ACTION};
+    /// A repository in which the second lane of a race cannot be made: git's own
+    /// checkout hook fails there.
+    #[cfg(all(unix, feature = "gui"))]
+    fn repo_whose_second_lane_fails() -> (tempfile::TempDir, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
-        let serial = crate::harness::sidecar::test_serial();
-        let (_dir, root) = init_repo();
+        let (dir, root) = init_repo();
         let hook = root.join(".git/hooks/post-checkout");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
         std::fs::write(
@@ -4754,33 +4735,90 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, root)
+    }
+
+    /// Only a person starts a race, so what a failed start takes back is asked for
+    /// as the app's own, like cancelling it: `manvi` refuses to remove a worktree
+    /// when the same words come without that mark.
+    #[cfg(all(unix, feature = "gui"))]
+    #[test]
+    fn a_race_that_could_not_start_takes_its_lanes_back_as_the_app() {
+        use crate::harness::host_route::tests::sent::{recorder, requests, HOST_ACTION};
+        let serial = crate::harness::sidecar::test_serial();
+        let (_dir, root) = repo_whose_second_lane_fails();
         let harness = tempfile::tempdir().unwrap();
         let _binary = crate::harness::sidecar::bind_test_binary(
             &serial,
             recorder(harness.path(), HOST_ACTION),
         );
+        let launcher = MockCandidateLauncher::new(None);
 
-        BestOfNCoordinator::new()
-            .create_race(
+        let error = Arc::new(BestOfNCoordinator::new())
+            .start_race_with_launcher(
                 &root.to_string_lossy(),
                 "Second lane fails",
                 "p",
                 &two_specs(),
                 None,
+                consented(&launcher),
             )
-            .expect_err("the second lane cannot be made");
+            .expect_err("the second lane cannot be made")
+            .into_message();
 
+        assert!(!error.contains("left candidate lanes behind"), "{error}");
         let asked = requests(harness.path());
-        assert!(
-            asked.iter().any(|r| r["command"]
-                .as_str()
-                .is_some_and(|c| c.starts_with("git worktree remove"))),
-            "the first lane was not taken back: {asked:?}"
+        let removals: Vec<_> = asked
+            .iter()
+            .filter(|r| {
+                r["command"]
+                    .as_str()
+                    .is_some_and(|c| c.starts_with("git worktree remove"))
+            })
+            .collect();
+        assert_eq!(removals.len(), 1, "{asked:?}");
+        let words = &removals[0]["host_argv"];
+        assert_eq!(words[1], "worktree", "{asked:?}");
+        assert_eq!(words[2], "remove", "{asked:?}");
+        assert!(words.to_string().contains("/cand-1-"), "{words}");
+        assert_eq!(
+            crate::test_support::git_stdout(&root, &["branch", "--list", "race/*/cand-1-*"]),
+            ""
         );
-        assert!(
-            asked.iter().all(|r| r.get("host_argv").is_none()),
-            "{asked:?}"
+        let left = crate::test_support::git_stdout(&root, &["worktree", "list", "--porcelain"]);
+        assert!(!left.contains("/cand-1-"), "{left}");
+    }
+
+    /// A refusal takes nothing back, and the error names the lane that is left.
+    #[cfg(all(unix, feature = "gui"))]
+    #[test]
+    fn a_lane_that_may_not_be_taken_back_stays_and_is_named() {
+        use crate::harness::host_route::tests::sent::{recorder, NOT_AN_AGENTS};
+        let serial = crate::harness::sidecar::test_serial();
+        let (_dir, root) = repo_whose_second_lane_fails();
+        let harness = tempfile::tempdir().unwrap();
+        let _binary = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            recorder(harness.path(), NOT_AN_AGENTS),
         );
+        let launcher = MockCandidateLauncher::new(None);
+
+        let error = Arc::new(BestOfNCoordinator::new())
+            .start_race_with_launcher(
+                &root.to_string_lossy(),
+                "Second lane fails",
+                "p",
+                &two_specs(),
+                None,
+                consented(&launcher),
+            )
+            .expect_err("the second lane cannot be made")
+            .into_message();
+
+        assert!(error.contains("left candidate lanes behind"), "{error}");
+        assert!(error.contains("/cand-1-"), "{error}");
+        let left = crate::test_support::git_stdout(&root, &["worktree", "list", "--porcelain"]);
+        assert!(left.contains("/cand-1-"), "{left}");
     }
 
     /// Cancelling is somebody's request, and is marked only when it is a click.

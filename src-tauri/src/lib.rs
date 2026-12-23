@@ -1253,7 +1253,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             tool_config::cmd_custom_launchers_list,
             tool_config::cmd_custom_launchers_save,
             engine::best_of_n::cmd_best_of_n_list,
-            engine::best_of_n::cmd_best_of_n_start,
+            commands::cmd_best_of_n_start,
             commands::cmd_best_of_n_promote,
             engine::best_of_n::cmd_best_of_n_verify,
             engine::best_of_n::cmd_best_of_n_compare,
