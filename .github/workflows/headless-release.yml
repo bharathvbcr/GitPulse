@@ -24,7 +24,7 @@ jobs:
   oci-image:
     name: Build & Publish Headless OCI Image
     runs-on: ubuntu-latest
-    # Three projects for two platforms, built side by side on one runner.
+    # Three projects for two platforms, built one after another on one runner.
     timeout-minutes: 150
     permissions:
       contents: read
@@ -40,6 +40,11 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          # One compile at a time: six at once took the runner down.
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 1
 
       - name: Log in to GitHub Container Registry
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
