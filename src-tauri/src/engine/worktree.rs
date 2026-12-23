@@ -11201,12 +11201,9 @@ fn add_sparse_worktree_zero_copy_optional_branch(
                         || refuse_if_worked_in(target),
                         |remove| git_text(&repo, &remove.args()),
                     ),
-                    None => {
-                        let remove = remove_worktree_argv(&target_plain, true);
-                        gate(&remove.args())
-                            .and_then(|()| refuse_if_worked_in(target))
-                            .and_then(|()| git_text(&repo, &remove.args()).map(drop))
-                    }
+                    None => Err(CommandError::plain(
+                        "whether it is the folder that was made here could not be told",
+                    )),
                 };
                 if let Err(e) = removed {
                     left_behind.push(format!(
@@ -21126,6 +21123,38 @@ some-future-field whatever
             branches.trim().is_empty(),
             "the branch was deleted: {branches}"
         );
+    }
+
+    /// A folder that was there already is not known to be the one that was
+    /// made, so it is never removed by force.
+    #[test]
+    fn a_rollback_keeps_a_folder_it_cannot_tell_is_its_own() {
+        let (_sandbox, anchor, target) = small_sparse_fixture();
+        std::fs::create_dir(&target).unwrap();
+        let mut judged: Vec<String> = Vec::new();
+        let err = add_sparse_worktree_zero_copy(
+            anchor.to_str().unwrap(),
+            target.to_str().unwrap(),
+            "agent/there-before",
+            None,
+            &["src".to_string()],
+            false,
+            &mut |args| {
+                judged.push(args[0].to_string());
+                if args[0] == "sparse-checkout" {
+                    return Err(CommandError::plain("refused by policy"));
+                }
+                Ok(())
+            },
+        )
+        .expect_err("a refusal is an error");
+        assert!(
+            err.message().contains("was not removed"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(judged, ["worktree", "sparse-checkout"]);
+        assert!(target.join(".git").exists());
     }
 
     /// When the undo itself is refused, the error says what is left behind.
