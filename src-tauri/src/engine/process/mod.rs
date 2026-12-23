@@ -43,7 +43,7 @@ mod tests;
 /// Public for integration tests, which hand git paths it must be able to open.
 pub use env::canonicalize_plain;
 pub use env::find_external_tool_with;
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) use env::simplified_windows_path;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use env::XCRUN_GIT_SHIM;

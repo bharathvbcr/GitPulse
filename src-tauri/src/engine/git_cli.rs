@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use super::process::plain_path_text;
 pub(crate) use super::process::read_cancel;
-#[cfg(windows)]
-use super::process::simplified_windows_path;
 #[cfg(all(test, target_os = "macos"))]
 use super::process::XCRUN_GIT_SHIM;
 #[cfg(test)]
@@ -982,12 +981,49 @@ pub(crate) fn git_program() -> String {
         .into_owned()
 }
 
+/// `args` with the folders that git's global options name (`-C`, `--git-dir`,
+/// `--work-tree`) spelled by `spell`. The repository's identity gives a path as the
+/// system knows it, which is `\\?\C:\...` on Windows, and git takes no such path. Every
+/// git process is started here, so no caller has to think of it. What follows the
+/// subcommand is left alone: it can be a message.
+fn with_plain_folders(args: &[&str], spell: impl Fn(&str) -> String) -> Vec<String> {
+    const FOLDERS: [&str; 3] = ["-C", "--git-dir", "--work-tree"];
+    let global = subcommand_index(args).unwrap_or(args.len());
+    args.iter()
+        .enumerate()
+        .map(|(at, arg)| {
+            if at >= global {
+                return (*arg).to_string();
+            }
+            if at > 0 && FOLDERS.contains(&args[at - 1]) {
+                return spell(arg);
+            }
+            match arg.split_once('=') {
+                Some((name, folder)) if FOLDERS[1..].contains(&name) => {
+                    format!("{name}={}", spell(folder))
+                }
+                _ => (*arg).to_string(),
+            }
+        })
+        .collect()
+}
+
+/// `path` as git takes it in one of its `GIT_*` variables; see [`with_plain_folders`].
+/// It need not exist yet.
+fn plain_variable(path: &Path) -> PathBuf {
+    path.to_str()
+        .map_or_else(|| path.to_path_buf(), |text| plain_path_text(text).into())
+}
+
 fn git_command_with_env(
     repo: Option<&Path>,
     args: &[&str],
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> Command {
+    let args = with_plain_folders(args, plain_path_text);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let args = args.as_slice();
     let child_path = (!cfg!(windows))
         .then(|| extended_child_path(path_var, home))
         .flatten();
@@ -1535,14 +1571,7 @@ pub(crate) fn git_with_index(
 ) -> Result<Vec<u8>, CommandError> {
     let scope = admit(repo, args)?;
     let mut command = git_command_for_scope(Some(repo), args, Some(scope));
-    // Canonical paths carry the Windows verbatim prefix, which Git rejects
-    // in GIT_INDEX_FILE. The transaction may create this file, so do not
-    // canonicalize it again or require it to exist before read-tree.
-    #[cfg(windows)]
-    let plain_index = index.to_str().and_then(simplified_windows_path);
-    #[cfg(windows)]
-    let index = plain_index.as_deref().map(Path::new).unwrap_or(index);
-    command.env("GIT_INDEX_FILE", index);
+    command.env("GIT_INDEX_FILE", plain_variable(index));
     let output = run_bounded(
         command,
         "git index transaction",
@@ -1588,15 +1617,10 @@ pub(crate) fn git_captured_quarantined(
     let scope = admit(repo, args)?;
     let label = format!("git {}", subcommand(args));
     let mut command = git_command_for_scope(Some(repo), args, Some(scope));
-    command.env("GIT_OBJECT_DIRECTORY", object_dir);
+    command.env("GIT_OBJECT_DIRECTORY", plain_variable(object_dir));
     command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
     if let Some(index) = index_file {
-        // Git rejects the Windows verbatim prefix in GIT_INDEX_FILE.
-        #[cfg(windows)]
-        let plain_index = index.to_str().and_then(simplified_windows_path);
-        #[cfg(windows)]
-        let index = plain_index.as_deref().map(Path::new).unwrap_or(index);
-        command.env("GIT_INDEX_FILE", index);
+        command.env("GIT_INDEX_FILE", plain_variable(index));
     }
     run_bounded(command, &label, timeout, stdin_bytes)
 }
@@ -1613,7 +1637,7 @@ pub(crate) fn git_spawn_quarantined_streaming(
     let scope = admit(repo, args)?;
     let label = format!("git {}", subcommand(args));
     let mut command = git_command_for_scope(Some(repo), args, Some(scope));
-    command.env("GIT_OBJECT_DIRECTORY", object_dir);
+    command.env("GIT_OBJECT_DIRECTORY", plain_variable(object_dir));
     command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
     super::process::spawn_streaming(&mut command, &label, timeout)
 }
@@ -1634,13 +1658,7 @@ pub(crate) fn join_alternate_object_dirs(
         .filter(|p| !p.as_os_str().is_empty())
         .collect();
     for dir in std::env::split_paths(extra.as_ref()).filter(|p| !p.as_os_str().is_empty()) {
-        #[cfg(windows)]
-        let dir = dir
-            .to_str()
-            .and_then(simplified_windows_path)
-            .map(PathBuf::from)
-            .unwrap_or(dir);
-        dirs.push(dir);
+        dirs.push(plain_variable(&dir));
     }
     std::env::join_paths(dirs)
         .map_err(|e| CommandError::from(format!("invalid GIT_ALTERNATE_OBJECT_DIRECTORIES: {e}")))
@@ -2376,6 +2394,61 @@ mod tests {
     use std::collections::BTreeMap;
     #[cfg(unix)]
     use std::thread;
+
+    #[test]
+    fn the_folders_of_gits_own_options_are_spelled_for_it_and_nothing_else_is() {
+        let spell = |folder: &str| folder.replace("LONG:", "");
+        let args = [
+            "--no-optional-locks",
+            "--git-dir",
+            "LONG:/repo/.git",
+            "--work-tree=LONG:/wt",
+            "-C",
+            "LONG:/wt",
+            "-c",
+            "user.name=LONG:me",
+            "commit",
+            "-C",
+            "LONG:HEAD",
+            "--work-tree=LONG:said",
+        ];
+        assert_eq!(
+            with_plain_folders(&args, spell),
+            [
+                "--no-optional-locks",
+                "--git-dir",
+                "/repo/.git",
+                "--work-tree=/wt",
+                "-C",
+                "/wt",
+                "-c",
+                "user.name=LONG:me",
+                "commit",
+                "-C",
+                "LONG:HEAD",
+                "--work-tree=LONG:said",
+            ]
+        );
+    }
+
+    /// The spelling the repository's identity has on every system.
+    #[test]
+    fn git_answers_for_the_folders_the_repositorys_identity_names() {
+        let repo = crate::test_support::git_repo();
+        std::fs::write(repo.path().join("new.txt"), "new\n").unwrap();
+        let common = resolve_git_common_dir(repo.path()).unwrap();
+        let tree = repo.path().canonicalize().unwrap();
+        let (common, tree) = (common.to_str().unwrap(), tree.to_str().unwrap());
+        let (git_dir, work_tree) = (format!("--git-dir={common}"), format!("--work-tree={tree}"));
+        for args in [
+            vec!["--git-dir", common, "--work-tree", tree, "status", "-s"],
+            vec![&git_dir, &work_tree, "status", "-s"],
+            vec!["-C", tree, "status", "-s"],
+        ] {
+            let said = git_text(repo.path(), &args).unwrap_or_else(|e| panic!("{args:?}: {e:?}"));
+            assert_eq!(said, "?? new.txt\n", "{args:?}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]
