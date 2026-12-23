@@ -5432,6 +5432,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// `<commit_id>^` when `parent` is true, allowing recovery of files deleted
     /// in `commit_id`).
     ///
+    /// Git overwrites without asking, so the path is checked here, inside the
+    /// locks. `Some` means nothing was restored: a person has to see what would
+    /// be lost and pass its token as `confirmed`.
+    ///
     /// Leaves the index untouched unless the user stages the restored file.
     /// Acquires `worktree_mutation_lock` before `repo_mutation_lock` to respect
     /// the canonical [`LockTier`] order.
@@ -5440,7 +5444,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commit_id: &str,
         file_path: &str,
         parent: bool,
-    ) -> Result<(), CommandError> {
+        confirmed: Option<&str>,
+    ) -> Result<Option<crate::engine::restore_loss::RestoreLoss>, CommandError> {
         let repo = validate_repo(repo_path)?;
         validate_oid(commit_id)?;
         let _dest = sandbox_join(&repo, file_path)?;
@@ -5466,8 +5471,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
         }
         let argv = Self::restore_file_from_commit_argv(commit_id, file_path, parent)?;
+        let loss = crate::engine::restore_loss::check(&repo, file_path)?;
+        if let Some(loss) = loss.filter(|loss| confirmed != Some(loss.token.as_str())) {
+            return Ok(Some(loss));
+        }
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
-        Ok(())
+        Ok(None)
     }
 
     pub fn stash_save(repo_path: &str, message: Option<&str>) -> Result<String, CommandError> {
@@ -10032,7 +10041,7 @@ mod tests {
             .expect("git add");
         assert!(out.status.success());
 
-        GitWriter::restore_file_from_commit(root, &c1, "tracked.txt", false)
+        GitWriter::restore_file_from_commit(root, &c1, "tracked.txt", false, None)
             .expect("restoring tracked.txt from c1 should succeed");
 
         assert_eq!(
@@ -10079,10 +10088,10 @@ mod tests {
         assert!(!dir.path().join("doomed.txt").exists());
 
         // Restoring at c2 fails because doomed.txt is absent there.
-        assert!(GitWriter::restore_file_from_commit(root, &c2, "doomed.txt", false).is_err());
+        assert!(GitWriter::restore_file_from_commit(root, &c2, "doomed.txt", false, None).is_err());
 
         // Restoring from c2^ (parent: true) recovers doomed.txt.
-        GitWriter::restore_file_from_commit(root, &c2, "doomed.txt", true)
+        GitWriter::restore_file_from_commit(root, &c2, "doomed.txt", true, None)
             .expect("restoring deleted file with parent=true should succeed");
         assert_eq!(
             std::fs::read_to_string(dir.path().join("doomed.txt")).unwrap(),
@@ -10099,7 +10108,7 @@ mod tests {
             .trim()
             .to_string();
 
-        let err = GitWriter::restore_file_from_commit(root, &root_oid, "tracked.txt", true)
+        let err = GitWriter::restore_file_from_commit(root, &root_oid, "tracked.txt", true, None)
             .expect_err("root commit has no parent");
         assert!(
             format!("{err:?}").contains("root commit"),
@@ -10122,14 +10131,15 @@ mod tests {
                 "argv builder must reject invalid oid {bad_oid:?}"
             );
             assert!(
-                GitWriter::restore_file_from_commit(root, bad_oid, "tracked.txt", false).is_err(),
+                GitWriter::restore_file_from_commit(root, bad_oid, "tracked.txt", false, None)
+                    .is_err(),
                 "writer must reject invalid oid {bad_oid:?}"
             );
         }
 
         for bad_path in ["../escape.txt", "/etc/passwd", ".git/config", ""] {
             assert!(
-                GitWriter::restore_file_from_commit(root, &head, bad_path, false).is_err(),
+                GitWriter::restore_file_from_commit(root, &head, bad_path, false, None).is_err(),
                 "writer must reject escaping/invalid path {bad_path:?}"
             );
         }
@@ -10143,7 +10153,7 @@ mod tests {
         let _c2 = write_commit(&dir, "a.txt", "a-v2\n", "a v2");
 
         // A wildcard pathspec must NOT expand to match a.txt.
-        let result = GitWriter::restore_file_from_commit(root, &c1, "*.txt", false);
+        let result = GitWriter::restore_file_from_commit(root, &c1, "*.txt", false, None);
         assert!(
             result.is_err(),
             "wildcard pathspec must be treated literally and fail when no file named '*.txt' exists"
