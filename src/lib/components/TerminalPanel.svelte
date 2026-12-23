@@ -4442,14 +4442,11 @@
   /** Clear room at a scrollable edge for the strip's ScrollCue button (20px plus its margin). */
   const TAB_STRIP_CUE_INSET_PX = 28;
 
-  // OSC titles can widen a tab after it is selected. Keep its entire control
-  // (including Close) visible without refocusing the shell on every title.
-  // It reads derived values only, so that nothing but another tab or label counts. What the parent
-  // passes is read anew with every change of its stores, and each time a strip the person had
-  // scrolled away went back to the active tab.
-  const activeScrollLabel = $derived(activeTab ? tabLabel(activeTab) : "");
+  // Brings the active tab into view, its Close included, when another one is shown or the strip changes
+  // its width. Nothing else may count: a strip the person has scrolled away stays where it is. So this
+  // reads no title (a tab that gets wider is the next effect's), and of what the parent passes only what
+  // is derived from it, which is read anew with every change of its stores.
   $effect(() => {
-    void activeScrollLabel;
     void tabStripWidth;
     const id = revealedId;
     const scroller = tabScroller;
@@ -4477,7 +4474,7 @@
     activeTabWas = box;
   }
 
-  // A tab before the active one can change its width as well (a late title, a badge) and push it out
+  // The active tab, or one before it, can change its width (a late title, a badge), which pushes it out
   // of view. It is brought back, unless the person had scrolled it away to look at other tabs.
   $effect(() => {
     const scroller = tabScroller;

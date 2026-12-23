@@ -1947,6 +1947,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const narrow = stripEl.scrollWidth;
             await named("a much longer title of this tab");
             check("the active tab stays in view when tabs before it get a longer title late", () => inView() && stripEl.scrollWidth > narrow + 40, () => JSON.stringify([widthBefore, narrow, stripPlaces()]));
+            // The active tab's own title: an agent's topic, or the command a shell runs.
+            const own = `fixture-${report.spawned}`;
+            const ownNamed = async (text) => {
+              await title(own, text);
+              let last = "";
+              await settled(() => { const now = JSON.stringify(stripPlaces()), still = now === last; last = now; return still && visible('[role="tab"][aria-selected="true"]')[0].textContent.includes(text); }, 5000);
+              await wait(300);
+            };
+            const ownWidth = () => { const { tab } = stripPlaces(); return tab[1] - tab[0]; };
+            await ownNamed("y");
+            const ownBefore = ownWidth();
+            await ownNamed("a much longer title of the active tab");
+            check("the active tab stays in view when its own title gets longer", () => inView() && ownWidth() > ownBefore + 10, () => JSON.stringify([ownBefore, ownWidth(), stripPlaces()]));
             // The scroll and a tab that gets wider, in one frame: it is the scroll that took the active tab away.
             const wider = stripEl.querySelector("[data-terminal-tab]");
             stripEl.scrollLeft = 0; wider.style.minWidth = "260px"; await wait(400);
@@ -1957,7 +1970,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // Long enough for what the page learns about the active session every few seconds.
             await wait(6000);
             check("a strip the person scrolled away stays where it is", () => stripEl.scrollLeft === 0 && !inView(), () => JSON.stringify([stripEl.scrollLeft, inView()]));
+            const places = [];
+            for (const text of ["topic one", "topic two", "a much longer topic than the two before"]) { await ownNamed(text); places.push([text, stripEl.scrollLeft, inView()]); }
+            check("and also when the active tab gets another title", () => places.every(([, left, seen]) => left === 0 && !seen), () => JSON.stringify(places));
             for (const id of early) await title(id, `GitPulse ${id.slice(8)}`);
+            await title(own, `GitPulse ${own.slice(8)}`);
             stripEl.scrollLeft = stripEl.scrollWidth; await wait(400);
           }
           const tabCount = visible('[role="tab"]').length;
