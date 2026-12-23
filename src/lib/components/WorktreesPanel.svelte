@@ -14,7 +14,6 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import { get } from "svelte/store";
   import { isTauri } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { describeError } from "../ui/copy/describeFailure";
