@@ -6965,6 +6965,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .as_deref()
                 .map(|cmd| vec!["cmd", "/C", cmd]);
             if let Some(argv) = command_argv.as_deref() {
+                authorize_mcp_host_command("waylode_worktree_create.execute_command")?;
                 crate::harness::guard_command(&a.repo_path, argv)?;
             }
             if layout == crate::engine::worktree::WorktreeLayout::Lane {
@@ -9367,6 +9368,42 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         "lane_released": lane_released,
         "errors": errors,
     }))
+}
+
+/// Refuses to run a caller-supplied command on the host unless the effective
+/// isolation posture is Native.
+///
+/// A handler here runs in the server process, outside any sandbox, so the
+/// command is held to what the host is configured for: the same rule, and the
+/// same refusal, the orchestrator applies to a lane worktree or an unsandboxed
+/// child. Only handlers that execute a command the caller wrote call this, and
+/// only when one was given, so nothing else reads the policy.
+fn authorize_mcp_host_command(operation: &str) -> Result<(), String> {
+    let policy = host_isolation_policy()?;
+    crate::terminal::orchestrate::authorize_host_mutation(policy.posture, operation)
+}
+
+#[cfg(not(test))]
+fn host_isolation_policy() -> Result<crate::isolation::policy::IsolationPolicy, String> {
+    crate::isolation::effective::effective_isolation_policy()
+}
+
+#[cfg(test)]
+thread_local! {
+    static ISOLATION_CONFIG_DIR_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A test never reads the machine's saved policy, and never the process
+/// environment that names it: the policy comes from the directory the test set
+/// on its own thread, or is the default when it set none. So a test that
+/// installs a non-Native policy cannot be seen by a handler running in another
+/// test, and no handler here waits on the environment lock for this read. The
+/// evaluation is the one the build outside tests reaches through
+/// `effective_isolation_policy`; only where the directory comes from differs.
+#[cfg(test)]
+fn host_isolation_policy() -> Result<crate::isolation::policy::IsolationPolicy, String> {
+    let dir = ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
+    Ok(crate::isolation::effective::effective_isolation_policy_from_dir(dir.as_deref())?.policy)
 }
 
 fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, String> {
@@ -19216,6 +19253,91 @@ mod tests {
                 .is_some_and(|o| o.contains("boom")),
             "{out}"
         );
+    }
+
+    /// `execute_command` is a caller-written command run on the host, so it is
+    /// held to the isolation posture: refused before anything exists when the
+    /// host is not Native, and refused when the policy cannot be read. A create
+    /// without a command is not a command execution and is left alone.
+    #[test]
+    fn create_runs_execute_command_only_under_the_native_isolation_posture() {
+        // The policy directory is set for this thread only, never through the
+        // process environment, so no other test's handler can read it.
+        struct ClearOverride;
+        impl Drop for ClearOverride {
+            fn drop(&mut self) {
+                ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        let cfg = tempfile::tempdir().expect("config dir");
+        ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(cfg.path().into()));
+        let _clear = ClearOverride;
+        let policy_file = cfg.path().join("isolation-policy.json");
+        let (_sandbox, repo) = honesty_repo();
+        let command = if cfg!(windows) {
+            "echo ran"
+        } else {
+            "printf ran"
+        };
+        let create = |branch: &str, with_command: bool| {
+            let mut args = json!({ "repo_path": repo, "branch": branch, "share_cache": false });
+            if with_command {
+                args["execute_command"] = json!(command);
+            }
+            tool_json("waylode_worktree_create", args)
+        };
+
+        // Native, both as the absent-file default and written out: it runs.
+        for (branch, saved) in [
+            ("feat/native-default", None),
+            ("feat/native-saved", Some("native")),
+        ] {
+            if let Some(posture) = saved {
+                std::fs::write(&policy_file, format!(r#"{{"posture":"{posture}"}}"#))
+                    .expect("write policy");
+            }
+            let (err, out) = create(branch, true);
+            assert!(!err, "{branch}: {out}");
+            assert_eq!(out["ok"], true, "{branch}: {out}");
+            assert_eq!(out["command_exit_code"], 0, "{branch}: {out}");
+            assert!(
+                out["command_output"]
+                    .as_str()
+                    .is_some_and(|o| o.contains("ran")),
+                "{branch}: {out}"
+            );
+        }
+
+        for posture in ["contained", "container"] {
+            std::fs::write(&policy_file, format!(r#"{{"posture":"{posture}"}}"#))
+                .expect("write policy");
+            let branch = format!("feat/{posture}-cmd");
+            let (err, out) = create(&branch, true);
+            let text = out.to_string();
+            assert!(err, "{posture}: {out}");
+            assert!(
+                text.contains("isolation violation")
+                    && text.contains(posture)
+                    && text.contains("waylode_worktree_create.execute_command"),
+                "{posture}: {out}"
+            );
+            assert!(
+                !branch_exists(&repo, &branch),
+                "{posture}: a refusal must leave no branch behind"
+            );
+            // No command, no command execution: the gate does not apply.
+            let plain = format!("feat/{posture}-plain");
+            let (err, out) = create(&plain, false);
+            assert!(!err, "{posture}: {out}");
+            assert!(branch_exists(&repo, &plain), "{posture}: {out}");
+        }
+
+        // An unreadable policy fails closed instead of reading as Native.
+        std::fs::write(&policy_file, "{not-json").expect("write corrupt policy");
+        let (err, out) = create("feat/corrupt-cmd", true);
+        assert!(err, "{out}");
+        assert!(out.to_string().contains("isolation policy"), "{out}");
+        assert!(!branch_exists(&repo, "feat/corrupt-cmd"));
     }
 
     #[test]
