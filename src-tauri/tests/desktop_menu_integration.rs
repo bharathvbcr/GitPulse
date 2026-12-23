@@ -123,13 +123,13 @@ fn an_unrecognised_menu_id_is_ignored_rather_than_panicking() {
 #[test]
 fn a_delivered_open_event_leaves_nothing_queued_behind() {
     // The pending slot is a fallback for a frontend listener that has not
-    // mounted yet. Once the event is delivered the slot is cleared, because a
-    // late `cmd_take_pending_open` would otherwise open the same repository a
-    // second time. Emit succeeds against a mock app, so this is the delivered
-    // path.
+    // mounted yet. Once a page that listens got the event the slot is cleared,
+    // because a late `cmd_take_pending_open` would otherwise open the same
+    // repository a second time.
     let dir = TempDir::new().expect("tempdir");
     init_repo(dir.path());
     let app = mock_app();
+    app.state::<DesktopState>().hibernation.set_main_ready(true);
 
     queue_and_emit_open(app.handle(), dir.path());
     assert!(
@@ -140,11 +140,26 @@ fn a_delivered_open_event_leaves_nothing_queued_behind() {
 
 #[test]
 fn the_fallback_slot_hands_a_repository_over_exactly_once() {
-    // The undelivered path: whatever put a repository in the slot, taking it
-    // must yield it once and then nothing, or a remount would reopen it.
+    // The undelivered path: a folder opened before any window exists. The emit
+    // succeeds, but nobody listens yet, so the repository must wait for the
+    // page, which takes it once and then finds nothing, or a remount would
+    // reopen it.
+    let dir = TempDir::new().expect("tempdir");
+    init_repo(dir.path());
     let app = mock_app();
-    let state = app.state::<DesktopState>();
-    assert!(cmd_take_pending_open(state).is_none(), "starts empty");
+    assert!(
+        cmd_take_pending_open(app.state::<DesktopState>()).is_none(),
+        "starts empty"
+    );
+
+    queue_and_emit_open(app.handle(), dir.path());
+    let taken = cmd_take_pending_open(app.state::<DesktopState>())
+        .expect("a page that starts later still gets the repository");
+    assert_eq!(
+        std::path::Path::new(&taken).file_name(),
+        dir.path().file_name()
+    );
+    assert!(cmd_take_pending_open(app.state::<DesktopState>()).is_none());
 }
 
 #[test]

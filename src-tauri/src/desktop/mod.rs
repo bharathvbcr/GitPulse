@@ -1387,11 +1387,12 @@ pub fn queue_and_emit_open<R: Runtime>(app: &AppHandle<R>, path: &Path) {
                 log::warn!(target: "desktop", "Could not reveal main window: {error}");
             }
             // The pending slot is a fallback for a listener that was not yet
-            // mounted. Once the event channel confirmed delivery, clearing it
+            // mounted. An emit succeeds with nobody listening, so only a page
+            // that said it is ready counts as reached: then clearing the slot
             // prevents a late `cmd_take_pending_open` consumer from opening
-            // the same repository a second time. A failed emit keeps the slot
-            // so the fallback still delivers.
-            if app
+            // the same repository a second time. Otherwise, as when there was
+            // no window until just now, the page takes it when it starts.
+            let sent = app
                 .emit(
                     OPEN_REPO_EVENT,
                     NativeEvent {
@@ -1400,8 +1401,8 @@ pub fn queue_and_emit_open<R: Runtime>(app: &AppHandle<R>, path: &Path) {
                         repo_path: None,
                     },
                 )
-                .is_ok()
-            {
+                .is_ok();
+            if sent && desktop_state.hibernation.is_main_ready() {
                 let mut pending = desktop_state
                     .pending_open
                     .lock()
