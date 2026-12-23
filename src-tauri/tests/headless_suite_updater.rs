@@ -691,6 +691,83 @@ fn api_headless_suite_swap_and_manual_rollback_restore_previous_binaries() {
     assert!(!bin_dir.join("waylode-hook").exists());
 }
 
+/// The previous version is deleted only once the new one passed its check, so a
+/// second click after an update that was never checked loses nothing.
+#[test]
+fn an_earlier_backup_outlives_every_update_that_did_not_pass_its_check() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
+    let tmp = tempfile::tempdir().unwrap();
+    let staging_dir = tmp.path().join("staging");
+    let bin_dir = tmp.path().join("suite-bin");
+    let backup = bin_dir.join(".waylode-suite-rollback");
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(bin_dir.join("wl"), b"never-checked-wl").unwrap();
+    std::fs::write(backup.join("wl"), b"last-good-wl").unwrap();
+
+    let (_, _, pubkey) = test_minisign_keypair();
+    let keyring = UpdaterKeyring::new(pubkey, None).expect("valid test keyring");
+    let extracted = staging_dir.join("suite");
+    std::fs::create_dir_all(&extracted).unwrap();
+    std::fs::write(extracted.join("wl"), b"new-wl").unwrap();
+    let staged = StagedUpdate {
+        version: "1.0.0".to_string(),
+        channel: ReleaseChannel::OssStable,
+        platform: "linux-x86_64-headless-suite".to_string(),
+        file_name: "suite".to_string(),
+        sha256: String::new(),
+        signature: String::new(),
+        staged_path: extracted,
+        size_bytes: 0,
+        staged_at_unix: 0,
+        is_downgrade: false,
+    };
+    let apply = |healthy: bool| {
+        apply_staged_update_with_health_check(
+            &staging_dir,
+            &staged,
+            InstallKind::LinuxHeadlessSuite,
+            &bin_dir,
+            "0.2.0",
+            &keyring,
+            &BusyWorkloadSnapshot::default(),
+            &PolicyLoadOutcome::Absent,
+            |_| {
+                if healthy {
+                    Ok(())
+                } else {
+                    Err("does not start".to_string())
+                }
+            },
+        )
+    };
+    let last_good_kept = || {
+        std::fs::read_dir(&bin_dir).unwrap().any(|entry| {
+            std::fs::read(entry.unwrap().path().join("wl")).is_ok_and(|wl| wl == b"last-good-wl")
+        })
+    };
+
+    for _ in 0..2 {
+        assert!(apply(false).is_err());
+        assert_eq!(
+            std::fs::read(bin_dir.join("wl")).unwrap(),
+            b"never-checked-wl"
+        );
+        assert!(
+            last_good_kept(),
+            "a failed update deleted the earlier backup"
+        );
+    }
+    apply(true).expect("a healthy update applies");
+    assert_eq!(
+        std::fs::read(backup.join("wl")).unwrap(),
+        b"never-checked-wl"
+    );
+    assert!(
+        !last_good_kept(),
+        "a checked update cleans up older backups"
+    );
+}
+
 #[test]
 fn install_method_detection_and_manifest_target_resolution_matrix() {
     waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();

@@ -147,6 +147,19 @@ export function setUpdaterCapabilities(
 export function resetUpdaterStateForTests(): void {
   updaterCapabilities.set({ ...DEFAULT_UPDATER_CAPABILITIES });
   updaterStatusEvent.set(null);
+  updaterChannelStatus.set(null);
+}
+
+/** The last channel status read from Rust; null until one was. */
+export const updaterChannelStatus = writable<UpdaterChannelStatus | null>(null);
+
+/**
+ * Whether this install may be updated in place. Only the headless Linux suite
+ * may; every other one, and one not read yet, gets its release page. Rust
+ * refuses the rest as well.
+ */
+export function canUpdateInPlace(status: UpdaterChannelStatus | null | undefined): boolean {
+  return status?.self_swap_supported === true && status.install_kind === "linux_headless_suite";
 }
 
 export function getUpdaterChannelStatus(): Promise<UpdaterChannelStatus> {
@@ -187,8 +200,9 @@ export function getUpdaterReadiness(): Promise<UpdateReadiness> {
 }
 
 /**
- * Applies the privately staged update using Rust-computed workload gating and
- * `std::env::current_exe()` without accepting target paths or workload overrides.
+ * Applies the privately staged update to the headless Linux suite, using
+ * Rust-computed workload gating. Takes no target path or workload override, and
+ * Rust refuses every other install.
  */
 export function applyStagedUpdate(): Promise<ApplySwapOutcome> {
   return invoke<ApplySwapOutcome>("cmd_updater_apply");

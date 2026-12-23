@@ -786,18 +786,22 @@ impl InstallKind {
         }
     }
 
-    /// Returns `true` only for self-managed installation kinds where atomic
-    /// self-swap is permitted. Package-managed `.deb`/`.rpm` and macOS
-    /// translocated bundles are refused.
+    /// Whether an update may be applied in place. Only the headless Linux suite
+    /// may: it is a folder of plain binaries. Every other kind is one signed
+    /// bundle, installer or package, which its release page updates.
     pub fn supports_self_swap(self) -> bool {
-        matches!(
-            self,
-            Self::MacOsAppBundle
-                | Self::WindowsNsis
-                | Self::WindowsMsi
-                | Self::LinuxAppImage
-                | Self::LinuxHeadlessSuite
-        )
+        matches!(self, Self::LinuxHeadlessSuite)
+    }
+
+    /// Refuses every kind [`Self::supports_self_swap`] does not name.
+    pub fn require_self_swap(self) -> Result<(), UpdaterError> {
+        if self.supports_self_swap() {
+            Ok(())
+        } else {
+            Err(UpdaterError::UnsupportedInstallMethod(
+                self.as_str().to_string(),
+            ))
+        }
     }
 
     pub fn from_install_method(method: &str) -> Self {
@@ -1466,7 +1470,7 @@ impl fmt::Display for UpdaterError {
             }
             Self::UnsupportedInstallMethod(method) => write!(
                 f,
-                "in-app atomic swap is not supported for install method '{method}'; update via your package manager or DMG"
+                "Waylode does not update this installation ('{method}') in place; install the new version from its release page or your package manager"
             ),
             Self::DeferredBusy(reasons) => write!(
                 f,
@@ -4340,38 +4344,6 @@ fn write_swap_journal(staging_dir: &Path, journal: &SwapJournal) -> Result<(), U
     write_private_atomic(&path, format!("{json}\n").as_bytes())
 }
 
-fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), UpdaterError> {
-    refuse_if_symlink(src)?;
-    std::fs::create_dir_all(dst)
-        .map_err(|e| UpdaterError::SwapIo(format!("failed to create '{}': {e}", dst.display())))?;
-    for entry in std::fs::read_dir(src)
-        .map_err(|e| UpdaterError::SwapIo(format!("failed to read dir '{}': {e}", src.display())))?
-    {
-        let entry = entry.map_err(|e| UpdaterError::SwapIo(e.to_string()))?;
-        let entry_path = entry.path();
-        let meta = std::fs::symlink_metadata(&entry_path)
-            .map_err(|e| UpdaterError::SwapIo(e.to_string()))?;
-        if meta.file_type().is_symlink() {
-            return Err(UpdaterError::SymlinkRefused(
-                entry_path.display().to_string(),
-            ));
-        }
-        let target_path = dst.join(entry.file_name());
-        if meta.file_type().is_dir() {
-            copy_dir_recursive_no_symlinks(&entry_path, &target_path)?;
-        } else if meta.file_type().is_file() {
-            std::fs::copy(&entry_path, &target_path).map_err(|e| {
-                UpdaterError::SwapIo(format!(
-                    "failed to copy '{}' -> '{}': {e}",
-                    entry_path.display(),
-                    target_path.display()
-                ))
-            })?;
-        }
-    }
-    Ok(())
-}
-
 fn remove_path_if_exists(path: &Path) -> Result<(), UpdaterError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => if meta.file_type().is_dir() {
@@ -4670,6 +4642,57 @@ fn rollback_suite_binaries(
     Ok(())
 }
 
+/// The folder the last update's previous binaries are in, beside the suite.
+const SUITE_BACKUP_DIR: &str = ".waylode-suite-rollback";
+/// What an earlier backup is renamed to while a later update is being checked.
+const SUITE_KEPT_BACKUP_PREFIX: &str = ".waylode-suite-rollback.kept-";
+
+/// Moves an existing backup aside instead of deleting it. An empty one holds
+/// nothing and is removed.
+fn keep_earlier_backup(install_target: &Path, backup_dir: &Path) -> Result<(), UpdaterError> {
+    if std::fs::symlink_metadata(backup_dir).is_err() || std::fs::remove_dir(backup_dir).is_ok() {
+        return Ok(());
+    }
+    let (now, pid) = (now_unix_secs(), std::process::id());
+    let kept = (0..64u32)
+        .map(|n| install_target.join(format!("{SUITE_KEPT_BACKUP_PREFIX}{now}-{pid}-{n}")))
+        .find(|path| std::fs::symlink_metadata(path).is_err())
+        .ok_or_else(|| {
+            UpdaterError::SwapIo(format!(
+                "no free name to keep the backup '{}' under",
+                backup_dir.display()
+            ))
+        })?;
+    std::fs::rename(backup_dir, &kept).map_err(|e| {
+        UpdaterError::SwapIo(format!(
+            "failed to keep the backup '{}' as '{}': {e}",
+            backup_dir.display(),
+            kept.display()
+        ))
+    })
+}
+
+/// Deletes the backups [`keep_earlier_backup`] set aside. Called only once the
+/// new version passed its check; one that cannot be deleted is left and logged.
+fn remove_kept_backups(install_target: &Path) {
+    let entries = match std::fs::read_dir(install_target) {
+        Ok(entries) => entries,
+        Err(err) => {
+            log::warn!(target: "updater", "earlier suite backups were not cleaned up: {err}");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(SUITE_KEPT_BACKUP_PREFIX) {
+            continue;
+        }
+        if let Err(err) = remove_path_if_exists(&entry.path()) {
+            log::warn!(target: "updater", "an earlier suite backup was left behind: {err}");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_linux_headless_suite_swap<F>(
     staging_dir: &Path,
@@ -4718,7 +4741,7 @@ where
 
     let incoming_dir =
         install_target.join(format!(".waylode-suite-incoming.{}", std::process::id()));
-    let backup_dir = install_target.join(".waylode-suite-rollback");
+    let backup_dir = install_target.join(SUITE_BACKUP_DIR);
     refuse_if_symlink(&incoming_dir)?;
     refuse_if_symlink(&backup_dir)?;
     remove_path_if_exists(&incoming_dir)?;
@@ -4819,7 +4842,12 @@ where
         }
     }
 
-    remove_path_if_exists(&backup_dir)?;
+    // What an earlier update backed up stays until the new version passed its
+    // check: the version it would replace may never have passed one.
+    if let Err(err) = keep_earlier_backup(install_target, &backup_dir) {
+        let _ = remove_path_if_exists(&incoming_dir);
+        return Err(err);
+    }
     std::fs::create_dir_all(&backup_dir).map_err(|e| {
         let _ = remove_path_if_exists(&incoming_dir);
         UpdaterError::SwapIo(format!(
@@ -4908,6 +4936,7 @@ where
     journal.state = "verified".to_string();
     journal.updated_at_unix = now_unix_secs();
     write_swap_journal(staging_dir, &journal)?;
+    remove_kept_backups(install_target);
 
     Ok(ApplySwapOutcome {
         applied: true,
@@ -4924,22 +4953,18 @@ where
     })
 }
 
-/// Applies a verified staged update using platform-specific atomic swap semantics
-/// and automatically rolls back to the previous version if `launch_health_check`
-/// fails.
+/// Applies a verified staged update to a headless Linux suite in place, and rolls
+/// back to the previous version if `launch_health_check` fails.
 ///
 /// Enforces:
-/// 1. Enterprise `policy.json` fail-closed (`updates_disabled`, `Rejected`).
-/// 2. Busy-gated readiness (`active_build_leases`, `active_agent_runs`,
+/// 1. Refusal of every other install kind, before anything is read or written.
+/// 2. Enterprise `policy.json` fail-closed (`updates_disabled`, `Rejected`).
+/// 3. Busy-gated readiness (`active_build_leases`, `active_agent_runs`,
 ///    `active_git_mutations`), while allowing live `waylode-ptyd` terminals.
-/// 3. Refusal of package-managed `.deb`/`.rpm` and macOS translocated installs.
 /// 4. Re-verification of staged payload SHA-256 + minisign signature (`O_NOFOLLOW`)
-///    before touching `install_target`.
-/// 5. Platform atomic swap:
-///    - `MacOsAppBundle`: atomic `.app` bundle swap preserving Gatekeeper/notarization metadata.
-///    - `LinuxAppImage`: atomic file swap setting `0755` executable mode.
-///    - `WindowsNsis` / `WindowsMsi`: staged installer handoff with Authenticode/elevation metadata.
-/// 6. Post-swap `launch_health_check`; on error, automatically restores `backup_path`.
+///    before touching `install_target`, the suite's bin directory.
+/// 5. Post-swap `launch_health_check`; on error, automatically restores the backup.
+///    An earlier backup is deleted only after this check passed.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_staged_update_with_health_check<F>(
     staging_dir: &Path,
@@ -4955,7 +4980,11 @@ pub fn apply_staged_update_with_health_check<F>(
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
-    // 1. Enterprise policy + busy-gated readiness check.
+    // 1. Refuse every kind that is not updated in place, before anything is read
+    // or written.
+    install_kind.require_self_swap()?;
+
+    // 2. Enterprise policy + busy-gated readiness check.
     let validated = ValidatedUpdate {
         version: staged.version.clone(),
         channel: staged.channel,
@@ -4975,13 +5004,6 @@ where
     }
     if !readiness.ready_to_restart {
         return Err(UpdaterError::DeferredBusy(readiness.defer_reasons));
-    }
-
-    // 2. Refuse package-managed / translocated installs.
-    if !install_kind.supports_self_swap() {
-        return Err(UpdaterError::UnsupportedInstallMethod(
-            install_kind.as_str().to_string(),
-        ));
     }
 
     // 3. Refuse symlinks on staging and install targets.
@@ -5013,186 +5035,14 @@ where
         )?;
     }
 
-    if install_kind == InstallKind::LinuxHeadlessSuite {
-        return apply_linux_headless_suite_swap(
-            staging_dir,
-            staged,
-            staged_is_dir,
-            install_target,
-            previous_version,
-            launch_health_check,
-        );
-    }
-
-    let parent = install_target.parent().ok_or_else(|| {
-        UpdaterError::SwapIo(format!(
-            "install target '{}' has no parent directory",
-            install_target.display()
-        ))
-    })?;
-    let target_name = install_target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| {
-            UpdaterError::SwapIo(format!(
-                "invalid install target '{}'",
-                install_target.display()
-            ))
-        })?;
-    let backup_path = parent.join(format!("{target_name}.rollback"));
-    let incoming_path = parent.join(format!(".{target_name}.incoming.{}", std::process::id()));
-
-    refuse_if_symlink(&backup_path)?;
-    refuse_if_symlink(&incoming_path)?;
-    remove_path_if_exists(&incoming_path)?;
-
-    let (gatekeeper_preserved, windows_metadata) = match install_kind {
-        InstallKind::LinuxAppImage => {
-            std::fs::copy(&staged.staged_path, &incoming_path).map_err(|e| {
-                UpdaterError::SwapIo(format!("failed to prepare incoming AppImage: {e}"))
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&incoming_path, std::fs::Permissions::from_mode(0o755))
-                    .map_err(|e| {
-                        let _ = remove_path_if_exists(&incoming_path);
-                        UpdaterError::SwapIo(format!("failed to chmod 0755 AppImage: {e}"))
-                    })?;
-            }
-            (false, None)
-        }
-        InstallKind::MacOsAppBundle => {
-            if staged_is_dir {
-                copy_dir_recursive_no_symlinks(&staged.staged_path, &incoming_path)?;
-            } else {
-                // Single-file bundle archive or test fixture: stage into incoming .app directory
-                // preserving Contents/Info.plist + signature metadata layout.
-                std::fs::create_dir_all(incoming_path.join("Contents/MacOS")).map_err(|e| {
-                    UpdaterError::SwapIo(format!("failed to prepare incoming .app bundle: {e}"))
-                })?;
-                std::fs::copy(
-                    &staged.staged_path,
-                    incoming_path.join("Contents/MacOS").join(&staged.file_name),
-                )
-                .map_err(|e| {
-                    let _ = remove_path_if_exists(&incoming_path);
-                    UpdaterError::SwapIo(format!("failed to populate incoming .app bundle: {e}"))
-                })?;
-            }
-            (true, None)
-        }
-        InstallKind::WindowsNsis => {
-            std::fs::copy(&staged.staged_path, &incoming_path).map_err(|e| {
-                UpdaterError::SwapIo(format!("failed to prepare incoming NSIS installer: {e}"))
-            })?;
-            let meta = WindowsInstallerMetadata {
-                installer_type: "nsis".to_string(),
-                elevation_required: false,
-                authenticode_expected_subject: "CN=Waylode".to_string(),
-                silent_args: vec!["/S".to_string()],
-            };
-            (false, Some(meta))
-        }
-        InstallKind::WindowsMsi => {
-            std::fs::copy(&staged.staged_path, &incoming_path).map_err(|e| {
-                UpdaterError::SwapIo(format!("failed to prepare incoming MSI installer: {e}"))
-            })?;
-            let meta = WindowsInstallerMetadata {
-                installer_type: "msi".to_string(),
-                elevation_required: true,
-                authenticode_expected_subject: "CN=Waylode".to_string(),
-                silent_args: vec!["/qn".to_string(), "/norestart".to_string()],
-            };
-            (false, Some(meta))
-        }
-        _ => {
-            return Err(UpdaterError::UnsupportedInstallMethod(
-                install_kind.as_str().to_string(),
-            ));
-        }
-    };
-
-    // 5. Atomic swap: current -> backup, incoming -> current.
-    remove_path_if_exists(&backup_path)?;
-    let had_existing = install_target.exists();
-    if had_existing {
-        std::fs::rename(install_target, &backup_path).map_err(|e| {
-            let _ = remove_path_if_exists(&incoming_path);
-            UpdaterError::SwapIo(format!(
-                "failed to back up '{}' -> '{}': {e}",
-                install_target.display(),
-                backup_path.display()
-            ))
-        })?;
-    }
-
-    if let Err(err) = std::fs::rename(&incoming_path, install_target) {
-        let _ = remove_path_if_exists(&incoming_path);
-        if had_existing {
-            let _ = std::fs::rename(&backup_path, install_target);
-        }
-        return Err(UpdaterError::SwapIo(format!(
-            "atomic swap rename '{}' -> '{}' failed: {err}",
-            incoming_path.display(),
-            install_target.display()
-        )));
-    }
-
-    let mut journal = SwapJournal {
-        schema_version: 1,
-        version: staged.version.clone(),
-        previous_version: previous_version.to_string(),
-        channel: staged.channel,
-        install_kind,
-        install_target: install_target.to_path_buf(),
-        backup_path: backup_path.clone(),
-        staged_path: staged.staged_path.clone(),
-        state: "swapped".to_string(),
-        gatekeeper_preserved,
-        windows_metadata: windows_metadata.clone(),
-        suite_binaries: Vec::new(),
-        updated_at_unix: now_unix_secs(),
-    };
-    write_swap_journal(staging_dir, &journal)?;
-
-    // 6. Launch health check; automatically roll back if it fails.
-    if let Err(reason) = launch_health_check(install_target) {
-        let rollback_succeeded = if had_existing {
-            rollback_filesystem_swap(install_target, &backup_path).is_ok()
-        } else {
-            remove_path_if_exists(install_target).is_ok()
-        };
-        journal.state = if rollback_succeeded {
-            "rolled_back".to_string()
-        } else {
-            "rollback_failed".to_string()
-        };
-        journal.updated_at_unix = now_unix_secs();
-        let _ = write_swap_journal(staging_dir, &journal);
-        return Err(UpdaterError::SwapRolledBack {
-            reason,
-            rollback_succeeded,
-        });
-    }
-
-    journal.state = "verified".to_string();
-    journal.updated_at_unix = now_unix_secs();
-    write_swap_journal(staging_dir, &journal)?;
-
-    Ok(ApplySwapOutcome {
-        applied: true,
-        rolled_back: false,
-        version: staged.version.clone(),
-        previous_version: previous_version.to_string(),
-        channel: staged.channel,
-        install_kind,
-        install_target: install_target.to_string_lossy().into_owned(),
-        backup_path: backup_path.to_string_lossy().into_owned(),
-        gatekeeper_preserved,
-        windows_metadata,
-        ptyd_preserves_terminals: true,
-    })
+    apply_linux_headless_suite_swap(
+        staging_dir,
+        staged,
+        staged_is_dir,
+        install_target,
+        previous_version,
+        launch_health_check,
+    )
 }
 
 /// Rolls back the most recent swapped installation recorded in `swap-state.json`.
@@ -6940,7 +6790,7 @@ mod tests {
     }
 
     #[test]
-    fn install_kind_linux_headless_suite_supports_self_swap() {
+    fn only_the_headless_linux_suite_supports_self_swap() {
         assert_eq!(
             InstallKind::LinuxHeadlessSuite.as_str(),
             "linux_headless_suite"
@@ -6950,8 +6800,24 @@ mod tests {
             InstallKind::from_install_method("linux_headless_suite"),
             InstallKind::LinuxHeadlessSuite
         );
-        assert!(!InstallKind::PackageManagedRpm.supports_self_swap());
-        assert!(!InstallKind::PackageManagedDeb.supports_self_swap());
+        for refused in [
+            InstallKind::MacOsAppBundle,
+            InstallKind::MacOsTranslocated,
+            InstallKind::WindowsNsis,
+            InstallKind::WindowsMsi,
+            InstallKind::LinuxAppImage,
+            InstallKind::PackageManagedDeb,
+            InstallKind::PackageManagedRpm,
+            InstallKind::Unknown,
+        ] {
+            assert!(!refused.supports_self_swap(), "{refused:?}");
+            assert_eq!(
+                refused.require_self_swap(),
+                Err(UpdaterError::UnsupportedInstallMethod(
+                    refused.as_str().to_string()
+                ))
+            );
+        }
     }
 
     #[test]

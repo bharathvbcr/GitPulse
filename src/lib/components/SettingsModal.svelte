@@ -77,15 +77,16 @@
   import {
     OSS_RELEASE_CHANNELS,
     applyStagedUpdate,
+    canUpdateInPlace,
     getUpdaterChannelStatus,
     getUpdaterReadiness,
     onUpdaterStatusChanged,
     rollbackLastUpdateSwap,
     setUpdaterChannel,
     stageVerifiedUpdate,
+    updaterChannelStatus,
     updaterStatusEvent,
     type OssReleaseChannel,
-    type UpdaterChannelStatus,
     type UpdateReadiness,
   } from "../updates/updaterClient";
   import { openExternal } from "../desktop/openExternal";
@@ -749,7 +750,7 @@
       ? new Date($interfaceStore.lastUpdateCheckAt).toLocaleString()
       : "Never",
   );
-  let updaterChannelInfo = $state<UpdaterChannelStatus | null>(null);
+  let updaterChannelInfo = $derived($updaterChannelStatus);
   let updaterReadiness = $state<UpdateReadiness | null>(null);
   let updaterActionBusy = $state(false);
   let updaterActionMessage = $state<string | null>(null);
@@ -763,10 +764,11 @@
           ? "oss-beta"
           : "oss-stable",
   );
-  let selfSwapUnsupported = $derived(updaterChannelInfo?.self_swap_supported === false);
+  /** False until Rust says otherwise: without an answer there is no apply button. */
+  let inPlaceUpdates = $derived(canUpdateInPlace(updaterChannelInfo));
   let applyStagedDisabled = $derived(
     updaterActionBusy ||
-      selfSwapUnsupported ||
+      !inPlaceUpdates ||
       !updaterChannelInfo?.staged_version ||
       updaterReadiness?.ready_to_restart === false,
   );
@@ -859,8 +861,8 @@
   async function refreshUpdaterChannelInfo() {
     try {
       const info = await getUpdaterChannelStatus();
-      updaterChannelInfo = info;
-      if (info.staged_version) {
+      updaterChannelStatus.set(info);
+      if (canUpdateInPlace(info) && info.staged_version) {
         try {
           updaterReadiness = await getUpdaterReadiness();
         } catch {
@@ -878,10 +880,11 @@
     updaterActionError = null;
     updaterActionMessage = null;
     try {
-      updaterChannelInfo = await setUpdaterChannel(channel);
+      const info = await setUpdaterChannel(channel);
+      updaterChannelStatus.set(info);
       updaterReadiness = null;
       interfaceStore.setIncludeBetaUpdates(channel === "oss-beta");
-      updaterActionMessage = `Switched release channel to ${updaterChannelInfo.channel}.`;
+      updaterActionMessage = `Switched release channel to ${info.channel}.`;
     } catch (error) {
       updaterActionError = formatError(error);
     } finally {
@@ -890,7 +893,7 @@
   }
 
   async function runStageVerifiedUpdate() {
-    if (updaterActionBusy || selfSwapUnsupported) return;
+    if (updaterActionBusy || !inPlaceUpdates) return;
     updaterActionBusy = true;
     updaterActionError = null;
     updaterActionMessage = null;
@@ -938,7 +941,7 @@
   }
 
   async function runRollbackLastSwap() {
-    if (updaterActionBusy || selfSwapUnsupported) return;
+    if (updaterActionBusy || !inPlaceUpdates) return;
     updaterActionBusy = true;
     updaterActionError = null;
     updaterActionMessage = null;
@@ -2541,9 +2544,9 @@
                     data-updater-panel="oss"
                   >
                     <div class="flex flex-wrap items-center justify-between gap-2">
-                      <h4 class="text-meta font-semibold text-textPrimary">Signed in-app updater</h4>
+                      <h4 class="text-meta font-semibold text-textPrimary">{inPlaceUpdates ? "Signed in-app updater" : "Release channel"}</h4>
                       <span class="font-mono text-textMuted" data-updater-channel-status>
-                        {activeOssChannel}{#if updaterChannelInfo?.staged_version}{" · "}staged v{updaterChannelInfo.staged_version}{/if}
+                        {activeOssChannel}{#if inPlaceUpdates && updaterChannelInfo?.staged_version}{" · "}staged v{updaterChannelInfo.staged_version}{/if}
                       </span>
                     </div>
 
@@ -2576,12 +2579,16 @@
                       role="status"
                       data-updater-readiness
                     >
-                      {#if selfSwapUnsupported}
-                        <div class="flex items-center gap-2 text-warn font-medium">
-                          <span class="w-2 h-2 rounded-full bg-warn shrink-0" aria-hidden="true"></span>
-                          <span>In-app apply unavailable for {updaterChannelInfo?.install_kind ?? "this install"}</span>
-                        </div>
-                        <span class="text-textMuted">Use the manual upgrade guidance and SHA-256 verification below.</span>
+                      {#if !inPlaceUpdates}
+                        <span class="text-textMuted">New versions are installed from their release page.</span>
+                        <button
+                          type="button"
+                          onclick={() => openExternalUrl(updateUrl || RELEASES_URL)}
+                          class="underline underline-offset-2 text-textPrimary hover:text-accent"
+                          data-updater-action="release-page"
+                        >
+                          Open release page
+                        </button>
                       {:else if updaterReadiness && !updaterReadiness.ready_to_restart}
                         <div class="flex items-center gap-2 text-warn font-medium">
                           <span class="w-2 h-2 rounded-full bg-warn shrink-0" aria-hidden="true"></span>
@@ -2603,10 +2610,11 @@
                       {/if}
                     </div>
 
+                    {#if inPlaceUpdates}
                     <div class="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        disabled={updaterActionBusy || !displayedUpdate?.updateAvailable || selfSwapUnsupported}
+                        disabled={updaterActionBusy || !displayedUpdate?.updateAvailable}
                         onclick={runStageVerifiedUpdate}
                         class="gp-btn"
                         data-size="sm"
@@ -2636,7 +2644,7 @@
                       </button>
                       <button
                         type="button"
-                        disabled={updaterActionBusy || selfSwapUnsupported}
+                        disabled={updaterActionBusy}
                         onclick={runRollbackLastSwap}
                         class="gp-btn"
                         data-size="sm"
@@ -2645,8 +2653,9 @@
                         Rollback last swap
                       </button>
                     </div>
+                    {/if}
 
-                    {#if $updaterStatusEvent && $updaterStatusEvent.phase !== "idle"}
+                    {#if inPlaceUpdates && $updaterStatusEvent && $updaterStatusEvent.phase !== "idle"}
                       <div class="text-textMuted" role="status" data-updater-phase={$updaterStatusEvent.phase}>
                         Phase: <span class="font-mono text-textPrimary">{$updaterStatusEvent.phase}</span>
                         {#if $updaterStatusEvent.message}

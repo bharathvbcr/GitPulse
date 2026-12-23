@@ -111,6 +111,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- Settings no longer offers to apply an update in place, except on the headless Linux suite; everywhere else it links to the release page.
 - Landing several branches at once with their worktrees removed keeps a worktree that is not on the branch that landed.
 - A branch that may not be deleted now also keeps its worktree when a race is cleaned up and when setting up a new worktree fails, instead of losing the worktree and keeping the branch.
 - A folder opened while Waylode had no window yet is no longer forgotten: the window that comes up opens it.

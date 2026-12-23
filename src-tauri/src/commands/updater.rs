@@ -33,6 +33,18 @@ fn emit_updater_status(app: &tauri::AppHandle, event: &UpdaterStatusEvent) {
     let _ = app.emit(UPDATER_STATUS_EVENT, event);
 }
 
+/// Refuses an install that is not updated in place, before a command changes the
+/// session or a file. Only the headless Linux suite is.
+fn require_in_place_updates(install_kind: InstallKind) -> Result<(), IpcError> {
+    install_kind
+        .require_self_swap()
+        .map_err(|e| IpcError::from(e.to_string()))
+}
+
+fn current_install_kind() -> InstallKind {
+    InstallKind::from_install_method(detect_install_method())
+}
+
 /// Computes the live [`BusyWorkloadSnapshot`] inside Rust from active build
 /// leases, agent runs, in-process Git mutation guards, and `waylode-ptyd`
 /// sessions instead of trusting frontend IPC arguments.
@@ -374,6 +386,7 @@ pub async fn cmd_updater_check(
 pub async fn cmd_updater_download_and_stage(
     app: tauri::AppHandle,
 ) -> Result<StagedUpdate, IpcError> {
+    require_in_place_updates(current_install_kind())?;
     let (target, is_downgrade) = resolve_cached_staging_target(updater_session())?;
     let channel = target.channel;
     let staging_dir = default_staging_dir().map_err(|e| IpcError::from(e.to_string()))?;
@@ -450,14 +463,17 @@ pub async fn cmd_updater_readiness(
     Ok(readiness)
 }
 
-/// Applies the privately staged update to the running executable using a
-/// Rust-computed [`BusyWorkloadSnapshot`]. Accepts zero target paths or
-/// workload overrides from frontend IPC callers.
+/// Applies the privately staged update to the headless Linux suite this program
+/// runs from, using a Rust-computed [`BusyWorkloadSnapshot`]. Every other
+/// install is refused first. Accepts zero target paths or workload overrides
+/// from frontend IPC callers.
 #[tauri::command(async)]
 pub async fn cmd_updater_apply(
     app: tauri::AppHandle,
     terminals: tauri::State<'_, crate::terminal::TerminalSessions>,
 ) -> Result<ApplySwapOutcome, IpcError> {
+    let install_kind = current_install_kind();
+    require_in_place_updates(install_kind)?;
     let current_channel = load_channel().unwrap_or(ReleaseChannel::OssStable);
     let applying_event = updater_session().transition(
         UpdaterSessionPhase::Applying,
@@ -476,26 +492,23 @@ pub async fn cmd_updater_apply(
             .map_err(|e| CommandError::from(e.to_string()))?
             .ok_or_else(|| CommandError::from("no staged update found".to_string()))?;
         let keyring = compiled_updater_keyring().map_err(|e| CommandError::from(e.to_string()))?;
-        let install_kind = InstallKind::from_install_method(detect_install_method());
-        let target_path = std::env::current_exe()
-            .map_err(|e| CommandError::from(format!("cannot resolve current_exe: {e}")))?;
+        // The suite is the folder its programs are in.
+        let bin_dir = std::env::current_exe()
+            .map_err(|e| CommandError::from(format!("cannot resolve current_exe: {e}")))?
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .ok_or_else(|| CommandError::from("the running program has no folder".to_string()))?;
         let policy = load_enterprise_policy();
         apply_staged_update_with_health_check(
             &staging_dir,
             &staged,
             install_kind,
-            &target_path,
+            &bin_dir,
             crate::desktop::updater::CURRENT_VERSION,
             &keyring,
             &workload,
             &policy,
-            |swapped| {
-                if swapped.exists() {
-                    Ok(())
-                } else {
-                    Err("swapped binary missing after atomic rename".to_string())
-                }
-            },
+            crate::cli::update::verify_swapped_suite_health,
         )
         .map_err(|e| CommandError::from(e.to_string()))
     })
@@ -685,6 +698,24 @@ mod tests {
             evaluate_session_readiness(&session, tmp.path(), &idle_snapshot).expect("readiness");
         assert!(ready.ready_to_restart);
         assert!(ready.defer_reasons.is_empty());
+    }
+
+    #[test]
+    fn staging_and_applying_are_refused_for_every_install_but_the_headless_suite() {
+        for method in [
+            "macos_app",
+            "macos_translocated",
+            "windows_installer",
+            "windows_msi",
+            "linux_appimage",
+            "linux_deb",
+            "linux_rpm",
+            "unknown",
+        ] {
+            let kind = InstallKind::from_install_method(method);
+            assert!(require_in_place_updates(kind).is_err(), "{method}");
+        }
+        assert!(require_in_place_updates(InstallKind::LinuxHeadlessSuite).is_ok());
     }
 
     #[test]

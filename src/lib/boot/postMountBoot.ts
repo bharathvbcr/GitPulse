@@ -29,6 +29,7 @@ import {
   maybeNotifyUpdate,
 } from "../updates/updateCheck";
 import {
+  canUpdateInPlace,
   getUpdaterChannelStatus,
   onUpdaterStatusChanged,
 } from "../updates/updaterClient";
@@ -144,7 +145,7 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
           .catch(() => null)
           .then((channelStatus) => {
             if (!stillValid()) return;
-            if (channelStatus?.self_swap_supported) {
+            if (canUpdateInPlace(channelStatus)) {
               toastStore.action(
                 describeUpdateCheck(result).message,
                 "Open Updates",
@@ -188,16 +189,23 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
   void onUpdaterStatusChanged((ev) => {
     if (isDisposed()) return;
     if (ev.phase === "staged" && ev.stagedVersion && ev.readyToRestart) {
-      toastStore.action(
-        `Waylode ${ev.stagedVersion} is staged and ready to restart.`,
-        "Open Updates",
-        () => {
-          window.dispatchEvent(
-            new CustomEvent("waylode:open-settings", { detail: { section: "updates" } }),
+      const stagedVersion = ev.stagedVersion;
+      void Promise.resolve(getUpdaterChannelStatus())
+        .catch(() => null)
+        .then((channelStatus) => {
+          // Elsewhere an update is never applied from here, so nothing is ready.
+          if (isDisposed() || !canUpdateInPlace(channelStatus)) return;
+          toastStore.action(
+            `Waylode ${stagedVersion} is staged and ready to restart.`,
+            "Open Updates",
+            () => {
+              window.dispatchEvent(
+                new CustomEvent("waylode:open-settings", { detail: { section: "updates" } }),
+              );
+            },
+            12000,
           );
-        },
-        12000,
-      );
+        });
     }
   }).then((unlisten) => {
     if (isDisposed()) unlisten();
