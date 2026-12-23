@@ -1,6 +1,6 @@
 {
   "note": "Shared companion pin manifest. Read at compile time by src-tauri/build.rs (WAYLODE_DC_COMPAT_REV / WAYLODE_MANVI_REV / WAYLODE_MANVI_GO_INSTALL), read by release workflows for headless-suite builds, and enforced against CI workflows, VENDOR.json, and Containerfile.linux-test by scripts/check-workflows.test.ts and scripts/devmap-pin-contract.test.ts.",
-  "devmap_rev": "05d4cfc0f8ce83acfd1f00a99ff8f9ce971c974c",
-  "dc_compat_rev": "05d4cfc0f8ce83acfd1f00a99ff8f9ce971c974c",
+  "devmap_rev": "61c736a67f9673fc22d11b87dfbf7c3203df70c9",
+  "dc_compat_rev": "61c736a67f9673fc22d11b87dfbf7c3203df70c9",
   "manvi_rev": "b81734af55a1d33fcbe838697f239c5d458357c1"
 }

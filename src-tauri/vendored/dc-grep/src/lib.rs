@@ -181,10 +181,11 @@ pub const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 pub const MAX_FILE_BYTES_CEILING: u64 = 64 * 1024 * 1024;
 pub const MAX_LINE_BYTES_CEILING: usize = 64 * 1024;
 
-/// Names never searched, whatever the ignore rules say.
+/// Names never searched, whatever the ignore rules say: this one, and
+/// [`dc_proc::STATE_DIR_NAMES`] unless the caller asked for them.
 ///
-/// `.git` and `.devcouncil` are the repository's own machinery and the
-/// harness's own state; matches from either are the agent reading its own
+/// `.git` and the state folders are the repository's own machinery and the
+/// harness's own state; matches from any of them are the agent reading its own
 /// notes back to itself. They are excluded even under `include_ignored`,
 /// which is the flag for "search the build output too", not "search the
 /// session log too".
@@ -193,7 +194,19 @@ pub const MAX_LINE_BYTES_CEILING: usize = 64 * 1024;
 /// directory, and inside a git *worktree* — which is how this harness is
 /// routinely run — `.git` is a file holding a gitdir pointer. The slashed form
 /// would have walked straight past it.
-const ALWAYS_EXCLUDED: &[&str] = &[".git", ".devcouncil"];
+///
+/// Being hidden does not keep a state folder out: a `.gitignore` of `*`, `!*.*`,
+/// `!*/` admits it again. DevMap ranks from the process that has the store in
+/// there open, and opening and closing that file drops its SQLite locks.
+const ALWAYS_EXCLUDED: &str = ".git";
+
+/// The state folder `part` names, in any case.
+fn state_dir(part: &str) -> Option<&'static str> {
+    dc_proc::STATE_DIR_NAMES
+        .iter()
+        .copied()
+        .find(|name| part.eq_ignore_ascii_case(name))
+}
 
 /// Ceilings reported by `dcgrep health` so clients do not hard-code stale copies.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1027,7 +1040,7 @@ fn is_excluded_machinery_rel(rel: &str, include_devcouncil: bool) -> bool {
         if is_git_metadata_component(part) {
             return true;
         }
-        if !include_devcouncil && part.eq_ignore_ascii_case(".devcouncil") {
+        if !include_devcouncil && state_dir(part).is_some() {
             return true;
         }
         if include_devcouncil
@@ -1083,9 +1096,9 @@ fn resolve_roots_with(
                      harness's state, which this tool never reads"
                 ));
             }
-            if !include_devcouncil && part.eq_ignore_ascii_case(".devcouncil") {
+            if !include_devcouncil && let Some(name) = state_dir(part) {
                 return Err(format!(
-                    "path {requested:?} resolves into `.devcouncil`, the repository's own machinery or the \
+                    "path {requested:?} resolves into `{name}`, the repository's own machinery or the \
                      harness's state, which this tool never reads"
                 ));
             }
@@ -1164,12 +1177,12 @@ pub(crate) fn build_walker_with(
     overrides
         .case_insensitive(true)
         .map_err(|err| format!("case-insensitive internal exclusions failed: {err}"))?;
-    let excluded: &[&str] = if opts.include_devcouncil {
-        &[".git"]
+    let state_dirs: &[&str] = if opts.include_devcouncil {
+        &[]
     } else {
-        ALWAYS_EXCLUDED
+        dc_proc::STATE_DIR_NAMES
     };
-    for glob in excluded {
+    for glob in std::iter::once(&ALWAYS_EXCLUDED).chain(state_dirs) {
         // A leading `!` is an *ignore* in override syntax — the sense is
         // inverted from gitignore. Only ignores are added here, which keeps
         // `num_whitelists()` at zero; a single non-`!` glob would flip the
@@ -1224,7 +1237,7 @@ pub(crate) fn build_walker_with(
                 if name.eq_ignore_ascii_case(".git") {
                     return false;
                 }
-                if !include_devcouncil && name.eq_ignore_ascii_case(".devcouncil") {
+                if !include_devcouncil && state_dir(name).is_some() {
                     return false;
                 }
                 if include_devcouncil
