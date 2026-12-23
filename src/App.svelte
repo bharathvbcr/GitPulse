@@ -1465,11 +1465,11 @@
       if (listeners.disposed) return;
       markMainReady();
       bootCoordinator.enterPostReadyIdle();
-      void repoStore.hydrateActiveTab().then(() => {
-        if (!listeners.disposed) {
-          void repoStore.hydrateBackgroundTabs();
-        }
-      });
+      // The other tabs are scanned whatever became of the first scan.
+      void repoStore.hydrateActiveTab()
+        .catch((error) => diagnostics.warn("boot:active-tab", error))
+        .then(() => (listeners.disposed ? undefined : repoStore.hydrateBackgroundTabs()))
+        .catch((error) => diagnostics.warn("boot:background-tabs", error));
       runDeferredGitPreflight();
       if (isTauri()) {
         loadModsBoot()

@@ -613,6 +613,11 @@ describe("coalesced boot snapshot and deferred startup wiring", () => {
     expect(postReadyBody.indexOf("repoStore.hydrateActiveTab()")).toBeLessThan(
       postReadyBody.indexOf("repoStore.hydrateBackgroundTabs()"),
     );
+    // A first scan that failed is logged and does not cost the other tabs theirs.
+    expect(postReadyBody).toMatch(
+      /hydrateActiveTab\(\)\s*\.catch\(\(error\) => diagnostics\.warn\("boot:active-tab", error\)\)\s*\.then\(/,
+    );
+    expect(postReadyBody).toContain('diagnostics.warn("boot:background-tabs", error)');
     expect(postReadyBody).toContain("ensureHarnessProbed()");
     expect(postReadyBody).toContain("ensureToolsStatusProbed()");
 

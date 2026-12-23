@@ -338,6 +338,43 @@ export function createTabActions(deps: TabActionsDeps) {
     }
   }
 
+  /** Ends the active tab's boot: its deferred scan, then its secondary metadata. */
+  async function finishActiveTab(run: number): Promise<void> {
+    if (deferredActiveTab || activeHydrationPromise) {
+      await runDeferredActiveHydration();
+    }
+    if (run !== deferredHydrationRun) return;
+    const secondaryId = deferredSecondaryTabId;
+    deferredSecondaryTabId = null;
+    if (secondaryId) {
+      const activeSession = deps.getInternal().sessions[secondaryId];
+      if (
+        activeSession &&
+        deps.getInternal().workspace.activeId === secondaryId &&
+        !activeSession.error &&
+        !activeSession.trustRequired
+      ) {
+        await hydration.hydrate(
+          secondaryId,
+          activeSession.path,
+          activeSession.generation,
+          "metadata",
+        );
+        if (
+          run === deferredHydrationRun &&
+          deps.getInternal().workspace.activeId === secondaryId &&
+          deps.getInternal().sessions[secondaryId]?.generation === activeSession.generation
+        ) {
+          void hydration.fetchBranchStats?.(
+            secondaryId,
+            activeSession.path,
+            activeSession.generation,
+          );
+        }
+      }
+    }
+  }
+
   async function resolveDeferredTab(id: string): Promise<boolean> {
     if (!deferredResolveIds.has(id)) return true;
     deferredResolveIds.delete(id);
@@ -1339,39 +1376,12 @@ export function createTabActions(deps: TabActionsDeps) {
      */
     hydrateBackgroundTabs: async () => {
       const run = deferredHydrationRun;
-      if (deferredActiveTab || activeHydrationPromise) {
-        await runDeferredActiveHydration();
-      }
-      if (run !== deferredHydrationRun) return;
-      const secondaryId = deferredSecondaryTabId;
-      deferredSecondaryTabId = null;
-      if (secondaryId) {
-        const activeSession = deps.getInternal().sessions[secondaryId];
-        if (
-          activeSession &&
-          deps.getInternal().workspace.activeId === secondaryId &&
-          !activeSession.error &&
-          !activeSession.trustRequired
-        ) {
-          await hydration.hydrate(
-            secondaryId,
-            activeSession.path,
-            activeSession.generation,
-            "metadata",
-          );
-          if (
-            run === deferredHydrationRun &&
-            deps.getInternal().workspace.activeId === secondaryId &&
-            deps.getInternal().sessions[secondaryId]?.generation === activeSession.generation
-          ) {
-            void hydration.fetchBranchStats?.(
-              secondaryId,
-              activeSession.path,
-              activeSession.generation,
-            );
-          }
-        }
-      }
+      // A failed active tab must not cost the queued tabs their scan. It is
+      // thrown again after them, for the caller to log.
+      const [activeTab] = await Promise.allSettled([finishActiveTab(run)]);
+      const reportActiveTab = () => {
+        if (activeTab.status === "rejected") throw activeTab.reason;
+      };
       if (run !== deferredHydrationRun) return;
       const ids = [...deferredBackgroundQueue];
       deferredBackgroundQueue.clear();
@@ -1455,7 +1465,7 @@ export function createTabActions(deps: TabActionsDeps) {
       }
 
       if (run !== deferredHydrationRun) return;
-      if (ids.length === 0) return;
+      if (ids.length === 0) return reportActiveTab();
       await mapItems(ids, DEFAULT_FAN_OUT, async (id) => {
         if (run !== deferredHydrationRun) return;
         const session = deps.getInternal().sessions[id];
@@ -1489,6 +1499,7 @@ export function createTabActions(deps: TabActionsDeps) {
         }
       });
       statusPoller.ensure();
+      reportActiveTab();
     },
     targetForPath: async (
       rawPath: string,
