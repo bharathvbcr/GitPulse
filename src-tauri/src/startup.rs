@@ -268,6 +268,9 @@ where
             "session ledger startup maintenance flush did not start: {error}"
         );
     }
+
+    // 11. Git hook folders of an earlier build, or ones that are gone.
+    crate::hooks::pre_push::settle_hooks_folders_in_background();
 }
 
 #[cfg(test)]

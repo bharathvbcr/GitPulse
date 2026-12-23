@@ -695,7 +695,7 @@ pub(crate) fn launch_collision_plan(
 }
 
 /// Environment variable carrying the materialized runtime shim directory
-/// (`<runtime-dir>/waylode-hooks/<repo-hash>`) from collision-gate setup into
+/// (`<state-dir>/waylode-hooks/<repo-hash>`) from collision-gate setup into
 /// `terminal::spawn_at_with_isolation`, which attaches it session-scoped via
 /// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` after
 /// `normalize_task_environment` and merged with any isolation `GIT_CONFIG_*` entries.
@@ -718,7 +718,7 @@ pub(crate) fn merge_env_overrides(
 }
 
 /// Applies non-CLI collision-guard wiring for `provider` in `trusted_repo`
-/// (materializing the runtime shim directory under `path_layout::runtime_dir()`
+/// (materializing the shim directory under `path_layout::state_dir()`
 /// when required by the provider's transport) and returns the environment
 /// overrides to attach to the launch.
 ///
@@ -4260,8 +4260,9 @@ mod hook_launch_tests {
         }
 
         // Applying the gate for Codex materializes the shim directory under
-        // `path_layout::runtime_dir()` (leaving `<git-common-dir>/waylode-hooks`
+        // `path_layout::state_dir()` (leaving `<git-common-dir>/waylode-hooks`
         // uncreated) and returns `WAYLODE_COLLISION_HOOKS_PATH`.
+        let _serial = crate::test_support::env::env_serial();
         let repo = crate::test_support::git_repo();
         let trusted = crate::repository_trust::TrustedRepoRoot::require(repo.path()).unwrap();
         let env = super::apply_provider_collision_gate("codex", &trusted, Some(Path::new(HOOK)));

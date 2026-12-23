@@ -1155,7 +1155,7 @@ mod preflight_tests {
             );
         }
 
-        // Neither `.git/waylode-hooks` nor runtime shim directory may be created.
+        // Neither `.git/waylode-hooks` nor shim directory may be created.
         assert!(
             !crate::hooks::pre_push::legacy_shim_hooks_dir(untrusted.path())
                 .unwrap()
@@ -1166,7 +1166,7 @@ mod preflight_tests {
             !crate::hooks::pre_push::shim_hooks_dir(untrusted.path())
                 .unwrap()
                 .exists(),
-            "untrusted launch must not create runtime shim directory"
+            "untrusted launch must not create the shim directory"
         );
 
         // Plain non-Git shell launches remain ungated by repository trust.
