@@ -468,29 +468,39 @@ mod marked {
         });
     }
 
+    /// A branch `lane` with a commit of its own, and an `integ` beside `main`
+    /// that may take a landing nobody verified.
+    fn lane_to_land(root: &Path) {
+        git(root, &["branch", "integ"]);
+        git(root, &["switch", "-q", "-c", "lane"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(root, &["add", "a.txt"]);
+        git(root, &["commit", "-q", "-m", "a"]);
+        git(root, &["switch", "-q", "main"]);
+    }
+
+    fn land_unverified(repo: &str, target: &str) -> Value {
+        handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo, "target_branch": target,
+                "lanes": [{ "branch": "lane", "verify_in_scratch": false }],
+                "remove_worktrees": true,
+            }),
+        )
+        .unwrap()
+    }
+
     /// A landed batch deletes its branches with `branch -D`, which Manvi gets as
     /// anyone's words; the backup before it is Waylode's own command.
     #[test]
     fn deleting_a_landed_branch_reaches_manvi_as_plain_words() {
         let serial = test_serial();
         let (dir, repo) = trusted_git_repo();
-        let root = dir.path();
-        git(root, &["switch", "-q", "-c", "lane"]);
-        std::fs::write(root.join("a.txt"), "a\n").unwrap();
-        git(root, &["add", "a.txt"]);
-        git(root, &["commit", "-q", "-m", "a"]);
-        git(root, &["switch", "-q", "main"]);
+        lane_to_land(dir.path());
         let harness = tempfile::tempdir().unwrap();
         let _binary = bind_test_binary(&serial, recorder(harness.path(), HOST_ACTION));
-        let answer = handle_tool_call(
-            "waylode_worktree_merge_batch",
-            &json!({
-                "repo_path": repo, "target_branch": "main",
-                "lanes": [{ "branch": "lane", "verify_in_scratch": false }],
-                "remove_worktrees": true,
-            }),
-        )
-        .unwrap();
+        let answer = land_unverified(&repo, "integ");
         let sent = requests(harness.path());
         let of = |start: &str| {
             sent.iter()
@@ -501,6 +511,30 @@ mod marked {
         assert!(of("git update-ref refs/gitpulse/backups/lane-")
             .get("host_argv")
             .is_some());
+    }
+
+    /// Being Waylode's own command lifts no rule of Waylode's: a harness that
+    /// allows everything still leaves `main` to verified landings.
+    #[test]
+    fn a_marked_landing_on_main_still_has_to_be_verified() {
+        let serial = test_serial();
+        let (dir, repo) = trusted_git_repo();
+        let root = dir.path();
+        lane_to_land(root);
+        let before = git(root, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+        let harness = tempfile::tempdir().unwrap();
+        let _binary = bind_test_binary(&serial, recorder(harness.path(), HOST_ACTION));
+        let answer = land_unverified(&repo, "main");
+        assert_eq!(answer["ok"], json!(false), "{answer}");
+        assert!(
+            answer.to_string().contains("verify_in_scratch is required"),
+            "{answer}"
+        );
+        assert_eq!(
+            git(root, &["for-each-ref", "--format=%(refname) %(objectname)"]),
+            before
+        );
+        assert!(!root.join("a.txt").exists());
     }
 
     /// Every tool with a `force` of its own: the request carries no words, and
