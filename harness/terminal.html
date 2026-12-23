@@ -549,6 +549,54 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       /** True once `predicate` holds, false when it does not within `ms`. */
       const settled = async (predicate, ms) => { for (const end = performance.now() + ms; !predicate() && performance.now() < end;) await wait(40); return !!predicate(); };
 
+      /**
+       * What xterm's WebGL renderer shows of a screen that is known: text in the left half of lines 2 and 4, and
+       * nothing else. Read from the canvas on the page in the task that drew it, since it is not kept for longer.
+       */
+      async function pictureOf(pane) {
+        const canvas = [...pane.querySelectorAll(".xterm-screen canvas")].find((one) => ![...one.classList].some((name) => name.endsWith("-layer")));
+        const [cols, rows] = (pane.getAttribute("data-grid") ?? pane.querySelector("[data-grid]")?.getAttribute("data-grid") ?? "0x0").split("x").map(Number);
+        const seen = { right: false, draws: 0, grid: [cols, rows], canvas: canvas && [canvas.width, canvas.height] };
+        if (!canvas || !cols || !rows) return seen;
+        const half = Math.floor(cols / 2), text = "M".repeat(half - 1);
+        const read = (gl) => {
+          const { drawingBufferWidth: w, drawingBufferHeight: h } = gl, cellH = h / rows, pixels = new Uint8Array(w * h * 4);
+          gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+          // Rows are read from the bottom. The background is what the middle of the empty third line has.
+          const at = (x, y) => ((h - 1 - y) * w + x) * 4, empty = at(w >> 2, Math.floor(2.5 * cellH));
+          const ink = (from, to, left, right) => {
+            let count = 0, all = 0;
+            for (let y = Math.ceil(from * cellH); y < Math.floor(to * cellH); y += 1) for (let x = Math.ceil(left * w); x < Math.floor(right * w); x += 1) {
+              const i = at(x, y);
+              all += 1;
+              if (Math.abs(pixels[i] - pixels[empty]) + Math.abs(pixels[i + 1] - pixels[empty + 1]) + Math.abs(pixels[i + 2] - pixels[empty + 2]) + Math.abs(pixels[i + 3] - pixels[empty + 3]) > 60) count += 1;
+            }
+            return Math.round((1000 * count) / all) / 1000;
+          };
+          Object.assign(seen, { text: [ink(1, 2, 0, 0.45), ink(3, 4, 0, 0.45)], beside: ink(1, 4, 0.55, 1), between: ink(2, 3, 0, 1), below: ink(4, rows, 0, 1) });
+          const box = canvas.getBoundingClientRect(), around = pane.getBoundingClientRect();
+          seen.onScreen = canvas.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && box.width > 100 && box.height > 100 && box.left >= around.left - 1 && box.right <= around.right + 1;
+          seen.right = seen.onScreen && seen.text.every((share) => share > 0.05) && seen.beside === 0 && seen.between === 0 && seen.below === 0;
+        };
+        const drawElements = WebGL2RenderingContext.prototype.drawElementsInstanced;
+        let asked = false;
+        WebGL2RenderingContext.prototype.drawElementsInstanced = function (...args) {
+          drawElements.apply(this, args);
+          if (this.canvas !== canvas) return;
+          seen.draws += 1;
+          // Once the task's last draw is done, and still in that task.
+          if (!asked) { asked = true; queueMicrotask(() => { asked = false; read(this); }); }
+        };
+        try {
+          for (const id of sessions.keys()) await output(id, `\x1b[?1049h\x1b[?25l\x1b[2J\x1b[2;1H${text}\x1b[4;1H${text}`);
+          await settled(() => seen.right, 10_000);
+        } finally {
+          WebGL2RenderingContext.prototype.drawElementsInstanced = drawElements;
+          for (const id of sessions.keys()) await output(id, "\x1b[?25h\x1b[?1049l");
+        }
+        return { ...seen };
+      }
+
       async function runChecks() {
         const { results, check, stopped } = createChecks();
         try {
@@ -571,9 +619,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             if (canvasGl) {
               await settled(() => pane.dataset.renderer === "webgl", 5000);
               check("which draws with the WebGL there is", () => pane.dataset.renderer === "webgl", () => pane.dataset.renderer);
+              const seen = await pictureOf(pane);
+              check("and what is printed is seen: ink where there is text, none beside it, below it and in an empty line", () => seen.right, () => JSON.stringify(seen));
               interfaceStore.setTerminalGpu(false);
               await settled(printed, 5000);
-              report.skipped.push("the standard engine's GPU drawing in the state of this run (its rows cannot be read)");
+              report.skipped.push(`the standard engine's GPU drawing in the rest of this run, whose rows cannot be read (its picture was right: ${JSON.stringify(seen)})`);
             }
             check("and has the output on screen", () => pane.dataset.renderer === (canvasGl ? "dom" : "lost") && printed(), () => JSON.stringify([pane.dataset.renderer, rows().slice(-4)]));
             check("Settings says that the Rust engine was not used, and why", () => /The Rust engine was not used: .*(WebGL|graphics card)/.test(describeTerminalEngines(get(terminalEngineStatus)) ?? "") && rustTerminalRefusal() !== null, () => describeTerminalEngines(get(terminalEngineStatus)));
