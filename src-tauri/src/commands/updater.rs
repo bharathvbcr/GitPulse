@@ -545,6 +545,7 @@ pub async fn cmd_updater_apply(
 
 #[tauri::command(async)]
 pub async fn cmd_updater_rollback(app: tauri::AppHandle) -> Result<RollbackOutcome, IpcError> {
+    require_in_place_updates(current_install_kind())?;
     let current_channel = load_channel().unwrap_or(ReleaseChannel::OssStable);
     let rolling_event = updater_session().transition(
         UpdaterSessionPhase::RollingBack,
@@ -716,6 +717,28 @@ mod tests {
             assert!(require_in_place_updates(kind).is_err(), "{method}");
         }
         assert!(require_in_place_updates(InstallKind::LinuxHeadlessSuite).is_ok());
+    }
+
+    /// The kinds are above; this is that each command which changes installed
+    /// files asks, before it reports a phase or reads the staging folder.
+    #[test]
+    fn staging_applying_and_rolling_back_ask_for_the_install_kind_first() {
+        let source = include_str!("updater.rs");
+        for command in [
+            "cmd_updater_download_and_stage",
+            "cmd_updater_apply",
+            "cmd_updater_rollback",
+        ] {
+            let (_, body) = source
+                .split_once(&format!("pub async fn {command}("))
+                .expect(command);
+            let body = body.split("\n}\n").next().unwrap();
+            let asked = body.find("require_in_place_updates(").expect(command);
+            for later in ["transition(", "default_staging_dir(", "off_thread("] {
+                let at = body.find(later).unwrap_or(body.len());
+                assert!(asked < at, "{command}: {later} comes first");
+            }
+        }
     }
 
     #[test]
