@@ -3374,10 +3374,13 @@ pub(crate) fn judge_command(lane: harness::Lane, cwd: &str, command: &str) -> Sc
                     },
                 };
             }
-            harness::check_command_in_scope(lane, &root.to_string_lossy(), command)
+            harness::check_command_in_scope_from(lane, &root.to_string_lossy(), cwd, command)
         }
+        // Outside a repository the line can still name one.
         None => ScopedVerdict {
-            verdict: harness::policy::check_command_on(lane, cwd, command, None, &[]),
+            verdict: harness::branch_protection::gate_shell_command(cwd, command).unwrap_or_else(
+                || harness::policy::check_command_on(lane, cwd, command, None, &[]),
+            ),
             bound: false,
             unscoped: None,
         },
@@ -9706,6 +9709,38 @@ mod tests {
             "operand.unverifiable hint must name judged readers: {op_ctx}"
         );
         assert!(!op_ctx.contains(".."), "{op_ctx}");
+    }
+
+    #[test]
+    fn a_protected_branch_is_found_from_a_subfolder_and_from_outside() {
+        let base = tempfile::tempdir().unwrap();
+        for name in ["one", "two"] {
+            let repo = base.path().join(name);
+            std::fs::create_dir_all(repo.join("sub")).unwrap();
+            crate::test_support::git_in(&repo, &["init", "-q"]);
+            std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+            std::fs::write(
+                repo.join(".waylode/ci.toml"),
+                format!("[land_queue]\nprotected_branches = [\"{name}\"]\n"),
+            )
+            .unwrap();
+        }
+        for (from, line) in [
+            ("one/sub", "cd ../../two && git branch -D two"),
+            ("one/sub", "cd .. && git branch -D one"),
+            ("one/sub", "git branch -D one"),
+            ("", "cd two && git branch -D two"),
+            ("", "git -C one branch -D one"),
+        ] {
+            let cwd = base.path().join(from);
+            let judged = judge_command(harness::Lane::Shared, &cwd.to_string_lossy(), line);
+            assert_eq!(judged.verdict.rule, "branch.protected", "{from}: {line}");
+            assert!(
+                judged.verdict.reason.contains("it is protected by"),
+                "{from}: {line}: {}",
+                judged.verdict.reason
+            );
+        }
     }
 
     #[cfg(unix)]

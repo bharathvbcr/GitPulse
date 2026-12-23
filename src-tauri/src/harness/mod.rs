@@ -271,6 +271,17 @@ fn judge_marked(
 /// `hooks::serve_gate`). It is the one body both run, so they cannot disagree
 /// about what a scope is.
 pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str) -> ScopedVerdict {
+    check_command_in_scope_from(lane, repo_path, repo_path, command)
+}
+
+/// [`check_command_in_scope`] for a shell that stands in `cwd`, a folder of the
+/// checkout: a relative `cd` on the line starts there.
+pub(crate) fn check_command_in_scope_from(
+    lane: Lane,
+    repo_path: &str,
+    cwd: &str,
+    command: &str,
+) -> ScopedVerdict {
     if let Some(protected) = command_protected_write_target(repo_path, command) {
         return ScopedVerdict {
             bound: false,
@@ -278,7 +289,7 @@ pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str)
             verdict: protected_agent_write_verdict(command, &protected),
         };
     }
-    if let Some(refused) = branch_protection::gate_shell_command(repo_path, command) {
+    if let Some(refused) = branch_protection::gate_shell_command(cwd, command) {
         return ScopedVerdict {
             bound: false,
             unscoped: None,
@@ -892,9 +903,10 @@ fn command_position(tokens: &[ShellToken<'_>]) -> usize {
             at += 2;
             continue;
         }
-        if !tok.quoted
-            && (is_assignment_word(&tok.text)
-                || matches!(
+        // By what is written: in `NAME="a b"` the name stands outside the quotes.
+        if is_assignment_word(tok.raw)
+            || (!tok.quoted
+                && matches!(
                     tok.text.as_str(),
                     "if" | "elif"
                         | "while"
