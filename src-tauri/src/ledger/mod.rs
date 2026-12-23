@@ -8084,8 +8084,7 @@ mod tests {
                 }),
                 ("file view", &|| {
                     let refused = GitReader::get_file_blob(&repo, FILE, None)
-                        .err()
-                        .expect("a database is not shown");
+                        .expect_err("a database is not shown");
                     assert!(format!("{refused:?}").contains("database file"));
                 }),
                 ("diff", &|| {
