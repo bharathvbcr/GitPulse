@@ -12,13 +12,14 @@ import type { ResetPreview } from "./types";
 
 const state = {
   currentPath: "/r/a" as string | null,
-  status: [] as Array<{ path: string }>,
   branches: [
     { name: "main", is_current: true, is_remote: false },
     { name: "feat/old", is_current: false, is_remote: false },
     { name: "origin/main", is_current: false, is_remote: true },
   ],
 };
+/** What `cmd_get_status` answers. */
+let statuses: Array<{ path: string }> = [];
 const order: string[] = [];
 const createBranch = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const forceMoveBranch = vi.fn(async (..._args: unknown[]) => ({
@@ -46,6 +47,7 @@ let preview: ResetPreview;
 let previewError: Error | null = null;
 const invoke = vi.fn(async (cmd: string, _args: unknown) => {
   order.push(cmd);
+  if (cmd === "cmd_get_status") return statuses;
   if (previewError) throw previewError;
   return preview;
 });
@@ -93,7 +95,7 @@ const TARGET = "b".repeat(40);
 
 beforeEach(() => {
   state.currentPath = "/r/a";
-  state.status = [];
+  statuses = [];
   state.branches = [
     { name: "main", is_current: true, is_remote: false },
     { name: "feat/old", is_current: false, is_remote: false },
@@ -222,7 +224,7 @@ describe("resetKeepTo", () => {
 describe("restoreFileFromCommitAction", () => {
   it("restores a clean file immediately without prompting and captures target first", async () => {
     expect(await restoreFileFromCommitAction(OID, "src/app.ts", false)).toBe(true);
-    expect(order).toEqual(["capture"]);
+    expect(order).toEqual(["capture", "cmd_get_status"]);
     expect(askConfirm).not.toHaveBeenCalled();
     expect(restoreFileFromCommit).toHaveBeenCalledWith(OID, "src/app.ts", false, {
       tabId: "tab-a",
@@ -232,9 +234,9 @@ describe("restoreFileFromCommitAction", () => {
   });
 
   it("prompts before overwriting a dirty file and holds the captured target across confirm", async () => {
-    state.status = [{ path: "src/app.ts" }];
+    statuses = [{ path: "src/app.ts" }];
     expect(await restoreFileFromCommitAction(OID, "src/app.ts", true)).toBe(true);
-    expect(order).toEqual(["capture", "askConfirm"]);
+    expect(order).toEqual(["capture", "cmd_get_status", "askConfirm"]);
     const confirm = askConfirm.mock.calls[0]![0] as { message: string; destructive: boolean };
     expect(confirm.destructive).toBe(true);
     expect(confirm.message).toContain("src/app.ts");
@@ -247,7 +249,7 @@ describe("restoreFileFromCommitAction", () => {
   });
 
   it("aborts without invoking restore when dirty-file confirmation is declined", async () => {
-    state.status = [{ path: "src/app.ts" }];
+    statuses = [{ path: "src/app.ts" }];
     confirmAnswer = false;
     expect(await restoreFileFromCommitAction(OID, "src/app.ts", false)).toBe(false);
     expect(askConfirm).toHaveBeenCalledTimes(1);
