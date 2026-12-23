@@ -144,6 +144,17 @@ currently off screen, and the board refuses to hide its last column. When tasks 
 hidden repositories are excluded, the notification banner explicitly names which
 repository is hidden.
 
+**Run in waves**, under **Suggest next** on a repository board, starts the top suggested tasks, verifies
+each one when its agent is done, merges the ones that pass and then takes the
+next ones (`WavePanel.svelte`, `waveLaunch.ts`). A wave goes on while Waylode is
+open, also with the window hidden. If Waylode closes in the middle of one,
+**Suggest next** shows it the next time: its tasks, the phase each was in, and the branch
+and commit each is at now. Nothing starts or merges until you choose. **Resume**
+goes on where the wave stopped and verifies every finished task again, at its
+current commit, before anything is merged. **Stop** ends the wave and keeps the
+branches and worktrees. A wave whose record can't be read is shown as well, with
+**Stop** only.
+
 **Inbox** opens the attention notification drawer (`AttentionInbox.svelte`,
 `attentionDismiss.ts`). Each notice row offers **Open** and **Dismiss**; a
 dismissed notice leaves **Active** and **Unread** while remaining under **All**,

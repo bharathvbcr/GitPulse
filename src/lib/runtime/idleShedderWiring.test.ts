@@ -324,6 +324,7 @@ describe("idleShedderWiring", () => {
     const { timers } = fakeClock();
     const host = fakeHost();
     let gitCount = 1;
+    let wave = false;
     let saves = 0;
     let drafts = false;
     let modal = false;
@@ -339,6 +340,7 @@ describe("idleShedderWiring", () => {
       win: host.win,
       timers,
       gitMutationCount: () => gitCount,
+      waveRunning: () => wave,
       pendingFileSaves: () => saves,
       hasUnsavedDrafts: () => drafts,
       hasOpenModal: () => modal,
@@ -362,6 +364,11 @@ describe("idleShedderWiring", () => {
     expect(get(shedder.metrics).lastDeferReason).toBe("Git action in progress");
 
     gitCount = 0;
+    wave = true;
+    expect(await shedder.tryHibernateNow()).toBe(false);
+    expect(get(shedder.metrics).lastDeferReason).toBe("A wave is running");
+
+    wave = false;
     saves = 2;
     expect(await shedder.tryHibernateNow()).toBe(false);
     expect(get(shedder.metrics).lastDeferReason).toBe("Editor file save in progress");

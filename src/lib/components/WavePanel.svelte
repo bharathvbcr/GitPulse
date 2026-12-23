@@ -8,14 +8,17 @@
   import { getRepository } from "../workbench/client";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { priorityLabel } from "../workbench/taskOrganize";
-  import { beginWave, currentWave, resumeActiveWave } from "../workbench/waveHost";
+  import { plural } from "../format";
+  import { beginWave, currentWave, leftoverWave, resumeLeftover, stopLeftover, stopUnreadable, type LeftoverWave } from "../workbench/waveHost";
+  import type { UnreadableWave } from "../workbench/waveStore";
   import { DEFAULT_WAVES, DEFAULT_WAVE_SIZE, MAX_WAVES, MAX_WAVE_SIZE, clampWaveSize, clampWaves, type MemberPhase, type WaveRecord, type WaveRunner } from "../workbench/waveLaunch";
 
   /**
    * Run the board in waves: launch the top N suggested tasks, wait for each to
    * be verified, merge the passing ones one at a time, then launch the next N.
    * It only drives `waveHost`; the wave itself outlives this panel (closing
-   * it does not stop it) and survives a restart on the cards it is working on.
+   * it does not stop it). A wave a restart left on the cards it was working on
+   * waits here: it goes on when the person presses Resume, and not before.
    */
   interface Props {
     repositoryId: string | null;
@@ -32,6 +35,10 @@
   let record = $state<WaveRecord | null>(currentWave()?.record() ?? null);
   let error = $state("");
   let partial = $state(false);
+  /** A wave the board says is running that nothing here runs: only shown, until the person answers. */
+  let left = $state<LeftoverWave | null>(null);
+  /** Cards marked with a wave whose record cannot be read: it can be stopped, not resumed. */
+  let unreadable = $state<readonly UnreadableWave[]>([]);
   let busy = $state(false);
   /** A stop was pressed and the wave has not settled: a merge in flight is let finish first. */
   let stopping = $state(false);
@@ -47,6 +54,8 @@
   }
 
   const running = $derived(record?.state === "running");
+  /** Something was left running and the person has not answered for it yet. */
+  const waiting = $derived(left !== null || unreadable.length > 0);
   /** The wave on screen belongs to another repository than the board being looked at. */
   const foreign = $derived(record !== null && record.repositoryId !== repositoryId);
   const nameOf = (id: string | null) => (id ? names[id] ?? id : "no repository");
@@ -60,7 +69,12 @@
 
   function watch(next: WaveRunner) {
     runner = next; record = next.record();
-    void next.finished.then((done) => { if (!disposed && runner === next) record = done; });
+    void next.finished.then((done) => {
+      if (disposed || runner !== next) return;
+      record = done;
+      // Its last word may not have reached the cards, which then still say it is running.
+      if (done.state === "failed") void look();
+    });
   }
 
   $effect(() => {
@@ -83,25 +97,55 @@
   $effect(() => {
     if (repositoryId) learnName(repositoryId);
     if (record) learnName(record.repositoryId);
+    if (left) learnName(left.record.repositoryId);
   });
 
-  onMount(async () => {
-    if (runner) { watch(runner); return; }
+  /** Reads what a restart left; starts nothing. */
+  async function look() {
     try {
-      const found = await resumeActiveWave();
+      const found = await leftoverWave();
       if (disposed) return;
       partial = !found.complete;
-      if (found.runner) watch(found.runner);
-    } catch (cause) { if (!disposed) error = failure("resume", "a wave left running", cause); }
+      left = found.left; unreadable = found.unreadable;
+      // Another panel may have started or resumed the wave that runs now.
+      const now = currentWave();
+      if (now && now !== runner) watch(now);
+    } catch (cause) { if (!disposed) error = failure("look for", "a wave left running", cause); }
+  }
+
+  onMount(() => {
+    if (runner) watch(runner);
+    void look();
   });
   onDestroy(() => { disposed = true; });
 
   async function start() {
-    if (!repositoryId || busy || running) return;
+    if (!repositoryId || busy || running || waiting) return;
     busy = true; error = "";
     try { watch(await beginWave({ repositoryId, n: clampWaveSize(size), waves: clampWaves(waves), acceptUnchecked, ...(overridePreflight ? { overridePreflight: true } : {}), ...(maxPriority === "all" ? {} : { maxPriority }) })); }
     catch (cause) { if (!disposed) error = failure("start", "the wave", cause); }
     finally { if (!disposed) busy = false; }
+  }
+  async function resume() {
+    if (!left || busy || running) return;
+    busy = true; error = "";
+    try { watch(await resumeLeftover(left)); left = null; }
+    catch (cause) { if (!disposed) { error = failure("resume", "the wave", cause); await look(); } }
+    finally { if (!disposed) busy = false; }
+  }
+  async function stopLeft() {
+    if (!left || busy) return;
+    busy = true; error = "";
+    try { await stopLeftover(left); }
+    catch (cause) { if (!disposed) error = failure("stop", "the wave", cause); }
+    finally { if (!disposed) { await look(); busy = false; } }
+  }
+  async function clear() {
+    if (busy || unreadable.length === 0) return;
+    busy = true; error = "";
+    try { await stopUnreadable(unreadable); }
+    catch (cause) { if (!disposed) error = failure("stop", "the wave", cause); }
+    finally { if (!disposed) { await look(); busy = false; } }
   }
   async function stop() {
     if (!runner || busy) return;
@@ -134,13 +178,43 @@
     {#if running}
       <button type="button" class="gp-btn" data-size="sm" onclick={() => void stop()} disabled={busy} data-testid="wave-stop">Stop</button>
     {:else}
-      <button type="button" class="gp-btn" data-variant="primary" data-size="sm" onclick={() => void start()} disabled={busy || !repositoryId} title={repositoryId ? "Run the top suggested tasks, verify, merge the passing ones, then the next." : "Choose a repository board: a wave runs in one repository."} data-testid="wave-start">{busy ? "Starting…" : "Start"}</button>
+      <button type="button" class="gp-btn" data-variant="primary" data-size="sm" onclick={() => void start()} disabled={busy || !repositoryId || waiting} title={waiting ? "A wave was left running. Answer for it first." : repositoryId ? "Run the top suggested tasks, verify, merge the passing ones, then the next." : "Choose a repository board: a wave runs in one repository."} data-testid="wave-start">{busy ? "Starting…" : "Start"}</button>
     {/if}
   </div>
   <p class="note" data-testid="wave-priority">Asks for {maxPriority === "all" ? "tasks of any priority" : `tasks at priority ${priorityLabel(maxPriority)} or higher`}, as Suggest next does.</p>
   {#if stopping && record?.members.some((m) => m.phase === "merging" || m.phase === "verifying_merge")}<p class="note" role="status" data-testid="wave-stopping">Stopping after the current merge: it finishes or rolls back first, and nothing else is launched or merged.</p>{/if}
   {#if error}<p class="note" role="alert" data-testid="wave-error">{error}</p>{/if}
   {#if partial}<p class="note" role="status" data-testid="wave-partial">Not every task was read while looking for a wave left running, so none being shown is not proof there is none.</p>{/if}
+  {#if left}
+    <div class="left" data-testid="wave-left" role="group" aria-label="A wave was left running">
+      <p class="note strong" role="status">A wave was left running in {nameOf(left.record.repositoryId)}</p>
+      <p class="note">Waylode starts and merges nothing until you choose. <strong>Resume</strong> goes on where it stopped: tasks that had not started are started, each finished task is verified again at the commit it is at now, and the ones that pass are merged{left.record.batchesLeft > 0 ? `, and ${plural(left.record.batchesLeft, "more batch", "more batches")} of up to ${plural(left.record.n, "task")} follow` : ""}. <strong>Stop</strong> ends the wave and keeps the branches and worktrees. Nothing is pushed.</p>
+      {#if left.record.acceptUnchecked}<p class="note" data-testid="wave-left-unchecked">Allow unchecked ranking was on for this wave and stays on.</p>{/if}
+      <ul class="members">
+        {#each left.members as member (member.taskId)}
+          <li data-testid="wave-left-member" data-phase={member.phase}>
+            <span class="title">{member.title}</span>
+            <span class="phase">Was: {LABELS[member.phase]}</span>
+            {#if member.head}<span class="detail"><code>{member.branch ?? "no branch"}</code> at <code title={member.head}>{member.head.slice(0, 12)}</code></span>{:else}<span class="detail">{member.note}</span>{/if}
+          </li>
+        {/each}
+      </ul>
+      <div class="actions">
+        <button type="button" class="gp-btn" data-variant="primary" data-size="sm" onclick={() => void resume()} disabled={busy} data-testid="wave-left-resume">Resume</button>
+        <button type="button" class="gp-btn" data-size="sm" onclick={() => void stopLeft()} disabled={busy} data-testid="wave-left-stop">Stop</button>
+      </div>
+    </div>
+  {/if}
+  {#if unreadable.length > 0}
+    <div class="left" data-testid="wave-unreadable" role="group" aria-label="A wave was left running and can't be resumed">
+      <p class="note strong" role="status">A wave was left running and can't be resumed</p>
+      <p class="note">Waylode can't read what it kept about the wave on {unreadable.length === 1 ? "this task" : "these tasks"}, so nothing starts or merges for it. <strong>Stop</strong> takes the wave's mark off and keeps the branches and worktrees.</p>
+      <ul class="members">
+        {#each unreadable as card (card.taskId)}<li data-testid="wave-unreadable-card"><span class="title">{card.title}</span></li>{/each}
+      </ul>
+      <div class="actions"><button type="button" class="gp-btn" data-size="sm" onclick={() => void clear()} disabled={busy} data-testid="wave-unreadable-stop">Stop</button></div>
+    </div>
+  {/if}
   {#if record && foreign}
     <p class="note" role="status" data-testid="wave-foreign">A wave {running ? "is running" : "ran"} in {nameOf(record.repositoryId)}, not in {nameOf(repositoryId)}. Open that repository's board to follow it{running ? " or stop it here" : ""}.</p>
   {:else if record}
@@ -165,6 +239,9 @@
   input{width:52px}
   .repo{font-weight:400;color:rgb(var(--c-text-muted))}
   .note{font-size:var(--text-meta);margin:0;color:rgb(var(--c-text-muted))}
+  .left{display:flex;flex-direction:column;gap:8px}
+  .strong{font-weight:600;color:rgb(var(--c-text))}
+  .actions{display:flex;gap:8px}
   .members{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
   .members li{display:flex;flex-wrap:wrap;gap:4px 8px;align-items:baseline;font-size:var(--text-xs)}
   .title{font-weight:500;overflow-wrap:anywhere}

@@ -29,8 +29,9 @@ import { checkoutCandidates, normalizeCheckout, preferredCheckout } from "./task
 import { startPreparedAttempt } from "./taskTerminal";
 import { getVerification, runVerification } from "./verification";
 import { supportsManaged } from "./vocabulary";
-import { createWavePersister, findActiveWave, type WaveTaskApi } from "./waveStore";
-import { resumeWave, startWave, type CandidatePreflight, type Held, type HeldRead, type RunRead, type Suggestion, type WaveDeps, type WaveRunner } from "./waveLaunch";
+import { trackWave } from "./waveActivity";
+import { clearUnreadable, createWavePersister, encodeWave, endWave, findActiveWave, type UnreadableWave, type WaveTaskApi } from "./waveStore";
+import { resumeWave, startWave, stoppedWave, type CandidatePreflight, type Held, type HeldRead, type MemberPhase, type RunRead, type Suggestion, type WaveDeps, type WaveMember, type WaveRecord, type WaveRunner } from "./waveLaunch";
 import type { TaskSuggestions } from "./client";
 import { describeError } from "../ui/copy/describeFailure";
 
@@ -83,6 +84,11 @@ async function checkoutFor(repositoryId: string): Promise<string> {
   const path = normalizeCheckout(preferredCheckout(checkoutCandidates(repositoryId, [repository], tabs, { caseInsensitive: isCaseInsensitiveFs() })));
   if (!path) throw new Error("No working checkout of this repository is open, so a wave has nowhere to start from.");
   return path;
+}
+
+/** The repository's worktrees with the branch and commit each is at; nothing else is counted. */
+function worktreesOf(checkout: string): Promise<WorktreeInfo[]> {
+  return invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: checkout, depth: "listing" });
 }
 
 /** Ends the wait, not the read, when the wave is stopped; reads that normally answer at once carry no deadline of their own. */
@@ -263,7 +269,7 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
       const opts = { caseInsensitive: isCaseInsensitiveFs() };
       const key = identityKey(cwd, opts);
       // The head is all this reads, and the listing alone carries it.
-      const own = (await stoppable(invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: checkout, depth: "listing" }), signal)).find((entry) => identityKey(entry.path, opts) === key);
+      const own = (await stoppable(worktreesOf(checkout), signal)).find((entry) => identityKey(entry.path, opts) === key);
       if (!own) throw new Error(`${cwd} is no longer a worktree of the repository.`);
       return own.head;
     },
@@ -321,29 +327,128 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
 
 /** The one wave this window is running. A second never starts beside it: two would race for the same suggestions and checkouts. */
 let current: WaveRunner | null = null;
+/** The start, resume or stop that is on its way: a second click must not cross it. */
+let answering: Promise<unknown> | null = null;
+/** How many there have been, for a look that must notice one that came and went. */
+let answers = 0;
+
+const isRunning = () => current?.record().state === "running";
+trackWave(isRunning);
 
 export function currentWave(): WaveRunner | null {
   return current;
 }
 
-function adopt(runner: WaveRunner): WaveRunner {
-  current = runner;
-  return runner;
+/** Runs `act` when no wave runs here and nothing else is being answered, and keeps both so until it is done. */
+async function alone<T>(refusal: string, act: () => Promise<T>): Promise<T> {
+  if (answering || isRunning()) throw new Error(refusal);
+  const acting = act();
+  answering = acting; answers += 1;
+  try { return await acting; } finally { answering = null; }
 }
 
-export async function beginWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; overridePreflight?: boolean; maxPriority?: number }): Promise<WaveRunner> {
-  if (current?.record().state === "running") throw new Error("A wave is already running. Stop it before starting another.");
-  const found = await findActiveWave(taskApi);
-  if (found.record) throw new Error("A wave from before a restart is still marked running on the board. Resume or stop it before starting another.");
-  if (!found.complete) throw new Error("The board couldn't be read far enough to be sure no other wave is running, so none was started.");
-  return adopt(await startWave(input, await waveDeps(input.repositoryId, createWavePersister(taskApi), input.maxPriority, input.overridePreflight === true)));
+/** The only way a wave comes to run in this window. Both callers are answers to a click. */
+function begin(start: () => Promise<WaveRunner>): Promise<WaveRunner> {
+  return alone("A wave is already running. Stop it before starting another.", async () => (current = await start()));
 }
 
-/** Continues the wave a restart left running. `complete` false means some cards could not be read, so no wave found is not proof of none. */
-export async function resumeActiveWave(): Promise<{ runner: WaveRunner | null; complete: boolean }> {
-  if (current) return { runner: current, complete: true };
-  const found = await findActiveWave(taskApi);
-  if (!found.record) return { runner: null, complete: found.complete };
-  const persist = createWavePersister(taskApi, found.record.members.map((m) => m.taskId));
-  return { runner: adopt(await resumeWave(found.record, await waveDeps(found.record.repositoryId, persist, found.record.maxPriority, found.record.overridePreflight === true))), complete: found.complete };
+/** Ends a wave nothing runs. One that runs here is stopped by its own Stop. */
+function end(stop: () => Promise<void>): Promise<void> {
+  return alone("A wave is running or starting here, so nothing was stopped. Look at it again.", stop);
+}
+
+export function beginWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; overridePreflight?: boolean; maxPriority?: number }): Promise<WaveRunner> {
+  return begin(async () => {
+    const found = await findActiveWave(taskApi);
+    if (found.record) throw new Error("A wave from before a restart is still marked running on the board. Resume or stop it before starting another.");
+    if (found.unreadable.length > 0) throw new Error("A wave left running on the board can't be read. Stop it before starting another.");
+    if (!found.complete) throw new Error("The board couldn't be read far enough to be sure no other wave is running, so none was started.");
+    return startWave(input, await waveDeps(input.repositoryId, createWavePersister(taskApi), input.maxPriority, input.overridePreflight === true));
+  });
+}
+
+/** One task of a wave left running, as the board, the store and Git have it now. */
+export interface LeftoverMember {
+  taskId: string;
+  title: string;
+  phase: MemberPhase;
+  /** Where the task's run left its worktree; null with a `note` that says why. */
+  branch: string | null;
+  head: string | null;
+  note: string;
+}
+
+/** A wave the board still says is running, which nothing in this window runs. */
+export interface LeftoverWave { record: WaveRecord; members: readonly LeftoverMember[] }
+
+async function describeMembers(record: WaveRecord): Promise<LeftoverMember[]> {
+  let worktrees: WorktreeInfo[] = [], unread = "";
+  try { worktrees = await bounded(worktreesOf(await checkoutFor(record.repositoryId))); }
+  catch (cause) { unread = describeError(cause, "wave"); }
+  const opts = { caseInsensitive: isCaseInsensitiveFs() };
+  return Promise.all(record.members.map(async (member: WaveMember): Promise<LeftoverMember> => {
+    const [card, run] = await Promise.allSettled([bounded(getTask(member.taskId)), bounded(getTaskRun(member.runId))]);
+    const said = { taskId: member.taskId, title: card.status === "fulfilled" ? card.value.title : member.title, phase: member.phase };
+    const nowhere = (note: string) => ({ ...said, branch: null, head: null, note });
+    if (run.status === "rejected") {
+      const none = run.reason instanceof WorkbenchError && run.reason.code === "not_found";
+      return nowhere(none ? "No run of it is recorded." : `Its run couldn't be read: ${describeError(run.reason, "wave")}`);
+    }
+    if (unread) return nowhere(`Its branch couldn't be read: ${unread}`);
+    const key = identityKey(run.value.cwd, opts);
+    const own = worktrees.find((entry) => identityKey(entry.path, opts) === key);
+    return own ? { ...said, branch: own.branch ?? null, head: own.head, note: "" } : nowhere("Its worktree is no longer there.");
+  }));
+}
+
+/**
+ * A wave the board says is running although this window runs none, for the
+ * person to resume or stop. It only reads: no agent starts and nothing is
+ * verified, merged or written. `unreadable` names the cards of a wave that
+ * cannot be resumed, only stopped. `complete` false means some cards could not be
+ * read, so no wave found is not proof of none. A look that a start, resume or
+ * stop overlapped is taken again, so it never answers with the wave running here.
+ */
+export async function leftoverWave(): Promise<{ left: LeftoverWave | null; unreadable: readonly UnreadableWave[]; complete: boolean }> {
+  for (;;) {
+    await answering?.catch(() => {});
+    if (isRunning()) return { left: null, unreadable: [], complete: true };
+    const before = answers;
+    const { record, unreadable, complete } = await findActiveWave(taskApi);
+    const left = record ? { record, members: await describeMembers(record) } : null;
+    if (answers === before) return { left, unreadable, complete };
+  }
+}
+
+/** Ends a wave that cannot be read: its mark goes from the cards the person was shown. */
+export function stopUnreadable(shown: readonly UnreadableWave[]): Promise<void> {
+  return end(() => clearUnreadable(taskApi, shown));
+}
+
+/** The wave `shown` was read from, read again; a wave that is not exactly what the person saw is not what they answered for. */
+async function stillLeft(shown: LeftoverWave): Promise<{ record: WaveRecord; cards: readonly string[] }> {
+  const { record, cards } = await findActiveWave(taskApi);
+  if (!record || encodeWave(record) !== encodeWave(shown.record)) throw new Error("The wave on the board changed after it was shown. Look at it again, then resume or stop it.");
+  return { record, cards };
+}
+
+/** Where a task was seen: its branch and the commit that is at. */
+const seenAt = (members: readonly LeftoverMember[]) => JSON.stringify(members.map((m) => [m.taskId, m.branch, m.head]));
+
+/** Carries on with the wave the person was shown, at the commits they were shown, because they said so. */
+export function resumeLeftover(shown: LeftoverWave): Promise<WaveRunner> {
+  return begin(async () => {
+    const { record } = await stillLeft(shown);
+    if (seenAt(await describeMembers(record)) !== seenAt(shown.members)) throw new Error("A branch of the wave changed after it was shown, so nothing was resumed. Look at it again, then resume or stop it.");
+    const persist = createWavePersister(taskApi, record.members.map((m) => m.taskId));
+    return resumeWave(record, await waveDeps(record.repositoryId, persist, record.maxPriority, record.overridePreflight === true));
+  });
+}
+
+/** Ends the wave the person was shown: its mark goes from the cards, and their branches and worktrees stay. */
+export function stopLeftover(shown: LeftoverWave): Promise<void> {
+  return end(async () => {
+    const { record, cards } = await stillLeft(shown);
+    await endWave(taskApi, stoppedWave(record), cards);
+  });
 }

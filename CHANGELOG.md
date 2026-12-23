@@ -45,6 +45,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- A wave that was left running now waits for you to resume it. **Suggest next** shows
+  it. **Resume** verifies every finished task again at its current commit before it is
+  merged; **Stop** ends the wave and keeps the branches and worktrees.
 - `waylode-worktree radar --peer-ref` is not available in this version; the radar compares the worktrees of your repository as before.
 - **Restacking needs Git 2.53 or newer.** On an older Git, Restack used to fall back to
   `git rebase`, which could write the new base's version over an ignored file. It is now
