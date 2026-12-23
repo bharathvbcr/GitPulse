@@ -186,6 +186,45 @@ describe("commandBlocks", () => {
     ]);
   });
 
+  it("takes the first line of output for output, not for the command, when a shell marks it from the next row", () => {
+    // What zsh, bash and fish do: `133;C` comes after Enter, on the row below the command.
+    const rows = ["PROMPT % echo hi", "hi", "there", "PROMPT % "];
+    const tracker = createCommandBlockTracker(4);
+    tracker.onMark({ kind: "prompt_start" }, () => mockMarker(0));
+    tracker.onMark({ kind: "command_executed" }, () => mockMarker(1));
+    tracker.onMark({ kind: "command_finished", exitCode: 0 }, () => mockMarker(3));
+    const block = tracker.lastCompletedBlock()!;
+    const buffer = { length: rows.length, getLine: (y: number) => (rows[y] === undefined ? undefined : { translateToString: () => rows[y] }) };
+    expect(extractBlockCommand(buffer, block)).toBe("echo hi");
+    expect(extractBlockOutput(buffer, block)).toBe("hi\nthere");
+    const detail = tracker.lastFinishedDetail()!;
+    expect(extractBlockCommand(buffer, { promptLine: detail.promptMarker.line, outputStartLine: detail.outputStartMarker!.line })).toBe("echo hi");
+  });
+
+  it("finds no output where a command printed none, and keeps a wrapped command whole", () => {
+    const rows = [{ text: "PROMPT % touch some-long-na" }, { text: "me", isWrapped: true }, { text: "PROMPT % " }];
+    const tracker = createCommandBlockTracker(4);
+    tracker.onMark({ kind: "prompt_start" }, () => mockMarker(0));
+    tracker.onMark({ kind: "command_executed" }, () => mockMarker(2));
+    tracker.onMark({ kind: "command_finished", exitCode: 0 }, () => mockMarker(2));
+    const block = tracker.lastCompletedBlock()!;
+    const buffer = { length: rows.length, getLine: (y: number) => (rows[y] ? { isWrapped: rows[y].isWrapped, translateToString: () => rows[y].text } : undefined) };
+    expect(extractBlockCommand(buffer, block)).toBe("touch some-long-name");
+    expect(extractBlockOutput(buffer, block)).toBe("");
+  });
+
+  it("leaves the first line of a two-line prompt out of the command", () => {
+    const text = (rows: string[], outputStartLine: number) => extractBlockCommand(
+      { length: rows.length, getLine: (y: number) => (rows[y] === undefined ? undefined : { translateToString: () => rows[y] }) },
+      { promptLine: 0, outputStartLine },
+    );
+    expect(text(["~/code/app on main", "❯ cargo test", "ok"], 1)).toBe("cargo test");
+    // More lines of the command itself stay, also ones that look like a prompt.
+    expect(text(["% for a in 1 2; do", "for> echo $a", "for> done"], 2)).toBe("for a in 1 2; do\nfor> echo $a\nfor> done");
+    // Nothing looks like a prompt: all of it, as before.
+    expect(text(["cargo test"], 0)).toBe("cargo test");
+  });
+
   it("records command duration, extracts prompt command text, bounds decoration ring, and formats failed command payloads", () => {
     const tracker = createCommandBlockTracker(4);
     const makeAt = (line: number) => () => mockMarker(line);

@@ -2699,7 +2699,9 @@
       warning = "No completed shell command recorded yet.";
       return false;
     }
-    const start = Math.max(0, block.outputStartLine);
+    // `outputStartLine` is the command's last row; its output begins below it, if it printed any.
+    const below = (block.outputEndLine ?? 0) > block.outputStartLine ? 1 : 0;
+    const start = Math.max(0, block.outputStartLine + below);
     const end = Math.max(start, block.outputEndLine ?? start);
     term.selectLines(start, end);
     hasActiveSelection = term.hasSelection();

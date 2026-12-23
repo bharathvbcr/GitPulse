@@ -406,6 +406,15 @@ function markerAlive(marker: BufferMarker | null): marker is BufferMarker {
   return Boolean(marker && !marker.isDisposed && marker.line >= 0);
 }
 
+/** The row above `marker`, wherever that goes. */
+function rowAbove(marker: BufferMarker): BufferMarker {
+  return {
+    get line() { return Math.max(-1, marker.line - 1); },
+    get isDisposed() { return marker.isDisposed; },
+    dispose: () => marker.dispose(),
+  };
+}
+
 function disposeBlock(block: InternalBlock): void {
   block.promptMarker.dispose();
   block.outputStartMarker?.dispose();
@@ -512,7 +521,10 @@ export function createCommandBlockTracker(maxBlocks = MAX_COMMAND_BLOCKS): Comma
           target = pushPrompt(promptCopy);
         }
         target.outputStartMarker?.dispose();
-        target.outputStartMarker = marker;
+        // The block's `outputStartLine` is the command's last row. zsh, bash and fish print this mark after
+        // Enter, on the row below it, which is the output's first; taken as it is, that row would be read,
+        // and run again, as part of the command.
+        target.outputStartMarker = marker.line > target.promptMarker.line ? rowAbove(marker) : marker;
         target.startedAtMs = Number.isFinite(nowMs) ? nowMs : null;
         target.durationMs = null;
         target.running = true;
@@ -708,8 +720,12 @@ export function extractBlockCommand(
     }
     if (parts.join("\n").length >= MAX_COMMAND_LINE_CHARS) break;
   }
-  if (parts.length === 0) return "";
-  parts[0] = parts[0].replace(SHELL_PROMPT_PREFIX_RE, "");
+  // A prompt of several lines ends in the first one that looks like a prompt; what is above it is no command.
+  const prompt = parts.findIndex((part) => SHELL_PROMPT_PREFIX_RE.test(part));
+  if (prompt >= 0) {
+    parts.splice(0, prompt);
+    parts[0] = parts[0].replace(SHELL_PROMPT_PREFIX_RE, "");
+  }
   return parts.join("\n").trim().slice(0, MAX_COMMAND_LINE_CHARS);
 }
 
