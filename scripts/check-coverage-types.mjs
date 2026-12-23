@@ -300,7 +300,7 @@ export const CONTRACTS = Object.freeze([
   { label: "session-alert-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "sessionAlertsStore.ts"), structs: ["SessionAlertSettings"] },
   { label: "lappi", rustPath: rust("lappi", "mod.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiView"] },
   { label: "lappi-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiSettings"] },
-  { label: "lappi-store", rustPath: rust("..", "vendored", "dc-lappi", "src", "record.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["StoreStatus"] },
+  { label: "lappi-store", rustPath: rust("lappi", "record.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["StoreStatus"] },
   {
     label: "lappi-pr-triage",
     rustPath: rust("lappi", "pr_triage.rs"),
