@@ -100,10 +100,15 @@ fn immediate_output_and_exit_status_survive_spawn() {
     .unwrap();
     let exit: serde_json::Value =
         serde_json::from_str(&receive.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
-    assert_eq!(
-        String::from_utf8(output.lock().unwrap().clone()).unwrap(),
-        "世界 hello"
-    );
+    // The output is sent before the exit. Tauri sets an event aside that is emitted
+    // while another one is being delivered, and hands it out after a later event,
+    // which here is the exit. A real view gets its output over a channel instead.
+    let printed = || String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while printed() != "世界 hello" && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(printed(), "世界 hello");
     assert_eq!(exit["exit_code"], 37);
     assert!(exit["error"].is_null());
 }
