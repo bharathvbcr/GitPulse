@@ -1226,10 +1226,10 @@ only where a row lists `git_processes`.
 | Runner class | OS / Arch | Benches | Total rows | Sample commit(s) | Smoke? |
 | --- | --- | ---: | ---: | --- | --- |
 | `dedicated-macos-aarch64` | `macos/aarch64` | 33 | 286 | `011ac9a2`, `62bb6e0b`, `20ffb148`, `c462eda6`, … | full |
-| `linux-x86_64` | `linux/x86_64` | 31 | 273 | `20ffb148`, `62bb6e0b` | smoke (N=3) |
+| `linux-x86_64` | `linux/x86_64` | 32 | 275 | `20ffb148`, `62bb6e0b`, `5e8b3bba` | smoke (N=3) |
 | `local-linux-x86_64` | `linux/x86_64` | 1 | 6 | `a3153b26` | smoke (N=3) |
 | `local-macos-aarch64` | `macos/aarch64` | 14 | 103 | `011ac9a2`, `c462eda6`, `43f54d7f`, `920c25c3` | full |
-| `macos-latest` | `macos/aarch64` | 32 | 284 | `20ffb148`, `62bb6e0b` | smoke (N=3), counter-only |
+| `macos-latest` | `macos/aarch64` | 33 | 286 | `20ffb148`, `62bb6e0b`, `a917dc64` | smoke (N=3), counter-only |
 
 | Host class | Mode | Commit | Bench | Row | min-of-N | Counters |
 | --- | --- | --- | --- | --- | ---: | --- |
