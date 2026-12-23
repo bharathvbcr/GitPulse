@@ -7526,7 +7526,6 @@ pub const PEER_WAKE_PROMPT: &str = "Process pending Waylode peer inbox message.\
 /// Whether `process_name` names the Antigravity CLI (`agy`) in a terminal's
 /// foreground. Shells (`zsh`, `bash`, `sh`) and editors (`vim`) return `false`
 /// so a post-exit shell can never execute the wake prompt as a command.
-#[cfg(unix)]
 pub(crate) fn is_agy_foreground_process(process_name: Option<&str>) -> bool {
     matches!(process_name, Some("agy"))
 }

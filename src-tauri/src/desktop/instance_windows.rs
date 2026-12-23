@@ -49,8 +49,8 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::{
-    handle, read_pid, Claim, Ended, HandlerPool, HandlerSlot, Paths, PlatformStream, Primary,
-    Reach, Secondary, Shared, HANDLER_TIMEOUT, HELLO_TIMEOUT, MAX_FRAME, RETRY,
+    read_pid, Claim, Ended, HandlerPool, HandlerSlot, Paths, PlatformStream, Primary, Reach,
+    Secondary, Shared, HANDLER_TIMEOUT, HELLO_TIMEOUT, MAX_FRAME, RETRY,
 };
 
 /// Pipe mode applied to every server pipe instance. `PIPE_REJECT_REMOTE_CLIENTS`
@@ -63,6 +63,7 @@ pub(super) const PIPE_MODE: u32 =
 const PIPE_BUFFER_BYTES: u32 = (MAX_FRAME + 4096) as u32;
 
 /// Maximum Windows named pipe path length (`256` UTF-16 code units).
+#[cfg(test)]
 const MAX_PIPE_NAME_CHARS: usize = 256;
 
 /// Derives a deterministic per-profile named pipe path under `\\.\pipe\`.
@@ -177,6 +178,7 @@ impl UserOnlySecurityDescriptor {
         Ok(Self { sd })
     }
 
+    #[cfg(test)]
     pub(super) fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
         self.sd
     }
@@ -522,6 +524,7 @@ impl PrimaryTransport {
     }
 }
 
+#[cfg(test)]
 pub(super) fn socket_fits(paths: &Paths) -> bool {
     paths.socket.as_os_str().len() <= MAX_PIPE_NAME_CHARS
 }

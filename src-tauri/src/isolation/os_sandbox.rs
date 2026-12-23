@@ -604,6 +604,7 @@ fn host_broker_mask_args(root: &Path, uid: u32) -> Vec<String> {
 
 /// Resolves the `waylode-ptyd` executable used to run the in-sandbox
 /// `egress-bridge` inside Linux `bwrap --unshare-net`.
+#[cfg(unix)]
 fn resolve_egress_bridge_binary() -> Result<PathBuf, String> {
     if let Ok(path) = crate::insights::bundled_binary_compat(
         crate::terminal::host::BINARY_ENV,
@@ -626,6 +627,11 @@ fn resolve_egress_bridge_binary() -> Result<PathBuf, String> {
         "Fail-closed: required egress bridge binary '{}' could not be located",
         crate::terminal::host::BINARY
     ))
+}
+
+#[cfg(not(unix))]
+fn resolve_egress_bridge_binary() -> Result<PathBuf, String> {
+    Err("Fail-closed: Linux bwrap egress bridge binary is only supported on Unix".to_owned())
 }
 
 /// Validates that `spec.egress_proxy_bridge_socket` names an existing Unix

@@ -704,6 +704,7 @@ impl Paths {
 
     /// A socket path the kernel would truncate cannot be bound or reached. The
     /// lock still decides ownership; only forwarding is lost.
+    #[cfg(any(unix, test))]
     fn socket_fits(&self) -> bool {
         platform::socket_fits(self)
     }
