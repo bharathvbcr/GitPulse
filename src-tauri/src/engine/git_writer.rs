@@ -7024,8 +7024,9 @@ pub fn validate_oid_or_revision(rev: &str) -> Result<(), CommandError> {
 // - Working-tree & ref integrity on Undo: every ref restore runs under
 //   `harness::guard` (`cmd_undo_op_snapshot`), checks `repo_op::detect` to refuse
 //   parked multi-step states, refuses dirty working trees unless `confirm_dirty` is
-//   explicitly set after UI review, and executes atomic `git update-ref --stdin -z`
+//   explicitly set after UI review, and executes atomic `git update-ref --stdin`
 //   with explicit expected old OIDs (CAS), refusing and naming any moved ref.
+//   Every line is judged before the first one runs (`op_undo`).
 // - Config hygiene: snapshot creation uses inline `-c` flags only (`user.name`,
 //   `user.email`, `commit.gpgsign=false`) and cap/expiry eviction deletes refs via
 //   `git update-ref -d` without ever modifying `.git/config`.
@@ -7040,6 +7041,11 @@ pub(crate) const SNAPSHOT_IDENTITY_ARGS: [&str; 6] = [
     "-c",
     "commit.gpgsign=false",
 ];
+
+// Not judged exactly as run: Waylode's own records under `refs/gitpulse/` (these
+// snapshots, land proposals, turn checkpoints, handoffs, and the backup of a
+// branch that has landed) are written without asking the gate, except where a
+// caller passes one. No branch, tag or file of the repository is there.
 
 /// Ref prefix under which pre-op agent snapshots are stored.
 pub const OP_REF_PREFIX: &str = "refs/gitpulse/ops/";

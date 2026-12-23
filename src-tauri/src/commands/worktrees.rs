@@ -2562,7 +2562,7 @@ mod tests {
                 Some("scratch/target"),
                 std::slice::from_ref(&lane),
                 true,
-                &|r, argv| crate::harness::guard_argv(r, argv),
+                &|r, argv| guard_argv(r, argv),
             )
             .expect("batch");
             let out = &res.outcomes[0];

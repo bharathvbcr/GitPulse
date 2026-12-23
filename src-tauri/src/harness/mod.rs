@@ -203,6 +203,7 @@ fn judge_marked(
             &command,
             serde_json::to_string(argv).ok(),
             &refused,
+            mark,
         );
         return Ok(refused);
     }

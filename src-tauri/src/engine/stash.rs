@@ -573,6 +573,8 @@ fn verify_dropped_entry(
     let message = git_text(repo, &["show", "-s", "--format=%s", actual])
         .map(|text| text.trim().to_string())
         .unwrap_or_default();
+    // Not judged exactly as run: it only puts back what the judged command took
+    // by mistake, and a refusal here would lose somebody's work.
     let restore = if message.is_empty() {
         git_text(repo, &["stash", "store", actual])
     } else {

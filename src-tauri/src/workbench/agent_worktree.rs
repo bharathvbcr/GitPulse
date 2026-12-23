@@ -93,13 +93,18 @@ pub(super) enum Reclaim {
     Unattended,
 }
 
+/// Who can clear away a worktree that Waylode could not: removing one with
+/// something in it needs force, which an agent's request never gets.
+pub(super) const REMOVE_IN_APP: &str =
+    "A person can remove it in the Waylode app, in the Worktrees panel.";
+
 /// What a refusal adds when the worktree made for it is still there.
 fn cleanup_note(provisioned: &Provisioned) -> String {
     discard(provisioned)
         .err()
         .map(|e| {
             format!(
-                " The worktree could not be removed and is still at {} on branch {}: {}",
+                " The worktree could not be removed and is still at {} on branch {}: {}\n{REMOVE_IN_APP}",
                 provisioned.path,
                 provisioned.branch,
                 e.message()
@@ -270,7 +275,7 @@ fn provision_with(
         }
         if let Some(why) = kept_because(&path) {
             return Err(refused(format!(
-                "{} was kept from an earlier preparation of this attempt: {why}. Remove it or prepare a new attempt.",
+                "{} was kept from an earlier preparation of this attempt: {why}. {REMOVE_IN_APP} Or prepare a new attempt.",
                 path.display()
             )));
         }
@@ -281,7 +286,7 @@ fn provision_with(
         remove_half_made(&found)
         .map_err(|e| {
             refused(format!(
-                "{} was left half set up by an earlier preparation of this attempt and could not be removed to set it up again: {e}",
+                "{} was left half set up by an earlier preparation of this attempt and could not be removed to set it up again: {e}\n{REMOVE_IN_APP}",
                 path.display(), e = e.message()
             ))
         })?;
@@ -1067,6 +1072,43 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_half_made_lane_an_agent_may_not_clear_says_who_can() {
+        use crate::harness::host_route::tests::sent::{
+            recorder_unless, requests, HOST_ACTION, NOT_AN_AGENTS,
+        };
+        let serial = crate::harness::sidecar::test_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let root = repo_with_hook(dir.path(), "true");
+        let text = root.to_str().unwrap();
+        let harness = tempfile::tempdir().unwrap();
+        let _binary = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            recorder_unless(harness.path(), HOST_ACTION, "--force", NOT_AN_AGENTS),
+        );
+        let made = provision(text, "f00dcafe-1", "Preserve E42", false, kickoff()).unwrap();
+        let gitdir = resolve_git_dir(Path::new(&made.path)).unwrap();
+        std::fs::remove_file(gitdir.join(SETUP_COMPLETE)).unwrap();
+
+        let refused = provision(text, "f00dcafe-1", "Preserve E42", false, kickoff())
+            .err()
+            .expect("the half-made lane may not be cleared");
+
+        assert!(
+            refused.message.contains(REMOVE_IN_APP),
+            "{}",
+            refused.message
+        );
+        assert!(refused.message.contains(&made.path), "{}", refused.message);
+        assert!(Path::new(&made.path).join(".env").is_file());
+        let forced = requests(harness.path())
+            .into_iter()
+            .find(|r| r["command"].as_str().unwrap().contains("--force"))
+            .unwrap();
+        assert!(forced.get("host_argv").is_none(), "{forced}");
+    }
+
     /// A preparation that died in its hook leaves a lane nobody was given, with
     /// the copies in it. The next one sets it up again.
     #[cfg(unix)]
@@ -1691,6 +1733,7 @@ mod tests {
             "bc-held-1",
             "Held lane",
             false,
+            kickoff(),
             &with_reader(plenty),
         )
         .unwrap();
@@ -1703,13 +1746,14 @@ mod tests {
         .unwrap();
 
         let run = unclaimed_run(&root, "Held lane", "bc-held-1", lane);
-        let kept = super::reclaim_unshed(&run, &|_| Ok(())).expect("an unclaimed lane");
+        let asked = Reclaim::Asked(crate::harness::host_route::app_route_for_tests());
+        let kept = super::reclaim_unshed(&run, asked, &|_| Ok(())).expect("an unclaimed lane");
         assert!(!kept.removed && !kept.branch_deleted);
         assert!(lane.is_dir());
         assert!(kept.describe().contains("line 2"), "{}", kept.describe());
 
         std::fs::remove_file(root.join(".waylode/ci.toml")).unwrap();
-        let gone = super::reclaim_unshed(&run, &|_| Ok(())).expect("an unclaimed lane");
+        let gone = super::reclaim_unshed(&run, asked, &|_| Ok(())).expect("an unclaimed lane");
         assert!(gone.removed && gone.branch_deleted, "{}", gone.describe());
     }
 

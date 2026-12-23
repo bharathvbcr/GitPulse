@@ -5186,6 +5186,9 @@ fn try_add_worktree_cow_macos(
     }
     let _ = std::fs::remove_file(&probe_dst);
 
+    // Not judged exactly as run: Manvi was asked about the plain `worktree add`.
+    // This makes the same worktree in steps, in the folder this call makes, and
+    // Manvi has no form for the steps that fill it.
     let mut no_checkout_args: Vec<&str> = vec!["worktree", "add"];
     if worktree_relative_paths_supported() {
         no_checkout_args.push("--relative-paths");
@@ -8440,6 +8443,9 @@ fn try_rename_aside_with(
 /// `fallback` removes it in place, under the lock, as removal always did. One
 /// owner for both the merge-and-teardown and the Worktrees panel's delete.
 ///
+/// Not judged exactly as run: the gate is asked about `worktree remove`, whose
+/// effect this has, and the rename itself is no git command.
+///
 /// `Ok(Some(aside))` is a worktree that is gone from git's point of view and
 /// whose files are still to be deleted; `Ok(None)` one that is gone entirely.
 fn remove_worktree_split(
@@ -9258,6 +9264,8 @@ fn remove_worktree_locked(repo: &Path, target_path: &str, force: bool) -> Result
             // Some Git versions (or nested submodule states) refuse `git worktree remove --force`
             // until submodules inside the linked worktree are deinitialized. Only do this on
             // forced teardown after cleanliness/hold checks have already succeeded.
+            // Not judged exactly as run: it follows the forced removal a person
+            // confirmed and the gate allowed, and Manvi has no form for it.
             let has_submodules = target.join(".gitmodules").exists()
                 || find_own_worktree_record(repo, target_path)
                     .ok()

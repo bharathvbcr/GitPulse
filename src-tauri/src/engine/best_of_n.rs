@@ -4617,7 +4617,7 @@ mod tests {
         let ci_toml = protect_branch(&root, &held.branch);
 
         let err = coordinator
-            .cancel_race_in_repo(&root_str, &race.id)
+            .cancel_race_in_repo(&root_str, &race.id, app_route())
             .expect_err("the lane that stays is reported");
         assert!(err.message().contains("were kept"), "{}", err.message());
         assert!(Path::new(&held.worktree_path).is_dir());
@@ -4625,7 +4625,7 @@ mod tests {
 
         std::fs::remove_file(&ci_toml).unwrap();
         let retried = coordinator
-            .cancel_race_in_repo(&root_str, &race.id)
+            .cancel_race_in_repo(&root_str, &race.id, app_route())
             .expect("nothing holds it any more");
         assert_eq!(retried.status, RaceStatus::Cancelled);
         assert!(!Path::new(&held.worktree_path).exists());

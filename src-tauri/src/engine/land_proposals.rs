@@ -1548,7 +1548,9 @@ pub fn drop_proposal_by_ref(repo: &Path, ref_name: &str) -> Result<bool, Command
 
 /// [`drop_proposal_by_ref`] for somebody who asked for it: `gate` judges the
 /// line that runs. That line carries no expected value, because Manvi accepts
-/// none there, so the ref is read again right before it.
+/// none there, so the ref is read again right before it. Another process could
+/// still move it between the two; once Manvi knows a form with the old value,
+/// this should use it.
 pub(crate) fn drop_proposal_with_gate(
     repo: &Path,
     ref_name: &str,

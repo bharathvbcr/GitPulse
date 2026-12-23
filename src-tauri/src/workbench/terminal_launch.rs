@@ -560,8 +560,12 @@ fn prepare_kind(
                 Err(cleanup) => WorkbenchError::new(
                     &refusal.code,
                     format!(
-                        "{} The worktree made for it could not be removed and is still at {} on branch {}: {cleanup}",
-                        refusal.message, provisioned.path, provisioned.branch, cleanup = cleanup.message()
+                        "{} The worktree made for it could not be removed and is still at {} on branch {}: {cleanup}\n{remove}",
+                        refusal.message,
+                        provisioned.path,
+                        provisioned.branch,
+                        cleanup = cleanup.message(),
+                        remove = super::agent_worktree::REMOVE_IN_APP,
                     ),
                 ),
             })
