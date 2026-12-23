@@ -14,8 +14,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 ### Added
 
 - **Terminals run on Waylode's own engine, written in Rust.** It reads the
-  output, keeps the history and draws on its own thread, so a busy program holds
-  up the window less. It is the default for new terminals. **Settings →
+  output, keeps the history and draws on its own thread. It is the default for new terminals. **Settings →
   Appearance → Rust terminal engine** turns it off, and terminals opened after
   that use xterm.js again. Waylode also uses xterm.js by itself where the system
   cannot run the new engine, where GPU rendering is off or the screen-reader tree
@@ -229,14 +228,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Upgrade
 
-- **The DevMap store moves one way from schema 29 to schema 30.** The reader
+- **The DevMap store moves one way from schema 29 to schema 45.** The reader
   floor is 30, so a `devmap` CLI or `waylode-mcp` that reads only schema 29
   (including the beta.1 builds) cannot read an index beta.2 writes. After
-  updating the app, update a separately installed `devmap` CLI too. On macOS
-  and Linux, run **Settings → Agents → Connect your agent** again so agents
-  start the `waylode-mcp` that ships with this version. On Windows the in-app
-  Connect is not available in this beta and changes nothing
-  ([issue #97](https://github.com/bharathvbcr/GitPulse/issues/97)).
+  updating the app, update a separately installed `devmap` CLI too. Run
+  **Settings → Agents → Connect your agent** again so agents start the
+  `waylode-mcp` that ships with this version.
+- **The task board moves one way to dc-store schema 12 and workbench schema 20**
+  (from 11 and 17). Older programs refuse it, so update Waylode, Manvi, `dcstore`
+  and DevCouncil together. Waylode keeps a backup beside the board.
 
 ### Added
 

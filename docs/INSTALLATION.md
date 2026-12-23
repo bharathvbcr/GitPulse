@@ -4,7 +4,7 @@
 
 Download the Waylode 0.2.0 beta, [`v0.2.0-beta.2`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2).
 It is a GitHub pre-release and the first beta with Windows and Linux installers; `v0.2.0-beta.1` shipped macOS only.
-A beta publishes ten installers, named `Waylode_0.2.0-beta.2_<platform>.<ext>`:
+A beta publishes these installers, named `Waylode_0.2.0-beta.2_<platform>.<ext>`:
 
 | Machine | Download |
 | --- | --- |
@@ -55,8 +55,7 @@ Homebrew asks you to trust any cask outside its own repositories once, which is 
 The cask installs `Waylode.app` and links `waylode-mcp`, `waylode-hook` and
 `waylode-ptyd` onto your `PATH`. Only a release that Apple has notarized gets a
 cask, so 0.2.0-beta.1 is not available this way. While Waylode has no stable release the
-cask follows the newest beta; after that it follows stable releases only. The app also
-updates itself; to update through Homebrew, run `brew upgrade --cask waylode`.
+cask follows the newest beta; after that it follows stable releases only. To update through Homebrew, run `brew upgrade --cask waylode`.
 
 To install by hand, open the DMG and drag Waylode into Applications, then open it from Applications,
 Finder, or Spotlight. From 0.2.0-beta.2, the release workflow signs the app and the
@@ -274,9 +273,9 @@ the file; keep it. If you downloaded it somewhere that marks it as from the
 internet, right-click the file, choose Properties, and tick Unblock to skip the
 prompt.
 
-**Install.** Run the installer and follow its prompts. The repository sets no NSIS
-`installMode`, so the `-setup.exe` uses Tauri's default, an install for the
-current user under `%LOCALAPPDATA%` that needs no administrator rights
+**Install.** Run the installer and follow its prompts. The `-setup.exe` lets you
+choose an install for you alone, under `%LOCALAPPDATA%`, or for everyone on the PC,
+which needs administrator rights
 ([Tauri: Windows installer](https://v2.tauri.app/distribute/windows-installer/)).
 Whether the MSI installs per user or for the whole machine is not established here.
 A scripted run of the NSIS installer put the app under `%LOCALAPPDATA%\Waylode`.
@@ -290,14 +289,10 @@ and up-to-date Windows 10 normally have the runtime already. If you install on a
 machine with no internet and no runtime, Waylode will not start; install the
 Evergreen runtime from Microsoft first.
 
-**Connecting agents.** On Windows, **Settings → Agents → Connect your agent** is not
-available in this beta. The panel reports that connecting an agent is not available
-on this platform yet: it creates no files, registers no MCP server and installs no
-hooks (`src-tauri/src/agent_connect.rs`, `with_real_env`). Earlier text in this guide
-said Connect copied `waylode-mcp` and `waylode-hook` into `%USERPROFILE%\.local\bin`
-on Windows. It does not, so there is nothing in that folder for you to delete after
-an update. This guide has no verified manual setup for agents on Windows yet. Tracked
-in [issue #97](https://github.com/bharathvbcr/GitPulse/issues/97).
+**Connecting agents.** On Windows, open **Settings → Agents → Connect your agent**. It
+links or copies `waylode-mcp` and `waylode-hook` into `%USERPROFILE%\.local\bin` and
+registers the server. After an update, connect again, because a copy does not follow the
+app. Tracked in [issue #97](https://github.com/bharathvbcr/GitPulse/issues/97).
 
 The schema rule under [Updates](#updates) still applies to a `waylode-mcp` you built
 or installed yourself: one older than the app cannot read a newer profile.

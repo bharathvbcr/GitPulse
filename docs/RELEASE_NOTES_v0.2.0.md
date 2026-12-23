@@ -1,4 +1,4 @@
-# Waylode 0.2.0 (beta 1)
+# Waylode 0.2.0 (beta 2)
 
 <!-- BEGIN GENERATED: gitpulse-v020-stack-status -->
 > **Stack manifest parity (`protocols/release-train/v1.json`):**
@@ -7,9 +7,134 @@
 > - Upstream published tags: DevCouncil `v0.2.3` (target `v0.2.5`), Manvi `v0.0.5` (target `v0.1.0`).
 <!-- END GENERATED: gitpulse-v020-stack-status -->
 
-Waylode 0.2.0 is a major release of the desktop workspace, agentic control plane, and terminal host. Its first beta, `v0.2.0-beta.1`, was a GitHub pre-release for macOS only. The second, `v0.2.0-beta.2`, adds Windows and Linux installers (see [Install](INSTALLATION.md)). The highlights and upgrade notes below were written for beta 1 and have not been rewritten for beta 2; the [CHANGELOG](../CHANGELOG.md) records what beta 2 changed, including that the DevMap store schema moved from 29 (beta 1) to 30, and a `devmap` CLI or `waylode-mcp` that reads only schema 29 cannot read a beta 2 store. It is also the first release under a new version scheme: versions restart at 0.x because only macOS is tested so far, 1.0.0 is kept for the first release tested on all three systems, and releases come on two channels, betas tagged `vX.Y.Z-beta.N` and stable releases tagged `vX.Y.Z` (see [Versions and channels](INSTALLATION.md#versions-and-channels)). Every earlier release, `v0.0.2` to `v1.3.1`, has been withdrawn. This one follows `v1.3.1`, the last published under the old numbering, and incorporates all changes from the unpublished `v1.3.5`, `v1.4.0`, `v1.5.0` and `1.99.0` cycles.
+Waylode 0.2.0 is a major release of the desktop workspace, agentic control plane, and terminal host. Its first beta, `v0.2.0-beta.1`, was a GitHub pre-release for macOS only. The second, `v0.2.0-beta.2`, adds Windows and Linux installers (see [Install](INSTALLATION.md)). **What is new in beta 2** and **Upgrade to beta 2** come first. The highlights after them were written for beta 1. The [CHANGELOG](../CHANGELOG.md) has every change. It is also the first release under a new version scheme: versions restart at 0.x because only macOS is tested so far, 1.0.0 is kept for the first release tested on all three systems, and releases come on two channels, betas tagged `vX.Y.Z-beta.N` and stable releases tagged `vX.Y.Z` (see [Versions and channels](INSTALLATION.md#versions-and-channels)). Every earlier release, `v0.0.2` to `v1.3.1`, has been withdrawn. This one follows `v1.3.1`, the last published under the old numbering, and incorporates all changes from the unpublished `v1.3.5`, `v1.4.0`, `v1.5.0` and `1.99.0` cycles.
 
-A 1.x build's own release check compares version numbers and will never offer a 0.2.0 beta, which sorts below 1.x, so install it from the [release page](https://github.com/bharathvbcr/GitPulse/releases). To upgrade from `v1.3.1`, install this build and read **Breaking changes & upgrade** below: the task profile moves one way (workbench schema 17, with Inbox merged into Backlog), the DevMap store moves one way to schema 29 in beta 1 and to schema 30 in beta 2 (install a beta 2 `devmap`; one that reads only schema 29 cannot open the index), the ledger bumps to writer generation 2, the terminal host (`waylode-ptyd`, protocol 3) is unconditional on Unix, and `waylode-mcp` and `waylode-hook` need reinstalling (legacy `gitpulse-*` symlinks/aliases are preserved alongside them).
+A 1.x build's own release check compares version numbers and will never offer a 0.2.0 beta, which sorts below 1.x, so install it from the [release page](https://github.com/bharathvbcr/GitPulse/releases). To upgrade from `v1.3.1`, install this build and read **Breaking changes & upgrade** below: the task profile moves one way (workbench schema 20, with Inbox merged into Backlog), the DevMap store moves one way to schema 45 (install a `devmap` that reads schema 30 or newer), the ledger bumps to writer generation 2, the terminal host (`waylode-ptyd`, protocol 3) is unconditional on Unix, and `waylode-mcp` and `waylode-hook` need reinstalling (legacy `gitpulse-*` symlinks/aliases are preserved alongside them).
+
+## What is new in beta 2
+
+### Your work is safer
+
+These are the most important changes. Several of them stop Waylode from removing something that exists nowhere else.
+
+- **Commits in submodules are kept.** Merging a worktree and removing it could destroy commits made inside a submodule that were never pushed. Beta 1 does this too. Waylode now keeps such a worktree and its branch, and says what to do.
+- **Removing a worktree looks more carefully first.** Waylode asks Git itself, right before the removal, whether anything is unsaved. It also notices changes that `git status` is set to hide. If a removal is cut short, the files are put back or kept.
+- **A branch with newer commits stays.** If a branch gets a new commit after it landed, clearing up no longer deletes the branch or its worktree.
+- **Landing several branches removes only what landed.** A worktree that is not on the branch that landed is kept.
+- **A protected branch keeps its worktree.** Branches protected in `.waylode/ci.toml`, locked in the Git settings, or under `archive/` cannot be deleted, renamed or moved through Waylode or its agent hook. "Allow once" does not change that. The message names what protects the branch.
+- **Database files are left alone.** Waylode no longer opens `.sqlite`, `.sqlite3` and `.db` files in your folder for status, diff, search or the secret scan. Opening one that was in use could lose a task that had just been saved. Waylode says which files it left out. A database that you stage or push is still scanned from Git's copy.
+- **The task board and the code index keep their locks.** Another program writing at the same moment could lose a saved task or damage the index.
+- **Restore file asks first.** You can restore one file from a commit. If that would overwrite something Git has no copy of, you see what it is and decide. If the commit has no earlier version of the file, nothing changes.
+- **Fetch no longer deletes tags because of a Git setting.** Beta 1 followed that setting and could delete tags you had never pushed. Now tags are deleted only when you choose it, see their names and agree.
+- **Agents that compete on one task keep their results.** When you pick a winner or cancel, Waylode saves the commits and changed files of the other attempts in the repository first. It shows the command that brings them back. What cannot be saved is not removed.
+
+### Terminals
+
+- **Terminals use a new engine, written in Rust.** It is on by default. It draws and keeps the history separately from the rest of the window. Scrolling moves smoothly instead of row by row. The text you are reading stays in place while new output arrives and when the window's width changes.
+- **A link shows where it really leads,** and a click opens exactly that address.
+- **You can switch back.** Turn off **Settings → Appearance → Rust terminal engine**. This applies to terminals you open afterwards; they use xterm.js, as in beta 1.
+- **Waylode switches to xterm.js by itself** if the system cannot run the new engine, if GPU terminal rendering is off, if the screen-reader tree is on, or if the engine stops. The same settings row says which engine your terminals use, and why.
+- **Saved terminal output is encrypted,** and passwords and keys that Waylode recognizes are masked before it is saved.
+
+### Working with agents
+
+- **Mavi** is a new view for conversations with Claude Code. You see what the agent changes in each turn, answer its questions in place, and can go on after a restart. It also works on your own SSH hosts.
+- **Several agents can try the same task.** You compare the results and land the one you want.
+- **Choose how strongly agents are contained.** **Settings → Agents → Runtime isolation level** offers Native, Contained and Container. [Security](SECURITY.md) lists what each level protects and what it does not.
+- **Commits show which AI session they came from.** Waylode says whether it recorded this itself or whether only the commit message claims it. `wl provenance` and `wl landed` give the same answers in a terminal.
+- **Folder permissions cover less.** A permission for a folder now covers only a short list of file commands that stay inside it. Scripts, builds and shells ask again.
+
+### Branches, worktrees and landing
+
+- **Land several branches in one step** from the Worktrees panel. By default Waylode runs your checks on the combined result before the branch moves.
+- **Simple conflicts can be resolved for you.** This covers imports added to the same group, packages added to a lockfile by both sides, different keys in `.json` and `.toml` files, and separate edits to different functions. The result goes through your checks before it lands. Everything else waits for you.
+- **More tests run when they are needed.** If the code map does not match the branch you land on, Waylode runs the full test suite instead of a selection.
+- **More choices when fetching.** The Remotes panel offers prune, tags, deepen and unshallow.
+- **Worktrees survive a move.** With Git 2.48 or newer you can move the folder that holds a repository and its worktrees keep working. See "Upgrade to beta 2" for the effect on older Git.
+- **The commit graph keeps its lane colours** when new commits arrive, also with many parallel lanes. A branch limit of 32 or 64 now takes effect and stays after a restart.
+
+### App
+
+- **The app is now called Waylode.** The old `gitpulse` command names still work.
+- **Installers for Windows and Linux.** The macOS app is signed with a Developer ID and notarized by Apple.
+- **The window can be used sooner.** You no longer have to wait until all repositories have been scanned.
+- **Less work in the background** when nothing is happening. **Keep Awake** (macOS) still starts at once.
+- **Trusted folders.** You can trust every repository in a folder at once. A repository whose Git settings start no program opens without a question on macOS and Linux; anything that runs its code still asks.
+- **Turn off what you do not need.** Views and features can be hidden or switched off in Settings.
+
+### Fixed on Windows
+
+- Connecting an agent works.
+- Moving a workspace that contains a stacked worktree works.
+- Project hooks no longer tell every session that the safety hooks are off. The session brief runs again. Reinstall the hooks once, see below.
+- If the record of which agent works where cannot be read, Waylode stops and says so. It used to go on as if nobody was working.
+
+## Upgrade to beta 2
+
+**Before you upgrade from beta 1**
+
+1. In projects with submodules, do not let beta 1 remove a worktree after a merge. Keep the worktree, or push the submodule's commits first.
+2. Finish or stop your terminal and agent sessions. Then quit the app completely.
+3. Update everything that uses the task board together: Waylode, Manvi, `dcstore` and DevCouncil. The board is upgraded once and for good, to store schema 12 and workbench schema 20. Older programs refuse it. Waylode keeps a backup beside the board.
+
+**Install**
+
+1. Download the installer for your computer from the [release page](https://github.com/bharathvbcr/GitPulse/releases). Beta 1 cannot install it for you. [Install](INSTALLATION.md) says which file you need.
+2. On macOS, beta 1 is called `GitPulse.app` and this version is `Waylode.app`. Remove the old app when the new one works.
+3. At the first start Waylode copies your settings, tasks and approvals from the old `GitPulse` folder. The old folder is not changed. macOS asks again for notifications and for access to protected folders, because it sees a new app.
+4. Update a separately installed `devmap`. The code index moves to store schema 45, and a program needs reader schema 30 or newer to open it. The `devmap` from beta 1 cannot.
+5. Open **Settings → Agents → Connect your agent** again, so that your agents start the programs that come with this version. If you built them yourself, run `bun run mcp:install`.
+6. On Windows, run `waylode-hook install` once more, with the options you used before, if you set up the hooks with an earlier build. This also removes duplicate entries.
+
+**Good to know**
+
+- Waylode needs Git 2.36 or newer. Cloning needs 2.45.1, and submodules need 2.50.1.
+- With Git 2.48 or newer, a worktree that Waylode creates changes a setting in the repository. Git older than 2.48 then refuses to open that repository. If you also use an older Git there, read [how to undo it](ZERO_COPY_AGENTIC_WORKTREES.md#relative-worktree-links-and-older-git).
+- Terminals that still run in the older version are listed under Sessions. You can read their output and stop them, but not type into them. What they print is saved without encryption until they end.
+- If you go back to an older version, it cannot read terminal output that this version saved.
+- To hear about new betas, turn on **Include beta releases** in **Settings → Updates**. Waylode tells you about an update; you download it yourself.
+- On Linux, Contained sessions in a repository need the program `bubblewrap`. Without it Waylode refuses to start them and says what to do.
+
+## Known limits in beta 2
+
+**Worktrees and branches**
+
+- A worktree with initialized submodules stays after every merge, even when nothing would be lost. Push the submodule commits, then remove the worktree yourself.
+- A mistake in `.waylode/ci.toml` stops every branch delete and rename until it is corrected. The message names the line.
+- Pull still follows Git's own setting for deleting tags. If you use `fetch.pruneTags`, push your tags before you pull, or turn the setting off.
+- Restoring a turn checkpoint can overwrite an ignored file, such as `.env`, if the checkpoint contains it. Copy such a file first.
+- If you keep ignore rules in an included Git settings file, the worktree list can miss a new file after you change them. Removing a worktree asks Git and is not affected.
+- With many worktrees, `waylode_merge_conflicts` can reach its limit of 25 seconds. It then reports the pairs it did not check. Ask about fewer worktrees at a time.
+
+**Landing**
+
+- Merge commits that the landing queue writes are not signed, even if you sign your commits. If your project requires signatures, merge those branches yourself.
+- Waylode does not land where a Git commit hook is set up, because the hook would not run. It says so; merge with Git instead.
+- Waylode remembers that a change failed its tests only within the same batch. If you submit it again, a smaller selection of tests may run. To run all tests every time, set `scratch_verification_policy = "require_full_suite"` under `[land_queue]` in `.waylode/ci.toml`.
+- Automatic conflict resolution cannot see that two edits depend on each other if the text does not show it. Only your tests can find that.
+
+**Agents**
+
+- When several agents tried one task, files that Git ignores are not saved with the attempts you did not pick. A program that an agent started and detached can still write after the last check. Stop such programs before you pick a winner or cancel.
+- A rebase that would run a command is not continued by Waylode. Continue it in a terminal, or use Abort.
+- The policy check tools of the separate `devcouncil` program give advice only; the gate in Manvi decides.
+
+**Terminals**
+
+- If the new engine crashes, only the newest 512 KiB of output come back. A session that has ended, or one on another computer, loses its earlier output. Programs keep running.
+- If you scrolled up before you opened a full-screen program, you can lose your place if the window's size changes meanwhile. The history is still there.
+- Links longer than 8 KiB are shown as plain text.
+- Alt+click does not move the shell's cursor. On Linux, a middle click does not paste the selected text. The number of matches in Find is counted when you search. Switch the engine off if you need one of these.
+- The new engine has been tried by hand on macOS only. On Windows and Linux, tell us what you see; the switch back is in Settings.
+- Masking finds common kinds of passwords and keys, not every one. Do not rely on it for output you want to share.
+- On Linux, saved terminal output normally does not survive logging out. Copy what you need first.
+
+**Platforms**
+
+- The Windows installers are not signed, so Windows shows a SmartScreen warning. Compare the checksum on the release page first, then choose **More info → Run anyway**.
+- On Windows, **Clone source** in the setup for optional tools cannot finish. Clone the project with Git and choose its folder instead.
+- On Windows, the advice about `PATH` after connecting an agent shows commands for macOS and Linux. Add the folder it names in the Windows environment settings.
+- On macOS and Windows, file status can be up to 60 seconds old if the system does not report a change. Waylode then reads it again by itself.
 
 ## Highlights
 
@@ -71,17 +196,17 @@ A 1.x build's own release check compares version numbers and will never offer a 
 
 ## Breaking Changes & Upgrade
 
-- **Task profile migrates one way to `dc-store` store schema 11 and workbench schema 17.** Hosts built against older schemas refuse migrated profiles (`schema_unsupported`); backups are kept beside the profile (e.g., `<profile>.pre-schema-14.bak`). Schema 16 rewrites `inbox` tasks to `backlog` (archived and deleted included), and schema 17 adds cross-repo queues, GitHub issue sync outbox, and DAG readiness. Rebuild Waylode, Manvi, `dcstore`, and DevCouncil from the same `dc-store` together before opening the profile.
-- **DevMap store migrates one way to schema 29 in beta 1 (`zstd`-compressed) and to schema 30 in beta 2, and `devmap_*` MCP tools default to depth 3 (down from 10).** Rebuild/reinstall the `devmap` CLI alongside Waylode.
+- **Task profile migrates one way to `dc-store` store schema 11 and workbench schema 17 in beta 1, and to 12 and 20 in beta 2.** Hosts built against older schemas refuse migrated profiles (`schema_unsupported`); backups are kept beside the profile (e.g., `<profile>.pre-schema-14.bak`). Schema 16 rewrites `inbox` tasks to `backlog` (archived and deleted included), and schema 17 adds cross-repo queues, GitHub issue sync outbox, and DAG readiness. Rebuild Waylode, Manvi, `dcstore`, and DevCouncil from the same `dc-store` together before opening the profile.
+- **DevMap store migrates one way to schema 29 in beta 1 (`zstd`-compressed) and to schema 45 in beta 2, which programs with reader schema 30 or newer can open, and `devmap_*` MCP tools default to depth 3 (down from 10).** Rebuild/reinstall the `devmap` CLI alongside Waylode.
 - **Ledger schema bumps to writer generation 2 (OD 1).** Rebuild and reinstall `wayloded` and `waylode-mcp` together; gen-1 writers refuse migrated ledgers.
 - **Reinstall `waylode-mcp` and `waylode-hook` (`bun run mcp:install`)** so hooks (`deliver`, `worktree-create`, `worktree-remove`, `peer-inbox`, `stop-or-notify`) and store schemas match, and verify all 5 binaries build cleanly (including `waylode-ptyd` on Unix, now unconditional under protocol 3, with hosted Manvi `keep_terminals_running` defaulting on). In released apps, a missing `waylode-hook` now blocks guarded agent calls instead of letting them through.
-- **Toolchains & Git floors:** Building from source requires **Rust 1.100+** and **Go 1.27.4+** (`waylode-rustc` supports Cargo 1.100's `build/<pkg>/<hash>/` layout). Runtime requires **Git 2.36+** (with **2.45.1+** for clones and **2.50.1+** for recursive submodules; force push uses `--force-with-lease --force-if-includes`). With Git 2.48+, creating a worktree sets `extensions.relativeWorktrees` on the repository; it stays after the worktree is removed, and Git older than 2.48 then refuses to open that repository ([how to undo it](ZERO_COPY_AGENTIC_WORKTREES.md#relative-worktree-links-and-older-git)).
+- **Toolchains & Git floors:** Building from source requires **Rust 1.100+** and **Go 1.27.5+** for the DevCouncil and Manvi parts (`waylode-rustc` supports Cargo 1.100's `build/<pkg>/<hash>/` layout). Runtime requires **Git 2.36+** (with **2.45.1+** for clones and **2.50.1+** for recursive submodules; force push uses `--force-with-lease --force-if-includes`). With Git 2.48+, creating a worktree sets `extensions.relativeWorktrees` on the repository; it stays after the worktree is removed, and Git older than 2.48 then refuses to open that repository ([how to undo it](ZERO_COPY_AGENTIC_WORKTREES.md#relative-worktree-links-and-older-git)).
 - **Behavioral & security changes:** Dead `cmd_stash_pop` is removed (`cmd_stash_action` replaces it); child processes drop relative `PATH` entries and Manvi uses an allowlisted environment; `waylode_complete_task(done)` requires a passed Manvi verification on HEAD (otherwise moves to Review); `waylode_add_task` enforces open-work similarity checks (`reviewed_related`) and optional `expected_revision`; `.gitpulse/hooks*` require explicit user approval per edit; hook notifications from unknown terminal sessions are refused; and **Option as Meta** in terminals defaults on for macOS (disable in Settings → Appearance if Option types characters like `@`).
 
 ## Known Issues
 
-- **GPU terminal benchmark pending:** WebGL terminal rendering is enabled by default before its TUI-redraw A/B benchmark in `docs/PERFORMANCE.md` has completed; context losses fall back to DOM rendering and Settings → Appearance can disable GPU rendering.
+- **GPU terminal rendering:** Terminals draw with the GPU by default. If text looks wrong, turn off **Settings → Appearance → GPU terminal rendering**; terminals then use xterm.js without the GPU.
 - **Hidden-repository tasks filter is a reader preference:** Store totals and per-column paging still count hidden repositories' tasks, and archive/inbox/badges include them.
-- **Platform signing & installer inspection limits:** macOS builds are ad-hoc signed (`signingIdentity: "-"`, not notarized) and Windows builds are unsigned; `.dmg`, `.rpm`, and AppImage bundles have checksums verified in `release.yml` but are not unpacked to inspect internal binaries. Prebuilt remote tool installs remain unavailable (installs build from source).
+- **Platform signing & installer inspection limits:** macOS builds are signed with a Developer ID and notarized by Apple from beta 2 on (beta 1 was ad-hoc signed). Windows builds are unsigned; `.dmg`, `.rpm`, and AppImage bundles have checksums verified in `release.yml` but are not unpacked to inspect internal binaries. Prebuilt remote tool installs remain unavailable (installs build from source).
 - **Platform observation & ledger boundaries:** On Windows without a process scan, live Codex/Antigravity/DevCouncil/Manvi sessions report unknown rather than zero (Codex history still ingests via rollouts afterwards); non-Unix ledgers fall back to the roots-only rule; and identical reflog entries outside the 200-entry window or deleted mid-chain can misalign ordinals.
 - **Legacy schema-mismatch hazard:** Running an older `waylode-mcp` / `waylode-hook` (or legacy `gitpulse-mcp` / `gitpulse-hook`) against a migrated profile will fail until `bun run mcp:install` is re-run.
