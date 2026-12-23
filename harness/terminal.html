@@ -509,13 +509,35 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         visible(".xterm-screen")[0].dispatchEvent(new MouseEvent(type, { ...at, bubbles: true, cancelable: true }));
         await wait(80);
       };
-      const hover = async (needle, offset) => { await mouse("mousemove", pointAt(needle, offset)); };
-      const clickLink = async (needle, offset, modifiers = {}) => {
+      /** Moves the pointer there, whatever is there, once it is on the screen. */
+      const point = async (needle, offset, modifiers = {}) => {
+        await settled(() => visible(".xterm-rows > div").some((el) => el.textContent.includes(needle)), 10_000);
+        await mouse("mousemove", { ...pointAt(needle, offset), ...modifiers });
+      };
+      /**
+       * To a link, and waits until it is shown. The Rust engine asks its worker what is under the pointer, which takes
+       * as long as its work does. And after a new font size the rows can still be where they were: then the pointer
+       * is beside the link, and is moved again, as a person would.
+       */
+      const hover = async (needle, offset, modifiers) => {
+        const shown = () => visible(".xterm-screen")[0].classList.contains("xterm-cursor-pointer") && visible("[data-terminal-link]").length > 0;
+        const end = performance.now() + 10_000;
+        do await point(needle, offset, modifiers); while (!await settled(shown, 1000) && performance.now() < end);
+      };
+      /** What a hover came to: what the status row says, whether it is a link, and what is under the pointer by the page's rows. */
+      const hovered = (needle, offset) => {
+        const { clientX, clientY } = pointAt(needle, offset);
+        const row = visible(".xterm-rows > div").findIndex((el) => el.textContent.includes(needle));
+        return JSON.stringify({ footer: footer(), pointer: visible(".xterm-screen")[0].classList.contains("xterm-cursor-pointer"), at: [clientX, clientY], row, rows: visible(".xterm-rows > div").slice(Math.max(0, row - 1), row + 2).map((el) => el.textContent.trimEnd().slice(0, 60)) });
+      };
+      const click = async (needle, offset, modifiers = {}) => {
         const at = { ...pointAt(needle, offset), ...modifiers };
-        await mouse("mousemove", at);
         await mouse("mousedown", at);
         await mouse("mouseup", at);
       };
+      const clickLink = async (needle, offset, modifiers) => { await hover(needle, offset, modifiers); await click(needle, offset, modifiers); };
+      /** Clicks what must not be a link, so there is none to wait for. */
+      const clickText = async (needle, offset) => { await point(needle, offset); await click(needle, offset); };
       /**
        * The session's status row, which is where a hovered link's target is
        * shown. Scoped to that element deliberately: the tab panel's text
@@ -544,7 +566,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             if (!canvasGl) await settled(() => printed() && pane.dataset.renderer === "lost", 5000);
             check("without WebGL2 the terminal runs on the standard engine from the start: the Rust one is not even begun",
               () => pane.dataset.engine === "xterm" && terminalWorkers.length === 0 && get(terminalEngineStatus).rust === 0, () => JSON.stringify([pane.dataset.engine, terminalWorkers.length, get(terminalEngineStatus)]));
-            // Asked strictly there is no context, and xterm asks for any: then it draws with WebGL, and no row can be read here.
+            // The page can have WebGL2 where the engine cannot: WebKitGTK gives none to a worker, and Chromium none that is
+            // strictly asked for without a graphics card. Then xterm draws with WebGL, and no row can be read here.
             if (canvasGl) {
               await settled(() => pane.dataset.renderer === "webgl", 5000);
               check("which draws with the WebGL there is", () => pane.dataset.renderer === "webgl", () => pane.dataset.renderer);
@@ -684,12 +707,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // can show it resolves a span, decorates it, and opens the target.
           await hover("https://example.com/a?b=1", 3);
           check("hovering a URL names its target, query string intact",
-            () => footer().includes("Open https://example.com/a?b=1 in your browser"));
+            () => footer().includes("Open https://example.com/a?b=1 in your browser"), () => hovered("https://example.com/a?b=1", 3));
           check("a hovered link gets xterm's pointer decoration",
             () => visible(".xterm-screen")[0].classList.contains("xterm-cursor-pointer"));
           await hover("src/lib/terminal/links.ts:240:5", 3);
           check("hovering a repository file names the path, line and column",
-            () => footer().includes("Open src/lib/terminal/links.ts (line 240, column 5)"));
+            () => footer().includes("Open src/lib/terminal/links.ts (line 240, column 5)"), () => hovered("src/lib/terminal/links.ts:240:5", 3));
           // A link the program marked itself: what it shows and where it goes need not agree.
           {
             for (const id of sessions.keys()) await output(id, "\r\n\x1b]8;;https://elsewhere.example/login\x07https://bank.example\x1b]8;;\x07 marked\r\n");
@@ -697,7 +720,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             await hover("https://bank.example", 3);
             check("hovering a link the program marked names where it goes, not what it shows",
               () => footer().includes("Open https://elsewhere.example/login in your browser") && !footer().includes("bank.example"), footer);
-            await hover("marked", 3);
+            await point("marked", 3);
             check("and leaving it takes the target away again", () => !footer().includes("elsewhere.example"), footer);
             const longLabel = (name) => "abcdefghij".repeat(6) + name;
             const longHost = `bank.example.${Array.from({ length: 12 }, (_, i) => longLabel(i)).join(".")}.evil.example`;
@@ -740,15 +763,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const long = await first;
             check("the card that goes from a short host to a long one says at once that its start is cut off", () => !short.includes("…") && long.includes("…"), () => JSON.stringify({ short, long }));
             await hover("src/lib/terminal/links.ts:240:5", 3);
-            await settled(() => footer().includes("Open src/lib/terminal/links.ts"), 5000);
             const file = visible("[data-terminal-link] [data-cut-box]")[0]?.parentElement;
-            check("a file, which has no host, has no mark of a cut", () => footer().includes("Open src/lib/terminal/links.ts") && !(file && getComputedStyle(file, "::before").content.includes("…")), () => file?.outerHTML);
+            check("a file, which has no host, has no mark of a cut", () => footer().includes("Open src/lib/terminal/links.ts") && !(file && getComputedStyle(file, "::before").content.includes("…")), () => `${hovered("src/lib/terminal/links.ts:240:5", 3)} ${file?.outerHTML}`);
           }
-          await hover("file:///etc/passwd", 3);
+          await point("file:///etc/passwd", 3);
           check("a refused scheme is not a link at all",
             () => !footer().includes("file:///etc/passwd")
               && !visible(".xterm-screen")[0].classList.contains("xterm-cursor-pointer"));
-          await hover("../../etc/passwd:1", 3);
+          await point("../../etc/passwd:1", 3);
           // Asserted on the decoration, not on the hover text. The hover text
           // for a refused span never begins "Open …" whether or not the span
           // was linkified, so a check written against it passes either way —
@@ -761,8 +783,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await clickLink("https://example.com/a?b=1", 3);
           check("clicking a URL opens exactly that URL through the opener",
             () => opened.length === openedBefore + 1 && opened.at(-1) === "https://example.com/a?b=1");
-          await clickLink("file:///etc/passwd", 3);
-          await clickLink("../../etc/passwd:1", 3);
+          await clickText("file:///etc/passwd", 3);
+          await clickText("../../etc/passwd:1", 3);
           check("a refused span never reaches the opener", () => opened.length === openedBefore + 1);
 
           // On a host that offers browser sessions, a local dev server's
@@ -863,7 +885,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             await wait(300);
             await hover("public/gitpulse-mark.svg", 4);
             check("hovering a .svg path in terminal shows Preview hover verb",
-              () => footer().includes("Preview public/gitpulse-mark.svg beside terminal"));
+              () => footer().includes("Preview public/gitpulse-mark.svg beside terminal"), () => hovered("public/gitpulse-mark.svg", 4));
 
             // Select docs/demo.html via mouse drag, then right-click directly on bare badge.svg:
             // pointer proximity MUST target badge.svg rather than the selected HTML path.
@@ -1011,7 +1033,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const paintDeadline = performance.now() + 2000;
             while (!visible(".xterm-rows > div").some((row) => row.textContent.includes("emoji.example")) && performance.now() < paintDeadline) await wait(20);
             await hover("emoji.example", 2);
-            check("a link after an emoji still names its own target", () => footer().includes("Open https://emoji.example/w in your browser"));
+            check("a link after an emoji still names its own target", () => footer().includes("Open https://emoji.example/w in your browser"), () => hovered("emoji.example", 2));
             button("Find in terminal").click(); await wait();
             await input("emojineedle"); check(`text after an emoji is found (status ${JSON.stringify(status())})`, () => status() === "1 of 1");
             await press(label("Find in terminal output"), "Escape");
@@ -1933,6 +1955,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const early = Array.from({ length: 12 }, (_, i) => `fixture-${i + 2}`);
             const title = (id, text) => output(id, `\u001b]2;${text}\u0007`);
             const widthBefore = stripEl.scrollWidth;
+            // The app learns of a tab's width with the next frame. Measuring the strip moves it at once, and where a frame
+            // takes long the app would see only that it was moved, as by a person.
+            const drawn = async () => { for (let i = 0; i < 2; i += 1) await new Promise(requestAnimationFrame); await wait(100); };
             /** Gives them all this title, and waits until the strip has them all and nothing moves any more. */
             const named = async (text) => {
               const count = () => [...stripEl.querySelectorAll('[role="tab"]')].filter((el) => el.textContent.includes(text)).length;
@@ -1940,7 +1965,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               for (const id of early) await title(id, text);
               let last = "";
               await settled(() => { const now = JSON.stringify([count(), stripPlaces()]), still = now === last; last = now; return still && count() >= Math.max(others, early.length - 1); }, 5000);
-              await wait(100);
+              await drawn();
             };
             await named("x");
             await wait(400);
@@ -1953,7 +1978,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               await title(own, text);
               let last = "";
               await settled(() => { const now = JSON.stringify(stripPlaces()), still = now === last; last = now; return still && visible('[role="tab"][aria-selected="true"]')[0].textContent.includes(text); }, 5000);
-              await wait(300);
+              await drawn();
+              await wait(200);
             };
             const ownWidth = () => { const { tab } = stripPlaces(); return tab[1] - tab[0]; };
             await ownNamed("y");
