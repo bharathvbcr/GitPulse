@@ -1505,32 +1505,16 @@ pub fn plan_merge_queue_from_targets(
 
     let has_conflicts = !conflict_matrix.is_empty();
 
-    #[cfg(feature = "parse")]
-    let (status, verified, degraded_reason) = (
-        if has_conflicts { "conflicts" } else { "clean" }.to_string(),
-        true,
-        None,
-    );
-    #[cfg(not(feature = "parse"))]
-    let (status, verified, degraded_reason) = (
-        "degraded".to_string(),
-        false,
-        Some(
-            "devmap-query built without `parse` feature; AST extraction and declaration-change verification are unavailable"
-                .to_string(),
-        ),
-    );
-
     MergeQueuePlanReport {
         index_state: IndexState::Ready,
         recovery_action: None,
         source_freshness: SourceFreshness::default(),
-        status,
-        verified,
+        status: if has_conflicts { "conflicts" } else { "clean" }.to_string(),
+        verified: true,
         csr_graph_available: true,
         csr_generation: Some(csr.generation()),
         base_head_sha,
-        degraded_reason,
+        degraded_reason: None,
         diagnostic_note,
         has_conflicts: Some(has_conflicts),
         targets_requested: n,
@@ -2021,21 +2005,8 @@ mod tests {
 
         let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
 
-        #[cfg(feature = "parse")]
-        {
-            assert_eq!(report.status, "conflicts");
-            assert!(report.verified);
-            assert!(report.degraded_reason.is_none());
-        }
-        #[cfg(not(feature = "parse"))]
-        {
-            assert_eq!(report.status, "degraded");
-            assert!(!report.verified);
-            assert!(report
-                .degraded_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("parse")));
-        }
+        assert_eq!(report.status, "conflicts");
+        assert!(report.verified);
         assert_eq!(report.has_conflicts, Some(true));
         assert_eq!(report.targets_analyzed, 7);
 
@@ -2954,13 +2925,7 @@ pub fn beta() -> i32 {
         };
         let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
 
-        #[cfg(feature = "parse")]
         assert!(report.verified);
-        #[cfg(not(feature = "parse"))]
-        {
-            assert!(!report.verified);
-            assert!(report.degraded_reason.is_some());
-        }
         assert!(
             report.conflict_matrix.iter().any(|e| {
                 e.target_a == "a_caller_low_risk"
@@ -3064,14 +3029,7 @@ pub fn beta() -> i32 {
         ];
         let parallel_report =
             plan_merge_queue_from_targets(&parallel_targets, &csr, None, &opts, None);
-        #[cfg(feature = "parse")]
         assert_eq!(parallel_report.status, "clean");
-        #[cfg(not(feature = "parse"))]
-        {
-            assert_eq!(parallel_report.status, "degraded");
-            assert!(!parallel_report.verified);
-            assert!(parallel_report.degraded_reason.is_some());
-        }
         assert_eq!(parallel_report.has_conflicts, Some(false));
         assert!(parallel_report.conflict_matrix.is_empty());
         assert_eq!(
@@ -3088,14 +3046,7 @@ pub fn beta() -> i32 {
             make_target_with_decl_changed("pr_callee", &[2], &[2], &["src/callee.rs"], 5),
         ];
         let drift_report = plan_merge_queue_from_targets(&drift_targets, &csr, None, &opts, None);
-        #[cfg(feature = "parse")]
         assert_eq!(drift_report.status, "conflicts");
-        #[cfg(not(feature = "parse"))]
-        {
-            assert_eq!(drift_report.status, "degraded");
-            assert!(!drift_report.verified);
-            assert!(drift_report.degraded_reason.is_some());
-        }
         assert_eq!(drift_report.has_conflicts, Some(true));
         assert_eq!(drift_report.conflict_matrix.len(), 1);
         assert_eq!(

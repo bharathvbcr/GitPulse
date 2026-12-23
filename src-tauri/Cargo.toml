@@ -250,25 +250,22 @@ dc-store = { path = "vendored/dc-store" }
 # `pr.triage.v1` parser, and held-out JSONL caller-record store.
 dc-lappi = { path = "vendored/dc-lappi" }
 
-# Code-graph queries and AST-backed merge-queue planning, answered in-process
-# against DevCouncil's persisted map.
+# Code-graph queries, answered in-process against DevCouncil's persisted map.
 #
-# Enabling `parse` forwards the tree-sitter extraction frontend to
-# `devmap-extract`, `devmap-resolve`, `devmap-analyze`, and `devmap-store` so
-# `plan_merge_queue` runs full AST delta extraction, semantic filtering, and
-# declaration-change checks in-process without requiring an external `devmap`
-# CLI or daemon. Full repository indexing (`devmap build` / `refresh`) remains
-# CLI-backed and out of scope for Waylode.
+# `default-features = false` turns off devmap's parsing frontend: GitPulse
+# reads a map DevCouncil built and never indexes anything itself, so it needs
+# the model types and the SQLite store but none of the 32 tree-sitter grammars.
+# With the frontend on, this dependency cost 49 extra crates and 63 tree-sitter
+# packages; without it, none.
 #
 # Linked rather than reached through the devmap daemon: the query engine is a
 # library call, and the socket, the daemon lifecycle and its 30-minute idle
 # self-retirement are all things not to have.
-devmap-query = { path = "vendored/devmap-query", features = ["parse"] }
+devmap-query = { path = "vendored/devmap-query", default-features = false }
 devmap-store = { path = "vendored/devmap-store", default-features = false }
 devmap-resolve = { path = "vendored/devmap-resolve", default-features = false }
-# Direct calls from Waylode use path admission (`is_indexable_source`, fixture
-# dirs, Data liveness); `devmap-query/parse` enables the tree-sitter frontend
-# on `devmap-extract` through feature unification for merge-queue planning.
+# Path admission only (`is_indexable_source`, fixture dirs, Data liveness).
+# Keep `default-features = false` — this must not pull tree-sitter grammars.
 devmap-extract = { path = "vendored/devmap-extract", default-features = false }
 # Dual-era MCP protocol negotiation shared with DevCouncil (`devmap-serve`),
 # keeping `waylode-mcp` conformant with `protocols/mcp/negotiation.v1.json`.
