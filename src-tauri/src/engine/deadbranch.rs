@@ -778,6 +778,16 @@ pub fn scan_stale_branches(
         ));
         HashSet::new()
     });
+    let ci_cfg = match crate::ci_local::load_declarative_ci_config(&repo) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            warnings.push(format!(
+                "Could not read .waylode/ci.toml ({e}); branches protected by .waylode/ci.toml [land_queue] are not marked protected",
+                e = e.message()
+            ));
+            None
+        }
+    };
     scan_branches(
         repo_path,
         &repo,
@@ -785,6 +795,7 @@ pub fn scan_stale_branches(
         BranchHolds {
             checked_out: &checked_out,
             locked: &locked,
+            ci_land_queue: ci_cfg.as_ref().and_then(|c| c.land_queue.as_ref()),
         },
         None,
         false,
@@ -794,11 +805,13 @@ pub fn scan_stale_branches(
 }
 
 /// The branches a scan marks as held: those checked out in a worktree (one
-/// `git worktree list` the caller ran) and the locked-in full refs
-/// [`locked_in_refs`] named.
+/// `git worktree list` the caller ran), the locked-in full refs
+/// [`locked_in_refs`] named, and any `[land_queue]` policy loaded from
+/// `.waylode/ci.toml`.
 struct BranchHolds<'a> {
     checked_out: &'a HashSet<String>,
     locked: &'a HashSet<String>,
+    ci_land_queue: Option<&'a crate::ci_local::DeclarativeLandQueueConfig>,
 }
 
 /// A scan plus the default branch it was measured against, `None` when no
@@ -827,6 +840,7 @@ fn scan_branches(
     let BranchHolds {
         checked_out,
         locked,
+        ci_land_queue,
     } = holds;
     let all_branches = GitReader::list_branches(repo_path)?;
     let total_scanned = all_branches.len();
@@ -879,8 +893,12 @@ fn scan_branches(
             continue;
         }
 
+        let is_ci_protected = ci_land_queue.is_some_and(|lq| {
+            crate::engine::land_queue::land_queue_protected_branch_reason(lq, &short_name).is_some()
+        });
         let is_prot = branch.is_default
             || locked.contains(&full_ref)
+            || is_ci_protected
             || config.protected_branches.iter().any(|p| {
                 p.eq_ignore_ascii_case(&short_name) || p.eq_ignore_ascii_case(&branch.name)
             });
@@ -1179,6 +1197,12 @@ where
         Vec::new()
     };
     let locked = locked_in_refs(&repo, &locked_remotes)?;
+    let ci_cfg_res = crate::ci_local::load_declarative_ci_config(&repo);
+    let ci_land_queue = ci_cfg_res
+        .as_ref()
+        .ok()
+        .and_then(|cfg| cfg.as_ref())
+        .and_then(|cfg| cfg.land_queue.as_ref());
 
     // Rescan only the targets, for exact tips and squash-merge metadata. With
     // `force` every delete is `-D`, so the merge-tree pass would decide nothing.
@@ -1195,6 +1219,7 @@ where
         BranchHolds {
             checked_out: &checked_out,
             locked: &locked,
+            ci_land_queue,
         },
         Some(&target_set),
         true,
@@ -1269,16 +1294,9 @@ where
         });
     }
 
-    // Safety checks: reject deleting the default branch, a locked-in branch or
-    // any worktree-checked-out branch
+    // Safety checks: reject deleting the default branch or any worktree-checked-out
+    // branch before judging or backing up.
     for b in &to_clean {
-        if locked.contains(&b.full_ref) {
-            return Err(format!(
-                "Refusing to delete '{name}': it is locked-in ({LOCKED_BRANCH_CONFIG_KEY} or archive/)",
-                name = b.name
-            )
-            .into());
-        }
         if scan.default_branch.as_deref() == Some(b.short_name.as_str()) {
             return Err(format!(
                 "Refusing to delete '{name}': it is the repository's default branch",
@@ -1295,13 +1313,6 @@ where
         }
     }
 
-    // Create backup file before executing mutations
-    let backup_path = if create_backup_file {
-        Some(create_backup(repo_path, &to_clean)?)
-    } else {
-        None
-    };
-
     let mut deleted = Vec::new();
     let mut failed = Vec::new();
     let mut planned = Vec::new();
@@ -1314,11 +1325,52 @@ where
         }
     }
 
-    // Judge every line before the first delete, so a refusal cannot land
-    // halfway through the batch.
+    // Judge every line through the central harness gate before backups or
+    // deletions, so IPC refusals (including `.waylode/ci.toml` and locked-in
+    // branches) are recorded in the gate ledger and cannot land halfway.
     for (_, argv) in &planned {
         authorize(&argv.line())?;
     }
+
+    // Defense-in-depth: even when `authorize` is a no-op (direct engine callers),
+    // fail closed on invalid/untrusted `.waylode/ci.toml`, `.waylode/ci.toml`
+    // protected branches, and locked-in branches before creating any backup or
+    // deleting any ref.
+    let ci_cfg = ci_cfg_res.map_err(|err| {
+        CommandError::from(format!(
+            "Refusing to clean branches: {}",
+            crate::harness::branch_protection::unreadable_ci_words(&err)
+        ))
+    })?;
+    let ci_lq = ci_cfg.as_ref().and_then(|cfg| cfg.land_queue.as_ref());
+    for (b, _) in &planned {
+        if locked.contains(&b.full_ref) {
+            return Err(format!(
+                "Refusing to delete '{name}': {}",
+                crate::harness::branch_protection::locked_words(&b.short_name),
+                name = b.name
+            )
+            .into());
+        }
+        if let Some(reason) = ci_lq.and_then(|lq| {
+            crate::engine::land_queue::land_queue_protected_branch_reason(lq, &b.short_name)
+        }) {
+            return Err(format!(
+                "Refusing to delete '{name}': {}",
+                crate::harness::branch_protection::protected_words(reason),
+                name = b.name
+            )
+            .into());
+        }
+    }
+
+    // Create backup file before executing mutations
+    let backup_path = if create_backup_file && !planned.is_empty() {
+        let backed_up: Vec<StaleBranchInfo> = planned.iter().map(|(b, _)| b.clone()).collect();
+        Some(create_backup(repo_path, &backed_up)?)
+    } else {
+        None
+    };
 
     let journal = (!planned.is_empty()).then(|| BranchDeleteJournal::resolve(repo_path));
     for (b, argv) in planned {
@@ -2675,5 +2727,123 @@ mod tests {
                 "non-standard ref {r} must remain untouched after scan"
             );
         }
+    }
+
+    #[test]
+    fn scan_marks_and_clean_refuses_ci_toml_protected_branches_fail_closed() {
+        let _store = BackupStore::new();
+        let (_dir, repo) = seeded_repo();
+        let repo_str = repo.to_str().unwrap();
+
+        git_in(&repo, &["branch", "release/1.0"]);
+        git_in(&repo, &["branch", "feat/stale"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "advance"]);
+
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nprotected_branches = [\"release/*\"]\n",
+        )
+        .unwrap();
+
+        // 1. Read-only scan marks `.waylode/ci.toml`-protected branch as protected.
+        let scan = scan_stale_branches(
+            repo_str,
+            &DeadbranchConfig {
+                merged_only: false,
+                days_threshold: 0,
+                ..Default::default()
+            },
+        )
+        .expect("scan_stale_branches");
+        let rel = scan
+            .branches
+            .iter()
+            .find(|b| b.short_name == "release/1.0")
+            .expect("release/1.0 in scan");
+        let stale = scan
+            .branches
+            .iter()
+            .find(|b| b.short_name == "feat/stale")
+            .expect("feat/stale in scan");
+        assert!(rel.is_protected, "release/1.0 must be marked protected");
+        assert!(!stale.is_protected, "feat/stale must not be protected");
+
+        // 2. Direct cleanup refuses `.waylode/ci.toml`-protected branch before deleting or backing up.
+        let err = clean_branches(repo_str, &["release/1.0".to_string()], true, true)
+            .expect_err("ci.toml protected branch must be refused");
+        assert!(
+            err.message().contains(".waylode/ci.toml"),
+            "{}",
+            err.message()
+        );
+        assert!(rev(&repo, "refs/heads/release/1.0").is_some());
+        assert!(
+            list_backups(repo_str).unwrap().is_empty(),
+            "refused clean must not create a backup file"
+        );
+
+        // 3. Invalid `.waylode/ci.toml`: scan warns rather than failing, while cleanup fails closed.
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nunknown_key = \"bad\"\n",
+        )
+        .unwrap();
+        let warned_scan = scan_stale_branches(
+            repo_str,
+            &DeadbranchConfig {
+                merged_only: false,
+                days_threshold: 0,
+                ..Default::default()
+            },
+        )
+        .expect("read-only scan must warn rather than fail on invalid ci.toml");
+        assert!(
+            warned_scan
+                .warnings
+                .iter()
+                .any(|w| w.contains(".waylode/ci.toml")),
+            "expected ci.toml warning, got {:?}",
+            warned_scan.warnings
+        );
+
+        let err = clean_branches(repo_str, &["feat/stale".to_string()], true, false)
+            .expect_err("invalid ci.toml must fail closed during clean");
+        assert!(
+            err.message().contains("failing closed"),
+            "{}",
+            err.message()
+        );
+        assert!(rev(&repo, "refs/heads/feat/stale").is_some());
+
+        // 4. Gate-backed cleanup (`cmd_deadbranch_clean` path) blocks via `guard_argv` and records ledger.
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nprotected_branches = [\"release/*\"]\n",
+        )
+        .unwrap();
+        let before = crate::ledger::tail(repo_str, 0, 100)
+            .unwrap_or_default()
+            .last()
+            .map_or(0, |e| e.id);
+        let gated_err =
+            clean_branches_with_gate(repo_str, &["release/1.0".to_string()], true, true, |argv| {
+                crate::harness::guard_argv(repo_str, argv)?;
+                Ok(())
+            })
+            .expect_err("gate-backed clean must refuse protected branch");
+        assert!(
+            gated_err
+                .message()
+                .contains(crate::harness::branch_protection::RULE_PROTECTED_BRANCH),
+            "{}",
+            gated_err.message()
+        );
+        assert!(rev(&repo, "refs/heads/release/1.0").is_some());
+        let rows = crate::ledger::tail(repo_str, before, 20).expect("ledger tail");
+        assert!(
+            rows.iter().any(|r| r.outcome == "blocked"),
+            "expected blocked ledger row for cmd_deadbranch_clean: {rows:?}"
+        );
     }
 }

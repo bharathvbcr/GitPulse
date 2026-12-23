@@ -670,8 +670,20 @@ pub fn load_declarative_ci_config(
     repo_root: &Path,
 ) -> Result<Option<DeclarativeCiConfig>, CommandError> {
     let path = repo_root.join(".waylode").join("ci.toml");
-    if !path.is_file() {
-        return Ok(None);
+    // Only a file that is not there means "no configuration". One that is there
+    // and cannot be opened (a dangling link, a folder that may not be entered)
+    // may protect something.
+    match std::fs::metadata(&path) {
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) && std::fs::symlink_metadata(&path).is_err() =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("Failed to read {}: {e}", path.display()).into()),
     }
     crate::repository_trust::require(repo_root)?;
     let raw = std::fs::read_to_string(&path)
@@ -723,7 +735,25 @@ fn parse_policy_value(
     })
 }
 
+/// Parses the file; every error names the line it is about.
 fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandError> {
+    let mut line = 1;
+    parse_declarative_ci_lines(text, &mut line).map_err(|e| {
+        e.wrap(|words| {
+            if words.contains(&format!("on line {line} of")) {
+                words.to_string()
+            } else {
+                format!("{words} (line {line} of .waylode/ci.toml)")
+            }
+        })
+    })
+}
+
+/// `at` is the line being read or, for a `[[step]]` as a whole, its header.
+fn parse_declarative_ci_lines(
+    text: &str,
+    at: &mut usize,
+) -> Result<DeclarativeCiConfig, CommandError> {
     enum Section {
         TopLevel,
         Step(RawStepTable),
@@ -733,6 +763,7 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
 
     let mut cfg = DeclarativeCiConfig::default();
     let mut section = Section::TopLevel;
+    let mut header = 1;
 
     for (line_no, raw_line) in text.lines().enumerate() {
         let clean = strip_toml_comment(raw_line).trim();
@@ -741,8 +772,11 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
         }
         if clean.starts_with('[') {
             if let Section::Step(prev) = std::mem::replace(&mut section, Section::TopLevel) {
+                *at = header;
                 cfg.steps.push(finalize_step_table(prev)?);
             }
+            header = line_no + 1;
+            *at = header;
             match clean {
                 "[[step]]" | "[[steps]]" => {
                     section = Section::Step(RawStepTable::default());
@@ -767,6 +801,7 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
             }
             continue;
         }
+        *at = line_no + 1;
         let Some((key, val)) = clean.split_once('=') else {
             return Err(format!(
                 "Invalid assignment `{clean}` on line {} of .waylode/ci.toml",
@@ -913,6 +948,7 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
         }
     }
     if let Section::Step(last) = section {
+        *at = header;
         cfg.steps.push(finalize_step_table(last)?);
     }
     Ok(cfg)
