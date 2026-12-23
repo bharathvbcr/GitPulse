@@ -3133,6 +3133,8 @@ impl LandQueueRegistry {
             0,
             0,
             false,
+            // Nobody asked for this one: it is guesswork ahead of the queue.
+            HostRoute::Unmarked,
         ) else {
             return;
         };
@@ -3195,7 +3197,7 @@ impl LandQueueRegistry {
 
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
         let mut gate = |args: &GateArgv<'_>| {
-            // Nobody asked for this one: it is guesswork ahead of the queue.
+            // As above: guesswork.
             harness_policy_gate(HostRoute::Unmarked, &job.repo, args)
         };
         let mut verifier = |scratch: &Path, candidate: &str| {
@@ -4347,6 +4349,7 @@ impl LandQueueRegistry {
                     quarantine_runs,
                     cas_attempts,
                     is_solo,
+                    batch_route(&batch),
                 );
 
                 let mut attempt = match attempt {
@@ -5244,6 +5247,7 @@ impl LandQueueRegistry {
             0,
             false,
             parent_quarantines,
+            batch_route(&batch),
         ) {
             Ok(a) => a,
             Err(_) => {
@@ -5772,6 +5776,7 @@ impl LandQueueRegistry {
                 0,
                 0,
                 is_solo,
+                batch_route(batch),
             ) {
                 Ok(a) => a,
                 Err(err) => {
@@ -6379,6 +6384,7 @@ impl LandQueueRegistry {
         quarantine_runs: usize,
         cas_attempts: usize,
         is_solo: bool,
+        route: HostRoute,
     ) -> Result<AttemptState, LandError> {
         self.run_quarantine_attempt_with_parents(
             repo,
@@ -6392,6 +6398,7 @@ impl LandQueueRegistry {
             cas_attempts,
             is_solo,
             Vec::new(),
+            route,
         )
     }
 
@@ -6409,6 +6416,7 @@ impl LandQueueRegistry {
         _cas_attempts: usize,
         _is_solo: bool,
         parent_quarantines: Vec<Arc<ObjectQuarantine>>,
+        route: HostRoute,
     ) -> Result<AttemptState, LandError> {
         refuse_partial_clone(repo).map_err(|e| LandError::PermissionDenied {
             message: e.into_message(),
@@ -6658,8 +6666,7 @@ impl LandQueueRegistry {
                 continue;
             } else {
                 let hooks_res = active_hooks_checked.get_or_insert_with(|| {
-                    let mut gate =
-                        |args: &GateArgv<'_>| harness_policy_gate(batch_route(batch), repo, args);
+                    let mut gate = |args: &GateArgv<'_>| harness_policy_gate(route, repo, args);
                     active_commit_hooks(repo, &mut gate).map_err(|e| e.into_message())
                 });
                 let hooks = match hooks_res {
@@ -18177,6 +18184,11 @@ exit 0
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let oid = make_branch_commit(repo, "waiting", "waiting.txt", "w\n", &base);
+        // Not a fast-forward: the guess makes a commit, so it asks for the hooks.
+        std::fs::write(repo.join("since.txt"), "s\n").unwrap();
+        git(repo, &["add", "since.txt"]);
+        git(repo, &["commit", "-q", "-m", "since"]);
+        let tip = git(repo, &["rev-parse", "refs/heads/main"]);
         let checked = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&checked);
         let registry = LandQueueRegistry::with_verifier(
@@ -18202,8 +18214,8 @@ exit 0
         });
         let job = Arc::new(SpeculativeJob {
             repo: repo.to_path_buf(),
-            base_tip: base.clone(),
-            expected_next_tip: base,
+            base_tip: tip.clone(),
+            expected_next_tip: tip,
             cancel_discard: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(AtomicBool::new(true)),
             handle: Mutex::new(None),
@@ -18224,7 +18236,15 @@ exit 0
 
         assert_eq!(checked.load(Ordering::SeqCst), 1, "the guess was checked");
         let asked = requests(harness.path());
-        assert!(!asked.is_empty(), "the guess asked for nothing");
+        let asked_for = |start: &str| {
+            asked
+                .iter()
+                .any(|r| r["command"].as_str().is_some_and(|c| c.starts_with(start)))
+        };
+        assert!(asked_for("git worktree add"), "{asked:?}");
+        // Below 2.54 git has no such list, and nobody is asked for it.
+        let listed = crate::engine::git_cli::git_supports(crate::engine::git_cli::HOOK_LIST);
+        assert_eq!(asked_for("git hook list"), listed, "{asked:?}");
         assert!(
             asked.iter().all(|r| r.get("host_argv").is_none()),
             "{asked:?}"
