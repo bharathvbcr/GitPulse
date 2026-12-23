@@ -176,8 +176,7 @@ pub async fn cmd_stash_save(
     off_thread(move || {
         let options = options.unwrap_or_default();
         let argv = options.argv(message.as_deref());
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
+        let policy = guard_argv(&repo_path, &argv.line())?;
         let output = GitWriter::stash_save_with(&repo_path, message.as_deref(), options)?;
         Ok(Guarded { policy, output })
     })

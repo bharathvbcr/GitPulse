@@ -220,6 +220,8 @@ where
     off_thread(move || crate::engine::process::with_background_processes(body)).await
 }
 
+#[cfg(all(test, unix))]
+mod app_route_tests;
 #[cfg(test)]
 mod assemble_tests;
 #[cfg(test)]
