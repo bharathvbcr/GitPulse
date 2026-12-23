@@ -269,7 +269,7 @@ describe("compare: the regression gate", () => {
     const measured = { cpu_ms: 100, rss_kib: 50_000, disk_bytes: 1_000_000, noise_floor_ns: 100_000 };
     const baseline = buildBaseline(runOf(fleet(measured)));
 
-    for (const cpu of [null, 0, undefined]) {
+    for (const cpu of [null, undefined]) {
       const { cpu_ms: _cpu, ...rest } = measured;
       const run = runOf(fleet(cpu === undefined ? rest : { ...rest, cpu_ms: cpu }));
       const verdict = compare(baseline, run, { cpuRatio: 1.4, rssRatio: 1.5, diskRatio: 1.25 });
@@ -281,6 +281,17 @@ describe("compare: the regression gate", () => {
       expect(verdict.summary.resource_deltas.map((delta) => delta.metric)).not.toContain("cpu_ms");
       // Without a limit on it nothing is claimed, so nothing fails.
       expect(compare(baseline, run, { diskRatio: 1.25 }).code).toBe(0);
+    }
+
+    // Down to nothing is a reading, and an improvement: it is held against the limit and passes.
+    for (const key of ["cpu_ms", "rss_kib", "disk_bytes"]) {
+      const verdict = compare(baseline, runOf(fleet({ ...measured, [key]: 0 })), { resourceRatio: 1.5 });
+      expect(verdict.failures).toEqual([]);
+      expect(verdict.code).toBe(0);
+      expect(verdict.summary.resource_deltas.find((delta) => delta.metric === key)).toMatchObject({
+        current: 0,
+        ratio: 0,
+      });
     }
 
     // A baseline from the same platform has no figure either; the limit still was not checked.
