@@ -25,7 +25,7 @@ import { formatError } from "../ui/formatError";
 import { plural, shortHash } from "../format";
 import { describeResetPreview } from "./resetPreview";
 import { historySelectionLabel } from "../views/historyList";
-import type { FileStatus } from "../repos/storeTypes";
+import { RestoreNeedsConfirmation, type RestoreLoss } from "../repos/storeTypes";
 import type { ResetPreview } from "./types";
 
 /**
@@ -187,14 +187,31 @@ export async function resetKeepTo(commitId: string, label?: string): Promise<boo
 }
 
 /**
- * Restores a single file's working-tree content from `commitId` (or from its
- * parent commit when `parent` is true, to recover a file deleted in `commitId`).
+ * What a person reads before a file that is there now is overwritten. Words
+ * only: what is at the path was found by the backend.
+ */
+export function restoreLossMessage(filePath: string, loss: RestoreLoss, version: string): string {
+  const said: string[] = [];
+  if (loss.path !== filePath) said.push(`On this disk, ${filePath} is the file ${loss.path}.`);
+  if (loss.ignored) {
+    said.push(`Git ignores ${loss.path} and has no copy of the current version.`);
+  } else if (!loss.tracked) {
+    said.push(`${loss.path} isn't tracked, so Git has no copy of the current version.`);
+  } else if (!loss.saved) {
+    said.push(`${loss.path} has uncommitted changes.`);
+  }
+  said.push(`Restoring the version ${version} overwrites it. This cannot be undone.`);
+  return said.join(" ");
+}
+
+/**
+ * Restores one file from `commitId` (or from before it, with `parent`).
  *
- * Captures the active repository target before any confirmation dialog so a
- * tab switch cannot redirect the write. Reads the captured repository's status
- * now, not the store's last copy, because an edit made a moment ago would be
- * lost for good. Asks before overwriting uncommitted edits, and also when the
- * status could not be read. Resolves true when the file was restored.
+ * The target repository is captured before anything is awaited, so a tab
+ * switch cannot redirect the write. The backend looks at the path itself, and
+ * restores nothing until what it found there has been confirmed; if that
+ * changed while the question was open, it is asked again. Resolves true when
+ * the file was restored.
  */
 export async function restoreFileFromCommitAction(
   commitId: string,
@@ -203,28 +220,28 @@ export async function restoreFileFromCommitAction(
 ): Promise<boolean> {
   if (!commitId || !filePath) return false;
   const target = repoStore.captureTarget();
-  if (!target) return false;
-  let edited: boolean | null = null;
-  try {
-    const statuses = await invoke<FileStatus[]>("cmd_get_status", { repoPath: target.path });
-    edited = statuses.some((entry) => entry.path === filePath);
-  } catch {
-    // Not knowing is a reason to ask, not a reason to overwrite.
-  }
-  if (edited !== false) {
-    const label = shortHash(commitId, 8);
-    const found = edited
-      ? `${filePath} has uncommitted changes.`
-      : `Waylode couldn't check whether ${filePath} has uncommitted changes.`;
+  let outcome = await repoStore.restoreFileFromCommit(commitId, filePath, parent, target);
+  while (!outcome.ok && outcome.cause instanceof RestoreNeedsConfirmation) {
+    const { loss } = outcome.cause;
     const confirmed = await askConfirm({
-      title: edited ? "Overwrite uncommitted changes?" : "Restore this file?",
-      message: `${found} Restore the version ${parent ? "before" : "at"} ${label} and overwrite your working-tree edits?`,
+      title: "Overwrite this file?",
+      message: restoreLossMessage(
+        filePath,
+        loss,
+        `${parent ? "before" : "at"} ${shortHash(commitId, 8)}`,
+      ),
       confirmLabel: "Restore file",
       destructive: true,
     });
     if (!confirmed) return false;
+    outcome = await repoStore.restoreFileFromCommit(
+      commitId,
+      filePath,
+      parent,
+      target,
+      loss.token,
+    );
   }
-  const outcome = await repoStore.restoreFileFromCommit(commitId, filePath, parent, target);
   if (!reportFailure(outcome, "Couldn't restore the file")) return false;
   toastStore.success(
     parent

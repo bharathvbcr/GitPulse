@@ -142,6 +142,7 @@ import {
   REPOSITORY_CHANGED,
   WORKTREE_ONLY,
 } from "../repos/mutationRunner";
+import { RestoreNeedsConfirmation } from "../repos/storeTypes";
 import type {
   CheckoutOutcome,
   MutationOutcome,
@@ -156,6 +157,7 @@ import type {
   DiffPayload,
   RepoSession,
   RepoState,
+  RestoreLoss,
   RepoStatusViewState,
   InternalState,
   RepoStoreDeps,
@@ -923,18 +925,28 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       filePath: string,
       parent: boolean = false,
       target?: MutationTarget | null,
+      confirmed: string | null = null,
     ) =>
       runMutating(
         "restore",
         filePath,
-        (path) =>
-          invokeFn("cmd_restore_file_from_commit", {
+        async (path) => {
+          const result = await invokeFn("cmd_restore_file_from_commit", {
             repoPath: path,
             commitId,
             filePath,
             parent,
-          }),
-        { target, ...WORKTREE_ONLY },
+            confirmed,
+          });
+          const loss = mutationOutput<RestoreLoss | null>(result);
+          if (loss) throw new RestoreNeedsConfirmation(loss);
+          return result;
+        },
+        {
+          target,
+          ...WORKTREE_ONLY,
+          expected: (err) => err instanceof RestoreNeedsConfirmation,
+        },
       ),
     // `allowSecrets` is the person's "Commit anyway" after the secret scan
     // refused this commit (`secret_scan_blocked`); nothing else passes it.

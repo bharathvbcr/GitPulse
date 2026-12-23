@@ -698,6 +698,7 @@ fn restore_file_from_commit_runs_the_judged_line_and_refuses_when_denied() {
         c1.clone(),
         "app.txt".to_string(),
         Some(false),
+        None,
     ));
     assert_blocked(result);
     seen.assert_nothing_mutated("denied restore_file_from_commit");
@@ -725,6 +726,7 @@ fn restore_file_from_commit_runs_the_judged_line_and_refuses_when_denied() {
         c1.clone(),
         "app.txt".to_string(),
         Some(false),
+        None,
     ));
     result.expect("allowed restore from commit runs");
     seen.assert_run_as_judged("restore_file_from_commit", 1);
@@ -735,11 +737,21 @@ fn restore_file_from_commit_runs_the_judged_line_and_refuses_when_denied() {
 
     // 3. Allowed with parent=true: exact judged `git restore --source <c2>^ -- :(literal)app.txt` runs.
     std::fs::write(fx.path().join("app.txt"), "dirty\n").unwrap();
+    let (asked, seen) = fx.observe(cmd_restore_file_from_commit(
+        repo.clone(),
+        c2.clone(),
+        "app.txt".to_string(),
+        Some(true),
+        None,
+    ));
+    seen.assert_nothing_mutated("unconfirmed restore_file_from_commit");
+    let loss = asked.expect("judged").output.expect("the edit is named");
     let (result, seen) = fx.observe(cmd_restore_file_from_commit(
         repo,
         c2,
         "app.txt".to_string(),
         Some(true),
+        Some(loss.token),
     ));
     result.expect("allowed parent restore runs");
     seen.assert_run_as_judged("restore_file_from_commit parent", 1);
