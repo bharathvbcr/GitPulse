@@ -1009,6 +1009,8 @@ mod tests {
             local.push("git update-ref -d refs/HEADS/rel");
         }
         for command in local {
+            git_in(root, &["branch", "-f", "gone", "trunk"]);
+            git_in(root, &["branch", "-D", "gone"]);
             git_in(root, &["branch", "-f", "rel", "trunk"]);
             git_in(root, &["checkout", "-q", "rel"]);
             git_in(root, &["checkout", "-q", "trunk"]);
