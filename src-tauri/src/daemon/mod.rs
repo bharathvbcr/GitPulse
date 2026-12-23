@@ -99,17 +99,17 @@ pub fn serve_unix_socket(
             Ok((stream, _addr)) => {
                 match crate::local_socket::peer_uid(&stream) {
                     Some(uid) if uid == expected_uid => {}
-                    Some(uid) => {
+                    Some(_) => {
                         log::warn!(
                             target: "wayloded",
-                            "refused RPC socket peer with uid {uid} (expected {expected_uid})"
+                            "refused RPC socket peer with mismatched user identity"
                         );
                         continue;
                     }
                     None => {
                         log::warn!(
                             target: "wayloded",
-                            "refused RPC socket peer whose uid could not be verified"
+                            "refused RPC socket peer whose user identity could not be verified"
                         );
                         continue;
                     }
