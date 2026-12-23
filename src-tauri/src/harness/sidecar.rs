@@ -1490,9 +1490,8 @@ fn test_binary_absent() -> bool {
     TEST_BINARY_ABSENT.with(std::cell::Cell::get)
 }
 
-/// [`bind_test_binary`] for "no harness installed". Unix-only, as its one
-/// caller (`hooks::tests::adv_held`) is.
-#[cfg(all(test, unix))]
+/// [`bind_test_binary`] for "no harness installed".
+#[cfg(test)]
 pub(crate) fn bind_no_binary(_serial: &SidecarTestGuard) -> TestBinaryBinding {
     set_test_binary(None);
     TEST_BINARY_ABSENT.with(|absent| absent.set(true));

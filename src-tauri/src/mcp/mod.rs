@@ -14200,7 +14200,10 @@ mod tests {
                     list.display()
                 ),
             );
-            let serial = crate::test_support::env::env_serial();
+            // An installed `manvi` refuses an agent's `gh pr create` and `gh pr
+            // merge`. What is checked here is the shape of their results.
+            let serial = crate::harness::sidecar::test_serial();
+            let _no_harness = crate::harness::sidecar::bind_no_binary(&serial);
             let _env = crate::test_support::env::bind_env(&serial)
                 .set("PATH", crate::test_support::prepend_path_dir(&bin));
             git(&[
