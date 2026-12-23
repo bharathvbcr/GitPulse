@@ -1909,33 +1909,42 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const stripEl = label("Terminal sessions");
           check("tab strip scrolls when many sessions are open", () => stripEl.scrollWidth > stripEl.clientWidth + 1);
           check("crowded tabs compress labels", () => Boolean(document.querySelector("[data-crowded='true']")));
-          const activeTab = visible('[role="tab"][aria-selected="true"]')[0].closest("[data-terminal-tab]").getBoundingClientRect();
-          const strip = stripEl.getBoundingClientRect();
-          check("new active tab scrolls into view", () => activeTab.left >= strip.left - 1 && activeTab.right <= strip.right + 2);
+          const stripPlaces = () => {
+            const tab = visible('[role="tab"][aria-selected="true"]')[0].closest("[data-terminal-tab]").getBoundingClientRect(), edge = stripEl.getBoundingClientRect();
+            return { tab: [tab.left, tab.right], strip: [edge.left, edge.right], scrolled: stripEl.scrollLeft, width: stripEl.scrollWidth };
+          };
+          const inView = () => { const { tab, strip } = stripPlaces(); return tab[0] >= strip[0] - 1 && tab[1] <= strip[1] + 2; };
+          // Without a graphics card a frame can take longer than any fixed wait.
+          await settled(inView, 5000);
+          check("new active tab scrolls into view", inView, () => JSON.stringify(stripPlaces()));
           {
             // Titles that come late make the tabs before the active one wider.
             const early = Array.from({ length: 12 }, (_, i) => `fixture-${i + 2}`);
             const title = (id, text) => output(id, `\u001b]2;${text}\u0007`);
-            const inView = () => {
-              const tab = visible('[role="tab"][aria-selected="true"]')[0].closest("[data-terminal-tab]").getBoundingClientRect(), edge = stripEl.getBoundingClientRect();
-              return tab.left >= edge.left - 1 && tab.right <= edge.right + 2;
-            };
             const widthBefore = stripEl.scrollWidth;
-            for (const id of early) await title(id, "x");
+            /** Gives them all this title, and waits until the strip has them all and nothing moves any more. */
+            const named = async (text) => {
+              const count = () => [...stripEl.querySelectorAll('[role="tab"]')].filter((el) => el.textContent.includes(text)).length;
+              const others = count();
+              for (const id of early) await title(id, text);
+              let last = "";
+              await settled(() => { const now = JSON.stringify([count(), stripPlaces()]), still = now === last; last = now; return still && count() >= Math.max(others, early.length - 1); }, 5000);
+              await wait(100);
+            };
+            await named("x");
             await wait(400);
             const narrow = stripEl.scrollWidth;
-            for (const id of early) await title(id, "a much longer title of this tab");
-            await wait(400);
-            check("the active tab stays in view when tabs before it get a longer title late", () => inView() && stripEl.scrollWidth > narrow + 40, () => JSON.stringify([inView(), widthBefore, narrow, stripEl.scrollWidth, stripEl.scrollLeft]));
+            await named("a much longer title of this tab");
+            check("the active tab stays in view when tabs before it get a longer title late", () => inView() && stripEl.scrollWidth > narrow + 40, () => JSON.stringify([widthBefore, narrow, stripPlaces()]));
             // The scroll and a tab that gets wider, in one frame: it is the scroll that took the active tab away.
             const wider = stripEl.querySelector("[data-terminal-tab]");
             stripEl.scrollLeft = 0; wider.style.minWidth = "260px"; await wait(400);
             check("a scroll by the person counts also when a tab gets wider in the same frame", () => stripEl.scrollLeft === 0 && !inView(), () => JSON.stringify([stripEl.scrollLeft, inView()]));
             wider.style.minWidth = ""; await wait(400);
-            for (const id of early) await title(id, "x");
-            await wait(400);
-            for (const id of early) await title(id, "a much longer title of this tab");
-            await wait(400);
+            await named("x");
+            await named("a much longer title of this tab");
+            // Long enough for what the page learns about the active session every few seconds.
+            await wait(6000);
             check("a strip the person scrolled away stays where it is", () => stripEl.scrollLeft === 0 && !inView(), () => JSON.stringify([stripEl.scrollLeft, inView()]));
             for (const id of early) await title(id, `GitPulse ${id.slice(8)}`);
             stripEl.scrollLeft = stripEl.scrollWidth; await wait(400);

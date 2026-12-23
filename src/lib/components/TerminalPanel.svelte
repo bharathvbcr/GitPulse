@@ -4444,16 +4444,18 @@
 
   // OSC titles can widen a tab after it is selected. Keep its entire control
   // (including Close) visible without refocusing the shell on every title.
+  // It reads derived values only, so that nothing but another tab or label counts. What the parent
+  // passes is read anew with every change of its stores, and each time a strip the person had
+  // scrolled away went back to the active tab.
+  const activeScrollLabel = $derived(activeTab ? tabLabel(activeTab) : "");
   $effect(() => {
-    const activeScrollLabel = activeTab ? tabLabel(activeTab) : "";
     void activeScrollLabel;
     void tabStripWidth;
-    if (!visible || mode !== "shell") return;
-    const id = activeId;
+    const id = revealedId;
     const scroller = tabScroller;
+    if (!id) return;
     void tick().then(() => {
-      if (!visible || mode !== "shell" || activeId !== id) return;
-      if (scroller) revealActiveTab(scroller);
+      if (scroller && revealedId === id) revealActiveTab(scroller);
     });
   });
 

@@ -149,7 +149,16 @@ describe("TerminalPanel session ownership", () => {
     const body = source.slice(source.indexOf("const revealedId = $derived"));
     expect(body).toContain('const revealedId = $derived(visible && mode === "shell" ? activeId : null);');
     expect(body).toContain("revealTab(id)");
-    expect(body).toContain('if (!visible || mode !== "shell" || activeId !== id) return;');
+    expect(body.slice(0, body.indexOf("revealTab(id)"))).toContain('if (!visible || mode !== "shell" || activeId !== id) {');
+  });
+
+  it("takes the strip back to the active tab for another tab, label or width only, not for the dock's props", () => {
+    // It re-ran with every store emission, and a strip the person had scrolled away jumped back
+    // (harness/terminal.html asserts the behaviour).
+    const start = source.indexOf("$effect(() => {", source.indexOf("const activeScrollLabel = $derived("));
+    const effect = source.slice(start, source.indexOf("\n  });", start));
+    expect(effect).toContain("revealActiveTab(scroller)");
+    expect(effect).not.toMatch(/\b(visible|mode|activeId|activeTab|sessions)\b/);
   });
 
   it("re-runs the reveal effect only when the shown tab changes, never for the dock's props, another tab's output or a mount", () => {
