@@ -179,19 +179,7 @@ fn words_of<'a>(tokens: &'a [ShellToken<'_>]) -> Vec<&'a str> {
     let mut idx = 0;
     while let Some(tok) = tokens.get(idx) {
         idx += if tok.is_redirect { 2 } else { 1 };
-        let mut word = tok.text.as_str();
-        // A quoted span ends in its quote, so a raw word that ends in `)` ends
-        // in one the shell reads as the subshell's, whatever was quoted before
-        // it: `(cd 'C:\there')`. A `\)` is a literal one and stays.
-        let mut raw = tok.raw;
-        while !word.contains('(')
-            && word.ends_with(')')
-            && raw.ends_with(')')
-            && !raw[..raw.len() - 1].ends_with('\\')
-        {
-            word = &word[..word.len() - 1];
-            raw = &raw[..raw.len() - 1];
-        }
+        let word = tok.word();
         if !tok.is_redirect && (tok.quoted || !word.is_empty()) {
             words.push(word);
         }
@@ -1406,6 +1394,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_bracket_that_closes_a_subshell_is_in_no_word() {
+        for (clause, words) in [
+            ("cd plain)", ["cd", "plain"]),
+            ("cd 'a b')", ["cd", "a b"]),
+            ("cd \"a b\"))", ["cd", "a b"]),
+            ("cd a' 'b)", ["cd", "a b"]),
+            ("cd 'a b' )", ["cd", "a b"]),
+            ("cd 'a (b)')", ["cd", "a (b)"]),
+            ("cd 'a b)'", ["cd", "a b)"]),
+            ("cd a\\)", ["cd", "a)"]),
+            ("cd $(date)", ["cd", "$(date)"]),
+        ] {
+            assert_eq!(words_of(&scan_shell_tokens(clause)), words, "{clause}");
+        }
+    }
+
     /// Each line is run by a real shell afterwards, where there is one, to see
     /// that it deletes the branch the gate judged it for.
     #[test]
@@ -1475,6 +1480,8 @@ mod tests {
             "(cd \"{o}\"); git branch -D mine",
             "(git branch -D mine)",
             "(git branch -D 'mine')",
+            "( (git branch -D \"mine\"))",
+            "(cd {o}); git branch -D 'mine'",
             "cd {o} | cat; git branch -D mine",
             "cd {o} && true & git branch -D mine; wait",
             "true || cd {o}; git branch -D mine",

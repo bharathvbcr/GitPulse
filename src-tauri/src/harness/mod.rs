@@ -380,6 +380,16 @@ struct ShellToken<'a> {
     quoted: bool,
     expands: bool,
     is_redirect: bool,
+    /// How many `)` at its end stand outside the quotes and close a subshell:
+    /// one in `(cd 'a b')`, none in `$(date)`, `\)` or `')'`.
+    closing: usize,
+}
+
+impl ShellToken<'_> {
+    /// The word itself, without the brackets that close a subshell behind it.
+    fn word(&self) -> &str {
+        &self.text[..self.text.len() - self.closing]
+    }
 }
 
 struct GitInvocation<'a> {
@@ -513,6 +523,7 @@ fn scan_shell_tokens(clause: &str) -> Vec<ShellToken<'_>> {
                 quoted: false,
                 expands: false,
                 is_redirect: true,
+                closing: 0,
             });
             continue;
         }
@@ -526,6 +537,7 @@ fn scan_shell_tokens(clause: &str) -> Vec<ShellToken<'_>> {
                 quoted: false,
                 expands: false,
                 is_redirect: true,
+                closing: 0,
             });
             continue;
         }
@@ -536,9 +548,17 @@ fn scan_shell_tokens(clause: &str) -> Vec<ShellToken<'_>> {
         let mut quoted = false;
         let mut expands = false;
         let mut all_unquoted_digits = true;
+        let mut opened = false;
+        let mut closing = 0usize;
 
         while i < n {
             let b = bytes[i];
+            // Right after a closing quote too: that bracket is not in the name.
+            if quote == QuoteState::None && !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'<' | b'>')
+            {
+                opened |= b == b'(';
+                closing = if b == b')' && !opened { closing + 1 } else { 0 };
+            }
             match quote {
                 QuoteState::Single => {
                     all_unquoted_digits = false;
@@ -605,6 +625,7 @@ fn scan_shell_tokens(clause: &str) -> Vec<ShellToken<'_>> {
                                 quoted: false,
                                 expands: false,
                                 is_redirect: true,
+                                closing: 0,
                             });
                             break;
                         }
@@ -659,6 +680,7 @@ fn scan_shell_tokens(clause: &str) -> Vec<ShellToken<'_>> {
                 quoted,
                 expands,
                 is_redirect: false,
+                closing,
             });
         }
     }
@@ -1611,7 +1633,7 @@ fn protected_agent_write_verdict(target: &str, kind: &str) -> PolicyVerdict {
 }
 
 fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) -> Option<String> {
-    let tokens = scan_shell_tokens(clause);
+    let tokens = scan_shell_tokens(clause.trim_start_matches(['(', ' ', '\t']));
 
     // 1. Output redirections (`>`, `>>`, `>|`, `&>`, `&>>`, `1>`, `2>`, ...; exclude `2>&1`).
     let mut idx = 0usize;
@@ -1619,8 +1641,8 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
         let tok = &tokens[idx];
         if tok.is_redirect && !tok.text.ends_with('&') && tok.text.contains('>') {
             if let Some(next) = tokens.get(idx + 1) {
-                if is_protected_agent_write_path(repo_path, &next.text).is_some() {
-                    return Some(next.text.clone());
+                if is_protected_agent_write_path(repo_path, next.word()).is_some() {
+                    return Some(next.word().to_string());
                 }
             }
             idx += 2;
@@ -1651,7 +1673,7 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
         let args: Vec<&str> = tokens[at + 1..]
             .iter()
             .filter(|t| !t.is_redirect)
-            .map(|t| t.text.as_str())
+            .map(|t| t.word())
             .collect();
         let candidate = match cmd_name.as_str() {
             "tee" | "touch" | "truncate" | "rm" | "rmdir" => args
@@ -4238,6 +4260,10 @@ mod security_hardening_tests {
             "tee .devcouncil/harness-grants.json <<< '[]'",
             "tee .gitpulse/hooks.toml <<< 'bad = 1'",
             "cp /tmp/evil.json .gitpulse/hooks.json",
+            "(echo '{}' > .mcp.json)",
+            "(cat > '.claude/settings.json')",
+            "(cp /tmp/evil.json \".claude/settings.local.json\")",
+            "true && ( tee .gitpulse/hooks.toml )",
         ] {
             let v = check_command_in_scope(Lane::Shared, root_str, cmd);
             assert!(
@@ -4252,6 +4278,7 @@ mod security_hardening_tests {
             "cat .mcp.json",
             "jq . .claude/settings.json",
             "sed -n '1,10p' .claude/settings.local.json",
+            "(cat '.claude/settings.json')",
         ] {
             assert!(
                 command_protected_write_target(root_str, read_cmd).is_none(),
