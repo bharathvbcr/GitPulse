@@ -4237,7 +4237,8 @@ pub fn save_confirmed(
         }
     }
     save_with(config, |path, next| {
-        next.browser = read_disk(path).map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
+        next.browser =
+            read_disk(path).map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
     })
 }
 
