@@ -236,14 +236,21 @@ jobs:
           # One thread: instrumented pipe/shebang/stub-devmap fixtures time out
           # under 4-way contention even after isolating fan-out and giving the
           # child its full timeout after a process slot.
-          xvfb-run -a dbus-run-session -- cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lcov --output-path lcov.info -- --test-threads=1
+          # Every program runs and the report is written also when a test fails:
+          # one red library test once hid 194 programs and the figure. The job
+          # still ends red, with the tests' own status.
+          tests=0
+          xvfb-run -a dbus-run-session -- cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --no-fail-fast --lcov --output-path lcov.info -- --test-threads=1 || tests=$?
+          test -f lcov.info || xvfb-run -a dbus-run-session -- cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lcov --output-path lcov.info --no-run
           # Reuse the counters from the lcov run. A second test execution hid
           # its failures behind `> rust-coverage-summary.txt` and could fail
           # the job minutes after `lcov.info` had already been written.
           xvfb-run -a dbus-run-session -- cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --summary-only --no-run > rust-coverage-summary.txt
           cat rust-coverage-summary.txt
+          exit "$tests"
 
       - name: Verify Rust LCOV Was Produced
+        if: ${{ !cancelled() }}
         run: |
           test -f lcov.info || {
             echo "lcov.info missing — cargo llvm-cov did not emit lcov";
@@ -251,9 +258,11 @@ jobs:
           }
 
       - name: Enforce Coverage Floors and Validate LCOV
+        if: ${{ !cancelled() }}
         run: bun run check:coverage
 
       - name: Upload Rust Coverage Artifact
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rust-lcov
@@ -261,12 +270,17 @@ jobs:
           if-no-files-found: error
 
       - name: Generate Worktree Crate Coverage (LCOV + summary)
+        if: ${{ !cancelled() }}
         run: |
-          cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --lcov --output-path worktree-lcov.info -- --test-threads=1
+          tests=0
+          cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --no-fail-fast --lcov --output-path worktree-lcov.info -- --test-threads=1 || tests=$?
+          test -f worktree-lcov.info || cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --lcov --output-path worktree-lcov.info --no-run
           cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --summary-only --no-run > worktree-coverage-summary.txt
           cat worktree-coverage-summary.txt
+          exit "$tests"
 
       - name: Verify Worktree LCOV Was Produced
+        if: ${{ !cancelled() }}
         run: |
           test -f worktree-lcov.info || {
             echo "worktree-lcov.info missing — cargo llvm-cov did not emit lcov";
@@ -274,9 +288,11 @@ jobs:
           }
 
       - name: Validate Worktree LCOV
+        if: ${{ !cancelled() }}
         run: node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust worktree-lcov.info --rust-lines 0
 
       - name: Upload Worktree Crate Coverage Artifact
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: worktree-lcov
@@ -284,6 +300,7 @@ jobs:
           if-no-files-found: error
 
       - name: Report Coverage Summary
+        if: ${{ !cancelled() }}
         run: |
           {
             echo "### Code coverage"
