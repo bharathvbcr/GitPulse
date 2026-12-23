@@ -121,6 +121,7 @@
     loadMaviBridge,
     loadSlotHost,
     loadWorkspacePresetPicker,
+    WARMED_LOADERS,
     warmLazyChunks,
   } from "./lib/components/lazyLoaders";
   import { crashDeps } from "./lib/diagnostics/crashIpc";
@@ -163,6 +164,11 @@
   const loadMaviView = () => import("./lib/components/mavi/MaviView.svelte");
   const loadInsightsView = () => import("./lib/components/InsightsView.svelte");
   const loadPopoutShell = () => import("./lib/components/PopoutShell.svelte");
+  // The two views a session switches to first, fetched in idle time after the
+  // first paint so the first switch does not wait on an import round trip. Their
+  // modules have no import-time side effects; LazyView still owns mounting.
+  const warmStartupChunks = () =>
+    warmLazyChunks(undefined, [...WARMED_LOADERS, loadCodeView, loadHistoryView]);
 
   // Overlays. None of these is on screen at startup and most sessions open
   // none of them, yet all six were parsed at boot because App mounted them
@@ -731,11 +737,11 @@
         // Ignore restricted history state in synthetic test hosts.
       }
       const warmTimer = setTimeout(() => {
-        if (!listeners.disposed) warmLazyChunks();
+        if (!listeners.disposed) warmStartupChunks();
       }, 650);
       track(() => clearTimeout(warmTimer));
     } else {
-      warmLazyChunks();
+      warmStartupChunks();
     }
 
     void loadPostMountBoot()

@@ -665,3 +665,17 @@ describe("agent settings deep-links", () => {
     expect(source).toContain("requestedSetting: requestedSettingsSetting");
   });
 });
+
+describe("startup chunk warming", () => {
+  it("warms the Code and History views with the shared loaders, through the same idle schedule", () => {
+    // The loader identities LazyView mounts with, so the warmed import is the one it reuses.
+    expect(source).toContain(
+      "warmLazyChunks(undefined, [...WARMED_LOADERS, loadCodeView, loadHistoryView])",
+    );
+    expect(source).toContain("load={loadCodeView}");
+    expect(source).toContain("load={loadHistoryView}");
+    // Both startup paths (cold and waking from hibernation) warm the same set.
+    expect(source.match(/warmStartupChunks\(\);/g)).toHaveLength(2);
+    expect(source).not.toMatch(/\bwarmLazyChunks\(\);/);
+  });
+});
