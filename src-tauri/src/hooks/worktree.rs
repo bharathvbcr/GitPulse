@@ -730,7 +730,7 @@ fn discard(plan: &CreatePlan, made: &MadeWorktree, gate: Gate<'_>) -> String {
     };
     let mut judge =
         |command: &HostCommand| refusal(gate(root, &command.line())).map_or(Ok(()), Err);
-    if let Err(why) = undo_new_worktree(root, made, &mut judge) {
+    if let Err(why) = undo_new_worktree(root, made, Some(&plan.branch), &mut judge) {
         return format!(
             "it is left at {} on {}: {}",
             made.path,

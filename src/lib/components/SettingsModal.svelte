@@ -916,12 +916,12 @@
       title: "Automatically cap at 32 most-recently-active branches/remotes when a repository exceeds 50 refs",
     },
     {
-      value: 32,
+      value: "32",
       label: "32",
       title: "Keep HEAD, mainline, pinned refs, and up to 32 most-recently-active branches/remotes",
     },
     {
-      value: 64,
+      value: "64",
       label: "64",
       title: "Keep HEAD, mainline, pinned refs, and up to 64 most-recently-active branches/remotes",
     },

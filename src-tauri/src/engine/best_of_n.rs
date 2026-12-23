@@ -2939,6 +2939,11 @@ fn teardown_winner_lane(
     if let Some(why) = running {
         return kept(format!("The winner's lane was kept, because {why}"));
     }
+    if let Some(why) =
+        crate::harness::branch_protection::lane_hold(Path::new(repo_path), lane.branch)
+    {
+        return kept(why);
+    }
     let clean = user_changed_paths_before_removal(lane.worktree_path)
         .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
         .unwrap_or(false);
@@ -4266,6 +4271,70 @@ mod tests {
             .all(|c| c.status == CandidateStatus::Retired));
         assert!(!Path::new(&stuck.worktree_path).exists());
         assert!(!branch_exists(&root, &stuck.branch));
+    }
+
+    /// Protects `branch` in the repository's `.waylode/ci.toml`, and returns that file.
+    fn protect_branch(root: &Path, branch: &str) -> PathBuf {
+        std::fs::create_dir_all(root.join(".waylode")).unwrap();
+        let ci_toml = root.join(".waylode/ci.toml");
+        std::fs::write(
+            &ci_toml,
+            format!("[land_queue]\nprotected_branches = [\"{branch}\"]\n"),
+        )
+        .unwrap();
+        ci_toml
+    }
+
+    #[test]
+    fn cancel_race_keeps_a_lane_whole_when_its_branch_may_not_be_deleted() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let coordinator = BestOfNCoordinator::new();
+        let race = promotable_race(&coordinator, &root, "Cancel with a protected lane");
+        let held = race.candidates[1].clone();
+        let ci_toml = protect_branch(&root, &held.branch);
+
+        let err = coordinator
+            .cancel_race_in_repo(&root_str, &race.id)
+            .expect_err("the lane that stays is reported");
+        assert!(err.message().contains("were kept"), "{}", err.message());
+        assert!(Path::new(&held.worktree_path).is_dir());
+        assert!(branch_exists(&root, &held.branch));
+
+        std::fs::remove_file(&ci_toml).unwrap();
+        let retried = coordinator
+            .cancel_race_in_repo(&root_str, &race.id)
+            .expect("nothing holds it any more");
+        assert_eq!(retried.status, RaceStatus::Cancelled);
+        assert!(!Path::new(&held.worktree_path).exists());
+        assert!(!branch_exists(&root, &held.branch));
+    }
+
+    #[test]
+    fn a_winner_whose_branch_may_not_be_deleted_keeps_its_worktree() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let coordinator = BestOfNCoordinator::new();
+        let race = promotable_race(&coordinator, &root, "A protected winner");
+        let winner = race.candidates[0].clone();
+        let lane = lane_to_save(&race.id, &winner);
+        let ci_toml = protect_branch(&root, &winner.branch);
+        let mut allow = |_: &GateArgv<'_>| Ok(());
+        let mut wait = Duration::ZERO;
+
+        let kept = teardown_winner_lane(&root_str, &root, &lane, true, None, &mut wait, &mut allow);
+        assert!(
+            !kept.worktree_removed && !kept.branch_deleted,
+            "half a lane"
+        );
+        assert!(kept
+            .removal_error
+            .is_some_and(|why| why.contains("were kept")));
+        assert!(Path::new(&winner.worktree_path).is_dir());
+
+        std::fs::remove_file(&ci_toml).unwrap();
+        let gone = teardown_winner_lane(&root_str, &root, &lane, true, None, &mut wait, &mut allow);
+        assert!(gone.worktree_removed, "{:?}", gone.removal_error);
     }
 
     fn assert_promote_keeps_failed_loser_and_cancel_retires_it(fault: LaneFault) {

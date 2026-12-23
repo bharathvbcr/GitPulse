@@ -65,6 +65,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- Landing several branches at once with their worktrees removed keeps a worktree that is not on the branch that landed.
+- A branch that may not be deleted now also keeps its worktree when a race is cleaned up and when setting up a new worktree fails, instead of losing the worktree and keeping the branch.
 - A folder opened while Waylode had no window yet is no longer forgotten: the window that comes up opens it.
 - The code index and the task boards no longer drop their own locks while they are in use. Another program writing at that moment could damage the index or lose a saved task. Search no longer enters a folder called `.devmap`, not even a tracked one; the index already left it out.
 - Waylode no longer opens database files (`.sqlite`, `.sqlite3`, `.db` and their `-wal`, `-shm` and `-journal` files) in a repository to count lines, show, compare or scan them. Closing such a file dropped the locks of a database Waylode was using itself, so a task saved at that moment could be lost. The changes list, turn checkpoints and the secret scan say which files were left out; a staged or pushed database is still scanned from Git's copy.

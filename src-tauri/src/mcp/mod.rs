@@ -9645,12 +9645,17 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                             .map(str::trim)
                             .filter(|s| safe_to_delete_branch && !s.is_empty())
                         {
-                            if let Some(hold) = crate::engine::worktree::agent_hold(
-                                &a.repo_path,
-                                wt_path,
-                                Some(branch),
-                                true,
-                            ) {
+                            if let Some(hold) = crate::engine::worktree::not_the_lane_of(
+                                wt_path, branch,
+                            )
+                            .or_else(|| {
+                                crate::engine::worktree::agent_hold(
+                                    &a.repo_path,
+                                    wt_path,
+                                    Some(branch),
+                                    true,
+                                )
+                            }) {
                                 note = Some(hold);
                                 safe_to_delete_branch = false;
                             } else {
@@ -19376,6 +19381,40 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_removes_only_the_worktree_of_the_branch_that_landed() {
+        let (_sandbox, repo) = honesty_repo();
+        git_ok(&["-C", &repo, "branch", "scratch/target"]);
+        let landed = create_lane(&repo, "feat/landed");
+        std::fs::write(std::path::Path::new(&landed).join("landed.txt"), "x").unwrap();
+        git_ok(&["-C", &landed, "add", "landed.txt"]);
+        git_ok(&["-C", &landed, "commit", "-q", "-m", "landed"]);
+        let other = create_lane(&repo, "feat/other");
+        let detached = create_lane(&repo, "feat/detached");
+        git_ok(&["-C", &detached, "checkout", "-q", "--detach"]);
+        // The lane's own worktree last: only that call may remove anything.
+        for (path, removed) in [(&other, false), (&detached, false), (&landed, true)] {
+            let (err, out) = tool_json(
+                "waylode_worktree_merge_batch",
+                json!({
+                    "repo_path": repo,
+                    "target_branch": "scratch/target",
+                    "remove_worktrees": true,
+                    "lanes": [{
+                        "branch": "feat/landed",
+                        "worktree_path": path,
+                        "verify_in_scratch": false,
+                    }],
+                }),
+            );
+            assert!(!err, "{out}");
+            let outcome = &out["outcomes"][0];
+            assert_eq!(outcome["worktree_removed"], removed, "{path}: {out}");
+            assert_eq!(outcome["branch_deleted"], removed, "{path}: {out}");
+            assert_eq!(std::path::Path::new(path).is_dir(), !removed, "{out}");
+        }
+    }
+
+    #[test]
     fn prune_never_removes_a_locked_in_branch_even_with_force() {
         let (_sandbox, repo) = honesty_repo();
         let kept = create_lane(&repo, "labs/geek");
@@ -19389,13 +19428,15 @@ mod tests {
             "gitpulse.lockedBranch",
             "labs",
         ]);
+        let (err, out) = tool_json("waylode_worktree_prune", json!({ "repo_path": repo }));
+        assert!(!err, "{out}");
+        assert_eq!(outcome_for(&out, &other)["status"], "removed", "{out}");
         let (err, out) = tool_json(
             "waylode_worktree_prune",
             json!({ "repo_path": repo, "force": true }),
         );
         assert!(!err, "{out}");
-        let find = |path: &str| outcome_for(&out, path);
-        let kept_outcome = find(&kept);
+        let kept_outcome = outcome_for(&out, &kept);
         assert_eq!(kept_outcome["status"], "skipped", "{out}");
         assert!(
             kept_outcome["reason"]
@@ -19412,7 +19453,6 @@ mod tests {
             "--quiet",
             "refs/heads/labs/geek",
         ]);
-        assert_eq!(find(&other)["status"], "removed", "{out}");
     }
 
     /// The branch delete was judged after the worktree was gone, so a branch

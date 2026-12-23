@@ -5881,7 +5881,7 @@ fn teardown_failed_fork(
 ) -> Option<String> {
     let mut judge =
         |command: &HostCommand| gate(&command.args()).map_err(CommandError::into_message);
-    if let Err(why) = undo_new_worktree(repo_path, made, &mut judge) {
+    if let Err(why) = undo_new_worktree(repo_path, made, new_branch, &mut judge) {
         return Some(format!(
             "worktree {} was kept: {}",
             made.path,
@@ -9856,6 +9856,25 @@ fn session_hold(facet: &crate::insights::LiveSessionFacet) -> Option<String> {
             "could not rule out a live agent session in it: {}",
             unjudged.join("; ")
         ))
+    }
+}
+
+/// Why `worktree_path` is not the lane of `branch` and has to stay: a landing
+/// names both, and only the branch was checked to have landed. A checkout on
+/// another branch, on none, or one that cannot be read is somebody else's.
+pub(crate) fn not_the_lane_of(worktree_path: &str, branch: &str) -> Option<String> {
+    match crate::engine::git_reader::head_branch_name(Path::new(worktree_path)) {
+        Ok(Some(on)) if on == branch => None,
+        Ok(Some(on)) => Some(format!(
+            "the worktree and branch {branch} were kept: the worktree is on {on}"
+        )),
+        Ok(None) => Some(format!(
+            "the worktree and branch {branch} were kept: the worktree is on no branch"
+        )),
+        Err(why) => Some(format!(
+            "the worktree and branch {branch} were kept: which branch the worktree is on could not be read: {}",
+            why.message()
+        )),
     }
 }
 

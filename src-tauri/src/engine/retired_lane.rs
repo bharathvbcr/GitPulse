@@ -1150,8 +1150,8 @@ pub(crate) struct RetiredLane {
 /// `gate`. A lane whose work cannot be saved keeps both. A worktree or branch
 /// that is already gone counts as removed, so retrying finishes a lane whose
 /// earlier teardown stopped part-way. The branch is left while its worktree is
-/// still there, since Git refuses to delete a checked-out branch. For `wait` see
-/// [`save_and_remove_worktree`].
+/// still there, since Git refuses to delete a checked-out branch, and a branch that
+/// may not be deleted keeps its worktree. For `wait` see [`save_and_remove_worktree`].
 pub(crate) fn retire_lane(
     repo_path: &str,
     lane: &LaneToSave<'_>,
@@ -1166,7 +1166,12 @@ pub(crate) fn retire_lane(
             return retired;
         }
     };
-    match save_and_remove_worktree(repo_path, &repo, lane, true, wait, gate) {
+    let removed =
+        match crate::harness::branch_protection::lane_hold(Path::new(repo_path), lane.branch) {
+            Some(kept) => Err(kept),
+            None => save_and_remove_worktree(repo_path, &repo, lane, true, wait, gate),
+        };
+    match removed {
         Ok(left) => {
             retired.worktree_removed = true;
             retired.errors.extend(left.cleanup_error);

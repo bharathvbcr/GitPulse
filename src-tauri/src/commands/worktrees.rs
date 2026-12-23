@@ -860,7 +860,12 @@ pub(crate) fn worktree_merge_batch_guarded(
                             let clean = crate::engine::worktree::user_changed_paths(wt_path)
                                 .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
                                 .unwrap_or(false);
-                            if !clean {
+                            if let Some(kept) =
+                                crate::engine::worktree::not_the_lane_of(wt_path, &landed.branch)
+                            {
+                                removal_error = Some(kept);
+                                safe_to_delete_branch = false;
+                            } else if !clean {
                                 removal_error = Some(
                                     "The worktree has uncommitted changes or could not be checked, so it was kept."
                                         .to_string(),

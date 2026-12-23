@@ -219,11 +219,20 @@ fn named(files: &[String]) -> String {
 /// `gate` judges the one command line, `git worktree remove <path>`, program
 /// first. The files are looked at after it answers, since that can take a
 /// while, and just before the removal.
+///
+/// `new_branch` is the branch this call made too and deletes next. One that may
+/// not be deleted keeps the worktree, so half of the pair is never left.
 pub(crate) fn undo_new_worktree(
     repo: &str,
     made: &MadeWorktree,
+    new_branch: Option<&str>,
     gate: &mut dyn FnMut(&HostCommand) -> Result<(), String>,
 ) -> Result<WorktreeRemoval, CommandError> {
+    if let Some(kept) = new_branch
+        .and_then(|branch| crate::harness::branch_protection::lane_hold(Path::new(repo), branch))
+    {
+        return Err(CommandError::plain(kept));
+    }
     gate(&remove_worktree_argv(&made.path, false))
         .map_err(|why| CommandError::plain(format!("removing it was refused: {why}")))?;
     let foreign = made.foreign_ignored().map_err(|error| {
@@ -296,6 +305,38 @@ mod tests {
         assert_eq!(made.foreign_ignored().unwrap(), Vec::<String>::new());
         let cut = made.foreign_ignored_within(64);
         assert!(cut.is_err(), "{cut:?}");
+    }
+
+    #[test]
+    fn a_new_branch_that_may_not_be_deleted_keeps_the_worktree() {
+        let repo = crate::test_support::git_repo();
+        // Without a commit there is no branch yet, and so nothing to keep.
+        git_in(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+        );
+        let root = repo.path().to_str().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        git_in(repo.path(), &["config", "gitpulse.lockedBranch", "kept"]);
+        let mut asked = 0;
+        // (the branch, whether this call made it, whether the worktree stays)
+        for (branch, ours, stays) in [
+            ("kept/new", true, true),
+            ("kept/old", false, false),
+            ("feat/new", true, false),
+        ] {
+            let lane = elsewhere.path().join(branch.replace('/', "-"));
+            let lane = lane.to_str().unwrap();
+            git_in(repo.path(), &["worktree", "add", "-q", "-b", branch, lane]);
+            let made = MadeWorktree::new(lane, false);
+            let undone = undo_new_worktree(root, &made, ours.then_some(branch), &mut |_| {
+                asked += 1;
+                Ok(())
+            });
+            assert_eq!(undone.is_err(), stays, "{branch}: {undone:?}");
+            assert_eq!(Path::new(lane).is_dir(), stays, "{branch}");
+        }
+        assert_eq!(asked, 2, "a worktree that stays is not judged for removal");
     }
 
     #[test]

@@ -701,7 +701,8 @@ pub(super) fn discard(provisioned: &Provisioned) -> Result<(), CommandError> {
                 .map_err(|e| CommandError::plain(e.to_string()))
         })
         .map_err(|e| e.wrap(|why| format!("it could not be marked as kept first: {why}")))?;
-    let undone = undo_new_worktree(&provisioned.source, made, &mut |command| {
+    let branch = Some(provisioned.branch.as_str());
+    let undone = undo_new_worktree(&provisioned.source, made, branch, &mut |command| {
         crate::harness::guard_argv(&provisioned.source, &command.line()).map(drop)
     });
     match undone {

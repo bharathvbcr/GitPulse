@@ -821,7 +821,9 @@ fn rollback(attempt: &Attempt, origin: PrWorktreeError, gate: Gate<'_>) -> PrWor
     let mut origin = origin;
     if let Some(made) = &attempt.made {
         let judge = &mut |command: &HostCommand| gate(&attempt.repo_key, &command.line());
-        if let Err(why) = undo_new_worktree(&attempt.repo_key, made, judge) {
+        let new_branch =
+            (attempt.created_branch && attempt.fetched_staging).then_some(attempt.branch.as_str());
+        if let Err(why) = undo_new_worktree(&attempt.repo_key, made, new_branch, judge) {
             origin = PrWorktreeError::Command(CommandError::plain(format!(
                 "{}; the new worktree at {} was kept: {}",
                 error_text(&origin),
