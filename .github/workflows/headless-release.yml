@@ -24,7 +24,8 @@ jobs:
   oci-image:
     name: Build & Publish Headless OCI Image
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Three projects for two platforms, built side by side on one runner.
+    timeout-minutes: 150
     permissions:
       contents: read
       packages: write
