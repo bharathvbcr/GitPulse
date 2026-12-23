@@ -258,10 +258,10 @@ CARGO_INCREMENTAL=0 RUSTC_WRAPPER=waylode-rustc cargo check --workspace
 
 With Manvi installed, `create` and `switch --create` make a worktree in Waylode's own
 place next to the repository, as long as the worktree tools are on in `tools.json`.
-`merge` lands the branch and leaves its worktree in place, and says how to remove it.
-Manvi refuses `create --target`, `prune`, `land-batch` and `checkpoint-restore`: they exit
-with 1 and name what to do instead. An `--exec` command is judged before the worktree is
-created.
+`merge` lands the branch, leaves its worktree in place and says why. Manvi refuses
+`create --target`, a `--base` that is an expression such as `main~1`, `prune`,
+`land-batch` and `checkpoint-restore`: they exit with 1 and name what to do instead. An
+`--exec` command is judged before the worktree is created.
 
 ### MCP Tools (`waylode-mcp`)
 

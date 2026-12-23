@@ -223,7 +223,8 @@ fn an_unapproved_repository_and_a_bad_branch_never_reach_the_gate() {
         );
     }
     let other = tempfile::tempdir().unwrap();
-    git_in(other.path(), &["init", "-q"]);
+    // `git_in` approves a repository when `init` comes first.
+    git_in(other.path(), &["--no-pager", "init", "-q"]);
     let refused = create_worktree(&asked(other.path().to_str().unwrap())).unwrap_err();
     assert!(
         refused.message().contains("REPOSITORY_TRUST_REQUIRED"),

@@ -21,20 +21,21 @@ use std::path::Path;
 
 const CHOSEN_PLACE: &str =
     "Waylode vouches for a new worktree only in its own place, next to the repository. Leave out \
-     --target, or run the command above in your own terminal.";
+     --target.";
 
 const LOOSE_BASE: &str =
     "Waylode vouches for this command only when --base names a branch, a tag or a commit. Give \
-     one of those, or run the command above in your own terminal.";
+     one of those.";
 
 const TOOLS_OFF: &str =
     "The worktree tools are turned off (\"mcp\": {\"worktrees\": false} in tools.json), so Waylode \
-     does not vouch for this command. Turn them on there, or create the worktree in the Waylode \
-     app.";
+     does not vouch for this command. Turning them on again is up to the person, who can also \
+     create the worktree in the Waylode app.";
 
 const TOOLS_UNREADABLE: &str =
     "Waylode could not read tools.json, which says whether the worktree tools are on, so it does \
-     not vouch for this command. Repair the file, or create the worktree in the Waylode app.";
+     not vouch for this command. The person can repair the file, or create the worktree in the Waylode \
+     app.";
 
 /// Proof that the command line asked for a new worktree. Only this module makes
 /// one.

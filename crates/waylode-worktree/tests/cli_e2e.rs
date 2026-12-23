@@ -540,14 +540,13 @@ fn assert_built_with_the_budget_spent(home: &Path, args: &[&str]) -> Value {
 #[cfg(unix)]
 #[test]
 fn cli_create_builds_the_seeded_store_even_when_the_git_spawn_budget_is_spent() {
-    let (home, workspace, anchor) = spent_budget_fixture();
+    let (home, _workspace, anchor) = spent_budget_fixture();
     // Copy-mode provisioning rebuilds a missing anchor CSR sidecar, which needs
     // a git read (`check-ignore`) on a thread of its own.
     let anchor_csr = Store::csr_sidecar_path(&devmap_query::paths::store_path(
         anchor.canonicalize().unwrap(),
     ));
     fs::remove_file(&anchor_csr).expect("the fixture seeds an anchor CSR");
-    let wt = own_place(&anchor, "agent/spent-budget");
     assert_built_with_the_budget_spent(
         home.path(),
         &[
@@ -1973,7 +1972,7 @@ fn a_refused_prune_exits_with_an_error_and_says_what_to_do() {
     let gate = refusing_gate(f.home.path());
     assert_refused(
         f.run(&gate, &["prune", "--branch", "feat/lane"]),
-        "Remove it in the Worktrees panel",
+        "The person can remove it in the Worktrees panel",
     );
     fs::write(lane.join("unsaved.txt"), "x").unwrap();
     assert_refused(
@@ -1983,42 +1982,71 @@ fn a_refused_prune_exits_with_an_error_and_says_what_to_do() {
     assert!(lane.join("unsaved.txt").is_file());
 }
 
-#[test]
-fn a_merge_that_keeps_the_worktree_succeeds_and_says_how_to_remove_it() {
-    let f = Fixture::new();
-    let lane = f.lane("feat/lane");
-    fs::create_dir(lane.join("ignored")).unwrap();
-    fs::write(lane.join("ignored/kept.txt"), "x").unwrap();
-    let gate = refusing_gate(f.home.path());
+/// Merges `branch` under `gate`: it lands, the worktree stays, and the answer and
+/// stderr give the reason. Returns what they say.
+fn merge_that_keeps(f: &Fixture, gate: &Path, branch: &str) -> String {
+    let lane = own_place(&f.repo, branch);
     let args = [
         "--json",
         "merge",
         "--repo",
         f.repo(),
         "--source",
-        "feat/lane",
+        branch,
         "--target",
         "main",
     ];
-    let out = run_cli_with(f.home.path(), &args, &[(GATE, &gate)]);
+    let out = run_cli_with(f.home.path(), &args, &[(GATE, gate)]);
     let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(0), "{answer}");
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(answer["worktree_removed"], false, "{answer}");
-    assert!(f.repo.join("feat-lane.txt").is_file(), "{answer}");
-    assert!(lane.join("ignored/kept.txt").is_file(), "{answer}");
-    let said = answer["worktree_stays"].as_str().unwrap();
-    for part in [
-        "feat/lane was merged into main",
-        "Its worktree stays at",
-        "Worktrees panel",
-        "git worktree remove",
-        "Git ignores",
-    ] {
-        assert!(said.contains(part), "{part}: {said}");
-    }
+    let landed = f.repo.join(format!("{}.txt", branch.replace('/', "-")));
+    assert!(landed.is_file(), "{answer}");
+    assert!(lane.is_dir(), "{answer}");
+    let said = answer["worktree_stays"].as_str().unwrap().to_string();
+    let why = answer["worktree_kept_reason"].as_str().unwrap();
+    let merged = format!("{branch} was merged into main. Its worktree and branch stay: {why}");
+    assert!(said.starts_with(&merged), "{said}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains(said), "{stderr}");
+    assert!(stderr.contains(&said), "{stderr}");
+    said
+}
+
+#[test]
+fn a_merge_whose_removal_is_refused_says_where_a_person_can_remove_the_worktree() {
+    let f = Fixture::new();
+    let lane = f.lane("feat/lane");
+    fs::create_dir(lane.join("ignored")).unwrap();
+    fs::write(lane.join("ignored/kept.txt"), "x").unwrap();
+    let said = merge_that_keeps(&f, &refusing_gate(f.home.path()), "feat/lane");
+    assert!(said.contains("Blocked by "), "{said}");
+    assert!(said.contains("Worktrees panel"), "{said}");
+    assert!(said.contains("Git ignores"), "{said}");
+    assert!(lane.join("ignored/kept.txt").is_file());
+}
+
+/// The branch's name stands in the reason and decides nothing.
+#[test]
+fn a_merge_that_keeps_the_worktree_for_another_reason_does_not_offer_to_remove_it() {
+    let f = Fixture::new();
+    let branch = "kept/Manvi-process-refused";
+    f.lane(branch);
+    git(
+        &f.repo,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "gitpulse.lockedBranch",
+            "kept",
+        ],
+    );
+    let said = merge_that_keeps(&f, &allowing_gate(f.home.path()), branch);
+    assert!(said.contains("locked-in"), "{said}");
+    assert_eq!(said.matches(branch).count(), 2, "{said}");
+    assert!(!said.contains("Worktrees panel"), "{said}");
+    assert!(!said.contains("Git ignores"), "{said}");
 }
 
 #[test]
@@ -2086,7 +2114,14 @@ fn land_batch_lands_when_allowed_and_says_what_to_do_when_refused() {
     git(repo, &["branch", "integration", "main"]);
     let land_unverified_on = |gate: &Path, target: &str| {
         let branches = "batch/one,batch/conflict,batch/two";
-        let args = ["land-batch", "--branches", branches, "--target", target];
+        let args = [
+            "land-batch",
+            "--branches",
+            branches,
+            "--target",
+            target,
+            "--squash",
+        ];
         f.run(gate, &args)
     };
 
@@ -2101,7 +2136,7 @@ fn land_batch_lands_when_allowed_and_says_what_to_do_when_refused() {
         "{}",
         answer.1
     );
-    assert_refused(answer, "waylode-worktree merge");
+    assert_refused(answer, "Land it in the Waylode app.");
     assert_eq!(git(repo, &["rev-parse", "integration"]), before);
 
     // `main` is protected by default: an unverified batch lands nothing on it.

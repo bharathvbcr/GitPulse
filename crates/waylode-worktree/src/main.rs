@@ -39,7 +39,8 @@ use waylode_lib::engine::process::capture_command;
 use waylode_lib::engine::worktree::{
     expand_sparse_cone_with_devmap, list_worktrees, merge_worktree_pipeline, prune_worktree,
     reap_processes_in_dir, remove_worktree, remove_worktree_argv, resolve_worktree_family,
-    user_changed_paths, verify_branch_integration, DevmapMode, DevmapOutcome,
+    user_changed_paths, verify_branch_integration, DevmapMode, DevmapOutcome, WorktreeMergeResult,
+    REMOVAL_REFUSED,
 };
 use waylode_lib::engine::worktree_tool::{create_worktree, Contents, NewWorktree};
 use waylode_lib::github::{
@@ -79,7 +80,7 @@ SUBCOMMANDS:
     create               Create a worktree (full, --zero-copy, or DevMap-expanded --sparse)
       --repo <path>      Repository checkout path (required)
       --branch <name>    New branch name (required)
-      --base <rev>       Starting revision / branch
+      --base <rev>       Starting branch, tag or commit
       --target <dir>     Explicit absolute target directory
       --sparse <p1,p2>   Comma-separated paths for DevMap-guided sparse --cone checkout
       --zero-copy        Share anchor DevMap SQLite/CSR/CAS via stack_lease.json + base_store_ref.json
@@ -99,7 +100,8 @@ SUBCOMMANDS:
       the --exec command itself fails: it is judged before anything is created
       and runs after, so read the state back (`status`) before retrying.
       Without --target the worktree goes next to the repository. That is the
-      place Waylode vouches for; with Manvi installed, --target is refused.
+      place Waylode vouches for; with Manvi installed, --target is refused,
+      and so is a --base that is an expression such as main~1.
       On a large repository the inline build can run up to 900 s (devmap's
       build deadline), longer than waylode-mcp's default 600 s write timeout:
       called through `waylode-mcp call --write`, the create can then end with
@@ -355,6 +357,8 @@ impl RadarPublishTarget {
     }
 }
 
+// One value per run, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
     Help,
@@ -1508,17 +1512,18 @@ fn execute_admitted(cmd: Subcommand) -> Result<Value, String> {
 /// How a refusal by the command gate begins (`PolicyVerdict::refusal`).
 const REFUSED: &str = "Blocked by ";
 
-const PRUNE_YOURSELF: &str =
-    "This worktree was not removed. Remove it in the Worktrees panel of the Waylode app, or run \
-     the command above in your own terminal. Files that Git ignores there are deleted with it.";
+/// The same inside a longer message, with the words a path would not have.
+const REFUSED_BY_MANVI: &str = "Blocked by the MANVI harness [";
+
+const REMOVE_IN_APP: &str =
+    "The person can remove it in the Worktrees panel of the Waylode app. Files that Git ignores \
+     there are deleted with it.";
 
 const FORCED_PRUNE_IN_APP: &str =
     "This worktree was not removed. Forcing skips the check for unsaved and unmerged work, so \
      only a person may do it, in the Worktrees panel of the Waylode app.";
 
-const LAND_IN_APP: &str =
-    "A refused branch was not landed. Land it in the Waylode app, or merge it by itself with \
-     `waylode-worktree merge`.";
+const LAND_IN_APP: &str = "A refused branch was not landed. Land it in the Waylode app.";
 
 const RESTORE_IN_APP: &str =
     "Nothing was restored. Restore the checkpoint in the Waylode app, under Turn checkpoints, \
@@ -1526,21 +1531,29 @@ const RESTORE_IN_APP: &str =
 
 /// `refusal` with what the person can do instead. Any other failure stays as it is.
 fn say_what_instead(refusal: String, instead: &str) -> String {
-    if refusal.contains(REFUSED) {
+    if refusal.starts_with(REFUSED) {
         format!("{refusal}\n{instead}")
     } else {
         refusal
     }
 }
 
-/// What to say of a merge that worked and left its worktree in place.
-fn worktree_stays(source: &str, target: &str, path: &str) -> String {
-    let remove = waylode_lib::harness::policy::render_command(&["git", "worktree", "remove", path]);
-    format!(
-        "{source} was merged into {target}. Its worktree stays at {path}. To remove it, use the \
-         Worktrees panel of the Waylode app, or run `{remove}` in your own terminal. Files that \
-         Git ignores there are deleted with it."
-    )
+/// What to say of a merge that worked and left its worktree in place: the
+/// engine's own reason. Where to remove it is said only when the gate refused.
+fn worktree_stays(merged: &WorktreeMergeResult) -> Option<String> {
+    let why = merged.worktree_kept_reason.as_deref()?;
+    if !merged.ok || merged.worktree_removed {
+        return None;
+    }
+    let mut said = format!(
+        "{} was merged into {}. Its worktree and branch stay: {why}",
+        merged.source_branch, merged.target_branch
+    );
+    if why.starts_with(REMOVAL_REFUSED) {
+        said.push('\n');
+        said.push_str(REMOVE_IN_APP);
+    }
+    Some(said)
 }
 
 fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
@@ -2180,14 +2193,6 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
         } => {
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
-            // Looked up first: afterwards the worktree may be gone.
-            let lane = remove_wt
-                .then(|| list_worktrees(&repo).ok())
-                .flatten()
-                .and_then(|all| {
-                    all.into_iter()
-                        .find(|wt| !wt.is_main && wt.branch.as_deref() == Some(source.as_str()))
-                });
             let res = merge_worktree_pipeline(
                 &repo,
                 &source,
@@ -2197,14 +2202,9 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 remove_wt,
             )
             .map_err(CommandError::into_message)?;
-            let kept = lane.filter(|_| res.ok && !res.worktree_removed);
             let mut answer = serde_json::to_value(&res).map_err(|e| e.to_string())?;
-            if let Some(lane) = kept {
-                answer["worktree_stays"] = json!(worktree_stays(
-                    &res.source_branch,
-                    &res.target_branch,
-                    &lane.path
-                ));
+            if let Some(said) = worktree_stays(&res) {
+                answer["worktree_stays"] = json!(said);
             }
             Ok(answer)
         }
@@ -2257,7 +2257,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     let instead = if force {
                         FORCED_PRUNE_IN_APP
                     } else {
-                        PRUNE_YOURSELF
+                        REMOVE_IN_APP
                     };
                     waylode_lib::harness::guard_command(&repo, &remove_refs)
                         .map_err(|refusal| say_what_instead(refusal, instead))?;
@@ -2802,9 +2802,11 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 .filter(|v| v["ok"] == json!(true))
                 .count();
             let failed = final_outcomes.len().saturating_sub(succeeded);
-            let refused = final_outcomes
-                .iter()
-                .any(|v| v["error"].as_str().is_some_and(|e| e.contains(REFUSED)));
+            let refused = final_outcomes.iter().any(|v| {
+                v["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(REFUSED_BY_MANVI))
+            });
             let mut payload = json!({
                 "ok": failed == 0,
                 "target_branch": target_branch,

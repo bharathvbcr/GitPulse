@@ -10481,6 +10481,10 @@ fn merge_worktree_pipeline_with_gate(
 
 const DIRTY_OR_UNREADABLE: &str = "it has uncommitted changes, or its status could not be read";
 
+/// How [`WorktreeMergeResult::worktree_kept_reason`] begins when the command gate
+/// did not allow the removal, and only then.
+pub const REMOVAL_REFUSED: &str = "refused by the command gate: ";
+
 /// Removes a merged branch's worktree, never by force: what is written there
 /// after the last check, or a submodule in it, keeps it. `to_keep` says why it
 /// has to stay, if it has to. It is asked after the gate has answered and `hold`
@@ -10496,7 +10500,7 @@ fn remove_merged_worktree(
 ) -> Result<(), String> {
     route
         .guard(anchor, &remove_worktree_argv(wt_path, false).line())
-        .map_err(|e| format!("refused by the command gate: {e}"))?;
+        .map_err(|e| format!("{REMOVAL_REFUSED}{e}"))?;
     if let Some(why) = hold().or_else(|| to_keep(wt_path)) {
         return Err(why);
     }

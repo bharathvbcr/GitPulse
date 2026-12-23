@@ -19535,6 +19535,20 @@ mod tests {
         );
     }
 
+    /// `answer`, asked for again while it says that an agent could not be ruled
+    /// out: one that is just starting anywhere on this machine cannot be placed
+    /// yet, and keeps every worktree until it can be.
+    fn once_placed<T: std::fmt::Debug>(mut answer: T, again: impl Fn() -> T) -> T {
+        for _ in 0..20 {
+            if !format!("{answer:?}").contains("could not rule out a live agent session") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            answer = again();
+        }
+        answer
+    }
+
     fn create_lane(repo: &str, branch: &str) -> String {
         let (err, created) = tool_json(
             "waylode_worktree_create",
@@ -19553,7 +19567,8 @@ mod tests {
             .current_dir(&wt)
             .spawn_locked()
             .expect("spawn sleep");
-        let (err, out) = tool_json("waylode_worktree_prune", json!({ "repo_path": repo }));
+        let prune = || tool_json("waylode_worktree_prune", json!({ "repo_path": repo }));
+        let (err, out) = once_placed(prune(), prune);
         let still_running = child.try_wait().expect("try_wait").is_none();
         let _ = child.kill();
         let _ = child.wait();
@@ -19661,10 +19676,13 @@ mod tests {
             let wt = create_lane(&repo, "feat/spared");
             let child = spared_shell_in(&wt);
             let pid = i64::from(child.id());
-            let (err, out) = tool_json(
-                "waylode_worktree_prune",
-                json!({ "repo_path": repo, "reap_processes": true, "force": force }),
-            );
+            let prune = || {
+                tool_json(
+                    "waylode_worktree_prune",
+                    json!({ "repo_path": repo, "reap_processes": true, "force": force }),
+                )
+            };
+            let (err, out) = once_placed(prune(), prune);
             let alive = stop(child);
             assert!(!err, "force={force}: {out}");
             assert!(
@@ -19712,10 +19730,13 @@ mod tests {
                 NOT_AN_AGENTS,
             ),
         );
-        let (_, out) = tool_json(
-            "waylode_worktree_prune",
-            json!({ "repo_path": repo, "force": true }),
-        );
+        let prune = || {
+            tool_json(
+                "waylode_worktree_prune",
+                json!({ "repo_path": repo, "force": true }),
+            )
+        };
+        let (_, out) = once_placed(prune(), prune);
         assert!(out.to_string().contains("in the Waylode app"), "{out}");
         assert!(
             std::path::Path::new(&wt).join("unsaved.txt").is_file(),
@@ -19895,19 +19916,22 @@ mod tests {
         git_ok(&["-C", &detached, "checkout", "-q", "--detach"]);
         // The lane's own worktree last: only that call may remove anything.
         for (path, removed) in [(&other, false), (&detached, false), (&landed, true)] {
-            let (err, out) = tool_json(
-                "waylode_worktree_merge_batch",
-                json!({
-                    "repo_path": repo,
-                    "target_branch": "scratch/target",
-                    "remove_worktrees": true,
-                    "lanes": [{
-                        "branch": "feat/landed",
-                        "worktree_path": path,
-                        "verify_in_scratch": false,
-                    }],
-                }),
-            );
+            let land = || {
+                tool_json(
+                    "waylode_worktree_merge_batch",
+                    json!({
+                        "repo_path": repo,
+                        "target_branch": "scratch/target",
+                        "remove_worktrees": true,
+                        "lanes": [{
+                            "branch": "feat/landed",
+                            "worktree_path": path,
+                            "verify_in_scratch": false,
+                        }],
+                    }),
+                )
+            };
+            let (err, out) = once_placed(land(), land);
             assert!(!err, "{out}");
             let outcome = &out["outcomes"][0];
             assert_eq!(outcome["worktree_removed"], removed, "{path}: {out}");
@@ -19951,28 +19975,15 @@ mod tests {
             assert!(!err, "{out}");
             out["outcomes"][0].clone()
         };
-        // An agent that is just starting anywhere on this machine cannot be placed
-        // yet, and keeps every worktree until it can be.
-        let once_placed = |mut outcome: Value| {
-            for _ in 0..20 {
-                let said = outcome["error"].as_str().unwrap_or_default();
-                if !said.contains("could not rule out a live agent session") {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                outcome = land();
-            }
-            outcome
-        };
         let landed = land();
         assert_eq!(landed["status"], "landed", "{landed}");
-        let kept = once_placed(landed);
+        let kept = once_placed(landed, &land);
         assert!(stop(child), "it was not touched: {kept}");
         assert_eq!(kept["worktree_removed"], false, "{kept}");
         assert_eq!(kept["branch_deleted"], false, "{kept}");
         assert!(kept.to_string().contains(&pid.to_string()), "{kept}");
         assert!(std::path::Path::new(&lane).is_dir(), "{kept}");
-        let removed = once_placed(land());
+        let removed = once_placed(land(), &land);
         assert_eq!(removed["worktree_removed"], true, "{removed}");
     }
 
@@ -20052,7 +20063,8 @@ mod tests {
             }
             // Without `force`, which Manvi refuses to agent tools: the lane is
             // clean and on main's commit, so only its branch can hold it.
-            let (err, out) = tool_json("waylode_worktree_prune", json!({ "repo_path": repo }));
+            let prune = || tool_json("waylode_worktree_prune", json!({ "repo_path": repo }));
+            let (err, out) = once_placed(prune(), prune);
             assert!(!err, "{out}");
             let outcome = outcome_for(&out, &lane);
             let there = std::path::Path::new(&lane).is_dir();
