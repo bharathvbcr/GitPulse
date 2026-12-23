@@ -394,7 +394,13 @@ fn an_answer_outside_the_known_types_changes_nothing() {
     let before = low_confidence(true);
     let mut draft = before.clone();
     let consulted = consult_with(ANSWER_WIP, &mut draft);
-    assert_eq!(consulted.outcome.reading(), "model_answered");
+    // A choice outside the request's own options is not an answer at all.
+    assert_eq!(
+        consulted.outcome,
+        Outcome::Unavailable {
+            reason: UnavailableReason::ReplyUnparseable
+        }
+    );
     assert_eq!(consulted.prefilled, None);
     assert_eq!(draft, before);
 }
@@ -2260,12 +2266,8 @@ fn pr_triage_disabled_between_triage_and_merge_consumes_stale_entry_without_writ
         super::record::now_epoch_secs(),
     );
     assert_eq!(after_reenable, None);
-    let jsonl_count = std::fs::read_dir(&store_dir)
-        .expect("read store dir")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
-        .count();
-    assert_eq!(jsonl_count, 0, "zero jsonl lines written");
+    // The pending index lives outside the store, so nothing created the store at all.
+    assert!(!store_dir.exists(), "zero jsonl lines written");
 }
 
 #[test]
@@ -2303,6 +2305,8 @@ fn pr_triage_corrupt_pending_index_recovers_without_failing_actions() {
     let pending = store.pending_index();
 
     // Corrupt the pending index file on disk.
+    let index_path = pending.index_path();
+    std::fs::create_dir_all(index_path.parent().expect("index dir")).expect("mkdir index dir");
     std::fs::write(pending.index_path(), b"{{corrupt-json").expect("corrupt index");
 
     // Observing an action returns None without panicking and resets the corrupt file.
