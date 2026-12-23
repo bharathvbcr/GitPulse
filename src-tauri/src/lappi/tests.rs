@@ -2056,7 +2056,6 @@ fn pr_triage_batch_records_completed_items_skips_budget_exhausted_and_pairs_with
         merge_method: crate::github::orchestrate::PrMergeMethod::Squash,
         delete_branch: true,
         locked_branches: vec![],
-        dependency_policy: Default::default(),
     })
     .expect("plan dry run");
     assert_eq!(plan.ready_to_merge, 1);

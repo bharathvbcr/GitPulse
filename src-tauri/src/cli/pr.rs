@@ -5,8 +5,8 @@
 
 use crate::github::orchestrate::{
     cluster_prs, execute_plan, list_prs, plan_dry_run, sync_pr_refs, PrClusterMatchKind,
-    PrClusterRequest, PrDependencyPolicy, PrExecuteRequest, PrListRequest, PrMergeMethod,
-    PrPlanActionKind, PrPlanRequest, PrSyncRequest,
+    PrClusterRequest, PrExecuteRequest, PrListRequest, PrMergeMethod, PrPlanActionKind,
+    PrPlanRequest, PrSyncRequest,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -20,8 +20,8 @@ USAGE:
     wl pr sync    [--repo <path>] [--remote <name>] [--pr <n>...] [--offline] [--json]
     wl pr list    [--repo <path>] [--base <ref>] [--lock <branch>...] [--json]
     wl pr cluster [--repo <path>] [--base <ref>] [--lock <branch>...] [--json]
-    wl pr plan    [--repo <path>] [--base <ref>] [--method <squash|merge|rebase>] [--dependency-policy <strict|stacked_only>] [--delete-branch] [--lock <branch>...] [--json]
-    wl pr execute [--repo <path>] --plan-hash <sha256> --approval-receipt <id> [--approved-by <name>] [--base <ref>] [--method <squash|merge|rebase>] [--dependency-policy <strict|stacked_only>] [--delete-branch] [--lock <branch>...] [--expect-head <n=sha>...] [--rate-limit-ms <ms>] [--admin] [--json]
+    wl pr plan    [--repo <path>] [--base <ref>] [--method <squash|merge|rebase>] [--delete-branch] [--lock <branch>...] [--json]
+    wl pr execute [--repo <path>] --plan-hash <sha256> --approval-receipt <id> [--approved-by <name>] [--base <ref>] [--method <squash|merge|rebase>] [--delete-branch] [--lock <branch>...] [--expect-head <n=sha>...] [--rate-limit-ms <ms>] [--admin] [--json]
 
 SUBCOMMANDS:
     sync       Fetch remote PR head refs into refs/waylode/pr/<n>/head (or inspect local refs with --offline)
@@ -37,7 +37,6 @@ OPTIONS:
     --offline                  Skip network fetch in `sync` and report local PR refs only
     --base <ref>               Base branch ref override (defaults to repository default branch)
     --method <strategy>        Merge method: squash (default), merge, or rebase
-    --dependency-policy <mode> Dependency blocking policy: strict (default) or stacked_only
     --delete-branch            Delete non-locked head branches after merge
     --lock <branch>            Extra branch name to treat as locked-in (repeatable)
     --plan-hash <sha256>       Expected SHA-256 plan_hash from `wl pr plan`
@@ -75,7 +74,6 @@ pub enum PrCommand {
         repo: Option<String>,
         base_ref: Option<String>,
         merge_method: PrMergeMethod,
-        dependency_policy: PrDependencyPolicy,
         delete_branch: bool,
         locked_branches: Vec<String>,
         json: bool,
@@ -87,7 +85,6 @@ pub enum PrCommand {
         approved_by: Option<String>,
         base_ref: Option<String>,
         merge_method: PrMergeMethod,
-        dependency_policy: PrDependencyPolicy,
         delete_branch: bool,
         locked_branches: Vec<String>,
         expected_head_shas: BTreeMap<u64, String>,
@@ -274,7 +271,6 @@ fn parse_plan(args: &[OsString]) -> Result<PrCommand, String> {
     let mut repo = None;
     let mut base_ref = None;
     let mut merge_method = PrMergeMethod::default();
-    let mut dependency_policy = PrDependencyPolicy::default();
     let mut delete_branch = false;
     let mut locked_branches = Vec::new();
     let mut json = false;
@@ -302,11 +298,6 @@ fn parse_plan(args: &[OsString]) -> Result<PrCommand, String> {
             merge_method = PrMergeMethod::parse_str(&val)?;
         } else if let Some(val) = strip_eq_value(arg, "--method=")? {
             merge_method = PrMergeMethod::parse_str(&val)?;
-        } else if arg == "--dependency-policy" {
-            let val = take_value(args, &mut i, "--dependency-policy")?;
-            dependency_policy = PrDependencyPolicy::parse_str(&val)?;
-        } else if let Some(val) = strip_eq_value(arg, "--dependency-policy=")? {
-            dependency_policy = PrDependencyPolicy::parse_str(&val)?;
         } else if arg == "--lock" {
             locked_branches.push(take_value(args, &mut i, "--lock")?);
         } else if let Some(val) = strip_eq_value(arg, "--lock=")? {
@@ -320,7 +311,6 @@ fn parse_plan(args: &[OsString]) -> Result<PrCommand, String> {
         repo,
         base_ref,
         merge_method,
-        dependency_policy,
         delete_branch,
         locked_branches,
         json,
@@ -334,7 +324,6 @@ fn parse_execute(args: &[OsString]) -> Result<PrCommand, String> {
     let mut approved_by = None;
     let mut base_ref = None;
     let mut merge_method = PrMergeMethod::default();
-    let mut dependency_policy = PrDependencyPolicy::default();
     let mut delete_branch = false;
     let mut locked_branches = Vec::new();
     let mut expected_head_shas = BTreeMap::new();
@@ -379,11 +368,6 @@ fn parse_execute(args: &[OsString]) -> Result<PrCommand, String> {
             merge_method = PrMergeMethod::parse_str(&val)?;
         } else if let Some(val) = strip_eq_value(arg, "--method=")? {
             merge_method = PrMergeMethod::parse_str(&val)?;
-        } else if arg == "--dependency-policy" {
-            let val = take_value(args, &mut i, "--dependency-policy")?;
-            dependency_policy = PrDependencyPolicy::parse_str(&val)?;
-        } else if let Some(val) = strip_eq_value(arg, "--dependency-policy=")? {
-            dependency_policy = PrDependencyPolicy::parse_str(&val)?;
         } else if arg == "--lock" {
             locked_branches.push(take_value(args, &mut i, "--lock")?);
         } else if let Some(val) = strip_eq_value(arg, "--lock=")? {
@@ -412,7 +396,6 @@ fn parse_execute(args: &[OsString]) -> Result<PrCommand, String> {
         approved_by,
         base_ref,
         merge_method,
-        dependency_policy,
         delete_branch,
         locked_branches,
         expected_head_shas,
@@ -617,7 +600,6 @@ pub fn run(cmd: PrCommand) -> i32 {
             repo,
             base_ref,
             merge_method,
-            dependency_policy,
             delete_branch,
             locked_branches,
             json,
@@ -632,7 +614,6 @@ pub fn run(cmd: PrCommand) -> i32 {
                 merge_method,
                 delete_branch,
                 locked_branches,
-                dependency_policy,
             };
             match plan_dry_run(&req) {
                 Ok(plan) => {
@@ -652,10 +633,9 @@ pub fn run(cmd: PrCommand) -> i32 {
                             .count();
                         let _ = writeln!(
                             out,
-                            "Dry-run plan for {} (plan_hash={}, policy={}, devmap={}, deps={}, conflicts={}, cycles={}): {} merge, {} close_duplicate, {} skipped",
+                            "Dry-run plan for {} (plan_hash={}, devmap={}, deps={}, conflicts={}, cycles={}): {} merge, {} close_duplicate, {} skipped",
                             plan.base_ref,
                             plan.plan_hash,
-                            plan.dependency_policy.as_str(),
                             devmap_label,
                             plan.dependencies.len(),
                             conflict_pairs,
@@ -672,21 +652,10 @@ pub fn run(cmd: PrCommand) -> i32 {
                                 PrPlanActionKind::Merge => "merge",
                                 PrPlanActionKind::CloseDuplicate => "close_duplicate",
                                 PrPlanActionKind::SkipConflict => "skip_conflict",
-                                PrPlanActionKind::SkipDependency => "skip_dependency",
-                                PrPlanActionKind::SkipCycle => "skip_cycle",
                                 PrPlanActionKind::SkipEmpty => "skip_empty",
                                 PrPlanActionKind::SkipUnknown => "skip_unknown",
                             };
                             let mut tags = Vec::new();
-                            if !step.blocked_by.is_empty() {
-                                let blockers = step
-                                    .blocked_by
-                                    .iter()
-                                    .map(|n| format!("#{n}"))
-                                    .collect::<Vec<_>>()
-                                    .join(",");
-                                tags.push(format!("blocked by {blockers}"));
-                            }
                             if !step.depends_on.is_empty() {
                                 let deps = step
                                     .depends_on
@@ -732,7 +701,6 @@ pub fn run(cmd: PrCommand) -> i32 {
             approved_by,
             base_ref,
             merge_method,
-            dependency_policy,
             delete_branch,
             locked_branches,
             expected_head_shas,
@@ -753,7 +721,6 @@ pub fn run(cmd: PrCommand) -> i32 {
                 merge_method,
                 delete_branch,
                 locked_branches,
-                dependency_policy,
                 expected_head_shas,
                 rate_limit_delay_ms,
                 admin,
@@ -854,8 +821,6 @@ mod tests {
                 "/tmp/r",
                 "--method",
                 "rebase",
-                "--dependency-policy",
-                "stacked_only",
                 "--delete-branch",
                 "--json"
             ])),
@@ -863,7 +828,6 @@ mod tests {
                 repo: Some("/tmp/r".into()),
                 base_ref: None,
                 merge_method: PrMergeMethod::Rebase,
-                dependency_policy: PrDependencyPolicy::StackedOnly,
                 delete_branch: true,
                 locked_branches: Vec::new(),
                 json: true,
@@ -882,7 +846,6 @@ mod tests {
                 "rcpt-1",
                 "--approved-by",
                 "dev",
-                "--dependency-policy=stacked_only",
                 "--expect-head",
                 &format!("42={}", "a".repeat(40)),
                 "--rate-limit-ms",
@@ -896,7 +859,6 @@ mod tests {
                 approved_by: Some("dev".into()),
                 base_ref: None,
                 merge_method: PrMergeMethod::Squash,
-                dependency_policy: PrDependencyPolicy::StackedOnly,
                 delete_branch: false,
                 locked_branches: Vec::new(),
                 expected_head_shas: expected,
@@ -911,8 +873,6 @@ mod tests {
     fn rejects_unknown_subcommand_or_flag() {
         assert!(parse(&os(&["bogus"])).is_err());
         assert!(parse(&os(&["plan", "--method", "invalid"])).is_err());
-        assert!(parse(&os(&["plan", "--dependency-policy", "invalid"])).is_err());
-        assert!(parse(&os(&["execute", "--dependency-policy", "invalid"])).is_err());
         assert!(parse(&os(&["execute", "--expect-head", "bad"])).is_err());
     }
 }

@@ -18,7 +18,6 @@
   import type {
     PrClusterMatchKind,
     PrClusterResult,
-    PrDependencyPolicy,
     PrDryRunPlan,
     PrExecuteResult,
     PrMergeMethod,
@@ -50,7 +49,6 @@
   } = $props();
 
   let offlineSync = $state(true);
-  let dependencyPolicy = $state<PrDependencyPolicy>("strict");
   let syncLoading = $state(false);
   let syncError = $state<string | null>(null);
   let syncResult = $state<PrSyncResult | null>(null);
@@ -77,27 +75,11 @@
     return kind === "ast_type1_exact" ? "Stage-2 AST Type-1 Exact" : "Stage-1 Patch-ID";
   }
 
-  function policyLabel(policy: PrDependencyPolicy): string {
-    return policy === "stacked_only" ? "stacked only" : "strict";
-  }
-
   function actionTone(kind: PrPlanActionKind): string {
-    switch (kind) {
-      case "merge":
-        return "ok";
-      case "close_duplicate":
-        return "accent";
-      case "skip_conflict":
-        return "danger";
-      case "skip_dependency":
-        return "warn";
-      case "skip_cycle":
-        return "danger";
-      case "skip_empty":
-        return "neutral";
-      case "skip_unknown":
-        return "unknown";
-    }
+    if (kind === "merge") return "ok";
+    if (kind === "close_duplicate") return "accent";
+    if (kind === "skip_conflict") return "danger";
+    return "warn";
   }
 
   function actionLabel(kind: PrPlanActionKind): string {
@@ -108,10 +90,6 @@
         return "close duplicate";
       case "skip_conflict":
         return "skip conflict";
-      case "skip_dependency":
-        return "skip dependency";
-      case "skip_cycle":
-        return "skip cycle";
       case "skip_empty":
         return "skip empty";
       case "skip_unknown":
@@ -158,7 +136,6 @@
           mergeMethod,
           deleteBranch,
           lockedBranches: null,
-          dependencyPolicy,
         }),
       ]);
       if (guard.isLive()) {
@@ -192,7 +169,6 @@
         mergeMethod: dryRunPlan.merge_method,
         deleteBranch,
         lockedBranches: null,
-        dependencyPolicy: dryRunPlan.dependency_policy,
         expectedHeadShas,
         rateLimitDelayMs: null,
         admin: false,
@@ -295,19 +271,6 @@
           {sharedPrOrderLoading ? "Refreshing…" : "Refresh queue"}
         </button>
       {/if}
-      <label class="flex items-center gap-1 text-micro text-textMuted">
-        policy
-        <select
-          class="gp-select text-micro"
-          aria-label="Dependency policy"
-          data-testid="pr-dependency-policy"
-          bind:value={dependencyPolicy}
-          disabled={analyzeLoading}
-        >
-          <option value="strict">Strict</option>
-          <option value="stacked_only">Stacked only</option>
-        </select>
-      </label>
       <label class="flex items-center gap-1 text-micro text-textMuted">
         <Checkbox
           ariaLabel="Offline sync only"
@@ -431,7 +394,6 @@
         <span>
           Merge train against {dryRunPlan.base_ref} ({shortHash(dryRunPlan.base_sha)}):
           {dryRunPlan.ready_to_merge} merge · {dryRunPlan.duplicate_closures} close · {dryRunPlan.skipped} skipped
-          · policy {policyLabel(dryRunPlan.dependency_policy)}
           · DevMap {dryRunPlan.devmap_available ? "active" : "unavailable"}
           {#if dryRunPlan.dependencies.length > 0}
             · {dryRunPlan.dependencies.length} dep{dryRunPlan.dependencies.length === 1 ? "" : "s"}
@@ -477,11 +439,6 @@
                 <span class="text-textMuted">{shortHash(step.head_sha)}</span>
                 {#if step.stacked_on}
                   <span class="gp-chip" data-tone="neutral">stacked on #{step.stacked_on}</span>
-                {/if}
-                {#if step.blocked_by.length > 0}
-                  <span class="gp-chip" data-tone="danger" data-testid="pr-plan-blocked-by">
-                    blocked by {step.blocked_by.map((n) => `#${n}`).join(", ")}
-                  </span>
                 {/if}
                 {#if step.depends_on.length > 0}
                   <span class="gp-chip" data-tone="warn" data-testid="pr-plan-deps">

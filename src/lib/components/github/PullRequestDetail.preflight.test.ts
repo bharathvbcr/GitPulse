@@ -82,12 +82,5 @@ describe("PullRequestDetail preflight, checks, annotations, logs, and cross-PR o
     expect(orchSource).toContain("Stage-2 AST Type-1 Exact");
     expect(orchSource).toContain("Advisory AST Overlaps");
     expect(orchSource).toContain("Explicit Approval Gate");
-    expect(orchSource).toContain("skip_dependency");
-    expect(orchSource).toContain("skip_cycle");
-    expect(orchSource).toContain("skip dependency");
-    expect(orchSource).toContain("skip cycle");
-    expect(orchSource).toContain("dependencyPolicy");
-    expect(orchSource).toContain('data-testid="pr-dependency-policy"');
-    expect(orchSource).toContain('data-testid="pr-plan-blocked-by"');
   });
 });
