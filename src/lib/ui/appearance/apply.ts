@@ -56,7 +56,15 @@ import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
 import { derivedPalette, measureFloor } from "./materialModel";
 import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
-import { backdropCssValue, builtinBackdropUrl, isBackdropId, isBuiltinBackdrop, type BackdropId } from "./backdrops";
+import {
+  backdropCssValue,
+  getBuiltinBackdropUrl,
+  hasBuiltinBackdropUrlResolver,
+  isBackdropId,
+  isBuiltinBackdrop,
+  registerBuiltinBackdropUrlResolver,
+  type BackdropId,
+} from "./backdropIds";
 import {
   DEFAULT_BRAND_LOGO_PALETTE,
   DEFAULT_BRAND_LOGO_STYLE,
@@ -675,9 +683,30 @@ export function backdropDim(intensity: number): number {
   return Number((1 - held).toFixed(3));
 }
 
+let pendingBackdropsLoad: Promise<void> | null = null;
+
+/**
+ * Loads the procedural SVG backdrop generators on demand. Safe to call
+ * repeatedly: concurrent callers share the in-flight dynamic import, and once
+ * loaded subsequent calls resolve immediately.
+ */
+export function loadBuiltinBackdrops(): Promise<void> {
+  if (hasBuiltinBackdropUrlResolver()) return Promise.resolve();
+  if (pendingBackdropsLoad === null) {
+    pendingBackdropsLoad = import("./backdrops")
+      .then((mod) => {
+        registerBuiltinBackdropUrlResolver(mod.builtinBackdropUrl);
+      })
+      .finally(() => {
+        pendingBackdropsLoad = null;
+      });
+  }
+  return pendingBackdropsLoad;
+}
+
 /** The URL a wallpaper choice draws, or null when there is nothing to draw (yet). */
 export function backdropUrl(backdrop: BackdropId, custom: CustomBackdrop | undefined): string | null {
-  if (isBuiltinBackdrop(backdrop)) return builtinBackdropUrl(backdrop);
+  if (isBuiltinBackdrop(backdrop)) return getBuiltinBackdropUrl(backdrop);
   if (backdrop === "custom" && custom?.status === "ready") return custom.url;
   return null;
 }
@@ -724,6 +753,8 @@ export interface AppearanceSources {
   /** The reader's own wallpaper image; omitted where there is none to read. */
   readonly customBackdrop?: Readable<CustomBackdrop>;
   readonly target?: AppearanceTarget | null;
+  /** Test seam for controlling dynamic loading of procedural built-in backdrops. */
+  readonly loadBackdrops?: () => Promise<void>;
 }
 
 /**
@@ -734,25 +765,67 @@ export interface AppearanceSources {
 export function installAppearance(sources: AppearanceSources): () => void {
   const target = sources.target ?? (typeof document === "undefined" ? null : document.documentElement);
   if (!target) return () => {};
+  const loadBackdrops = sources.loadBackdrops ?? loadBuiltinBackdrops;
+  type Snapshot = {
+    prefs: AppearancePrefs;
+    theme: Appearance;
+    nativeMaterial: boolean;
+    customBackdrop: CustomBackdrop;
+  };
+  let disposed = false;
+  let backdropRequestSeq = 0;
+  let latest: Snapshot | null = null;
+
+  const applySnapshot = (snapshot: Snapshot) => {
+    const plan = planAppearance(snapshot.prefs, {
+      theme: snapshot.theme,
+      nativeMaterial: snapshot.nativeMaterial,
+      customBackdrop: snapshot.customBackdrop,
+    });
+    floorStore.set(plan.materialFloor);
+    // Order matters: the override first, so the `applyAccent` below (and the one
+    // App.svelte runs on every accent change) writes the same value.
+    setAccentOverride(plan.accentOverride);
+    writeAppearance(plan, target);
+    applyAccent(snapshot.prefs.accent, snapshot.theme, target);
+    setUserTransparencyReduced(plan.transparencyReduced);
+    noteStore.set(plan.notes);
+  };
+
   const combined = derived(
     [sources.prefs, sources.theme, sources.platform, sources.customBackdrop ?? NO_CUSTOM_BACKDROP],
-    ([prefs, theme, platform, customBackdrop]) => ({
+    ([prefs, theme, platform, customBackdrop]): Snapshot => ({
       prefs,
       theme,
       nativeMaterial: platform.native_material,
       customBackdrop,
     }),
   );
-  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop }) => {
-    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop });
-    floorStore.set(plan.materialFloor);
-    // Order matters: the override first, so the `applyAccent` below (and the one
-    // App.svelte runs on every accent change) writes the same value.
-    setAccentOverride(plan.accentOverride);
-    writeAppearance(plan, target);
-    applyAccent(prefs.accent, theme, target);
-    setUserTransparencyReduced(plan.transparencyReduced);
-    noteStore.set(plan.notes);
+  const stop = combined.subscribe((snapshot) => {
+    latest = snapshot;
+    applySnapshot(snapshot);
+    const wantsBuiltin = snapshot.nativeMaterial && isBuiltinBackdrop(snapshot.prefs.backdrop);
+    if (!wantsBuiltin) {
+      backdropRequestSeq += 1;
+      return;
+    }
+    if (hasBuiltinBackdropUrlResolver()) return;
+    const seq = ++backdropRequestSeq;
+    void loadBackdrops().then(
+      () => {
+        if (disposed || seq !== backdropRequestSeq || latest === null) return;
+        if (!latest.nativeMaterial || !isBuiltinBackdrop(latest.prefs.backdrop)) return;
+        applySnapshot(latest);
+      },
+      () => {
+        // Keep the base theme painted if the optional backdrop chunk fails to load.
+      },
+    );
   });
+  return () => {
+    disposed = true;
+    backdropRequestSeq += 1;
+    stop();
+  };
 }
 

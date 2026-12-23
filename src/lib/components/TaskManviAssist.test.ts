@@ -161,8 +161,8 @@ describe("TaskManviAssist", () => {
     expect(source).toContain("if (disposed || latestActive?.id !== id || !enhancementMoved(latestActive, next)) return;");
     // Both loops stay on the visibility-aware timer.
     expect(source).not.toMatch(/\bsetInterval\(/);
-    expect(source).toContain("return createAdaptiveTimer(() => { void poll(id); }, 1000);");
-    expect(source).toContain("return createAdaptiveTimer(() => { if (!acting && !editing) void follow(id); }, 2000);");
+    expect(source).toContain("return surface.createAdaptiveTimer(() => { void poll(id); }, 1000);");
+    expect(source).toContain("return surface.createAdaptiveTimer(() => { if (!acting && !editing) void follow(id); }, 2000);");
   });
 
   it("keeps typing in a revised suggestion from marking the task sheet dirty", () => {

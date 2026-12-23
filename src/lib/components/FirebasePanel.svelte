@@ -75,7 +75,8 @@
   import DeliveryTimeline from "./DeliveryTimeline.svelte";
   import { anyInFlight } from "../delivery/transitions";
   import { createLivePoll, type LiveState } from "../delivery/livePoll";
-  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { createSurfaceActivity } from "../runtime/surfaceActivity";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { reportPanelError } from "../diagnostics/report";
   import { formatError } from "../ui/formatError";
   import EmptyState from "./EmptyState.svelte";
@@ -488,9 +489,11 @@
     livePoll?.sync(authorised && anyInFlight(rolloutRows));
   });
 
+  const surface = createSurfaceActivity(() => $interfaceStore.globalSurface === "repository");
+
   $effect(() => {
     if (liveState.kind !== "live") return;
-    return createAdaptiveTimer(() => (timelineNow = Date.now()), 1_000);
+    return surface.createAdaptiveTimer(() => (timelineNow = Date.now()), 1_000, { immediate: true });
   });
 
   /**

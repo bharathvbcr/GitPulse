@@ -881,6 +881,12 @@ pub(crate) fn remove(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
     let (Some(main_text), Some(worktree_text)) = (main.to_str(), worktree.to_str()) else {
         return Finished::failed(notes, "refused: a path is not UTF-8".into());
     };
+    // Only a branch this hook made goes with its worktree. When that one may
+    // not be deleted, both stay.
+    let made = branch.as_deref().filter(|b| made_by_claude(&worktree, b));
+    if let Some(kept) = made.and_then(|b| crate::harness::branch_protection::lane_hold(&main, b)) {
+        return Finished::failed(notes, kept);
+    }
     if let Some(work) = &work {
         notes.push(format!(
             "{work}; discarded, as Claude Code confirmed the removal"
@@ -904,8 +910,10 @@ pub(crate) fn remove(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
             return Finished::failed(notes, format!("git failed: {}", error.into_message()))
         }
     }
-    if let Some(branch) = branch.filter(|b| made_by_claude(&worktree, b)) {
-        notes.push(delete_branch(main_text, &branch, force, gate));
+    match (made, &branch) {
+        (Some(branch), _) => notes.push(delete_branch(main_text, branch, force, gate)),
+        (None, Some(branch)) => notes.push(format!("branch {branch} stays")),
+        (None, None) => {}
     }
     notes.push(format!("removed {worktree_text} through GitPulse"));
     Finished::done(None, notes)
