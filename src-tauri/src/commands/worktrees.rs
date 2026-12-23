@@ -2372,6 +2372,61 @@ mod tests {
     }
 
     #[test]
+    fn worktree_merge_batch_guarded_removes_only_the_worktree_of_the_landed_branch() {
+        use crate::test_support::git_in;
+        use std::path::Path;
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        let root = repo.to_str().unwrap();
+        git_in(repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git_in(repo, &["branch", "scratch/target"]);
+        let lanes = tempfile::tempdir().unwrap();
+        let add = |branch: &str| {
+            let path = lanes.path().join(branch);
+            let text = path.to_str().unwrap().to_string();
+            git_in(repo, &["worktree", "add", "-q", "-b", branch, &text]);
+            text
+        };
+        let landed = add("landed");
+        std::fs::write(Path::new(&landed).join("landed.txt"), "x").unwrap();
+        git_in(Path::new(&landed), &["add", "landed.txt"]);
+        git_in(Path::new(&landed), &["commit", "-q", "-m", "landed"]);
+        let other = add("other");
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        // The lane's own worktree last: only that call may remove anything.
+        for (path, removed) in [(&other, false), (&landed, true)] {
+            let lane = WorktreeMergeBatchLane {
+                worktree_path: Some(path.clone()),
+                branch: "landed".to_string(),
+                source_oid: None,
+                squash: None,
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(false),
+            };
+            let res = worktree_merge_batch_guarded(
+                &workbench,
+                root,
+                Some("scratch/target"),
+                std::slice::from_ref(&lane),
+                true,
+                &|r, argv| crate::harness::guard_argv(r, argv),
+            )
+            .expect("batch");
+            let out = &res.outcomes[0];
+            assert!(out.ok, "{out:?}");
+            assert_eq!(out.worktree_removed, removed, "{out:?}");
+            assert_eq!(out.branch_deleted, removed, "{out:?}");
+            assert_eq!(Path::new(path).is_dir(), !removed, "{out:?}");
+            if !removed {
+                let why = out.removal_error.as_deref().unwrap_or("");
+                assert!(why.contains("is on other"), "{out:?}");
+            }
+        }
+    }
+
+    #[test]
     fn worktree_merge_batch_guarded_defaults_verify_in_scratch_true_and_refuses_unverified_on_main()
     {
         let dir = tempfile::tempdir().expect("temp repo");
