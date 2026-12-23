@@ -5,7 +5,7 @@
 /**
  * design-lint: the mechanical half of docs/design/UI_RULES.md section 1.
  *
- * It implements rules 1-23. Rule 14 (banned copy terms) reads the list owned
+ * It implements rules 1-24. Rule 14 (banned copy terms) reads the list owned
  * by the vocabulary (`BANNED_UI_TERMS` in src/lib/ui/copy/vocabulary.ts); it is
  * one entry in the flat `RULES` registry below. That list is a .ts file, which
  * node loads by type stripping (node 22.18+ / 24+; the repo runs node 26).
@@ -2166,6 +2166,48 @@ export const RULES = [
       }
     },
   },
+  {
+    id: 24,
+    name: "translucent-muted-text",
+    summary: "translucent --c-text-muted / text-textMuted text color",
+    svelte: true,
+    ts: false,
+    css: true,
+    run(m, report) {
+      /** @param {string} raw @returns {number} */
+      const parseTailwindOpacity = (raw) => {
+        if (raw.startsWith("[") && raw.endsWith("]")) {
+          const inner = raw.slice(1, -1).trim();
+          if (/^\d*\.?\d+%$/.test(inner)) return Number.parseFloat(inner) / 100;
+          if (/^\d*\.?\d+$/.test(inner)) return Number.parseFloat(inner);
+          return Number.NaN;
+        }
+        if (/^\d+(?:\.\d+)?$/.test(raw)) return Number.parseFloat(raw) / 100;
+        return Number.NaN;
+      };
+      eachToken(m, (t) => {
+        if (t.util !== "text-textMuted" || t.opacity === null) return;
+        const alpha = parseTailwindOpacity(t.opacity);
+        if (!Number.isFinite(alpha) || alpha < 1) {
+          report(t.start, `${t.util}/${t.opacity}: muted text must stay opaque (use text-textMuted or text-faint)`);
+        }
+      });
+      for (const d of m.decls) {
+        if (d.prop !== "color") continue;
+        for (const hit of d.value.matchAll(/rgba?\(\s*var\(\s*--c-text-muted\s*\)\s*\/\s*([^)\s]+)\s*\)/gi)) {
+          const rawAlpha = hit[1];
+          const alpha = /^\d*\.?\d+%$/.test(rawAlpha)
+            ? Number.parseFloat(rawAlpha) / 100
+            : /^\d*\.?\d+$/.test(rawAlpha)
+              ? Number.parseFloat(rawAlpha)
+              : Number.NaN;
+          if (!Number.isFinite(alpha) || alpha < 1) {
+            report(d.start, `${d.prop}: ${hit[0]}: muted text must stay opaque (use rgb(var(--c-text-muted)) or rgb(var(--c-text-faint)))`);
+          }
+        }
+      }
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2735,7 +2777,7 @@ function git(root, args) {
 export function usage() {
   return formatUsage({
     name: "design-lint",
-    summary: "Check UI_RULES section 1 and accessibility rules (rules 1-23) against a per-rule, per-file baseline that may only go down.",
+    summary: "Check UI_RULES section 1 and accessibility rules (rules 1-24) against a per-rule, per-file baseline that may only go down.",
     flags: [
       { flag: "--baseline", description: "write scripts/design-lint.baseline.json from the current tree and HEAD" },
       { flag: "--allow-dirty", description: "with --baseline: accept uncommitted changes under src/" },

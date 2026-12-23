@@ -52,7 +52,7 @@ describe("check-contracts", () => {
   it("passes on the real Waylode repository without sibling checkouts", () => {
     const res = checkContracts(REPO_ROOT);
     expect(res.ok, res.errors.join("\n")).toBe(true);
-    expect(res.version).toBe("1.1.0");
+    expect(res.version).toBe("1.2.0");
     expect(res.digest).toMatch(/^[0-9a-f]{64}$/);
   });
 
@@ -122,14 +122,25 @@ describe("check-contracts", () => {
     expect(res.errors.some((e) => e.includes("protocols/schema-versions/v1.json") && e.includes("host_contract_version"))).toBe(true);
   });
 
-  it("fails when protocols/release-train/v1.json host_contract_version drifts from shared contracts", () => {
+  it("fails when protocols/release-train/v1.json drifts from packages/shared-contracts or references unknown schema keys", async () => {
+    const shared = await import("../packages/shared-contracts/index.mjs");
+    expect(typeof shared.verifyReleaseTrainManifest).toBe("function");
+
     const root = makeFixture();
     const rtPath = path.join(root, "protocols", "release-train", "v1.json");
     const doc = JSON.parse(readFileSync(rtPath, "utf8"));
-    doc.repositories.GitPulse.required_schemas.host_contract_version = 3;
+    doc.repositories.GitPulse.required_schema_keys.push("unknown_schema_key");
     writeFileSync(rtPath, `${JSON.stringify(doc, null, 2)}\n`);
+
     const res = checkContracts(root);
     expect(res.ok).toBe(false);
-    expect(res.errors.some((e) => e.includes("protocols/release-train/v1.json") && e.includes("GitPulse"))).toBe(true);
+    expect(res.errors.some((e) => e.includes("release-train/v1.json"))).toBe(true);
+
+    const direct = shared.verifyReleaseTrainManifest({
+      train: doc,
+      schemaVersions: shared.readSchemaVersions(path.join(root, "packages", "shared-contracts")),
+    });
+    expect(direct.ok).toBe(false);
+    expect(direct.errors.some((e) => e.includes("unknown_schema_key"))).toBe(true);
   });
 });
