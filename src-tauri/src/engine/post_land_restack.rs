@@ -930,20 +930,18 @@ fn has_a_later_one_on_top(
                 continue;
             }
             let (upper, lower) = (&step.branch, &below.branch);
-            let way_out = if step.new_tip.as_deref() == Some(tip.trim()) {
-                "Undo that restack first.".to_string()
+            let why = if step.new_tip.as_deref() == Some(tip.trim()) {
+                format!(
+                    "'{upper}' was restacked onto '{lower}' after this and still sits on it. \
+                     Undo that restack first."
+                )
             } else {
                 format!(
-                    "It has new commits since, so that restack cannot be undone any more: put it \
-                     onto '{}' with \"Restack onto…\" first. Afterwards it can go back onto \
-                     '{lower}' the same way.",
-                    below.onto
+                    "'{upper}' has new commits since the restack, so the restack of '{lower}' \
+                     can no longer be undone here."
                 )
             };
-            return Ok(Some(format!(
-                "'{upper}' was restacked onto '{lower}' after this and still sits on it. \
-                 {way_out} Nothing was changed."
-            )));
+            return Ok(Some(format!("{why} Nothing was changed.")));
         }
     }
     Ok(None)

@@ -729,19 +729,23 @@ fn a_restack_with_a_later_one_on_top_is_undone_after_that_one() {
     let [upper, lower] = ids.as_slice() else {
         panic!("one record for each step: {ids:?}");
     };
-    let refused = |way_out: &str| {
+    let refused = |why: &str| {
         let was = everything(&repo);
         let error = undo(repo.arg(), repo.path(), lower, &FREE).unwrap_err();
-        for told in ["'feat/b'", "'feat/a'", way_out] {
-            assert!(error.message().contains(told), "{told}: {error:?}");
-        }
+        assert_eq!(error.message(), format!("{why} Nothing was changed."));
         assert_eq!(everything(&repo), was);
     };
-    refused("Undo that restack first");
-    // With work since, that is not possible any more. What it says instead is.
+    refused(
+        "'feat/b' was restacked onto 'feat/a' after this and still sits on it. Undo that \
+         restack first.",
+    );
+    // With work since, that one cannot be undone either, so it is not named as a way out.
     let restacked = repo.tip("feat/b");
     repo.commit("feat/b", "since.txt", "since\n");
-    refused("put it onto 'main' with \"Restack onto…\" first");
+    refused(
+        "'feat/b' has new commits since the restack, so the restack of 'feat/a' can no longer \
+         be undone here.",
+    );
 
     // In order, both go back.
     repo.git(&["update-ref", "refs/heads/feat/b", &restacked]);
@@ -750,29 +754,6 @@ fn a_restack_with_a_later_one_on_top_is_undone_after_that_one() {
         assert!(undone.undone, "{undone:?}");
     }
     assert_eq!(everything(&repo), before);
-}
-
-/// The way out that the refusal names, to its end.
-#[test]
-fn a_branch_with_work_since_can_be_moved_out_of_the_way_of_an_undo() {
-    use super::super::post_land_restack::{records, undo};
-    let repo = Repo::new();
-    repo.child("feat/a", "main");
-    repo.child("feat/b", "feat/a");
-    let old = repo.tip("feat/a");
-    repo.commit("main", "later.txt", "later\n");
-    run_shown(&repo, &cascade(&repo, "feat/a").unwrap());
-    let lower = records(repo.path()).unwrap().remove(1).id;
-    repo.commit("feat/b", "since.txt", "since\n");
-    undo(repo.arg(), repo.path(), &lower, &FREE).unwrap_err();
-
-    let away = plan(repo.path(), "feat/b", "main", &repo.tip("feat/a")).unwrap();
-    apply(repo.arg(), repo.path(), &away, &FREE).unwrap();
-    assert!(undo(repo.arg(), repo.path(), &lower, &FREE).unwrap().undone);
-    assert_eq!(repo.tip("feat/a"), old);
-    let files = repo.files("feat/b");
-    assert!(files.contains_key("since.txt") && files.contains_key("feat-b.txt"));
-    assert!(!files.contains_key("feat-a.txt"), "{files:?}");
 }
 
 /// A failure that is neither a conflict nor a refusal names the branch as well.
