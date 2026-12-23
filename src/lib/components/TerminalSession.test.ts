@@ -959,3 +959,36 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
     ).toBe("/etc/passwd is a protected system path.");
   });
 });
+
+describe("TerminalSession context-menu paste", () => {
+  const start = source.indexOf("async function pasteFromContextMenu()");
+  const body = source.slice(start, source.indexOf("export async function exportOutput()", start));
+
+  it("takes the confirm-guarded paste path, not the app's own insert", async () => {
+    expect(start).toBeGreaterThan(-1);
+    expect(body).toContain("guardedPaste(read.text, current);");
+    expect(body).not.toContain("insertText(");
+    expect(body).not.toContain("insertChecked(");
+    // The one guarded path is the DOM paste event's, shared rather than copied.
+    expect(source).toContain("guardedPaste = pastePlainText;");
+    expect(source.match(/planPaste\(/g)).toHaveLength(1);
+
+    // What the insert path did with the same clipboard text: one line carrying
+    // ESC and ^C went in unasked, and several lines for a shell outside
+    // bracketed paste were dropped without a word.
+    const { planInsert, planPaste } = await import("../terminal/pasteGuard");
+    const controls = "echo hi\x1b[2J\x03";
+    expect(planInsert(controls, { bracketed: true, shell: true }).kind).toBe("paste");
+    expect(planPaste(controls, true).question?.title).toBe("Paste text with control characters?");
+    const lines = "make clean\nmake install";
+    expect(planInsert(lines, { bracketed: false, shell: true }).kind).toBe("refuse");
+    expect(planPaste(lines, false).question?.title).toBe("Paste 2 lines?");
+  });
+
+  it("says why nothing was pasted instead of doing nothing", () => {
+    expect(body).toContain('if (disposed || exited) warning = "That session has ended.";');
+    expect(body).toContain('else if (!current || !guardedPaste) warning = "That session is not ready for input yet.";');
+    expect(body).toContain("Clipboard paste is unavailable in this environment.");
+    expect(body).toContain("Couldn't read clipboard for paste.");
+  });
+});

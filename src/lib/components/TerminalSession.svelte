@@ -2630,8 +2630,20 @@
           : "Couldn't read clipboard for paste.";
       return;
     }
-    if (read.text) insertText(read.text, { focus: true });
+    if (!read.text) return;
+    // Clipboard text is not the app's own insert: it takes the pasted path, which
+    // asks before control characters or unbracketed lines reach the session.
+    const current = term;
+    if (disposed || exited) warning = "That session has ended.";
+    else if (!current || !guardedPaste) warning = "That session is not ready for input yet.";
+    else {
+      guardedPaste(read.text, current);
+      current.focus();
+    }
   }
+
+  /** The DOM paste path's `pastePlainText`, set on mount, for a paste that starts outside a paste event. */
+  let guardedPaste: ((raw: string, current: NonNullable<typeof term>) => void) | null = null;
 
   export async function exportOutput() {
     try { await saveExport({ kind: "terminal_output", fileName: "terminal-output.txt", data: retainedOutput() }); }
@@ -3210,6 +3222,7 @@
       // reaches xterm, including the keyCode 229 path that resends the textarea.
       for (const type of ERASE_CAPTURE_EVENTS) host.addEventListener(type, onEraseCapture, true);
       host.addEventListener("paste", onPasteCapture, true);
+      guardedPaste = pastePlainText;
       host.addEventListener("webglcontextlost", onContextLost, true);
       host.addEventListener("copy", onCopyCapture, true);
       host.addEventListener("pointerdown", onHostPointerDown, true);
