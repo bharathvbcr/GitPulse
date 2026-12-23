@@ -33,6 +33,7 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import {
     FolderGit2,
+    FolderInput,
     Plus,
     Trash2,
     ExternalLink,
@@ -40,6 +41,7 @@
     Unlock,
     Sparkles,
     Eraser,
+    Wrench,
     AlertTriangle,
     GitMerge,
     GitFork,
@@ -196,6 +198,11 @@
   let forkingPath = $state<string | null>(null);
   let forkTarget: MutationTarget | null = null;
   let forkTimer: ReturnType<typeof setTimeout> | null = null;
+  let isRepairing = $state(false);
+  let movingPath = $state<string | null>(null);
+  let moveDestination = $state("");
+  let isMoving = $state(false);
+  let moveTarget: MutationTarget | null = null;
   /** Rows with a lock or unlock in flight: a second click waits for the first, whose answer decides which one it is. */
   const locking = new Set<string>();
   let mergeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -279,6 +286,9 @@
       forkTimer = null;
       forkConfirmPath = null;
       forkingPath = null;
+      movingPath = null;
+      moveDestination = "";
+      moveTarget = null;
     };
   });
 
@@ -305,6 +315,11 @@
       aiSummaries = {};
       loadingSummaries = {};
       error = null;
+      isRepairing = false;
+      isMoving = false;
+      movingPath = null;
+      moveDestination = "";
+      moveTarget = null;
       isLoading = path !== null;
       isCreating = false;
       showAddForm = false;
@@ -606,6 +621,70 @@
     // one this prune was for.
     if (!tabScope.isCurrent(epoch)) return;
     await load();
+  }
+
+  async function repair() {
+    const target = repoStore.captureTarget();
+    if (!target || isRepairing) return;
+    const epoch = tabScope.epoch;
+    isRepairing = true;
+    try {
+      const outcome = await repoStore.repairWorktree([], target, true);
+      if (!outcome.ok) return showFailure(outcome, "Couldn't repair worktrees", epoch);
+      if (!tabScope.isCurrent(epoch)) return;
+      await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) isRepairing = false;
+    }
+  }
+
+  function toggleMoveForm(wt: WorktreeInfo) {
+    if (movingPath === wt.path) {
+      cancelMove();
+      return;
+    }
+    moveTarget = repoStore.captureTarget();
+    movingPath = wt.path;
+    moveDestination = wt.path;
+  }
+
+  function cancelMove() {
+    movingPath = null;
+    moveDestination = "";
+    moveTarget = null;
+  }
+
+  async function submitMove(wt: WorktreeInfo) {
+    const target = moveTarget ?? repoStore.captureTarget();
+    const sourcePath = wt.path;
+    const destinationPath = moveDestination.trim();
+    if (!target || !destinationPath || isMoving) return;
+    const epoch = tabScope.epoch;
+    isMoving = true;
+    error = null;
+    try {
+      const outcome = await repoStore.moveWorktree(sourcePath, destinationPath, target, true);
+      if (!outcome.ok) return showFailure(outcome, "Couldn't move the worktree", epoch);
+      const movedTab = $repoStore.openTabs.find((tab) =>
+        sameRepo(tab.path, sourcePath, { caseInsensitive: isCaseInsensitiveFs() }),
+      );
+      if (movedTab) {
+        const wasActive =
+          $currentRepoPath !== null &&
+          sameRepo($currentRepoPath, sourcePath, {
+            caseInsensitive: isCaseInsensitiveFs(),
+          });
+        await repoStore.closeTab(movedTab.id);
+        if (wasActive) {
+          await repoStore.openRepo(destinationPath);
+        }
+      }
+      if (tabScope.isCurrent(epoch)) cancelMove();
+      if (!repoStore.targetIsActive(target)) return;
+      await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) isMoving = false;
+    }
   }
 
   async function create() {
@@ -1298,6 +1377,15 @@
     </span>
     <div class="flex items-center gap-1">
       <button
+        onclick={repair}
+        disabled={isRepairing}
+        title={isRepairing ? "Repairing worktree links…" : "Repair worktree administrative links"}
+        aria-label="Repair worktree links"
+        class="p-0.5 rounded-full {isRepairing ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-accent'} transition-colors"
+      >
+        <Wrench size={11} class={isRepairing ? "animate-spin" : ""} />
+      </button>
+      <button
         onclick={prune}
         title="Prune stale worktree metadata"
         aria-label="Prune stale worktree metadata"
@@ -1866,6 +1954,16 @@
                 <RefreshCw size={10} />
               </button>
               <button
+                onclick={() => toggleMoveForm(wt)}
+                disabled={isMoving && movingPath === wt.path}
+                title="Move this worktree to a new path"
+                aria-label="Move {wt.name}"
+                data-testid="worktree-move"
+                class="p-0.5 rounded-full {movingPath === wt.path ? 'text-accent' : 'hover:bg-surfaceHover hover:text-accent'}"
+              >
+                <FolderInput size={11} />
+              </button>
+              <button
                 onclick={() => void toggleLock(wt)}
                 title={wt.is_locked ? "Unlock this worktree" : "Lock this worktree"}
                 aria-label={wt.is_locked ? `Unlock ${wt.name}` : `Lock ${wt.name}`}
@@ -2034,6 +2132,41 @@
             <div class="text-micro font-semibold text-accent pt-0.5" role="status" data-testid="worktree-fork-confirm">
               Fork {wt.branch ?? wt.name} (HEAD, uncommitted changes, and saved Claude conversation) into a new worktree? Click Fork once more to run.
             </div>
+          {/if}
+
+          {#if movingPath === wt.path}
+            <form
+              class="pt-1 space-y-1"
+              data-testid="worktree-move-form"
+              onsubmit={(e) => {
+                e.preventDefault();
+                void submitMove(wt);
+              }}
+            >
+              <input
+                bind:value={moveDestination}
+                placeholder="/absolute/destination/path"
+                aria-label="Destination path for {wt.name}"
+                required
+                class="gp-field w-full font-mono text-micro"
+              />
+              <div class="flex items-center justify-end gap-1">
+                <button
+                  type="button"
+                  onclick={cancelMove}
+                  class="px-1.5 py-0.5 rounded text-micro text-textMuted hover:bg-surfaceHover"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isMoving || !moveDestination.trim()}
+                  class="px-1.5 py-0.5 rounded text-micro font-medium bg-accent/15 text-accent hover:bg-accent/25 disabled:opacity-50"
+                >
+                  {isMoving ? "Moving…" : "Move"}
+                </button>
+              </div>
+            </form>
           {/if}
 
           {#if aiSummaries[wt.path]}

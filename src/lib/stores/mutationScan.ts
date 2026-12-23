@@ -43,6 +43,8 @@ export const TARGET_ARG_INDEX: Readonly<Record<string, number>> = {
   removeWorktree: 2,
   lockWorktree: 1,
   unlockWorktree: 1,
+  moveWorktree: 2,
+  repairWorktree: 1,
   worktreeMergeTeardown: 1,
   worktreeCowSync: 1,
   deadbranchClean: 3,
