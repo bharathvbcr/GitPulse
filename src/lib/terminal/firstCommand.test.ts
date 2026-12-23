@@ -51,41 +51,43 @@ describe("what a new shell is given first", () => {
     editing = true;
     vi.advanceTimersByTime(3000);
     expect(sent).toEqual([]);
-    first.typed("my answer\r");
-    editing = false;
-    vi.advanceTimersByTime(3000);
-    expect(sent).toEqual([]);
     first.prompt();
-    editing = true;
     vi.advanceTimersByTime(20);
     expect(sent).toEqual(["rm it\n"]);
   });
 
   it("never goes into a password question, neither on a key nor on a time limit", () => {
-    const first = make();
-    first.hold(run("ls"), "/bin/zsh");
-    for (const key of "secret") { first.typed(key); vi.advanceTimersByTime(200); }
+    const answered = make();
+    answered.hold(run("ls"), "/bin/zsh");
+    answered.typed();
+    answered.prompt();
+    editing = true;
     vi.advanceTimersByTime(PROMPT_WAIT_MS * 2);
-    expect(sent).toEqual([]);
-    expect(lost).toEqual(["ls\n: the shell did not show its prompt"]);
+    editing = false;
+    const left = make();
+    left.hold(run("ls"), "/bin/zsh");
+    vi.advanceTimersByTime(PROMPT_WAIT_MS * 2);
+    expect([sent, lost]).toEqual([[], ["ls\n: you typed before it was there", "ls\n: the shell did not show its prompt"]]);
   });
 
-  it("is not mixed with what was typed ahead of the prompt", () => {
+  it("does not go to a remote shell that was started by typing ahead", () => {
+    // "ssh host" typed before the first prompt: the marks after it may be the other machine's.
     const first = make();
-    first.hold(run("ls"), "/bin/zsh");
-    first.typed("rm ");
+    first.hold(run("make deploy"), "/bin/zsh");
+    first.typed();
+    first.prompt();
     first.prompt();
     editing = true;
-    vi.advanceTimersByTime(20);
-    expect([sent, lost]).toEqual([[], ["ls\n: you were typing before the shell was ready"]]);
+    vi.advanceTimersByTime(PROMPT_WAIT_MS * 2);
+    expect([sent, lost]).toEqual([[], ["make deploy\n: you typed before it was there"]]);
   });
 
   it("goes ahead of what the person types at the prompt, once", () => {
     const first = make();
     first.hold(run("ls"), "/bin/zsh");
     first.prompt();
-    first.typed("a");
-    first.typed("b");
+    first.typed();
+    first.typed();
     vi.advanceTimersByTime(PROMPT_WAIT_MS * 2);
     expect(sent).toEqual(["ls\n"]);
   });
@@ -98,28 +100,13 @@ describe("what a new shell is given first", () => {
       first.hold(insert("rm it"), shell);
       if (prompt) first.prompt();
       vi.advanceTimersByTime(100);
-      first.typed("\r");
+      first.typed();
       first.prompt();
       editing = true;
       vi.advanceTimersByTime(PROMPT_WAIT_MS * 2);
       expect([sent, lost], shell).toEqual([[], ["rm it: you typed before it was there"]]);
       editing = false;
     }
-  });
-
-  it("waits out a command that was typed ahead", () => {
-    const first = make();
-    first.hold(run("make"), "/bin/zsh");
-    first.typed("vim x\r");
-    first.prompt();
-    vi.advanceTimersByTime(20);
-    first.busy();
-    editing = true; // The program's own.
-    vi.advanceTimersByTime(5000);
-    expect(sent).toEqual([]);
-    first.prompt();
-    vi.advanceTimersByTime(20);
-    expect(sent).toEqual(["make\n"]);
   });
 
   it("waits longer for a shell that does say its editor runs", () => {

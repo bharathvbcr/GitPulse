@@ -3215,7 +3215,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return `fixture-${report.spawned}`;
           };
           // The sections before leave the sessions at their limit.
-          setTerminalSessionLimit(limitBefore + 8);
+          setTerminalSessionLimit(limitBefore + 16);
           await repoStore.openRepo("/fixture/First");
           repoStore.setTerminalOpen(true);
           await until(() => visible('[aria-label="New session type"]').length || visible(".xterm-screen").length, 5000);
@@ -3269,6 +3269,28 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await wait(500);
           const told = visible("[data-terminal-warning]").some((el) => /you typed before it was there/.test(el.textContent));
           check("an Enter before the text is there drops the text, and says so", written.slice(early).join("|") === "\r" && enterTo === hurried && told, JSON.stringify([written.slice(early), enterTo, hurried, told]));
+          // bash 3.2 does not take pastes, and in its line editor a byte of an "Å" can be a command.
+          await output(from, "echo \u00c5\r\n\u001b]133;C\u0007\u00c5\r\n\u001b]133;D;0\u0007\u001b]133;A\u0007me@mac % ");
+          await wait(400);
+          const plain = written.length;
+          await insertAgain();
+          const old = await opened(() => visible('[data-testid="terminal-ctx-run-new-shell"]')[0].click());
+          await output(old, "\r\n\u001b]133;A\u0007me@mac % ");
+          await until(() => visible("[data-terminal-warning]").some((el) => /plain ASCII/.test(el.textContent)), 4000);
+          check("text that is not plain ASCII is not typed into a shell that takes no pastes, and the page says why", written.length === plain && visible("[data-terminal-warning]").some((el) => /plain ASCII/.test(el.textContent)), JSON.stringify(written.slice(plain)));
+          // What the terminal answers by itself is not typing: fish asks before its first prompt.
+          const asked = written.length;
+          await output(from, "echo first\r\n\u001b]133;C\u0007first\r\n\u001b]133;D;0\u0007\u001b]133;A\u0007me@mac % ");
+          await wait(400);
+          await insertAgain();
+          const asking = await opened(() => visible('[data-testid="terminal-ctx-run-new-shell"]')[0].click());
+          await output(asking, "\u001b[>q\u001b[5n\u001b[?996n\u001bP+q696e646e\u001b\\\u001b[6n\u001b[c");
+          await wait(400);
+          const answers = written.slice(asked).join("");
+          await output(asking, "\r\n\u001b]133;A\u0007me@mac % \u001b[?2004h");
+          await until(() => written.join("").endsWith("\u001b[201~"), 3000);
+          const all = written.slice(asked).join("");
+          check("the terminal's own answers do not count as typing", answers.includes("\u001b[0n") && answers.includes("\u001bP>|") && all.endsWith("\u001b[200~echo first\u001b[201~"), JSON.stringify([answers, all]));
           // While typing goes to every pane, an Enter elsewhere would run it.
           const broadcast = visible('[data-testid="terminal-broadcast-toggle"]')[0], alone = report.spawned, silent = written.length;
           broadcast.click(); await wait();

@@ -808,18 +808,30 @@
 
   const firstCommand = createFirstCommand({
     // As one paste where the shell takes those: typed, its key bindings would act on the text.
-    send: ({ text, insert }) => {
-      if (!insert) return lifecycle?.write(text) ? null : "the terminal took no input";
-      return broadcasting ? "broadcast input was turned on" : insertChecked(text, { focus: false });
+    send: (first) => {
+      const { text, insert } = first, refused = "the terminal took no input";
+      if (!insert) return lifecycle?.write(text) ? null : refused;
+      if (broadcasting) return "broadcast input was turned on";
+      // An empty write says whether input is taken at all.
+      if (!lifecycle?.write("")) return refused;
+      if (!term?.modes.bracketedPasteMode && !/^[ -~]*$/.test(text)) return "this shell takes text only as keys, and characters outside plain ASCII can act as commands of its line editor";
+      // If the shell stops taking pastes meanwhile, the text is not typed instead.
+      const pasted = (end: Promise<PasteEnd>) => void end.then((how) => {
+        if (how !== "taken" && !disposed) loseFirst(first, how === "lost" ? refused : "the shell stopped taking pastes");
+      });
+      return insertChecked(text, { focus: false, pasted });
     },
     editing: () => term?.modes.bracketedPasteMode ?? false,
-    lost: ({ text, insert }, why) => { warning = `Not ${insert ? "inserted into" : "sent to"} the shell. Reason: ${why.replace(/\.$/, "")}. The command: ${text.trim()}`; },
+    lost: loseFirst,
   });
+  function loseFirst({ text, insert }: FirstText, why: string) {
+    warning = `Not ${insert ? "inserted into" : "sent to"} the shell. Reason: ${why.replace(/\.$/, "")}. The command: ${text.trim()}`;
+  }
 
   /** Typing that does not go through the terminal. */
-  function typeRaw(data: string, binary = false) {
-    firstCommand.typed(data);
-    lifecycle?.write(data, binary);
+  function typeRaw(data: string, binary = false): boolean {
+    firstCommand.typed();
+    return lifecycle?.write(data, binary) ?? false;
   }
 
   async function copyAndFlash(
@@ -1709,7 +1721,7 @@
       // Only typing opens the echo window: a TUI with mouse tracking or focus
       // reporting sends xterm replies continuously, which must not keep it open.
       if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
-      if (!isTerminalReplyOnly(data)) firstCommand.typed(data);
+      if (!isTerminalReplyOnly(data)) firstCommand.typed();
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
       onPtyInput?.(data, false);
@@ -1738,7 +1750,6 @@
         commandBlocks.onMark(mark, () => created.registerMarker(0));
         portGate.mark(mark.kind, Date.now());
         if (mark.kind === "prompt_start" && !replaying) firstCommand.prompt();
-        else if (mark.kind === "command_executed" && !replaying) firstCommand.busy();
         if (mark.kind === "command_finished") {
           // A server stopped with Ctrl-C ends its command: ask now, not at the next tick.
           if (devServerUrl) askDevServerRadar({ commandEnded: true });
@@ -2944,8 +2955,7 @@
     }
     if (lifecycle) {
       if (/[\r\n]/.test(text)) return "That session has no terminal to paste a block of lines into yet.";
-      typeRaw(text);
-      return null;
+      return typeRaw(text) ? null : "That session took no input.";
     }
     return "That session is not ready for input yet.";
   }

@@ -655,7 +655,12 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain("if (trimmed) return { text: `${trimmed}\\n`, insert: false };");
     expect(source).toContain("return insertCommand ? { text: insertCommand, insert: true } : null;");
     // As a paste (planInsert), and to no pane that another one's Enter reaches.
-    expect(source).toContain('return broadcasting ? "broadcast input was turned on" : insertChecked(text, { focus: false });');
+    expect(source).toContain('if (broadcasting) return "broadcast input was turned on";');
+    expect(source).toContain('if (!lifecycle?.write("")) return refused;');
+    expect(source).toContain("if (!term?.modes.bracketedPasteMode && !/^[ -~]*$/.test(text)) return ");
+    // With `pasted` given, insertChecked does not type what could not be pasted.
+    expect(source).toContain("return insertChecked(text, { focus: false, pasted });");
+    expect(source).toContain('return typeRaw(text) ? null : "That session took no input.";');
     expect(source.match(/onInsertInNewShell\(/g)).toEqual(source.match(/onInsertInNewShell\(plan\.text, /g)?.map(() => "onInsertInNewShell("));
   });
 

@@ -50,8 +50,6 @@ export function createFirstCommand({ send, editing, lost }: FirstCommandOptions)
   let editorWait = EDITOR_WAIT_MS;
   let since = 0;
   let prompted = false;
-  /** Something typed before the prompt is not finished with Enter: the prompt will show it. */
-  let typedAhead = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   function drop(): FirstText | null {
@@ -65,7 +63,6 @@ export function createFirstCommand({ send, editing, lost }: FirstCommandOptions)
     if (first) lost(first, why);
   }
   function release() {
-    if (typedAhead) { giveUp("you were typing before the shell was ready"); return; }
     const first = drop();
     const refused = first && send(first);
     if (first && refused) lost(first, refused);
@@ -84,7 +81,6 @@ export function createFirstCommand({ send, editing, lost }: FirstCommandOptions)
       marks = marksItsPrompt(shell);
       editorWait = /(zsh|fish)$/.test(shell) ? SAYING_EDITOR_WAIT_MS : EDITOR_WAIT_MS;
       since = 0;
-      typedAhead = false;
       look();
     },
     /** The shell is about to draw its prompt. Its output can come before the word that it started. */
@@ -92,18 +88,15 @@ export function createFirstCommand({ send, editing, lost }: FirstCommandOptions)
       if (!prompted) since = 0;
       prompted = true;
     },
-    /** The shell runs something typed ahead: what is held waits for the prompt after it. */
-    busy() { prompted = false; },
     /**
-     * The person types `data` themselves. A command goes ahead of it at the prompt; before that it stays
-     * held, for what they answer may be a question of a start file, or a password. Text read from a screen
-     * is given up at any key: an Enter meant for something else would run it unread.
+     * The person types themselves. At the prompt a command goes ahead of that. Before it the command is
+     * given up: they may answer a question, or start a program or a remote shell that would take it. Text
+     * read from a screen is given up at any key: an Enter meant for something else would run it unread.
      */
-    typed(data: string) {
+    typed() {
       if (held === null) return;
-      if (held.insert) giveUp("you typed before it was there");
-      else if (prompted) release();
-      else typedAhead = !/[\r\n\x03]$/.test(data);
+      if (held.insert || !prompted) giveUp("you typed before it was there");
+      else release();
     },
     /** The shell or its view is gone: nothing goes to another one. */
     cancel() { drop(); prompted = false; },
