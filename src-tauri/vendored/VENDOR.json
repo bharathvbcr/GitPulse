@@ -86,6 +86,37 @@
       }
     },
     {
+      "name": "dc-lappi",
+      "origin": {
+        "repo": "devcouncil",
+        "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
+        "path": "rust/dc-lappi",
+        "commit": "279d293aefcbec9914e567f1fb1aad4e711ac1fd"
+      },
+      "omitted": [
+        "tests/",
+        "[dev-dependencies]"
+      ],
+      "rewrites": [
+        "package.version = \"0.2.5\"",
+        "package.edition = \"2021\"",
+        "package.rust-version = \"1.100\"",
+        "package.license = \"MIT OR Apache-2.0\"",
+        "package.repository = \"https://github.com/bharathvbcr/DevCouncil\"",
+        "dependencies.serde from the workspace",
+        "dependencies.serde_json from the workspace",
+        "inlined [lints] from the workspace"
+      ],
+      "files": {
+        "Cargo.toml": "04bf19e3b80416a542430c83c7431f5c14f8476403a139cacaf0f67f75d9d281",
+        "src/client.rs": "fe6f8f9cf806699ee81495bf84c174fc93fa53079a62c1c07a35dffb1209c70c",
+        "src/deadline.rs": "30d13e94c1782f40e3c78b4462c9ce8016324caec7c88bf9cde74379362dd8f9",
+        "src/lib.rs": "ec5b941616f8fb121ad0c3b6263fd4940d8adacbbe0c4781dd68492cf0875398",
+        "src/record.rs": "f3780084c05becfa0ac7bbc2b5cc70ba15856813fbb06c038bbc69208ec8e945",
+        "src/request.rs": "b1ccd3a78e8bac35f38db4fd900dafbd436b4c8195bd59294d3803416918da48"
+      }
+    },
+    {
       "name": "dc-parse-repair",
       "origin": {
         "repo": "devcouncil",

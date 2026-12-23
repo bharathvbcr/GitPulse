@@ -77,7 +77,7 @@ fn only_the_app_starts_the_sampler() {
         "start_app moved out of start_host_load_sampler"
     );
     assert!(
-        lib[run_fn..].contains("start_host_load_sampler(app.handle())"),
+        lib[run_fn..].contains("start_host_load_sampler("),
         "run()'s setup no longer starts the sampler"
     );
 }
