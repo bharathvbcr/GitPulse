@@ -306,7 +306,7 @@
     filterTerminalTabs,
     stepSearchIndex,
   } from "../terminal/tabSearch";
-  import { bindHorizontalWheel, scrollChildIntoHorizontalView } from "../dom/overflowHint";
+  import { bindHorizontalWheel, observeOverflow, scrollChildIntoHorizontalView } from "../dom/overflowHint";
   import { observeResize } from "../dom/observeResize";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -4453,17 +4453,43 @@
     const scroller = tabScroller;
     void tick().then(() => {
       if (!visible || mode !== "shell" || activeId !== id) return;
-      const node = scroller?.querySelector(`[data-terminal-tab="${id}"]`);
-      if (scroller && node instanceof HTMLElement) {
-        const strip = scroller.getBoundingClientRect();
-        const tab = node.getBoundingClientRect();
-        scroller.scrollLeft = scrollChildIntoHorizontalView(
-          scroller,
-          { offsetLeft: tab.left - strip.left + scroller.scrollLeft, offsetWidth: tab.width },
-          TAB_STRIP_CUE_INSET_PX,
-        );
-      }
+      if (scroller) revealActiveTab(scroller);
     });
+  });
+
+  /** The active tab's place among the tabs, however far the strip is scrolled. */
+  function activeTabBox(scroller: HTMLElement): { offsetLeft: number; offsetWidth: number } | null {
+    const node = scroller.querySelector(`[data-terminal-tab="${activeId}"]`);
+    if (!(node instanceof HTMLElement)) return null;
+    const tab = node.getBoundingClientRect();
+    return { offsetLeft: tab.left - scroller.getBoundingClientRect().left + scroller.scrollLeft, offsetWidth: tab.width };
+  }
+
+  let activeTabInView = true;
+  let activeTabEnd = 0;
+  function revealActiveTab(scroller: HTMLElement) {
+    const box = activeTabBox(scroller);
+    if (!box) return;
+    scroller.scrollLeft = scrollChildIntoHorizontalView(scroller, box, TAB_STRIP_CUE_INSET_PX);
+    activeTabInView = true;
+    activeTabEnd = box.offsetLeft + box.offsetWidth;
+  }
+
+  // A tab before the active one can change its width as well (a late title, a badge) and push it out
+  // of view. It is brought back, unless the person had scrolled it away to look at other tabs.
+  $effect(() => {
+    const scroller = tabScroller;
+    if (!scroller) return;
+    return observeOverflow(scroller, "x", () => untrack(() => {
+      const box = activeTabBox(scroller);
+      if (!box || !visible || mode !== "shell") return;
+      const end = box.offsetLeft + box.offsetWidth;
+      const moved = Math.abs(end - activeTabEnd) > 1;
+      activeTabEnd = end;
+      const inView = Math.abs(scrollChildIntoHorizontalView(scroller, box) - scroller.scrollLeft) <= 1;
+      if (moved && activeTabInView && !inView) revealActiveTab(scroller);
+      else if (!moved) activeTabInView = inView;
+    }));
   });
 
   async function splitActive(

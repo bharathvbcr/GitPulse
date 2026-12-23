@@ -1854,6 +1854,30 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const activeTab = visible('[role="tab"][aria-selected="true"]')[0].closest("[data-terminal-tab]").getBoundingClientRect();
           const strip = stripEl.getBoundingClientRect();
           check("new active tab scrolls into view", () => activeTab.left >= strip.left - 1 && activeTab.right <= strip.right + 2);
+          {
+            // Titles that come late make the tabs before the active one wider.
+            const early = Array.from({ length: 12 }, (_, i) => `fixture-${i + 2}`);
+            const title = (id, text) => output(id, `\u001b]2;${text}\u0007`);
+            const inView = () => {
+              const tab = visible('[role="tab"][aria-selected="true"]')[0].closest("[data-terminal-tab]").getBoundingClientRect(), edge = stripEl.getBoundingClientRect();
+              return tab.left >= edge.left - 1 && tab.right <= edge.right + 2;
+            };
+            const widthBefore = stripEl.scrollWidth;
+            for (const id of early) await title(id, "x");
+            await wait(400);
+            const narrow = stripEl.scrollWidth;
+            for (const id of early) await title(id, "a much longer title of this tab");
+            await wait(400);
+            check("the active tab stays in view when tabs before it get a longer title late", () => inView() && stripEl.scrollWidth > narrow + 40, () => JSON.stringify([inView(), widthBefore, narrow, stripEl.scrollWidth, stripEl.scrollLeft]));
+            stripEl.scrollLeft = 0; await wait(400);
+            for (const id of early) await title(id, "x");
+            await wait(400);
+            for (const id of early) await title(id, "a much longer title of this tab");
+            await wait(400);
+            check("a strip the person scrolled away stays where it is", () => stripEl.scrollLeft === 0 && !inView(), () => JSON.stringify([stripEl.scrollLeft, inView()]));
+            for (const id of early) await title(id, `GitPulse ${id.slice(8)}`);
+            stripEl.scrollLeft = stripEl.scrollWidth; await wait(400);
+          }
           const tabCount = visible('[role="tab"]').length;
           await press(label("Terminal input"), "W", { ctrlKey: true, shiftKey: true });
           check("close chord kills only its session", () => visible('[role="tab"]').length === tabCount - 1 && report.killed === 1);

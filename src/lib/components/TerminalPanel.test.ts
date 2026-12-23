@@ -253,7 +253,9 @@ describe("TerminalPanel dock sections", () => {
     const reveal = source.slice(source.indexOf("let tabStripWidth"), source.indexOf("async function splitActive"));
     expect(reveal).toContain("observeResize(scroller");
     expect(reveal).toContain("void tabStripWidth;");
-    expect(reveal).toContain("TAB_STRIP_CUE_INSET_PX,");
+    expect(reveal).toContain("scrollChildIntoHorizontalView(scroller, box, TAB_STRIP_CUE_INSET_PX)");
+    // So does a width change of any other tab.
+    expect(reveal).toContain('observeOverflow(scroller, "x"');
   });
 
   it("lets the Explorer rail keep focus when opening it also reveals the panes", () => {
