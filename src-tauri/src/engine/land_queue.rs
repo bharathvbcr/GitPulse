@@ -26,7 +26,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
@@ -80,6 +80,113 @@ pub const DEFAULT_TICKET_TTL: Duration = Duration::from_secs(60);
 pub const DEFAULT_TICKET_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default wall-clock budget in milliseconds for DevMap merge-queue planning inside a landing lane.
 pub const DEFAULT_PLAN_BUDGET_MS: u64 = 2_000;
+/// Tauri event name emitted on Land Queue speculative merge-train transitions.
+pub const LAND_QUEUE_TRAIN_EVENT: &str = "land-queue-train-event";
+/// Minimum per-lane interval between identical high-frequency train status emissions.
+pub const DEFAULT_TRAIN_EVENT_THROTTLE: Duration = Duration::from_millis(75);
+
+/// Policy controlling how stacked child branches are handled after a parent
+/// branch lands through the Land Queue.
+///
+/// Defaults to [`Self::Suggest`] so existing repositories never undergo
+/// unexpected automatic history rewrites without opting into [`Self::Auto`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostLandRestackMode {
+    /// Do not restack or generate post-land restack suggestions.
+    Off,
+    /// Persist child fork points in stack metadata and surface one-click
+    /// restack actions without automatically rewriting child branches.
+    #[default]
+    Suggest,
+    /// Automatically run policy-gated cascade restacking in topological order
+    /// for clean child branches while skipping dirty or conflicting chains.
+    Auto,
+}
+
+impl PostLandRestackMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Suggest => "suggest",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Active speculative merge-train depth together with any host-governor or
+/// low-disk clamp reason that reduced depth to `1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveSpeculativeDepth {
+    pub configured_depth: usize,
+    pub effective_depth: usize,
+    pub clamp_reason: Option<String>,
+}
+
+/// One visible slot in an active or recently completed speculative merge train.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandQueueTrainSlot {
+    pub slot_index: usize,
+    pub branches: Vec<String>,
+    pub state: String,
+    pub base_tip: Option<String>,
+    pub candidate_tip: Option<String>,
+}
+
+/// Bounded event payload emitted on key Land Queue merge-train transitions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandQueueTrainEvent {
+    pub repo_path: String,
+    pub target_branch: String,
+    pub transition: String,
+    pub active: bool,
+    pub effective_depth: usize,
+    pub configured_depth: usize,
+    pub governor_clamp_reason: Option<String>,
+    pub speculative_train_hits: usize,
+    pub train_invalidations: usize,
+    pub bisection_steps: usize,
+    pub tree_verify_cache_hits: usize,
+    pub cas_attempts: usize,
+    pub slots: Vec<LandQueueTrainSlot>,
+    pub timestamp_ms: u64,
+}
+
+/// Read-only snapshot returned by `cmd_land_queue_status` to hydrate the
+/// WorktreesPanel on mount or tab switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandQueueStatusSnapshot {
+    pub repo_path: String,
+    pub target_branch: String,
+    pub active: bool,
+    pub transition: String,
+    pub effective_depth: usize,
+    pub configured_depth: usize,
+    pub governor_clamp_reason: Option<String>,
+    pub speculative_train_hits: usize,
+    pub train_invalidations: usize,
+    pub bisection_steps: usize,
+    pub tree_verify_cache_hits: usize,
+    pub cas_attempts: usize,
+    pub slots: Vec<LandQueueTrainSlot>,
+    pub post_land_restack_mode: String,
+    pub timestamp_ms: u64,
+}
+
+/// Injectable event sink for [`LandQueueRegistry`] so desktop builds can emit
+/// Tauri IPC events while headless binaries and unit tests run without a Tauri
+/// runtime.
+pub trait TrainEventSink: Send + Sync {
+    fn emit(&self, event: LandQueueTrainEvent);
+}
+
+/// No-op [`TrainEventSink`] for headless execution and unit tests.
+#[derive(Debug, Default)]
+pub struct NoopTrainEventSink;
+
+impl TrainEventSink for NoopTrainEventSink {
+    fn emit(&self, _event: LandQueueTrainEvent) {}
+}
 
 const CAS_BACKOFF_MIN_MS: u64 = 2;
 const CAS_BACKOFF_MAX_MS: u64 = 100;
@@ -223,6 +330,8 @@ pub struct LandQueueConfig {
     /// When `true`, spawns a bounded background worker to pre-merge and
     /// pre-verify the next queued prefix against the active batch's expected tip.
     pub speculative_lookahead: bool,
+    /// Post-land stack restack policy (`off`, `suggest`, `auto`). Defaults to `suggest`.
+    pub post_land_restack: PostLandRestackMode,
 }
 
 impl Default for LandQueueConfig {
@@ -243,6 +352,7 @@ impl Default for LandQueueConfig {
             scratch_pool_capacity: DEFAULT_SCRATCH_POOL_CAPACITY,
             parallel_bisect_min_free_bytes: LOW_DISK_FLOOR,
             speculative_lookahead: false,
+            post_land_restack: PostLandRestackMode::Suggest,
         }
     }
 }
@@ -1174,10 +1284,17 @@ struct Lane {
     active_speculation: Mutex<ActiveSpeculationState>,
 }
 
+struct LaneTrainState {
+    last_event: LandQueueTrainEvent,
+    last_emitted_at: Option<Instant>,
+    last_emitted_transition: Option<String>,
+}
+
 struct RegistryInner {
     lanes: HashMap<LaneKey, Arc<Lane>>,
     lane_exec_locks: HashMap<LaneKey, Arc<Mutex<()>>>,
     key_states: HashMap<LaneKey, KeyState>,
+    train_states: HashMap<LaneKey, LaneTrainState>,
     closed: bool,
     next_entry_id: u64,
 }
@@ -1348,6 +1465,8 @@ pub struct LandQueueRegistry {
     /// When `true` (only on [`LandQueueRegistry::global`]), speculative settings
     /// read live host `tool_config::land_queue()` without process restart.
     use_runtime_config: bool,
+    event_sink: RwLock<Option<Arc<dyn TrainEventSink>>>,
+    event_throttle: Duration,
     closed: AtomicBool,
     inner: Mutex<RegistryInner>,
     #[cfg(test)]
@@ -1390,11 +1509,14 @@ impl LandQueueRegistry {
             #[cfg(test)]
             test_selector: None,
             use_runtime_config: false,
+            event_sink: RwLock::new(None),
+            event_throttle: DEFAULT_TRAIN_EVENT_THROTTLE,
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
                 lane_exec_locks: HashMap::new(),
                 key_states: HashMap::new(),
+                train_states: HashMap::new(),
                 closed: false,
                 next_entry_id: 1,
             }),
@@ -1406,6 +1528,225 @@ impl LandQueueRegistry {
             parallel_bisect_runs: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             speculative_lookahead_runs: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Attaches or replaces the [`TrainEventSink`] used to emit live merge-train
+    /// transitions. Safe to call at desktop startup or in tests without a Tauri
+    /// runtime.
+    pub fn set_event_sink(&self, sink: Option<Arc<dyn TrainEventSink>>) {
+        let mut guard = self
+            .event_sink
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = sink;
+    }
+
+    /// Builder helper to configure a [`TrainEventSink`] on a newly constructed
+    /// registry.
+    pub fn with_event_sink(self, sink: Arc<dyn TrainEventSink>) -> Self {
+        self.set_event_sink(Some(sink));
+        self
+    }
+
+    /// Builder helper to override the per-lane event throttle interval.
+    pub fn with_event_throttle(mut self, throttle: Duration) -> Self {
+        self.event_throttle = throttle;
+        self
+    }
+
+    /// Resolves the effective [`PostLandRestackMode`] for `repo`.
+    ///
+    /// Uses live `tool_config::land_queue()` on the global registry (or
+    /// `self.config.post_land_restack` on test registries), overlays trusted
+    /// `.waylode/ci.toml` `[land_queue].post_land_restack`, and fails closed to
+    /// [`PostLandRestackMode::Suggest`] when `.waylode/ci.toml` is untrusted or
+    /// malformed so automatic history rewrites never activate unexpectedly.
+    pub fn resolve_post_land_restack_mode(&self, repo: &Path) -> PostLandRestackMode {
+        let mut mode = if self.use_runtime_config {
+            crate::tool_config::land_queue().post_land_restack
+        } else {
+            self.config.post_land_restack
+        };
+
+        match crate::ci_local::load_declarative_ci_config(repo) {
+            Ok(Some(ci_cfg)) => {
+                if let Some(lq) = ci_cfg.land_queue {
+                    if let Some(override_mode) = lq.post_land_restack {
+                        mode = override_mode;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::warn!(
+                    target: "land_queue",
+                    "failing closed post_land_restack to suggest for {}: {}",
+                    repo.display(),
+                    err.message()
+                );
+                mode = PostLandRestackMode::Suggest;
+            }
+        }
+        mode
+    }
+
+    /// Returns a read-only snapshot of the current (or most recent) merge-train
+    /// state for `(repo, target_branch)`.
+    pub fn status_snapshot(
+        &self,
+        repo: &Path,
+        target_branch: Option<&str>,
+    ) -> LandQueueStatusSnapshot {
+        let common_dir = resolve_git_common_dir(repo)
+            .ok()
+            .and_then(|p| p.canonicalize().ok())
+            .or_else(|| repo.canonicalize().ok())
+            .unwrap_or_else(|| repo.to_path_buf());
+        let resolved_target = target_branch
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                crate::engine::git_reader::compute_default_base(repo)
+                    .checked()
+                    .ok()
+                    .and_then(|d| d.base.map(|(n, _)| n))
+                    .unwrap_or_else(|| "main".to_string())
+            });
+        let depth_info = self.effective_speculative_depth_with_reason(repo, &resolved_target);
+        let restack_mode = self.resolve_post_land_restack_mode(repo);
+        let key = LaneKey {
+            repo_common_dir: common_dir,
+            target_branch: resolved_target.clone(),
+        };
+
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lane_active = inner.lanes.contains_key(&key);
+        if let Some(state) = inner.train_states.get(&key) {
+            let ev = &state.last_event;
+            return LandQueueStatusSnapshot {
+                repo_path: repo.to_string_lossy().to_string(),
+                target_branch: resolved_target,
+                active: lane_active && ev.active,
+                transition: if lane_active || !ev.active {
+                    ev.transition.clone()
+                } else {
+                    "idle".to_string()
+                },
+                effective_depth: depth_info.effective_depth,
+                configured_depth: depth_info.configured_depth,
+                governor_clamp_reason: depth_info
+                    .clamp_reason
+                    .or_else(|| ev.governor_clamp_reason.clone()),
+                speculative_train_hits: ev.speculative_train_hits,
+                train_invalidations: ev.train_invalidations,
+                bisection_steps: ev.bisection_steps,
+                tree_verify_cache_hits: ev.tree_verify_cache_hits,
+                cas_attempts: ev.cas_attempts,
+                slots: ev.slots.clone(),
+                post_land_restack_mode: restack_mode.as_str().to_string(),
+                timestamp_ms: ev.timestamp_ms,
+            };
+        }
+
+        LandQueueStatusSnapshot {
+            repo_path: repo.to_string_lossy().to_string(),
+            target_branch: resolved_target,
+            active: lane_active,
+            transition: "idle".to_string(),
+            effective_depth: depth_info.effective_depth,
+            configured_depth: depth_info.configured_depth,
+            governor_clamp_reason: depth_info.clamp_reason,
+            speculative_train_hits: 0,
+            train_invalidations: 0,
+            bisection_steps: 0,
+            tree_verify_cache_hits: 0,
+            cas_attempts: 0,
+            slots: Vec::new(),
+            post_land_restack_mode: restack_mode.as_str().to_string(),
+            timestamp_ms: now_epoch_ms().max(0) as u64,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_train_transition(
+        &self,
+        key: &LaneKey,
+        repo: &Path,
+        transition: &str,
+        active: bool,
+        slots: Vec<LandQueueTrainSlot>,
+        speculative_train_hits: usize,
+        train_invalidations: usize,
+        bisection_steps: usize,
+        tree_verify_cache_hits: usize,
+        cas_attempts: usize,
+    ) {
+        let depth_info = self.effective_speculative_depth_with_reason(repo, &key.target_branch);
+        let event = LandQueueTrainEvent {
+            repo_path: repo.to_string_lossy().to_string(),
+            target_branch: key.target_branch.clone(),
+            transition: transition.to_string(),
+            active,
+            effective_depth: depth_info.effective_depth,
+            configured_depth: depth_info.configured_depth,
+            governor_clamp_reason: depth_info.clamp_reason,
+            speculative_train_hits,
+            train_invalidations,
+            bisection_steps,
+            tree_verify_cache_hits,
+            cas_attempts,
+            slots,
+            timestamp_ms: now_epoch_ms().max(0) as u64,
+        };
+
+        let is_milestone = matches!(
+            transition,
+            "published" | "idle" | "speculative_hit" | "invalidation" | "governor_clamp"
+        );
+        let should_emit = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            let entry = inner
+                .train_states
+                .entry(key.clone())
+                .or_insert_with(|| LaneTrainState {
+                    last_event: event.clone(),
+                    last_emitted_at: None,
+                    last_emitted_transition: None,
+                });
+            let throttled = !is_milestone
+                && entry
+                    .last_emitted_transition
+                    .as_deref()
+                    .is_some_and(|prev| prev == transition)
+                && entry
+                    .last_emitted_at
+                    .is_some_and(|last| now.saturating_duration_since(last) < self.event_throttle);
+            entry.last_event = event.clone();
+            if !throttled {
+                entry.last_emitted_at = Some(now);
+                entry.last_emitted_transition = Some(transition.to_string());
+            }
+            !throttled
+        };
+
+        if should_emit {
+            let sink = self
+                .event_sink
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(sink) = sink {
+                sink.emit(event);
+            }
         }
     }
 
@@ -2604,34 +2945,69 @@ impl LandQueueRegistry {
         drop(attempt.quarantine);
     }
 
-    /// Computes the active speculative merge-train depth for `(repo,
-    /// target_branch)`, combining resolved host/repository config with host
-    /// load governor shedding and `LOW_DISK_FLOOR` headroom.
-    pub fn effective_speculative_depth(&self, repo: &Path, target_branch: &str) -> usize {
+    /// Computes the active speculative merge-train depth and any governor or
+    /// low-disk clamp reason for `(repo, target_branch)`.
+    pub fn effective_speculative_depth_with_reason(
+        &self,
+        repo: &Path,
+        target_branch: &str,
+    ) -> EffectiveSpeculativeDepth {
         let resolved = self.resolve_speculative_settings(repo, target_branch);
         if !resolved.speculative_train_enabled {
-            return 1;
+            return EffectiveSpeculativeDepth {
+                configured_depth: 1,
+                effective_depth: 1,
+                clamp_reason: None,
+            };
         }
         let configured = resolved
             .speculative_train_depth
             .clamp(1, MAX_SPECULATIVE_TRAIN_DEPTH);
         if configured <= 1 {
-            return 1;
+            return EffectiveSpeculativeDepth {
+                configured_depth: 1,
+                effective_depth: 1,
+                clamp_reason: None,
+            };
         }
         // Bound speculative concurrency under the host load governor so CPU
         // or memory pressure never spawns parallel scratch verifications.
         if self.is_load_shedding() {
-            return 1;
+            return EffectiveSpeculativeDepth {
+                configured_depth: configured,
+                effective_depth: 1,
+                clamp_reason: Some(
+                    "Host load governor shedding active (clamped to depth 1)".to_string(),
+                ),
+            };
         }
         // Bound speculative scratch worktrees under LOW_DISK_FLOOR.
         if let crate::sysload::Reading::Value(free) =
             crate::engine::cow_clone::read_free(self.effective_free_space(), repo)
         {
             if free < crate::sysload::LOW_DISK_FLOOR {
-                return 1;
+                return EffectiveSpeculativeDepth {
+                    configured_depth: configured,
+                    effective_depth: 1,
+                    clamp_reason: Some(
+                        "Free disk below LOW_DISK_FLOOR (clamped to depth 1)".to_string(),
+                    ),
+                };
             }
         }
-        configured
+        EffectiveSpeculativeDepth {
+            configured_depth: configured,
+            effective_depth: configured,
+            clamp_reason: None,
+        }
+    }
+
+    /// Computes the active speculative merge-train depth for `(repo,
+    /// target_branch)`, combining resolved host/repository config with host
+    /// load governor shedding and `LOW_DISK_FLOOR` headroom.
+    pub fn effective_speculative_depth(&self, repo: &Path, target_branch: &str) -> usize {
+        self.effective_speculative_depth_with_reason(repo, target_branch)
+            .effective_depth
     }
 
     fn run_lane(registry: RegistryRef, lane: Arc<Lane>) {
@@ -3036,6 +3412,25 @@ impl LandQueueRegistry {
 
         if !tip_matches {
             // Front tip moved unexpectedly — invalidate downstream slots and rebuild cleanly.
+            let branches: Vec<String> = batch.iter().map(|e| e.req.branch.clone()).collect();
+            self.emit_train_transition(
+                &lane.key,
+                &repo,
+                "invalidation",
+                true,
+                vec![LandQueueTrainSlot {
+                    slot_index: 0,
+                    branches,
+                    state: "invalidated".to_string(),
+                    base_tip: Some(base_tip),
+                    candidate_tip: None,
+                }],
+                0,
+                1,
+                0,
+                0,
+                0,
+            );
             drop(prepared);
             pipeline.abort_and_drain(lane);
             return self.execute_batch_with_speculation(reg_ref, lane, batch, 0, 1, pipeline);
@@ -3061,6 +3456,26 @@ impl LandQueueRegistry {
                 let quarantine_runs = 1usize;
                 let cas_attempts = 1usize;
                 let speculative_hits = 1usize;
+                let slot_branches: Vec<String> =
+                    batch.iter().map(|e| e.req.branch.clone()).collect();
+                self.emit_train_transition(
+                    &lane.key,
+                    &repo,
+                    "speculative_hit",
+                    true,
+                    vec![LandQueueTrainSlot {
+                        slot_index: 0,
+                        branches: slot_branches.clone(),
+                        state: "speculative_hit".to_string(),
+                        base_tip: Some(base_tip.clone()),
+                        candidate_tip: Some(ready.cur_tip.clone()),
+                    }],
+                    speculative_hits,
+                    0,
+                    0,
+                    ready.tree_verify_cache_hits,
+                    0,
+                );
 
                 let mut finalized_set: HashSet<usize> = HashSet::new();
                 for (orig_idx, step_res) in &ready.steps {
@@ -3154,6 +3569,24 @@ impl LandQueueRegistry {
 
                 if ready.quarantine.pack_and_migrate().is_err() {
                     drop(ready.quarantine);
+                    self.emit_train_transition(
+                        &lane.key,
+                        &repo,
+                        "invalidation",
+                        true,
+                        vec![LandQueueTrainSlot {
+                            slot_index: 0,
+                            branches: slot_branches,
+                            state: "invalidated".to_string(),
+                            base_tip: Some(base_tip),
+                            candidate_tip: Some(ready.cur_tip),
+                        }],
+                        0,
+                        1,
+                        0,
+                        ready.tree_verify_cache_hits,
+                        0,
+                    );
                     pipeline.abort_and_drain(lane);
                     return self
                         .execute_batch_with_speculation(reg_ref, lane, batch, 0, 1, pipeline);
@@ -3239,6 +3672,24 @@ impl LandQueueRegistry {
                             final_outcomes[orig_idx] = Some(res);
                         }
                         let empty_auto_resolved: HashSet<usize> = HashSet::new();
+                        self.emit_train_transition(
+                            &lane.key,
+                            &repo,
+                            "published",
+                            false,
+                            vec![LandQueueTrainSlot {
+                                slot_index: 0,
+                                branches: slot_branches,
+                                state: "published".to_string(),
+                                base_tip: Some(base_tip),
+                                candidate_tip: Some(ready.cur_tip.clone()),
+                            }],
+                            speculative_hits,
+                            0,
+                            0,
+                            ready.tree_verify_cache_hits,
+                            cas_attempts,
+                        );
                         deliver_batch_outcomes(
                             &repo,
                             &lane.key.target_branch,
@@ -3262,6 +3713,24 @@ impl LandQueueRegistry {
                     PublishOutcome::LostCas(_)
                     | PublishOutcome::Rejected(_)
                     | PublishOutcome::Failed(_) => {
+                        self.emit_train_transition(
+                            &lane.key,
+                            &repo,
+                            "invalidation",
+                            true,
+                            vec![LandQueueTrainSlot {
+                                slot_index: 0,
+                                branches: slot_branches,
+                                state: "invalidated".to_string(),
+                                base_tip: Some(base_tip),
+                                candidate_tip: Some(ready.cur_tip),
+                            }],
+                            0,
+                            1,
+                            0,
+                            ready.tree_verify_cache_hits,
+                            cas_attempts,
+                        );
                         pipeline.abort_and_drain(lane);
                         self.execute_batch_with_speculation(reg_ref, lane, batch, 0, 1, pipeline)
                     }
@@ -3328,12 +3797,52 @@ impl LandQueueRegistry {
         let mut front_succeeded_cleanly = false;
         #[cfg(feature = "research-speculative-train")]
         let mut front_published_tip: Option<String> = None;
+        let depth_info = self.effective_speculative_depth_with_reason(&repo, &key.target_branch);
         #[cfg(feature = "research-speculative-train")]
-        let allow_speculation = self.effective_speculative_depth(&repo, &key.target_branch) > 1
+        let allow_speculation = depth_info.effective_depth > 1
             && !pipeline.has_reclaimed()
             && !batch
                 .iter()
                 .any(|e| e.req.branch_wide_ticket || !e.req.hot_files.is_empty());
+        let batch_branches: Vec<String> = batch.iter().map(|e| e.req.branch.clone()).collect();
+        self.emit_train_transition(
+            key,
+            &repo,
+            "slot_queued",
+            true,
+            vec![LandQueueTrainSlot {
+                slot_index: 0,
+                branches: batch_branches.clone(),
+                state: "queued".to_string(),
+                base_tip: None,
+                candidate_tip: None,
+            }],
+            speculative_hits,
+            train_invalidations,
+            bisection_steps,
+            tree_verify_cache_hits,
+            cas_attempts,
+        );
+        if depth_info.clamp_reason.is_some() {
+            self.emit_train_transition(
+                key,
+                &repo,
+                "governor_clamp",
+                true,
+                vec![LandQueueTrainSlot {
+                    slot_index: 0,
+                    branches: batch_branches.clone(),
+                    state: "queued".to_string(),
+                    base_tip: None,
+                    candidate_tip: None,
+                }],
+                speculative_hits,
+                train_invalidations,
+                bisection_steps,
+                tree_verify_cache_hits,
+                cas_attempts,
+            );
+        }
 
         while !remaining_all.is_empty() {
             remaining_all.retain(|&idx| {
@@ -3697,6 +4206,29 @@ impl LandQueueRegistry {
                     if !allow_speculation {
                         Self::arm_speculation(reg_ref, lane, &repo, &tip, &attempt.cur_tip);
                     }
+                    let member_branches: Vec<String> = attempt
+                        .members
+                        .iter()
+                        .map(|&idx| batch[idx].req.branch.clone())
+                        .collect();
+                    self.emit_train_transition(
+                        key,
+                        &repo,
+                        "pre_verifying",
+                        true,
+                        vec![LandQueueTrainSlot {
+                            slot_index: 0,
+                            branches: member_branches.clone(),
+                            state: "pre_verifying".to_string(),
+                            base_tip: Some(tip.clone()),
+                            candidate_tip: Some(attempt.cur_tip.clone()),
+                        }],
+                        speculative_hits,
+                        train_invalidations,
+                        bisection_steps,
+                        tree_verify_cache_hits,
+                        cas_attempts,
+                    );
                     match self.verify_or_reuse_cached_tree(
                         &repo,
                         &key.target_branch,
@@ -3763,6 +4295,7 @@ impl LandQueueRegistry {
                                     &mut final_outcomes,
                                 );
                             } else {
+                                let prev_steps = bisection_steps;
                                 bisect_or_fail_sub_batch(
                                     &sub,
                                     &attempt.members,
@@ -3784,6 +4317,26 @@ impl LandQueueRegistry {
                                     &mut final_outcomes,
                                     &mut pending,
                                 );
+                                if bisection_steps > prev_steps {
+                                    self.emit_train_transition(
+                                        key,
+                                        &repo,
+                                        "bisection_split",
+                                        true,
+                                        vec![LandQueueTrainSlot {
+                                            slot_index: 0,
+                                            branches: member_branches,
+                                            state: "bisecting".to_string(),
+                                            base_tip: Some(tip.clone()),
+                                            candidate_tip: Some(attempt.cur_tip.clone()),
+                                        }],
+                                        speculative_hits,
+                                        train_invalidations,
+                                        bisection_steps,
+                                        tree_verify_cache_hits,
+                                        cas_attempts,
+                                    );
+                                }
                             }
                             continue;
                         }
@@ -3913,6 +4466,30 @@ impl LandQueueRegistry {
                         green_ref_note,
                     } => {
                         disarm_speculation(lane, false);
+                        let published_branches: Vec<String> = attempt
+                            .members
+                            .iter()
+                            .map(|&idx| batch[idx].req.branch.clone())
+                            .collect();
+                        self.emit_train_transition(
+                            key,
+                            &repo,
+                            "published",
+                            !remaining_all.is_empty()
+                                && (!pending.is_empty() || !planned_groups.is_empty()),
+                            vec![LandQueueTrainSlot {
+                                slot_index: 0,
+                                branches: published_branches,
+                                state: "published".to_string(),
+                                base_tip: Some(tip.clone()),
+                                candidate_tip: Some(attempt.cur_tip.clone()),
+                            }],
+                            speculative_hits,
+                            train_invalidations,
+                            bisection_steps,
+                            tree_verify_cache_hits,
+                            cas_attempts,
+                        );
                         let narrowed_note = self.apply_post_publish_narrowed_ref(
                             &repo,
                             &key.target_branch,
@@ -4375,6 +4952,29 @@ impl LandQueueRegistry {
                     prepared: SpeculativePrepOutcome::NeedsFullExecution,
                 });
             }
+            let spec_branches: Vec<String> = attempt
+                .members
+                .iter()
+                .map(|&idx| batch[idx].req.branch.clone())
+                .collect();
+            self.emit_train_transition(
+                &lane.key,
+                &repo,
+                "pre_verifying",
+                true,
+                vec![LandQueueTrainSlot {
+                    slot_index,
+                    branches: spec_branches,
+                    state: "pre_verifying".to_string(),
+                    base_tip: Some(spec_base_tip.to_string()),
+                    candidate_tip: Some(attempt.cur_tip.clone()),
+                }],
+                0,
+                0,
+                0,
+                tree_verify_cache_hits,
+                0,
+            );
             let policy = self
                 .config
                 .resolve_verification_policy(&repo, &lane.key.target_branch);
@@ -6825,6 +7425,26 @@ impl SpeculativeTrainPipeline {
                     self.try_top_up_from_tail(reg_ref, lane, repo, &spec);
                     BatchExecutionNext::PromotedSpeculative(Box::new(spec))
                 } else {
+                    let invalidated_branches: Vec<String> =
+                        spec.batch.iter().map(|e| e.req.branch.clone()).collect();
+                    reg_ref.emit_train_transition(
+                        &lane.key,
+                        repo,
+                        "invalidation",
+                        true,
+                        vec![LandQueueTrainSlot {
+                            slot_index: 1,
+                            branches: invalidated_branches,
+                            state: "invalidated".to_string(),
+                            base_tip: Some(spec.base_tip.clone()),
+                            candidate_tip: None,
+                        }],
+                        0,
+                        1,
+                        0,
+                        0,
+                        0,
+                    );
                     crate::engine::research_runtime::on_land_queue_speculative_event(
                         repo,
                         "land_queue.speculative_train",
@@ -18866,6 +19486,158 @@ qa = "require_full_suite"
             .success;
         assert!(!b2_on_main, "canceled slot 1 file must not land on main");
         assert_eq!(git(repo, &["show", "main:inv_3.txt"]), "three");
+    }
+
+    #[test]
+    fn headless_registry_with_noop_and_recording_event_sinks_emits_transitions_and_snapshots() {
+        struct RecordingSink {
+            events: Mutex<Vec<LandQueueTrainEvent>>,
+        }
+        impl TrainEventSink for RecordingSink {
+            fn emit(&self, event: LandQueueTrainEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+        }
+
+        let dir = init_repo();
+        let repo = dir.path().to_path_buf();
+        let oid1 = make_branch_commit(&repo, "sink-b1", "s1.txt", "1\n", "main");
+        let oid2 = make_branch_commit(&repo, "sink-b2", "s2.txt", "2\n", "main");
+
+        // 1. Headless NoopTrainEventSink works without any Tauri runtime.
+        let noop_reg = Arc::new(
+            LandQueueRegistry::with_verifier(
+                LandQueueConfig {
+                    initial_max_size: 2,
+                    window: Duration::from_millis(5),
+                    ..LandQueueConfig::default()
+                },
+                passing_scratch_verifier(),
+            )
+            .with_event_sink(Arc::new(NoopTrainEventSink)),
+        );
+        let res1 = noop_reg
+            .submit(LandRequest::new(repo.clone(), "sink-b1", "main", oid1))
+            .expect("noop sink submit succeeds");
+        assert_eq!(res1.target_branch, "main");
+        assert!(res1.telemetry.cas_attempts >= 1);
+
+        // 2. RecordingSink receives slot_queued + published transitions and populates status_snapshot.
+        let recorder = Arc::new(RecordingSink {
+            events: Mutex::new(Vec::new()),
+        });
+        let rec_reg = Arc::new(
+            LandQueueRegistry::with_verifier(
+                LandQueueConfig {
+                    initial_max_size: 2,
+                    window: Duration::from_millis(5),
+                    ..LandQueueConfig::default()
+                },
+                passing_scratch_verifier(),
+            )
+            .with_event_sink(recorder.clone())
+            .with_event_throttle(Duration::ZERO),
+        );
+        let res2 = rec_reg
+            .submit(LandRequest::new(repo.clone(), "sink-b2", "main", oid2))
+            .expect("recording sink submit succeeds");
+        assert!(res2.telemetry.cas_attempts >= 1);
+
+        let events = recorder.events.lock().unwrap().clone();
+        assert!(
+            events.iter().any(|e| e.transition == "slot_queued"),
+            "expected slot_queued event, got {:?}",
+            events.iter().map(|e| &e.transition).collect::<Vec<_>>()
+        );
+        assert!(
+            events.iter().any(|e| e.transition == "published"),
+            "expected published event, got {:?}",
+            events.iter().map(|e| &e.transition).collect::<Vec<_>>()
+        );
+
+        let snap = rec_reg.status_snapshot(&repo, Some("main"));
+        assert_eq!(snap.target_branch, "main");
+        assert_eq!(snap.transition, "published");
+        assert_eq!(snap.post_land_restack_mode, "suggest");
+        assert!(snap.cas_attempts >= 1);
+        assert!(snap.effective_depth >= 1);
+    }
+
+    #[test]
+    fn governor_clamp_reason_and_post_land_restack_mode_resolution() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial).set(
+            crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
+            "1",
+        );
+        // Without the feature speculation is off, so there is nothing to clamp
+        // and no reason to report.
+        let assert_clamp_reason = |reason: Option<&str>, expected: &str| {
+            if cfg!(feature = "research-speculative-train") {
+                assert!(
+                    reason.unwrap_or_default().contains(expected),
+                    "expected {expected} clamp reason, got {reason:?}"
+                );
+            } else {
+                assert_eq!(reason, None);
+            }
+        };
+        let dir = init_repo();
+        let repo = dir.path();
+
+        // Disk low-space floor clamps depth to 1 with explicit reason.
+        let reg = LandQueueRegistry::new(LandQueueConfig {
+            speculative_train_enabled: true,
+            speculative_train_depth: 3,
+            ..LandQueueConfig::default()
+        })
+        .with_free_space(|_| crate::sysload::Reading::Value(0))
+        .with_shed_override(|| crate::sysload::Shed {
+            background: false,
+            reactive: false,
+            cause: None,
+        });
+        let eff = reg.effective_speculative_depth_with_reason(repo, "main");
+        assert_eq!(eff.effective_depth, 1);
+        assert_clamp_reason(eff.clamp_reason.as_deref(), "LOW_DISK_FLOOR");
+
+        // Host load governor shedding clamps depth to 1 with explicit reason.
+        let shed_reg = LandQueueRegistry::new(LandQueueConfig {
+            speculative_train_enabled: true,
+            speculative_train_depth: 3,
+            ..LandQueueConfig::default()
+        })
+        .with_shed_override(|| crate::sysload::Shed {
+            background: true,
+            reactive: false,
+            cause: None,
+        });
+        let shed_eff = shed_reg.effective_speculative_depth_with_reason(repo, "main");
+        assert_eq!(shed_eff.effective_depth, 1);
+        assert_clamp_reason(shed_eff.clamp_reason.as_deref(), "governor");
+
+        // Default post_land_restack mode is Suggest.
+        assert_eq!(
+            reg.resolve_post_land_restack_mode(repo),
+            PostLandRestackMode::Suggest
+        );
+        // Configured Auto / Off mode is respected when no repo override conflicts.
+        let auto_reg = LandQueueRegistry::new(LandQueueConfig {
+            post_land_restack: PostLandRestackMode::Auto,
+            ..LandQueueConfig::default()
+        });
+        assert_eq!(
+            auto_reg.resolve_post_land_restack_mode(repo),
+            PostLandRestackMode::Auto
+        );
+        let off_reg = LandQueueRegistry::new(LandQueueConfig {
+            post_land_restack: PostLandRestackMode::Off,
+            ..LandQueueConfig::default()
+        });
+        assert_eq!(
+            off_reg.resolve_post_land_restack_mode(repo),
+            PostLandRestackMode::Off
+        );
     }
 
     #[test]
