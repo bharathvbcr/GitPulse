@@ -91,6 +91,7 @@
   import { openInDefaultApp, revealInFileManager } from "../../desktop/openInShell";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
   import { askConfirm, askText } from "../../stores/modalStore";
+  import { invoke } from "../../ipc/invoke";
   import { reportFailure } from "../../stores/mutationOutcome";
   import type { MutationTarget } from "../../repos/storeTypes";
   import { describeDelete, isAtOrUnder, remapPath } from "../../files/fileOps";
@@ -1090,6 +1091,45 @@
 
   // File operations
   /**
+   * Where a create, move or delete from this panel runs: the repository the
+   * panel is SHOWING. A panel over another worktree (`repoPath` override) names
+   * that checkout outright, because the same relative path in the repository
+   * in front is a different file; otherwise the tab in front, held as a
+   * target across the prompt.
+   */
+  type MutationScope = { repo: string; target: MutationTarget | null; repoPath: string | null };
+
+  function mutationScope(): MutationScope | null {
+    if (isOverrideRepo) return repoPath ? { repo: repoPath, target: null, repoPath } : null;
+    const repo = $repoStore.currentPath;
+    const target = repoStore.captureTarget();
+    return repo && target ? { repo, target, repoPath: null } : null;
+  }
+
+  /** Whether the panel still shows the repository `scope` was taken for. */
+  function stillShowing(scope: MutationScope): boolean {
+    return scope.repoPath !== null
+      ? isOverrideRepo && repoPath === scope.repoPath
+      : !isOverrideRepo && scope.repo === $repoStore.currentPath;
+  }
+
+  /**
+   * The untracked paths of a worktree shown by override, read from that
+   * worktree: the store's statuses describe the repository in front, and a
+   * delete confirmation built from them would call an untracked file
+   * restorable. Null when the read failed, which the caller treats as "do not
+   * delete".
+   */
+  async function untrackedIn(repo: string): Promise<Set<string> | null> {
+    try {
+      const shown = await invoke<FileStatus[]>("cmd_get_status", { repoPath: repo });
+      return new Set(shown.filter((s) => isUntrackedStatusCode(s.status_code)).map((s) => s.path));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Asks for a name and creates the empty file `toPath(name)` through the
    * create-only command, which never replaces anything. A name the listing
    * already holds is refused in the dialog; one the listing has not shown but
@@ -1098,8 +1138,7 @@
    * path, or null when cancelled or failed.
    */
   async function promptAndCreate(
-    repo: string,
-    target: MutationTarget,
+    scope: MutationScope,
     parentDir: string,
     prompt: { title: string; message: string; placeholder: string; confirmLabel: string },
     toPath: (name: string) => string,
@@ -1114,9 +1153,9 @@
         validate: (value) => newPathProblem(value, parentDir, withAncestors(listedPaths)),
       });
       if (!name?.trim()) return null;
-      if (repo !== $repoStore.currentPath) return null;
+      if (!stillShowing(scope)) return null;
       const path = toPath(name.trim());
-      const outcome = await repoStore.createFile(path, target);
+      const outcome = await repoStore.createFile(path, scope.target, scope.repoPath);
       if (outcome.ok) return path;
       const typedError = readFileWriteError(outcome.cause);
       // `surfaced` false: the store judged it the expected refusal for this path.
@@ -1132,13 +1171,12 @@
 
   async function createNewFile(parentDir: string = "") {
     closeContextMenu();
-    const repo = $repoStore.currentPath;
     // The repository the prompt is raised for, held across it.
-    const target = repoStore.captureTarget();
-    if (!repo || !target) return;
+    const scope = mutationScope();
+    if (!scope) return;
+    const repo = scope.repo;
     const created = await promptAndCreate(
-      repo,
-      target,
+      scope,
       parentDir,
       {
         title: "New file",
@@ -1155,13 +1193,12 @@
 
   async function createNewFolder(parentDir: string = "") {
     closeContextMenu();
-    const repo = $repoStore.currentPath;
     // The repository the prompt is raised for, held across it.
-    const target = repoStore.captureTarget();
-    if (!repo || !target) return;
+    const scope = mutationScope();
+    if (!scope) return;
+    const repo = scope.repo;
     const created = await promptAndCreate(
-      repo,
-      target,
+      scope,
       parentDir,
       {
         title: "New folder",
@@ -1182,9 +1219,9 @@
    */
   async function movePath(row: FileRow) {
     closeContextMenu();
-    const repo = $repoStore.currentPath;
-    const target = repoStore.captureTarget();
-    if (!repo || !target) return;
+    const scope = mutationScope();
+    if (!scope) return;
+    const repo = scope.repo;
     const answer = await askText({
       title: row.kind === "dir" ? "Rename or move folder" : "Rename or move file",
       message: `New repository-relative path for ${row.path}`,
@@ -1193,12 +1230,14 @@
     });
     const to = answer?.trim().replace(/\/+$/, "");
     if (!to || to === row.path) return;
-    const moved = await repoStore.movePath(row.path, to, target);
+    const moved = await repoStore.movePath(row.path, to, scope.target, scope.repoPath);
     if (!reportFailure(moved, "Couldn't move it")) return;
     // The mutation ran in the repository asked about; what follows reads the
-    // one in front.
-    if (repo !== $repoStore.currentPath) return;
-    const selected = $repoStore.selectedFilePath;
+    // one this panel shows now.
+    if (!stillShowing(scope)) return;
+    // The store's selection belongs to the repository in front, not to a
+    // worktree shown by override.
+    const selected = scope.repoPath === null ? $repoStore.selectedFilePath : null;
     await loadFiles(repo, true);
     if (row.kind === "file") chooseFile(to);
     else if (selected && isAtOrUnder(selected, row.path)) chooseFile(remapPath(selected, row.path, to));
@@ -1211,24 +1250,38 @@
    */
   async function deletePath(row: FileRow) {
     closeContextMenu();
-    const repo = $repoStore.currentPath;
-    const target = repoStore.captureTarget();
-    if (!repo || !target) return;
+    const scope = mutationScope();
+    if (!scope) return;
+    const repo = scope.repo;
     const untracked = new Set(
       $repoStore.statuses.filter((s) => isUntrackedStatusCode(s.status_code)).map((s) => s.path),
     );
+    // That set is the repository in front. A worktree shown by override is
+    // asked for its own, and nothing is deleted when it cannot say: an
+    // untracked file is removed with `git clean`, which cannot be undone.
+    const lostForGood = scope.repoPath === null ? untracked : await untrackedIn(repo);
+    if (!lostForGood) {
+      reportFailure(
+        { ok: false, error: "Its status could not be read, so nothing was deleted.", surfaced: false },
+        "Couldn't delete it",
+      );
+      return;
+    }
+    if (!stillShowing(scope)) return;
     const confirmed = await askConfirm({
       title: row.kind === "dir" ? "Delete folder" : "Delete file",
-      message: describeDelete(row.path, row.kind === "dir" ? "dir" : "file", files, untracked),
+      message: describeDelete(row.path, row.kind === "dir" ? "dir" : "file", files, lostForGood),
       confirmLabel: "Delete",
       destructive: true,
     });
-    if (!confirmed || repo !== $repoStore.currentPath) return;
-    const deleted = await repoStore.deletePath(row.path, target);
+    if (!confirmed || !stillShowing(scope)) return;
+    const deleted = await repoStore.deletePath(row.path, scope.target, scope.repoPath);
     if (!reportFailure(deleted, "Couldn't delete it")) return;
-    if (repo !== $repoStore.currentPath) return;
+    if (!stillShowing(scope)) return;
     const outcome = deleted.output;
-    const selected = $repoStore.selectedFilePath;
+    // The store's selection belongs to the repository in front, not to a
+    // worktree shown by override.
+    const selected = scope.repoPath === null ? $repoStore.selectedFilePath : null;
     if (selected && isAtOrUnder(selected, row.path) && typeof onSelectFile !== "function") {
       repoStore.selectFilePath(null);
     }
@@ -1240,16 +1293,21 @@
 
   async function stageFile(path: string) {
     closeContextMenu();
+    // The store's index actions run on the repository in front; a worktree
+    // shown by override offers none of them.
+    if (isOverrideRepo) return;
     return await repoStore.stageFile(path);
   }
 
   async function unstageFile(path: string) {
     closeContextMenu();
+    if (isOverrideRepo) return;
     return await repoStore.unstageFile(path);
   }
 
   async function discardFile(path: string) {
     closeContextMenu();
+    if (isOverrideRepo) return;
     // The repository this file belongs to, held across the confirm.
     const target = repoStore.captureTarget();
     const confirmed = await askConfirm({
