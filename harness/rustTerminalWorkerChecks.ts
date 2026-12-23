@@ -294,6 +294,28 @@ export async function workerChecks(host: HTMLElement, report: Check, note: (seen
     check("a worker that crashes takes only its own terminals with it, and the next terminal is drawn by a new one", () => hit.length > 0 && hit.length <= 4 && hit.includes(all.at(-1)!) && still.length === 0 && late.failures.length === 0, () => ({ hit: hit.map(({ term, failures }) => [term.id, failures.join()]), still, late: late.failures }));
     close([...all, late]);
   }
+  {
+    // Opened until one is the first of a new worker: that one has places left, and no other has.
+    const all: Opened[] = [];
+    for (const before = started.length; started.length === before;) all.push(open(host));
+    const stalled = all.at(-1)!;
+    await standing(all);
+    let silent = false;
+    stalled.term.onSlow((slow) => { silent = slow; });
+    started.at(-1)!.postMessage("stall");
+    void written(stalled.term, "behind the work");
+    await until(() => silent);
+    const seen = silent;
+    const late = open(host);
+    const still = await standing([late]);
+    const meanwhile = silent;
+    check("a terminal opened while a worker does not answer is drawn by another one, at once", () => seen && meanwhile && still.length === 0, () => ({ seen, meanwhile, still }));
+    await until(() => !silent);
+    all.push(late, open(host));
+    const after = await standing(all);
+    check("and the worker that did not answer goes on, with all its terminals", () => !silent && after.length === 0, () => ({ silent, after }));
+    close(all);
+  }
   window.Worker = PageWorker;
 
   {

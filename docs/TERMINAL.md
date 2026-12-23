@@ -475,7 +475,7 @@ terminals opened later get xterm.js until the window is reloaded:
 
 - never a word since it was started: given up after 4 seconds. Nothing is lost;
 - silent for 3 seconds after it had worked: the terminal says so and offers
-  **Switch engine**;
+  **Switch engine**. A terminal opened meanwhile gets another worker;
 - silent for 15 seconds: given up.
 
 A terminal whose WebGL context is taken away and does not come back within 5 seconds

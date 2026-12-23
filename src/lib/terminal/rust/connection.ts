@@ -62,14 +62,19 @@ class Crew {
   private given = 0;
   private worker: Worker | null = null;
   private ended = false;
+  /** It worked, and has not answered for a while. The watch never says so of one that is still starting. */
+  private silent = false;
   private readonly watch = createAnswerWatch({
     ask: () => this.worker?.postMessage({ t: "ping", id: null } satisfies ToWorker),
-    slow: (slow) => this.tell((id) => ({ t: "slow", id, slow })),
+    slow: (slow) => { this.silent = slow; this.tell((id) => ({ t: "slow", id, slow })); },
     stuck: (ms) => this.die(`it did not answer for ${Math.round(ms / 1000)} seconds`),
     hidden: () => document.hidden,
   });
 
   get hasPlace() { return this.given < TERMINALS_PER_WORKER; }
+
+  /** Whether the next terminal may have one. In a worker that does not answer it would stay blank, and not know why. */
+  get takesMore() { return this.hasPlace && !this.silent; }
 
   take(id: number) {
     this.given += 1;
@@ -141,7 +146,7 @@ class Crew {
 export function giveUpRustEngine(id: number) { places.get(id)?.die("it was not answering, and you switched"); }
 
 function takePlace(id: number) {
-  const crew = [...crews].find((one) => one.hasPlace) ?? new Crew();
+  const crew = [...crews].find((one) => one.takesMore) ?? new Crew();
   crews.add(crew);
   crew.take(id);
   places.set(id, crew);

@@ -7,10 +7,13 @@
  *  - `hang`: once told, the next frame never returns;
  *  - `mute`: loading the module never returns;
  *  - `refused`: the module may not be compiled.
+ *
+ * Told `"stall"`, whatever `loss` says, the worker is busy for eight seconds and then goes on.
  */
 const how = new URL(location.href).searchParams.get("loss");
 let told = false;
 addEventListener("message", (event) => { if (event.data === "lose") told = true; });
+addEventListener("message", (event) => { if (event.data === "stall") for (const end = performance.now() + 8_000; performance.now() < end;); });
 const forever = () => { for (;;); };
 
 type Export = (...args: number[]) => number;

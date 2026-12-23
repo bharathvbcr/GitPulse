@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FromWorker, ToWorker } from "./protocol";
-import { START_STEPS, STUCK_STEPS, WATCH_STEP_MS } from "./answerWatch";
+import { SLOW_STEPS, START_STEPS, STUCK_STEPS, WATCH_STEP_MS } from "./answerWatch";
 
 /** What the page sees of a worker. `answers` is how this one treats a message. */
 class FakeWorker {
@@ -177,6 +177,54 @@ describe("more terminals than one worker can draw", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(got()).toEqual([[1, 2, 3, 4], [5, 6, 5, 7, 8], [9]]);
     expect([failed(), refusal()]).toEqual([[1, 2, 3, 4], null]);
+  });
+
+  it("get no place in a worker that is silent, and its places again once it answers", async () => {
+    const { open, port, got, failed } = await many(2);
+    const answers = FakeWorker.answers;
+    // The first one is in the middle of something; what it is sent is not read.
+    FakeWorker.answers = (worker, message) => { if (worker !== FakeWorker.made[0]) answers(worker, message); };
+    port.post(clear(1));
+    await vi.advanceTimersByTimeAsync((SLOW_STEPS + 2) * WATCH_STEP_MS);
+    open(3);
+    open(4);
+    expect(got()).toEqual([[1, 2], [3, 4]]);
+    FakeWorker.answers = answers;
+    FakeWorker.made[0].say({ t: "pong", id: null });
+    open(5);
+    expect(got()).toEqual([[1, 2, 5], [3, 4]]);
+    expect(failed()).toEqual([]);
+  });
+
+  it("share a worker that is still starting, also one that takes long", async () => {
+    const { open, failed } = await many(0);
+    FakeWorker.answers = () => {};
+    open(1);
+    open(2);
+    // As long as a start may take.
+    await vi.advanceTimersByTimeAsync((START_STEPS - 1) * WATCH_STEP_MS);
+    open(3);
+    open(4);
+    expect(FakeWorker.made).toHaveLength(1);
+    FakeWorker.answers = healthy;
+    // Up at last, it reads what has been waiting: the question too.
+    FakeWorker.made[0].say({ t: "ready" });
+    FakeWorker.made[0].say({ t: "pong", id: null });
+    await vi.advanceTimersByTimeAsync(TOO_LONG);
+    expect([FakeWorker.made.length, failed()]).toEqual([1, []]);
+  });
+
+  it("are told, and only they, when a further worker does not start; the next one gets another", async () => {
+    const { open, failed, refusal } = await many(4);
+    const answers = FakeWorker.answers;
+    FakeWorker.answers = (worker, message) => { if (worker === FakeWorker.made[0]) answers(worker, message); };
+    open(5);
+    await vi.advanceTimersByTimeAsync(TOO_LONG);
+    expect([failed(), refusal()]).toEqual([[5], null]);
+    FakeWorker.answers = answers;
+    open(6);
+    await vi.advanceTimersByTimeAsync(TOO_LONG);
+    expect([failed(), FakeWorker.made.map((worker) => worker.terminated)]).toEqual([[5], [false, true, false]]);
   });
 
   it("get no more workers after three that failed", async () => {
