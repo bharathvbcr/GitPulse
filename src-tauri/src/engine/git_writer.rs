@@ -5619,6 +5619,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
         }
         let argv = Self::restore_file_from_commit_argv(commit_id, file_path, parent)?;
+        crate::engine::restore_loss::require_source(&repo, commit_id, parent, file_path)?;
         let loss = crate::engine::restore_loss::check(&repo, file_path)?;
         if let Some(loss) = loss.filter(|loss| confirmed != Some(loss.token.as_str())) {
             return Ok(Some(loss));
