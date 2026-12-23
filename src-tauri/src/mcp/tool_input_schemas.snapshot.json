@@ -16,8 +16,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "repo_path": {
@@ -64,8 +64,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "paths": {
@@ -182,8 +182,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -264,8 +264,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "path": {
@@ -319,8 +319,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -365,8 +365,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "repo_path": {
@@ -538,8 +538,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {

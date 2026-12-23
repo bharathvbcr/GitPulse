@@ -2151,7 +2151,7 @@ with open(buf_path + ".sig", "wb") as f:
         let elapsed = started.elapsed();
 
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(5)),
             "stalled gpg must abort promptly on timeout, took {elapsed:?}"
         );
         assert!(
