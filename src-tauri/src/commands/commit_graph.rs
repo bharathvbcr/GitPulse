@@ -1714,7 +1714,7 @@ pub(super) fn stack_hierarchy(
                     // as is known. This history can be what was missing: with it, that
                     // branch may turn out to be below. The tree has it from here on,
                     // so there is nothing left to search.
-                    let below_it = &chain[..chain.len() - 1];
+                    let below_it = chain.split_last().map_or(&[][..], |(_, below)| below);
                     if !below_it.iter().any(|commit| passed.contains(commit)) {
                         continue;
                     }
