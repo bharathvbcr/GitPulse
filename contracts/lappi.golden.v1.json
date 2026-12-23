@@ -29,7 +29,6 @@
     "admission": "not_admitted",
     "store_relative_to_home": "Library/Application Support/Lappi/heldout/caller-records",
     "held_out_markers": ["heldout", "held_out", "held-out"],
-    "store_file_extension": ".jsonl",
     "max_record_bytes": 65536,
     "max_day_file_bytes": 33554432,
     "max_store_bytes": 268435456
@@ -258,31 +257,6 @@
         ],
         "pass_option": "pass",
         "escalate_option": "escalate"
-      },
-      "gitpulse.commit_type": {
-        "schema_version": 1,
-        "task": "gitpulse.commit_type",
-        "question": "Which conventional commit type describes this staged change?",
-        "route": "generic",
-        "slots": [
-          {
-            "name": "commit_type",
-            "type": "choice",
-            "options": [
-              "feat",
-              "fix",
-              "refactor",
-              "docs",
-              "test",
-              "chore",
-              "perf",
-              "build",
-              "ci",
-              "style",
-              "revert"
-            ]
-          }
-        ]
       }
     }
   },
@@ -439,126 +413,5 @@
         }
       }
     ]
-  },
-  "pr_triage_constants": {
-    "schema_version": 1,
-    "task": "pr.triage.v1",
-    "question": "Can this pull request diff fast-pass without full multi-persona review, or must it escalate?",
-    "decision_slot": "triage_decision",
-    "decision_slot_type": "choice",
-    "decision_options": ["pass", "escalate"],
-    "pass_decision": "pass",
-    "escalate_decision": "escalate",
-    "route": "generic",
-    "fail_closed_default": "escalate"
-  },
-  "pr_triage_request_vectors": [
-    {
-      "name": "canonical_pr_triage_v1_request",
-      "input": {
-        "repository": "owner/repo",
-        "pull_number": 42,
-        "title": "Refactor helper",
-        "description": "Small cleanup",
-        "diff": "diff --git a/a.go b/a.go\n@@ -1 +1 @@\n-a\n+b\n"
-      },
-      "record_id": "c0ffee00c0ffee00c0ffee00c0ffee00",
-      "expected_request": {
-        "schema_version": 1,
-        "task": "pr.triage.v1",
-        "context_b64": "cmVwb3NpdG9yeTogb3duZXIvcmVwbwpwdWxsX251bWJlcjogNDIKdGl0bGU6IFJlZmFjdG9yIGhlbHBlcgpkZXNjcmlwdGlvbjogU21hbGwgY2xlYW51cAoKZGlmZiAtLWdpdCBhL2EuZ28gYi9hLmdvCkBAIC0xICsxIEBACi1hCitiCg==",
-        "context_len": 133,
-        "question": "Can this pull request diff fast-pass without full multi-persona review, or must it escalate?",
-        "slots": [
-          {
-            "name": "triage_decision",
-            "type": "choice",
-            "options": ["pass", "escalate"]
-          }
-        ],
-        "route": "generic",
-        "example_id": "devcouncil:pr.triage.v1:c0ffee00c0ffee00c0ffee00c0ffee00",
-        "metadata": {}
-      }
-    }
-  ],
-  "pr_triage_reply_vectors": [
-    {
-      "name": "pr_triage_pass",
-      "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"qd-metal/lappi-pr-v1\",\"degraded\":false,\"slots\":{\"triage_decision\":{\"value\":\"pass\",\"conformal_set\":[\"pass\"],\"score\":0.96,\"noul\":false,\"degraded\":false}}}",
-      "schema_valid": true,
-      "expected_reading": "model_answered",
-      "expected_decision": "pass",
-      "expected_pass": true,
-      "expected_escalate": false,
-      "expected_reason": "",
-      "expected_backend": "qd-metal/lappi-pr-v1"
-    },
-    {
-      "name": "pr_triage_escalate",
-      "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"qd-metal/lappi-pr-v1\",\"degraded\":false,\"slots\":{\"triage_decision\":{\"value\":\"escalate\",\"conformal_set\":[\"escalate\"],\"score\":0.84,\"noul\":false,\"degraded\":false}}}",
-      "schema_valid": true,
-      "expected_reading": "model_answered",
-      "expected_decision": "escalate",
-      "expected_pass": false,
-      "expected_escalate": true,
-      "expected_reason": "model_escalated",
-      "expected_backend": "qd-metal/lappi-pr-v1"
-    },
-    {
-      "name": "pr_triage_abstained",
-      "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"qd-metal/lappi-pr-v1\",\"degraded\":false,\"slots\":{\"triage_decision\":{\"value\":null,\"conformal_set\":null,\"score\":0.12,\"noul\":true,\"degraded\":false}}}",
-      "schema_valid": true,
-      "expected_reading": "model_abstained",
-      "expected_decision": "escalate",
-      "expected_pass": false,
-      "expected_escalate": true,
-      "expected_reason": "model_abstained",
-      "expected_backend": "qd-metal/lappi-pr-v1"
-    },
-    {
-      "name": "pr_triage_degraded_pass",
-      "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"reference-deterministic-v1\",\"degraded\":true,\"slots\":{\"triage_decision\":{\"value\":\"pass\",\"conformal_set\":[\"pass\"],\"score\":0.99,\"noul\":false,\"degraded\":true}}}",
-      "schema_valid": true,
-      "expected_reading": "model_abstained",
-      "expected_decision": "escalate",
-      "expected_pass": false,
-      "expected_escalate": true,
-      "expected_reason": "model_abstained",
-      "expected_backend": "reference-deterministic-v1"
-    },
-    {
-      "name": "pr_triage_refused_calibration_entry_missing",
-      "raw_reply": "{\"status\":\"refused\",\"schema_version\":1,\"refusal\":{\"kind\":\"calibration_entry_missing\",\"slot\":\"triage_decision\",\"slot_type\":\"choice\",\"rows\":0},\"message\":\"no calibration entry\"}",
-      "schema_valid": true,
-      "expected_reading": "request_refused",
-      "expected_decision": "escalate",
-      "expected_pass": false,
-      "expected_escalate": true,
-      "expected_reason": "request_refused:calibration_entry_missing",
-      "expected_backend": ""
-    },
-    {
-      "name": "pr_triage_backend_error_deadline_exceeded",
-      "raw_reply": "{\"status\":\"error\",\"schema_version\":1,\"error\":{\"kind\":\"deadline_exceeded\",\"limit_ms\":5000},\"message\":\"deadline exceeded\"}",
-      "schema_valid": true,
-      "expected_reading": "backend_failed",
-      "expected_decision": "escalate",
-      "expected_pass": false,
-      "expected_escalate": true,
-      "expected_reason": "backend_failed:deadline_exceeded",
-      "expected_backend": ""
-    },
-    {
-      "name": "pr_triage_unparseable_unknown_choice",
-      "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"qd-metal/lappi-pr-v1\",\"degraded\":false,\"slots\":{\"triage_decision\":{\"value\":\"approve\",\"conformal_set\":null,\"score\":0.9,\"noul\":false,\"degraded\":false}}}",
-      "schema_valid": false,
-      "expected_reading": "unavailable",
-      "expected_decision": "escalate",
-      "expected_pass": false,
-      "expected_escalate": true,
-      "expected_reason": "unavailable:reply_unparseable",
-      "expected_backend": ""
-    }
-  ]
+  }
 }

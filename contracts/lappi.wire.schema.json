@@ -149,55 +149,9 @@
         }
       }
     },
-    "task_gitpulse_commit_type": {
-      "type": "object",
-      "description": "Task-specific contract for gitpulse.commit_type (mirrors tasks.schema.json).",
-      "properties": {
-        "schema_version": { "type": "integer", "const": 1 },
-        "task": { "type": "string", "const": "gitpulse.commit_type" },
-        "question": {
-          "type": "string",
-          "const": "Which conventional commit type describes this staged change?"
-        },
-        "route": { "type": "string", "const": "generic" },
-        "slots": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 1,
-          "prefixItems": [
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["name", "type", "options"],
-              "properties": {
-                "name": { "type": "string", "const": "commit_type" },
-                "type": { "type": "string", "const": "choice" },
-                "options": {
-                  "type": "array",
-                  "const": [
-                    "feat",
-                    "fix",
-                    "refactor",
-                    "docs",
-                    "test",
-                    "chore",
-                    "perf",
-                    "build",
-                    "ci",
-                    "style",
-                    "revert"
-                  ]
-                }
-              }
-            }
-          ],
-          "items": false
-        }
-      }
-    },
     "request": {
       "type": "object",
-      "description": "Single NDJSON request line sent over the Lappi Unix socket (capped at 1,572,864 bytes). Known tasks (code.defect_class, pr.triage.v1, gitpulse.commit_type) are discriminated and validated against their canonical contracts.",
+      "description": "Single NDJSON request line sent over the Lappi Unix socket (capped at 1,572,864 bytes). Known tasks (code.defect_class, pr.triage.v1) are discriminated and validated against their canonical contracts.",
       "additionalProperties": false,
       "required": [
         "schema_version",
@@ -239,13 +193,6 @@
             "required": ["task"]
           },
           "then": { "$ref": "#/$defs/task_pr_triage_v1" }
-        },
-        {
-          "if": {
-            "properties": { "task": { "const": "gitpulse.commit_type" } },
-            "required": ["task"]
-          },
-          "then": { "$ref": "#/$defs/task_gitpulse_commit_type" }
         }
       ]
     },

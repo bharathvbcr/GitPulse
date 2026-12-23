@@ -2,14 +2,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://devcouncil.dev/protocols/lappi/caller-record.schema.json",
   "title": "Lappi Held-Out Caller Record v1",
-  "description": "Canonical held-out JSONL caller-record store contract shared by DevCouncil (Go) and GitPulse (Rust). Store byte caps count only regular .jsonl day files.",
+  "description": "Canonical held-out JSONL caller-record store contract shared by DevCouncil (Go) and GitPulse (Rust).",
   "x-lappi-caller-record": {
     "record": "lappi.caller_record",
     "record_version": 1,
     "admission": "not_admitted",
     "store_relative_to_home": "Library/Application Support/Lappi/heldout/caller-records",
     "held_out_markers": ["heldout", "held_out", "held-out"],
-    "store_file_extension": ".jsonl",
     "max_record_bytes": 65536,
     "max_day_file_bytes": 33554432,
     "max_store_bytes": 268435456

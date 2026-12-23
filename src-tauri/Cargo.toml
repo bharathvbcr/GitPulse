@@ -246,9 +246,6 @@ dc-glob = { path = "vendored/dc-glob" }
 # workspaces/items use the separate workbench database and its CRUD API. The UI
 # never takes an execution lease.
 dc-store = { path = "vendored/dc-store" }
-# Canonical Lappi Unix-socket client, task request builders, fail-closed
-# `pr.triage.v1` parser, and held-out JSONL caller-record store.
-dc-lappi = { path = "vendored/dc-lappi" }
 
 # Code-graph queries, answered in-process against DevCouncil's persisted map.
 #
