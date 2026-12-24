@@ -7,8 +7,8 @@
 
 use super::conflict::{ConflictDocument, ConflictResolutionChoice, ConflictResolver, FileSegment};
 use crate::engine::git_cli::{
-    git, git_captured_with_stdin, git_text, git_with_index, git_with_stdin, resolve_git_dir,
-    sandbox_join, validate_repo,
+    git, git_captured_with_stdin, git_text, git_with_index, git_with_stdin, read_objects_batch,
+    resolve_git_dir, sandbox_join, validate_repo, BatchObject,
 };
 use crate::engine::git_writer::{absent_oid_for_len, worktree_mutation_lock};
 use crate::engine::land_proposals::{self, ConflictFileKey};
@@ -392,21 +392,7 @@ fn snapshot_inner(repo: &Path, file: &str) -> Result<(ConflictSnapshot, Worktree
         reason = Some(LINK_LIMITATION.into());
     }
     let identity = revision(repo, &before, &stages, &worktree)?;
-    for stage in &mut stages {
-        if stage.mode == "160000" {
-            continue;
-        }
-        stage.size = git_text(repo, &["cat-file", "-s", &stage.oid])?
-            .trim()
-            .parse()
-            .map_err(|_| "Invalid Git object size")?;
-        if stage.size <= 128 * 1024 {
-            let bytes = git(repo, &["cat-file", "blob", &stage.oid])?;
-            if !bytes.contains(&0) {
-                stage.text = String::from_utf8(bytes).ok();
-            }
-        }
-    }
+    read_stage_contents(repo, &mut stages)?;
     if operation(repo)? != before
         || revision(
             repo,
@@ -1005,12 +991,36 @@ pub fn extract_stage_blobs(
 ) -> Result<StageBlobs, CommandError> {
     let repo = validate_repo(repo_path)?;
     let stage = |num: u8| snap.stages.iter().find(|s| s.stage == num);
+    let readable =
+        |entry: &&ConflictStage| entry.mode != "160000" && entry.size <= MAX_BYTES as u64;
+    // Every side that is read is read in one `cat-file --batch` (three sides
+    // of at most 16 MiB each fit its 64 MiB output bound); a side git did
+    // not name in full is read on its own, as all of them used to be.
+    let batched: Vec<String> = [1, 2, 3]
+        .into_iter()
+        .filter_map(stage)
+        .filter(readable)
+        .map(|entry| entry.oid.to_ascii_lowercase())
+        .filter(|oid| full_object_id(oid))
+        .collect();
+    let blobs = if batched.is_empty() {
+        Default::default()
+    } else {
+        read_objects_batch(
+            &repo,
+            &batched,
+            STAGE_BLOB,
+            MAX_OUTPUT_BYTES,
+            &<[u8]>::to_vec,
+        )
+    };
     let read_stage = |entry: Option<&ConflictStage>| -> Result<Option<Vec<u8>>, CommandError> {
-        let Some(entry) = entry else {
+        let Some(entry) = entry.filter(readable) else {
             return Ok(None);
         };
-        if entry.mode == "160000" || entry.size > MAX_BYTES as u64 {
-            return Ok(None);
+        let oid = entry.oid.to_ascii_lowercase();
+        if let Some(answer) = blobs.get(&oid) {
+            return answer.clone().map(Some);
         }
         let bytes = git(&repo, &["cat-file", "blob", &entry.oid])?;
         Ok(Some(bytes))
@@ -1355,30 +1365,142 @@ fn hydrate_conflict_stages(
     repo: &Path,
     raw_stages: &[land_proposals::MergeStageEntry],
 ) -> Result<Vec<ConflictStage>, CommandError> {
-    let mut stages = Vec::with_capacity(raw_stages.len());
-    for entry in raw_stages {
-        let mut stage = ConflictStage {
+    let mut stages: Vec<ConflictStage> = raw_stages
+        .iter()
+        .map(|entry| ConflictStage {
             stage: entry.stage,
             mode: entry.mode.clone(),
             oid: entry.oid.clone(),
             size: 0,
             text: None,
-        };
-        if stage.mode != "160000" {
-            stage.size = git_text(repo, &["cat-file", "-s", &stage.oid])?
-                .trim()
-                .parse()
-                .map_err(|_| "Invalid Git object size")?;
-            if stage.size <= 128 * 1024 {
-                let bytes = git(repo, &["cat-file", "blob", &stage.oid])?;
-                if !bytes.contains(&0) {
-                    stage.text = String::from_utf8(bytes).ok();
-                }
-            }
-        }
-        stages.push(stage);
-    }
+        })
+        .collect();
+    read_stage_contents(repo, &mut stages)?;
     Ok(stages)
+}
+
+/// The largest side whose text a snapshot carries for the editor.
+const STAGE_TEXT_MAX: u64 = 128 * 1024;
+
+const STAGE_BLOB: BatchObject = BatchObject {
+    kind: "blob",
+    noun: "conflict side",
+};
+
+fn full_object_id(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Fills each non-gitlink stage's `size`, and its `text` when it is at most
+/// [`STAGE_TEXT_MAX`] bytes, NUL-free and UTF-8.
+///
+/// This was a `cat-file -s` and then a `cat-file blob` per stage, up to six
+/// spawns per conflicted file. It is now one `cat-file --batch-check` for
+/// every size and one `cat-file --batch` for the blobs small enough to show,
+/// with the same answers: the size comes from the same object header
+/// whatever the object's type (as `-s` did), a missing object is an error
+/// (as `-s` failing was), and a side read for its text must be a blob (as
+/// `cat-file blob` required). A stage id git did not print in full is asked
+/// the old way.
+fn read_stage_contents(repo: &Path, stages: &mut [ConflictStage]) -> Result<(), CommandError> {
+    let wanted: Vec<usize> = (0..stages.len())
+        .filter(|&i| stages[i].mode != "160000")
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    if !wanted.iter().all(|&i| full_object_id(&stages[i].oid)) {
+        for &i in &wanted {
+            read_stage_content_alone(repo, &mut stages[i])?;
+        }
+        return Ok(());
+    }
+    let oids: Vec<String> = wanted
+        .iter()
+        .map(|&i| stages[i].oid.to_ascii_lowercase())
+        .collect();
+    let sizes = object_sizes(repo, &oids)?;
+    let mut small: Vec<String> = Vec::new();
+    for (&i, size) in wanted.iter().zip(sizes) {
+        stages[i].size = size;
+        if size <= STAGE_TEXT_MAX {
+            small.push(stages[i].oid.to_ascii_lowercase());
+        }
+    }
+    if small.is_empty() {
+        return Ok(());
+    }
+    let blobs = read_objects_batch(repo, &small, STAGE_BLOB, MAX_OUTPUT_BYTES, &<[u8]>::to_vec);
+    for &i in &wanted {
+        let stage = &mut stages[i];
+        if stage.size > STAGE_TEXT_MAX {
+            continue;
+        }
+        let oid = stage.oid.to_ascii_lowercase();
+        let bytes = blobs
+            .get(&oid)
+            .cloned()
+            .unwrap_or_else(|| Err(format!("git cat-file answered nothing for {oid}").into()))?;
+        if !bytes.contains(&0) {
+            stage.text = String::from_utf8(bytes).ok();
+        }
+    }
+    Ok(())
+}
+
+/// [`read_stage_contents`] for one stage, one spawn per question.
+fn read_stage_content_alone(repo: &Path, stage: &mut ConflictStage) -> Result<(), CommandError> {
+    stage.size = git_text(repo, &["cat-file", "-s", &stage.oid])?
+        .trim()
+        .parse()
+        .map_err(|_| "Invalid Git object size")?;
+    if stage.size <= STAGE_TEXT_MAX {
+        let bytes = git(repo, &["cat-file", "blob", &stage.oid])?;
+        if !bytes.contains(&0) {
+            stage.text = String::from_utf8(bytes).ok();
+        }
+    }
+    Ok(())
+}
+
+/// The size of each of `oids` (full lowercase ids), in order, from one
+/// `git cat-file --batch-check`. A missing object, an answer for another id,
+/// or a short answer is an error, never a size of zero.
+fn object_sizes(repo: &Path, oids: &[String]) -> Result<Vec<u64>, CommandError> {
+    let mut query = String::new();
+    for oid in oids {
+        query.push_str(oid);
+        query.push('\n');
+    }
+    let run = git_captured_with_stdin(
+        repo,
+        &["cat-file", "--batch-check=%(objectname) %(objectsize)"],
+        query.as_bytes(),
+    )?
+    .require_complete("git cat-file --batch-check")?;
+    if !run.success {
+        return Err(format!(
+            "git cat-file --batch-check failed: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+    let out = String::from_utf8_lossy(&run.stdout);
+    let mut lines = out.lines();
+    oids.iter()
+        .map(|oid| {
+            let line = lines
+                .next()
+                .ok_or_else(|| format!("git cat-file answered nothing for {oid}"))?;
+            match line.split_once(' ') {
+                Some((name, size)) if name == oid => size
+                    .trim()
+                    .parse()
+                    .map_err(|_| CommandError::from("Invalid Git object size")),
+                _ => Err(format!("Git object {oid} could not be read: {line}").into()),
+            }
+        })
+        .collect()
 }
 
 /// [`refuse_conflict_markers`] for a complete side, which lands as the blob it is.
@@ -1940,6 +2062,122 @@ pub fn build_proposal_tree_for_landing(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Writes `bytes` as a blob and returns its id.
+    fn blob(repo: &Path, bytes: &[u8]) -> String {
+        let run = git_captured_with_stdin(repo, &["hash-object", "-w", "--stdin"], bytes).unwrap();
+        assert!(run.success);
+        String::from_utf8(run.stdout).unwrap().trim().to_string()
+    }
+
+    fn side(stage: u8, mode: &str, oid: &str) -> ConflictStage {
+        ConflictStage {
+            stage,
+            mode: mode.into(),
+            oid: oid.into(),
+            size: 0,
+            text: None,
+        }
+    }
+
+    /// The batched read of a conflict's sides must fill exactly what one
+    /// `cat-file -s` and one `cat-file blob` per side did — text sides, a NUL
+    /// side, a side over the 128 KiB text bound, a non-UTF-8 side, a repeated
+    /// blob, a gitlink left alone — in two spawns, not two per side; and a
+    /// side whose object is missing is an error either way.
+    #[test]
+    fn batched_stage_reads_match_one_read_per_side() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        let text = blob(&repo, b"base\nline\n");
+        let binary = blob(&repo, b"bin\0ary");
+        let large = blob(&repo, "x\n".repeat(70 * 1024).as_bytes());
+        let latin1 = blob(&repo, b"caf\xe9\n");
+        let empty = blob(&repo, b"");
+        let head_like = "0123456789abcdef0123456789abcdef01234567";
+        let cases: Vec<Vec<ConflictStage>> = vec![
+            vec![
+                side(1, "100644", &text),
+                side(2, "100644", &binary),
+                side(3, "100755", &large),
+            ],
+            vec![
+                side(1, "100644", &latin1),
+                side(2, "120000", &text),
+                side(3, "100644", &text),
+            ],
+            vec![side(2, "160000", head_like), side(3, "100644", &empty)],
+            vec![side(1, "160000", head_like)],
+            // Upper case is still the object; git answers in lower case.
+            vec![side(2, "100644", &text.to_ascii_uppercase())],
+        ];
+        for (index, case) in cases.into_iter().enumerate() {
+            let mut alone = case.clone();
+            for stage in alone.iter_mut().filter(|s| s.mode != "160000") {
+                read_stage_content_alone(&repo, stage).unwrap();
+            }
+            let mut batched = case.clone();
+            let (result, labels) = crate::engine::process::spawn_labels_during(|| {
+                read_stage_contents(&repo, &mut batched)
+            });
+            result.unwrap();
+            assert_eq!(batched, alone, "case {index}");
+            let read = case.iter().filter(|s| s.mode != "160000").count();
+            assert!(
+                labels.len() <= 2 && (read == 0) == labels.is_empty(),
+                "case {index}: {labels:?}"
+            );
+        }
+
+        let missing = "fedcba9876543210fedcba9876543210fedcba98";
+        let mut alone = side(1, "100644", missing);
+        assert!(read_stage_content_alone(&repo, &mut alone).is_err());
+        let mut batched = vec![side(1, "100644", &text), side(2, "100644", missing)];
+        assert!(read_stage_contents(&repo, &mut batched).is_err());
+    }
+
+    /// `extract_stage_blobs` reads every side in one `cat-file --batch` and
+    /// returns the bytes a per-side `cat-file blob` returns.
+    #[test]
+    fn stage_blobs_are_read_in_one_batch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::trust_repo(&repo);
+        let sides = [
+            b"base\n".to_vec(),
+            b"ours\0bin".to_vec(),
+            b"theirs\n".to_vec(),
+        ];
+        let mut stages: Vec<ConflictStage> = sides
+            .iter()
+            .zip(1u8..)
+            .map(|(bytes, stage)| side(stage, "100644", &blob(&repo, bytes)))
+            .collect();
+        read_stage_contents(&repo, &mut stages).unwrap();
+        let snap = ConflictSnapshot {
+            file_path: "f.txt".into(),
+            revision: String::new(),
+            operation: String::new(),
+            document: None,
+            stages,
+            reason: None,
+            worktree_mode: "100644".into(),
+        };
+        let (blobs, labels) = crate::engine::process::spawn_labels_during(|| {
+            extract_stage_blobs(repo.to_str().unwrap(), &snap)
+        });
+        let (_, base, ours, theirs) = blobs.unwrap();
+        assert_eq!(base.as_deref(), Some(&sides[0][..]));
+        assert_eq!(ours.as_deref(), Some(&sides[1][..]));
+        assert_eq!(theirs.as_deref(), Some(&sides[2][..]));
+        let cat_files = labels
+            .iter()
+            .filter(|l| l.as_str() == "git cat-file")
+            .count();
+        assert_eq!(cat_files, 1, "{labels:?}");
+    }
 
     #[test]
     fn a_replaced_index_lock_is_neither_published_nor_deleted() {

@@ -5901,6 +5901,24 @@ fn require_plan_covers_range(
     let mut planned = std::collections::HashSet::new();
     let mut resolved_oids = Vec::with_capacity(steps.len());
     for step in steps {
+        // The range was listed once above; a step that already spells one of
+        // its full object ids is that commit, and asking `rev-parse` again
+        // would cost a spawn per step for the answer we hold. Git reads a
+        // full-length hex name as the object id itself, ahead of any ref of
+        // that name, and `^{commit}` of a commit is the commit, so this is
+        // exactly what the spawn would print. Anything else (an abbreviated
+        // id, a ref, another spelling) is still resolved by git.
+        if range.contains(&step.commit_id) {
+            if !planned.insert(step.commit_id.clone()) {
+                return Err(format!(
+                    "Rebase step {} appears more than once in the plan",
+                    step.commit_id
+                )
+                .into());
+            }
+            resolved_oids.push(step.commit_id.clone());
+            continue;
+        }
         let oid = git_text(
             repo,
             &[
@@ -11312,6 +11330,79 @@ mod tests {
         assert_eq!(commits_above(&dir, "main"), 5);
     }
 
+    /// The plan check lists `onto..HEAD` once. A step spelled as one of the
+    /// listed full ids is answered from that listing with no spawn; any other
+    /// spelling is still resolved by `rev-parse`, and both give exactly the
+    /// ids a per-step `rev-parse --verify <id>^{commit}` gives.
+    #[test]
+    fn rebase_plan_check_resolves_listed_full_ids_without_a_spawn_per_step() {
+        let (dir, base, commits) = feature_ahead_of_main(6);
+        let head = head_oid(&dir);
+        let per_step = |ids: &[String]| -> Vec<String> {
+            ids.iter()
+                .map(|id| {
+                    git_text(
+                        dir.path(),
+                        &[
+                            "rev-parse",
+                            "--verify",
+                            "--quiet",
+                            &format!("{id}^{{commit}}"),
+                        ],
+                    )
+                    .unwrap()
+                    .trim()
+                    .to_string()
+                })
+                .collect()
+        };
+        let short: Vec<String> = commits.iter().map(|c| c[..10].to_string()).collect();
+        let mut mixed = commits.clone();
+        mixed[1] = short[1].clone();
+        mixed[4] = short[4].clone();
+
+        for (label, ids, rev_parses) in [
+            ("full", &commits, 0),
+            ("short", &short, commits.len()),
+            ("mixed", &mixed, 2),
+        ] {
+            let (resolved, labels) = crate::engine::process::spawn_labels_during(|| {
+                require_plan_covers_range(dir.path(), &base, &head, &picks(ids))
+            });
+            assert_eq!(resolved.unwrap(), per_step(ids), "{label}");
+            assert_eq!(
+                resolved_count(&labels, "git rev-parse"),
+                rev_parses,
+                "{label}: {labels:?}"
+            );
+            assert_eq!(resolved_count(&labels, "git log"), 1, "{label}: {labels:?}");
+        }
+
+        // A full id listed twice is still a duplicate.
+        let mut twice = commits.clone();
+        twice[5] = commits[0].clone();
+        let err = require_plan_covers_range(dir.path(), &base, &head, &picks(&twice)).unwrap_err();
+        assert!(
+            err.message().contains("more than once"),
+            "{}",
+            err.message()
+        );
+        // The full id and its abbreviation of one commit are one step twice.
+        let mut aliased = commits.clone();
+        aliased[5] = short[0].clone();
+        let err =
+            require_plan_covers_range(dir.path(), &base, &head, &picks(&aliased)).unwrap_err();
+        assert!(
+            err.message().contains("more than once"),
+            "{}",
+            err.message()
+        );
+    }
+
+    fn resolved_count(labels: &[String], label: &str) -> usize {
+        labels.iter().filter(|l| l.as_str() == label).count()
+    }
+
     #[test]
     fn rebase_refuses_a_duplicated_step() {
         let (dir, base, commits) = feature_ahead_of_main(4);
@@ -14624,6 +14715,11 @@ mod bound_to_checked_state {
     /// read fails, a force delete must refuse rather than assume "not default".
     #[test]
     fn a_force_delete_refuses_when_the_default_branch_read_fails() {
+        if !crate::test_support::mode_000_denies(
+            "a_force_delete_refuses_when_the_default_branch_read_fails",
+        ) {
+            return;
+        }
         let dir = repo_on("trunk2");
         let p = dir.path();
         git_in(p, &["remote", "add", "origin", "/nonexistent/origin.git"]);

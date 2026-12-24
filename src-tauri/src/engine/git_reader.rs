@@ -3421,32 +3421,13 @@ impl GitReader {
                 .collect();
             if !commits.is_empty() {
                 // One `name-rev` for all of them: this was one `describe
-                // --contains` process per commit, thirty in a row. It prints
-                // one line per argument, in order; `undefined` marks a commit
-                // no tag contains.
-                let mut args = vec!["name-rev", "--tags", "--name-only"];
-                args.extend(commits.iter().map(|(sha, _)| *sha));
-                let names = dora_git(&repo, started, &args, "the tag lookup")?;
-                let names: Vec<&str> = names.lines().collect();
-                if names.len() != commits.len() {
-                    return Err(format!(
-                        "DORA tag lookup answered {} lines for {} commits",
-                        names.len(),
-                        commits.len()
-                    )
-                    .into());
-                }
+                // --contains` process per commit, thirty in a row.
+                let shas: Vec<&str> = commits.iter().map(|(sha, _)| *sha).collect();
+                let names = dora_tags_containing(&repo, started, &shas)?;
                 for ((_, commit_ts), name) in commits.iter().zip(names) {
-                    let tag_ref = name
-                        .trim()
-                        .trim_start_matches("tags/")
-                        .split('~')
-                        .next()
-                        .unwrap_or("")
-                        .split('^')
-                        .next()
-                        .unwrap_or("");
-                    if let Some((_, _, tag_ts)) = release_tags.iter().find(|(t, _, _)| t == tag_ref)
+                    let Some(tag_ref) = name else { continue };
+                    if let Some((_, _, tag_ts)) =
+                        release_tags.iter().find(|(t, _, _)| *t == tag_ref)
                     {
                         if *tag_ts >= *commit_ts {
                             lead_times_hours.push(((*tag_ts - *commit_ts) as f64) / 3600.0);
@@ -3987,6 +3968,67 @@ fn verify_empty_history_is_real(repo: &Path) -> Result<(), CommandError> {
 
 /// Wall-clock budget for one DORA report across all of its git reads.
 const DORA_DEADLINE: Duration = Duration::from_secs(60);
+
+/// The tag that `git describe --tags --contains <sha>` would name for each
+/// of `shas`, in order, from one `git name-rev` instead of one `describe` per
+/// commit: `None` where no tag contains the commit.
+///
+/// `describe --contains` is itself `name-rev --peel-tag --name-only
+/// --no-undefined --tags`, so the names agree. Two of those flags cannot be
+/// kept for a batch. `--no-undefined` fails the whole run at the first
+/// commit no tag contains. `--name-only` prints that commit as the bare word
+/// `undefined`, which is also what it prints for a commit sitting exactly on
+/// a real tag called `undefined` — the old parse read every untagged commit
+/// as released by that tag. Without `--name-only` every tag answer carries a
+/// `tags/` prefix (`<sha> tags/undefined`) and only the no-tag answer is the
+/// bare `undefined`, so the two cannot be confused. Each line echoes its sha,
+/// which is checked against the request so a short or reordered answer is
+/// an error, never a shifted one.
+fn dora_tags_containing(
+    repo: &Path,
+    started: Instant,
+    shas: &[&str],
+) -> Result<Vec<Option<String>>, CommandError> {
+    if shas.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["name-rev", "--tags", "--peel-tag"];
+    args.extend(shas.iter().copied());
+    let stdout = dora_git(repo, started, &args, "the tag lookup")?;
+    let lines: Vec<&str> = stdout.lines().collect();
+    if lines.len() != shas.len() {
+        return Err(format!(
+            "DORA tag lookup answered {} lines for {} commits",
+            lines.len(),
+            shas.len()
+        )
+        .into());
+    }
+    shas.iter()
+        .zip(lines)
+        .map(|(sha, line)| {
+            let (echoed, name) = line
+                .split_once(' ')
+                .ok_or_else(|| format!("DORA tag lookup answered an unreadable line: {line:?}"))?;
+            if echoed != *sha {
+                return Err(
+                    format!("DORA tag lookup answered for {echoed} where {sha} was asked").into(),
+                );
+            }
+            let name = name.trim();
+            if name == "undefined" {
+                return Ok(None);
+            }
+            let Some(name) = name.strip_prefix("tags/") else {
+                return Err(format!("DORA tag lookup named a non-tag ref: {name:?}").into());
+            };
+            // `v1.0~2^2` names a commit relative to the tag; `~` and `^`
+            // cannot appear in a ref name, so the tag is what precedes them.
+            let tag = name.split(['~', '^']).next().unwrap_or("");
+            Ok((!tag.is_empty()).then(|| tag.to_string()))
+        })
+        .collect()
+}
 
 /// One git read of the DORA report, bounded by what is left of
 /// [`DORA_DEADLINE`]. A failed or out-of-time read is an error naming the
@@ -9423,6 +9465,26 @@ mod tests {
                 .set_modified(old)
                 .unwrap();
         });
+    }
+
+    /// The scan reads on up to [`LANG_SCAN_WORKERS`] threads, each taking the
+    /// next file from a shared counter, so which thread reads which file
+    /// changes from run to run. The answer must not: totals, per-language
+    /// rows, their order and the coverage counts are the same on every fresh
+    /// pass.
+    #[test]
+    fn parallel_language_scan_is_deterministic() {
+        let dir = tempfile::TempDir::new().unwrap();
+        churn_repo(dir.path(), 400);
+        let root = dir.path();
+        std::thread::sleep(SETTLE);
+        let first = fresh_language_stats(root);
+        for run in 0..5 {
+            assert_eq!(fresh_language_stats(root), first, "fresh pass {run}");
+        }
+        let report: LanguageStatsReport = serde_json::from_str(&first).unwrap();
+        assert!(!report.truncated, "{first}");
+        assert_eq!(report.scanned_files, report.candidate_files, "{first}");
     }
 
     /// A file written inside the racy window is never remembered, so a second
@@ -15791,6 +15853,65 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         );
     }
 
+    /// The batched tag lookup must name, for every commit, the tag the
+    /// per-commit `describe --tags --contains` it replaced would have named:
+    /// lightweight and annotated tags, a commit sitting exactly on a tag, a
+    /// commit only reached through a merge, commits no tag contains — and a
+    /// real tag called `undefined`, the word `name-rev --name-only` prints
+    /// for "no tag", which once made every untagged commit read as released.
+    #[test]
+    fn dora_tag_lookup_matches_describe_contains_per_commit() {
+        let dir = repo_with_commits(3);
+        let path = dir.path();
+        git_in(path, &["tag", "undefined"]);
+        git_in(path, &["commit", "--allow-empty", "-m", "after undefined"]);
+        git_in(path, &["checkout", "-q", "-b", "side", "HEAD~1"]);
+        git_in(path, &["commit", "--allow-empty", "-m", "side work"]);
+        git_in(path, &["checkout", "-q", "main"]);
+        git_in(
+            path,
+            &["merge", "--no-ff", "-q", "-m", "merge side", "side"],
+        );
+        git_in(path, &["tag", "-a", "v1.0.0", "-m", "annotated release"]);
+        git_in(path, &["commit", "--allow-empty", "-m", "between"]);
+        git_in(path, &["tag", "v1.1.0"]);
+        git_in(path, &["commit", "--allow-empty", "-m", "untagged one"]);
+        git_in(path, &["commit", "--allow-empty", "-m", "untagged two"]);
+
+        let log = git_stdout(path, &["log", "--all", "--format=%H"]);
+        let shas: Vec<&str> = log.lines().collect();
+        assert!(shas.len() >= 9, "{shas:?}");
+        let repo = validate_repo_git_safe(path.to_str().unwrap()).unwrap();
+        let batched = dora_tags_containing(&repo, Instant::now(), &shas).expect("tag lookup");
+
+        let per_commit: Vec<Option<String>> = shas
+            .iter()
+            .map(|sha| {
+                let out = git_output(path, &["describe", "--tags", "--contains", sha]);
+                out.status.success().then(|| {
+                    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    name.split(['~', '^']).next().unwrap().to_string()
+                })
+            })
+            .collect();
+        assert_eq!(batched, per_commit, "{shas:?}");
+        let named = |tag: &str| batched.iter().filter(|n| n.as_deref() == Some(tag)).count();
+        assert_eq!(
+            batched.iter().filter(|n| n.is_none()).count(),
+            2,
+            "{batched:?}"
+        );
+        assert!(
+            named("undefined") >= 1,
+            "the real `undefined` tag: {batched:?}"
+        );
+        assert!(
+            named("v1.0.0") >= 2,
+            "annotated, incl. the merged side: {batched:?}"
+        );
+        assert_eq!(named("v1.1.0"), 1, "{batched:?}");
+    }
+
     /// A failed commit read is not an empty history: it used to publish 0%
     /// change failures and no lead time as if measured.
     #[test]
@@ -16751,6 +16872,11 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
     #[cfg(unix)]
     #[test]
     fn untracked_unreadable_file_emits_diagnostic_warning() {
+        if !crate::test_support::mode_000_denies(
+            "untracked_unreadable_file_emits_diagnostic_warning",
+        ) {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let (_dir, root) = untracked_fixture(0, 0);
         let unreadable = root.join("secret.txt");

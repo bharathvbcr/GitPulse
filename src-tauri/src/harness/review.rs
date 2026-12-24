@@ -165,8 +165,9 @@ pub(crate) fn attempts_landed(
         if contains(repo, "HEAD", commit)? {
             continue;
         }
-        for attempt in &attempts {
-            if contains(repo, &attempt.tip, commit)? {
+        let tips: Vec<&str> = attempts.iter().map(|a| a.tip.as_str()).collect();
+        for (attempt, holds) in attempts.iter().zip(tips_containing(repo, commit, &tips)?) {
+            if holds {
                 push_unique(&mut landed, attempt);
             }
         }
@@ -200,6 +201,102 @@ pub(crate) fn contains_checks_in(repo: &Path) -> usize {
         .unwrap_or(0)
 }
 
+/// For each of `tips`, in order, whether it contains `commit`: the answers
+/// [`contains`] gives one pair at a time, at one `git` spawn at most for the
+/// whole list instead of one per tip.
+///
+/// Each pair is first asked in process ([`gix_pool::is_ancestor`], no
+/// spawn). The tips it cannot answer (altered history, a walk past its
+/// bound) are asked together in one
+/// `git rev-list --ancestry-path ^<commit> <tip>...`, which lists exactly
+/// the commits that descend from `commit` and are reachable from some tip.
+/// So, for a tip `T` and the commit `C`:
+///
+/// - `T == C`: `^C` excludes `T`, so it is not listed; it contains itself,
+///   which is what `merge-base --is-ancestor C C` answers. Checked by id.
+/// - `C` a strict ancestor of `T`: `T` is reachable from itself, not from
+///   `C` (a commit cannot reach a descendant), and lies on a path from `C`,
+///   so it is listed.
+/// - `T` an ancestor of `C`, or unrelated: `T` is either excluded by `^C`
+///   or descends from no `C`, so it is not listed.
+///
+/// That is per-pair equivalence when tips and `commit` are full lower-case
+/// object ids of one length, which is what the attempt listing and
+/// `rev-parse` give; a tip that is not one (a ref name, an abbreviation, an
+/// upper-case spelling) is asked per pair. A
+/// tip that names a missing object fails the batch, never answers "no": the
+/// batch then falls back to `merge-base --is-ancestor` per tip, so each pair errs or
+/// answers exactly as it did before. A cut or failed listing is an error of
+/// [`git_cli::git_text`], so a partial listing is never read as complete.
+///
+/// [`gix_pool::is_ancestor`]: crate::engine::gix_pool::is_ancestor
+pub(crate) fn tips_containing(
+    repo: &Path,
+    commit: &str,
+    tips: &[&str],
+) -> Result<Vec<bool>, CommandError> {
+    // Lower case, as git prints them: the listing is matched by string.
+    let full_id = |rev: &str| {
+        matches!(rev.len(), 40 | 64)
+            && rev.len() == commit.len()
+            && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let mut answers: Vec<Option<bool>> = Vec::with_capacity(tips.len());
+    for tip in tips {
+        answers.push(if full_id(tip) && full_id(commit) {
+            crate::engine::gix_pool::is_ancestor(repo, commit, tip)?
+        } else {
+            Some(contains(repo, tip, commit)?)
+        });
+    }
+    let unanswered: Vec<&str> = tips
+        .iter()
+        .zip(&answers)
+        .filter(|(_, answer)| answer.is_none())
+        .map(|(tip, _)| *tip)
+        .collect();
+    if unanswered.is_empty() {
+        return Ok(answers.into_iter().map(|a| a.unwrap_or(false)).collect());
+    }
+    let listed = descendants_listed(repo, commit, &unanswered).ok();
+    tips.iter()
+        .zip(answers)
+        .map(|(tip, answer)| match (answer, &listed) {
+            (Some(answer), _) => Ok(answer),
+            (None, Some(listed)) => Ok(*tip == commit || listed.contains(*tip)),
+            // The in-process walk already declined this pair.
+            (None, None) => contains_by_git(repo, tip, commit),
+        })
+        .collect()
+}
+
+/// The commits `git rev-list --ancestry-path ^<commit> <tips>...` lists.
+fn descendants_listed(
+    repo: &Path,
+    commit: &str,
+    tips: &[&str],
+) -> Result<std::collections::HashSet<String>, CommandError> {
+    #[cfg(test)]
+    {
+        let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+        *contains_check_counts()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_insert(0) += 1;
+    }
+    let exclude = format!("^{commit}");
+    let mut args = vec!["rev-list", "--ancestry-path", exclude.as_str()];
+    args.extend(tips.iter().copied());
+    // Every argument before `--` is a revision, never a path.
+    args.push("--");
+    let listing = git_cli::git_text(repo, &args)?;
+    Ok(listing
+        .lines()
+        .map(|line| line.trim().to_string())
+        .collect())
+}
+
 /// Whether `tip` contains `commit`. Git answers 0 for yes and 1 for no; any
 /// other outcome is an error, not a no.
 pub(crate) fn contains(repo: &Path, tip: &str, commit: &str) -> Result<bool, CommandError> {
@@ -215,6 +312,12 @@ pub(crate) fn contains(repo: &Path, tip: &str, commit: &str) -> Result<bool, Com
     if let Some(result) = crate::engine::gix_pool::is_ancestor(repo, commit, tip)? {
         return Ok(result);
     }
+    contains_by_git(repo, tip, commit)
+}
+
+/// [`contains`] asked of `git merge-base --is-ancestor`, without the
+/// in-process attempt first.
+fn contains_by_git(repo: &Path, tip: &str, commit: &str) -> Result<bool, CommandError> {
     let run = git_cli::git_captured(repo, &["merge-base", "--is-ancestor", commit, tip])?;
     match (run.cancelled, run.status_code) {
         (false, 0) => Ok(true),
@@ -493,6 +596,75 @@ mod tests {
             attempts_landed(dir.path(), &["no-such-branch".to_string()]).is_err(),
             "a revision the gate cannot resolve is not 'no attempt involved'"
         );
+    }
+
+    /// The one-listing answer must be the per-pair `merge-base --is-ancestor`
+    /// answer for every (commit, tip) in a history with branches, a merge,
+    /// an unrelated root, a tip behind the commit and a tip equal to it — and
+    /// a tip whose object does not exist must be an error, never a "no".
+    #[test]
+    fn tips_containing_matches_merge_base_per_pair() {
+        let dir = crate::test_support::git_repo();
+        let path = dir.path();
+        let commit = |name: &str| {
+            std::fs::write(path.join(name), name).unwrap();
+            git_in(path, &["add", name]);
+            git_in(path, &["commit", "-q", "-m", name]);
+        };
+        commit("base");
+        commit("main1");
+        git_in(path, &["switch", "-q", "-c", "gitpulse/a-1"]);
+        commit("a1");
+        commit("a2");
+        git_in(path, &["switch", "-q", "-c", "gitpulse/b-2", "main"]);
+        commit("b1");
+        git_in(path, &["merge", "-q", "--no-edit", "gitpulse/a-1"]);
+        commit("b2");
+        git_in(path, &["switch", "-q", "-c", "gitpulse/old-3", "main~1"]);
+        git_in(path, &["switch", "-q", "--orphan", "gitpulse/root-4"]);
+        commit("orphan");
+        git_in(path, &["switch", "-q", "main"]);
+        commit("main2");
+
+        let text = |args: &[&str]| git_cli::git_text(path, args).unwrap();
+        let tips: Vec<String> = text(&["for-each-ref", "--format=%(objectname)", "refs/heads"])
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let tips: Vec<&str> = tips.iter().map(String::as_str).collect();
+        let all = text(&["rev-list", "--all"]);
+        let commits: Vec<&str> = all.lines().collect();
+        assert!(
+            commits.len() >= 9 && tips.len() == 5,
+            "{commits:?} {tips:?}"
+        );
+
+        let mut seen = (0, 0);
+        for c in &commits {
+            let per_pair: Vec<bool> = tips
+                .iter()
+                .map(|tip| contains_by_git(path, tip, c).unwrap())
+                .collect();
+            // Refusing the in-process walk and every `merge-base` spawn
+            // leaves the one listing as the only way to answer.
+            let batched =
+                crate::engine::process::with_forced_spawn_failure_of("merge-base", || {
+                    tips_containing(path, c, &tips)
+                })
+                .unwrap_or_else(|e| panic!("{c}: {}", e.message()));
+            assert_eq!(batched, per_pair, "commit {c}");
+            // And the in-process path agrees as well.
+            assert_eq!(tips_containing(path, c, &tips).unwrap(), per_pair, "{c}");
+            seen.0 += per_pair.iter().filter(|b| **b).count();
+            seen.1 += per_pair.iter().filter(|b| !**b).count();
+        }
+        assert!(seen.0 > 0 && seen.1 > 0, "both answers exercised: {seen:?}");
+
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(missing.len(), commits[0].len());
+        let with_missing = [tips[0], missing];
+        let answer = tips_containing(path, commits[0], &with_missing);
+        assert!(answer.is_err(), "a missing tip is not 'no': {answer:?}");
     }
 
     #[test]
