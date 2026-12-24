@@ -351,8 +351,16 @@ if(params.has("check")) {
       instantMs > 0 && ms(rowMotion.transitionDuration).every(d => Math.abs(d - instantMs) < 0.5));
     check("a branch row's hover is not on Tailwind's slow-start default curve",
       !rowMotion.transitionTimingFunction.includes("cubic-bezier(0.4, 0, 0.2, 1)"));
+    // An unpinned row draws no pin control at all: a hidden one still took
+    // its width, and every card's content began 21px in from where its
+    // padding ends.
+    check("an unpinned row reserves no pin slot: its glyph starts where the row's padding ends",
+      branchRows().filter(r => !r.querySelector('[aria-label="Unpin branch"]')).every(r => {
+        const glyph = r.querySelector(".flex-col")?.previousElementSibling;
+        return !r.querySelector('[aria-label="Pin branch to top"]') && glyph
+          && Math.abs(glyph.getBoundingClientRect().left - r.getBoundingClientRect().left - parseFloat(getComputedStyle(r).paddingLeft)) < 1.5;
+      }));
     const reveals = [
-      motionRow.querySelector('[aria-label="Pin branch to top"],[aria-label="Unpin branch"]'),
       motionRow.querySelector('[aria-label^="Copy branch name"]'),
       motionRow.querySelector('[aria-label="Branch actions"]'),
       motionRow.querySelector(".absolute.right-1\\.5"),

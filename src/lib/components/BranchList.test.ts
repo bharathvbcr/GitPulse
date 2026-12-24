@@ -525,6 +525,21 @@ describe("BranchList two-line branch rows", () => {
     expect(source).toContain("group-hover:opacity-0 group-focus-within:opacity-0");
   });
 
+  it("draws the pin star only on a pinned branch, so an unpinned card has no blank band", () => {
+    // The star used to be on every row at opacity 0. An invisible flex item
+    // keeps its width: 15px plus the 6px gap ahead of the glyph, on every
+    // card. Unpinned rows pin from the menu instead.
+    const row = source.slice(source.indexOf("{#snippet branchRow("), source.indexOf("{#snippet tagRow("));
+    const pinAt = row.indexOf("togglePin(branch.name, e)");
+    expect(pinAt).toBeGreaterThan(-1);
+    const guardAt = row.lastIndexOf("{#if isPinned}", pinAt);
+    expect(guardAt).toBeGreaterThan(-1);
+    expect(row.slice(guardAt, pinAt)).not.toContain("{/if}");
+    expect(row).not.toContain("Pin branch to top");
+    expect(row).not.toContain("opacity-0 group-hover:opacity-60");
+    expect(source).toContain('{pinnedNames.has(b.name) ? "Unpin branch" : "Pin branch"}');
+  });
+
   it("drops the stale chip only where the tinted age replaces it", () => {
     // Two-line prints the real age and tints it; one-line has no age to
     // tint, so it keeps the chip. Passing the flag both ways is the point —
