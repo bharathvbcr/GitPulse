@@ -10956,6 +10956,11 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             commit_argv.push("--amend");
         }
         if let Some(paths) = only_paths {
+            // The commit below stages these paths itself, so that step is judged
+            // here, before anything is written.
+            let mut add_argv = vec!["git", "add", "--"];
+            add_argv.extend(paths.iter().map(String::as_str));
+            crate::harness::guard_command(wt_str, &add_argv)?;
             commit_argv.extend(["--only", "--"]);
             commit_argv.extend(paths.iter().map(String::as_str));
         }
@@ -22992,6 +22997,23 @@ done
                 .lines()
                 .any(|l| l.trim() == "restricted.txt"),
             "restricted.txt must not be in HEAD: {committed_files:?}"
+        );
+
+        // Staging the path is judged as well as committing it, and first.
+        let log = std::fs::read_to_string(&log_path).expect("read sidecar request log");
+        let judged = |verb: &str| {
+            let (words, line) = (format!("\"{verb}\""), format!("git {verb} "));
+            log.lines().position(|request| {
+                request.contains("policy.check.command")
+                    && request.contains("allowed.txt")
+                    && !request.contains("restricted.txt")
+                    && (request.contains(&words) || request.contains(&line))
+            })
+        };
+        let (add, commit) = (judged("add"), judged("commit"));
+        assert!(
+            add.is_some() && add < commit,
+            "git add must be judged before git commit ({add:?}, {commit:?}):\n{log}"
         );
     }
 }
