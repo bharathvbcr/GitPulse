@@ -2,11 +2,35 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it, vi } from "vitest";
+import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import {
+  describeReviewCommentDispatch,
   dispatchReviewCommentsToAgent,
   formatReviewCommentsForAgent,
+  NO_REVIEW_COMMENT_SEND_PROGRESS,
+  partitionReviewCommentsForAgent,
+  planReviewCommentSend,
+  recordReviewCommentSend,
   reviewCommentsStore,
+  type ReviewComment,
+  type ReviewCommentSendProgress,
 } from "./reviewComments";
+
+const bytes = (text: string) => new TextEncoder().encode(text).length;
+
+function comment(index: number, note: string, snippet = ""): ReviewComment {
+  return {
+    id: `c${index}`,
+    scopeKey: "pr:big",
+    filePath: `src/file${index}.ts`,
+    startLine: index,
+    endLine: index,
+    side: "new",
+    snippet,
+    note,
+    createdAt: index,
+  };
+}
 
 describe("reviewCommentsStore and agent dispatch", () => {
   it("adds, updates, removes, and formats anchored multi-file review comments", () => {
@@ -86,5 +110,198 @@ describe("reviewCommentsStore and agent dispatch", () => {
     );
     expect(resMavi.sent).toBe(true);
     expect(sendToMavi).toHaveBeenCalledWith(expect.stringContaining("src/app.ts:7"));
+  });
+
+  it("keeps a queue that fits one message as a single unnumbered batch", () => {
+    const comments = [comment(1, "First."), comment(2, "Second.")];
+    const batches = partitionReviewCommentsForAgent(comments, { prNumber: 7 });
+    expect(batches).toHaveLength(1);
+    expect(batches[0].text).toContain("Please address these 2 review comments on PR #7:");
+    expect(batches[0].text).not.toContain("batch");
+    expect(batches[0].truncated).toBe(false);
+    expect(describeReviewCommentDispatch(
+      { sent: true, includedCount: 2, remainingCount: 0, remainingBatches: 0, previouslySentCount: 0, batchIndex: 0, batchCount: 1, truncated: false },
+      "terminal",
+    )).toEqual({ kind: "success", message: "Sent 2 review comments to agent." });
+  });
+
+  it("splits a queue larger than one agent message into batches that drop no comment", () => {
+    // Twelve ~1.5 KB notes: about 18 KB, more than two messages' worth.
+    const comments = Array.from({ length: 12 }, (_, i) => comment(i + 1, `note-${i + 1} ${"é".repeat(750)}`));
+    const batches = partitionReviewCommentsForAgent(comments, { label: "worktree diff" });
+
+    expect(batches.length).toBeGreaterThan(2);
+    for (const batch of batches) {
+      expect(bytes(batch.text)).toBeLessThanOrEqual(AGENT_MESSAGE_MAX_BYTES);
+      expect(batch.batchCount).toBe(batches.length);
+      expect(batch.truncated).toBe(false);
+      expect(batch.text).toContain(
+        `Please address these ${batch.comments.length} review comments (worktree diff, batch ${batch.batchIndex + 1} of ${batches.length}):`,
+      );
+    }
+    // Every comment is in exactly one batch, in order, under its queue-wide number.
+    expect(batches.flatMap((b) => b.comments.map((c) => c.id))).toEqual(comments.map((c) => c.id));
+    const all = batches.map((b) => b.text).join("\n");
+    comments.forEach((c, i) => {
+      expect(all).toContain(`${i + 1}. ${c.filePath}:${c.startLine}`);
+      expect(all).toContain(`Note: note-${i + 1} `);
+    });
+    // The default format is the first batch, and it no longer claims the whole queue.
+    expect(formatReviewCommentsForAgent(comments, { label: "worktree diff" })).toBe(batches[0].text);
+    expect(batches[0].text).not.toContain("these 12 review comments");
+    expect(formatReviewCommentsForAgent(comments, { label: "worktree diff", batchIndex: 1 })).toBe(batches[1].text);
+  });
+
+  it("reports how many comments one dispatch carried and sends the rest batch by batch", async () => {
+    const comments = Array.from({ length: 12 }, (_, i) => comment(i + 1, `note-${i + 1} ${"x".repeat(1500)}`));
+    const batches = partitionReviewCommentsForAgent(comments, { prNumber: 42 });
+    const sendToTerminal = vi.fn(async (_text: string, _checkout?: string) => true);
+    const sendToMavi = vi.fn();
+    const scope = "pr:big";
+
+    let plan = planReviewCommentSend(comments, scope, NO_REVIEW_COMMENT_SEND_PROGRESS);
+    expect(plan.pending).toEqual(comments);
+    const first = await dispatchReviewCommentsToAgent(
+      plan.pending,
+      { target: "terminal", prNumber: 42, alreadySent: plan.alreadySent },
+      { sendToTerminal, sendToMavi },
+    );
+    expect(first.sent).toBe(true);
+    expect(first.batchIndex).toBe(0);
+    expect(first.batchCount).toBe(batches.length);
+    expect(first.includedCount).toBe(batches[0].comments.length);
+    expect(first.includedCount).toBeLessThan(comments.length);
+    expect(first.includedCount + first.remainingCount).toBe(comments.length);
+    expect(first.remainingBatches).toBe(batches.length - 1);
+
+    const outcome = describeReviewCommentDispatch(first, "terminal");
+    expect(outcome.kind).toBe("warning");
+    expect(outcome.message).toBe(
+      `Sent batch 1 of ${batches.length} (${first.includedCount} review comments) to agent. ` +
+        `${first.remainingCount} remaining in ${batches.length - 1} more batches; send again for the next batch.`,
+    );
+    expect(describeReviewCommentDispatch(first, "mavi").message).toContain(`Opened Mavi composer with batch 1 of ${batches.length}`);
+
+    let progress = recordReviewCommentSend(plan.progress, scope, first);
+    let last = first;
+    let delivered = first.includedCount;
+    for (let i = 1; i < batches.length; i += 1) {
+      plan = planReviewCommentSend(comments, scope, progress);
+      expect(plan.alreadySent).toEqual({ comments: delivered, batches: i });
+      last = await dispatchReviewCommentsToAgent(
+        plan.pending,
+        { target: "terminal", prNumber: 42, alreadySent: plan.alreadySent },
+        { sendToTerminal, sendToMavi },
+      );
+      expect(last.batchIndex).toBe(i);
+      expect(last.batchCount).toBe(batches.length);
+      // An unedited queue goes out exactly as its one-shot partition.
+      expect(last.text).toBe(batches[i].text);
+      delivered += last.includedCount;
+      progress = recordReviewCommentSend(plan.progress, scope, last);
+    }
+    expect(delivered).toBe(comments.length);
+    expect(sendToTerminal).toHaveBeenCalledTimes(batches.length);
+    const sentText = sendToTerminal.mock.calls.map((call) => call[0]).join("\n");
+    for (let i = 1; i <= comments.length; i += 1) expect(sentText).toContain(`Note: note-${i} `);
+
+    // The last batch says the send is complete instead of asking for another send.
+    expect(last.remainingCount).toBe(0);
+    expect(describeReviewCommentDispatch(last, "terminal")).toEqual({
+      kind: "success",
+      message: `Sent batch ${batches.length} of ${batches.length} (${last.includedCount} review comment${last.includedCount === 1 ? "" : "s"}) to agent. That was the last batch: all 12 review comments sent.`,
+    });
+    // ...and the next send starts over with the whole queue.
+    expect(progress).toBe(NO_REVIEW_COMMENT_SEND_PROGRESS);
+    expect(planReviewCommentSend(comments, scope, progress).pending).toEqual(comments);
+  });
+
+  it("skips no comment when the queue is edited between batches", async () => {
+    const scope = "pr:big";
+    const queue = Array.from({ length: 12 }, (_, i) => comment(i + 1, `note-${i + 1} ${"x".repeat(1500)}`));
+    const deps = { sendToTerminal: vi.fn(async (_text: string, _checkout?: string) => true), sendToMavi: vi.fn() };
+    const send = async (comments: readonly ReviewComment[], progress: ReviewCommentSendProgress) => {
+      const plan = planReviewCommentSend(comments, scope, progress);
+      const res = await dispatchReviewCommentsToAgent(plan.pending, { target: "terminal", alreadySent: plan.alreadySent }, deps);
+      return { res, progress: recordReviewCommentSend(plan.progress, scope, res) };
+    };
+
+    const first = await send(queue, NO_REVIEW_COMMENT_SEND_PROGRESS);
+    const firstIds = first.res.sentComments.map((c) => c.id);
+    expect(firstIds.length).toBeGreaterThan(1);
+
+    // Remove a comment that already went, reword another one that went, and add a new one.
+    const reworded = firstIds[1];
+    const edited = [
+      ...queue.filter((c) => c.id !== firstIds[0]).map((c) => (c.id === reworded ? { ...c, note: "reworded after sending" } : c)),
+      comment(13, "added mid-send"),
+    ];
+    const plan = planReviewCommentSend(edited, scope, first.progress);
+    // Everything not yet sent as it now reads is pending; nothing already sent unchanged is.
+    expect(plan.pending.map((c) => c.id)).toEqual([
+      reworded,
+      ...queue.map((c) => c.id).filter((id) => !firstIds.includes(id)),
+      "c13",
+    ]);
+    expect(plan.alreadySent).toEqual({ comments: firstIds.length - 2, batches: 1 });
+
+    const laterIds: string[] = [];
+    let progress = first.progress;
+    let res = first.res;
+    for (let guard = 0; guard < 20; guard += 1) {
+      ({ res, progress } = await send(edited, progress));
+      laterIds.push(...res.sentComments.map((c) => c.id));
+      if (res.remainingCount === 0) break;
+    }
+    expect(laterIds).toEqual(plan.pending.map((c) => c.id));
+    expect(progress).toBe(NO_REVIEW_COMMENT_SEND_PROGRESS);
+    const laterText = deps.sendToTerminal.mock.calls.slice(1).map((call) => call[0]).join("\n");
+    expect(laterText).toContain("Note: reworded after sending");
+    expect(laterText).toContain("Note: added mid-send");
+    expect(describeReviewCommentDispatch(res, "terminal").message).toContain(
+      `That was the last batch: all ${edited.length} review comments sent.`,
+    );
+
+    // Removing every unsent comment leaves nothing pending, so the next send starts over.
+    const onlySent = queue.filter((c) => firstIds.includes(c.id));
+    expect(planReviewCommentSend(onlySent, scope, first.progress)).toMatchObject({
+      pending: onlySent,
+      alreadySent: { comments: 0, batches: 0 },
+    });
+    // Progress made in one scope does not carry to another.
+    expect(planReviewCommentSend(queue, "pr:other", first.progress).pending).toEqual(queue);
+  });
+
+  it("shortens a single comment larger than a whole message instead of sending an empty prompt", async () => {
+    const huge = comment(1, "🙂".repeat(AGENT_MESSAGE_MAX_BYTES), "+ const kept = false;");
+    const batches = partitionReviewCommentsForAgent([huge, comment(2, "Small one.")]);
+
+    expect(batches.map((b) => b.comments.length)).toEqual([1, 1]);
+    expect(batches[0].truncated).toBe(true);
+    expect(bytes(batches[0].text)).toBeLessThanOrEqual(AGENT_MESSAGE_MAX_BYTES);
+    expect(batches[0].text).toContain("1. src/file1.ts:1\nNote: 🙂");
+    expect(batches[0].text.endsWith("…")).toBe(true);
+    // No lone surrogate from cutting an emoji in half.
+    expect(batches[0].text).toBe(new TextDecoder().decode(new TextEncoder().encode(batches[0].text)));
+    expect(batches[0].text).not.toContain("\uFFFD");
+    expect(batches[1].truncated).toBe(false);
+    expect(batches[1].text).toContain("2. src/file2.ts:2\nNote: Small one.");
+
+    const sendToMavi = vi.fn();
+    const res = await dispatchReviewCommentsToAgent([huge], { target: "mavi" }, { sendToTerminal: vi.fn(async () => true), sendToMavi });
+    expect(res).toMatchObject({ sent: true, includedCount: 1, remainingCount: 0, batchCount: 1, truncated: true });
+    expect(describeReviewCommentDispatch(res, "mavi")).toEqual({
+      kind: "warning",
+      message: "Opened Mavi composer with 1 review comment. A comment too long for one message was shortened.",
+    });
+  });
+
+  it("sends nothing for an empty queue", async () => {
+    const sendToTerminal = vi.fn(async () => true);
+    expect(partitionReviewCommentsForAgent([])).toEqual([]);
+    expect(formatReviewCommentsForAgent([])).toBe("");
+    const res = await dispatchReviewCommentsToAgent([], { target: "terminal" }, { sendToTerminal, sendToMavi: vi.fn() });
+    expect(res.sent).toBe(false);
+    expect(sendToTerminal).not.toHaveBeenCalled();
   });
 });
