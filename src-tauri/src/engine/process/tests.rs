@@ -1252,6 +1252,110 @@ fn background_process_admission_reserves_foreground_capacity() {
     drop(first);
 }
 
+/// The land queue on a three-core host: the limit is 6, so the background
+/// class has one share. A background thread opened its long-lived
+/// `git merge-tree --stdin` stream, which took that share, and then started
+/// `git rev-parse` beside it. The only holder of the share was the caller
+/// itself, so the second spawn waited its whole 90 s and the landing failed
+/// with "timed out ... waiting for a process slot". A stream that has given
+/// its class share back keeps its slot and lets its owner spawn.
+#[test]
+fn a_stream_that_released_its_class_share_does_not_block_its_own_thread() {
+    use crate::test_support::coverage_relaxed;
+    for limit in [4, 6] {
+        let gate = super::SpawnGate::new(limit);
+        assert_eq!((limit / 4).max(1), 1, "the class cap under test is one");
+        super::with_background_processes(|| {
+            let mut stream = gate
+                .acquire(Instant::now() + coverage_relaxed(Duration::from_secs(5)))
+                .expect("the stream's slot");
+            // The defect, as CI reported it: the same thread asks again and is
+            // told the slot never came free.
+            let refused = gate
+                .acquire_until(Instant::now() + Duration::from_millis(20), &|| false)
+                .err();
+            assert!(
+                matches!(refused, Some(Refusal::TimedOut { .. })),
+                "a stream still holding the only class share blocks its own thread: {refused:?}"
+            );
+
+            stream.release_class_share();
+            {
+                let state = gate.state.lock().unwrap();
+                assert_eq!(
+                    (state.in_flight, state.background),
+                    (1, 0),
+                    "the stream keeps its slot and gives back only the class share"
+                );
+            }
+            let nested = gate
+                .acquire_until(
+                    Instant::now() + coverage_relaxed(Duration::from_secs(5)),
+                    &|| false,
+                )
+                .unwrap_or_else(|refusal| {
+                    panic!("limit {limit}: the stream's own thread was refused: {refusal:?}")
+                });
+            {
+                let state = gate.state.lock().unwrap();
+                assert_eq!((state.in_flight, state.background), (2, 1));
+            }
+            // The nested child holds the share now, so the class cap still
+            // binds every other background spawn.
+            assert!(
+                gate.acquire(Instant::now() + Duration::from_millis(20))
+                    .is_none(),
+                "the class cap must still hold for one-shot children"
+            );
+
+            // Releasing twice gives back one share, and the stream's drop
+            // gives back none: the nested child's share is still counted.
+            stream.release_class_share();
+            assert_eq!(gate.state.lock().unwrap().background, 1);
+            drop(stream);
+            {
+                let state = gate.state.lock().unwrap();
+                assert_eq!((state.in_flight, state.background), (1, 1));
+            }
+            drop(nested);
+        });
+        let state = gate.state.lock().unwrap();
+        assert_eq!(
+            (state.in_flight, state.background, state.waiting_background),
+            (0, 0, 0)
+        );
+        assert_eq!(state.peak, 2);
+    }
+}
+
+/// Only the background class has a share to give back. For any other permit
+/// the call changes nothing, and a background child running beside it keeps
+/// its count through the other permit's drop.
+#[test]
+fn releasing_the_class_share_of_a_reactive_permit_changes_nothing() {
+    use crate::test_support::coverage_relaxed;
+    let gate = super::SpawnGate::new(4);
+    let wait = coverage_relaxed(Duration::from_secs(5));
+    let mut reactive = gate
+        .acquire(Instant::now() + wait)
+        .expect("a reactive slot");
+    let background = super::with_background_processes(|| gate.acquire(Instant::now() + wait))
+        .expect("the background share");
+    reactive.release_class_share();
+    {
+        let state = gate.state.lock().unwrap();
+        assert_eq!((state.in_flight, state.background), (2, 1));
+    }
+    drop(reactive);
+    {
+        let state = gate.state.lock().unwrap();
+        assert_eq!((state.in_flight, state.background), (1, 1));
+    }
+    drop(background);
+    let state = gate.state.lock().unwrap();
+    assert_eq!((state.in_flight, state.background), (0, 0));
+}
+
 #[test]
 #[cfg(unix)]
 fn audit_capture_refuses_incomplete_stderr() {

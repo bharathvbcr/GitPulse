@@ -10048,6 +10048,55 @@ impl QuarantineSession {
         without_lazy_fetch(|| self.merge_tree_streamed(ours, theirs))
     }
 
+    /// Starts the rebuild's `git merge-tree --stdin` child. It keeps a
+    /// concurrency slot for as long as it lives, but not the background class
+    /// share it was admitted on.
+    fn open_merge_stream(&self) -> Result<QuarantinedMergeStream, LandError> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(LandError::Failed {
+                message: "quarantined merge-tree deadline exceeded".into(),
+            });
+        }
+        let mut child = git_spawn_quarantined_streaming(
+            &self.repo,
+            &[
+                "merge-tree",
+                "--stdin",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                "-z",
+            ],
+            self.quarantine.path(),
+            &self.alternates,
+            remaining.min(DEFAULT_TIMEOUT),
+        )
+        .map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?;
+        // The stream stays open across the whole rebuild while this
+        // thread runs one-shot git beside it (the hook check, the git
+        // fallbacks of the object reads, conflict inspection). Counted
+        // against the background class cap it would block those on a
+        // host whose cap is one, each waiting out its deadline for a
+        // share its own caller holds.
+        child.release_class_share();
+        let stdin = child.take_stdin().ok_or_else(|| LandError::Failed {
+            message: "merge-tree --stdin missing stdin".into(),
+        })?;
+        let stdout = child.take_stdout().ok_or_else(|| LandError::Failed {
+            message: "merge-tree --stdin missing stdout".into(),
+        })?;
+        let stderr = child.take_stderr();
+        Ok(QuarantinedMergeStream {
+            child,
+            stdin: Some(BufWriter::new(stdin)),
+            stdout: BufReader::new(stdout),
+            stderr,
+        })
+    }
+
     fn merge_tree_streamed(&mut self, ours: &str, theirs: &str) -> Result<MergeOutcome, LandError> {
         if self.stream.is_none() {
             if self.respawns >= MAX_STREAM_RESPAWNS {
@@ -10058,42 +10107,7 @@ impl QuarantineSession {
                 });
             }
             if self.respawns > 0 || self.stream.is_none() {
-                let remaining = self.deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(LandError::Failed {
-                        message: "quarantined merge-tree deadline exceeded".into(),
-                    });
-                }
-                let mut child = git_spawn_quarantined_streaming(
-                    &self.repo,
-                    &[
-                        "merge-tree",
-                        "--stdin",
-                        "--write-tree",
-                        "--name-only",
-                        "--no-messages",
-                        "-z",
-                    ],
-                    self.quarantine.path(),
-                    &self.alternates,
-                    remaining.min(DEFAULT_TIMEOUT),
-                )
-                .map_err(|e| LandError::Failed {
-                    message: e.into_message(),
-                })?;
-                let stdin = child.take_stdin().ok_or_else(|| LandError::Failed {
-                    message: "merge-tree --stdin missing stdin".into(),
-                })?;
-                let stdout = child.take_stdout().ok_or_else(|| LandError::Failed {
-                    message: "merge-tree --stdin missing stdout".into(),
-                })?;
-                let stderr = child.take_stderr();
-                self.stream = Some(QuarantinedMergeStream {
-                    child,
-                    stdin: Some(BufWriter::new(stdin)),
-                    stdout: BufReader::new(stdout),
-                    stderr,
-                });
+                self.stream = Some(self.open_merge_stream()?);
             }
         }
 
@@ -22837,6 +22851,53 @@ exit 0
             has_quarantine_gix_blockers(&gix_repo, &common),
             "a refs/replace that cannot be listed must count as a blocker"
         );
+    }
+
+    /// A background lane on a host whose background class has one share (three
+    /// cores or fewer): the rebuild's `git merge-tree --stdin` stream stays
+    /// open while the same thread runs one-shot git beside it (the hook check,
+    /// the git fallback of `tree_of`). Counted against the class cap, the
+    /// stream made each of those wait out its deadline for a share its own
+    /// caller held, and `land-batch` failed with "git rev-parse timed out ...
+    /// waiting for a process slot".
+    #[cfg(unix)]
+    #[test]
+    fn a_background_rebuild_runs_git_beside_its_open_merge_tree_stream() {
+        use crate::engine::process::{
+            leak_gate, with_background_processes, with_gate_for_test, SpawnGate,
+        };
+        use crate::test_support::coverage_relaxed;
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let ours = make_branch_commit(repo, "gate-ours", "ours.txt", "ours\n", &base);
+        // Limit 4 is what a two-core host gets, 6 a three-core one: either way
+        // the background class has a single share.
+        let gate = leak_gate(SpawnGate::new(4));
+        let wait = coverage_relaxed(Duration::from_secs(20));
+        let beside = with_gate_for_test(gate, || {
+            with_background_processes(|| {
+                let mut session = QuarantineSession::open(repo, Instant::now() + wait).unwrap();
+                // Opened as `merge_tree` opens it, without a merge through it:
+                // a git that answers a `--stdin` merge only at end of input
+                // (2.43 does) would fail this test for a reason that is not
+                // the gate.
+                session.stream = Some(session.open_merge_stream().unwrap());
+                let spec = format!("{ours}^{{tree}}");
+                let run = session.quarantine.run(
+                    repo,
+                    &["rev-parse", "--verify", &spec],
+                    Instant::now() + wait,
+                );
+                assert!(
+                    session.stream.is_some(),
+                    "the case is the stream still being open"
+                );
+                run
+            })
+        });
+        let run = beside.unwrap_or_else(|e| panic!("git beside the open stream: {e}"));
+        assert!(run.success, "{}", String::from_utf8_lossy(&run.stderr));
     }
 
     /// git honours `GIT_REPLACE_REF_BASE` (it is not stripped from git
