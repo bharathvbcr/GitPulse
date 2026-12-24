@@ -33,6 +33,14 @@ export interface RevealRequest {
   column: number | null;
   /** When the request was made, for expiry. */
   at: number;
+  /**
+   * Which viewer the request is for. `null` is the Code page, where every
+   * caller that selects a file through `repoStore` means it to land. A pane
+   * that holds a file of its own (a terminal file pane) names itself, so a
+   * request for the Code page cannot move that pane, nor the pane's own
+   * go-to-line move the Code page, when both show a file of the same path.
+   */
+  scope: string | null;
 }
 
 /** Longest path this will carry, matching the linkifier's own path bound. */
@@ -68,31 +76,45 @@ export function requestReveal(
   line: number | null,
   column: number | null = null,
   now: number = Date.now(),
+  scope: string | null = null,
 ): boolean {
   if (!path || path.length > MAX_REVEAL_PATH) return false;
   if (line === null) return false;
   if (!Number.isInteger(line) || line < 1 || line > MAX_REVEAL_LINE) return false;
   const usableColumn =
     column !== null && Number.isInteger(column) && column >= 1 ? column : null;
-  pending.set({ path, line, column: usableColumn, at: now });
+  pending.set({ path, line, column: usableColumn, at: now, scope });
   return true;
 }
 
+/** True when `request` names `path` in the viewer `scope` identifies. Expiry is `consumeReveal`'s to judge. */
+export function revealIsFor(
+  request: RevealRequest | null | undefined,
+  path: string,
+  scope: string | null = null,
+): request is RevealRequest {
+  return Boolean(request) && request!.path === path && (request!.scope ?? null) === scope;
+}
+
 /**
- * Takes the pending request if it names `path` and has not expired.
+ * Takes the pending request if it names `path` in this viewer's `scope` and has not expired.
  *
  * Clearing on expiry as well as on collection matters: a request left in the
  * slot would otherwise be handed to the next viewer of that file, whenever
  * that happened to be.
  */
-export function consumeReveal(path: string, now: number = Date.now()): RevealRequest | null {
+export function consumeReveal(
+  path: string,
+  now: number = Date.now(),
+  scope: string | null = null,
+): RevealRequest | null {
   const current = get(pending);
   if (!current) return null;
   if (now - current.at > REVEAL_TTL_MS) {
     pending.set(null);
     return null;
   }
-  if (current.path !== path) return null;
+  if (!revealIsFor(current, path, scope)) return null;
   pending.set(null);
   return current;
 }
