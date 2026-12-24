@@ -2744,6 +2744,48 @@ fn terminal_orchestrate_roundtrips_over_the_mailbox_and_refuses_when_unattached(
     assert_eq!(reply["parent_session_id"], "term-100-1");
 }
 
+/// The teardown caller's token is the one field `AgentDeliver` gained. A request
+/// that carries none keeps the frame an older owner accepts (the enum refuses
+/// unknown fields), and no other request may carry one.
+#[test]
+fn agent_deliver_carries_a_caller_token_for_a_teardown_only() {
+    let deliver = |peer_id: &str, caller_token: Option<&str>| Request::AgentDeliver {
+        id: "agtdlv-1".into(),
+        repo: "/repo/wt".into(),
+        peer_id: peer_id.into(),
+        msg_id: "teardown".into(),
+        spawn: None,
+        provider: None,
+        branch: Some("term-1-1".into()),
+        prompt: None,
+        task_id: None,
+        caller_token: caller_token.map(str::to_string),
+    };
+    let token = format!("gpst_{}", "a".repeat(64));
+
+    let bare = deliver("teardown:idle", None);
+    assert_eq!(bare.validate(), Ok(()));
+    let frame = serde_json::to_value(&bare).unwrap();
+    assert!(frame.get("caller_token").is_none(), "{frame}");
+
+    let with_token = deliver("teardown:terminal:force", Some(&token));
+    assert_eq!(with_token.validate(), Ok(()));
+    let frame = serde_json::to_string(&with_token).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Request>(&frame).unwrap(),
+        with_token,
+        "{frame}"
+    );
+
+    assert!(deliver("peer-agy-1", Some(&token)).validate().is_err());
+    assert!(deliver("teardown:managed", Some("")).validate().is_err());
+    assert!(deliver("teardown:managed", Some("gpst_\n"))
+        .validate()
+        .is_err());
+    let long = "a".repeat(MAX_NATIVE_ID + 1);
+    assert!(deliver("teardown:managed", Some(&long)).validate().is_err());
+}
+
 #[test]
 fn agent_deliver_echoes_request_id_and_caps_concurrent_handlers_at_four() {
     let dir = profile();
@@ -2760,6 +2802,7 @@ fn agent_deliver_echoes_request_id_and_caps_concurrent_handlers_at_four() {
         branch: None,
         prompt: None,
         task_id: None,
+        caller_token: None,
     };
 
     // Unattached owner refuses cleanly.

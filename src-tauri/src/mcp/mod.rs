@@ -7927,6 +7927,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     op,
                     Some(&a.child_session_id),
                     caller_session_id.as_deref(),
+                    caller_token.as_deref(),
                 ) {
                     Some(Ok(reply)) => Ok(reply),
                     Some(Err(err)) => Err(err),
@@ -9466,6 +9467,66 @@ fn handle_host_load(a: HostLoadArgs) -> Result<Value, String> {
     }))
 }
 
+/// The terminal session a teardown caller says it is, and that session's capability
+/// token, from the arguments or else the caller's environment.
+///
+/// The pair travels to the desktop owner, which checks it before sparing that session
+/// or recording it as the actor (`orchestrate::authorize_teardown_caller`). What can be
+/// refused without the owner is refused here, before anything is torn down: half a
+/// pair, and a token that is not shaped like one. A caller outside a Waylode terminal
+/// names neither.
+fn resolve_teardown_caller(
+    caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let given = |value: Option<&str>, name: &str, legacy: &str| {
+        value
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                crate::env_compat::var_compat(name, legacy)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+    };
+    let (sid, tok) = read_caller_env(|| {
+        (
+            given(
+                caller_session_id,
+                crate::terminal::TERMINAL_SESSION_ENV,
+                crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
+            ),
+            given(
+                caller_token,
+                crate::terminal::orchestrate::SESSION_TOKEN_ENV,
+                crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
+            ),
+        )
+    });
+    match (&sid, &tok) {
+        (None, None) => {}
+        (Some(_), Some(tok)) => {
+            if !crate::terminal::orchestrate::is_well_formed_token(tok) {
+                return Err(crate::terminal::orchestrate::CREDENTIAL_REFUSAL.to_string());
+            }
+        }
+        (Some(_), None) => {
+            return Err(format!(
+                "partial terminal caller credentials: caller_session_id is set without {} / caller_token (provide both, or omit both)",
+                crate::terminal::orchestrate::SESSION_TOKEN_ENV
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(format!(
+                "partial terminal caller credentials: caller_token is set without {} / caller_session_id (provide both, or omit both)",
+                crate::terminal::TERMINAL_SESSION_ENV
+            ));
+        }
+    }
+    Ok((sid, tok))
+}
+
 fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -9474,22 +9535,8 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
     let mode = a.mode.as_deref().unwrap_or("single");
     let dry_run = a.dry_run.unwrap_or(false);
     let force_busy = a.force_busy.unwrap_or(false);
-    let _ = &a.caller_token;
-    let caller_sid = read_caller_env(|| {
-        a.caller_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                crate::env_compat::var_compat(
-                    crate::terminal::TERMINAL_SESSION_ENV,
-                    crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
-                )
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-            })
-    });
+    let (caller_sid, caller_tok) =
+        resolve_teardown_caller(a.caller_session_id.as_deref(), a.caller_token.as_deref())?;
 
     if mode == "single"
         && a.terminal_session_id.is_none()
@@ -9548,7 +9595,13 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         if dry_run {
             op.push_str(":dry");
         }
-        match a2a::reach_desktop_teardown(&repo_root, &op, None, caller_sid.as_deref()) {
+        match a2a::reach_desktop_teardown(
+            &repo_root,
+            &op,
+            None,
+            caller_sid.as_deref(),
+            caller_tok.as_deref(),
+        ) {
             Some(Ok(reply)) => {
                 if let Some(arr) = reply["closed_terminals"].as_array() {
                     closed_terminals
@@ -9579,8 +9632,13 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                 } else {
                     "teardown:terminal"
                 };
-                match a2a::reach_desktop_teardown(&repo_root, op, Some(tid), caller_sid.as_deref())
-                {
+                match a2a::reach_desktop_teardown(
+                    &repo_root,
+                    op,
+                    Some(tid),
+                    caller_sid.as_deref(),
+                    caller_tok.as_deref(),
+                ) {
                     Some(Ok(_)) => closed_terminals.push(tid.to_string()),
                     Some(Err(err)) => errors.push(format!("terminal teardown {tid}: {err}")),
                     None => errors.push(format!(
@@ -9596,6 +9654,7 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                     "teardown:managed",
                     Some(rid),
                     caller_sid.as_deref(),
+                    caller_tok.as_deref(),
                 ) {
                     Some(Ok(_)) => stopped_run_id = Some(rid.to_string()),
                     Some(Err(err)) => errors.push(format!("managed run stop {rid}: {err}")),

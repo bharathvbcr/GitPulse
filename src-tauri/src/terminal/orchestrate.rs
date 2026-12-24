@@ -89,7 +89,7 @@ const SCREEN_SYNC_BUDGET: Duration = Duration::from_secs(2);
 const HEX_TOKEN_LEN: usize = 64;
 const FULL_TOKEN_LEN: usize = SESSION_TOKEN_PREFIX.len() + HEX_TOKEN_LEN;
 
-const CREDENTIAL_REFUSAL: &str = "invalid or expired terminal session credentials";
+pub(crate) const CREDENTIAL_REFUSAL: &str = "invalid or expired terminal session credentials";
 const LINEAGE_REFUSAL: &str = "child terminal session is not owned by this caller";
 const MAX_RECORDED_BLOCKS: usize = 16;
 const MAX_BLOCK_CMD_BYTES: usize = 4 * 1024;
@@ -559,7 +559,7 @@ pub(crate) fn mint_session_token() -> Result<String, String> {
     Ok(out)
 }
 
-fn is_well_formed_token(token: &str) -> bool {
+pub(crate) fn is_well_formed_token(token: &str) -> bool {
     let Some(hex) = token.strip_prefix(SESSION_TOKEN_PREFIX) else {
         return false;
     };
@@ -4918,15 +4918,65 @@ fn close_child_internal(
     Ok(already_ended)
 }
 
+/// Checks the terminal session a teardown caller says it is, before the teardown
+/// spares that session or records it as the actor.
+///
+/// A session id is no secret (`waylode_terminal_list` prints them), so on its own it
+/// proves nothing: with one, the caller must present that session's capability token,
+/// and the session must be live in this repository family. A caller that names no
+/// session presents no token either; it is the unattributed `teardown` actor, spared
+/// nothing. One of the two without the other is refused.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn authorize_teardown_caller(
+    state: &TerminalSessions,
+    repo_path: &str,
+    caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
+) -> Result<(), String> {
+    if caller_session_id.is_none() && caller_token.is_none() {
+        return Ok(());
+    }
+    let repo_buf = canonical_trusted_repo(repo_path)?;
+    authorize_teardown_session(
+        state,
+        &repo_buf.to_string_lossy(),
+        caller_session_id,
+        caller_token,
+    )
+}
+
+/// [`authorize_teardown_caller`] against an already admitted `canonical_repo`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn authorize_teardown_session(
+    state: &TerminalSessions,
+    canonical_repo: &str,
+    caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
+) -> Result<(), String> {
+    match (caller_session_id, caller_token) {
+        (None, None) => Ok(()),
+        (Some(_), Some(_)) => authorize_caller(
+            &state.orchestration,
+            caller_session_id,
+            caller_token,
+            None,
+            canonical_repo,
+        )
+        .map(|_| ()),
+        _ => Err(CREDENTIAL_REFUSAL.to_string()),
+    }
+}
+
 /// Closes a terminal session in the same trusted Git repository family during
 /// wrap-up (`waylode_terminal_close(allow_repo_session: true)` or
 /// `waylode_session_teardown`). Never closes the caller itself, respects
 /// protected sessions (`KillOutcome::SkippedProtected`), and refuses busy
 /// sessions unless `force_busy` is `true`.
 ///
-/// `caller_session_id` is what the caller said, not proof: it labels the record and
-/// spares that session, and never makes a busy session the caller's own. A parent
-/// closes its busy child with [`OrchestrateCall::Close`], which checks its token.
+/// A `caller_session_id` is checked against `caller_token`
+/// ([`authorize_teardown_caller`]) before it labels the record and spares that
+/// session; it still never makes a busy session the caller's own. A parent closes
+/// its busy child with [`OrchestrateCall::Close`].
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn close_repo_session(
     state: &TerminalSessions,
@@ -4934,10 +4984,12 @@ pub(crate) fn close_repo_session(
     repo_path: &str,
     target_session_id: &str,
     caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
     force_busy: bool,
 ) -> Result<Value, String> {
     let repo_buf = canonical_trusted_repo(repo_path)?;
     let canonical_repo = repo_buf.to_string_lossy().into_owned();
+    authorize_teardown_session(state, &canonical_repo, caller_session_id, caller_token)?;
     if !is_session_id(target_session_id) {
         return Err("target terminal session id is invalid".into());
     }
@@ -5013,11 +5065,13 @@ pub(crate) fn teardown_idle_repo_sessions(
     ui: &dyn OrchestrateUiSink,
     repo_path: &str,
     caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
     force_busy: bool,
     dry_run: bool,
 ) -> Result<Value, String> {
     let repo_buf = canonical_trusted_repo(repo_path)?;
     let canonical_repo = repo_buf.to_string_lossy().into_owned();
+    authorize_teardown_session(state, &canonical_repo, caller_session_id, caller_token)?;
     let candidates: Vec<(String, bool, bool, String, String)> = {
         let inner = state.orchestration.lock();
         inner
@@ -7195,7 +7249,7 @@ pub(crate) mod tests {
         let ui = TestUiSink::default();
         let (_guard, repo) = init_trusted_repo();
         let parent = "term-100-a";
-        state
+        let parent_token = state
             .orchestration
             .register_test_parent(parent, Path::new(&repo));
         let child = "term-100-b";
@@ -7224,9 +7278,9 @@ pub(crate) mod tests {
                 }),
             )
             .unwrap();
-        for caller in [Some(parent), Some("term-100-c"), None] {
-            let err = close_repo_session(&state, &ui, &repo, child, caller, false)
-                .expect_err("a busy child needs its parent's token or force");
+        for (caller, token) in [(Some(parent), Some(parent_token.as_str())), (None, None)] {
+            let err = close_repo_session(&state, &ui, &repo, child, caller, token, false)
+                .expect_err("a busy child needs its parent's close or force");
             assert!(
                 err.contains("command currently running"),
                 "{caller:?}: {err}"
@@ -7237,7 +7291,77 @@ pub(crate) mod tests {
 
         // Ended, it is nobody's running work.
         telemetry.0.lock().unwrap().ended = true;
-        close_repo_session(&state, &ui, &repo, child, None, false).expect("an ended child closes");
+        close_repo_session(&state, &ui, &repo, child, None, None, false)
+            .expect("an ended child closes");
+    }
+
+    /// A session id is printed by `waylode_terminal_list`, so teardown takes it only
+    /// with that session's token: a claimed id must not spare a session from a sweep
+    /// or be recorded as the actor of a close.
+    #[test]
+    fn teardown_checks_the_token_of_the_session_the_caller_claims() {
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let (_guard, repo) = init_trusted_repo();
+        let caller = "term-100-a";
+        let caller_token = state
+            .orchestration
+            .register_test_parent(caller, Path::new(&repo));
+        let idle = "term-100-b";
+        state
+            .orchestration
+            .register_test_parent(idle, Path::new(&repo));
+        let other_token = mint_session_token().unwrap();
+
+        let refused = [
+            // Another session's token, a malformed one, an id nobody holds, and half a pair.
+            (Some(caller), Some(other_token.as_str())),
+            (Some(caller), Some("invalid-bogus-token")),
+            (Some("term-100-z"), Some(caller_token.as_str())),
+            (Some(caller), None),
+            (None, Some(caller_token.as_str())),
+        ];
+        for (sid, token) in refused {
+            let err = close_repo_session(&state, &ui, &repo, idle, sid, token, false)
+                .expect_err("an unproven caller session must be refused");
+            assert_eq!(err, CREDENTIAL_REFUSAL, "{sid:?}");
+            for dry_run in [true, false] {
+                let err =
+                    teardown_idle_repo_sessions(&state, &ui, &repo, sid, token, false, dry_run)
+                        .expect_err("an unproven caller session must not steer a sweep");
+                assert_eq!(err, CREDENTIAL_REFUSAL, "{sid:?} dry_run={dry_run}");
+            }
+            let err = authorize_teardown_caller(&state, &repo, sid, token)
+                .expect_err("an unproven caller session must not stop a managed run");
+            assert_eq!(err, CREDENTIAL_REFUSAL, "{sid:?}");
+        }
+        {
+            let inner = state.orchestration.lock();
+            assert!(!inner.sessions[idle].ended && !inner.sessions[caller].ended);
+        }
+        assert!(ui.closed.lock().unwrap().is_empty());
+
+        // The proven session is spared; a caller that names none is spared nothing.
+        authorize_teardown_caller(&state, &repo, Some(caller), Some(&caller_token)).unwrap();
+        authorize_teardown_caller(&state, &repo, None, None).unwrap();
+        let plan = teardown_idle_repo_sessions(
+            &state,
+            &ui,
+            &repo,
+            Some(caller),
+            Some(&caller_token),
+            false,
+            true,
+        )
+        .expect("a proven caller sweeps");
+        assert_eq!(plan["closed_terminals"], json!([idle]), "{plan}");
+        let plan = teardown_idle_repo_sessions(&state, &ui, &repo, None, None, false, true)
+            .expect("an unattributed caller sweeps");
+        assert_eq!(
+            plan["closed_terminals"].as_array().map(Vec::len),
+            Some(2),
+            "{plan}"
+        );
     }
 
     #[test]
