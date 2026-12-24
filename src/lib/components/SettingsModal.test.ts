@@ -923,7 +923,9 @@ describe("SettingsModal group pills and rail tooltips", () => {
       const row = source.slice(source.indexOf(`data-setting="${id}"`));
       expect(row.slice(0, row.indexOf("</div>")), id).toContain(`props={{ part: "${part}" }}`);
     }
-    expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(3);
+    const browser = source.slice(source.indexOf('data-setting="terminal-browser"'));
+    expect(browser.slice(0, browser.indexOf("</div>"))).toContain("load={loadBrowserSection}");
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(4);
     expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(2);
   });
 

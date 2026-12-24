@@ -301,7 +301,7 @@ export const CONTRACTS = Object.freeze([
   { label: "session-alert-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "sessionAlertsStore.ts"), structs: ["SessionAlertSettings"] },
   { label: "lappi", rustPath: rust("lappi", "mod.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiView"] },
   { label: "lappi-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiSettings"] },
-  { label: "lappi-store", rustPath: rust("lappi", "record.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["StoreStatus"] },
+  { label: "lappi-store", rustPath: path.join(REPO_ROOT, "src-tauri", "vendored", "dc-lappi", "src", "record.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["StoreStatus"] },
   {
     label: "lappi-pr-triage",
     rustPath: rust("lappi", "pr_triage.rs"),
@@ -430,7 +430,8 @@ export const CONTRACTS = Object.freeze([
   // Turn checkpoints (`refs/gitpulse/turns/`): `omissions` is how a partial
   // checkpoint says so, and a renamed field there would read as complete.
   { label: "turn-checkpoints", rustPath: rust("engine", "turn_checkpoint.rs"), tsPath: ts("diff", "turnCheckpoints.ts"), structs: ["TurnCheckpointList", "TurnCheckpointSummary", "Omissions", "TurnCheckpointDiff", "TurnCheckpointRestore"] },
-  { label: "worktree-merge-batch", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("workbench", "attemptWorktree.ts"), structs: ["WorktreeMergeBatchLane", "WorktreeMergeBatchOutcome", "WorktreeMergeBatchResult"] },
+  { label: "worktree-merge-batch", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("workbench", "attemptWorktree.ts"), structs: ["WorktreeMergeBatchLane", "WorktreeMergeBatchOutcome", "PostLandRestackOutcome", "PendingRestackStep", "WorktreeMergeBatchResult"] },
+  { label: "land-queue-train", rustPath: rust("engine", "land_queue.rs"), tsPath: ts("workbench", "attemptWorktree.ts"), structs: ["LandQueueTrainSlot", "LandQueueTrainEvent", "LandQueueStatusSnapshot"] },
   { label: "conflict-proposal-session", rustPath: rust("diff", "conflict_session.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalSessionFile", "ProposalSessionSnapshot", "ResolvedProposalTree"] },
   { label: "conflict-proposal-request", rustPath: rust("commands", "conflict.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalFileResolutionInput", "BuildProposalTreeInput"] },
   { label: "conflict-file-key", rustPath: rust("engine", "land_proposals.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ConflictFileKey"] },

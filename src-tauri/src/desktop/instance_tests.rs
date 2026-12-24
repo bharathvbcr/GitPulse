@@ -189,10 +189,6 @@ fn requests_are_bounded_before_anything_acts_on_them() {
         },
         Request::Browse {
             repo: "/r".into(),
-            url: "https://example.com/".into(),
-        },
-        Request::Browse {
-            repo: "/r".into(),
             url: "file:///etc/passwd".into(),
         },
         Request::Browse {
@@ -262,6 +258,45 @@ fn requests_are_bounded_before_anything_acts_on_them() {
     }
 }
 
+/// A website is a request the app takes, until browser sessions are limited to
+/// local addresses; then the sender refuses it and so does the app.
+#[test]
+fn a_website_is_browsable_until_sessions_are_limited_to_local_addresses() {
+    let serial = crate::test_support::env::env_serial();
+    let dir = profile();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set(
+            crate::tool_config::TOOL_CONFIG_ENV,
+            dir.path().join("tools.json"),
+        )
+        .invalidating(crate::tool_config::invalidate_cache);
+    let limit = |local_only| {
+        crate::tool_config::save_browser_settings(crate::tool_config::BrowserSettings {
+            local_only,
+        })
+        .expect("save the setting")
+    };
+    let site = Request::Browse {
+        repo: "/r".into(),
+        url: "https://example.com/".into(),
+    };
+    let local = Request::Browse {
+        repo: "/r".into(),
+        url: "http://localhost:5173/".into(),
+    };
+
+    limit(false);
+    assert_eq!(site.validate(), Ok(()));
+
+    limit(true);
+    let refused = site.validate().expect_err("the app refuses it");
+    assert!(refused.contains("limited to local addresses"), "{refused}");
+    let refused = crate::browser::ask_app_to_browse(dir.path(), "/r", "https://example.com/")
+        .expect_err("the sender refuses it");
+    assert!(refused.contains("limited to local addresses"), "{refused}");
+    assert_eq!(local.validate(), Ok(()));
+}
+
 /// What `gitpulse_browser_open` sends reaches the owner's sink as is, and an
 /// owner that does not know the request (a GitPulse built before browser
 /// sessions) refuses it with a reason rather than accepting it silently.
@@ -281,9 +316,9 @@ fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
             url: "http://localhost:5173/".into(),
         }
     );
-    let refused = crate::browser::ask_app_to_browse(dir.path(), "/repo", "https://example.com/")
-        .expect_err("a remote URL is refused before it is sent");
-    assert!(refused.contains("loopback"), "{refused}");
+    let refused = crate::browser::ask_app_to_browse(dir.path(), "/repo", "file:///etc/passwd")
+        .expect_err("a file is refused before it is sent");
+    assert!(refused.contains("only http and https"), "{refused}");
 
     // The frame an older owner would have to parse: an unknown variant.
     let (mut stream, mut reader) = raw(dir.path());
