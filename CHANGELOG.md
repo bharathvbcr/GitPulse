@@ -301,6 +301,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
+- **Brackets around a command no longer hide the settings or hook file it writes.**
+  An agent's command in a subshell, such as `(echo '{}' > .mcp.json)`, was not
+  recognized as writing a protected file, because the closing bracket was read as
+  part of the name. Protected branches and protected files are now read the same way.
 - Only a person starts or decides a best-of-N race, in the app; over MCP, the daemon and
   `wl best-of-n`, races can only be listed and compared.
 - **Contained sessions of Grok and raw shells protect more of `.git`.** Git's settings,
