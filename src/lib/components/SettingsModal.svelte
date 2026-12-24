@@ -177,6 +177,7 @@
   import LicencesSetting from "./LicencesSetting.svelte";
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
+  import SpendBreakerSettings from "./SpendBreakerSettings.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
   import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
@@ -2049,7 +2050,7 @@
                     <ClaimGuardSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "compiler-cache"])}>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "compiler-cache", "spend-breakers"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
                     <AgentLimitSetting
@@ -2086,6 +2087,12 @@
                   </div>
                   <div data-setting="compiler-cache" hidden={!shown("compiler-cache")}>
                     <CompilerCacheSettings active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="spend-breakers" hidden={!shown("spend-breakers")}>
+                    <SpendBreakerSettings
+                      active={isOpen && activeSection === "agents"}
+                      repoPath={$repoStore.currentPath}
+                    />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["session-alerts", "bell-asks"])}>

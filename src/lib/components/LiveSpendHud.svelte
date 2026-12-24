@@ -9,6 +9,7 @@
     fetchSpendSummaryWhenReady,
     formatCompactTokens,
     formatUsd,
+    SPEND_BREAKERS_UPDATED_EVENT,
     type SpendSummary,
   } from "../insights/spendHud";
   import type { TokenTotals } from "../ledger/runTimeline";
@@ -51,12 +52,18 @@
       summary = null;
       return;
     }
+    // Caps saved in Settings change the verdict without any new spend.
+    const onBreakersUpdated = () => {
+      void refreshSpend(repo);
+    };
+    window.addEventListener(SPEND_BREAKERS_UPDATED_EVENT, onBreakersUpdated);
     if (isMainReady()) {
       untrack(() => {
         void refreshSpend(repo);
       });
       return () => {
         ++fetchSeq;
+        window.removeEventListener(SPEND_BREAKERS_UPDATED_EVENT, onBreakersUpdated);
       };
     }
     const cancelIdle = deferUntilMainReadyIdle(() => {
@@ -65,6 +72,7 @@
     return () => {
       ++fetchSeq;
       cancelIdle();
+      window.removeEventListener(SPEND_BREAKERS_UPDATED_EVENT, onBreakersUpdated);
     };
   });
 

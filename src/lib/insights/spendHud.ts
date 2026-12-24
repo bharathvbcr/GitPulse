@@ -90,6 +90,27 @@ export function inferContextWindowTokens(model: string | null | undefined): numb
   return 200_000;
 }
 
+/**
+ * Reads a cap field from the breaker form; blank means no cap. A bound
+ * `<input type="number">` holds a number once edited and null once cleared,
+ * not the string it started with.
+ */
+export function parseOptionalUsd(
+  raw: string | number | null,
+  label: string,
+): { ok: true; value: number | null } | { ok: false; error: string } {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return { ok: true, value: null };
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 100_000) {
+    return { ok: false, error: `${label} must be a positive USD amount up to 100,000.` };
+  }
+  return { ok: true, value: parsed };
+}
+
+/** Fired on `window` after the breaker caps are saved, so open spend HUDs re-read them. */
+export const SPEND_BREAKERS_UPDATED_EVENT = "waylode:spend-breakers-updated";
+
 export const spendApi = {
   summary: async (repoPath: string): Promise<SpendSummary> =>
     invoke<SpendSummary>("cmd_spend_summary", { repoPath }),

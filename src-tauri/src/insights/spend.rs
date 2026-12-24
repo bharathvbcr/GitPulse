@@ -629,7 +629,7 @@ pub fn evaluate_breakers(
         .map(|cap| {
             sessions
                 .iter()
-                .filter(|s| cap > 0.0 && s.cost_usd >= cap)
+                .filter(|s| s.tripped && cap > 0.0)
                 .map(|s| s.session_id.clone())
                 .collect()
         })
@@ -692,6 +692,8 @@ pub fn spend_summary_in_dir(
         model: String,
         usage: TokenUsage,
         cost_nano: u64,
+        today_cost_nano: u64,
+        has_today_usage: bool,
     }
     let mut by_session: BTreeMap<String, SessionAccum> = BTreeMap::new();
 
@@ -736,8 +738,9 @@ pub fn spend_summary_in_dir(
             let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
             let nano = compute_cost_nano_usd(usage, pricing);
 
+            let is_today = ev.ts_utc.starts_with(today_prefix);
             month_nano = month_nano.saturating_add(nano);
-            if ev.ts_utc.starts_with(today_prefix) {
+            if is_today {
                 today_nano = today_nano.saturating_add(nano);
             }
             total_input = total_input.saturating_add(usage.input);
@@ -767,6 +770,10 @@ pub fn spend_summary_in_dir(
                 .cache_creation
                 .saturating_add(usage.cache_creation);
             entry.cost_nano = entry.cost_nano.saturating_add(nano);
+            if is_today {
+                entry.has_today_usage = true;
+                entry.today_cost_nano = entry.today_cost_nano.saturating_add(nano);
+            }
         }
         if last_id <= after_id || (!page.more && !page.byte_capped) {
             break;
@@ -783,7 +790,9 @@ pub fn spend_summary_in_dir(
         .into_iter()
         .map(|(session_id, acc)| {
             let cost_usd = nano_to_usd(acc.cost_nano);
-            let tripped = session_cap.is_some_and(|cap| cap > 0.0 && cost_usd >= cap);
+            let today_session_usd = nano_to_usd(acc.today_cost_nano);
+            let tripped = acc.has_today_usage
+                && session_cap.is_some_and(|cap| cap > 0.0 && today_session_usd >= cap);
             SessionSpendRow {
                 session_id,
                 agent_kind: acc.agent_kind,
@@ -854,8 +863,14 @@ pub fn hook_refusal_in_dir(
     if !breakers.enabled {
         return None;
     }
-    let Ok(summary) = spend_summary_in_dir(&repo_root, config_dir, None, None) else {
-        return None;
+    let summary = match spend_summary_in_dir(&repo_root, config_dir, None, None) {
+        Ok(summary) => summary,
+        Err(err) => {
+            return Some(format!(
+                "spend_breaker_unreadable: Could not read spend ledger while spend circuit breaker is enabled ({}). Repair the ledger or disable the solo spend circuit breaker in Settings to resume.",
+                err.message()
+            ));
+        }
     };
     if summary.breaker_status.daily_tripped {
         let detail = summary
@@ -1195,5 +1210,108 @@ mod tests {
         ] {
             assert!(validate_breaker_config(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn historical_session_spend_from_earlier_day_does_not_latch_breaker_next_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        save_breaker_config_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(10.0),
+                session_cap_usd: Some(5.0),
+            },
+        )
+        .unwrap();
+
+        // Record $6.00 of spend on claude-sonnet-4-6 (2M input tokens = $6.00).
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("sess-day1".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input": 2_000_000,
+                        "output": 0,
+                        "cache_read": 0,
+                        "cache_creation": 0
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let (day1, period) = utc_today_and_period();
+        // On day 1 (the day the usage occurred), the $5 session cap trips.
+        let same_day =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&day1), Some(&period)).unwrap();
+        assert!(same_day.breaker_status.tripped);
+        assert_eq!(same_day.breaker_status.tripped_sessions, vec!["sess-day1"]);
+        assert!((same_day.month_cost_usd - 6.0).abs() < 1e-6);
+
+        // On another day of the same month, historical day-1 spend must NOT latch the breaker,
+        // while preserving month_cost_usd for monthly reporting.
+        let day2 = if day1.ends_with("-01") {
+            format!("{period}-02")
+        } else {
+            format!("{period}-01")
+        };
+        let next_day =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&day2), Some(&period)).unwrap();
+        assert!(!next_day.breaker_status.tripped);
+        assert!(next_day.breaker_status.tripped_sessions.is_empty());
+        assert!(next_day.sessions.iter().all(|s| !s.tripped));
+        assert!((next_day.month_cost_usd - 6.0).abs() < 1e-6);
+        assert_eq!(next_day.today_cost_nano_usd, 0);
+    }
+
+    #[test]
+    fn hook_refusal_fails_closed_when_breaker_enabled_and_ledger_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        save_breaker_config_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(5.0),
+                session_cap_usd: Some(2.0),
+            },
+        )
+        .unwrap();
+
+        let ledger = crate::ledger::ledger_path(&repo_str);
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        std::fs::write(&ledger, b"not a valid sqlite database").unwrap();
+
+        let refusal = hook_refusal_in_dir(&repo_str, "sess-unreadable", Some(dir.path()))
+            .expect("armed spend breaker must fail closed when ledger is unreadable");
+        assert!(refusal.contains("spend_breaker_unreadable"), "{refusal}");
     }
 }
