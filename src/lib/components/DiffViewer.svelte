@@ -411,12 +411,11 @@
   import { composeMaviThread } from "../mavi/navigate";
   import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
   import {
-    describeReviewCommentDispatch,
-    dispatchReviewCommentsToAgent,
     NO_REVIEW_COMMENT_SEND_PROGRESS,
     partitionReviewCommentsForAgent,
     planReviewCommentSend,
-    recordReviewCommentSend,
+    reviewSendProgressStore,
+    sendReviewQueue,
     reviewCommentsStore,
     type AddReviewCommentInput,
     type ReviewCommentSide,
@@ -1315,28 +1314,16 @@
   async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
     if (reviewComments.length === 0 || sendingReviewComments) return;
     sendingReviewComments = true;
-    // The queue can change while the send is in flight; record against what was planned.
-    const plan = reviewSendPlan;
-    const scopeKey = reviewScopeKey;
     try {
-      const res = await dispatchReviewCommentsToAgent(
-        plan.pending,
-        {
-          target,
-          checkout: $currentRepoPath ?? undefined,
-          label: changeLabel,
-          alreadySent: plan.alreadySent,
-        },
+      const outcome = await sendReviewQueue(
+        reviewComments,
+        { scopeKey: reviewScopeKey, target, checkout: $currentRepoPath ?? undefined, label: changeLabel },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
-          sendToMavi: (text) => composeMaviThread(text),
+          sendToMavi: (text, onSent) => composeMaviThread(text, { onSent }),
         },
       );
-      if (res.sent) {
-        const outcome = describeReviewCommentDispatch(res, target);
-        toastStore[outcome.kind](outcome.message);
-        reviewSendProgress = recordReviewCommentSend(plan.progress, scopeKey, res);
-      }
+      if (outcome) toastStore[outcome.kind](outcome.message);
     } finally {
       sendingReviewComments = false;
     }
@@ -1617,8 +1604,7 @@
   // A queue too large for one agent message goes one batch per send. Progress is
   // kept per comment, not as a batch index, so removing or editing a comment
   // between sends cannot make another one skip its turn.
-  let reviewSendProgress = $state.raw(NO_REVIEW_COMMENT_SEND_PROGRESS);
-  const reviewSendPlan = $derived(planReviewCommentSend(reviewComments, reviewScopeKey, reviewSendProgress));
+  const reviewSendPlan = $derived(planReviewCommentSend(reviewComments, reviewScopeKey, $reviewSendProgressStore[reviewScopeKey] ?? NO_REVIEW_COMMENT_SEND_PROGRESS));
   const reviewBatch = $derived(
     partitionReviewCommentsForAgent(reviewSendPlan.pending, { label: changeLabel, alreadySent: reviewSendPlan.alreadySent })[0],
   );

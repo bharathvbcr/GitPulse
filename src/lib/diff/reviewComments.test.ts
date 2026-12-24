@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { get } from "svelte/store";
 import { describe, expect, it, vi } from "vitest";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import {
@@ -12,6 +13,8 @@ import {
   planReviewCommentSend,
   recordReviewCommentSend,
   reviewCommentsStore,
+  reviewSendProgressStore,
+  sendReviewQueue,
   type ReviewComment,
   type ReviewCommentSendProgress,
 } from "./reviewComments";
@@ -180,7 +183,7 @@ describe("reviewCommentsStore and agent dispatch", () => {
       `Sent batch 1 of ${batches.length} (${first.includedCount} review comments) to agent. ` +
         `${first.remainingCount} remaining in ${batches.length - 1} more batches; send again for the next batch.`,
     );
-    expect(describeReviewCommentDispatch(first, "mavi").message).toContain(`Opened Mavi composer with batch 1 of ${batches.length}`);
+    expect(describeReviewCommentDispatch(first, "mavi").message).toContain(`Placed batch 1 of ${batches.length}`);
 
     let progress = recordReviewCommentSend(plan.progress, scope, first);
     let last = first;
@@ -292,7 +295,7 @@ describe("reviewCommentsStore and agent dispatch", () => {
     expect(res).toMatchObject({ sent: true, includedCount: 1, remainingCount: 0, batchCount: 1, truncated: true });
     expect(describeReviewCommentDispatch(res, "mavi")).toEqual({
       kind: "warning",
-      message: "Opened Mavi composer with 1 review comment. A comment too long for one message was shortened.",
+      message: "Placed 1 review comment in Mavi's message box. Start the thread to send it. A comment too long for one message was shortened.",
     });
   });
 
@@ -303,5 +306,70 @@ describe("reviewCommentsStore and agent dispatch", () => {
     const res = await dispatchReviewCommentsToAgent([], { target: "terminal" }, { sendToTerminal, sendToMavi: vi.fn() });
     expect(res.sent).toBe(false);
     expect(sendToTerminal).not.toHaveBeenCalled();
+  });
+});
+
+describe("a queue sent in batches", () => {
+  const queue = [1, 2, 3].map((i) => comment(i, `note ${i} ${"x".repeat(200)}`));
+
+  /** Mavi's message box: what was placed last, and the person's Start. */
+  function messageBox() {
+    let placed: { text: string; onSent: (message: string) => void } | null = null;
+    return {
+      deps: {
+        sendToTerminal: vi.fn(async () => true),
+        sendToMavi: (text: string, onSent: (message: string) => void) => {
+          placed = { text, onSent };
+        },
+      },
+      text: () => placed!.text,
+      start: (message = placed!.text.trim()) => placed!.onSent(message),
+    };
+  }
+
+  const options = (scopeKey: string, target: "mavi" | "terminal" = "mavi") => ({ scopeKey, target, maxBytes: 400 });
+
+  it("offers the same batch again until Mavi has sent it, and never says it was sent", async () => {
+    const box = messageBox();
+    const first = await sendReviewQueue(queue, options("mavi:unstarted"), box.deps);
+    const placed = box.text();
+    expect(first?.message).toContain("Placed batch 1 of 3");
+    expect(first?.message).not.toMatch(/\bsent \d|Sent |all .* sent/);
+
+    await sendReviewQueue(queue, options("mavi:unstarted"), box.deps);
+    expect(box.text()).toBe(placed);
+    expect(get(reviewSendProgressStore)["mavi:unstarted"]).toBeUndefined();
+  });
+
+  it("moves on once Mavi sends the batch, and keeps that across the view that asked", async () => {
+    const box = messageBox();
+    await sendReviewQueue(queue, options("mavi:started"), box.deps);
+    box.start(`Please look.\n\n${box.text()}`);
+    box.start();
+    expect(get(reviewSendProgressStore)["mavi:started"]?.batches).toBe(1);
+
+    const second = await sendReviewQueue(queue, options("mavi:started"), box.deps);
+    expect(box.text()).toContain("batch 2 of 3");
+    box.start();
+    const last = await sendReviewQueue(queue, options("mavi:started"), box.deps);
+    expect(box.text()).toContain("batch 3 of 3");
+    expect(second?.message).toContain("Placed batch 2 of 3");
+    expect(last?.message).not.toContain("all");
+  });
+
+  it("does not count a message the batch was taken out of", async () => {
+    const box = messageBox();
+    await sendReviewQueue(queue, options("mavi:replaced"), box.deps);
+    box.start("Something else entirely");
+    expect(get(reviewSendProgressStore)["mavi:replaced"]).toBeUndefined();
+  });
+
+  it("counts a terminal batch once the terminal took it, and not when it did not", async () => {
+    const box = messageBox();
+    box.deps.sendToTerminal.mockResolvedValueOnce(false);
+    expect(await sendReviewQueue(queue, options("term:queue", "terminal"), box.deps)).toBeNull();
+    expect(get(reviewSendProgressStore)["term:queue"]).toBeUndefined();
+    await sendReviewQueue(queue, options("term:queue", "terminal"), box.deps);
+    expect(get(reviewSendProgressStore)["term:queue"]?.batches).toBe(1);
   });
 });

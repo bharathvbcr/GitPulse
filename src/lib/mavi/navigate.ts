@@ -9,7 +9,7 @@
  */
 import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore } from "../stores/repoStore";
-import { maviStore } from "./store.svelte";
+import { maviStore, type ComposeOptions } from "./store.svelte";
 
 export function showMaviThread(key: string): Promise<void> {
   interfaceStore.setGlobalSurface("repository");
@@ -30,7 +30,7 @@ export async function showMaviSession(sessionId: string): Promise<boolean> {
 }
 
 /** Opens the new-thread form, with `message` as the start of the first message. */
-export function composeMaviThread(message = "", options: { newWorktree?: boolean } = {}): void {
+export function composeMaviThread(message = "", options: ComposeOptions = {}): void {
   interfaceStore.setGlobalSurface("repository");
   repoStore.setActiveTab("mavi");
   maviStore.requestCompose(message, options);

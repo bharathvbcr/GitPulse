@@ -199,6 +199,21 @@ export interface NewThreadOptions {
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
   paneId?: string;
+  /** Called once the host has taken `firstMessage`; not when the send fails and it waits in the composer. */
+  onFirstMessageSent?: () => void;
+}
+
+export interface ComposeOptions {
+  newWorktree?: boolean;
+  /** Called with the message if the new-thread form this opens sends it. */
+  onSent?: (message: string) => void;
+}
+
+export interface MaviComposeRequest {
+  id: number;
+  message: string;
+  newWorktree: boolean;
+  onSent?: (message: string) => void;
 }
 
 class MaviStore {
@@ -226,7 +241,7 @@ class MaviStore {
    */
   viewing = $state(false);
   /** A request from elsewhere in the app to show the new-thread form. */
-  composeRequest = $state<{ id: number; message: string; newWorktree: boolean } | null>(null);
+  composeRequest = $state<MaviComposeRequest | null>(null);
   errors = $state<Record<string, string>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
@@ -640,6 +655,7 @@ class MaviStore {
     await this.#load(record);
     try {
       await this.send(record.key, options.firstMessage, options.attachments);
+      options.onFirstMessageSent?.();
     } catch (error) {
       // The thread exists either way: a retry from the form would start a
       // second agent (and, with a new worktree, a second worktree). The
@@ -1087,11 +1103,12 @@ class MaviStore {
     void this.hydrateVisiblePanes();
   }
 
-  requestCompose(message: string, options: { newWorktree?: boolean } = {}): void {
+  requestCompose(message: string, options: ComposeOptions = {}): void {
     this.composeRequest = {
       id: (this.composeRequest?.id ?? 0) + 1,
       message,
       newWorktree: options.newWorktree === true,
+      onSent: options.onSent,
     };
   }
 
