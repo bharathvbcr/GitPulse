@@ -4518,7 +4518,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
             Err(BoundedRead::TooLarge | BoundedRead::Grew) => {
                 return Err(format!(
-                    "{} exceeds {} byte limit; edit it outside GitPulse to avoid truncation",
+                    "{} exceeds {} byte limit; edit it outside Waylode to avoid truncation",
                     exclude.display(),
                     Self::GIT_EXCLUDE_CAP
                 )
@@ -4536,7 +4536,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         };
         String::from_utf8(buf).map_err(|_| {
             CommandError::from(format!(
-                "{} is not valid UTF-8; edit it outside GitPulse to avoid corrupting it",
+                "{} is not valid UTF-8; edit it outside Waylode to avoid corrupting it",
                 exclude.display()
             ))
         })

@@ -30,28 +30,65 @@ function bodyOf(source: string, signaturePrefix: string): string {
 }
 
 describe("update check privacy contract", () => {
-  const fetchBody = bodyOf(updater, "pub async fn check_channel_manifest_with_options_async(");
+  // `check_channel_manifest_with_options_async` only forwards to the broker
+  // variant with no broker, so the fetch itself — URL check, request, status
+  // handling — lives in `check_channel_manifest_with_broker_async`. Pin both:
+  // the work where it happens, and the forwarding that keeps the OSS path
+  // broker-free.
+  const optionsBody = bodyOf(updater, "pub async fn check_channel_manifest_with_options_async(");
+  const fetchBody = bodyOf(updater, "pub async fn check_channel_manifest_with_broker_async(");
+  const urlCheckBody = bodyOf(updater, "pub fn validate_updater_url(");
+  const notFoundBody = bodyOf(updater, "pub fn map_manifest_http_404(");
   const clientBody = bodyOf(updater, "pub fn updater_http_client(");
   const curlHeadBody = bodyOf(release, "fn curl_head_args_with_timeout(");
   const httpHeadBody = bodyOf(release, "pub(crate) fn http_head_ok_with_timeout(");
+  // Everything the fetch does before the manifest body is evaluated locally.
+  const requestPart = fetchBody.slice(0, fetchBody.indexOf("let install_id"));
+
+  it("forwards the plain options check with no broker", () => {
+    expect(optionsBody).toMatch(
+      /check_channel_manifest_with_broker_async\([^)]*downgrade_policy,\s*None,\s*\)/,
+    );
+    expect(fetchBody.indexOf("let install_id"), "the request part must be findable").toBeGreaterThan(0);
+  });
 
   it("contacts only the project's own upstream or enterprise HTTPS base, with HTTPS-only enforced", () => {
     expect(updater).toContain('pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY")');
-    expect(fetchBody).toContain("validate_https_url(&manifest_url)");
+    // The URL is checked before any request is built from it.
+    const check = fetchBody.indexOf("validate_updater_url(&manifest_url");
+    expect(check, "the manifest URL must be validated").toBeGreaterThanOrEqual(0);
+    expect(check).toBeLessThan(fetchBody.indexOf("client.get(&manifest_url)"));
+    // ...and that check is HTTPS-only first, then an origin allowlist.
+    expect(urlCheckBody).toMatch(/^[^{]*\{\s*let url = validate_https_url\(raw\)\?;/);
+    expect(urlCheckBody).toContain("enforce_custom_base_url(&url, custom_base_url)");
+    expect(urlCheckBody).toContain("REPOSITORY_URL");
+    expect(urlCheckBody).toContain("Err(UpdaterError::InsecureUrl(");
     expect(clientBody).toContain(".https_only(true)");
     expect(fetchBody).toContain("MANIFEST_FETCH_TIMEOUT");
   });
 
   it("never sends user tokens, repository paths, or local install IDs over the network", () => {
+    // The one credential on the wire is the Labs broker's bearer, sent only to
+    // the configured broker for an entitlement channel with no enterprise base.
+    const brokerAuth =
+      /if use_broker \{\s*if let Some\(cfg\) = broker \{\s*request = request\.bearer_auth\(&cfg\.bearer_token\);\s*\}\s*\}/;
+    expect(requestPart).toMatch(brokerAuth);
+    expect(fetchBody).toMatch(
+      /let use_broker = effective_channel\.requires_labs_entitlement\(\) && custom_base\.is_none\(\);/,
+    );
+    const rest = requestPart.replace(brokerAuth, "");
     for (const leak of ["Authorization", "token", "repo_path", "bearer", "install_id"]) {
-      const requestPart = fetchBody.slice(0, fetchBody.indexOf("let install_id"));
-      expect(requestPart, `HTTP fetch must not carry ${leak}`).not.toContain(leak);
+      expect(rest, `HTTP fetch must not carry ${leak}`).not.toContain(leak);
     }
     expect(fetchBody).not.toContain(".header(");
   });
 
   it("treats HTTP 404 on channel manifests as no-update rather than an error", () => {
-    expect(fetchBody).toContain("map_manifest_http_404");
+    expect(fetchBody).toMatch(
+      /if response\.status\(\)\.as_u16\(\) == 404 \{\s*return map_manifest_http_404\(effective_channel\);/,
+    );
+    expect(notFoundBody).toContain("update_available: false");
+    expect(notFoundBody).toContain("error: None");
   });
 
   it("hardens the curl HEAD probe against ~/.curlrc, protocol downgrade, redirect loops and truncation", () => {
