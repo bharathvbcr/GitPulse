@@ -1468,6 +1468,299 @@ fn resolve_existing_prefix_and_tail_inner(path: &Path) -> (PathBuf, bool) {
     (resolved, ok)
 }
 
+/// Whether a path segment holds a shell glob or brace character: the shell, not this
+/// guard, decides which name such a segment becomes.
+fn has_glob_meta(s: &str) -> bool {
+    s.contains(['*', '?', '[', ']', '{', '}'])
+}
+
+/// One position of a parsed segment glob: `*`, or the set of bytes (ASCII case folded) that
+/// a literal character, `?` or `[...]` accepts there.
+#[derive(Clone, Copy)]
+enum GlobTok {
+    Star,
+    Set([u64; 4]),
+}
+
+fn glob_set_add(set: &mut [u64; 4], byte: u8) {
+    let b = byte.to_ascii_lowercase();
+    set[usize::from(b >> 6)] |= 1u64 << (b & 63);
+}
+
+/// Parses one path-segment glob (`*`, `?`, `[...]`); every other byte, a brace included, is
+/// itself. Work and output are linear in the pattern.
+fn parse_segment_glob(pat: &[u8]) -> Vec<GlobTok> {
+    let mut out = Vec::with_capacity(pat.len());
+    let mut pi = 0usize;
+    while pi < pat.len() {
+        match pat[pi] {
+            b'*' => {
+                if !matches!(out.last(), Some(GlobTok::Star)) {
+                    out.push(GlobTok::Star);
+                }
+                pi += 1;
+            }
+            b'?' => {
+                out.push(GlobTok::Set([u64::MAX; 4]));
+                pi += 1;
+            }
+            b'[' => {
+                // A `]` right after the opening (or after `!`/`^`) is a member, not the end.
+                let body_start = match pat.get(pi + 1) {
+                    Some(b'!' | b'^') => pi + 2,
+                    _ => pi + 1,
+                };
+                let search_from = (body_start + 1).min(pat.len());
+                let Some(rel_close) = pat[search_from..].iter().position(|&b| b == b']') else {
+                    // Unclosed bracket: the shell reads a literal `[`.
+                    let mut set = [0u64; 4];
+                    glob_set_add(&mut set, b'[');
+                    out.push(GlobTok::Set(set));
+                    pi += 1;
+                    continue;
+                };
+                let close = search_from + rel_close;
+                let body = &pat[body_start..close];
+                let mut set = [0u64; 4];
+                let mut ci = 0usize;
+                while ci < body.len() {
+                    if ci + 2 < body.len() && body[ci + 1] == b'-' {
+                        for b in body[ci]..=body[ci + 2] {
+                            glob_set_add(&mut set, b);
+                        }
+                        ci += 3;
+                    } else {
+                        glob_set_add(&mut set, body[ci]);
+                        ci += 1;
+                    }
+                }
+                if body_start == pi + 2 {
+                    for word in &mut set {
+                        *word = !*word;
+                    }
+                }
+                out.push(GlobTok::Set(set));
+                pi = close + 1;
+            }
+            b => {
+                let mut set = [0u64; 4];
+                glob_set_add(&mut set, b);
+                out.push(GlobTok::Set(set));
+                pi += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Whether two parsed segment globs can match one same name. Walks the pairs of positions
+/// reachable in both, so the cost is the product of the two lengths whatever the patterns
+/// hold: nothing is expanded and nothing backtracks.
+fn segment_globs_intersect(a: &[GlobTok], b: &[GlobTok]) -> bool {
+    let width = b.len() + 1;
+    let mut seen = vec![false; (a.len() + 1) * width];
+    let mut stack = vec![(0usize, 0usize)];
+    seen[0] = true;
+    while let Some((i, j)) = stack.pop() {
+        if i == a.len() && j == b.len() {
+            return true;
+        }
+        let mut next = [None, None, None];
+        match (a.get(i), b.get(j)) {
+            (Some(GlobTok::Star), other) => {
+                next[0] = Some((i + 1, j));
+                if other.is_some() {
+                    next[1] = Some((i, j + 1));
+                }
+            }
+            (other, Some(GlobTok::Star)) => {
+                next[0] = Some((i, j + 1));
+                if other.is_some() {
+                    next[1] = Some((i + 1, j));
+                }
+            }
+            (Some(GlobTok::Set(x)), Some(GlobTok::Set(y)))
+                if x.iter().zip(y).any(|(l, r)| l & r != 0) =>
+            {
+                next[2] = Some((i + 1, j + 1));
+            }
+            _ => {}
+        }
+        for (ni, nj) in next.into_iter().flatten() {
+            let slot = ni * width + nj;
+            if !seen[slot] {
+                seen[slot] = true;
+                stack.push((ni, nj));
+            }
+        }
+    }
+    false
+}
+
+/// Whether path segment `comp` is, or is a shell glob that can expand to, a name `target`
+/// covers, ignoring ASCII case. `target` is a protected name or a family of them written with
+/// `*` (`hooks.*`, `settings*.json`), so `.git/hook[s]`, `.gitpulse/*.json` and
+/// `.waylode/?ooks.toml` are read as the protected names the shell may turn them into.
+///
+/// As in the shell, a leading `*`, `?` or `[` does not match a leading `.`, so `rm *.json`
+/// is not read as a write to `.mcp.json`. Braces are literal here: the whole word is
+/// brace-expanded first by [`brace_expand_word`], because a brace group may span a `/`.
+fn component_matches_or_globs(comp: &str, target: &str) -> bool {
+    if !has_glob_meta(comp) && !target.contains('*') {
+        return comp.eq_ignore_ascii_case(target);
+    }
+    if target.starts_with('.') && comp.starts_with(['*', '?', '[']) {
+        return false;
+    }
+    segment_globs_intersect(
+        &parse_segment_glob(comp.as_bytes()),
+        &parse_segment_glob(target.as_bytes()),
+    )
+}
+
+/// Longest word [`brace_expand_word`] will expand, and the most words it will produce
+/// (intermediate ones counted). A word past either is not expanded at all.
+const BRACE_EXPANSION_MAX_WORD_BYTES: usize = 4096;
+const BRACE_EXPANSION_MAX_WORDS: usize = 256;
+
+/// The reason given for a word whose brace pattern is too large to expand within budget.
+const PROTECTED_KIND_UNCHECKABLE_BRACES: &str =
+    "a brace pattern too large to check against the protected paths";
+
+/// The words the shell's brace expansion makes of `word`, done on the whole word so that a
+/// group spanning a `/` (`.git/{hooks/pre-commit,y}`, `{.git/hooks,foo}/x`) is read as the
+/// paths it becomes. A sequence group (`{a..c}`, `{1..3}`) becomes `*`, which covers every
+/// name it can produce (letters and digits only, so never a `/` or a leading `.`). A group
+/// that is neither a list nor a sequence stays literal, as in the shell.
+///
+/// `None` when the word is longer than [`BRACE_EXPANSION_MAX_WORD_BYTES`] or would take more
+/// than [`BRACE_EXPANSION_MAX_WORDS`] words: the cross product of a few groups is exponential
+/// in a word the agent chose, so past the budget the caller refuses the word rather than
+/// spend the gate's time on it.
+fn brace_expand_word(word: &str) -> Option<Vec<String>> {
+    /// Whether the inside of a comma-less group is a sequence: `a..e`, `1..10`, `1..10..2`.
+    fn is_sequence(body: &str) -> bool {
+        let is_int = |s: &str| {
+            let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        };
+        let is_letter = |s: &str| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic();
+        let parts: Vec<&str> = body.split("..").collect();
+        matches!(parts.len(), 2 | 3)
+            && ((is_int(parts[0]) && is_int(parts[1]))
+                || (is_letter(parts[0]) && is_letter(parts[1])))
+            && parts.get(2).is_none_or(|step| is_int(step))
+    }
+
+    /// The first group of `word` the shell would expand: its `{`, its `}`, and the commas
+    /// between them at its own depth (none for a sequence). One pass.
+    fn first_group(word: &str) -> Option<(usize, usize, Vec<usize>)> {
+        let bytes = word.as_bytes();
+        let mut open: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut best: Option<(usize, usize, Vec<usize>)> = None;
+        for (idx, &b) in bytes.iter().enumerate() {
+            match b {
+                b'{' => open.push((idx, Vec::new())),
+                b',' => {
+                    if let Some((_, commas)) = open.last_mut() {
+                        commas.push(idx);
+                    }
+                }
+                b'}' => {
+                    let Some((start, commas)) = open.pop() else {
+                        continue;
+                    };
+                    let expands = !commas.is_empty() || is_sequence(&word[start + 1..idx]);
+                    if expands && best.as_ref().is_none_or(|(at, _, _)| start < *at) {
+                        best = Some((start, idx, commas));
+                    }
+                    // An outermost group that expands is the leftmost one that can.
+                    if open.is_empty() && best.is_some() {
+                        return best;
+                    }
+                }
+                _ => {}
+            }
+        }
+        best
+    }
+
+    if !word.contains('{') {
+        return Some(vec![word.to_string()]);
+    }
+    if word.len() > BRACE_EXPANSION_MAX_WORD_BYTES {
+        return None;
+    }
+    let mut made = 1usize;
+    let mut pending = vec![word.to_string()];
+    let mut done = Vec::new();
+    while let Some(current) = pending.pop() {
+        let Some((start, end, commas)) = first_group(&current) else {
+            done.push(current);
+            continue;
+        };
+        let prefix = &current[..start];
+        let suffix = &current[end + 1..];
+        if commas.is_empty() {
+            made += 1;
+            if made > BRACE_EXPANSION_MAX_WORDS {
+                return None;
+            }
+            pending.push(format!("{prefix}*{suffix}"));
+            continue;
+        }
+        made += commas.len() + 1;
+        if made > BRACE_EXPANSION_MAX_WORDS {
+            return None;
+        }
+        let mut from = start + 1;
+        for cut in commas.iter().copied().chain(std::iter::once(end)) {
+            pending.push(format!("{prefix}{}{suffix}", &current[from..cut]));
+            from = cut + 1;
+        }
+    }
+    Some(done)
+}
+
+/// The directory a `cp`/`mv`/`ln`/`install` short-flag word names with `-t`: `Some(Some(dir))`
+/// for `-t<dir>` or a bundle such as `-rt<dir>`, `Some(None)` when the bundle ends in `t` and
+/// the directory is the next word, `None` when the word holds no `-t`.
+fn attached_target_dir(arg: &str) -> Option<Option<&str>> {
+    let flags = arg.strip_prefix('-')?;
+    if flags.is_empty() || flags.starts_with('-') {
+        return None;
+    }
+    for (idx, ch) in flags.char_indices() {
+        if ch == 't' {
+            let rest = &flags[idx + 1..];
+            return Some((!rest.is_empty()).then_some(rest));
+        }
+        // Letters that take no value; any other may own the rest of the word.
+        if !matches!(
+            ch,
+            'r' | 'R'
+                | 'f'
+                | 'i'
+                | 'n'
+                | 'p'
+                | 'a'
+                | 'v'
+                | 'u'
+                | 'l'
+                | 's'
+                | 'L'
+                | 'P'
+                | 'H'
+                | 'd'
+                | 'b'
+                | 'x'
+        ) {
+            return None;
+        }
+    }
+    None
+}
+
 fn components_match_protected_target(
     parts: &[String],
     repo_relative: bool,
@@ -1477,44 +1770,46 @@ fn components_match_protected_target(
     }
     // `.git/hooks` or `.git/hooks/*` anywhere in path (covers repo, submodules, linked worktree hooks).
     for win in parts.windows(2) {
-        if win[0].eq_ignore_ascii_case(".git") && win[1].eq_ignore_ascii_case("hooks") {
+        if component_matches_or_globs(&win[0], ".git")
+            && component_matches_or_globs(&win[1], "hooks")
+        {
             return Some(".git/hooks/*");
         }
     }
     // `.claude/settings*.json` in `.claude` directory.
     for win in parts.windows(2) {
-        if win[0].eq_ignore_ascii_case(".claude") {
-            let lower = win[1].to_ascii_lowercase();
-            if lower.starts_with("settings") && lower.ends_with(".json") {
-                return Some(".claude/settings*.json");
-            }
+        if component_matches_or_globs(&win[0], ".claude")
+            && component_matches_or_globs(&win[1], "settings*.json")
+        {
+            return Some(".claude/settings*.json");
         }
     }
     // `.mcp.json` at repository root (avoid blocking e.g. `plugins/waylode/.mcp.json`).
-    if repo_relative && parts.len() == 1 && parts[0].eq_ignore_ascii_case(".mcp.json") {
+    if repo_relative && parts.len() == 1 && component_matches_or_globs(&parts[0], ".mcp.json") {
         return Some(".mcp.json");
     }
     // `.waylode/ci.toml`, `.waylode/hooks.*`, `.waylode/capability-grants.json`,
     // `.gitpulse/hooks.toml`, `.gitpulse/hooks.json`, `.devcouncil/harness-grants.json`
     // (declarative CI / hook / grant-ledger configs must not be modified by agents).
     for win in parts.windows(2) {
-        if win[0].eq_ignore_ascii_case(".waylode") {
-            let lower = win[1].to_ascii_lowercase();
-            if lower == "capability-grants.json" {
+        if component_matches_or_globs(&win[0], ".waylode") {
+            if component_matches_or_globs(&win[1], "capability-grants.json") {
                 return Some(".waylode/capability-grants.json");
             }
-            if lower == "ci.toml" || lower.starts_with("hooks.") {
+            if component_matches_or_globs(&win[1], "ci.toml")
+                || component_matches_or_globs(&win[1], "hooks.*")
+            {
                 return Some(".waylode/ci.toml");
             }
         }
-        if win[0].eq_ignore_ascii_case(".gitpulse") {
-            let lower = win[1].to_ascii_lowercase();
-            if lower == "ci.toml" || lower.starts_with("hooks.") {
-                return Some(".gitpulse/hooks.*");
-            }
+        if component_matches_or_globs(&win[0], ".gitpulse")
+            && (component_matches_or_globs(&win[1], "ci.toml")
+                || component_matches_or_globs(&win[1], "hooks.*"))
+        {
+            return Some(".gitpulse/hooks.*");
         }
-        if win[0].eq_ignore_ascii_case(".devcouncil")
-            && win[1].eq_ignore_ascii_case("harness-grants.json")
+        if component_matches_or_globs(&win[0], ".devcouncil")
+            && component_matches_or_globs(&win[1], "harness-grants.json")
         {
             return Some(".devcouncil/harness-grants.json");
         }
@@ -1527,6 +1822,23 @@ fn is_protected_agent_write_path(repo_path: &str, file_path: &str) -> Option<&'s
     if trimmed.is_empty() {
         return None;
     }
+    if !trimmed.contains('{') {
+        return is_protected_literal_or_glob_path(repo_path, trimmed);
+    }
+    // The word as written (a file may be named with braces), then what the shell makes of it.
+    if let Some(hit) = is_protected_literal_or_glob_path(repo_path, trimmed) {
+        return Some(hit);
+    }
+    let Some(words) = brace_expand_word(trimmed) else {
+        return Some(PROTECTED_KIND_UNCHECKABLE_BRACES);
+    };
+    words
+        .iter()
+        .find_map(|word| is_protected_literal_or_glob_path(repo_path, word))
+}
+
+/// [`is_protected_agent_write_path`] for one word whose braces, if any, are literal.
+fn is_protected_literal_or_glob_path(repo_path: &str, trimmed: &str) -> Option<&'static str> {
     let normalized_raw = trimmed.replace('\\', "/");
     let raw_path = Path::new(&normalized_raw);
     let repo = Path::new(repo_path);
@@ -1669,7 +1981,8 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
                 .find(|a| is_protected_agent_write_path(repo_path, a).is_some())
                 .map(str::to_string),
             "cp" | "mv" | "ln" | "install" => {
-                // Destination can be last positional arg or `-t <dir>` / `--target-directory=<dir>`.
+                // Destination can be last positional arg or `-t <dir>`, `-t<dir>`, a bundle
+                // such as `-rt<dir>`, or `--target-directory=<dir>`.
                 let mut target_dir: Option<&str> = None;
                 let mut pos_args = Vec::new();
                 let mut k = 0usize;
@@ -1684,6 +1997,19 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
                         k += 1;
                         continue;
                     }
+                    match attached_target_dir(args[k]) {
+                        Some(Some(dir)) => {
+                            target_dir = Some(dir);
+                            k += 1;
+                            continue;
+                        }
+                        Some(None) => {
+                            target_dir = args.get(k + 1).copied();
+                            k += 2;
+                            continue;
+                        }
+                        None => {}
+                    }
                     if !args[k].starts_with('-') {
                         pos_args.push(args[k]);
                     }
@@ -1695,6 +2021,9 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
                         .filter_map(|src| Path::new(src).file_name())
                         .map(|name| Path::new(dir).join(name).to_string_lossy().into_owned())
                         .find(|dest| is_protected_agent_write_path(repo_path, dest).is_some())
+                        .or_else(|| {
+                            is_protected_agent_write_path(repo_path, dir).map(|_| dir.to_string())
+                        })
                 } else {
                     pos_args
                         .last()
@@ -4258,6 +4587,90 @@ mod security_hardening_tests {
                 "read command {read_cmd:?} must not be treated as protected write"
             );
         }
+
+        // A `-t<dir>` attached to its flag, alone or in a bundle, and a target the shell
+        // would expand into a protected name are the same writes.
+        for bypass_cmd in [
+            "cp -t.git/hooks marker.txt",
+            "cp -rt.git/hooks marker.txt",
+            "cp -rt .git/hooks marker.txt",
+            "cp -t .git/hooks marker.txt",
+            "cp marker.txt .git/hook[s]/canary",
+            "cp marker.txt .git/{hooks,info}/canary",
+            "cp marker.txt .g[i]t/hooks/canary",
+            "cp marker.txt .waylode/capability-grants.jso?",
+            "cp marker.txt .waylode/hook*",
+            "echo '{}' > .mcp.jso?",
+            "tee .claude/settings*.json <<< '{}'",
+            "tee .claude/sett* <<< '{}'",
+            "cp marker.txt .devcouncil/harness-grants.jso?",
+            // A brace group that spans a `/`, nests, or is a sequence.
+            "cp marker.txt .git/{hooks/pre-commit,y}",
+            "cp marker.txt {.git/hooks,foo}/pre-commit",
+            "cp marker.txt .git/{info,{hooks,logs}}/canary",
+            "cp marker.txt .git/hook{s..s}/canary",
+            "cp marker.txt .git/hook{r..t}/canary",
+            "touch {.mcp.json,notes.txt}",
+            // The `hooks.*` and `settings*.json` families behind a glob with no literal lead.
+            "cp marker.txt .gitpulse/*.json",
+            "cp marker.txt .gitpulse/*oks.toml",
+            "cp marker.txt .waylode/?ooks.toml",
+            "cp marker.txt .waylode/[h]ooks.toml",
+            "cp marker.txt .waylode/{hooks.toml,x}",
+            "cp marker.txt .waylode/*",
+            "tee .claude/?ettings.foo.json <<< '{}'",
+            "tee .claude/*.json <<< '{}'",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, bypass_cmd).is_some(),
+                "expected protected write guard to block {bypass_cmd:?}"
+            );
+        }
+
+        // Writes elsewhere, and globs that cannot name a protected file, stay allowed.
+        for safe_cmd in [
+            "cp -r src/a src/b",
+            "rm *.tmp",
+            "rm [a-z]*.json",
+            "touch src/main.rs",
+            "cp -tsrc/out marker.txt",
+            "touch app/[id]/page.tsx",
+            "touch src/{a,b}/mod.rs",
+            "touch src/{a..c}.rs notes{1..3}.md",
+            "touch .waylode/notes-*.md",
+            "touch .claude/*.md",
+            "touch .git/{info,logs}/x",
+            "touch ${OUT_DIR}/x",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, safe_cmd).is_none(),
+                "safe command {safe_cmd:?} was falsely blocked as protected write"
+            );
+        }
+
+        // A brace pattern whose cross product is past the budget is refused rather than
+        // expanded, and a long glob costs its length, not an exponent of it.
+        let group = format!(
+            "{{{}}}",
+            (0..60)
+                .map(|n| format!("a{n}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let hostile = format!("touch {}/hooks/x", group.repeat(4));
+        let stars = format!("touch .git/{}b/x", "*a".repeat(2000));
+        let started = std::time::Instant::now();
+        assert!(command_protected_write_target(root_str, &hostile).is_some());
+        assert!(command_protected_write_target(root_str, &stars).is_none());
+        assert!(
+            is_protected_agent_write_path(root_str, &format!("{}/hooks/x", group.repeat(4)))
+                .is_some()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "oversized patterns took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
