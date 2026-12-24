@@ -436,10 +436,13 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 524 with cmd_resolve_repo_paths_batch (the boot coordinator's one-call path resolution).
     // 525 with cmd_research_runtime_status (unified research runtime status snapshot).
     // 525 with cmd_set_task_planned_symbols (structured dc-store planned_symbols write endpoint).
-    // 536 with in-process campaign runner commands: cmd_campaign_start,
-    // cmd_campaign_cancel, and cmd_campaign_land (plus 7 prior commands on main).
+    // 535 on main when next counted (this pin had been left at 526);
+    // 537 with cmd_browser_settings and cmd_browser_settings_save (whether Browser
+    // sessions open any website or local addresses only); 538 on main;
+    // 541 with in-process campaign runner commands: cmd_campaign_start,
+    // cmd_campaign_cancel, and cmd_campaign_land.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(536);
+    expect(found.size).toBe(541);
     expect(found.has("cmd_campaign_start")).toBe(true);
     expect(found.has("cmd_campaign_cancel")).toBe(true);
     expect(found.has("cmd_campaign_land")).toBe(true);

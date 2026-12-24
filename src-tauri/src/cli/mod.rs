@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod doctor;
 pub mod open;
 pub mod pr;
+pub mod provenance;
 pub mod status;
 pub mod update;
 pub mod workspace;
@@ -37,6 +38,8 @@ pub enum CliCommand {
     },
     Workspace(workspace::WorkspaceCommand),
     Pr(pr::PrCommand),
+    Provenance(provenance::ProvenanceCommand),
+    Landed(provenance::LandedCommand),
     Update(update::UpdateCommand),
     Help(&'static str),
 }
@@ -110,6 +113,8 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
         "daemon" => Some(parse_daemon(rest)),
         "workspace" => Some(workspace::parse(rest).map(CliCommand::Workspace)),
         "pr" => Some(pr::parse(rest).map(CliCommand::Pr)),
+        "provenance" => Some(provenance::parse_provenance(rest).map(CliCommand::Provenance)),
+        "landed" => Some(provenance::parse_landed(rest).map(CliCommand::Landed)),
         "update" => Some(update::parse(rest).map(CliCommand::Update)),
         _ => None,
     }
@@ -245,6 +250,8 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::Daemon { serve_stdio, repo } => daemon::run(serve_stdio, repo.as_deref()),
         CliCommand::Workspace(sub) => workspace::run(sub),
         CliCommand::Pr(sub) => pr::run(sub),
+        CliCommand::Provenance(sub) => provenance::run_provenance(sub),
+        CliCommand::Landed(sub) => provenance::run_landed(sub),
         CliCommand::Update(sub) => update::run(sub),
     }
 }

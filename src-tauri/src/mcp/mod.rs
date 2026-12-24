@@ -28,7 +28,7 @@
 //! all behind the repository trust gate (`repository_trust::require`) and
 //! `harness::guard_command` (for git mutations). Four tools act on the running
 //! app over its single-instance mailbox: `waylode_browser_open` opens a
-//! Browser session on a loopback URL in a trusted repository's dock, and
+//! Browser session on a web page in a trusted repository's dock, and
 //! `waylode_terminal_spawn`, `waylode_terminal_open_file`, and
 //! `waylode_terminal_send` drive Option A parent->child terminal sessions and
 //! split file panes authenticated by `GITPULSE_SESSION_TOKEN`. Destructive tools (`waylode_delete_task`,
@@ -377,13 +377,11 @@ impl PruneOutcome {
 }
 
 /// What one `waylode_worktree_prune` call reads once for every worktree it
-/// judges: the repository's anchor, its default branch, and its locked-in
-/// branches (or why they could not be read).
+/// judges: the repository's anchor and its default branch.
 #[derive(Clone, Copy)]
 struct PruneContext<'a> {
     anchor: &'a std::path::Path,
     default_base: &'a str,
-    locked: Result<&'a std::collections::HashSet<String>, &'a str>,
 }
 
 fn prune_one(
@@ -397,7 +395,6 @@ fn prune_one(
     let PruneContext {
         anchor,
         default_base,
-        locked,
     } = ctx;
     let skipped = |reason: String| PruneOutcome::new("skipped", Some(reason));
     // First, and whatever `force` says: an agent working in the lane (a lane
@@ -408,19 +405,13 @@ fn prune_one(
     {
         return skipped(reason);
     }
-    // A locked-in branch (`gitpulse.lockedBranch`, `archive/`) keeps its
-    // worktree, `force` or not; when that list cannot be read, every branch does.
-    if let Some(branch) = wt.branch.as_deref() {
-        match locked {
-            Err(e) => return skipped(format!("could not read the locked-in branches: {e}")),
-            Ok(set) if set.contains(&format!("refs/heads/{branch}")) => {
-                return skipped(format!(
-                    "branch {branch} is locked-in ({} or archive/), so it is never pruned",
-                    crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
-                ))
-            }
-            Ok(_) => {}
-        }
+    // A branch that may not be deleted (locked-in, protected by
+    // `.waylode/ci.toml`, or its protection unreadable) keeps its worktree,
+    // `force` or not.
+    if let Some(reason) = wt.branch.as_deref().and_then(|branch| {
+        crate::harness::branch_protection::lane_hold(std::path::Path::new(repo_path), branch)
+    }) {
+        return skipped(reason);
     }
     if !force {
         // A check that could not run is a skip with its error, never a pass.
@@ -1088,7 +1079,7 @@ tool_args! {
     struct BrowserOpenArgs {
         repo_path: String = repo_spec(),
         url: String = Spec::bytes(
-            "A local dev server URL: http or https to localhost, 127.0.0.0/8 or [::1]",
+            "The http or https address to open; only localhost, 127.0.0.0/8 or [::1] when the person limited browser sessions to local addresses",
             1,
             crate::browser::MAX_URL_CHARS,
         ),
@@ -4265,8 +4256,8 @@ fn build_tools() -> Vec<Value> {
         ),
         mutating_tool(
             "waylode_browser_open",
-            "Open a browser session on a local dev server",
-            "Ask the running GitPulse (macOS) to open a Browser session on a loopback URL (localhost, 127.0.0.0/8, [::1]) in this repository's terminal dock, for the person to see the page; a session already on that URL is brought forward instead of opened again. GitPulse and the repository come to the front. Opens only: it cannot read, drive or close the page. Refused when GitPulse is not running, the repository is not trusted, or the URL is not loopback",
+            "Open a browser session on a web page",
+            "Ask the running GitPulse (macOS) to open a Browser session on an http or https address (a local dev server or a website) in this repository's terminal dock, for the person to see the page; a session already on that URL is brought forward instead of opened again. GitPulse and the repository come to the front. Opens only: it cannot read, drive or close the page. Refused when GitPulse is not running, the repository is not trusted, or the person limited browser sessions to local addresses and the URL is not one",
             BrowserOpenArgs::properties(),
             &BrowserOpenArgs::required(),
             json!({
@@ -5125,7 +5116,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_claim_transfer",
             "Atomically transfer file and symbol claims between peers",
-            "Move file and symbol claims from from_peer to to_peer across lanes/claims.json and file-claims.jsonl in a single atomic transition, returning dirty_files_warning when transferred paths hold uncommitted edits",
+            "Move file and symbol claims from from_peer to to_peer across lanes/claims.json and file-claims.jsonl in a single atomic transition, returning dirty_files_warning when transferred paths hold uncommitted edits, or with one line saying that they could not be checked",
             ClaimTransferArgs::properties(),
             &ClaimTransferArgs::required(),
             json!({
@@ -7353,8 +7344,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .unwrap_or_else(|| "main".to_string());
             let worktrees = crate::engine::worktree::list_worktrees(&a.repo_path)
                 .map_err(CommandError::into_message)?;
-            let locked = crate::engine::deadbranch::locked_in_refs(&anchor, &[])
-                .map_err(CommandError::into_message);
             let mut pruned = Vec::new();
             let mut all_reaped = Vec::new();
             let mut outcomes = Vec::new();
@@ -7376,7 +7365,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     PruneContext {
                         anchor: &anchor,
                         default_base: &default_base,
-                        locked: locked.as_ref().map_err(String::as_str),
                     },
                     &wt,
                     force,
@@ -7513,7 +7501,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
                 .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
             let repo = root.to_string_lossy().into_owned();
-            let url = crate::browser::policy::check_loopback(a.url.trim())?.to_string();
+            let url =
+                crate::browser::policy::check_url(a.url.trim(), crate::browser::policy::reach())?
+                    .to_string();
             let profile = crate::browser::profile_dir()
                 .ok_or("GitPulse's profile directory is unknown (no HOME)")?;
             crate::browser::ask_app_to_browse(&profile, &repo, &url)?;
@@ -9562,7 +9552,17 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     let mut backup_ref: Option<String> = None;
                     let mut note: Option<String> = None;
 
-                    if remove_worktrees {
+                    let kept = remove_worktrees
+                        .then(|| {
+                            crate::harness::branch_protection::lane_hold(
+                                std::path::Path::new(&a.repo_path),
+                                branch,
+                            )
+                        })
+                        .flatten();
+                    if kept.is_some() {
+                        note = kept;
+                    } else if remove_worktrees {
                         let mut safe_to_delete_branch = true;
                         if let Some(wt_path) = lane
                             .worktree_path
@@ -9616,45 +9616,34 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         }
 
                         if safe_to_delete_branch {
-                            match crate::engine::worktree::check_branch_locked_in(&repo, branch) {
-                                Ok(Some(reason)) => {
-                                    note = Some(format!("branch kept: {reason}"));
+                            match crate::engine::worktree::create_branch_backup_ref(
+                                &repo,
+                                branch,
+                                &landed.source_oid,
+                            ) {
+                                Ok(ref_name) => {
+                                    backup_ref = Some(ref_name);
+                                    let deleted = crate::harness::guard_command(
+                                        &a.repo_path,
+                                        &["git", "branch", "-D", branch],
+                                    )
+                                    .and_then(|_| {
+                                        crate::engine::git_cli::git_text(
+                                            &repo,
+                                            &["branch", "-D", branch],
+                                        )
+                                        .map_err(CommandError::into_message)
+                                    });
+                                    match deleted {
+                                        Ok(_) => branch_deleted = true,
+                                        Err(err) => note = Some(format!("branch kept: {err}")),
+                                    }
                                 }
                                 Err(err) => {
                                     note = Some(format!(
-                                        "branch kept: could not read locked branches: {}",
+                                        "branch kept: backup ref failed: {}",
                                         err.into_message()
                                     ));
-                                }
-                                Ok(None) => {
-                                    match crate::engine::worktree::create_branch_backup_ref(
-                                        &repo,
-                                        branch,
-                                        &landed.source_oid,
-                                    ) {
-                                        Ok(ref_name) => {
-                                            backup_ref = Some(ref_name);
-                                            if crate::harness::guard_command(
-                                                &a.repo_path,
-                                                &["git", "branch", "-D", branch],
-                                            )
-                                            .is_ok()
-                                                && crate::engine::git_cli::git_text(
-                                                    &repo,
-                                                    &["branch", "-D", branch],
-                                                )
-                                                .is_ok()
-                                            {
-                                                branch_deleted = true;
-                                            }
-                                        }
-                                        Err(err) => {
-                                            note = Some(format!(
-                                                "branch kept: backup ref failed: {}",
-                                                err.into_message()
-                                            ));
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -13035,13 +13024,15 @@ mod tests {
                 }
                 other => panic!("the app received {other:?}"),
             }
-            let remote = handle_tool_call(
+            let file_url = handle_tool_call(
                 "waylode_browser_open",
-                &json!({ "repo_path": wt_repo, "url": "https://example.com/" }),
+                &json!({ "repo_path": wt_repo, "url": "file:///etc/passwd" }),
             );
             assert!(
-                remote.as_ref().is_err_and(|e| e.contains("loopback")),
-                "a remote URL is refused: {remote:?}"
+                file_url
+                    .as_ref()
+                    .is_err_and(|e| e.contains("only http and https")),
+                "a file is refused: {file_url:?}"
             );
 
             // Attach an in-process terminal orchestrator to the same hermetic
@@ -19146,6 +19137,53 @@ mod tests {
             "refs/heads/labs/geek",
         ]);
         assert_eq!(find(&other)["status"], "removed", "{out}");
+    }
+
+    /// The branch delete was judged after the worktree was gone, so a branch
+    /// that may not go left half a lane behind.
+    #[test]
+    fn prune_keeps_a_lane_whole_when_its_branch_may_not_be_deleted() {
+        let protected = "[land_queue]\nprotected_branches = [\"release/*\"]\n";
+        // (`.waylode/ci.toml`, the lane's branch, what the reason names when kept)
+        for (ci_toml, branch, kept) in [
+            (
+                Some("[land_queue]\nnonsense = 1\n"),
+                "feat/lane",
+                Some("line 2"),
+            ),
+            (Some(protected), "release/9", Some("protected_branches")),
+            (Some(protected), "feat/lane", None),
+            (None, "feat/lane", None),
+        ] {
+            let (_sandbox, repo) = honesty_repo();
+            let lane = create_lane(&repo, branch);
+            if let Some(text) = ci_toml {
+                let folder = std::path::Path::new(&repo).join(".waylode");
+                std::fs::create_dir_all(&folder).expect("mkdir");
+                std::fs::write(folder.join("ci.toml"), text).expect("write");
+            }
+            let (err, out) = tool_json(
+                "waylode_worktree_prune",
+                json!({ "repo_path": repo, "force": true }),
+            );
+            assert!(!err, "{out}");
+            let outcome = outcome_for(&out, &lane);
+            let there = std::path::Path::new(&lane).is_dir();
+            assert_eq!(there, branch_exists(&repo, branch), "half a lane: {out}");
+            assert_eq!(there, kept.is_some(), "{ci_toml:?}: {out}");
+            match kept {
+                Some(names) => {
+                    assert_eq!(outcome["status"], "skipped", "{out}");
+                    assert!(
+                        outcome["reason"]
+                            .as_str()
+                            .is_some_and(|r| r.contains(names)),
+                        "{out}"
+                    );
+                }
+                None => assert_eq!(outcome["status"], "removed", "{out}"),
+            }
+        }
     }
 
     #[test]

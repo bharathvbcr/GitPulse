@@ -512,7 +512,7 @@
         type="button"
         class="flex w-full items-center gap-1.5 py-0.5 pr-2 text-left text-meta hover:bg-surfaceHover {active
           ? 'bg-accent/10 text-accent'
-          : isViewed ? 'text-textMuted/65' : 'text-textMuted'}"
+          : 'text-textMuted'}"
         style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
         aria-current={active ? "true" : undefined}
         title={marker ? `${row.title} — ${marker.title}` : row.title}
