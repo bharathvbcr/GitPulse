@@ -278,87 +278,130 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
     }
     let state = crate::workbench::review::store();
     for attempt in landed {
-        let short = &attempt.tip[..attempt.tip.len().min(12)];
-        let run = crate::workbench::review::attempt_run(&state, &attempt.branch).map_err(|e| {
-            refuse(
-                RULE_UNAVAILABLE,
-                format!(
-                    "could not read the task run for {}: {}",
-                    attempt.branch, e.message
-                ),
-            )
-        })?;
-        let Some(run) = run else {
-            return Err(refuse(
-                RULE_UNREVIEWED,
-                format!(
-                    "{} is an agent attempt branch with no task run recorded, so there is nothing a \
-                     review could be attached to. Turn the review gate off for this repository to land it.",
-                    attempt.branch
-                ),
-            ));
-        };
-        if !crate::workbench::review::ended(&run) {
-            return Err(refuse(
-                RULE_UNREVIEWED,
-                format!(
-                    "the attempt on {} is still {}; its commits can be reviewed once it has ended.",
-                    attempt.branch,
-                    run["state"].as_str().unwrap_or("active")
-                ),
-            ));
-        }
-        let run_id = run["id"].as_str().unwrap_or_default();
-        let review =
-            crate::workbench::review::review_of(&state, run_id, &attempt.tip).map_err(|e| {
-                refuse(
-                    RULE_UNAVAILABLE,
-                    format!(
-                        "could not read the reviews of {}: {}",
-                        attempt.branch, e.message
-                    ),
-                )
-            })?;
-        use crate::workbench::review::ReviewStatus;
-        let with_note =
-            |note: Option<String>| note.map(|n| format!(" Note: {n}")).unwrap_or_default();
-        match review {
-            ReviewStatus::Approved { .. } | ReviewStatus::Overridden { .. } => {}
-            ReviewStatus::Unreviewed => {
-                return Err(refuse(
-                    RULE_UNREVIEWED,
-                    format!(
-                        "nobody has reviewed {}@{short}. Review the attempt's changes from its task \
-                         (approve, request changes or deny), or record a merge without review there, saying why.",
-                        attempt.branch
-                    ),
-                ))
-            }
-            ReviewStatus::Stale { reviewed_head } => {
-                return Err(refuse(
-                    RULE_STALE,
-                    format!(
-                        "{} was approved at {}, and has moved to {short} since. Review the new commits.",
-                        attempt.branch,
-                        &reviewed_head[..reviewed_head.len().min(12)]
-                    ),
-                ))
-            }
-            ReviewStatus::ChangesRequested { note } => {
-                return Err(refuse(
-                    RULE_REFUSED,
-                    format!("changes were requested on {}@{short}.{}", attempt.branch, with_note(note)),
-                ))
-            }
-            ReviewStatus::Denied { note } => {
-                return Err(refuse(
-                    RULE_REFUSED,
-                    format!("{}@{short} was denied in review.{}", attempt.branch, with_note(note)),
-                ))
-            }
-        }
+        check_attempt(&state, &target, &attempt.branch, &attempt.tip)?;
     }
     Ok(())
+}
+
+/// The review gate for a pull request merge: `Ok` when the pull request's head
+/// branch is not an agent attempt, the gate is off for this repository, or the
+/// attempt has a decision that permits landing exactly `tip`.
+///
+/// [`gate`] reads only `git` command lines, and `gh pr merge` lands an
+/// attempt's commits on the remote without one, so the forge merge path asks
+/// here with the head branch its preflight already read. An attempt is known
+/// by its branch name, as everywhere else: one pushed under another name is
+/// not seen. A head branch that could not be read is refused while the gate
+/// is on, because it may be one.
+pub(crate) fn gate_pr_head(
+    repo_path: &str,
+    target: &str,
+    head_ref: &str,
+    tip: &str,
+) -> Result<(), Box<super::PolicyVerdict>> {
+    let branch = head_ref.strip_prefix("refs/heads/").unwrap_or(head_ref);
+    if !branch.is_empty() && !branch.starts_with(ATTEMPT_BRANCH_PREFIX) {
+        return Ok(());
+    }
+    let enabled = common_dir(Path::new(repo_path))
+        .and_then(|dir| crate::tool_config::review_gate_enabled(&dir).map_err(CommandError::from));
+    match enabled {
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
+        Err(error) => {
+            return Err(refusal(
+                RULE_UNAVAILABLE,
+                target,
+                format!(
+                    "this may land an agent attempt, and whether the review gate is on could not be read: {error}",
+                    error = error.message()
+                ),
+            ))
+        }
+    }
+    if branch.is_empty() {
+        return Err(refusal(
+            RULE_UNAVAILABLE,
+            target,
+            "the pull request's head branch could not be read, so whether this lands an agent \
+             attempt is unknown."
+                .to_string(),
+        ));
+    }
+    let state = crate::workbench::review::store();
+    check_attempt(&state, target, branch, tip)
+}
+
+/// Whether the attempt on `branch` has a decision that permits landing `tip`.
+fn check_attempt(
+    state: &crate::workbench::WorkbenchState,
+    target: &str,
+    branch: &str,
+    tip: &str,
+) -> Result<(), Box<super::PolicyVerdict>> {
+    let refuse = |rule: &str, reason: String| refusal(rule, target, reason);
+    let short = &tip[..tip.len().min(12)];
+    let run = crate::workbench::review::attempt_run(state, branch).map_err(|e| {
+        refuse(
+            RULE_UNAVAILABLE,
+            format!("could not read the task run for {branch}: {}", e.message),
+        )
+    })?;
+    let Some(run) = run else {
+        return Err(refuse(
+            RULE_UNREVIEWED,
+            format!(
+                "{branch} is an agent attempt branch with no task run recorded, so there is nothing a \
+                 review could be attached to. Turn the review gate off for this repository to land it."
+            ),
+        ));
+    };
+    if !crate::workbench::review::ended(&run) {
+        return Err(refuse(
+            RULE_UNREVIEWED,
+            format!(
+                "the attempt on {branch} is still {}; its commits can be reviewed once it has ended.",
+                run["state"].as_str().unwrap_or("active")
+            ),
+        ));
+    }
+    let run_id = run["id"].as_str().unwrap_or_default();
+    let review = crate::workbench::review::review_of(state, run_id, tip).map_err(|e| {
+        refuse(
+            RULE_UNAVAILABLE,
+            format!("could not read the reviews of {branch}: {}", e.message),
+        )
+    })?;
+    use crate::workbench::review::ReviewStatus;
+    let with_note = |note: Option<String>| note.map(|n| format!(" Note: {n}")).unwrap_or_default();
+    match review {
+        ReviewStatus::Approved { .. } | ReviewStatus::Overridden { .. } => Ok(()),
+        ReviewStatus::Unreviewed => Err(refuse(
+            RULE_UNREVIEWED,
+            format!(
+                "nobody has reviewed {branch}@{short}. Review the attempt's changes from its task \
+                 (approve, request changes or deny), or record a merge without review there, saying why."
+            ),
+        )),
+        ReviewStatus::Stale { reviewed_head } => Err(refuse(
+            RULE_STALE,
+            format!(
+                "{branch} was approved at {}, and has moved to {short} since. Review the new commits.",
+                &reviewed_head[..reviewed_head.len().min(12)]
+            ),
+        )),
+        ReviewStatus::ChangesRequested { note } => Err(refuse(
+            RULE_REFUSED,
+            format!(
+                "changes were requested on {branch}@{short}.{}",
+                with_note(note)
+            ),
+        )),
+        ReviewStatus::Denied { note } => Err(refuse(
+            RULE_REFUSED,
+            format!("{branch}@{short} was denied in review.{}", with_note(note)),
+        )),
+    }
 }
 
 fn refusal(rule: &str, target: &str, reason: String) -> Box<super::PolicyVerdict> {
@@ -507,5 +550,51 @@ mod tests {
         assert_eq!(payload["files_changed"], 1);
         assert_eq!(payload["head_oid"], tip.as_str());
         assert_eq!(payload["diff_digest"].as_str().unwrap().len(), 64);
+    }
+
+    /// A pull request merge is judged by its head branch: only an attempt
+    /// branch is the gate's business, and only while the gate is on.
+    #[test]
+    fn a_pull_request_head_is_gated_only_when_it_is_an_attempt_and_the_gate_is_on() {
+        let config_lock = crate::test_support::env::env_serial();
+        let config = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&config_lock)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                config.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let (dir, tip) = repo_with_attempt();
+        let profile = dir.path().join("profile.sqlite");
+        let _profile = crate::workbench::review::use_test_profile(&profile);
+        let repo = dir.path().to_str().unwrap();
+        let target = "gh pr merge 1";
+        let attempt = "gitpulse/fix-1234abcd";
+        let key = common_dir(dir.path()).unwrap();
+
+        // Gate off: nothing is refused, whatever the head branch is.
+        crate::tool_config::set_review_gate(Some(&key), Some(false)).unwrap();
+        assert!(gate_pr_head(repo, target, attempt, &tip).is_ok());
+        assert!(gate_pr_head(repo, target, "", &tip).is_ok());
+
+        crate::tool_config::set_review_gate(Some(&key), Some(true)).unwrap();
+        // Another branch is never an attempt.
+        assert!(gate_pr_head(repo, target, "feature/non-attempt", &tip).is_ok());
+        // An attempt with no task run has nothing a review could be attached to.
+        let refused = gate_pr_head(repo, target, attempt, &tip)
+            .expect_err("an attempt branch with no run must be refused");
+        assert_eq!(refused.rule, RULE_UNREVIEWED);
+        assert_eq!(refused.target, target);
+        assert_eq!(
+            gate_pr_head(repo, target, &format!("refs/heads/{attempt}"), &tip)
+                .unwrap_err()
+                .rule,
+            RULE_UNREVIEWED
+        );
+        // A head branch nobody could read may be an attempt.
+        assert_eq!(
+            gate_pr_head(repo, target, "", &tip).unwrap_err().rule,
+            RULE_UNAVAILABLE
+        );
     }
 }

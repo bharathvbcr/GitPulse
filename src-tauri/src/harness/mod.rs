@@ -149,6 +149,32 @@ pub(crate) fn guard_command_allowing(
     judge_marked(repo_path, repo_path, argv, allowed, None).and_then(gated)
 }
 
+/// Records a review-gate refusal reached outside [`guard_command`] and returns
+/// the refusal it renders, as [`guard_command`] would have.
+///
+/// For the pull request merge gate, which learns the head branch a `gh pr
+/// merge` lands from its preflight rather than from the command line: the
+/// refusal is still a gate decision, so it is written to the ledger like one.
+pub(crate) fn record_review_refusal(
+    repo_path: &str,
+    argv: &[&str],
+    refused: &PolicyVerdict,
+) -> String {
+    let command = render_command(argv);
+    let address = settled(|| crate::ledger::bindings::repository_address(repo_path));
+    let action = crate::ledger::action_for_argv(argv);
+    record_gate(
+        repo_path,
+        address.as_ref().ok(),
+        &action,
+        &command,
+        serde_json::to_string(argv).ok(),
+        refused,
+        None,
+    );
+    refused.refusal()
+}
+
 /// [`guard_command`] that hands back the recorded verdict instead of turning a
 /// refusal or a gate that could not run into an `Err`.
 ///
