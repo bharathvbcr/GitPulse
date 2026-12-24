@@ -9399,11 +9399,18 @@ thread_local! {
 /// installs a non-Native policy cannot be seen by a handler running in another
 /// test, and no handler here waits on the environment lock for this read. The
 /// evaluation is the one the build outside tests reaches through
-/// `effective_isolation_policy`; only where the directory comes from differs.
+/// `effective_isolation_policy`; only where the directories come from differs.
+/// The managed enterprise directories are left out as well: they are fixed
+/// machine paths (`/etc/waylode` on Linux), so a floor an administrator
+/// installed on the machine running the tests would otherwise raise the posture
+/// under a test that expects Native.
 #[cfg(test)]
 fn host_isolation_policy() -> Result<crate::isolation::policy::IsolationPolicy, String> {
     let dir = ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
-    Ok(crate::isolation::effective::effective_isolation_policy_from_dir(dir.as_deref())?.policy)
+    Ok(
+        crate::isolation::effective::effective_isolation_policy_in_dirs(&[], dir.as_deref())?
+            .policy,
+    )
 }
 
 fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, String> {
