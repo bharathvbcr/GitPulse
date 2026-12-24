@@ -120,17 +120,6 @@ jobs:
       - name: Frontend Vite Build
         run: bun run build
 
-      # terminal_pty and idle_wakeups spawn the real PTY daemon next to the
-      # bench binary's release target directory; `cargo bench` does not
-      # build crate `[[bin]]` targets on its own.
-      - name: Build PTY helper binary
-        run: |
-          cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin waylode-ptyd
-          ptyd="$PWD/src-tauri/target/release/waylode-ptyd"
-          test -x "$ptyd" || { echo "::error::missing $ptyd"; exit 1; }
-          echo "WAYLODE_PTYD=$ptyd" >> "$GITHUB_ENV"
-          echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
-
       # Every standard bench is discovered directly from `src-tauri/Cargo.toml`
       # (never a hardcoded list). Every bench runs even if one fails so the
       # compare step below refuses any missing report.
@@ -158,6 +147,21 @@ jobs:
           echo "::group::cargo bench --no-run (${#discovered[@]} benches)"
           cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-run "${bench_args[@]}" || echo "::warning::building the benches together failed; each is built again on its own below"
           echo "::endgroup::"
+          # terminal_pty and idle_wakeups spawn the real PTY daemon. Building
+          # a bench builds the crate's [[bin]] targets too, into the same
+          # target/release, so the build above already made waylode-ptyd; a
+          # separate `cargo build --release` beforehand cost 28 minutes on
+          # ubuntu-latest and none of it was reused, because the bench build
+          # compiles the library with the dev-dependencies' features.
+          ptyd="$PWD/src-tauri/target/release/waylode-ptyd"
+          if [[ ! -x "$ptyd" ]]; then
+            echo "::warning::the bench build left no $ptyd; building it on its own"
+            cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin waylode-ptyd
+          fi
+          test -x "$ptyd" || { echo "::error::missing $ptyd"; exit 1; }
+          export WAYLODE_PTYD="$ptyd" GITPULSE_PTYD="$ptyd"
+          echo "WAYLODE_PTYD=$ptyd" >> "$GITHUB_ENV"
+          echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
           for bench in "${discovered[@]}"; do
             echo "::group::cargo bench --bench $bench"
             cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --smoke || failed=1
