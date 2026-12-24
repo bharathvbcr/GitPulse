@@ -459,8 +459,13 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_isolation_resign_and_push_lane, cmd_best_of_n_record_run, cmd_ledger_status).
     // 537 with cmd_browser_settings and cmd_browser_settings_save (whether Browser
     // sessions open any website or local addresses only).
+    // 540 with the in-process campaign runner (cmd_campaign_start, cmd_campaign_cancel,
+    // cmd_campaign_land); the count is the checker's own.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(537);
+    expect(found.size).toBe(540);
+    expect(found.has("cmd_campaign_start")).toBe(true);
+    expect(found.has("cmd_campaign_cancel")).toBe(true);
+    expect(found.has("cmd_campaign_land")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

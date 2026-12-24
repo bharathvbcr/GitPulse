@@ -136,8 +136,23 @@ describe("CampaignsMatrixPanel", () => {
     expect(body).toContain('data-testid="campaigns-matrix-panel"');
     expect(body).toContain('data-testid="campaign-title-input"');
     expect(body).toContain('data-testid="campaign-create-btn"');
+    expect(body).toContain('data-testid="campaign-consent-checkbox"');
     expect(body).toContain("Campaign DAGs");
     expect(body).toContain("Best-of-N Matrix");
+  });
+
+  it("wires campaign-updated live subscription, launch consent, and Start/Cancel/Land controls", () => {
+    expect(source).toContain("CAMPAIGN_UPDATED_EVENT");
+    expect(source).toContain("applyCampaignUpdate");
+    expect(source).toContain("startCampaign");
+    expect(source).toContain("cancelCampaign");
+    expect(source).toContain("landCampaign");
+    expect(source).toContain('testId="campaign-consent-checkbox"');
+    expect(source).toContain('data-testid="campaign-start-btn"');
+    expect(source).toContain('data-testid="campaign-cancel-btn"');
+    expect(source).toContain('data-testid="campaign-cancel-node-btn"');
+    expect(source).toContain('data-testid="campaign-land-btn"');
+    expect(source).not.toContain('notice = `Launched campaign "');
   });
 
   it("wires replay bundle export, Best-of-N verify/compare matrix, and winner promotion", () => {
@@ -250,9 +265,12 @@ describe("CampaignsMatrixPanel", () => {
     expect(source).toContain("const nextMatrices: Record<string, ComparisonMatrix> = {};");
     expect(source).not.toContain("const nextMatrices: Record<string, ComparisonMatrix> = { ...matrices };");
 
-    // Verify all 7 action handlers check $currentRepoPath after await.
+    // Verify all campaign and race action handlers check $currentRepoPath after await.
     for (const handlerName of [
       "handleCreateCampaign",
+      "handleStartCampaign",
+      "handleCancelCampaign",
+      "handleLandCampaign",
       "handleExportReplay",
       "handleStartRace",
       "handleCompareRace",
