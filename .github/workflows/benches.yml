@@ -145,6 +145,19 @@ jobs:
             exit 1
           fi
           failed=0
+          # Build every bench in one cargo call first. Built one `cargo bench`
+          # at a time, each binary was linked on its own under the release
+          # profile (thin LTO, one codegen unit): on 2026-12-24 that was 55 of
+          # the step's 67 minutes on ubuntu-latest, and the job hit its limit
+          # before the last bench ran. One call links them in parallel, and
+          # each run below finds its binary fresh. A build failure is not
+          # fatal here: the loop still runs every bench, so the one that does
+          # not compile fails on its own and the rest still report.
+          bench_args=()
+          for bench in "${discovered[@]}"; do bench_args+=(--bench "$bench"); done
+          echo "::group::cargo bench --no-run (${#discovered[@]} benches)"
+          cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-run "${bench_args[@]}" || echo "::warning::building the benches together failed; each is built again on its own below"
+          echo "::endgroup::"
           for bench in "${discovered[@]}"; do
             echo "::group::cargo bench --bench $bench"
             cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --smoke || failed=1
@@ -270,6 +283,19 @@ jobs:
             exit 1
           fi
           failed=0
+          # Build every bench in one cargo call first. Built one `cargo bench`
+          # at a time, each binary was linked on its own under the release
+          # profile (thin LTO, one codegen unit): on 2026-12-24 that was 55 of
+          # the step's 67 minutes on ubuntu-latest, and the job hit its limit
+          # before the last bench ran. One call links them in parallel, and
+          # each run below finds its binary fresh. A build failure is not
+          # fatal here: the loop still runs every bench, so the one that does
+          # not compile fails on its own and the rest still report.
+          bench_args=()
+          for bench in "${discovered[@]}"; do bench_args+=(--bench "$bench"); done
+          echo "::group::cargo bench --no-run (${#discovered[@]} benches)"
+          cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-run "${bench_args[@]}" || echo "::warning::building the benches together failed; each is built again on its own below"
+          echo "::endgroup::"
           for bench in "${discovered[@]}"; do
             echo "::group::cargo bench --bench $bench (full)"
             if [[ "$bench" == "fleet_coordination" ]]; then

@@ -99,6 +99,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **The nightly benchmark job finishes inside its time limit again.** It
+  built each benchmark in its own `cargo bench` call, so 55 of its 67 minutes
+  on Linux were spent compiling and the job was cut off before the last
+  benchmark ran. Every benchmark is now built in one call before any runs;
+  the measured code is unchanged.
 - **A release tag named `undefined` no longer counts as the release of every
   untagged commit** in the DORA lead-time report.
 
