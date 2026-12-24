@@ -1038,4 +1038,81 @@ describe("hostLoadStore", () => {
       expect(invoke).not.toHaveBeenCalled();
     });
   });
+
+  describe("idle allocation and notification gating", () => {
+    it("skips historyStore array cloning while no history consumer is subscribed and syncs on subscribe", () => {
+      const sliceSpy = vi.spyOn(Array.prototype, "slice");
+      try {
+        for (let i = 0; i < 5; i++) {
+          publishHostLoadPulseForTests({
+            ...pulseOf(status()),
+            cpu_pct: 10 + i,
+            snapshot_seq: 100 + i,
+          });
+        }
+        expect(sliceSpy).not.toHaveBeenCalled();
+
+        // First subscriber receives the full buffered history.
+        const history = get(hostLoadHistory);
+        expect(history).toHaveLength(5);
+        expect(history.map((p) => p.cpu_pct)).toEqual([10, 11, 12, 13, 14]);
+
+        // After unsubscribe, subsequent pulses again skip cloning.
+        sliceSpy.mockClear();
+        publishHostLoadPulseForTests({
+          ...pulseOf(status()),
+          cpu_pct: 25,
+          snapshot_seq: 105,
+        });
+        expect(sliceSpy).not.toHaveBeenCalled();
+
+        // While subscribed, live pulses update subscribers immediately.
+        const seen: number[] = [];
+        const unsub = hostLoadHistory.subscribe((items) => seen.push(items.length));
+        publishHostLoadPulseForTests({
+          ...pulseOf(status()),
+          cpu_pct: 30,
+          snapshot_seq: 106,
+        });
+        unsub();
+        expect(seen).toEqual([6, 7]);
+      } finally {
+        sliceSpy.mockRestore();
+      }
+    });
+
+    it("skips pulseStore notifications when displayed status and governor fields are unchanged", () => {
+      const notifications: Array<HostLoadPulse | null> = [];
+      const unsub = hostLoadPulse.subscribe((value) => notifications.push(value));
+      try {
+        const base: HostLoadPulse = {
+          ...pulseOf(status()),
+          age_ms: 100,
+          snapshot_seq: 1,
+          cpu_pct: 24,
+        };
+        publishHostLoadPulseForTests(base);
+        // Same displayed status, metrics, and governor — only age_ms and snapshot_seq moved.
+        publishHostLoadPulseForTests({ ...base, age_ms: 2100, snapshot_seq: 2 });
+        publishHostLoadPulseForTests({ ...base, age_ms: 4100, snapshot_seq: 3 });
+
+        // Initial null + first pulse only; identical pulses did not re-trigger subscribers.
+        expect(notifications).toHaveLength(2);
+
+        // Changing a displayed metric or governor field notifies subscribers.
+        publishHostLoadPulseForTests({ ...base, cpu_pct: 42, age_ms: 6100, snapshot_seq: 4 });
+        expect(notifications).toHaveLength(3);
+        publishHostLoadPulseForTests({
+          ...base,
+          cpu_pct: 42,
+          governor: { ...base.governor, admit: false, binding: "swap" },
+          age_ms: 8100,
+          snapshot_seq: 5,
+        });
+        expect(notifications).toHaveLength(4);
+      } finally {
+        unsub();
+      }
+    });
+  });
 });

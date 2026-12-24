@@ -24,6 +24,7 @@
     repositoryId: string | null;
     /** The Suggest next panel's priority filter (a level 0-3, or "all"); a wave asks Manvi for suggestions with the same one. */
     maxPriority?: number | "all";
+    /** Whether this panel's surface is currently visible/active. */
     active?: boolean;
   }
   let { repositoryId, maxPriority = "all", active = true }: Props = $props();
@@ -79,15 +80,22 @@
   }
 
   $effect(() => {
-    const current = runner;
-    if (!current || !running) return;
-    // Stops while the surface or window is hidden and catches up on return.
+    const watching = runner;
+    if (!watching || !running) return;
+    // Stops while the surface or window is hidden and catches up immediately when shown.
     return surface.createAdaptiveTimer(() => {
-      if (disposed || runner !== current) return;
-      record = current.record();
+      if (!runner || runner !== watching || disposed) return;
+      record = watching.record();
     }, 1000, { immediate: true });
   });
 
+  $effect(() => {
+    const watching = runner;
+    if (!stopping || !watching) return;
+    return surface.createAdaptiveTimer(() => {
+      if (!disposed && runner === watching) record = watching.record();
+    }, 250, { immediate: true });
+  });
   /** Names the repositories a wave and this board belong to; an unread name falls back to its id, never to another repository's. */
   const asked = new Set<string>();
   function learnName(id: string) {
@@ -153,11 +161,9 @@
     busy = true; stopping = true;
     // Every wait but a merge ends at once; a merge in flight finishes or rolls back first, and the panel says so meanwhile.
     const settling = runner.cancel();
-    const watching = runner;
-    const stopFollow = surface.createAdaptiveTimer(() => { if (!disposed && runner === watching) record = watching.record(); }, 250);
     try { await settling; if (!disposed && runner) record = runner.record(); }
     catch (cause) { if (!disposed) error = failure("stop", "the wave", cause); }
-    finally { stopFollow(); if (!disposed) { busy = false; stopping = false; } }
+    finally { if (!disposed) { busy = false; stopping = false; } }
   }
 </script>
 

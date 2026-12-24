@@ -133,6 +133,10 @@
   import LazyMount from "./LazyMount.svelte";
   import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
 
+  let { active = true }: { active?: boolean } = $props();
+  const panelActive = $derived(active && $interfaceStore.globalSurface === "repository");
+  const surface = createSurfaceActivity(() => panelActive);
+
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
@@ -447,11 +451,12 @@
   let fetchedAt = $state<number | null>(null);
   /** Ticks the relative stamp without refetching anything. */
   let clockTick = $state(Date.now());
-  const surface = createSurfaceActivity(() => $interfaceStore.globalSurface === "repository");
 
   // Visibility-aware: a ticker whose only job is to re-render a relative
   // stamp must not wake the renderer behind other windows or global surfaces.
-  $effect(() => surface.createAdaptiveTimer(() => (clockTick = Date.now()), 30_000, { immediate: true }));
+  $effect(() =>
+    surface.createAdaptiveTimer(() => { clockTick = Date.now(); }, 30_000, { immediate: true }),
+  );
   // One read a minute while the pane is on screen and the window is in front;
   // the timer itself pauses behind other windows. Switching to another Work
   // section unmounts the pane, but the global Tasks, Agents and Fleet surfaces
@@ -561,7 +566,7 @@
     // this one fires every second, and `liveState` stays "live" while the
     // window is hidden — the poll's own timer stops, but this ticker would
     // not have.
-    return surface.createAdaptiveTimer(() => (timelineNow = Date.now()), 1_000, { immediate: true });
+    return surface.createAdaptiveTimer(() => { timelineNow = Date.now(); }, 1_000, { immediate: true });
   });
 
   function clearPrFilter() {
@@ -1759,7 +1764,7 @@
              unreachable without scrolling past everything that does not need
              reading. Both listings now preview, and this sits above them
              anyway: a reader who expands one should not lose their deploys. -->
-        <FirebasePanel repoPath={$repoStore.currentPath} />
+        <FirebasePanel repoPath={$repoStore.currentPath} active={panelActive} />
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">

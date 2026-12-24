@@ -8503,6 +8503,7 @@
         launchers={agentLaunchers}
         {followAgent}
         canFollow={Boolean(repoPath)}
+        active={$interfaceStore.globalSurface === "repository"}
         currentRepoPath={repoPath || null}
         currentRepoName={checkoutInfo?.label.repository ?? (repoPath ? displayName(repoPath) : null)}
         onOpenGlobalAgents={() => interfaceStore.setGlobalSurface("agents")}
