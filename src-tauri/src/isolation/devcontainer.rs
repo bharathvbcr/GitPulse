@@ -415,12 +415,16 @@ fn mount_fields(text: &str) -> Option<Vec<String>> {
 }
 
 /// Whether each named value of a mount object stays one field once it is written as a
-/// `--mount` line. One with a comma, a quote or a line break would add fields of its own.
+/// `--mount` line. One with a comma, a quote or a line break would add fields of its own, and
+/// one that is not text could turn into such a value.
 fn is_plain_mount_object(map: &BTreeMap<String, Value>) -> bool {
     ["type", "source", "src", "target", "dst", "destination"]
         .iter()
-        .filter_map(|key| map.get(*key).and_then(Value::as_str))
-        .all(|value| !value.contains([',', '"', '\n', '\r']))
+        .all(|key| match map.get(*key) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(value)) => !value.contains([',', '"', '\n', '\r']),
+            Some(_) => false,
+        })
 }
 
 /// Every host path `mount` reaches, with the mount type it is judged as.
@@ -1601,6 +1605,8 @@ mod tests {
             r#"{ "type": "volume", "source": "x,source=/", "target": "/x" }"#,
             r#"{ "type": "volume", "source": "x", "target": "/x\nsource=/" }"#,
             r#"{ "type": "volume", "source": "x", "target": "/x\"" }"#,
+            r#"{ "type": "volume", "source": "x", "target": ["/x,type=bind,source=/"] }"#,
+            r#"{ "type": ["volume"], "source": "x", "target": "/x" }"#,
         ] {
             let audit = audit(mount);
             assert!(!audit.admitted, "{mount}: {:?}", audit.findings);
