@@ -525,6 +525,32 @@ describe("BranchList two-line branch rows", () => {
     expect(source).toContain("group-hover:opacity-0 group-focus-within:opacity-0");
   });
 
+  it("draws the pin star only on a pinned branch, so an unpinned card has no blank band", () => {
+    // The star used to be on every row at opacity 0. An invisible flex item
+    // keeps its width: 15px plus the 6px gap ahead of the glyph, on every
+    // card. Unpinned rows pin from the menu instead.
+    const row = source.slice(source.indexOf("{#snippet branchRow("), source.indexOf("{#snippet tagRow("));
+    const pinAt = row.indexOf("unpinFromRow(branch.name, e)");
+    expect(pinAt).toBeGreaterThan(-1);
+    const guardAt = row.lastIndexOf("{#if isPinned}", pinAt);
+    expect(guardAt).toBeGreaterThan(-1);
+    expect(row.slice(guardAt, pinAt)).not.toContain("{/if}");
+    expect(row).not.toContain("Pin branch to top");
+    expect(row).not.toContain("opacity-0 group-hover:opacity-60");
+    expect(source).toContain('{pinnedNames.has(b.name) ? "Unpin branch" : "Pin branch"}');
+  });
+
+  it("keeps keyboard focus when the star or the menu changes a pin", () => {
+    // Unpinning removes the star that was just activated, and pinning is now
+    // menu-only, so both paths must put focus somewhere that still exists.
+    const unpin = source.slice(source.indexOf("async function unpinFromRow"), source.indexOf("/** Sorted serialization of the pin list"));
+    expect(unpin).toContain("document.activeElement === star");
+    expect(unpin.indexOf("togglePin(branchName, e)")).toBeLessThan(unpin.indexOf("await tick()"));
+    expect(unpin).toContain("row?.isConnected");
+    expect(unpin).toContain("next?.focus()");
+    expect(source).toContain("closeMenu({ restoreFocus: true }); togglePin(name);");
+  });
+
   it("drops the stale chip only where the tinted age replaces it", () => {
     // Two-line prints the real age and tints it; one-line has no age to
     // tint, so it keeps the chip. Passing the flag both ways is the point —
