@@ -3263,6 +3263,9 @@
   }
 
   export function clearScrollback() {
+    // A host read still out for an ended tab would put back, when it lands,
+    // the history this clears.
+    endedHydrator.invalidate();
     clearFind();
     commandDecorations.clear();
     commandBlocks.clear();

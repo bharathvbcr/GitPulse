@@ -34,6 +34,7 @@ const { Terminal } = require("@xterm/xterm") as {
     };
     loadAddon(addon: unknown): void;
     reset(): void;
+    clear(): void;
     write(data: string, callback?: () => void): void;
     writeln(data: string, callback?: () => void): void;
     dispose(): void;
@@ -339,6 +340,35 @@ describe("endedHydration", () => {
     expect(await req2).toEqual({ kind: "aborted" });
     expect(spyTerm.reset).not.toHaveBeenCalled();
     expect(spyTerm.write).not.toHaveBeenCalled();
+  });
+
+  it("a read abandoned by Clear Scrollback does not put the cleared history back when it lands", async () => {
+    const term = new Terminal({ cols: 40, rows: 5, scrollback: 500, allowProposedApi: true });
+    const pending = deferred<SavedTranscript>();
+    const hydrator = createEndedHydrator({ snapshots: createScrollbackSnapshots(), readTranscript: () => pending.promise });
+    try {
+      term.write("kept screen\r\n");
+      await flushTerm(term);
+      rememberEndedTail("tab-clear", "old tail history");
+      const restoring = hydrator.restore({
+        tabId: "tab-clear", term, sessionId: "term-clear", runId: null, exitBanner: null, isActive: () => true,
+      });
+      expect(hydrator.isHydrating()).toBe(true);
+
+      // What `clearScrollback` does: abandon the read, then clear.
+      hydrator.invalidate();
+      term.clear();
+      expect(hydrator.isHydrating()).toBe(false);
+
+      pending.resolve(foundTranscript("old-1\r\nold-2\r\nold-3\r\n"));
+      expect(await restoring).toEqual({ kind: "aborted" });
+      await flushTerm(term);
+      const shown = retainedOutput(term);
+      expect(shown).not.toContain("old-1");
+      expect(shown).not.toContain("old tail history");
+    } finally {
+      term.dispose();
+    }
   });
 
   it("aborts an older pending hydration when a newer restore starts", async () => {
@@ -676,6 +706,25 @@ describe("endedHydration", () => {
     expect(stopped.result).toEqual({ kind: "tail" });
     expect(stopped.term.write).toHaveBeenCalledWith("the whole end");
     expect(stopped.term.write).not.toHaveBeenCalledWith("half\r\n");
+
+    // The host dropped output it could not keep up with and carried on: no
+    // recording error, and still not the whole session. The gap can be the
+    // last screen, which the tab still shows.
+    const gapped = await restoreWith({ ...foundTranscript("before\r\n[gitpulse: 512 bytes dropped]\r\n"), gapMarkers: 1 }, "tab-gap");
+    expect(gapped.result).toEqual({ kind: "kept" });
+    expect(gapped.term.reset).not.toHaveBeenCalled();
+    expect(gapped.term.write).not.toHaveBeenCalled();
+
+    rememberEndedTail("tab-gap-tail", "every line of the end");
+    const gappedWithTail = await restoreWith({ ...foundTranscript("before\r\nafter\r\n"), gapMarkers: 2 }, "tab-gap-tail");
+    expect(gappedWithTail.result).toEqual({ kind: "tail" });
+    expect(gappedWithTail.term.write).toHaveBeenCalledWith("every line of the end");
+    expect(gappedWithTail.term.write).not.toHaveBeenCalledWith("before\r\nafter\r\n");
+
+    // Dropped with no marker in the text (the host was already stopping).
+    const unmarked = await restoreWith({ ...foundTranscript("all but the end\r\n"), unrecordedBytes: 64 }, "tab-unmarked");
+    expect(unmarked.result).toEqual({ kind: "kept" });
+    expect(unmarked.term.reset).not.toHaveBeenCalled();
 
     // Cut output with no whole line near its start: starting at the first
     // newline would drop nearly all of it.

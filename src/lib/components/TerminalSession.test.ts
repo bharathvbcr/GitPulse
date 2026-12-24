@@ -168,6 +168,12 @@ describe("TerminalSession PTY contracts", () => {
     expect(source).toContain("if (!exited) { endedTrimmed = false; endedHydrator.clearForRestart(id); return; }");
     expect(source).toContain("endedHydrator.clearForRestart(tabId);");
     expect(source).toContain("endedHydrator.invalidate();");
+    // Clear Scrollback while the host read is still out: the read is
+    // abandoned before anything is cleared, so it cannot put the history back.
+    const clear = source.slice(source.indexOf("  export function clearScrollback() {"), source.indexOf("  function scrollToLatest() {"));
+    const abandoned = clear.indexOf("endedHydrator.invalidate();");
+    expect(abandoned).toBeGreaterThan(-1);
+    expect(abandoned).toBeLessThan(clear.indexOf("term?.clear();"));
     // The replay is old output: it runs under the same `replaying` guard as
     // a re-attached session's, so an OSC 52 or a frame probe in it is not
     // done again, and xterm's replies to it are not sent anywhere.

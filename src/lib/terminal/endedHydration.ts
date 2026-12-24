@@ -17,7 +17,8 @@
  * 3. Fallback: when the host read returns `missing`, `unreadable`, `reused`,
  *    `unavailable`, or `failed`, or a transcript that cannot be trusted to be
  *    this session's whole output (still marked live, not fully written,
- *    recording stopped short, or cut with no whole line near its start), or
+ *    recording stopped short, output dropped by the host, or cut with no
+ *    whole line near its start), or
  *    when no `nativeSessionId` exists, fall
  *    back to `endedTail(id)` if present, or leave the kept viewport untouched.
  *
@@ -159,11 +160,21 @@ function replayable(saved: FoundTranscript): string | null {
 /**
  * True when the saved output can stand in for the screen. Not when the
  * session is marked running (an ended tab's is not, so a later session holds
- * the terminal id), when the host had not written everything yet, or when
- * the recording stopped short: each can be less than the screen already kept.
+ * the terminal id), when the host had not written everything yet, when the
+ * recording stopped short, or when the host dropped output it could not keep
+ * up with (a gap marked in the text, or bytes no marker accounts for): each
+ * can be less than the screen already kept. A gap falls anywhere, the last
+ * screen included, and a recording that failed is not the only one with
+ * holes in it: an overflowing queue records a gap and carries on.
  */
 function trusted(saved: FoundTranscript): boolean {
-  return !saved.live && saved.settled && saved.recordingError === null;
+  return (
+    !saved.live
+    && saved.settled
+    && saved.recordingError === null
+    && saved.gapMarkers === 0
+    && saved.unrecordedBytes === 0
+  );
 }
 
 /**
