@@ -222,16 +222,16 @@ fn windows_named_pipe_round_trips_agent_deliver_teardown_and_terminal_orchestrat
         msg_id: "td-win-1".into(),
         spawn: None,
         provider: None,
-        branch: None,
+        branch: Some("term-1-1".into()),
         prompt: None,
         task_id: None,
-        caller_token: None,
+        caller_token: Some(format!("gpst_{}", "a".repeat(64))),
     };
     let td_reply = client
         .agent_deliver(&teardown_req, Duration::from_secs(2))
         .expect("teardown AgentDeliver round-trip");
     assert_eq!(td_reply["ok"], true);
-    assert_eq!(seen_deliver.lock().unwrap().len(), 2);
+    assert_eq!(*seen_deliver.lock().unwrap(), [deliver_req, teardown_req]);
 
     // TerminalOrchestrate
     let client =
