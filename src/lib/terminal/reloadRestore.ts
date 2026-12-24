@@ -23,8 +23,12 @@
  * dock was showing are in no strip of this dock, so they stay in Sessions.
  */
 
+import { storableAddress } from "../browser/browserSession";
 import { LAUNCHERS, openAttachedChildTab, setTabTitle, type LauncherKind, type TabState, type TerminalTab } from "./tabs";
 import { MAX_PERSISTED_SNIPPET_CHARS, parsePersistedLeaves, type PersistedSplitLeafMeta } from "./splitTree";
+
+/** Where the terminal tabs' names, pins and splits of a repository are kept. */
+export const splitLayoutKey = (repoPath: string): string => `gitpulse.terminal.splitLayout:${repoPath}`;
 
 /** The tab strip as saved: order, the focused tab, and each tab's own record. */
 export interface PersistedTabStrip {
@@ -50,6 +54,7 @@ function isSessionLauncher(launcher: string): launcher is LauncherKind {
 
 /** What a tab saves about itself, for a split leaf or a strip entry alike. */
 export function leafMetaForTab(tab: TerminalTab, slotIndex: number, backendId: string | null | undefined): PersistedSplitLeafMeta {
+  const url = tab.url ? storableAddress(tab.url) : null;
   return {
     launcher: tab.launcher,
     slotIndex,
@@ -66,7 +71,7 @@ export function leafMetaForTab(tab: TerminalTab, slotIndex: number, backendId: s
     ...(tab.snippet
       ? { snippet: { title: tab.snippet.title, content: tab.snippet.content.slice(0, MAX_PERSISTED_SNIPPET_CHARS) } }
       : {}),
-    ...(tab.url ? { url: tab.url } : {}),
+    ...(url ? { url } : {}),
     ...(tab.checkout ? { checkout: tab.checkout } : {}),
   };
 }

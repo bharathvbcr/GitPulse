@@ -120,17 +120,19 @@ jobs:
               throw new Error(`Fail-closed: ${entry.repo}@${tag} missing required assets: ${missing.join(", ")}`);
             }
           NODE
+          # Pin the release's helpers for the next app build, but only after their
+          # signed manifest was checked. Without keys nothing can be checked, so
+          # nothing is pinned; with keys, a manifest that is missing or does not
+          # pass stops the sync.
           if [[ "$UPSTREAM_REPO" == "DevCouncil" || "$UPSTREAM_REPO" == "Manvi" ]]; then
-            if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
-              echo "::error::WAYLODE_SIDECAR_VERIFYING_KEYS is empty — cannot verify signed sidecar manifest for ${UPSTREAM_REPO}@${UPSTREAM_TAG}."
-              exit 1
-            fi
-            if [[ "$UPSTREAM_REPO" == "DevCouncil" ]]; then
-              node scripts/sync-sidecar-manifest.mjs --devmap-tag "$UPSTREAM_TAG"
+            if [[ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]]; then
+              echo "::warning::WAYLODE_SIDECAR_VERIFYING_KEYS is not set: the helpers of ${UPSTREAM_REPO}@${UPSTREAM_TAG} were not checked and are not pinned."
             else
-              node scripts/sync-sidecar-manifest.mjs --manvi-tag "$UPSTREAM_TAG"
+              tool_tag=--devmap-tag
+              if [[ "$UPSTREAM_REPO" == "Manvi" ]]; then tool_tag=--manvi-tag; fi
+              node scripts/sync-sidecar-manifest.mjs "$tool_tag" "$UPSTREAM_TAG"
+              node scripts/sync-sidecar-manifest.mjs --check
             fi
-            node scripts/sync-sidecar-manifest.mjs --check
           fi
           node scripts/gen-docs.mjs
           node scripts/gen-docs.mjs --check

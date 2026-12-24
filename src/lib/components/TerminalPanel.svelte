@@ -21,9 +21,13 @@
   import { claimedFileOpen, claimedReference, isPromptLauncher, terminalLaunchRequests } from "../terminal/launchRequests";
   import {
     forgetRecipients,
+    chooseRecipient,
+    pickPageTextRecipient,
     pickRecipient,
     publishRecipients,
     recipientChoice,
+    recipientPicked,
+    type PageTextRefusal,
     type RecipientCandidate,
   } from "../terminal/recipient";
   import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
@@ -153,6 +157,7 @@
     planReloadRestore,
     stripWorthWaitingFor,
     type AdoptedFact,
+    splitLayoutKey,
   } from "../terminal/reloadRestore";
   import { isTauri } from "../platform";
   import {
@@ -597,7 +602,7 @@
   /** The tab strip a reload left saved for this repository, if the host can still hold its sessions. */
   function savedStripToRestore() {
     if (!isTauri()) return null;
-    const key = splitStorageKey(repoPath);
+    const key = repoPath ? splitLayoutKey(repoPath) : null;
     if (!key) return null;
     try {
       const strip = parsePersistedTabStrip(globalThis.localStorage?.getItem(key));
@@ -1137,10 +1142,6 @@
     panelTabCounts.report(repoPath, tabState.tabs.length, pathOpts);
   });
 
-  function splitStorageKey(path: string | null | undefined): string | null {
-    return path ? `gitpulse.terminal.splitLayout:${path}` : null;
-  }
-
   function applyPersistedLeafMeta(
     state: TabState,
     tabId: string,
@@ -1196,7 +1197,7 @@
    */
   $effect(() => {
     if (!stripRestorePending) return;
-    const key = splitStorageKey(repoPath);
+    const key = repoPath ? splitLayoutKey(repoPath) : null;
     if (!key) return;
     const settled = $detachedAdoptionSettled;
     const failed = $detachedAdoptionFailed;
@@ -1362,7 +1363,7 @@
   });
 
   $effect(() => {
-    const key = splitStorageKey(repoPath);
+    const key = repoPath ? splitLayoutKey(repoPath) : null;
     const readyToHydrate = !isTauri() || $detachedAdoptionSettled || adoptionTimedOut;
     const ids = new Set(tabState.tabs.map((tab) => tab.id));
     if (!key || !readyToHydrate || stripRestorePending || hydratedSplitForRepo === key || ids.size === 0) return;
@@ -1530,7 +1531,7 @@
   }
 
   $effect(() => {
-    const key = splitStorageKey(repoPath);
+    const key = repoPath ? splitLayoutKey(repoPath) : null;
     const currentGroups = splitGroups;
     const currentActiveGroupId = activeGroup?.id ?? null;
     if (pendingSplitWrite && pendingSplitWrite.key !== key) {
@@ -4214,6 +4215,28 @@
     return refusal ?? undefined;
   }
 
+  /**
+   * Text picked from a web page, unsubmitted, to an agent's session: the
+   * person's pick, or the usual suggestion when they have made none. The
+   * session refuses it again itself.
+   */
+  function sendPageTextToAgent(text: string): PageTextRefusal | undefined {
+    const target = pickPageTextRecipient(
+      recipientCandidates().map((candidate) => {
+        const tab = tabState.tabs.find((entry) => entry.id === candidate.id);
+        return tab ? { ...candidate, name: tabLabel(tab) } : candidate;
+      }),
+      { checkout: null, pickedId: (repoPath ? $recipientPicked[repoPath] : null) ?? null },
+    );
+    if ("refusal" in target) return target.refusal;
+    selectTab(target.recipient.id);
+    const outcome = sessions[target.recipient.id]?.insertChecked(text, { focus: true, pageText: true });
+    const why = outcome === undefined ? "That session is not ready for input yet." : outcome;
+    if (why === null) return undefined;
+    sessionError = why;
+    return { why, choices: [] };
+  }
+
   /** Formats dropped/pasted paths for the actual recipient session (`@path` for agents, shell-escaped for shells). */
   function sendPathsToPreferredSession(paths: readonly string[]) {
     const preferred = preferredRecipientSessionTab();
@@ -4465,6 +4488,16 @@
     return { offsetLeft: tab.left - scroller.getBoundingClientRect().left + scroller.scrollLeft, offsetWidth: tab.width };
   }
 
+  // A menu is over once its tab or group is gone, also when a process or an agent closed it.
+  const tabMenuOrphaned = $derived(tabContextMenu !== null && !tabState.tabs.some((tab) => tab.id === tabContextMenu?.tabId));
+  const groupMenuOrphaned = $derived(groupContextMenu !== null && !splitGroups.some((group) => group.id === groupContextMenu?.groupId));
+  $effect(() => { if (tabMenuOrphaned) tabContextMenu = tabContextMenuOpener = null; });
+  $effect(() => { if (groupMenuOrphaned) groupContextMenu = groupContextMenuOpener = null; });
+  // A scroll closes these menus. So the strip stays where it is while one is open, and is looked at again after that.
+  const stripMenuOpen = $derived(tabContextMenu !== null || groupContextMenu !== null || splitContextMenu !== null);
+  $effect(() => { if (!stripMenuOpen) lookAtStrip?.(); });
+
+  let lookAtStrip: (() => void) | null = null;
   let stripFollow: StripFollow | null = null;
   function revealActiveTab(scroller: HTMLElement) {
     const box = activeTabBox(scroller);
@@ -4480,13 +4513,15 @@
     if (!scroller) return;
     const look = () => untrack(() => {
       const box = activeTabBox(scroller);
-      if (!box || !visible || mode !== "shell") return;
+      if (!box || !visible || mode !== "shell" || stripMenuOpen) return;
       if (follow.strayed(Math.abs(scrollChildIntoHorizontalView(scroller, box) - scroller.scrollLeft) <= 1)) revealActiveTab(scroller);
     });
     const follow = followStrip(scroller, scroller.parentElement ?? scroller, look);
     stripFollow = follow;
+    lookAtStrip = look;
     const stopLooking = observeOverflow(scroller, "x", look);
     return () => {
+      if (lookAtStrip === look) lookAtStrip = null;
       stopLooking();
       follow.stop();
       if (stripFollow === follow) stripFollow = null;
@@ -7767,7 +7802,7 @@
               repoPath={dockTreeCheckout}
               selectedFile={activeExplorerFile}
               revealRequest={$treeRevealRequest}
-              onSelectFile={(p) => openFromExplorerSidebar(p, null, null)}
+              onSelectFile={(p, line, col) => openFromExplorerSidebar(p, line ?? null, col ?? null)}
               onPinFile={(p) => openFromExplorerSidebar(p, null, null, true)}
               onSelectMatch={(p, line, col) => openFromExplorerSidebar(p, line, col)}
               openTarget={{
@@ -8244,6 +8279,8 @@
                 tabBrowserStates = { ...tabBrowserStates, [tab.id]: pageState };
               }}
               onSendToAgent={sendReferenceToAgent}
+              onSendPageText={sendPageTextToAgent}
+              onChooseRecipient={(id) => repoPath && chooseRecipient(repoPath, id)}
             />
             {:else if tab.launcher === "file"}
             <TerminalFilePane
@@ -8503,7 +8540,7 @@
         launchers={agentLaunchers}
         {followAgent}
         canFollow={Boolean(repoPath)}
-        active={$interfaceStore.globalSurface === "repository"}
+        active={visible && $interfaceStore.globalSurface === "repository"}
         currentRepoPath={repoPath || null}
         currentRepoName={checkoutInfo?.label.repository ?? (repoPath ? displayName(repoPath) : null)}
         onOpenGlobalAgents={() => interfaceStore.setGlobalSurface("agents")}

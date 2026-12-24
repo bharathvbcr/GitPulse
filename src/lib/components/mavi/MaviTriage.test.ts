@@ -65,6 +65,53 @@ describe("MaviApproval keyboard triage", () => {
   });
 });
 
+describe("MaviApproval leaves a covered request unanswered", () => {
+  const otherTool = (input: Record<string, unknown>): ToolItem => ({
+    kind: "tool",
+    id: "tool-2",
+    turn: 1,
+    name: "mcp__files__search",
+    input,
+    partialInput: "",
+    status: "running",
+    result: "",
+    patch: null,
+    parentId: null,
+    approval: { requestId: "req-2", state: "open", reason: null },
+    background: false,
+    startedAt: null,
+  });
+
+  it("says when a long tool input is cut and offers the rest", () => {
+    const tail = "TAIL-OF-INPUT";
+    const { body } = render(MaviApproval, {
+      props: { tool: otherTool({ query: "x".repeat(3000) + tail }), root: "/repo", onAnswer: async () => {} },
+    });
+    expect(body).toContain("data-input-cut");
+    expect(body).toContain("Showing the first 2,000 of");
+    expect(body).toContain("Show all");
+    expect(body).not.toContain(tail);
+  });
+
+  it("adds no notice to an input that fits", () => {
+    const { body } = render(MaviApproval, {
+      props: { tool: otherTool({ query: "short" }), root: "/repo", onAnswer: async () => {} },
+    });
+    expect(body).toContain("short");
+    expect(body).not.toContain("data-input-cut");
+  });
+
+  it("checks that nothing covers the card before either shortcut route answers", () => {
+    const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
+    for (const name of ["function handleKeydown", "function onKeymapAction"]) {
+      const handler = source.slice(source.indexOf(name), source.indexOf("\n  }\n", source.indexOf(name)));
+      const guard = handler.indexOf("reachesReader(sectionEl)");
+      expect(guard, name).toBeGreaterThan(-1);
+      expect(guard, name).toBeLessThan(handler.indexOf("void answer("));
+    }
+  });
+});
+
 describe("MaviRail keyboard navigation", () => {
   it("renders without crashing and binds j/k/Arrow/Enter handlers", () => {
     const { body } = render(MaviRail, {

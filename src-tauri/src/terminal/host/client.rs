@@ -165,6 +165,8 @@ struct Connection {
     closed: AtomicBool,
     /// The host's pid, from its hello; 0 until it has answered.
     host_pid: std::sync::atomic::AtomicU32,
+    /// The host's [`Hello::reports_prompts`]; false until it has answered.
+    reports_prompts: AtomicBool,
     /// Frames the reader has queued for delivery, and how many the delivery
     /// thread has finished. A reply is resolved on the reader, so a call
     /// whose answer must not overtake what the host sent before it (an
@@ -199,6 +201,7 @@ impl Connection {
             pending: Mutex::default(),
             closed: AtomicBool::new(false),
             host_pid: std::sync::atomic::AtomicU32::new(0),
+            reports_prompts: AtomicBool::new(false),
             queued: AtomicU64::new(0),
             delivered: Mutex::new(0),
             caught_up: std::sync::Condvar::new(),
@@ -904,12 +907,19 @@ impl HostClient {
     pub(crate) fn spawn(
         &self,
         events: Arc<dyn SessionEvents>,
-        request: SpawnRequest,
+        mut request: SpawnRequest,
         output: OutputSink,
         observer: Option<Arc<dyn SessionObserver>>,
     ) -> Result<super::super::Started, String> {
         self.set_events(events);
         let conn = self.conn()?;
+        let reports_prompts = conn.reports_prompts.load(Ordering::Acquire);
+        if !reports_prompts {
+            // Its shells would hand the key on to every program they start.
+            if let Some(env) = request.env.as_mut() {
+                env.remove(crate::terminal::shell_integration::PROMPT_KEY_ENV);
+            }
+        }
         let session = request.session_id.clone();
         // The run's claim names the session before the process exists, as it
         // does in-process.
@@ -991,6 +1001,7 @@ impl HostClient {
         Ok(super::super::Started {
             spawned: reply.spawned,
             process,
+            reports_prompts,
         })
     }
 
@@ -1607,11 +1618,15 @@ impl Inner {
         };
         let (mut conn, hello) = self.open_with_hello(stream)?;
         // On a same-protocol app upgrade, an idle host from another build (one
-        // that does not say it encrypts is older, whatever its version) is
+        // that does not say it encrypts, or that its shells report their
+        // prompt, is older, whatever its version) is
         // retired and replaced immediately so patched daemon binaries take
         // effect without waiting for a reboot; one holding live sessions stays
         // up so no terminal is killed, and surfaces a non-fatal notice.
-        if hello.build != crate::updates::CURRENT_VERSION || !hello.encrypts_saved_output {
+        if hello.build != crate::updates::CURRENT_VERSION
+            || !hello.encrypts_saved_output
+            || !hello.reports_prompts
+        {
             if hello.sessions == 0 {
                 let stale_build = hello.build.clone();
                 let stale_pid = hello.pid;
@@ -1810,6 +1825,8 @@ impl Inner {
             return Err(HelloFailure::Trouble(trouble));
         }
         conn.host_pid.store(hello.pid, Ordering::Release);
+        conn.reports_prompts
+            .store(hello.reports_prompts, Ordering::Release);
         if hello.build != crate::updates::CURRENT_VERSION {
             log::info!(target: "terminal", "terminal host build {} (pid {}) serves app build {}", hello.build, hello.pid, crate::updates::CURRENT_VERSION);
         }

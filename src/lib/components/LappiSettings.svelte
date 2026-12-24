@@ -67,6 +67,15 @@
   $effect(() => {
     if (active) loader.request();
   });
+
+  /** Why the store stopped, by `StoreStatus.stopped`, for the reasons that have a folder to look in. */
+  const STOP_REASONS: Record<string, string> = {
+    store_over_cap: "the files in the folder have reached the 256 MiB limit. Every file in it counts.",
+    store_too_many_files: "the folder holds more than 4096 entries.",
+    day_file_over_cap: "today's record file has reached the 32 MiB limit.",
+    day_file_not_a_plain_file: "today's record file is a link, a pipe, a folder, or has a second name.",
+    day_file_not_ours: "today's record file belongs to another user.",
+  };
 </script>
 
 <div class="space-y-1 text-meta" data-testid="lappi-settings">
@@ -102,6 +111,11 @@
         ? ` · stopped: ${view.store.stopped.replaceAll("_", " ")}`
         : ""}{view.store.last_error ? ` · ${view.store.last_error}` : ""}
     </p>
+    {#if view.store.stopped && STOP_REASONS[view.store.stopped]}
+      <p class="text-warn" role="status" data-testid="lappi-store-stopped">
+        Nothing more is recorded: {STOP_REASONS[view.store.stopped]} Folder: {view.store.dir}
+      </p>
+    {/if}
   {/if}
   {#if error}
     <p class="text-warn" role="alert">{error}</p>

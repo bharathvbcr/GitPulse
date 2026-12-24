@@ -101,6 +101,8 @@
     type StashAction,
     type StashEntry,
   } from "../repos/stash";
+  import { BACKUPS_STAY, backupTitle, broughtBackNotice, clearedNotice, clearQuestion, removalLine, STASH_BACKUPS, type StashBackup, type StashBackups } from "../repos/stashBackup";
+  import { askConfirm } from "../stores/modalStore";
 
   let remotes = $state<RemoteInfo[]>([]);
   let remotesError = $state<string | null>(null);
@@ -131,6 +133,7 @@
   let stashMessage = $state("");
   let includeUntracked = $state(true);
   let keepIndex = $state(false);
+  let stagedOnly = $state(false);
   /** Stash only the ticked paths instead of the whole working tree. */
   let stashSelectedOnly = $state(false);
   let stashPaths = $state<string[]>([]);
@@ -199,6 +202,8 @@
   // every mutation and watcher event — no separate load or staleness here.
   const stashEntries = $derived($repoStore.stashEntries);
   const stashFailed = $derived($repoStore.stashFailed);
+  let stashBackups = $state<StashBackups>({ backups: [], truncated: false });
+  let stashBackupsError = $state<string | null>(null);
 
   // Keyed on the repository alone; everything below runs untracked, so the
   // store's other publishes neither reset the panel nor reload it.
@@ -215,8 +220,11 @@
     stashMessage = "";
     includeUntracked = true;
     keepIndex = false;
+    stagedOnly = false;
     stashSelectedOnly = false;
     stashPaths = [];
+    stashBackups = { backups: [], truncated: false };
+    stashBackupsError = null;
     pullStrategy = "config";
     pullRebaseConfig = null;
     fetchRemote = "";
@@ -282,13 +290,18 @@
     const path = repoPath;
     const message = stashMessage;
     await run("stash-save", async () => {
-      const paths = stashSelectedOnly ? stashPaths.filter((p) => changedPaths.includes(p)) : [];
-      if (stashSelectedOnly && paths.length === 0) {
+      const onlySelected = stashSelectedOnly && !stagedOnly;
+      const paths = onlySelected ? stashPaths.filter((p) => changedPaths.includes(p)) : [];
+      if (onlySelected && paths.length === 0) {
         return { ok: false, error: "Tick at least one file to stash, or stash the whole working tree." };
       }
       const outcome = await repoStore.stashSave(message.trim() || undefined, {
-        include_untracked: includeUntracked, keep_index: keepIndex, paths,
+        ...(stagedOnly
+          ? { include_untracked: false, keep_index: false, paths: [], staged_only: true }
+          : { include_untracked: includeUntracked, keep_index: keepIndex, paths }),
       });
+      // What a staged stash has to say about what it left.
+      if (stagedOnly && outcome.ok && typeof outcome.output === "string" && outcome.output) toastStore.info(outcome.output);
       if (outcome.ok && repoPath === path && stashMessage === message) stashMessage = "";
       if (outcome.ok && repoPath === path) stashPaths = [];
       return outcome;
@@ -385,6 +398,17 @@
       })(),
       (async () => {
         try {
+          const all = await repoStore.stashBackups();
+          if (!active.isLive()) return;
+          stashBackups = all;
+          stashBackupsError = null;
+        } catch (err) {
+          if (!active.isLive()) return;
+          stashBackupsError = reportPanelError("stash-backups", err);
+        }
+      })(),
+      (async () => {
+        try {
           const list = await repoStore.listSubmodules();
           if (!active.isLive()) return;
           submodules = sortSubmodules(list.submodules);
@@ -465,6 +489,32 @@
       renameTo = "";
       renameError = null;
     }
+  }
+
+  /** The list as it is on screen when the question is asked is what is cleared. */
+  async function clearStashes() {
+    const target = repoStore.captureTarget();
+    const shown = stashEntries;
+    if (!target) return;
+    const agreed = await askConfirm({
+      title: "Clear all stashes",
+      message: clearQuestion(shown.length),
+      confirmLabel: "Clear all",
+    });
+    if (!agreed) return;
+    await run("stash-clear", async () => {
+      const outcome = await repoStore.stashClear(shown, target);
+      if (outcome.ok && outcome.output) toastStore.success(clearedNotice(outcome.output));
+      return outcome;
+    });
+  }
+
+  async function bringBack(backup: StashBackup) {
+    await run(`stash-bring-back-${backup.reference}`, async () => {
+      const outcome = await repoStore.stashBringBack(backup.reference);
+      if (outcome.ok && outcome.output) toastStore.success(broughtBackNotice(outcome.output));
+      return outcome;
+    });
   }
 
   /** Stash actions arm first when they can lose work. */
@@ -1167,6 +1217,19 @@
         <span class="text-meta text-textMuted">
           {stashEntries.length} entr{stashEntries.length === 1 ? "y" : "ies"}
         </span>
+        {#if stashEntries.length > 0 && !stashFailed}
+          <button
+            type="button"
+            class="gp-btn ml-auto"
+            data-size="sm"
+            disabled={busy !== null || $repoStore.stashTruncated}
+            title={$repoStore.stashTruncated ? "The whole list has to be readable before it can be cleared" : "Save all stashes in a backup, then clear the list"}
+            onclick={() => void clearStashes()}
+          >
+            {#if busy === "stash-clear"}<Loader2 size={11} class="animate-spin" />{/if}
+            <span>Clear all…</span>
+          </button>
+        {/if}
       </header>
 
       <form class="mb-3 space-y-2" onsubmit={(event) => { event.preventDefault(); void saveStash(); }}>
@@ -1175,11 +1238,12 @@
           <input class="gp-field mt-1 w-full" bind:value={stashMessage} maxlength={4096} placeholder="What are you setting aside?" disabled={busy !== null} />
         </label>
         <div class="flex flex-wrap gap-3 text-meta text-textMuted">
-          <Checkbox label="Include untracked files" checked={includeUntracked} disabled={busy !== null} onchange={(next) => (includeUntracked = next)} />
-          <Checkbox label="Keep staged changes" checked={keepIndex} disabled={busy !== null} onchange={(next) => (keepIndex = next)} />
-          <Checkbox label="Only selected files" checked={stashSelectedOnly} disabled={busy !== null || changedPaths.length === 0} onchange={(next) => (stashSelectedOnly = next)} />
+          <Checkbox label="Include untracked files" checked={includeUntracked && !stagedOnly} disabled={busy !== null || stagedOnly} onchange={(next) => (includeUntracked = next)} />
+          <Checkbox label="Keep staged changes" checked={keepIndex && !stagedOnly} disabled={busy !== null || stagedOnly} onchange={(next) => (keepIndex = next)} />
+          <Checkbox label="Only selected files" checked={stashSelectedOnly && !stagedOnly} disabled={busy !== null || stagedOnly || changedPaths.length === 0} onchange={(next) => (stashSelectedOnly = next)} />
+          <Checkbox label="Only staged changes" checked={stagedOnly} disabled={busy !== null} onchange={(next) => (stagedOnly = next)} />
         </div>
-        {#if stashSelectedOnly}
+        {#if stashSelectedOnly && !stagedOnly}
           {#if changedPaths.length > STASH_PICKER_LIMIT}
             <p class="text-meta text-warn">{changedPaths.length} changed files is too many to pick from here. Stash the whole working tree instead.</p>
           {:else}
@@ -1198,7 +1262,13 @@
             <p class="text-meta text-textMuted">{stashPaths.length} of {changedPaths.length} selected</p>
           {/if}
         {/if}
-        <p class="text-meta text-textMuted">{keepIndex ? "Staged changes remain ready to commit. " : ""}Ignored files stay in the working tree.</p>
+        <p class="text-meta text-textMuted">
+          {#if stagedOnly}
+            Unstaged and untracked changes stay. Apply or Pop brings the stashed changes back unstaged; new files stay staged.
+          {:else}
+            {keepIndex ? "Staged changes remain ready to commit. " : ""}Ignored files stay in the working tree.
+          {/if}
+        </p>
         <button type="submit" class="gp-btn" disabled={busy !== null || !$repoStore.statuses.length || $repoStore.isBare}>Save stash</button>
       </form>
       {#if $repoStore.stashTruncated}
@@ -1263,6 +1333,31 @@
             </li>
           {/each}
         </ul>
+      {/if}
+      {#if stashBackupsError}
+        <p role="status" class="mt-3 text-meta text-warn">Backups of cleared stashes couldn't be read: {stashBackupsError}</p>
+      {/if}
+      {#if stashBackups.backups.length > 0}
+        <h4 class="mt-4 text-textPrimary">Backups of the stash list</h4>
+        <p class="mt-0.5 text-meta leading-relaxed text-textMuted">{BACKUPS_STAY}</p>
+      {/if}
+      {#each stashBackups.backups as backup (backup.reference)}
+        <div class="mt-3 rounded-xl border border-edgeSoft px-3 py-2">
+          <p class="text-textPrimary">{backupTitle(backup)}</p>
+          <code class="mt-0.5 block select-all break-all font-mono text-meta text-textMuted">{removalLine(backup)}</code>
+          {#if backup.problem !== null}
+            <p role="status" class="mt-1 text-meta text-warn">{backup.problem}</p>
+          {:else if backup.missing > 0}
+            <button type="button" class="gp-btn mt-2" data-size="sm" disabled={busy !== null || stashFailed} onclick={() => void bringBack(backup)}>
+              {#if busy === `stash-bring-back-${backup.reference}`}<Loader2 size={11} class="animate-spin" />{/if}
+              <span>Bring back {backup.missing}</span>
+            </button>
+          {/if}
+        </div>
+      {/each}
+      {#if stashBackups.truncated}
+        <p class="mt-2 text-meta text-textMuted">There are older backups. This line lists all of them:</p>
+        <code class="block select-all break-all font-mono text-meta text-textMuted">git for-each-ref {STASH_BACKUPS}</code>
       {/if}
     </section>
 

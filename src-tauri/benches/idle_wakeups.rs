@@ -298,7 +298,9 @@ mod imp {
                 .elapsed(elapsed)
         };
         let hibernated_sampler_dir = temp.path().join("sampler-hibernated");
-        std::fs::create_dir_all(&hibernated_sampler_dir).expect("hibernated sampler dir");
+        // With the lease folders there, so that whatever watches them is watching.
+        std::fs::create_dir_all(hibernated_sampler_dir.join("leases/queue"))
+            .expect("hibernated sampler dir");
         let idle_host_load_hibernated = || -> Sample {
             let mut options =
                 waylode_lib::sysload::SamplerOptions::new(hibernated_sampler_dir.clone());

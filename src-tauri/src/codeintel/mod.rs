@@ -273,6 +273,12 @@ pub struct CodeintelStatus {
     pub total_symbols: Option<u32>,
     pub total_edges: Option<u32>,
     pub reason: Option<String>,
+    /// `schema_mismatch` when the map is in a format this build does not read.
+    #[serde(default)]
+    pub index_state: Option<String>,
+    /// What rebuilds it. `None` when a rebuild is not the remedy.
+    #[serde(default)]
+    pub recovery_command: Option<String>,
 }
 
 /// Locates the code intelligence SQLite database for a repository.
@@ -310,19 +316,33 @@ pub(crate) fn collect_worktree_diff_changes_with_cap(
     output_cap: usize,
 ) -> Result<std::collections::BTreeMap<String, dc_regress::change::FileChange>, String> {
     let base_ref = base_head_sha.filter(|s| !s.is_empty()).unwrap_or("HEAD");
-    let (stdout, incomplete) = crate::engine::git_cli::git_bytes_capped(
+    collect_diff_changes(repo, &[base_ref], output_cap)
+}
+
+/// The same ranges for what `commit` changes against `base`, read from the
+/// object store alone: no checkout of either is needed.
+pub(crate) fn collect_commit_diff_changes(
+    repo: &Path,
+    base: &str,
+    commit: &str,
+) -> Result<std::collections::BTreeMap<String, dc_regress::change::FileChange>, String> {
+    collect_diff_changes(
         repo,
-        &[
-            "diff",
-            "--unified=0",
-            "--no-color",
-            "--no-ext-diff",
-            base_ref,
-            "--",
-        ],
-        output_cap,
+        &["--no-textconv", base, commit],
+        dc_regress::change::DIFF_OUTPUT_CAP,
     )
-    .map_err(|err| format!("working-tree diff failed ({})", err.into_message()))?;
+}
+
+fn collect_diff_changes(
+    repo: &Path,
+    revisions: &[&str],
+    output_cap: usize,
+) -> Result<std::collections::BTreeMap<String, dc_regress::change::FileChange>, String> {
+    let mut args = vec!["diff", "--unified=0", "--no-color", "--no-ext-diff"];
+    args.extend_from_slice(revisions);
+    args.push("--");
+    let (stdout, incomplete) = crate::engine::git_cli::git_bytes_capped(repo, &args, output_cap)
+        .map_err(|err| format!("working-tree diff failed ({})", err.into_message()))?;
     if incomplete.is_some() {
         return Err(format!(
             "working-tree diff exceeded {output_cap} byte cap; fell back to whole-file seeding"
@@ -364,19 +384,87 @@ fn resolve_repo(repo_path: &str) -> Result<PathBuf, CommandError> {
     validate_repo_git_safe(repo_path)
 }
 
-fn rewrite_schema_mismatch(raw: &str) -> Option<String> {
-    // Vendored store refuses future schemas with this wording. Surface the
-    // handshake the UI can act on rather than the rusqlite parameter name.
-    const PREFIX: &str = "unsupported future schema version ";
-    let idx = raw.find(PREFIX)?;
-    let rest = &raw[idx + PREFIX.len()..];
-    let version: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if version.is_empty() {
+/// A code map this build can not read because it is in another format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MapFormatMismatch {
+    found: i32,
+}
+
+impl MapFormatMismatch {
+    fn is_older(self) -> bool {
+        self.found < SUPPORTED_STORE_SCHEMA
+    }
+
+    fn message(self) -> String {
+        let found = self.found;
+        if self.is_older() {
+            format!(
+                "The code map was built by an older version (format {found}; this one reads \
+                 {SUPPORTED_STORE_SCHEMA}). Rebuild it with Build index, or \
+                 `devmap build --manifest`. If this message stays after rebuilding, update \
+                 devmap."
+            )
+        } else {
+            format!(
+                "The code map was built by a newer version (format {found}; this one reads \
+                 {SUPPORTED_STORE_SCHEMA}). Update devmap or Waylode."
+            )
+        }
+    }
+
+    /// Only an older map is rebuilt. A rebuild does not write a newer one.
+    fn recovery_command(self) -> Option<&'static str> {
+        self.is_older().then_some("devmap build --manifest")
+    }
+}
+
+/// Whether the store at `db_path` refused to open because of its format.
+///
+/// An older map is refused by type. So is a newer one with no reader floor; one
+/// whose floor is above this build is refused in prose, so the stamp says it.
+fn format_mismatch_of(db_path: &Path, error: &rusqlite::Error) -> Option<MapFormatMismatch> {
+    if let Some((found, _)) = Store::unsupported_schema_versions(error) {
+        return Some(MapFormatMismatch { found });
+    }
+    Store::stored_schema_version(db_path)
+        .ok()
+        .flatten()
+        .filter(|found| *found > SUPPORTED_STORE_SCHEMA)
+        .map(|found| MapFormatMismatch { found })
+}
+
+/// The format mismatch of the map `repo` holds itself, if that is why it can
+/// not be read. `None` for a missing map and for every other failure.
+fn map_format_mismatch(repo: &Path) -> Option<MapFormatMismatch> {
+    let db_path = map_path(repo);
+    if !db_path.is_file() {
         return None;
     }
-    Some(format!(
-        "map built by devmap schema {version}, this build reads {SUPPORTED_STORE_SCHEMA}"
-    ))
+    let error = Store::open_read_only(&db_path).err()?;
+    format_mismatch_of(&db_path, &error)
+}
+
+/// Why `repo`'s own map gives no symbol graph, or `None` when it has no map.
+/// For a caller that already found the graph unavailable: a map that is there
+/// and could not be read is not the same as none.
+pub(crate) fn unread_map_reason(repo: &Path) -> Option<String> {
+    let repo = resolve_repo(&repo.to_string_lossy()).ok()?;
+    if !map_path(&repo).exists() {
+        return None;
+    }
+    Some(match open_local_indexed_store(&repo) {
+        Err(error) => error,
+        Ok(_) => "The code map has no symbol graph to read.".to_string(),
+    })
+}
+
+/// Why a check that needs `repo`'s symbols did not run although `repo` has a
+/// map. `None` when the graph was read, and for a missing map.
+pub(crate) fn semantic_layer_unchecked(repo: &Path, graph_available: bool) -> Option<String> {
+    if graph_available {
+        return None;
+    }
+    unread_map_reason(repo).map(|why| format!("Symbol-level collisions not checked. {why}"))
 }
 
 enum OpenedRepoStore {
@@ -424,13 +512,11 @@ fn open_local_store(repo: &Path) -> Result<Store, String> {
             db_path.to_string_lossy()
         ));
     }
-    let store = Store::open_read_only(&db_path).map_err(|e| {
-        let raw = e.to_string();
-        if let Some(friendly) = rewrite_schema_mismatch(&raw) {
-            return friendly;
-        }
-        format!("Failed to open devmap database: {raw}")
-    })?;
+    let store =
+        Store::open_read_only(&db_path).map_err(|e| match format_mismatch_of(&db_path, &e) {
+            Some(mismatch) => mismatch.message(),
+            None => format!("Failed to open devmap database: {e}"),
+        })?;
     store
         .validate_repo_root(repo)
         .map_err(|error| error.to_string())?;
@@ -1211,6 +1297,8 @@ fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
         total_symbols: None,
         total_edges: None,
         reason: Some(reason),
+        index_state: None,
+        recovery_command: None,
     }
 }
 
@@ -1271,7 +1359,19 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
 
     let opened = match open_store_any(&repo) {
         Ok(s) => s,
-        Err(e) => return status_unavailable(default_db_str, e),
+        Err(e) => {
+            let mut status = status_unavailable(default_db_str, e);
+            // Only when the format is the reason reported, not merely also true.
+            let mismatch = map_format_mismatch(&repo).filter(|mismatch| {
+                let message = mismatch.message();
+                status.reason.as_deref() == Some(message.as_str())
+            });
+            if let Some(mismatch) = mismatch {
+                status.index_state = Some("schema_mismatch".to_string());
+                status.recovery_command = mismatch.recovery_command().map(str::to_string);
+            }
+            return status;
+        }
     };
 
     match opened {
@@ -1302,6 +1402,8 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 total_symbols: u32::try_from(summary.node_count).ok(),
                 total_edges: u32::try_from(summary.edge_count).ok(),
                 reason: None,
+                index_state: None,
+                recovery_command: None,
             }
         }
         OpenedRepoStore::Stacked {
@@ -1342,6 +1444,8 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 total_symbols: u32::try_from(summary.node_count).ok(),
                 total_edges: u32::try_from(summary.edge_count).ok(),
                 reason: None,
+                index_state: None,
+                recovery_command: None,
             }
         }
     }
@@ -3824,15 +3928,125 @@ pub(crate) mod tests {
         }
     }
 
+    /// A repository whose own map carries `stamp` as its format, with no
+    /// reader floor saying an older build may still read it.
+    fn repo_with_map_stamped(stamp: i32) -> tempfile::TempDir {
+        let dir = repo_with_empty_store();
+        let conn = rusqlite::Connection::open(map_path(dir.path())).expect("open the map");
+        conn.execute_batch("DROP TABLE IF EXISTS reader_compat")
+            .expect("drop the reader floor");
+        conn.pragma_update(None, "user_version", stamp)
+            .expect("stamp the map");
+        drop(conn);
+        dir
+    }
+
     #[test]
-    fn schema_mismatch_reason_names_both_versions() {
-        let friendly =
-            rewrite_schema_mismatch("unsupported future schema version 19").expect("parse");
-        assert!(friendly.contains("schema 19"), "{friendly}");
+    fn an_older_map_says_so_and_names_the_rebuild() {
+        let older = SUPPORTED_STORE_SCHEMA - 1;
+        let repo = repo_with_map_stamped(older);
+        let status = status(&repo.path().to_string_lossy());
+        assert!(!status.available);
+        let reason = status.reason.expect("states a reason");
         assert!(
-            friendly.contains(&format!("reads {SUPPORTED_STORE_SCHEMA}")),
-            "{friendly}"
+            reason.contains(&format!(
+                "older version (format {older}; this one reads {SUPPORTED_STORE_SCHEMA})"
+            )),
+            "{reason}"
         );
+        assert!(reason.contains("Build index"), "{reason}");
+        assert_eq!(status.index_state.as_deref(), Some("schema_mismatch"));
+        assert_eq!(
+            status.recovery_command.as_deref(),
+            Some("devmap build --manifest")
+        );
+    }
+
+    #[test]
+    fn a_newer_map_asks_for_an_update_and_offers_no_rebuild() {
+        let newer = SUPPORTED_STORE_SCHEMA + 1;
+        let repo = repo_with_map_stamped(newer);
+        let status = status(&repo.path().to_string_lossy());
+        assert!(!status.available);
+        let reason = status.reason.expect("states a reason");
+        assert!(
+            reason.contains(&format!(
+                "newer version (format {newer}; this one reads {SUPPORTED_STORE_SCHEMA})"
+            )),
+            "{reason}"
+        );
+        assert!(reason.contains("Update devmap or Waylode."), "{reason}");
+        assert!(!reason.contains("Rebuild"), "{reason}");
+        assert_eq!(status.index_state.as_deref(), Some("schema_mismatch"));
+        assert_eq!(status.recovery_command, None);
+    }
+
+    #[test]
+    fn an_unread_graph_over_an_older_map_is_reported_as_not_checked() {
+        let repo = repo_with_map_stamped(SUPPORTED_STORE_SCHEMA - 1);
+        let note = semantic_layer_unchecked(repo.path(), false).expect("says why");
+        assert!(
+            note.starts_with("Symbol-level collisions not checked."),
+            "{note}"
+        );
+        assert_eq!(semantic_layer_unchecked(repo.path(), true), None);
+        assert_eq!(semantic_layer_unchecked(git_repo().path(), false), None);
+    }
+
+    #[test]
+    fn a_newer_map_with_a_reader_floor_above_ours_is_still_newer() {
+        let newer = SUPPORTED_STORE_SCHEMA + 1;
+        let repo = repo_with_empty_store();
+        let db = map_path(repo.path());
+        let conn = rusqlite::Connection::open(&db).expect("open the map");
+        conn.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS reader_compat (
+                 singleton INTEGER PRIMARY KEY, min_reader_schema INTEGER NOT NULL);
+             INSERT OR REPLACE INTO reader_compat VALUES (1, {newer});
+             PRAGMA user_version = {newer};"
+        ))
+        .expect("stamp the map and its floor");
+        drop(conn);
+        let refusal = Store::open_read_only(&db).err().expect("refused");
+        assert!(
+            Store::unsupported_schema_versions(&refusal).is_none(),
+            "this is the refusal without the type: {refusal}"
+        );
+
+        let status = status(&repo.path().to_string_lossy());
+        assert!(!status.available);
+        let reason = status.reason.expect("states a reason");
+        assert!(reason.contains("Update devmap or Waylode."), "{reason}");
+        assert_eq!(status.index_state.as_deref(), Some("schema_mismatch"));
+        assert_eq!(status.recovery_command, None);
+        let note = semantic_layer_unchecked(repo.path(), false).expect("not checked");
+        assert!(note.contains("newer version"), "{note}");
+    }
+
+    #[test]
+    fn a_damaged_map_leaves_symbols_unchecked_with_its_reason() {
+        let repo = git_repo();
+        let db = map_path(repo.path());
+        std::fs::create_dir_all(db.parent().expect("db parent")).expect("mkdir");
+        std::fs::write(&db, b"this is not a sqlite file").expect("write junk");
+        let note = semantic_layer_unchecked(repo.path(), false).expect("not checked");
+        assert!(note.contains("Failed to open devmap database"), "{note}");
+
+        let empty = repo_with_empty_store();
+        let note = semantic_layer_unchecked(empty.path(), false).expect("not checked");
+        assert!(note.contains("No generation indexed"), "{note}");
+    }
+
+    #[test]
+    fn a_damaged_map_is_not_called_another_format() {
+        let repo = git_repo();
+        let db = map_path(repo.path());
+        std::fs::create_dir_all(db.parent().expect("db parent")).expect("mkdir");
+        std::fs::write(&db, b"this is not a sqlite file").expect("write junk");
+        let status = status(&repo.path().to_string_lossy());
+        assert!(!status.available);
+        assert_eq!(status.index_state, None);
+        assert_eq!(status.recovery_command, None);
     }
 
     #[test]

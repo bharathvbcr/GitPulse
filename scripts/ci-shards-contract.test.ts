@@ -129,6 +129,9 @@ export function shardProblems(ci: string, nextest: string): string[] {
   // the shards' 120 minutes in case a slow runner slows the stepwise build too.
   const buildLimit = Number(/\n    timeout-minutes: (\d+)\n/.exec(macBuild)?.[1]);
   if (!(buildLimit > 120)) problems.push(`rust-build-macos: timeout-minutes is ${buildLimit}, no more than the 120 the one-shot shard builds ran out of`);
+  // A Windows shard builds the suite and runs its part of it, up to 108 min measured.
+  const windowsLimit = Number(/\n    timeout-minutes: (\d+)\n/.exec(jobText(ci, "rust-test-windows"))?.[1]);
+  if (!(windowsLimit > 120)) problems.push(`rust-test-windows: timeout-minutes is ${windowsLimit}, no more than the 120 a slow runner can use up`);
   const pin = (text: string) => /tool: cargo-nextest@(\d+\.\d+\.\d+)/.exec(text)?.[1];
   if (!pin(macBuild) || pin(macBuild) !== pin(macShards)) problems.push("rust-build-macos and rust-test-macos pin different cargo-nextest versions");
 
@@ -330,7 +333,10 @@ describe("ci shards contract", () => {
       has(broken("--extract-to src-tauri ", ""), "extracted at src-tauri/target");
     });
     it("a macOS build held to the limit the one-shot builds ran out of", () => {
-      has(broken("    timeout-minutes: 180\n", "    timeout-minutes: 120\n"), "no more than the 120");
+      has(broken(/(?<=\n  rust-build-macos:\n[\s\S]*?\n    timeout-minutes: )180\n/, "120\n"), "rust-build-macos: timeout-minutes is 120, no more than the 120");
+    });
+    it("a Windows shard held to a limit a slow runner can use up", () => {
+      has(broken(/(?<=\n  rust-test-windows:\n[\s\S]*?\n    timeout-minutes: )180\n/, "120\n"), "rust-test-windows: timeout-minutes is 120, no more than the 120");
     });
     it("a macOS build whose archive is never uploaded", () => {
       has(broken("          name: nextest-archive-macos\n          path:", "          name: nextest-archive\n          path:"), "does not upload nextest-archive-macos");

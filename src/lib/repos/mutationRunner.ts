@@ -194,12 +194,22 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
       facet?: HydrationFacet;
       session?: RepoSession;
       target?: MutationTarget | null;
+      /**
+       * Run against this checkout instead of a tab's: a panel showing another
+       * worktree (the explorer's `repoPath` override) names the path it is
+       * showing, which may have no session at all. Nothing is refreshed and no
+       * error is filed on a session; the caller reports the outcome.
+       */
+      repoPath?: string | null;
       trackActivity?: boolean;
       expected?: (err: unknown) => boolean;
     } = {},
   ): Promise<MutationOutcome<T>> {
+    const explicitPath = opts.repoPath?.trim() ? opts.repoPath : null;
     let session: RepoSession | undefined;
-    if (opts.target !== undefined) {
+    if (explicitPath) {
+      // No session stands behind an explicit checkout.
+    } else if (opts.target !== undefined) {
       session = (opts.target && deps.resolveTarget(opts.target)) || undefined;
       if (!session) {
         return {
@@ -213,16 +223,17 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
       session = opts.session ?? deps.activeSession();
       if (!session) return { ok: false, error: "No repository is open." };
     }
-    const path = session.path;
-    const generation = session.generation;
+    const path = explicitPath ?? session!.path;
+    const generation = session?.generation ?? 0;
     const finishActivity =
       opts.trackActivity === false ? () => {} : beginMutation(path, kind);
     const release = await enterPathQueue(path);
     let succeeded = false;
     let refreshed = false;
     try {
-      const stillNamed =
-        opts.target !== undefined
+      const stillNamed = !session
+        ? true
+        : opts.target !== undefined
           ? opts.target !== null && deps.resolveTarget(opts.target) !== null
           : deps.sessionById(session.id) !== undefined;
       if (!stillNamed) {
@@ -243,8 +254,8 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
         ok: true,
         verdict: policy ?? null,
       });
-      const still = deps.sessionById(session.id);
-      if (still && still.generation === generation && !opts.skipRefresh) {
+      const still = session ? deps.sessionById(session.id) : undefined;
+      if (session && still && still.generation === generation && !opts.skipRefresh) {
         const operationLive =
           still.operation.operation !== null || still.operation.probeFailed;
         const refreshFacet: HydrationFacet =
@@ -272,6 +283,7 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
       if (opts.expected?.(err)) {
         return { ok: false, error, cause: err, surfaced: false };
       }
+      if (!session) return { ok: false, error, cause: err, surfaced: false };
       deps.applyToSession(session.id, generation, { error });
       return {
         ok: false,
@@ -284,7 +296,9 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
     } finally {
       release();
       try {
-        if (succeeded) deps.markEchoSuccess(path);
+        // An explicit checkout was not refreshed here, so its watcher's
+        // events are the only refresh a tab on it gets: do not mute them.
+        if (succeeded && session) deps.markEchoSuccess(path);
         finishActivity();
       } finally {
         deps.replayDroppedEchoes(path, refreshed);

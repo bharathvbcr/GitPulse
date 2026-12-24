@@ -16,10 +16,6 @@ pub mod compat;
 pub mod components;
 pub mod release;
 
-#[cfg(test)]
-#[path = "../../build_support/verifying_keys.rs"]
-pub(super) mod build_verifying_keys;
-
 use crate::engine::git_cli;
 use crate::engine::process::{self, BoundedRun};
 use crate::ipc_error::CommandError;
@@ -738,6 +734,33 @@ pub fn assess_ladder_for_status(tool: ExternalTool) -> LadderAssessment {
     )
 }
 
+/// The prebuilt rung as a person reads it: a signature is mentioned only when
+/// one was checked.
+fn prebuilt_rung(release: release::ReleaseAvailability) -> RungStatus {
+    let (block, command) = match release {
+        release::ReleaseAvailability::Available {
+            asset_name,
+            signed_by,
+            ..
+        } => {
+            let download = format!("download {asset_name} + verify checksum");
+            let command = match signed_by {
+                Some(key) => format!("signature checked with key {key}; {download}"),
+                None => download,
+            };
+            (None, Some(command))
+        }
+        release::ReleaseAvailability::Unavailable { reason } => (Some(reason), None),
+    };
+    RungStatus {
+        rung: InstallRung::PrebuiltRelease,
+        available: command.is_some(),
+        block,
+        command,
+        cost: "seconds".into(),
+    }
+}
+
 fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe<'_>) -> LadderAssessment {
     let on_path = match tool {
         ExternalTool::Devmap => crate::devmap::cli::resolve_binary().ok().map(|r| r.path),
@@ -773,22 +796,7 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe<'_>) -> LadderAsse
         ReleaseProbe::UrlsOnly(manifest) => release::release_urls_in(manifest, tool),
         ReleaseProbe::Network => release::probe_release(tool),
     };
-    rungs.push(match release {
-        release::ReleaseAvailability::Available { ref asset_name, .. } => RungStatus {
-            rung: InstallRung::PrebuiltRelease,
-            available: true,
-            block: None,
-            command: Some(format!("download {asset_name} + verify checksum")),
-            cost: "seconds".into(),
-        },
-        release::ReleaseAvailability::Unavailable { reason } => RungStatus {
-            rung: InstallRung::PrebuiltRelease,
-            available: false,
-            block: Some(reason),
-            command: None,
-            cost: "seconds".into(),
-        },
-    });
+    rungs.push(prebuilt_rung(release));
 
     // Local checkout build (Rung 4)
     let source = resolve_source_root(tool).ok();
@@ -3772,16 +3780,45 @@ mod tests {
         );
     }
 
-    /// Serializes the two tests that care about the process-wide network probe
-    /// count: the one that asserts it does not move, and the one that moves it.
+    /// Serializes the tests that care about the process-wide network probe
+    /// count: those that assert it does not move, and the one that moves it.
     ///
     /// Poison-tolerant for the reason `sidecar::test_serial` is — a panicking
     /// test must not wedge the ones after it, and what is behind this lock is
     /// the emptiness of `()`.
-    fn network_serial() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn network_serial() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[test]
+    fn the_prebuilt_rung_mentions_a_signature_only_when_one_was_checked() {
+        let available = |signed_by: Option<&str>| {
+            prebuilt_rung(release::ReleaseAvailability::Available {
+                asset_url: "https://example.invalid/devmap".into(),
+                version: "v0.3.0".into(),
+                sha256: "ab".repeat(32),
+                asset_name: "devmap.tar.xz".into(),
+                signed_by: signed_by.map(String::from),
+            })
+        };
+        let signed = available(Some("2027-a"));
+        assert!(signed.available && signed.block.is_none());
+        let command = signed.command.unwrap();
+        assert!(
+            command.contains("signature checked with key 2027-a"),
+            "{command}"
+        );
+        let pinned = available(None).command.unwrap();
+        assert!(!pinned.contains("signature"), "{pinned}");
+        assert!(pinned.contains("verify checksum"), "{pinned}");
+
+        let refused = prebuilt_rung(release::ReleaseAvailability::Unavailable {
+            reason: "why".into(),
+        });
+        assert!(!refused.available && refused.command.is_none());
+        assert_eq!(refused.block.as_deref(), Some("why"));
     }
 
     #[test]

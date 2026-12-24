@@ -1146,6 +1146,113 @@ fn python_test_runner_available(repo_root: &Path) -> bool {
             .is_some_and(|text| text.contains("[tool.pytest") || text.contains("pytest"))
 }
 
+const MAX_PACKAGE_JSON_BYTES: usize = 1024 * 1024;
+
+/// The files changed since `base` that say what the check before landing runs: the declared steps, the package.json scripts that are steps
+/// when none are declared, and the manifests whose presence makes a step. A
+/// change under test must not choose its own checks. What runs inside a step
+/// (a build script, a recipe, a test) is the change's own code and is not
+/// covered.
+///
+/// With a `commit`, what it changes. Without one, what the checkout at `root`
+/// holds now, committed or not, ignored settings included.
+pub(crate) fn redefined_checks(
+    root: &Path,
+    base: &str,
+    commit: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let plain = CommandError::into_message;
+    let mut diff = vec!["diff", "--no-renames", "--name-status", "-z", base];
+    diff.extend(commit);
+    let mut changes = git_text(root, &diff).map_err(plain)?;
+    if commit.is_none() {
+        // What git does not track yet, or ignores, is read by the check too.
+        let untracked = git_text(
+            root,
+            &[
+                "ls-files",
+                "--others",
+                "-z",
+                "--",
+                ".waylode",
+                "Cargo.toml",
+                "go.mod",
+            ],
+        )
+        .map_err(plain)?;
+        for path in untracked.split('\0').filter(|p| !p.is_empty()) {
+            changes.push_str(&format!("A\0{path}\0"));
+        }
+    }
+    let mut fields = changes.split('\0').filter(|f| !f.is_empty());
+    let mut found = Vec::new();
+    while let Some(status) = fields.next() {
+        let path = fields
+            .next()
+            .ok_or("the list of changed files couldn't be read")?;
+        let lower = path.to_lowercase();
+        let name = lower.rsplit('/').next().unwrap_or_default();
+        let manifest = matches!(
+            name,
+            "cargo.toml"
+                | "go.mod"
+                | "package.json"
+                | "pytest.ini"
+                | "conftest.py"
+                | "pyproject.toml"
+        );
+        let redefines = lower == ".waylode"
+            || lower == ".waylode/ci.toml"
+            || (status == "D" && manifest)
+            || (status == "A" && matches!(lower.as_str(), "cargo.toml" | "go.mod"))
+            || (status != "A"
+                && status != "D"
+                && name == "package.json"
+                && package_steps(root, Some(base), path) != package_steps(root, commit, path));
+        if redefines {
+            found.push(path.to_string());
+        }
+    }
+    // A linked configuration changes with its target, which is not named above.
+    let links =
+        git_text(root, &["ls-tree", base, ".waylode", ".waylode/ci.toml"]).map_err(plain)?;
+    if links.lines().any(|l| l.starts_with("120000")) {
+        found.push(".waylode/ci.toml (a link)".to_string());
+    }
+    Ok(found)
+}
+
+/// The package.json scripts `ci_local` runs as steps, with the ones a package
+/// manager runs around them, at `commit`, or in the checkout without one. One
+/// that cannot be read equals nothing, so it counts as changed.
+fn package_steps(
+    root: &Path,
+    commit: Option<&str>,
+    path: &str,
+) -> Result<Vec<Option<serde_json::Value>>, String> {
+    let text = match commit {
+        Some(commit) => git_text(root, &["show", &format!("{commit}:{path}")])
+            .map_err(CommandError::into_message)?,
+        None => crate::fs_entry::read_bounded_regular(&root.join(path), MAX_PACKAGE_JSON_BYTES)
+            .ok()
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .ok_or_else(|| format!("{path} couldn't be read"))?,
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{commit:?}: {e}"))?;
+    Ok(["check", "test", "build"]
+        .iter()
+        .flat_map(|step| {
+            [
+                format!("pre{step}"),
+                step.to_string(),
+                format!("post{step}"),
+            ]
+        })
+        .map(|script| value.get("scripts").and_then(|s| s.get(&script)).cloned())
+        .collect())
+}
+
 /// Changed-file paths that seed affected-tests: current path plus rename source.
 pub fn seed_paths_from_statuses(statuses: &[crate::engine::git_reader::FileStatus]) -> Vec<String> {
     let mut seeds = Vec::with_capacity(statuses.len());
@@ -2461,9 +2568,9 @@ pub fn compute_runner_fingerprint(
 }
 
 /// Computes the environment variables passed to each `ci_local` verification
-/// step in `repo`, merging `NPM_CI_ENV` with the shared `waylode-rustc` and
-/// polyglot build-cache variables while preserving any explicit overrides
-/// returned by `env_lookup`.
+/// step in `repo`, merging `NPM_CI_ENV` with the shared package caches while
+/// preserving any explicit overrides returned by `env_lookup`. A verification
+/// run never goes through the compiler cache.
 fn ci_step_env_with(
     repo: &Path,
     env_lookup: impl Fn(&str) -> Option<String>,
@@ -4654,15 +4761,13 @@ speculative_train_depth = 1
     }
 
     #[test]
-    fn finish_run_injects_waylode_rustc_cache_vars_and_preserves_overrides() {
+    fn local_ci_never_builds_through_the_compiler_cache() {
         let serial = crate::test_support::env::env_serial();
         let dir = crate::test_support::git_repo();
         let repo = dir.path();
         crate::test_support::trust_repo(repo);
-        let common = crate::engine::git_cli::resolve_git_common_dir(repo).unwrap();
-        let expected_cache_dir = common.join("gitpulse").join("build-cache");
 
-        // Create a dummy waylode-rustc binary file and point WAYLODE_RUSTC_BIN at it.
+        // A wrapper is right there to be picked up.
         let bin_dir = tempfile::tempdir().unwrap();
         let fake_wrapper = bin_dir.path().join(if cfg!(windows) {
             "waylode-rustc.exe"
@@ -4670,7 +4775,6 @@ speculative_train_depth = 1
             "waylode-rustc"
         });
         std::fs::write(&fake_wrapper, "#!/bin/sh\nexit 0\n").unwrap();
-
         let _env = crate::test_support::env::bind_env(&serial)
             .set("WAYLODE_RUSTC_BIN", &fake_wrapper)
             .remove("GITPULSE_RUSTC_BIN")
@@ -4679,95 +4783,20 @@ speculative_train_depth = 1
             .remove("WAYLODE_BUILD_CACHE_DIR")
             .remove("WAYLODE_WORKTREE_ROOT");
 
-        let env_pairs = ci_step_env_with(repo, |_| None);
-        let env_map: std::collections::HashMap<&str, String> = env_pairs.into_iter().collect();
+        let env_map: std::collections::HashMap<&str, String> =
+            ci_step_env_with(repo, |_| None).into_iter().collect();
         assert_eq!(env_map.get("CI").map(String::as_str), Some("1"));
         assert_eq!(
             env_map.get("npm_config_fund").map(String::as_str),
             Some("false")
         );
-        assert_eq!(
-            env_map.get("RUSTC_WRAPPER").map(String::as_str),
-            Some(fake_wrapper.to_string_lossy().as_ref())
-        );
-        assert_eq!(
-            env_map.get("CARGO_INCREMENTAL").map(String::as_str),
-            Some("0")
-        );
-        assert_eq!(
-            env_map.get("WAYLODE_BUILD_CACHE_DIR").map(String::as_str),
-            Some(expected_cache_dir.to_string_lossy().as_ref())
-        );
-        assert_eq!(
-            env_map.get("WAYLODE_WORKTREE_ROOT").map(String::as_str),
-            Some(repo.to_string_lossy().as_ref())
-        );
-
-        // Explicit user overrides must be preserved (not overwritten).
-        let override_pairs = ci_step_env_with(repo, |key| match key {
-            "RUSTC_WRAPPER" => Some("sccache".to_string()),
-            "WAYLODE_BUILD_CACHE_DIR" => Some("/custom/cache".to_string()),
-            "WAYLODE_WORKTREE_ROOT" => Some("/custom/worktree".to_string()),
-            _ => None,
-        });
-        let override_map: std::collections::HashMap<&str, String> =
-            override_pairs.into_iter().collect();
-        assert!(
-            !override_map.contains_key("RUSTC_WRAPPER"),
-            "explicit RUSTC_WRAPPER must not be overridden"
-        );
-        assert!(
-            !override_map.contains_key("CARGO_INCREMENTAL"),
-            "CARGO_INCREMENTAL must not be forced when RUSTC_WRAPPER is overridden"
-        );
-        assert!(
-            !override_map.contains_key("WAYLODE_BUILD_CACHE_DIR"),
-            "explicit WAYLODE_BUILD_CACHE_DIR must not be overridden"
-        );
-        assert!(
-            !override_map.contains_key("WAYLODE_WORKTREE_ROOT"),
-            "explicit WAYLODE_WORKTREE_ROOT must not be overridden"
-        );
-        assert_eq!(override_map.get("CI").map(String::as_str), Some("1"));
-
-        // Exercise `finish_run` directly on Unix to verify the spawned step receives
-        // the injected environment variables.
-        #[cfg(unix)]
-        {
-            let plan = CiPlan {
-                steps: vec![CiStep {
-                    name: "Inspect env".into(),
-                    program: "sh".into(),
-                    args: vec![
-                        "-c".into(),
-                        "printf 'RW=%s CI=%s INC=%s CACHE=%s ROOT=%s\\n' \"$RUSTC_WRAPPER\" \"$CI\" \"$CARGO_INCREMENTAL\" \"$WAYLODE_BUILD_CACHE_DIR\" \"$WAYLODE_WORKTREE_ROOT\" && exit 1".into(),
-                    ],
-                }],
-                test_scope: CiTestScope::default(),
-            };
-            let report = finish_run(repo, plan, Instant::now(), None);
-            assert_eq!(report.steps.len(), 1);
-            let detail = &report.steps[0].detail;
-            assert!(
-                detail.contains(&format!("RW={}", fake_wrapper.to_string_lossy())),
-                "finish_run step must receive RUSTC_WRAPPER, got detail: {detail:?}"
-            );
-            assert!(
-                detail.contains("CI=1"),
-                "finish_run step must receive NPM_CI_ENV CI=1, got detail: {detail:?}"
-            );
-            assert!(
-                detail.contains("INC=0"),
-                "finish_run step must receive CARGO_INCREMENTAL=0, got detail: {detail:?}"
-            );
-            assert!(
-                detail.contains(&format!("CACHE={}", expected_cache_dir.to_string_lossy())),
-                "finish_run step must receive WAYLODE_BUILD_CACHE_DIR, got detail: {detail:?}"
-            );
-            assert!(
-                detail.contains(&format!("ROOT={}", repo.to_string_lossy())),
-                "finish_run step must receive WAYLODE_WORKTREE_ROOT, got detail: {detail:?}"
-            );
+        for name in [
+            "RUSTC_WRAPPER",
+            "CARGO_INCREMENTAL",
+            "WAYLODE_BUILD_CACHE_DIR",
+            "WAYLODE_WORKTREE_ROOT",
+        ] {
+            assert!(!env_map.contains_key(name), "{name} reached local CI");
         }
     }
 }

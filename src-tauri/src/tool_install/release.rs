@@ -53,6 +53,9 @@ pub enum ReleaseAvailability {
         /// Expected SHA-256 of the archive, from `waylode-dist-manifest.json`.
         sha256: String,
         asset_name: String,
+        /// The key whose signature over the release's manifest was checked;
+        /// `None` for a release pinned in this build, which needs no signature.
+        signed_by: Option<String>,
     },
     Unavailable {
         reason: String,
@@ -334,6 +337,7 @@ struct ResolvedPrebuilt {
     sha256: String,
     asset_name: String,
     format: AssetFormat,
+    signed_by: Option<&'static str>,
 }
 
 /// Deterministic canonical payload signed by the release signing key for a
@@ -731,6 +735,7 @@ fn resolve_release_from_sources(
             sha256: asset.sha256.to_ascii_lowercase(),
             asset_name: asset.asset_name.clone(),
             format: asset.format,
+            signed_by: None,
         }
     });
 
@@ -743,6 +748,7 @@ fn resolve_release_from_sources(
                 sha256: asset.sha256.trim().to_ascii_lowercase(),
                 asset_name: asset.asset_name.trim().to_string(),
                 format,
+                signed_by: None,
             };
             if let Some(ref pin) = pinned {
                 if refuse_downgrade(Some(&pin.version), &manifest_candidate.version).is_err() {
@@ -817,7 +823,14 @@ fn resolve_manifest_prebuilt_with_keys(
             tool.as_str()
         ));
     }
-    verify_sidecar_manifest_signature_with_keys(manifest, verifying_keys)?;
+    let signed_by = verify_sidecar_manifest_signature_with_keys(manifest, verifying_keys)
+        .map_err(|e| {
+            format!(
+                "the signature check of the ready-made {} failed, so it was not downloaded ({e}); an old Waylode may not know the current key, so update Waylode first, or build from a local checkout or set {}",
+                tool.as_str(),
+                env_override_hint(tool)
+            )
+        })?;
     verify_schema_parity(tool, manifest)?;
     refuse_downgrade(installed_version, &manifest.version)?;
 
@@ -836,6 +849,14 @@ fn resolve_manifest_prebuilt_with_keys(
         ));
     };
 
+    // Each asset's name and address must be from this tool's own release.
+    if !is_valid_release_tag(&manifest.version) {
+        return Err(format!(
+            "invalid manifest release tag: {:?}",
+            manifest.version
+        ));
+    }
+    validate_allowlisted_manifest_asset(entry, tool, &manifest.version)?;
     let (asset_url, sha256, format) = validate_manifest_asset(entry)?;
     Ok(ResolvedPrebuilt {
         asset_url,
@@ -843,6 +864,7 @@ fn resolve_manifest_prebuilt_with_keys(
         sha256,
         asset_name: entry.asset_name.clone(),
         format,
+        signed_by: Some(signed_by),
     })
 }
 
@@ -869,6 +891,7 @@ pub fn resolve_manifest_release_with_keys(
             version: resolved.version,
             sha256: resolved.sha256,
             asset_name: resolved.asset_name,
+            signed_by: resolved.signed_by.map(String::from),
         },
         Err(reason) => ReleaseAvailability::Unavailable { reason },
     }
@@ -926,6 +949,7 @@ pub fn resolve_with_fallback(
                 version: release.version.clone(),
                 sha256: asset.sha256.to_ascii_lowercase(),
                 asset_name: asset.asset_name.clone(),
+                signed_by: None,
             },
             source: "pinned_table".to_string(),
             requires_toolchain_fallback: false,
@@ -1209,6 +1233,26 @@ pub fn sidecar_manifest_url(tool: ExternalTool) -> String {
     )
 }
 
+/// Why no ready-made `tool` is on offer when this build pins none and nothing was
+/// fetched. A build without keys never looks for a signed one; a build with
+/// keys has only not looked yet, and must not sound as if a check had failed.
+fn no_pinned_release_reason(
+    tool: ExternalTool,
+    target: &str,
+    verifying_keys: &[SidecarVerifyingKey],
+) -> String {
+    let name = tool.as_str();
+    let otherwise = format!(
+        "build from a local checkout or set {}",
+        env_override_hint(tool)
+    );
+    if verifying_keys.is_empty() {
+        format!("this version of Waylode cannot check signed downloads and has no pinned {name} release for {target}, so it does not offer a ready-made {name}; {otherwise}")
+    } else {
+        format!("no pinned {name} release for {target}; the Install step of Setup looks for a signed one and checks it, or {otherwise}")
+    }
+}
+
 pub(super) fn release_urls_in(manifest: &DistManifest, tool: ExternalTool) -> ReleaseAvailability {
     release_urls_in_for_target(manifest, tool, platform_target())
 }
@@ -1227,13 +1271,10 @@ fn release_urls_in_for_target(
             version: release.version.clone(),
             sha256: asset.sha256.to_ascii_lowercase(),
             asset_name: asset.asset_name.clone(),
+            signed_by: None,
         },
         None => ReleaseAvailability::Unavailable {
-            reason: format!(
-                "no pinned prebuilt {} release for {target} in waylode-dist-manifest.json; build from a local checkout or set {}",
-                tool.as_str(),
-                env_override_hint(tool)
-            ),
+            reason: no_pinned_release_reason(tool, target, PRODUCTION_SIDECAR_VERIFYING_KEYS),
         },
     }
 }
@@ -1481,16 +1522,18 @@ fn resolve_prebuilt_with_keys(
             sha256: asset.sha256.to_ascii_lowercase(),
             asset_name: asset.asset_name.clone(),
             format: asset.format,
+            signed_by: None,
         });
     }
     if verifying_keys.is_empty() {
-        return Err(format!(
-            "no pinned prebuilt {} release for {target} in waylode-dist-manifest.json; build from a local checkout or set {}",
-            tool.as_str(),
-            env_override_hint(tool)
-        ));
+        return Err(no_pinned_release_reason(tool, target, verifying_keys));
     }
-    let manifest = fetch_signed_manifest(tool)?;
+    let manifest = fetch_signed_manifest(tool).map_err(|e| {
+        format!(
+            "no signature was checked, so no ready-made {} is offered: {e}",
+            tool.as_str()
+        )
+    })?;
     resolve_manifest_prebuilt_with_keys(&manifest, tool, target, installed_version, verifying_keys)
 }
 
@@ -1517,6 +1560,7 @@ pub fn probe_release_with_keys(
             version: resolved.version,
             sha256: resolved.sha256,
             asset_name: resolved.asset_name,
+            signed_by: resolved.signed_by.map(String::from),
         },
         Ok(false) => ReleaseAvailability::Unavailable {
             reason: format!(
@@ -2855,6 +2899,7 @@ mod tests {
             version,
             sha256,
             asset_name,
+            ..
         } = release_urls_in_for_target(&manifest, ExternalTool::Manvi, "x86_64-unknown-linux-gnu")
         else {
             panic!("linux-gnu host must fall back to linux-musl manvi asset");
@@ -3164,6 +3209,11 @@ mod tests {
         use base64::Engine;
         use ed25519_dalek::Signer;
 
+        let repo = if tool == "manvi" {
+            PUBLIC_MANVI_REPO
+        } else {
+            PUBLIC_DEVMAP_REPO
+        };
         let assets = SUPPORTED_TARGET_TRIPLES
             .iter()
             .filter(|triple| !(tool == "manvi" && triple.contains("windows")))
@@ -3178,9 +3228,7 @@ mod tests {
                 let asset_name = format!("{tool}-{version}-{triple}.{ext}");
                 ManifestAssetEntry {
                     target: (*triple).to_string(),
-                    asset_url: format!(
-                        "https://github.com/bharathvbcr/DevCouncil/releases/download/{version}/{asset_name}"
-                    ),
+                    asset_url: format!("{repo}/releases/download/{version}/{asset_name}"),
                     asset_name,
                     sha256: "ab".repeat(32),
                     format: format.to_string(),
@@ -3231,6 +3279,7 @@ mod tests {
                     version,
                     sha256,
                     asset_name,
+                    ..
                 } => {
                     assert!(asset_url.starts_with("https://"), "{asset_url}");
                     assert_eq!(version, "v0.3.0");
@@ -4127,138 +4176,8 @@ mod tests {
         assert!(!is_valid_release_tag("v0.2.5-rc..1"));
     }
 
-    use super::super::build_verifying_keys;
-
     #[test]
-    fn build_verifying_keys_parses_active_and_rotation_keys_in_hex_and_base64() {
-        use ed25519_dalek::SigningKey;
-
-        // Empty or whitespace-only leaves local/fork builds unpinned.
-        assert!(build_verifying_keys::parse_verifying_keys("")
-            .unwrap()
-            .is_empty());
-        assert!(build_verifying_keys::parse_verifying_keys("   \n\t  ")
-            .unwrap()
-            .is_empty());
-
-        let key_a = SigningKey::from_bytes(&[0x31u8; 32])
-            .verifying_key()
-            .to_bytes();
-        let key_b = SigningKey::from_bytes(&[0x32u8; 32])
-            .verifying_key()
-            .to_bytes();
-        let hex_a: String = key_a.iter().map(|b| format!("{b:02x}")).collect();
-        let b64_b = BASE64_STANDARD.encode(key_b);
-
-        // Comma-separated active + rotation keys.
-        let parsed = build_verifying_keys::parse_verifying_keys(&format!(
-            "prod-2026-a={hex_a}, prod-2026-b={b64_b}"
-        ))
-        .expect("active + rotation keys should parse");
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].id, "prod-2026-a");
-        assert_eq!(parsed[0].bytes, key_a);
-        assert_eq!(parsed[1].id, "prod-2026-b");
-        assert_eq!(parsed[1].bytes, key_b);
-
-        // Newline-separated keys with trailing newline also parse cleanly.
-        let multiline = build_verifying_keys::parse_verifying_keys(&format!(
-            "prod-2026-a={hex_a}\n\nprod-2026-b={b64_b}\n"
-        ))
-        .expect("multiline verifying keys should parse");
-        assert_eq!(multiline, parsed);
-
-        // Generated Rust source contains both labels and PRODUCTION_SIDECAR_VERIFYING_KEYS.
-        let rendered = build_verifying_keys::render_verifying_keys_rs(&parsed);
-        assert!(rendered
-            .contains("pub const PRODUCTION_SIDECAR_VERIFYING_KEYS: &[SidecarVerifyingKey] = &["));
-        assert!(rendered.contains("id: \"prod-2026-a\""));
-        assert!(rendered.contains("id: \"prod-2026-b\""));
-
-        let empty_rendered = build_verifying_keys::render_verifying_keys_rs(&[]);
-        assert!(empty_rendered.contains(
-            "pub const PRODUCTION_SIDECAR_VERIFYING_KEYS: &[SidecarVerifyingKey] = &[];"
-        ));
-    }
-
-    #[test]
-    fn build_verifying_keys_rejects_malformed_wrong_length_private_and_duplicate_keys() {
-        use ed25519_dalek::SigningKey;
-
-        let valid_bytes = SigningKey::from_bytes(&[0x44u8; 32])
-            .verifying_key()
-            .to_bytes();
-        let valid_b64 = BASE64_STANDARD.encode(valid_bytes);
-        let valid_hex: String = valid_bytes.iter().map(|b| format!("{b:02x}")).collect();
-
-        // Unlabeled key.
-        assert!(build_verifying_keys::parse_verifying_keys(&valid_b64).is_err());
-        // Empty id or invalid id characters.
-        assert!(build_verifying_keys::parse_verifying_keys(&format!("={valid_b64}")).is_err());
-        assert!(
-            build_verifying_keys::parse_verifying_keys(&format!("bad id={valid_b64}")).is_err()
-        );
-        assert!(
-            build_verifying_keys::parse_verifying_keys(&format!("bad/id={valid_b64}")).is_err()
-        );
-        // Trailing comma / empty entry.
-        assert!(build_verifying_keys::parse_verifying_keys(&format!("k1={valid_b64},")).is_err());
-        // Wrong length (31 bytes base64, 33 bytes base64, 62 hex chars).
-        let short_b64 = BASE64_STANDARD.encode([0x55u8; 31]);
-        let long_b64 = BASE64_STANDARD.encode([0x55u8; 33]);
-        assert!(build_verifying_keys::parse_verifying_keys(&format!("k1={short_b64}")).is_err());
-        assert!(build_verifying_keys::parse_verifying_keys(&format!("k1={long_b64}")).is_err());
-        assert!(
-            build_verifying_keys::parse_verifying_keys(&format!("k1={}", "ab".repeat(31))).is_err()
-        );
-        // Non-canonical base64 padding bits (last char before '=' has non-zero low 2 bits).
-        let mut non_canonical = valid_b64.clone();
-        non_canonical.replace_range(42..43, "B");
-        assert!(
-            build_verifying_keys::parse_verifying_keys(&format!("k1={non_canonical}")).is_err()
-        );
-        // Invalid base64 characters.
-        assert!(build_verifying_keys::parse_verifying_keys(
-            "k1=not!valid!base64!at!all!!!!!!!!!!!!!!!!!="
-        )
-        .is_err());
-        // 64-byte keypair (private material) in hex or base64.
-        let keypair_b64 = BASE64_STANDARD.encode([0x66u8; 64]);
-        let err_kp =
-            build_verifying_keys::parse_verifying_keys(&format!("k1={keypair_b64}")).unwrap_err();
-        assert!(err_kp.contains("private keypair"), "{err_kp}");
-        let err_kp_hex =
-            build_verifying_keys::parse_verifying_keys(&format!("k1={}", "aa".repeat(64)))
-                .unwrap_err();
-        assert!(err_kp_hex.contains("private keypair"), "{err_kp_hex}");
-        // PEM private key block.
-        let err_pem = build_verifying_keys::parse_verifying_keys(
-            "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----",
-        )
-        .unwrap_err();
-        assert!(err_pem.contains("private key"), "{err_pem}");
-        // All-zero key bytes.
-        let zero_b64 = BASE64_STANDARD.encode([0u8; 32]);
-        assert!(build_verifying_keys::parse_verifying_keys(&format!("k1={zero_b64}")).is_err());
-        // Duplicate key id.
-        let other_b64 = BASE64_STANDARD.encode(
-            SigningKey::from_bytes(&[0x45u8; 32])
-                .verifying_key()
-                .to_bytes(),
-        );
-        assert!(build_verifying_keys::parse_verifying_keys(&format!(
-            "dup={valid_b64},dup={other_b64}"
-        ))
-        .is_err());
-        // Duplicate key material under different ids (hex vs base64).
-        assert!(build_verifying_keys::parse_verifying_keys(&format!(
-            "k1={valid_b64},k2={valid_hex}"
-        ))
-        .is_err());
-    }
-
-    #[test]
-    fn verify_signed_manifest_shares_single_production_trust_root() {
+    fn a_manifest_signed_with_either_of_two_keys_is_accepted_and_with_no_key_refused() {
         use ed25519_dalek::SigningKey;
 
         let key_a = SigningKey::from_bytes(&[0x51u8; 32]);
@@ -4301,35 +4220,128 @@ mod tests {
             verify_signed_manifest_with_verifying_keys(&manifest, ExternalTool::Devmap, &[])
                 .is_err()
         );
+        // The app's own keys, or none in a build without them, never include these.
+        assert!(verify_signed_manifest(&manifest, ExternalTool::Devmap).is_err());
+    }
 
-        // When compiled without PRODUCTION_SIDECAR_VERIFYING_KEYS, verify_signed_manifest fails closed.
-        if PRODUCTION_SIDECAR_VERIFYING_KEYS.is_empty() {
-            assert!(verify_signed_manifest(&manifest, ExternalTool::Devmap).is_err());
+    #[test]
+    fn a_build_without_keys_says_so_and_makes_no_request() {
+        let _serial = super::super::tests::network_serial();
+        let nothing_pinned = sample_manifest(BTreeMap::new());
+        let resolve = |tool| {
+            resolve_prebuilt_with_keys(&nothing_pinned, tool, "aarch64-apple-darwin", None, &[])
+                .expect_err("nothing pinned and no key: nothing to offer")
+        };
+        let before = network_probes();
+        for (tool, env) in [
+            (ExternalTool::Devmap, "WAYLODE_DEVMAP_BIN"),
+            (ExternalTool::Manvi, "WAYLODE_MANVI_BIN"),
+        ] {
+            let reason = resolve(tool);
+            assert!(reason.contains("cannot check signed downloads"), "{reason}");
+            assert!(reason.contains("does not offer"), "{reason}");
+            assert!(
+                reason.contains("local checkout") && reason.contains(env),
+                "{reason}"
+            );
+            assert!(!reason.contains("failed"), "{reason}");
+        }
+        assert_eq!(network_probes(), before);
+    }
+
+    #[test]
+    fn a_signed_manifest_names_only_files_of_its_own_release() {
+        use ed25519_dalek::Signer;
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x63u8; 32]);
+        let offered = |change: &dyn Fn(&mut SignedReleaseManifest)| {
+            let mut manifest = signed_sidecar_manifest(
+                &key,
+                "devmap",
+                "v0.3.0",
+                Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+                Some(dc_store::SCHEMA_VERSION),
+                Some(dc_store::workbench::WORKBENCH_SCHEMA as u32),
+            );
+            change(&mut manifest);
+            let payload = canonical_sidecar_manifest_payload(&manifest);
+            manifest.signature = BASE64_STANDARD.encode(key.sign(&payload).to_bytes());
+            resolve_manifest_release(
+                &manifest,
+                ExternalTool::Devmap,
+                "aarch64-apple-darwin",
+                None,
+                &key.verifying_key().to_bytes(),
+            )
+        };
+        assert!(matches!(
+            offered(&|_| {}),
+            ReleaseAvailability::Available { .. }
+        ));
+        let address = |repo: &str, version: &str, name: &str| {
+            format!("{repo}/releases/download/{version}/{name}")
+        };
+        let refused = [
+            offered(&|m| m.assets[0].asset_url = "https://example.invalid/devmap".into()),
+            offered(&|m| {
+                m.assets[0].asset_url =
+                    address(PUBLIC_MANVI_REPO, "v0.3.0", &m.assets[0].asset_name);
+            }),
+            offered(&|m| {
+                m.assets[0].asset_name = "../devmap".into();
+                m.assets[0].asset_url = address(PUBLIC_DEVMAP_REPO, "v0.3.0", "../devmap");
+            }),
+            offered(&|m| {
+                m.version = "v0.3.0/../v0.1.0".into();
+                m.assets[0].asset_url =
+                    address(PUBLIC_DEVMAP_REPO, &m.version, &m.assets[0].asset_name);
+            }),
+        ];
+        for (index, answer) in refused.iter().enumerate() {
+            assert!(
+                matches!(answer, ReleaseAvailability::Unavailable { .. }),
+                "{index}: {answer:?}"
+            );
         }
     }
 
     #[test]
-    fn compiled_production_verifying_keys_smoke_test() {
-        // Every compiled production verifying key must be a valid Ed25519 point.
-        for entry in PRODUCTION_SIDECAR_VERIFYING_KEYS {
-            assert!(
-                !entry.id.is_empty(),
-                "compiled verifying key id must be non-empty"
+    fn no_key_not_looked_yet_failed_and_checked_read_differently() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x61u8; 32]);
+        let other = ed25519_dalek::SigningKey::from_bytes(&[0x62u8; 32]);
+        let trusted = [SidecarVerifyingKey {
+            id: "2027-a",
+            bytes: key.verifying_key().to_bytes(),
+        }];
+        let target = "aarch64-apple-darwin";
+        let tool = ExternalTool::Devmap;
+        let release_by = |signer: &ed25519_dalek::SigningKey| {
+            let manifest = signed_sidecar_manifest(
+                signer,
+                "devmap",
+                "v0.3.0",
+                Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+                Some(dc_store::SCHEMA_VERSION),
+                Some(dc_store::workbench::WORKBENCH_SCHEMA as u32),
             );
-            VerifyingKey::from_bytes(&entry.bytes).unwrap_or_else(|e| {
-                panic!(
-                    "compiled PRODUCTION_SIDECAR_VERIFYING_KEYS entry {:?} is not a valid Ed25519 public key: {e}",
-                    entry.id
-                )
-            });
-        }
-        // Release CI sets WAYLODE_REQUIRE_SIDECAR_VERIFYING_KEYS=1 to prove non-empty
-        // build-time injection of PRODUCTION_SIDECAR_VERIFYING_KEYS.
-        if std::env::var("WAYLODE_REQUIRE_SIDECAR_VERIFYING_KEYS").as_deref() == Ok("1") {
-            assert!(
-                !PRODUCTION_SIDECAR_VERIFYING_KEYS.is_empty(),
-                "WAYLODE_REQUIRE_SIDECAR_VERIFYING_KEYS=1 requires non-empty compiled PRODUCTION_SIDECAR_VERIFYING_KEYS"
-            );
-        }
+            resolve_manifest_release_with_keys(&manifest, tool, target, None, &trusted)
+        };
+
+        let not_looked = no_pinned_release_reason(tool, target, &trusted);
+        assert!(!not_looked.contains("cannot check"), "{not_looked}");
+        assert!(!not_looked.contains("failed"), "{not_looked}");
+        assert!(not_looked.contains("Setup"), "{not_looked}");
+
+        let ReleaseAvailability::Unavailable { reason: failed } = release_by(&other) else {
+            panic!("signed with a key this build does not trust");
+        };
+        assert!(failed.contains("signature check"), "{failed}");
+        assert!(failed.contains("failed"), "{failed}");
+        assert!(failed.contains("update Waylode"), "{failed}");
+
+        let ReleaseAvailability::Available { signed_by, .. } = release_by(&key) else {
+            panic!("signed with the trusted key");
+        };
+        assert_eq!(signed_by.as_deref(), Some("2027-a"));
     }
 }

@@ -528,6 +528,29 @@ pub fn read_host_git_identity(host_repo_root: &Path) -> (Option<String>, Option<
     (read_key("user.name"), read_key("user.email"))
 }
 
+/// Whether git on this computer would sign in `host_repo_root`, from that
+/// repository's effective settings. A lane's clone has none of them, so a lane
+/// with signing on is handed these. One that cannot be read counts as asking
+/// for a signature: a commit then fails rather than come out unsigned.
+pub fn read_host_sign_settings(host_repo_root: &Path) -> Vec<(&'static str, &'static str)> {
+    ["commit.gpgsign", "tag.gpgsign", "tag.forceSignAnnotated"]
+        .into_iter()
+        .map(|key| {
+            let asked =
+                git_cli::git_captured(host_repo_root, &["config", "--type=bool", "--get", key]);
+            let signs = match asked {
+                Ok(run) if run.success && !run.cancelled => {
+                    String::from_utf8_lossy(&run.stdout).trim() != "false"
+                }
+                // 1 is git's answer for a setting that is not there.
+                Ok(run) => run.cancelled || run.status_code != 1,
+                Err(_) => true,
+            };
+            (key, if signs { "true" } else { "false" })
+        })
+        .collect()
+}
+
 /// Host-side fetch of `lane.lane_branch` from the container's isolated clone back to
 /// `refs/heads/<lane_branch>` on the host repository.
 ///
@@ -1906,5 +1929,74 @@ mod tests {
             String::from_utf8_lossy(&clone_name.stdout).trim(),
             "Lane Author"
         );
+    }
+
+    /// The person's global `commit.gpgsign` is not in a lane's clone, which
+    /// says `false` itself. With signing on the lane is handed what the host
+    /// would do, so a signer that cannot sign fails the commit.
+    #[cfg(unix)]
+    #[test]
+    fn a_lane_with_signing_on_signs_when_the_host_would() {
+        use crate::isolation::git_signing_broker::{
+            refusing_signer_env, with_git_settings, write_refusing_signer,
+        };
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", home.to_str().unwrap())
+            .set("XDG_CONFIG_HOME", home.join("xdg").to_str().unwrap());
+        let host = root.join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        git_in(&host, &["init", "-q", "-b", "main"]);
+        git_in(&host, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        // Fixtures are pinned to unsigned; this repository has no such word.
+        git_in(&host, &["config", "--unset", "commit.gpgsign"]);
+        let program = write_refusing_signer(&root.join("signing"), "cannot sign here").unwrap();
+        let lane = |name: &str| {
+            let clone = root.join(name);
+            prepare_isolated_shallow_clone(&host, &clone, "waylode-lane/t").unwrap();
+            clone
+        };
+        let commit = |clone: &Path, settings: &[(&str, &str)]| {
+            std::process::Command::new("git")
+                .current_dir(clone)
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    crate::test_support::env::hermetic::pinned_git_config(),
+                )
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "a")
+                .env("GIT_AUTHOR_EMAIL", "a@b.invalid")
+                .env("GIT_COMMITTER_NAME", "a")
+                .env("GIT_COMMITTER_EMAIL", "a@b.invalid")
+                .envs(with_git_settings(
+                    refusing_signer_env(program.to_str().unwrap()),
+                    settings,
+                ))
+                .args(["commit", "-q", "--allow-empty", "-m", "x"])
+                .output_locked()
+                .unwrap()
+        };
+
+        // Nothing on the host asks for signatures.
+        let unsigned = lane("lane-off");
+        assert!(commit(&unsigned, &read_host_sign_settings(&host))
+            .status
+            .success());
+
+        std::fs::write(home.join(".gitconfig"), "[commit]\n\tgpgsign = yes\n").unwrap();
+        let signed = lane("lane-on");
+        // The clone alone would have committed unsigned.
+        assert!(commit(&signed, &[]).status.success());
+        let refused = commit(&signed, &read_host_sign_settings(&host));
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("cannot sign here"));
+
+        // The repository's own word wins, as it does on the host.
+        git_in(&host, &["config", "commit.gpgsign", "false"]);
+        assert!(read_host_sign_settings(&host).contains(&("commit.gpgsign", "false")));
     }
 }

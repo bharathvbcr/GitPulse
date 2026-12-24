@@ -101,6 +101,20 @@ struct FileCap {
     append_bytes: usize,
 }
 
+#[cfg(unix)]
+#[derive(Deserialize)]
+struct StoreAccounting {
+    files: Vec<AccountedFile>,
+    counted_bytes: u64,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+struct AccountedFile {
+    path: String,
+    bytes: u64,
+}
+
 #[derive(Deserialize)]
 struct HeldOutPathCase {
     relative_path: String,
@@ -114,6 +128,8 @@ struct CapErrorVectors {
     day_file_over_cap: FileCap,
     #[cfg(unix)]
     store_over_cap: FileCap,
+    #[cfg(unix)]
+    store_accounting: StoreAccounting,
     held_out_path_cases: Vec<HeldOutPathCase>,
 }
 
@@ -439,6 +455,21 @@ fn rust_lappi_store_matches_canonical_golden_cap_and_held_out_vectors() {
         assert_eq!(
             day_store.append("2026-10-06", &day_line).expect("append"),
             Appended::Dropped("day_file_over_cap")
+        );
+
+        // Every regular file directly in the folder counts, as in the Go writer.
+        let counted = tempfile::tempdir().expect("tempdir");
+        for file in &caps.store_accounting.files {
+            let path = counted.path().join(&file.path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::File::create(&path)
+                .expect("create")
+                .set_len(file.bytes)
+                .expect("set_len");
+        }
+        assert_eq!(
+            dc_lappi::record::scan_store(counted.path()).expect("scan"),
+            caps.store_accounting.counted_bytes
         );
 
         // Store over cap (> 256 MiB).

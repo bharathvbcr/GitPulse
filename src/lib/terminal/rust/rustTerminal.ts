@@ -293,6 +293,31 @@ export class RustTerminal {
     }
   }
 
+  /**
+   * Loads the rows a link on `line` may span, for a question asked now, as by a right-click: new output lets go of what was
+   * loaded, so nothing may be left. Resolves to the number that row has then, as history that is full drops rows meanwhile.
+   * Null if it is gone or was wrapped anew, another screen is shown, or the engine did not answer in time.
+   */
+  async loadAround(line: number, withinMs: number): Promise<number | null> {
+    const own = line + this.state.evicted, { cols } = this, screen = this.shown("active");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let over = false;
+    const late = new Promise<null>((resolve) => { timer = setTimeout(() => { over = true; resolve(null); }, withinMs); });
+    const find = async (): Promise<number | null> => {
+      // Rows dropped before the engine read the question make it answer for others: then it is asked again.
+      for (let tries = 0; tries < LOAD_AROUND_TRIES && !over; tries += 1) {
+        const at = own - this.state.evicted;
+        if (at < 0) return null;
+        await this.load(at - LINK_CONTEXT_ROWS, at + LINK_CONTEXT_ROWS + 1, "active", true);
+        if (this.cols !== cols || this.shown("active") !== screen) return null;
+        const now = own - this.state.evicted;
+        if (now >= 0 && this.rowOf("active", now)) return now;
+      }
+      return null;
+    };
+    try { return await Promise.race([find(), late]); } finally { clearTimeout(timer); }
+  }
+
   async serialize(): Promise<Uint8Array | null> {
     const answer = await this.ask((request) => ({ t: "serialize", id: this.id, request }));
     return answer?.t === "serialized" ? answer.bytes : null;
@@ -722,6 +747,7 @@ export class RustTerminal {
 }
 
 const LINK_CONTEXT_ROWS = 8;
+const LOAD_AROUND_TRIES = 3;
 
 function sameLink(a: ILink, b: ILink): boolean {
   return a.text === b.text && a.range.start.x === b.range.start.x && a.range.start.y === b.range.start.y

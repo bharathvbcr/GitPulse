@@ -21,10 +21,10 @@ permissions:
 env:
   # The DevCouncil commit `devmap` is built from, as in ci.yml. A copy that
   # drifts from the vendored crates fails `check:vendor-schema` below.
-  DEVMAP_REV: 61c736a67f9673fc22d11b87dfbf7c3203df70c9
+  DEVMAP_REV: 5fd773d26878ca71e8493432c83a47a1442cd144
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
-  MANVI_REV: ceb9770f926cda57211ed9b75dd9f1279343a591
+  MANVI_REV: c6741bf443d3006a2109d697c9448183a3b979a1
 
 jobs:
   coverage:
@@ -231,7 +231,22 @@ jobs:
           path: ~/.cache/gitpulse-ci/manvi
           key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
+      # The library's test build is one rustc of 14.7 GB on a 16 GB runner that
+      # comes with 3 GB of swap: measured 2026-12-24, 1.4 GB was left over.
+      - name: Make Room in Memory for the Library's Test Build
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 10G /swap-coverage
+          sudo chmod 600 /swap-coverage
+          sudo mkswap /swap-coverage
+          sudo swapon /swap-coverage
+          free -m
+
       - name: Generate Rust Coverage (LCOV + summary)
+        env:
+          # The counters do not need debug info. Without it the build leaves
+          # 55 GB of disk free instead of 12, with the swap file above in place.
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           # One thread: instrumented pipe/shebang/stub-devmap fixtures time out
           # under 4-way contention even after isolating fan-out and giving the
@@ -239,8 +254,15 @@ jobs:
           # Every program runs and the report is written also when a test fails:
           # one red library test once hid 194 programs and the figure. The job
           # still ends red, with the tests' own status.
+          # The library and its test build are compiled one after the other: with
+          # both at once the runner ran out of memory and was shut down in the
+          # middle of the build. Fewer jobs do not help, two are already too
+          # many. Listing the tests builds only the library's; `--no-clean`
+          # below keeps that build, so the old artifacts are cleaned here.
+          (cd src-tauri && cargo llvm-cov clean --workspace)
+          cargo llvm-cov --no-report --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lib -- --list > /dev/null
           tests=0
-          xvfb-run -a dbus-run-session -- cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --no-fail-fast --lcov --output-path lcov.info -- --test-threads=1 || tests=$?
+          xvfb-run -a dbus-run-session -- cargo llvm-cov --no-clean --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --no-fail-fast --lcov --output-path lcov.info -- --test-threads=1 || tests=$?
           test -f lcov.info || xvfb-run -a dbus-run-session -- cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lcov --output-path lcov.info --no-run
           # Reuse the counters from the lcov run. A second test execution hid
           # its failures behind `> rust-coverage-summary.txt` and could fail

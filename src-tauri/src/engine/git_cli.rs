@@ -44,7 +44,7 @@ pub use preflight::{
 };
 pub(crate) use preflight::{
     git_supports, parse_git_version, supports, COMMIT_GRAPH_CHANGED_PATHS, FORCE_IF_INCLUDES,
-    HOOK_LIST, MERGE_TREE_WRITE_TREE, SINCE_AS_FILTER, WORKTREE_RELATIVE_PATHS,
+    HOOK_LIST, MERGE_TREE_WRITE_TREE, SINCE_AS_FILTER, STASH_STAGED, WORKTREE_RELATIVE_PATHS,
 };
 
 #[cfg(test)]
@@ -1122,6 +1122,59 @@ pub fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, CommandError> {
 pub fn git_text(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
     let bytes = git(repo, args)?;
     Ok(text_from_bytes(bytes))
+}
+
+/// Adds `config` to the `GIT_CONFIG_*` entries `cmd` already has. Settings given
+/// this way win over every config file.
+fn add_git_config(cmd: &mut Command, config: &[(&str, &str)]) {
+    let had: usize = cmd
+        .get_envs()
+        .find(|(name, _)| *name == "GIT_CONFIG_COUNT")
+        .and_then(|(_, value)| value?.to_str()?.parse().ok())
+        .unwrap_or(0);
+    for (at, (key, value)) in (had..).zip(config) {
+        cmd.env(format!("GIT_CONFIG_KEY_{at}"), key);
+        cmd.env(format!("GIT_CONFIG_VALUE_{at}"), value);
+    }
+    cmd.env("GIT_CONFIG_COUNT", (had + config.len()).to_string());
+}
+
+/// [`git_text`] with `config` set for this one command, run once: unlike
+/// [`git_text`] it never tries again, for a command that can have changed
+/// something before it failed.
+pub(crate) fn git_text_once_with_config(
+    repo: &Path,
+    args: &[&str],
+    config: &[(&str, &str)],
+) -> Result<String, CommandError> {
+    let scope = admit(repo, args)?;
+    let sub = subcommand(args);
+    let mut cmd = git_command_for_scope(Some(repo), args, Some(scope));
+    add_git_config(&mut cmd, config);
+    let run = run_bounded_capped(
+        cmd,
+        &format!("git {sub}"),
+        hooks::default_timeout_for(sub),
+        None,
+        MAX_OUTPUT_BYTES,
+    )?;
+    if let Some(reason) = run.incomplete {
+        return Err(incomplete_is_failure(sub, reason).into());
+    }
+    if run.success {
+        return Ok(text_from_bytes(run.stdout));
+    }
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let diagnosis = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if diagnosis.is_empty() {
+        return Err(format!("git {sub} failed with status {}", run.status_code).into());
+    }
+    Err(clamp_failure_message(diagnosis, sub).into())
 }
 
 /// Spawns `git` in `repo` non-blocking with null stdio using the resolved `git`
@@ -2379,6 +2432,22 @@ pub fn repo_name_from_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_for_one_command_are_added_to_those_it_already_has() {
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_CONFIG_COUNT", "1");
+        add_git_config(&mut cmd, &[("a.b", "1"), ("c.d", "2")]);
+        let set = |name: &str| {
+            cmd.get_envs()
+                .find(|(found, _)| *found == name)
+                .and_then(|(_, value)| value?.to_str().map(str::to_string))
+        };
+        assert_eq!(set("GIT_CONFIG_COUNT").as_deref(), Some("3"));
+        assert_eq!(set("GIT_CONFIG_KEY_1").as_deref(), Some("a.b"));
+        assert_eq!(set("GIT_CONFIG_VALUE_2").as_deref(), Some("2"));
+        assert_eq!(set("GIT_CONFIG_KEY_0"), None);
+    }
     #[cfg(unix)]
     use crate::engine::process::read_cancel::ReadScope;
     #[cfg(unix)]

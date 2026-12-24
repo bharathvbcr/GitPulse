@@ -121,6 +121,15 @@ mod mac {
     r.ipcFetch = 'reached ' + res.status;
   } catch (e) { r.ipcFetch = 'failed: ' + String(e); }
   try { r.storage = localStorage.getItem('gp-browser-probe'); } catch (e) { r.storage = 'error: ' + e; }
+  if (who !== 'main') {
+    r.location = await new Promise((done) => {
+      if (!navigator.geolocation) return done('absent');
+      const unanswered = setTimeout(() => done('unanswered'), 8000);
+      const said = (answer) => { clearTimeout(unanswered); done(answer); };
+      navigator.geolocation.getCurrentPosition(
+        () => said('granted'), (e) => said('refused ' + e.code), { timeout: 5000 });
+    });
+  }
   await fetch('/report', { method: 'POST', body: JSON.stringify(r) });
 })();
 </script>"#;
@@ -384,6 +393,14 @@ mod mac {
                     "pane: loaded on the devUrl origin",
                 );
                 no_route(&mut check, "pane on devUrl origin", &r);
+                // 1 is PERMISSION_DENIED. wry has no location handler to set,
+                // so this is WebKit's answer to a request nobody takes. The test
+                // program holds no location permission of its own, so this says
+                // nothing about the installed app.
+                check.that(
+                    r["location"] == "refused 1",
+                    format!("pane: the location is refused (got {})", r["location"]),
+                );
                 check.that(
                     r["storage"].is_null(),
                     format!(
