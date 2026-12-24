@@ -154,13 +154,56 @@ describe("TerminalSession PTY contracts", () => {
     const onceGuard = source.indexOf("if (endedReleased) return;");
     expect(onceGuard).toBeGreaterThan(-1);
     expect(onceGuard).toBeLessThan(source.indexOf(releaseCall));
-    // The trim keeps the last screen. Replaying the tail on top of it would
-    // duplicate the transcript, so the write is gated on an empty viewport.
-    expect(source).toContain("if (retainedOutput().trim()) return;");
+    // The trim keeps the last screen, so a return that stopped at a
+    // non-empty viewport would throw the scrollback away. The hydrator
+    // resets and replays instead (snapshot, then host transcript, then tail).
+    expect(source).not.toContain("if (retainedOutput().trim()) return;");
+    expect(source).toContain("void endedHydrator.restore({");
+    expect(source).toContain("runId: linkedRunId");
+    expect(source).toContain("exitBanner: endedExitBanner");
+    expect(source).toContain("isActive: () => !disposed && exited && onscreen && term === current && nativeSessionId === sessionId");
     // A restart or resume reset the screen before `exited` went false; the
-    // ended tail must not be written into the new session.
-    expect(source).toContain("if (!exited) { forgetEndedTail(id); return; }");
-    expect(source).toContain('current.write(tail.replace(/\\r?\\n/g, "\\r\\n"))');
+    // old output must not be written into the new session, and an unmount
+    // must not let a late read write into a disposed terminal.
+    expect(source).toContain("if (!exited) { endedTrimmed = false; endedHydrator.clearForRestart(id); return; }");
+    expect(source).toContain("endedHydrator.clearForRestart(tabId);");
+    expect(source).toContain("endedHydrator.invalidate();");
+    // Clear Scrollback while the host read is still out: the read is
+    // abandoned before anything is cleared, so it cannot put the history back.
+    const clear = source.slice(source.indexOf("  export function clearScrollback() {"), source.indexOf("  function scrollToLatest() {"));
+    const abandoned = clear.indexOf("endedHydrator.invalidate();");
+    expect(abandoned).toBeGreaterThan(-1);
+    expect(abandoned).toBeLessThan(clear.indexOf("term?.clear();"));
+    // The replay is old output: it runs under the same `replaying` guard as
+    // a re-attached session's, so an OSC 52 or a frame probe in it is not
+    // done again, and xterm's replies to it are not sent anywhere.
+    expect(source).toContain("onReplay(active) { if (term === current) { replaying = active; endedReplaying = active; } },");
+    expect(source).toContain("if (endedReplaying && isTerminalReplyOnly(data)) return;");
+    // The replay resets xterm, which disposes its markers. What stands on
+    // them is cleared with it (as a restart does); only a host transcript,
+    // which carries OSC 133, rebuilds the blocks and decorations.
+    const onReset = source.slice(source.indexOf("        onReset() {"), source.indexOf("        onReplay(active)"));
+    for (const cleared of ["commandDecorations.clear();", "commandBlocks.clear();", "hasCompletedBlock = false;", "searchKey = null;"]) {
+      expect(onReset).toContain(cleared);
+    }
+    // Hidden again mid-read: the kept screen is not cached as the scrollback.
+    expect(source).toContain("if (!wasHydrating) {");
+    // The exit hook writes the last output and the banner in the task that
+    // sets `exited`, and xterm reads them later: the capture and the trim
+    // wait for that read, and are dropped when the tab came back, restarted
+    // or was torn down first.
+    const deferred = source.indexOf("afterPendingWrites(current, () => {");
+    expect(deferred).toBeGreaterThan(-1);
+    const staleGuard = source.indexOf("if (turn !== endedRelease || disposed || term !== current || !exited || onscreen) return;");
+    expect(staleGuard).toBeGreaterThan(deferred);
+    expect(source.indexOf("scrollbackSnapshots.capture(id,")).toBeGreaterThan(staleGuard);
+    expect(source.indexOf(releaseCall)).toBeGreaterThan(source.indexOf("rememberEndedTail(id, tail);"));
+    // A tab that came back before the trim still has its scrollback: no reset, no replay.
+    const untrimmed = source.indexOf("if (!endedTrimmed) return;");
+    expect(untrimmed).toBeGreaterThan(-1);
+    expect(untrimmed).toBeLessThan(source.indexOf("void endedHydrator.restore({"));
+    // An abandoned host read put nothing back, so the next return asks again.
+    expect(source).toContain('if (result.kind !== "aborted" && term === current) endedTrimmed = false;');
   });
 
   it("applies the Option-as-Meta setting to live sessions", () => {
@@ -485,7 +528,8 @@ describe("TerminalSession GPU wiring", () => {
     expect(revealBody.indexOf('fitNow(cause);')).toBeGreaterThan(-1);
     expect(revealBody.indexOf('fitNow(cause);')).toBeLessThan(revealBody.indexOf('fits.settle(undefined, cause);'));
     expect(source).toContain("scrollbackSnapshots.capture(");
-    expect(source).toContain("scrollbackSnapshots.take(");
+    // The snapshot is taken back by the ended-tab hydrator on return.
+    expect(source).toContain("createEndedHydrator()");
   });
 });
 
