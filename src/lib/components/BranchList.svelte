@@ -1154,15 +1154,22 @@
     style="height: {BRANCH_HEIGHT}px; contain-intrinsic-size: auto {BRANCH_HEIGHT}px; padding-left: {8 +
       depth * 12}px;"
   >
-    <button
-      type="button"
-      onclick={(e) => togglePin(branch.name, e)}
-      title={isPinned ? "Unpin branch" : "Pin branch to top"}
-      aria-label={isPinned ? "Unpin branch" : "Pin branch to top"}
-      class="p-0.5 rounded-full text-textMuted hover:text-warn {REVEAL_MOTION} shrink-0 {isPinned ? 'text-warn opacity-100' : 'opacity-0 group-hover:opacity-60 group-focus-within:opacity-60'}"
-    >
-      <Star size={11} class={isPinned ? "fill-warn" : ""} />
-    </button>
+    <!-- Only a pinned branch carries the star. It used to be drawn on every
+         row, invisible until hover, and an invisible flex item still takes
+         its 15px and the gap after it: every card began with a 21px blank
+         band and the name started a fifth of the way across a 264px sidebar.
+         Pinning an unpinned branch is "Pin branch" in the row's menu. -->
+    {#if isPinned}
+      <button
+        type="button"
+        onclick={(e) => togglePin(branch.name, e)}
+        title="Unpin branch"
+        aria-label="Unpin branch"
+        class="p-0.5 rounded-full text-warn hover:text-textMuted {REVEAL_MOTION} shrink-0"
+      >
+        <Star size={11} class="fill-warn" />
+      </button>
+    {/if}
     <button
       type="button"
       onclick={() => selectRef(branch.name)}
